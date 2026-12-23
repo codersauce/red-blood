@@ -7,6 +7,7 @@ You are helping to port red, a terminal editor written in Rust, to a new languag
 - **Follow the signatures and the improvements your task names.** `IMPROVEMENTS.md` describes them by number. Port everything else as the Rust does it, including its edge cases and anything that looks like a bug. Report other bugs instead of fixing them.
 - **Don't write Blood from memory.** It's new and changes often. Follow the reference below, and look functions up with `blood map --sig 'std.text.*'` and `blood show --docs std.text.push_char`.
 - **Write for the people who will maintain this.** Follow "Code style" in the porting guide.
+- **Leave packages as they are.** There's no network. Never run `blood pkg lock`, `add` or `update`, and don't change `BLOOD_PKG_CACHE`. If a package is missing, report it instead of adding it.
 - **Compile and test as you go.** Finish when the check at the end of this message passes and `blood lint` has no findings in your files, or when you're stuck and can say why.
 - **Never make a check easier to pass.** Don't skip cases, loosen comparisons or hard-code expected answers.
 - **Don't leave silent stubs.** Anything unfinished must fail loudly and be in your reply.

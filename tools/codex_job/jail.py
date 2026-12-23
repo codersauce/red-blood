@@ -1,9 +1,9 @@
 """Everything that happens in the jail: its folders, Git, and the Codex sessions.
 
-    rust/red, rust/vimlet          the Rust code at the pinned commits, read-only
-    .tmp/home/.cache/blood/pkgs    the Blood packages we use
-    red-port.git                   receives each job's files and holds its result
-    worktrees/red-port.NAME        one worker's own copy of this project
+    rust/red, rust/vimlet     the Rust code at the pinned commits, read-only
+    .tmp/home/.blood/pkgs     the Blood packages we use
+    red-port.git              receives each job's files and holds its result
+    worktrees/red-port.NAME   one worker's own copy of this project
 """
 import contextlib
 import fcntl
@@ -113,12 +113,15 @@ def set_up(commits):
 
 
 def send_packages():
-    """Put the committed Blood packages where Blood looks for them. Run `setup` again when they change."""
+    """Put the committed Blood packages where the jail's BLOOD_PKG_CACHE points. Run `setup` again when they change."""
     files = snapshot(f"HEAD:{BLOOD_PACKAGES}", "Blood's packages")
     tool("git", "init", "-q", PACKAGES_IN_JAIL)
     push(files, PACKAGES_IN_JAIL, "refs/heads/packages")
     tool("git", "-C", PACKAGES_IN_JAIL, "checkout", "-q", "--force", "--detach", files)
     say(f"{PACKAGES_IN_JAIL} has the Blood packages from {BLOOD_PACKAGES}.")
+    same = "import os, sys; print(os.path.realpath(sys.argv[1]) == os.environ.get('BLOOD_PKG_CACHE'))"
+    if tool("python3", "-", PACKAGES_IN_JAIL, stdin=same).strip() != "True":
+        say("Warning: BLOOD_PKG_CACHE names another folder in the jail, so workers won't find them.")
 
 
 def warn_about_versions():
