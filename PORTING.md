@@ -19,7 +19,7 @@ Splitting red's big files and functions is expected, as long as the behavior sta
 
 ## How Rust patterns look in Blood
 
-The examples compile with Blood 0.0.19. Add a pattern when it comes up a second time.
+The examples compile with Blood 0.0.20. Add a pattern when it comes up a second time.
 
 **Code that isn't ported yet** calls `todo.port` with its place in the Rust. It ends the program, so nothing pretends to work. The signature is already final:
 

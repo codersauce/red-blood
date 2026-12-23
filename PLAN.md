@@ -69,7 +69,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 |---|---|
 | red | `a9af0d1feee8557da3e30a3a2dbe9032c2eae77c`, which is v0.17.0 plus one change (#563) |
 | vimlet | v0.2.1, `d497793177bdb3f5a42c8de7d81111009598e827`, the version red builds with |
-| Blood | 0.0.19 |
+| Blood | 0.0.20, since the end of phase 2. Phases 0 to 2 were built with 0.0.19. |
 | Neovim | 0.12.1, for vimlet's test cases. This Mac has 0.12.2. |
 | C code we keep | Lua 5.5.1, tree-sitter 0.25.10 and red's bundled grammars, at the versions in red's `Cargo.lock` |
 
@@ -655,7 +655,7 @@ Improvements: none.
 ## Keeping up with red and Blood
 
 - **red.** After each phase, a script lists the commits since the pin, grouped by area. At a catch-up, the pin moves for everything at once: I run `tools/codex-job setup` with the new commits, so the jail gets the same code, and record the new version. You approve the changed recordings, and workers port the differences from the Rust diff.
-- **Blood.** A new version gets installed next to the old one. All recordings, tests and speed checks have to pass on it before the pin moves. Between upgrades we stay on 0.0.19, even if a newer one has something we want.
+- **Blood.** A new version gets installed next to the old one. All recordings, tests and speed checks have to pass on it before the pin moves. Between upgrades we stay on the pinned version, even if a newer one has something we want.
 - **Blood bugs.** We work around them, note the workaround and its issue number in `PORTING.md`, and try to remove it at the next upgrade.
 
 ## Risks
