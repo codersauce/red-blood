@@ -5,7 +5,7 @@ write: red/editor/recordings/
 write: red/editor/display_layout/layout_tests.blood
 write: red/text/buffer/disk.blood
 write: red/editor/package.blood
-write: tools/play-recordings
+write: red/play_recordings.blood
 check: blood check && blood lint red/editor && blood lint red/text
 
 # Play red's recordings in the Blood editor
@@ -22,7 +22,7 @@ check: blood check && blood lint red/editor && blood lint red/text
 - **A second check at every step:** painting only what `Damage` names must give the same screen as painting everything. If the drawing functions for that aren't declared yet, leave one clearly named place for it.
 - **Choosing.** A function says whether a recording belongs to step 3b: it only uses the actions of step 3b, no step changes a buffer's text, a register or a file, there's no mouse event or background step, and the test didn't change the editor directly. The actions of 3b are the ones that `red/editor/actions/` dispatches today, and `Command`, `EnterMode`, `NewBuffer`, `OpenBuffer`, `NextBuffer`, `PreviousBuffer`, `AlternateBuffer`, `DeleteBuffer`, `Print`, `PrintWarning`, `CloseDialog`, `Refresh` and `Quit`. I count 339 of them: 142 in `movement`, 84 in `lib`, 83 in `editing`, 9 each in `modal_textarea` and `search_history`, 7 in `insert`, 2 in `lsp_lazy`, and one each in `simple_unicode`, `test_emoji_handling` and `unicode`. If you get other numbers, find out why and say so.
 - **Tests:** one per file of recordings, for step 3b. Each checks how many recordings and steps it has played. A failure says the recording's name, the step, its input, and which part differs, with both values, and for the screen the row. It lists every failing recording with its first difference, one line each, not only the first one.
-- **`tools/play-recordings [--file movement] [--name PART] [--all]`** plays recordings from the shell and prints one line per failing one and a total. `--all` includes the ones for later steps. It runs through `tools/limited`, and one crash may not hide the other recordings. If `todo.port` ends the whole program, say how you worked around it.
+- **`red/play_recordings.blood`** is a program of its own next to `red/main.blood`. With `[--file movement] [--name PART] [--all]` it plays recordings from the shell and prints one line per failing one and a total. `--all` includes the ones for later steps. I run it through `tools/limited`. One crash may not hide the other recordings. If `todo.port` ends the whole program, say how you worked around it.
 
 Prove that the comparison works, without the editor: play a tiny fake, or change one value in a recording in memory, and check that each of result, state, screen text, screen style and file gets noticed.
 
