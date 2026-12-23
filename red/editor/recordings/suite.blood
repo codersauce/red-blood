@@ -1,0 +1,154 @@
+// File selection and per-recording crash isolation for tools/recorder/record-red.
+// Both the tests and red/play_recordings.blood use this same runner.
+namespace red.editor
+
+pub struct RecordingFilter {
+    pub file: Option<str> = .None
+    pub name: str = ""
+    pub all: bool = false
+}
+
+pub struct RecordingReport {
+    pub lines: u64 = 0
+    pub selected: u64 = 0
+    pub steps: u64 = 0
+    pub played: u64 = 0
+    pub completed_steps: u64 = 0
+    pub failures: Vec<str> = []
+}
+
+pub bundle RecordingHost = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv,
+    std.os.Libc, std.r#test.TrapChild, red.assets.Data, red.filetype.Callback.Disabled
+}
+
+pub fn play_recordings(
+    filter: RecordingFilter
+) -> RecordingReport needs { RecordingHost } fails { Error } {
+    let contents = expand_recording(read_fixture("configs.json")?)
+    let shared = std.json.Value.parse(contents) catch {
+        bad => fail Error { message: "configs.json $bad" }
+    }
+    let names = red.config.action_names()
+    let files = std.sys.Fs.list("red/fixtures") catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "red/fixtures ${kind.message()}" }
+    }
+    let paths = [entry.name.clone() for entry in files if entry.name.ends_with(".jsonl")]
+    paths.sort()
+    let report = RecordingReport {}
+    let found = false
+    for path in paths {
+        if filter.file is .Some(file) && path != "$file.jsonl" { continue }
+        found = true
+        let data = read_fixture(path)?
+        let lines = data.lines_views()
+        report.lines += lines.len()
+        for i in 0..lines.len() {
+            run_recording_line(mut report, lines[i], "$path line ${i + 1}", filter, shared, names)
+        }
+    }
+    if !found { fail Error { message: "no matching recording file" } }
+    move report
+}
+
+pub fn RecordingReport.summary(report: RecordingReport) -> str {
+    "${report.selected} recordings, ${report.steps} steps selected, ${report.played} passed, ${report.completed_steps} steps matched, ${report.failures.len()} failed"
+}
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text("red/fixtures/$name") catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "$name ${kind.message()}" },
+        std.Malformed { .. } => fail Error { message: "$name is not UTF-8" },
+    }
+}
+
+priv fn run_recording_line(
+    mut report: RecordingReport,
+    line: str,
+    location: str,
+    filter: RecordingFilter,
+    shared: std.json.Value,
+    names: red.config.ActionNames
+) needs { RecordingHost } {
+    let name = std.json.Cursor.new(line).field("name")?.as_str() catch {
+        bad => {
+            report.failures.push("$location invalid name $bad")
+            return
+        },
+    }
+    if !name.contains(filter.name) { return }
+    let outcome = try {
+        let recording = read_recording(expand_recording(line), names)?
+        if recording.name != name { fail Error { message: "inconsistent recording name" } }
+        let selected = belongs_to_3b(recording, names)?
+        if !selected && !filter.all { return }
+        report.selected += 1
+        report.steps += recording.steps.len()
+        run_isolated(mut report, recording, shared)?
+        report.played += 1
+    }
+    if outcome is .Err(error) {
+        report.failures.push("$location $name ${one_line(error.message)}")
+    }
+}
+
+// child_report gives each recording a separate process, stderr pipe and
+// five-second alarm. Require both a clean exit and proof of the last step.
+priv fn run_isolated(
+    mut report: RecordingReport,
+    recording: Recording,
+    shared: std.json.Value
+) needs { RecordingHost } fails { Error } {
+    let (status, output) = std.r#test.child_report() {
+        provide { std.sys.MemFs, std.sys.Env.Empty } {
+            match (try play_recording(recording, shared)) {
+                .Ok(_) => std.sys.Stdio.eprintln("passed ${recording.steps.len()}"),
+                .Err(error) => std.sys.Stdio.eprintln("failed ${one_line(error.message)}"),
+            }
+        }
+    } catch {
+        errno => fail Error { message: "cannot isolate recording $errno" }
+    }
+    check_child_report(mut report, recording, status, output)?
+}
+
+priv fn check_child_report(
+    mut report: RecordingReport,
+    recording: Recording,
+    status: i32,
+    output: str
+) fails { Error } {
+    let current: u64 = 0
+    let detail = ""
+    let passed = false
+    let failed = false
+    for line in output.lines_views() {
+        if line == "step ${current + 1}" && current < recording.steps.len() {
+            current += 1
+        } else if line == "passed $current" && current == recording.steps.len() {
+            passed = true
+        } else if line.starts_with("failed ") {
+            failed = true
+            detail = line.strip_prefix("failed ") ?? "invalid failure"
+        } else if detail.is_empty() {
+            detail = line.to_owned()
+        }
+    }
+    if status == 0 && passed && !failed {
+        report.completed_steps += current
+        return
+    }
+    report.completed_steps += current.saturating_sub(1)
+    let label = if current == 0 { "step 0 start" } else { recording.steps[current - 1].label.clone() }
+    if status != 0 {
+        let signal = status & 127
+        let exit = if signal == 0 { "exit ${status >> 8}" } else { "signal $signal" }
+        fail Error { message: "$label expected successful replay, got $exit $detail" }
+    }
+    if detail.is_empty() { detail = "missing completion report" }
+    fail Error { message: "$label $detail" }
+}
+
+priv fn one_line(text: str) -> str {
+    text.replace("\n", "\\n").replace("\r", "\\r")
+}
