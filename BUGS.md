@@ -69,6 +69,19 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** suspected. It depends on whether the function that makes the new text keeps the old line endings.
 - **The port** hasn't got there yet. Found by Ada in the job `signatures-system`.
 
+### red 0.17.0: an empty preview can be edited
+
+- **Where:** `insert_str` in `src/buffer.rs:1009`. It takes another path for an empty text, which doesn't ask whether the buffer is read-only, while line 1098 does.
+- **Status:** suspected. Nothing in red seems to call it for a preview.
+- **The port** keeps it. Found by Ada in the job `signatures-text`.
+
+### red 0.17.0: `[picker.icons]` counts as an unknown setting in some configs
+
+- **Where:** `known_schema_path` in `src/config.rs:2110`. It knows `picker.icons.style`, but not the table `picker.icons` itself.
+- **What happens:** as soon as red reads a config setting by setting, because of `[keys.normal]` for example, it reports the table as unknown and ignores it.
+- **Status:** suspected from the code.
+- **The port** keeps it, since its answers have to match. Found by Ada in the job `signatures-config`.
+
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
 - **Where:** `o!` on the first line of `x\r\ny`. The text becomes `x\n!\r\ny`, so the first line loses its `\r`.
