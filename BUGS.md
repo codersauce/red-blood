@@ -121,6 +121,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/undo.rs:515,675` | If two edits get joined after a jump back to an older branch, the check of a restored session rejects the undo tree. A macro would have to do it, and I found no way to get there. |
 | `src/clipboard.rs:320` | "text kept in Red's register" appears twice for a detached copy of more than 1 MB. |
 | `src/command.rs:135` | `e` finds the command `edit` as the initials of its one word, so a command that should need its full name doesn't. |
+| `src/editor.rs:16023` | `:p`, `:ps`, `:cd` and `:L` do nothing, and show no message. The command list takes them for the initials of `plugins`, `plugin-status`, `config-diagnostics` and `LspStatus`, but only the full names run. |
+| `src/editor.rs:16124` | `:wa!` ignores the `!`. |
+| `src/editor.rs:29954` | Restoring a session limits the cursor's column by a line's number of code points, but the column counts characters. After a line with accents gets shorter, the cursor can end up past its end. |
 | Locks for shared files on macOS | Two programs that create the same lock at once can fail with "no such file". The port tries once more. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
