@@ -25,7 +25,7 @@ Sections: Strategy, Decisions, Scope and versions, How we know it's right, How a
 |---|---|
 | What does the first release include? | The core, plus Markdown view, images and AI agents. Helix mode and Revide come later. Mermaid diagrams wait too. |
 | Which platforms? | macOS arm64, Linux x86-64 and Linux arm64. Windows and Intel Macs stay on Rust red. |
-| Where does Linux x86-64 get tested? | In GitHub Actions, from a public repo that's set up before phase 2 ends. I ask you before I create or push anything. |
+| Where does Linux x86-64 get tested? | In GitHub Actions, from a public repo that's set up before phase 2 ends. I ask you before I create it or push to it. |
 | How does unsaved work survive a crash? | A journal of every edit, on top of snapshots every five seconds |
 | Which red commit do we port? | `main` as of 2026-12-23, ignoring Husk |
 | Does work on Rust red pause? | No |
@@ -47,7 +47,8 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 ### What approving this plan allows
 
 - I run Codex jobs in the jail on your account, repeat its setup when a pin moves, and commit to this repo as described here.
-- I don't create a GitHub repo, push or publish anything without asking you first. I don't change your red and vimlet repos.
+- I push `main` to your private backup repo, `fcoury/red-port`, after each merge and at the end of each step. Before that, `gitleaks git .` checks the commits for credentials. I never force a push, push job branches or change the repo's settings.
+- I don't create another repo, push anywhere else or publish anything without asking you first. I don't change your red and vimlet repos.
 - After every phase I show you the results. Twice I also wait for your OK before going on, and show you the best ideas from `IDEAS.md` with a recommendation:
   - **After the pilot (phase 1),** because that's when we know what a job costs in time and tokens, for Codex and for Claude.
   - **After step 3b,** because the pilot tests none of the improvements. You get a comparison of how they're working out.
@@ -383,9 +384,9 @@ That's about 640 porting jobs. There are no dates here, because nothing has been
 1. **Connect the jail.** Done on 2026-12-23: you ran `tools/codex-job setup` with the pins above, and both copies match. It has to run again whenever a pin changes. The jail runs macOS on arm64. `RESEARCH.md` lists its tools.
 2. **Give workers Blood's packages,** since they have no network. Done: `third_party/blood-packages` holds a copy (12 MB), and `tools/codex-job setup` sends it to the folder that `BLOOD_PKG_CACHE` names in the jail. Workers can't make lock files, so I add packages here and commit `package.lock` before a job starts. Packages that need special permissions (`diff`, `walk`, `watch`, `pty`, `vt`) get added when their area starts.
 3. **Set up the workspace.** Done: every package from the table, `todo`, a `.gitignore`, and a `red-blood` program that says what isn't ported.
-4. **Build the recorder and the replayer,** then record what phases 1 and 3 need. For vimlet, that's Neovim 0.12.1's answers to its 393 key sequences. Its 14 command-line cases already contain theirs. The recorder replaces paths from this Mac with placeholders, so recordings work on other machines and show nothing private.
-5. **Measure Rust red's speed** on this Mac.
-6. **Write the first rules in `PORTING.md`,** from "Look-alikes" in `RESEARCH.md` and what I checked for this plan:
+4. **Build the recorder and the replayer,** then record what phases 1 and 3 need. For vimlet, that's Neovim 0.12.1's answers to its 393 key sequences. Its 14 command-line cases already contain theirs. The recorder replaces paths from this Mac with placeholders, so recordings work on other machines and show nothing private. Done: 1,118 recordings of red, each replayed twice without a difference, and a wrong one that fails. For vimlet also 325 random sequences, and what its text, motions, text objects, registers and key parser answer on their own.
+5. **Measure Rust red's speed** on this Mac. Done: `tools/time-red` runs red's own benchmarks three times, and `red/speed.json` holds the medians. Typing varied between 0.8 and 2.0 ms with what else ran on this Mac, so a comparison times both versions one after the other.
+6. **Write the first rules in `PORTING.md`.** Done, from "Look-alikes" in `RESEARCH.md` and what I checked for this plan:
    - signatures first, with `todo.port`
    - take an enum out, change it, put it back
    - unique names for private helpers, because two with the same name in one package don't compile
@@ -395,12 +396,12 @@ That's about 640 porting jobs. There are no dates here, because nothing has been
    - in a method that takes and returns its value, move it into a local before changing a list in it (checked)
    - keep a buffer alive while C reads it (Blood issue #717)
    - copy a value before a call that changes it in another argument (#917)
-7. **Update the rules for workers, together with the `port-red` skill.** `tools/codex_job/worker-rules.md` tells workers to port bugs as they are. The skill says the same, and to redesign later. Both contradict the planned fixes and improvements, so they change in one commit, before anyone ports code. The new rule for workers:
+7. **Update the rules for workers, together with the `port-red` skill.** Done. Both said to port bugs as they are and to redesign later, which contradicted the planned fixes and improvements. The new rule for workers:
 
    > **Follow the signatures and the improvements your task names.** Port everything else as the Rust does it, including its edge cases and anything that looks like a bug. Report other bugs instead of fixing them.
 
-   The skill gets the same exceptions and points to `IMPROVEMENTS.md`, which `codex-job` then protects from changes like the other plans.
-8. **Count Claude's own usage.** Claude Code logs the tokens of every answer, for my subagents too, and how long my own turns take (checked). A small script, `tools/claude-usage`, adds them up by phase and model. It reads nothing else from the logs, and only sessions that belong to this port. Claude Code deletes its logs after 30 days, so the script saves its sums in `.jobs/`, next to the job log.
+   The skill has the same exceptions and points to `IMPROVEMENTS.md`, which `codex-job` protects from changes like the other plans.
+8. **Count Claude's own usage.** Done. Claude Code logs the tokens of every answer, for my subagents too, and how long my own turns take (checked). A small script, `tools/claude-usage`, adds them up by phase and model. It reads nothing else from the logs, and only sessions that belong to this port. Claude Code deletes its logs after 30 days, so the script saves its sums in `.jobs/`, next to the job log.
 
 - **Done when** Rust red replays every recording twice without a difference, the wrong recording fails, and each model has finished one small job under the new rules.
 - **Speed:** nothing to compare yet. This phase sets the numbers that later ones are measured against.

@@ -12,7 +12,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
-### vimlet 0.1: `$` and `D` stop before a carriage return that ends the file
+### vimlet 0.2.1: `$` and `D` stop before a carriage return that ends the file
 
 - **Where:** `line_end` in vimlet's `src/text.rs:101`. It drops a `\r` before the end of the text, although only a `\r\n` ends a line.
 - **What happens:** with the text `ab\r` and no line feed, `D` on the `a` leaves the `\r` behind. Neovim 0.12.1 deletes all three characters, and its `$` goes to the third one instead of the second.
