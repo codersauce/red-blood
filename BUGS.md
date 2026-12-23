@@ -160,6 +160,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed for the search, recorded in `red/search/fixtures`.
 - **The port** does the same until question 4 in `QUESTIONS.md` is answered.
 
+### red 0.17.0: a typing mistake in the file type table
+
+- **Where:** `crates/red-filetype/src/generated.rs`, the row with `rmpnew`. RPM's files end in `rpmnew`. The table comes from Neovim, so the mistake may be there too.
+- **What happens:** a file like `foo.conf.rpmnew` doesn't get the type of `foo.conf`.
+- **Status:** suspected. Found by Astra in the job `filetype-tables`.
+- **The port** keeps it.
+
 ### pulldown-cmark 0.13.6: the last line of a code block can lose a carriage return
 
 - **Where:** `append_code_text` and `append_html_line` in `src/firstpass.rs`. They take the second to last byte of a line for the start of `\r\n`, also when the line is the last one and has no line break.
