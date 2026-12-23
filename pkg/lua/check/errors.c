@@ -9,8 +9,9 @@ int32_t red_lua_json(uint64_t sink, uint32_t op, const uint8_t *p, size_t n) {
     assert(red_lua_respond(expired, RED_JSON_TEXT, p, n) == RED_INVALID);
     expired = sink;
     assert(red_lua_respond(sink, 99, p, n) == RED_INVALID);
-    assert(red_lua_respond(sink, RED_RUNTIME_ERROR, NULL, 1) == RED_INVALID);
-    assert(red_lua_respond(sink, RED_RUNTIME_ERROR, p, SIZE_MAX) == RED_INVALID);
+    assert(red_lua_respond(sink, RED_EXTERNAL_ERROR + 1, p, n) == RED_INVALID);
+    assert(red_lua_respond(sink, RED_EXTERNAL_ERROR, NULL, 1) == RED_INVALID);
+    assert(red_lua_respond(sink, RED_EXTERNAL_ERROR, p, SIZE_MAX) == RED_INVALID);
     int status;
     if (op == RED_DECODE) {
         assert(red_lua_respond(sink, RED_JSON_TEXT, p, n) == RED_INVALID);
@@ -18,11 +19,12 @@ int32_t red_lua_json(uint64_t sink, uint32_t op, const uint8_t *p, size_t n) {
         if (n == 1 && *p == '!') return red_lua_respond(sink, RED_JSON_DATA, data, 2);
         status = red_lua_respond(sink, RED_JSON_DATA, data, sizeof(data));
     } else {
+        assert(op == RED_ENCODE);
         assert(n > 0);
         assert(red_lua_respond(sink, RED_JSON_DATA, p, n) == RED_INVALID);
         status = red_lua_respond(sink, *p == RED_OK ? RED_JSON_TEXT : RED_EXTERNAL_ERROR, p, n);
     }
-    if (status == RED_OK) assert(red_lua_respond(sink, RED_RUNTIME_ERROR, p, n) == RED_INVALID);
+    if (status == RED_OK) assert(red_lua_respond(sink, RED_EXTERNAL_ERROR, p, n) == RED_INVALID);
     return status;
 }
 

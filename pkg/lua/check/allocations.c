@@ -105,7 +105,6 @@ retry:
 static void lifecycle(void) {
     if (!expect(RED_GLOBALS, 0, RED_OK)) return;
     globals = at(0);
-    tag_in(1);
     if (!expect(RED_INSTALL_DATA, globals, RED_OK)) return;
     modules();
     conversion();

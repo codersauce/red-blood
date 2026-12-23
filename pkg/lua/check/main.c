@@ -66,7 +66,6 @@ void open_vm(void) {
     vm = red_lua_open(RED_PAYLOAD_LIMIT, 2000000);
     assert(vm);
     globals = get_root(RED_GLOBALS, 0);
-    tag_in(0);
     assert(invoke(RED_INSTALL_DATA, globals) == RED_OK);
 }
 

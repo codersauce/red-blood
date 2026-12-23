@@ -224,11 +224,6 @@ static void table_operation(lua_State *L, Run *r) {
             red_push_root(L, red_number(L, &r->input), RED_TABLE);
             red_end(L, &r->input);
             return red_install_require(L);
-        case RED_INSTALL_DATA: {
-            int runtime = flag(L, &r->input);
-            red_end(L, &r->input);
-            return red_install_data(L, runtime);
-        }
     }
     red_end(L, &r->input);
     switch (r->operation) {
@@ -238,6 +233,8 @@ static void table_operation(lua_State *L, Run *r) {
             return pairs(L, b);
         case RED_MARK_ARRAY:
             return red_mark_array(L);
+        case RED_INSTALL_DATA:
+            return red_install_data(L);
         default:
             red_stop(L, RED_INVALID);
     }
