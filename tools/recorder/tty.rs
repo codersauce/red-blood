@@ -141,7 +141,7 @@ fn parsed(input: &[u8], more: bool) -> String {
 }
 
 /// `key Char 97 2 Press 0`: the code, the modifier bits, the kind and the state bits
-fn describe(event: &InternalEvent) -> String {
+pub fn describe(event: &InternalEvent) -> String {
     match event {
         InternalEvent::Event(Event::Key(KeyEvent { code, modifiers, kind, state })) => {
             let code = match code {
