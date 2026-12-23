@@ -167,6 +167,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** suspected. Found by Astra in the job `filetype-tables`.
 - **The port** keeps it.
 
+### red 0.17.0: XHTML documents without an extension aren't recognized
+
+- **Where:** `crates/red-filetype/src/generated.rs`, table `TEXT`, the row for `xhtml`. Its pattern has twice as many backslashes as it should, so it looks for a real `\` in front of `<DTD`.
+- **What happens:** a file named `page` that starts with an XHTML doctype doesn't become `xhtml`.
+- **Status:** suspected, from the code. Found by Astra in the job `filetype-tables`.
+- **The port** keeps it.
+
 ### pulldown-cmark 0.13.6: the last line of a code block can lose a carriage return
 
 - **Where:** `append_code_text` and `append_html_line` in `src/firstpass.rs`. They take the second to last byte of a line for the start of `\r\n`, also when the line is the last one and has no line break.
