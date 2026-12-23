@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork and the pilot are finished. You approved phase 2 on the same day, after two small ideas for vimlet. The next stop for your OK is after phase 2.
+**Status:** approved on 2026-12-23. The groundwork, the pilot and phase 2 are finished, except for the checks on Linux x86-64, which need your answer about a public repo (question 6 in `QUESTIONS.md`). Phase 3 waits for your OK.
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
@@ -386,17 +386,17 @@ That's about 640 porting jobs, 623 of them after the pilot.
 
 ### Forecast
 
-From the pilot, measured on 2026-12-23. The low number assumes that every job goes as it did in vimlet. The high one doubles it, because vimlet was the easiest part to check: it has no screen, files or other programs, and Neovim could judge it. Neither number is a promise, and I update both after step 3b.
+Updated on 2026-12-23 with what phase 2 really took. Its libraries stand for 14,200 lines of Rust, and phases 3 to 11 have 197,000, almost 14 times as many. The low number assumes the same effort per line, and the high one doubles it, because the editor's parts depend on each other more than libraries do. Neither is a promise. The next update comes after step 3b.
 
-| Phases 2 to 11 | Based on | Time | Output tokens | Input tokens |
+| Phases 3 to 11 | Based on | Time | Output tokens | Input tokens |
 |---|---|---|---|---|
-| Codex: 623 porting jobs | Astra took 116 s and 9,300 output tokens per job, Ada 105 s and 6,700 | 20 to 40 h | 5.6 to 11 million | 1.0 to 1.9 billion |
-| Codex: signatures | 386 s for vimlet's 6,688 lines | 3 to 7 h | 0.6 to 1.2 million | 0.2 to 0.4 billion |
-| Codex: about 3,180 tests | 277 s for 45 tests and their host | 5 to 11 h | 1.7 to 3.4 million | 0.3 to 0.6 billion |
-| Claude: tasks, reviews, fixes, merges | 71 minutes, 125,000 output and 26 million input tokens for the pilot's 17 jobs | 43 to 87 h | 4.6 to 9.2 million | 1.0 to 1.9 billion |
+| Codex: signatures and code | 34 jobs for the libraries: 3.2 h, 0.67 million output and 159 million input tokens | 45 to 90 h | 9.4 to 19 million | 2.2 to 4.4 billion |
+| Codex: about 3,170 tests | 277 s for 45 tests and their host, in the pilot | 5 to 11 h | 1.7 to 3.4 million | 0.3 to 0.6 billion |
+| Claude: checks, tasks, reviews, merges | 2.2 h, 0.52 million output and 86 million input tokens for phase 2 | 31 to 61 h | 7.2 to 14 million | 1.2 to 2.4 billion |
 
-- **Codex** counts the time of each job. Up to six run at once, so it isn't what we wait for. About 95% of its input tokens came from the cache.
-- **Claude is the slow part.** Almost all of its input comes from the cache too. New recordings aren't in the table: the recorder for phases 1 and 3 took 0.2 million output tokens, and most later phases need new kinds of recordings.
+- **Compared with the forecast after the pilot,** Codex needs about 1.6 times as many tokens per line, because the libraries were harder than vimlet: several share memory with C, and `rope` is new. Claude needs less time than expected, but more tokens.
+- **Codex** counts the time of each job. Up to six run at once, so it isn't what we wait for. 97% of its input tokens came from the cache.
+- **Claude is the slow part.** Almost all of its input comes from the cache too. This time, new recordings are included.
 - **Your limits.** I can't see how much your two accounts allow per day or week, so I can't turn this into dates.
 
 ### 0. Groundwork
@@ -495,14 +495,30 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - A first parse takes at most 20% longer than in Rust red.
 - **Measured on 2026-12-23, all three limits met:**
   - `rope` takes 0.42 to 0.96 times as long as `ropey` in the 12 things that `tools/compare-rope` measures.
-  - A Lua round trip with a small record takes 0.63 µs, and 0.55 in Rust. Under load both take about 1.2.
+  - A Lua round trip with a small record takes 0.63 to 0.72 µs, and 0.55 to 1.05 in Rust.
   - A first parse needs as many processor instructions as in plain C and with the libraries that Cargo built (within 0.2%). Times varied too much with what else ran on this Mac.
 - **Differences so far:**
   - `cmark` takes twice as long as Rust: 1.25 against 0.63 ms for 55 KB of Markdown, and the time grows with the size only. Phase 8 checks whether that shows, because there red parses a file once per change instead of several times.
   - `red.search` has no index. In red's source it's about as fast as Rust with one, but misses the 20% in 7,800 files with 60 MB: a rare word takes two to three times as long, and a frequent one 11 to 13 instead of 2 to 3 ms. Question 3 in `QUESTIONS.md` is about that.
   - `red.search` can't look into folders whose names aren't valid UTF-8, because Blood's file system calls can't list them. It says so in its result. Rust red can.
   - `red.filetype` has the same limit when it looks for Hare sources (`.ha`) in the folders around a file.
+  - `clipboard` uses helper programs on Linux, such as `wl-copy`, where Rust red talks to the desktop itself. `trash` refuses to move something to another file system, where Rust can lose changes. An invalid search pattern gets another error message.
+  - `red.filetype` takes 7 to 8 µs for a known extension, and Rust 5. When it depends on the text, it's faster: 19 to 25 µs, and Rust 35 to 41.
 - **If we stop here,** each library is useful to other Blood programs.
+
+**Result (2026-12-23).** All 16 libraries and packages are finished, and nothing in them is unfinished code. They pass their recordings on macOS and Linux arm64. Linux x86-64 hasn't been checked.
+
+**The jobs.** 34 jobs for the libraries and 3 for the two small ideas:
+
+| | Astra | Ada |
+|---|---|---|
+| Signatures | None | 7 jobs, all right at the first try |
+| Code | 19 jobs | 11 jobs |
+| Failed attempts | 9 | 1 |
+| of those, my mistake in a check or a tool | 7 | 0 |
+
+- **The split stays as planned:** Astra by default, Ada for signatures and work where a mistake is expensive.
+- **Seven of the ten failed attempts were my mistakes,** in a check or in `codex-job`, not in the work.
 
 ### 3. First editor
 
