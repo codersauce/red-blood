@@ -1,0 +1,176 @@
+/// One thread looks after four programs. It waits for their pipes and for their end in a single call.
+namespace childprobe
+
+/// Older C libraries on Linux have no function for `pidfd_open`.
+shareable extern service Own {
+    fn syscall(number: i64, pid: i64, flags: i64) -> i64 = "syscall"
+}
+
+const PIDFD_OPEN: i64 = 434
+const EVFILT_PROC: i16 = -5
+const NOTE_EXIT: u32 = 2147483648
+const PAYLOAD: u64 = 8_000_000
+const CLOSED: i32 = -1
+
+struct Kid {
+    name: str
+    pid: i32
+    input: i32
+    output: i32
+    exit: i32
+    pending: Vec<u8>
+    sent: u64
+    got: u64
+    eof_ms: Option<u64>
+    exit_ms: Option<u64>
+    how: str
+}
+
+fn pipe() -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    let p = std.sys.PipePair { read: 0, write: 0 }
+    std.sys.ProcSys.pipe(mut p)?
+    std.sys.close_on_exec(p.read)?
+    std.sys.close_on_exec(p.write)?
+    p
+}
+
+fn nonblocking(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0)?
+    let _ = std.os.Libc.fcntl(fd, 4, flags | std.os.O_NONBLOCK)?
+}
+
+/// A descriptor that becomes readable when the program ends.
+fn exit_fd(pid: i32) -> i32 needs { std.os.KqueueSys, Own } fails { std.os.Errno } {
+    if std.os.linux() { return Own.syscall(PIDFD_OPEN, pid.to_i64(), 0).to_i32() }
+    let queue = std.os.KqueueSys.kqueue()?
+    let change = std.os.Kevent64 { ident: pid.to_u64(), filter: EVFILT_PROC, flags: std.os.EV_ADD | std.os.EV_ONESHOT, fflags: NOTE_EXIT, udata: 0 }
+    let none = std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }
+    std.os.KqueueSys.kevent64_one(queue, change, 1, mut none, 0, 0, .None)?
+    queue
+}
+
+/// Starts `script` in a process group of its own, with an environment that only has PATH.
+fn start(name: str, script: str, payload: u64) -> Kid needs { std.sys.ProcSys, std.os.Libc, std.os.KqueueSys, Own } fails { std.os.Errno } {
+    let to = pipe()?
+    let from = pipe()?
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, to.read, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, from.write, 1)
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0)
+    let pid = std.sys.SpawnPid { value: 0 }
+    std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", .Some(actions), .Some(attrs), ["sh", "-c", script.clone()], ["PATH=/usr/bin:/bin"])?
+    std.sys.close_raw(to.read)
+    std.sys.close_raw(from.write)
+    nonblocking(to.write)?
+    nonblocking(from.read)?
+    let pending: Vec<u8> = []
+    for i in 0..payload { pending.push((i % 251).to_u8()) }
+    Kid { name: name.clone(), pid: pid.value, input: to.write, output: from.read, exit: exit_fd(pid.value)?, pending, sent: 0, got: 0, eof_ms: .None, exit_ms: .None, how: "still running" }
+}
+
+fn watch(mut p: std.sys.Poller, k: Kid, i: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut p, k.input, std.sys.Token { raw: i * 4 }, std.sys.Interest.of(.Writable))?
+    std.sys.Poll.register(mut p, k.output, std.sys.Token { raw: i * 4 + 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut p, k.exit, std.sys.Token { raw: i * 4 + 2 }, std.sys.Interest.of(.Readable))?
+}
+
+fn drop_fd(mut p: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Poll.deregister(mut p, fd)?
+    std.sys.close_raw(fd)
+}
+
+/// Writes what fits into the pipe. An empty queue closes it, which tells the program that nothing more comes.
+/// So does an error: a pipe that nobody reads any more always counts as writable, and the loop would spin.
+fn feed(mut p: std.sys.Poller, mut k: Kid) needs { std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    while k.sent < k.pending.len() {
+        let n = std.os.Libc.write(k.input, k.pending[k.sent..k.pending.len()]) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { -1 }
+        }
+        if n == 0 { return }
+        if n < 0 { break }
+        k.sent += n.to_u64()
+    }
+    drop_fd(mut p, k.input)?
+    k.input = CLOSED
+}
+
+fn drain(mut p: std.sys.Poller, mut k: Kid, now: u64) needs { std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    let chunk = [0u8; 65536]
+    let n = std.os.Libc.read(k.output, mut chunk) catch { std.os.Errno { .. } => -1 }
+    if n > 0 { k.got += n.to_u64() }
+    if n == 0 {
+        drop_fd(mut p, k.output)?
+        k.output = CLOSED
+        k.eof_ms = .Some(now)
+    }
+}
+
+fn reap(mut p: std.sys.Poller, mut k: Kid, now: u64) needs { std.sys.Poll, std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let pid = std.sys.ProcSys.wait(k.pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => 0 }
+    if pid != k.pid { return }
+    k.how = match std.sys.wait_exit(status.value) { .Code { code } => "code $code", .Signal { number } => "signal $number", .Unknown => "unknown" }
+    k.exit_ms = .Some(now)
+    drop_fd(mut p, k.exit)?
+    k.exit = CLOSED
+}
+
+fn ms(t: Option<u64>) -> str { match t { .Some(v) => "$v ms", .None => "not yet" } }
+
+fn report(title: str, kids: [Kid], waits: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$title, after $waits waits\n")?
+    for k in kids {
+        std.sys.Stdio.write_out("  ${k.name}: wrote ${k.sent}, read ${k.got}, output closed ${ms(k.eof_ms)}, ended ${ms(k.exit_ms)} (${k.how})\n")?
+    }
+}
+
+/// Handles events until `until` milliseconds after `began`, and says how often it had to wait.
+fn turn(mut p: std.sys.Poller, mut kids: Vec<Kid>, began: u64, until: u64) -> u64 needs { std.sys.Poll, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let waits = 0u64
+    loop {
+        let now = (std.sys.Clock.now() - began) / 1_000_000
+        if now >= until { return waits }
+        std.sys.Poll.wait(mut p, mut events, .Some((until - now) * 1_000_000))?
+        waits += 1
+        let at = (std.sys.Clock.now() - began) / 1_000_000
+        for e in events {
+            let i = e.token.raw / 4
+            match e.token.raw % 4 {
+                0 => if kids[i].input != CLOSED { feed(mut p, mut kids[i])? },
+                1 => if kids[i].output != CLOSED { drain(mut p, mut kids[i], at)? },
+                _ => if kids[i].exit != CLOSED { reap(mut p, mut kids[i], at)? },
+            }
+        }
+    }
+}
+
+fn run() needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, Own } fails { std.sys.IoError, std.os.Errno } {
+    let p = std.sys.Poll.open()?
+    let kids: Vec<Kid> = [
+        start("echoes 8 MB", "exec cat", PAYLOAD)?,
+        start("never reads", "exec sleep 60", PAYLOAD)?,
+        start("leaves a program behind", "sleep 60 & exit 3", 0)?,
+        start("has a program of its own", "sleep 60 & wait", 0)?,
+    ]
+    for i in 0..kids.len() { watch(mut p, kids[i], i)? }
+    let began = std.sys.Clock.now()
+    let busy = turn(mut p, mut kids, began, 1000)?
+    report("After one second", kids, busy)?
+    let idle = turn(mut p, mut kids, began, 3000)?
+    std.sys.Stdio.write_out("Two idle seconds took $idle waits\n")?
+    for k in kids { let _ = std.sys.ProcSys.kill(-k.pid, std.sys.SIGKILL) }
+    let last = turn(mut p, mut kids, began, 3500)?
+    report("After stopping every group", kids, last)?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
+    provide { std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, Own } {
+        std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN)
+        run()?
+    }
+}
