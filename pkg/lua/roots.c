@@ -68,8 +68,20 @@ void red_drop(lua_State *L, int i) {
     s->available = i;
 }
 
+// Keep the registry slot occupied so later resumes need no allocation.
+void red_unanchor_thread(lua_State *L) {
+    State *s = red_owner(L);
+    lua_pushboolean(L, 0);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &s->running);
+    s->running = NULL;
+}
+
 int red_rollback(lua_State *L) {
     State *s = red_owner(L);
+    if (s->running) {
+        lua_closethread(s->running, L);
+        red_unanchor_thread(L);
+    }
     while (s->unpublished) {
         int i = s->unpublished;
         s->unpublished = s->roots[i].next;

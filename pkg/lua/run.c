@@ -1,17 +1,31 @@
 // Execution and diagnostics for red/src/plugin/lua/mod.rs and command.rs.
-// All entry points run on the protected stack. Only lua_resume runs on a child.
+// Stage arguments and results on the protected main stack.
 #include "internal.h"
 
 static void text(lua_State *L, Buffer *b, const char *s) {
     red_put(L, b, s, strlen(s));
 }
 
-static bool callback_error(lua_State *L, int index) {
-    if (!lua_getmetatable(L, index)) return false;
-    lua_rawgetp(L, LUA_REGISTRYINDEX, &red_callback_key);
-    bool matched = lua_rawequal(L, -1, -2);
-    lua_pop(L, 2);
-    return matched;
+// mlua merges nested callback traces at their common outer frames and
+// marks the first frame of the outermost callback with '>'.
+static void callback_trace(lua_State *L, Buffer *b, int index, const char *trace, size_t n) {
+    if (lua_getiuservalue(L, index, 2) == LUA_TSTRING) {
+        size_t length;
+        const char *inner = lua_tolstring(L, -1, &length);
+        size_t header = sizeof("stack traceback:\n\t") - 1;
+        if (n > header && length >= n &&
+            !memcmp(inner + length - (n - header), trace + header, n - header)) {
+            red_put(L, b, inner, length - (n - header));
+            red_byte(L, b, '>');
+            trace += header;
+            n -= header;
+        } else {
+            red_put(L, b, inner, length);
+            red_byte(L, b, '\n');
+        }
+    }
+    red_put(L, b, trace, n);
+    red_byte(L, b, '\n');
 }
 
 static void diagnostic(lua_State *L, lua_State *thread, int index) {
@@ -21,7 +35,7 @@ static void diagnostic(lua_State *L, lua_State *thread, int index) {
         text(L, b, "runtime error: Lua instruction budget exhausted");
         return;
     }
-    bool callback = callback_error(L, index);
+    bool callback = red_callback_error(L, index);
     if (!callback) text(L, b, "runtime error: ");
     size_t n;
     const char *message = luaL_tolstring(L, index, &n);
@@ -34,8 +48,10 @@ static void diagnostic(lua_State *L, lua_State *thread, int index) {
         const char *last = strrchr(trace, '\n');
         if (last) n = last - trace;
     }
-    red_put(L, b, trace, n);
-    if (callback) red_byte(L, b, '\n');
+    if (callback)
+        callback_trace(L, b, index, trace, n);
+    else
+        red_put(L, b, trace, n);
 }
 
 int red_format_error(lua_State *L) {
@@ -93,20 +109,34 @@ static void results(lua_State *L, Buffer *b, int n) {
         red_raw_value(L, b, first + i);
 }
 
+static void thread_reply(lua_State *L, Run *r, lua_State *thread, int status, int returned);
+
 static void run_thread(lua_State *L, Run *r) {
     bool start = r->operation == RED_START;
     lua_State *thread = start ? lua_newthread(L) : lua_tothread(L, 2);
-    if (start)
-        lua_insert(L, 2);
-    else
-        red_drop(L, red_slot(r->state, r->target));
-    int n = arguments(L, &r->input);
+    State *s = r->state;
+    if (start) lua_insert(L, 2);
+    // Keep the coroutine reachable across a longjmp in argument or reply
+    // conversion. Rollback closes its outstanding module guards.
+    if (s->has_require) {
+        lua_pushvalue(L, 2);
+        lua_rawsetp(L, LUA_REGISTRYINDEX, &s->running);
+        s->running = thread;
+    }
+    if (!start) red_drop(L, red_slot(s, r->target));
+    int n = start || r->operation == RED_RESUME ? arguments(L, &r->input) : red_module_reply(L, r);
     if (!lua_checkstack(thread, n + start)) red_stop(L, RED_MEMORY);
     lua_xmove(L, thread, n + start);
 
     // The thread stays anchored at slot 2 through conversion and traceback.
     int returned;
+    s->requested = false;
     int status = lua_resume(thread, L, n, &returned);
+    thread_reply(L, r, thread, status, returned);
+    if (s->running && r->status == RED_OK) red_unanchor_thread(L);
+}
+
+static void thread_reply(lua_State *L, Run *r, lua_State *thread, int status, int returned) {
     if (status == LUA_ERRMEM) red_stop(L, RED_MEMORY);
     if (status != LUA_OK && status != LUA_YIELD) {
         lua_xmove(thread, L, 1);
@@ -119,6 +149,14 @@ static void run_thread(lua_State *L, Run *r) {
     if (!lua_checkstack(L, returned + LUA_MINSTACK)) red_stop(L, RED_MEMORY);
     lua_xmove(thread, L, returned);
     Buffer *b = &r->state->output;
+    if (status == LUA_YIELD && r->state->requested) {
+        size_t n;
+        const char *name = lua_tolstring(L, -1, &n);
+        red_word(L, b, red_root(L, 2, MODULE_REQUEST));
+        red_word(L, b, UINT64_MAX);
+        red_blob(L, b, name, n);
+        return;
+    }
     red_word(L, b, status == LUA_YIELD ? red_root(L, 2, SUSPENDED) : 0);
     results(L, b, returned);
 }
@@ -182,6 +220,10 @@ static void table_operation(lua_State *L, Run *r) {
         case RED_SET:
         case RED_GET:
             return field(L, r);
+        case RED_INSTALL_REQUIRE:
+            red_push_root(L, red_number(L, &r->input), RED_TABLE);
+            red_end(L, &r->input);
+            return red_install_require(L);
         case RED_INSTALL_DATA: {
             int runtime = flag(L, &r->input);
             red_end(L, &r->input);
@@ -244,9 +286,11 @@ int red_dispatch(lua_State *L) {
         case RED_RETAIN: {
             red_end(L, &r->input);
             int kind = red_push_root(L, r->target, 0);
-            if (r->operation == RED_RELEASE)
+            if (r->operation == RED_RELEASE) {
+                if (kind >= SUSPENDED && r->state->has_require)
+                    lua_closethread(lua_tothread(L, 2), L);
                 red_drop(L, red_slot(r->state, r->target));
-            else if (kind != SUSPENDED)
+            } else if (kind < SUSPENDED)
                 red_word(L, b, red_root(L, 2, kind));
             else
                 red_stop(L, RED_INVALID);
@@ -261,6 +305,11 @@ int red_dispatch(lua_State *L) {
             red_push_root(L, r->target, RED_FUNCTION);
             lua_call(L, arguments(L, &r->input), LUA_MULTRET);
             results(L, b, lua_gettop(L) - 1);
+            break;
+        case RED_RESUME_MODULE:
+        case RED_MODULE_ERROR:
+            red_push_root(L, r->target, MODULE_REQUEST);
+            run_thread(L, r);
             break;
         case RED_START:
         case RED_RESUME:

@@ -122,7 +122,7 @@ static int execute(Run *run) {
         if (status != RED_ERROR) s->output.length = 0;
     }
     lua_settop(L, 0);
-    if (status != RED_OK && s->unpublished) {
+    if (status != RED_OK && (s->unpublished || s->running)) {
         lua_pushcfunction(L, red_rollback);
         if (lua_pcall(L, 0, 0, 0) != LUA_OK) abort();
     }

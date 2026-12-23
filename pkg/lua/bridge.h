@@ -15,7 +15,7 @@
 
 // All potentially throwing Lua work, including setup, ref/unref, conversions,
 // argument pushes and traceback construction, belongs in a C trampoline under
-// lua_pcall on the *same* Lua stack, or inside lua_resume. Outside protection,
+// lua_pcall on the *same* Lua stack, or inside lua_resume or lua_closethread. Outside protection,
 // check stack space and push only a zero-upvalue C function and light userdata
 // to enter the trampoline. Stage coroutine arguments on the protected main
 // stack and use lua_checkstack + lua_xmove. Move results back before inspecting
@@ -60,7 +60,8 @@ enum red_lua_tag {
 
 // Each line gives target, remaining input -> output. Unused target is zero.
 // "root" is a u64 token, "values" a list of tagged raw values. A turn is
-// suspension root (zero when finished) followed by values. Errors use status.
+// suspension root (zero when finished) followed by values. A count of
+// UINT64_MAX instead signals a module request followed by the name text.
 enum red_lua_operation {
     RED_MEMORY_USED,       // 0 -> u64 bytes
     RED_RELEASE,           // root -> empty
@@ -81,7 +82,10 @@ enum red_lua_operation {
     RED_TO_LUA,            // 0, data -> value
     RED_FROM_LUA,          // 0, value -> data
     RED_INSTALL_DATA,      // red, runtime-errors flag -> empty
-    RED_ENVIRONMENT        // 0 -> sandbox root
+    RED_ENVIRONMENT,       // 0 -> sandbox root
+    RED_INSTALL_REQUIRE,   // environment, red table root -> gate table root
+    RED_RESUME_MODULE,     // module request, source text + chunk name -> turn
+    RED_MODULE_ERROR       // module request, complete error text -> turn
 };
 
 // Caller owns the resulting state until close. Zero means creation failed
@@ -98,7 +102,7 @@ void red_lua_close(uint64_t id);
 // Borrow all buffers only for this call. Execute once. Return status and
 // complete length, writing to output if it fits. Otherwise the state retains
 // the entire reply until copy_reply or close. Block other runs until copied.
-// Input roots stay live except RELEASE and a valid RESUME target (consumed on
+// Input roots stay live except RELEASE and a matching suspension (consumed on
 // failure too). Output roots belong to caller upon delivery, until release or
 // close. No partial list of roots may escape a failed operation.
 int32_t red_lua_run(uint64_t id, uint32_t operation, uint64_t target,
