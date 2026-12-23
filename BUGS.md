@@ -52,6 +52,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed in vimlet. It only matters for files with a `\r` in the middle of a line.
 - **The port** keeps it. Found by Astra in the job `vimlet-resolver`.
 
+### vimlet 0.2.1: `cc` fails on a line that starts with a lone carriage return
+
+- **Where:** `cc!<Esc>` on the text `\ra\n\r`, with the cursor on the first line. The engine answers `StaleResult`, meaning that the text changed behind its back.
+- **Status:** confirmed with vimlet's `trace` example. Such lines are very rare. The port does the same.
+
+### red 0.17.0: a color with accents or symbols in a theme file ends the editor
+
+- **Where:** `parse_rgb` in `src/color.rs:117`. It cuts the text after "#" at fixed places, and `#1éé1` or `#€€` have a letter there that takes several bytes.
+- **Status:** confirmed by calling the function. A typing mistake like that in a theme of your own is unlikely.
+- **The port** has to decide: it can report the same "invalid digit" error as for other wrong colors.
+
 ### vimlet 0.2.1: `d2i(` does nothing when two pairs touch
 
 - **Where:** `delimited_object` in vimlet's `src/motion/objects.rs:109`. To find the outer pair it goes on searching from the character before the inner one. If that's a `)`, it skips it, as it does when the cursor is on a `)`, and finds the wrong `(`.
