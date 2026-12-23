@@ -11,4 +11,4 @@ Packages such as `regex` and `toml` should work here without a network and witho
 3. In `red/config`, which depends on `toml`, add a test that parses `answer = 42` and reads the number.
 4. Run both with `blood test`, then `blood check` in the project's root.
 
-Reply with the exact commands and output. If one fails, say so and stop there. Your changes get thrown away.
+Reply with the exact output of step 1 and step 4. If a test or `blood check` fails because of the packages, report that and stop. Mistakes in your tests are yours to fix. Your changes get thrown away.
