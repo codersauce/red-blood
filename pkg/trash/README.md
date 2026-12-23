@@ -50,11 +50,19 @@ item and all later items in the trash. Show the error with `"$error"`.
 
 The info file reserves the trash name exclusively and is written and
 synced before the move. The package locks it while moving and checks
-its identity on restore. The kernel enforces no replacement through
-`renameat2(RENAME_NOREPLACE)` on Linux or `renamex_np(RENAME_EXCL)` on
-macOS. Cross-device moves and unsupported exclusive renames fail with
-the source in place. Copying and then removing a live tree can discard
-concurrent changes.
+its identity on restore. Moves first try `renameat2(RENAME_NOREPLACE)`
+on Linux or `renamex_np(RENAME_EXCL)` on macOS.
+
+On file systems without exclusive rename, the package creates a hard
+link before removing the source name. A symbolic link moves as a link,
+even if its target is missing. For directories, the package reserves
+the destination with an empty directory. The rename fails if another
+writer has put anything inside it. Both methods refuse existing names
+and attempt to undo the reservation if the move fails.
+
+Cross-device moves still fail, as do moves of non-directories when
+neither exclusive rename nor hard links are available. Copying and
+then removing a live tree can discard concurrent changes.
 
 Ported from [trash 5.2.6](../../third_party/trash/) by Artúr Barnabás
 Kovács. See the [MIT license](LICENSE).
