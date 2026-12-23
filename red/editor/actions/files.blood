@@ -9,6 +9,168 @@ priv fn execute_files_action(
     services: Services,
     mut step: ActionStep
 ) -> ActionOutcome needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:20042 execute_action_inner_body")
-    execute_files_action(mut editor, action, services, mut step)?
+    let index = active_index(editor.documents)
+    let count = buffer_count(editor.documents)
+    match action {
+        .MoveToFilePos(file, x, y) => {
+            if !(current_buffer(editor.documents).file is .Some(path) && path == file) {
+                let open = red.config.Action.Files(.OpenFile(file.clone()))
+                let _ = execute_with_tracking(mut editor, open, services, false)?
+            }
+            let _ = execute_with_tracking(mut editor, .Motions(.MoveTo(x, y)), services, false)?
+        },
+        .OpenLocation(location, target) =>
+            return open_file_location(mut editor, location, target, services, mut step)?,
+        .NextBuffer => {
+            let next = if index < count - 1 { index + 1 } else { 0 }
+            set_current_buffer(mut editor, next, mut step)
+        },
+        .PreviousBuffer => {
+            let previous = if index > 0 { index - 1 } else { count - 1 }
+            set_current_buffer(mut editor, previous, mut step)
+        },
+        .AlternateBuffer => {
+            if alternate_index(editor.documents) is .Some(other) {
+                set_current_buffer(mut editor, other, mut step)
+            }
+        },
+        .ListBuffers | .NewBuffer | .OpenBufferById(_) | .OpenBuffer(_) | .SetBufferName(_) => {
+            if action is .ListBuffers { step.add_to_history = false }
+            return execute_buffer_action(mut editor, .Files(action.clone()), services, mut step)?
+        },
+        .DeleteBuffer(force) => delete_current_buffer(mut editor, force, services, mut step)?,
+        .OpenFile(path) => return open_file_action(mut editor, path, services, mut step),
+        .ReloadFile(force) => return reload_file_action(mut editor, force, services, mut step),
+        .OpenExternalUrl(_) | .Save | .ForceSave | .SaveAll | .ForceSaveAll
+            | .SaveAs(_) | .ForceSaveAs(_) | .CompareFileOnDisk =>
+            return unported_action(mut editor.notifications, mut step, .Files(action.clone())),
+    }
+    .Continue
+}
+
+priv fn open_file_action(
+    mut editor: Editor,
+    path: str,
+    services: Services,
+    mut step: ActionStep
+) -> ActionOutcome needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } {
+    let (index, _, _) = load_or_reuse_path_buffer(mut editor.documents, services.buffer_ids, path) catch {
+        error => {
+            set_legacy_message(mut editor.notifications, move .Some(error.message.clone()), services.now.monotonic)
+            return .Return(false)
+        },
+    }
+    set_current_buffer(mut editor, index, mut step)
+    step.damage = .Everything
+    .Continue
+}
+
+priv fn open_file_location(
+    mut editor: Editor,
+    location: red.config.PluginLocation,
+    target: red.config.OpenLocationTarget,
+    services: Services,
+    mut step: ActionStep
+) -> ActionOutcome needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    let now = services.now.monotonic
+    let (index, added, _) = load_or_reuse_path_buffer(
+        mut editor.documents, services.buffer_ids, location.path
+    ) catch {
+        error => {
+            set_legacy_message(mut editor.notifications, move .Some(error.message.clone()), now)
+            return .Return(false)
+        },
+    }
+
+    if target == .Current {
+        set_current_buffer(mut editor, index, mut step)
+    } else if !split_file_location(mut editor, index, target, services) {
+        if added { let _ = pop_buffer(mut editor.documents, mut editor.syntax) }
+        let message = "Unable to open location in requested target"
+        set_legacy_message(mut editor.notifications, move .Some(message), now)
+        return .Return(false)
+    }
+    step.damage = .Everything
+
+    let source = current_buffer(editor.documents)
+    let line = std.num.min(location.line, source.last_navigable_line())
+    let column = if source.line_text(line) is .Some(text) {
+        file_location_column(text.as_str(), location)
+    } else { 0u64 }
+    let _ = execute_with_tracking(mut editor, .Motions(.MoveTo(column, line + 1)), services, false)?
+    .Continue
+}
+
+priv fn split_file_location(
+    mut editor: Editor,
+    index: u64,
+    target: red.config.OpenLocationTarget,
+    services: Services
+) -> bool needs { std.sys.Fs, red.filetype.Callback } {
+    let id = editor.documents.buffers[index].id()
+    let logger = red.system.logger.Logger.disabled()
+    defer logger.close()
+    provide { std.sys.Clock.Fixed } {
+        update_window_layout(
+            mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen
+        ) { windows =>
+            if target == .Horizontal {
+                windows.split_horizontal(services.window_ids, id, logger)
+            } else {
+                windows.split_vertical(services.window_ids, id, logger)
+            }
+        }
+    }
+}
+
+priv fn file_location_column(line: str, location: red.config.PluginLocation) -> u64 {
+    if location.column_encoding == .Utf8Byte {
+        return red.text.unicode_utils.byte_to_grapheme(line, location.column)
+    }
+    // An offset between surrogate halves belongs to the preceding boundary.
+    let units: u64 = 0
+    let chars: u64 = 0
+    for c in line.chars() {
+        units += if c > 0xffff { 2 } else { 1 }
+        if units > location.column { break }
+        chars += 1
+    }
+    red.text.unicode_utils.char_to_grapheme(line, chars)
+}
+
+priv fn reload_file_action(
+    mut editor: Editor,
+    force: bool,
+    services: Services,
+    mut step: ActionStep
+) -> ActionOutcome needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } {
+    let now = services.now.monotonic
+    step.damage = .Everything
+    if current_buffer(editor.documents).directory.is_some() {
+        let index = active_index(editor.documents)
+        editor.documents.buffers[index].refresh_directory() catch {
+            error => {
+                let message = "Cannot refresh directory: ${error.message}"
+                set_legacy_message(mut editor.notifications, move .Some(message), now)
+            },
+        }
+        let _ = check_bounds(
+            editor.documents, editor.settings, editor.input.mode, mut editor.syntax,
+            mut editor.layout, editor.selection, mut editor.screen
+        )
+        return .Return(false)
+    }
+    if current_buffer(editor.documents).is_dirty() && !force {
+        let message = "E37: No write since last change (add ! to override)"
+        set_legacy_message(mut editor.notifications, move .Some(message), now)
+        return .Return(false)
+    }
+    let _ = current_buffer(editor.documents).read_backing_file() catch {
+        error => {
+            set_legacy_message(mut editor.notifications, move .Some(error.message.clone()), now)
+            return .Return(false)
+        },
+    }
+    // Replacing file text needs the editor's undo transaction boundary in 3c.
+    unported_action(mut editor.notifications, mut step, .Files(.ReloadFile(force)))
 }
