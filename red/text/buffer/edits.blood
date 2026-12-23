@@ -6,7 +6,7 @@ namespace red.text.buffer
 // Enough for several bursts of typing. Bound metadata even for empty edits.
 pub const MAX_RECENT_CHANGES: u64 = 256
 // Bound retained UTF-8 per buffer, including metadata and both images.
-// A large paste or reload must break continuity before allocating a second copy.
+// Only an active hold can retain a larger paste or reload.
 pub const MAX_RECENT_BYTES: u64 = 256 * 1024
 
 /// An exact rope boundary, even between CR and LF during history replay.
@@ -69,11 +69,41 @@ priv struct ChangeLog {
     priv oldest_revision: u64
 }
 
+/// A live reader keeps its suffix until it returns this handle to the buffer.
+/// Slots stay put across counter wrap and overlapping holds.
+pub linear struct ChangeHold {
+    priv buffer_id: BufferId
+    priv first: u64
+}
+
 /// Read-only iterator over replacements in application order.
 @derive(Copy)
 pub struct Edits {
     priv changes: [Change]
     priv next: u64
+}
+
+/// Keep all subsequent changes until the last reader finishes.
+pub fn Buffer.hold_changes(mut buffer: Buffer) -> ChangeHold {
+    buffer.change_holders += 1
+    ChangeHold { buffer_id: buffer.id, first: buffer.changes.entries.len() }
+}
+
+/// The hold's slot is stable even when a restored revision wraps to zero.
+pub fn Buffer.held_changes(buffer: Buffer, hold: ChangeHold) -> [Change] from { buffer } {
+    assert buffer.id == hold.buffer_id
+    buffer.changes.entries.view_of()[hold.first..]
+}
+
+/// Restore both limits and free any oversized backing allocation.
+pub fn Buffer.release_changes(mut buffer: Buffer, move hold: ChangeHold) {
+    let ChangeHold { buffer_id, .. } = move hold
+    assert buffer.id == buffer_id
+    buffer.change_holders -= 1
+    if buffer.change_holders != 0 { return }
+
+    let wrapped = std.mem.take(mut buffer.changes_wrapped)
+    trim_changes(mut buffer.changes, wrapped)
 }
 
 /// Improvement 1. Borrow all edits after revision, including undo and reload.
@@ -158,7 +188,7 @@ priv fn apply_buffer_edit(
 ) -> red.text.undo.AppliedTextEdit {
     let start = edit_point(buffer.content, start_char)
     let old_end = if start_char == end_char { start } else { edit_point(buffer.content, end_char) }
-    let retain = old_end.byte - start.byte + text.len() <= MAX_RECENT_BYTES
+    let retain = retain_change(buffer, old_end.byte - start.byte + text.len())
     let removed = if !retain || start_char == end_char { "" }
         else if preimage is .Some(image) && text_in_char_range_matches(buffer, start_char, end_char, image) {
             image.to_owned()
@@ -176,7 +206,7 @@ priv fn apply_buffer_edit(
     }
     let new_char_len = buffer.char_len() - (old_len - (end_char - start_char))
     mark_changed(mut buffer)
-    if retain && buffer.revision != 0 {
+    if retain && (buffer.revision != 0 || buffer.change_holders != 0) {
         let edit = RecentEdit {
             revision: buffer.revision, source, start, old_end,
             new_end: edit_point(buffer.content, start_char + new_char_len),
@@ -189,36 +219,57 @@ priv fn apply_buffer_edit(
     red.text.undo.AppliedTextEdit { start_char, end_char, new_char_len }
 }
 
+priv fn retain_change(buffer: Buffer, bytes: u64) -> bool {
+    bytes <= MAX_RECENT_BYTES || buffer.change_holders != 0
+}
+
 /// Improvement 1. Append one change and evict until both limits hold.
 /// None means an oversized change. Advance the position and discard the
 /// entire prefix. Restart continuity on revision or position wraparound.
 priv fn record_buffer_change(mut buffer: Buffer, move change: Option<Change>) {
     let position = buffer.changes.position.wrapping_add(1)
-    if position == 0 || change.is_none() {
+    let held = buffer.change_holders != 0
+    if change.is_none() || (position == 0 && !held) {
+        assert !held
         buffer.changes = ChangeLog { position, oldest_revision: buffer.revision, ..ChangeLog.default() }
         return
     }
     let .Some(entry) = move change else { return }
+    let wrapped = position == 0 || (buffer.revision == 0 && entry is .Replace(_))
     buffer.changes.position = position
     buffer.changes.bytes += change_bytes(entry)
     buffer.changes.entries.push(move entry)
-    trim_changes(mut buffer.changes)
+
+    if !held {
+        trim_changes(mut buffer.changes, false)
+    } else if wrapped {
+        // Ordinary readers restart at wrap. Held readers still need the prefix.
+        buffer.changes.first = buffer.changes.entries.len()
+        buffer.changes.oldest_revision = buffer.revision
+        buffer.changes.bytes = 0
+        buffer.changes_wrapped = true
+    }
 }
 
-priv fn trim_changes(mut log: ChangeLog) {
+priv fn trim_changes(mut log: ChangeLog, wrapped: bool) {
     while log.entries.len() - log.first > MAX_RECENT_CHANGES || log.bytes > MAX_RECENT_BYTES {
         let oldest = std.mem.replace(mut log.entries[log.first], move .Cancel)
         log.bytes -= change_bytes(oldest)
         if oldest is .Replace(edit) { log.oldest_revision = edit.revision }
         log.first += 1
     }
-    if log.first >= MAX_RECENT_CHANGES {
-        let count = log.entries.len() - log.first
-        for i in 0..count {
-            let live = std.mem.replace(mut log.entries[log.first + i], move .Cancel)
-            log.entries[i] = move live
+
+    // The bounded log has room for one dead prefix and one live suffix.
+    // A long batch can outgrow that allocation. Keep only its live slots.
+    if log.entries.len() > MAX_RECENT_CHANGES * 2 {
+        let live: Vec<Change> = Vec.with_capacity(log.entries.len() - log.first)
+        for i in log.first..log.entries.len() {
+            live.push(std.mem.replace(mut log.entries[i], move .Cancel))
         }
-        log.entries.truncate(count)
+        log.entries = move live
+        log.first = 0
+    } else if wrapped || log.first >= MAX_RECENT_CHANGES {
+        log.entries.drop_front(log.first)
         log.first = 0
     }
 }
