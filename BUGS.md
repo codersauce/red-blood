@@ -28,6 +28,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: `dd` can delete two lines at a form feed
+
+- **Where:** red's text buffer uses `ropey` with its default features (`Cargo.toml:122`), which also end a line at VT, FF, NEL, U+2028, U+2029 and a lone `\r`. vimlet's `line_end` (`src/text.rs:101`) only ends one at `\n`.
+- **What happens:** red shows `one\ftwo` as two lines. `dd` on either of them deletes both, and so does `:2` followed by `dd`. `$` stops on the form feed, so `x` there joins the two lines, and `D` does nothing. Line numbers after it are higher than in Neovim.
+- **Shortest test:** the text `one\ftwo\nthree\nfour\n` and the keys `j`, `dd`. red leaves `three\nfour\n`, Neovim `one\ftwo\nfour\n`.
+- **Status:** confirmed in red 0.17.0 for all six characters, compared with Neovim 0.12.1. `u` brings the text back.
+- **The port** fixes it: only a line feed ends a line.
+
 ### vimlet 0.2.1: `$` and `D` stop before a carriage return that ends the file
 
 - **Where:** `line_end` in vimlet's `src/text.rs:101`. It drops a `\r` before the end of the text, although only a `\r\n` ends a line.
@@ -202,7 +210,9 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed by the recorded folds in `pkg/cmark/fixtures/tables.json`. Found by Astra in the job `cmark-scan-words`.
 - **The port** keeps it.
 
-## Blood 0.0.19
+## Blood
+
+Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of #917 and of the tuple bug were checked again in 0.0.20.
 
 ### A call can change its own earlier argument (issue #917)
 
