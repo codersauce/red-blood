@@ -1,0 +1,191 @@
+// Frame reuse, changes and clipping from src/ui/render_buffer.rs.
+namespace red.ui
+
+// Bound the capacity probe even on a VM where reserve is a no-op.
+// The test cells are short graphemes with 32 extra bytes reserved.
+priv const CELL_RESERVE_LIMIT: u64 = 256
+
+test "resetting a frame reuses cell storage and clears wide text" {
+    let buffer = RenderBuffer.new(8, 2, red.theme.Style.default())
+    buffer.set_text(0, 0, "👩‍💻界", red.theme.Style.default())
+    let capacity = reserve_cell_text(mut buffer.cells[0])
+    let style = red.theme.Style { bold: true, ..red.theme.Style.default() }
+
+    // Blood does not expose the Vec address. A reset within capacity must reuse storage.
+    let allocations = std.perf.heap_allocs()
+    buffer.reset(4, 3, style)
+    assert std.perf.heap_allocs() == allocations
+    assert (buffer.width, buffer.height, buffer.cells.len()) == (4, 3, 12)
+    for cell in buffer.cells {
+        assert cell.text == " " && cell.style == style
+    }
+    assert cell_text_capacity(mut buffer.cells[0].text) == capacity
+    buffer.reset(0, 0, red.theme.Style.default())
+    assert buffer.cells.is_empty()
+    buffer.reset(2, 2, red.theme.Style.default())
+    assert buffer.cells.len() == 4
+}
+
+test "applying changes reuses cell text capacity" {
+    let style = red.theme.Style.default()
+    let previous = RenderBuffer.new(1, 1, style)
+    let capacity = reserve_cell_text(mut previous.cells[0])
+    let next = RenderBuffer.new(1, 1, style)
+    next.set_text(0, 0, "x", style)
+    let changes = next.diff(previous)
+    previous.apply_changes(next, changes)
+    assert previous.cells[0] == next.cells[0]
+    assert cell_text_capacity(mut previous.cells[0].text) == capacity
+}
+
+test "diff reports only cells from changed rows" {
+    let style = red.theme.Style.default()
+    let previous = RenderBuffer.new(4, 3, style)
+    let next = RenderBuffer.new(4, 3, style)
+    next.set_text(2, 1, "x", style)
+    let changes = next.diff(previous)
+    assert changes.len() == 1
+    assert changes[0] == Change { x: 2, y: 1 }
+    assert changes[0].cell(next).text == "x"
+}
+
+test "diff restores wide glyph after overlay covers its continuation" {
+    let style = red.theme.Style.default()
+    for glyph in ["界", "🙂", "👩‍💻"] {
+        let restored = RenderBuffer.new(5, 1, style)
+        restored.set_text(1, 0, glyph, style)
+        let overlay = restored.clone()
+        overlay.set_text(2, 0, "╭", style)
+        let snapshots = overlay.snapshot_rows([0])
+
+        for changes in [
+            restored.diff(overlay),
+            restored.diff_row_snapshots(snapshots),
+            restored.diff_rows(overlay, [0]),
+        ] {
+            assert changes.len() == 2
+            assert changes[0] == Change { x: 1, y: 0 }
+            assert changes[0].cell(restored).text == glyph
+            assert changes[1] == Change { x: 2, y: 0 }
+            assert changes[1].cell(restored).text == " "
+        }
+    }
+}
+
+test "diff detects combining graphemes styles and single byte text changes" {
+    let previous = RenderBuffer.new(3, 1, red.theme.Style.default())
+    previous.set_text(0, 0, "é", red.theme.Style.default())
+    let next = previous.clone()
+    next.cells[0].text = "è"
+    next.cells[1].style.bold = true
+    next.cells[2].text = "x"
+
+    let changes = next.diff(previous)
+    assert changes.len() == 3
+    assert changes[0].cell(next).text == "è"
+    assert changes[1].cell(next).style.bold
+    assert changes[2].cell(next).text == "x"
+}
+
+test "diff reports new cells when dimensions grow" {
+    let previous = RenderBuffer.new(1, 1, red.theme.Style.default())
+    let next = RenderBuffer.new(2, 1, red.theme.Style.default())
+    let changes = next.diff(previous)
+    assert changes.len() == 1
+    assert changes[0] == Change { x: 1, y: 0 }
+}
+
+test "printable ascii writes clip at the edge and reuse cell storage" {
+    let buffer = RenderBuffer.new(5, 1, red.theme.Style.default())
+    let capacity = reserve_cell_text(mut buffer.cells[3])
+    let style = red.theme.Style { bold: true, ..red.theme.Style.default() }
+    buffer.set_text(2, 0, "hello", style)
+
+    assert screen_text(buffer.cells) == "  hel"
+    for cell in buffer.cells[2..] { assert cell.style == style }
+    assert cell_text_capacity(mut buffer.cells[3].text) == capacity
+}
+
+test "text writes skip controls and direct character writes are safe" {
+    let style = red.theme.Style.default()
+    let buffer = RenderBuffer.new(12, 1, style)
+    buffer.set_text(0, 0, "a\x1b[31mb${std.text.from_scalar(0x9b)}c", style)
+    buffer.set_char(9, 0, std.text.Char(7), style, red.theme.Theme.default())
+
+    let text = ""
+    for cell in buffer.cells {
+        text.push(cell.text)
+        for c in cell.text.chars() { assert c >= 0x20 && (c < 0x7f || c > 0x9f) }
+    }
+    assert text == "a[31mbc  �  "
+}
+
+test "ascii space fills clip at the edge and preserve other cells" {
+    let buffer = RenderBuffer.new(5, 1, red.theme.Style.default())
+    buffer.set_text(0, 0, "hello", red.theme.Style.default())
+    let capacity = reserve_cell_text(mut buffer.cells[3])
+    let style = red.theme.Style { italic: true, ..red.theme.Style.default() }
+
+    buffer.fill_ascii_spaces(3, 0, std.u64.MAX, style)
+    buffer.fill_ascii_spaces(8, 0, 2, style)
+    buffer.fill_ascii_spaces(0, 2, 2, style)
+
+    assert screen_text(buffer.cells) == "hel  "
+    for cell in buffer.cells[3..] { assert cell.style == style }
+    for cell in buffer.cells[..3] { assert cell.style == red.theme.Style.default() }
+    assert cell_text_capacity(mut buffer.cells[3].text) == capacity
+}
+
+test "fill rect clips blends rgba once and reuses cell text capacity" {
+    let theme = red.theme.Theme.default()
+    theme.style.bg = .Some(.Rgb { r: 20, g: 30, b: 40 })
+    let background = red.theme.Color.Rgba { r: 220, g: 120, b: 20, a: 128 }
+    let style = red.theme.Style {
+        fg: .Some(.Rgb { r: 1, g: 2, b: 3 }),
+        bg: .Some(background),
+        bold: true,
+        italic: true,
+        underline: false,
+    }
+    let buffer = RenderBuffer.new(4, 3, red.theme.Style.default())
+    let capacity = reserve_cell_text(mut buffer.cells[6])
+
+    buffer.fill_rect(2, 1, std.u64.MAX, std.u64.MAX, std.text.Char('x'), style, theme)
+    buffer.fill_rect(20, 20, 2, 2, std.text.Char('z'), style, theme)
+
+    let blended = red.theme.blend_color(background, theme.style.bg.get()?)
+    for i in 0..buffer.cells.len() {
+        let cell = buffer.cells[i]
+        if i % buffer.width >= 2 && i / buffer.width >= 1 {
+            assert cell.c == 'x'
+            assert cell.text == "x"
+            assert cell.style.fg == style.fg
+            assert cell.style.bg == .Some(blended)
+            assert cell.style.bold && cell.style.italic
+        } else {
+            assert cell.c == ' '
+            assert cell.style == red.theme.Style.default()
+        }
+    }
+    assert cell_text_capacity(mut buffer.cells[6].text) == capacity
+}
+
+// Force even a short grapheme out of inline storage before testing reuse.
+priv fn reserve_cell_text(mut cell: Cell) -> u64 {
+    let reference = cell.text.clone()
+    reference.reserve(32)
+    cell.text.reserve(32)
+    cell_text_capacity(mut reference)
+}
+
+// str has no public capacity getter. Probe the first reserve that reallocates,
+// only after the other assertions since that reserve changes the capacity.
+priv fn cell_text_capacity(mut text: str) -> u64 {
+    let allocations = std.perf.heap_allocs()
+    for spare in 1..=CELL_RESERVE_LIMIT {
+        text.reserve(spare)
+        if std.perf.heap_allocs() != allocations { return text.len() + spare - 1 }
+    }
+    assert false
+    0
+}
