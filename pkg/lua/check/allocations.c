@@ -51,11 +51,63 @@ static void conversion(void) {
     assert(output.bytes[0] == RED_ARRAY && at(1) == 12);
 }
 
+// Grow the host reply while nested, then resume through both continuations.
+static bool nested_import(void) {
+    string_in("return require('parent')");
+    string_in("@plugin.lua");
+    if (!expect(RED_LOAD, globals, RED_OK)) return false;
+    word_in(0);
+    if (!expect(RED_START, at(0), RED_OK)) return false;
+    assert(at(0) && at(8) == UINT64_MAX && at(16) == 6);
+    string_in("return require(string.rep('x', 300))");
+    string_in("@parent.lua");
+    if (!expect(RED_RESUME_MODULE, at(0), RED_OK)) return false;
+    assert(at(0) && at(8) == UINT64_MAX && at(16) == 300);
+    return true;
+}
+
+// A failed operation can leave a completed module cached, but must
+// never leave a loading mark that prevents the host from retrying.
+static void retry_import(const char *script) {
+    assert(run_script(script, RED_START) == RED_OK);
+    if (at(0)) {
+        assert(at(8) == UINT64_MAX);
+        assert(invoke(RED_RELEASE, at(0)) == RED_OK);
+    } else
+        assert(at(8) == 1 && at(17) == 42);
+}
+
+static void modules(void) {
+    word_in(globals);
+    if (!expect(RED_INSTALL_REQUIRE, globals, RED_OK)) return;
+    if (!nested_import()) goto retry;
+    if (!expect(RED_RELEASE, at(0), RED_OK)) goto retry;
+    if (!nested_import()) goto retry;
+    string_in("missing child");
+    if (!expect(RED_MODULE_ERROR, at(0), RED_ERROR)) goto retry;
+    assert(output.length > 13 && !memcmp(output.bytes, "missing child", 13));
+    if (!nested_import()) goto retry;
+    string_in("return 42");
+    string_in("@child.lua");
+    if (!expect(RED_RESUME_MODULE, at(0), RED_OK)) goto retry;
+    assert(!at(0) && at(8) == 1 && at(17) == 42);
+
+    // Leave two live imports in a fresh loader when the VM closes.
+    word_in(globals);
+    if (!expect(RED_INSTALL_REQUIRE, globals, RED_OK)) return;
+    if (nested_import()) return;
+retry:
+    assert(failed);
+    retry_import("return require('parent')");
+    retry_import("return require(string.rep('x', 300))");
+}
+
 static void lifecycle(void) {
     if (!expect(RED_GLOBALS, 0, RED_OK)) return;
     globals = at(0);
     tag_in(1);
     if (!expect(RED_INSTALL_DATA, globals, RED_OK)) return;
+    modules();
     conversion();
     // Grow the registry and the pending-root list while publishing results.
     string_in("local t={}; for i=1,32 do t[i]={i} end; "

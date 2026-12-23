@@ -17,7 +17,7 @@ __attribute__((weak)) int32_t red_lua_json(uint64_t sink, uint32_t operation, co
     return RED_INVALID;
 }
 static _Thread_local Sink *active;
-char red_callback_key;
+static char red_callback_key;
 
 int32_t red_lua_respond(uint64_t token, uint32_t kind, const uint8_t *data, size_t n) {
     Sink *s = active;
@@ -47,9 +47,18 @@ void red_init_callback_errors(lua_State *L) {
     lua_rawsetp(L, LUA_REGISTRYINDEX, &red_callback_key);
 }
 
+bool red_callback_error(lua_State *L, int index) {
+    if (!lua_getmetatable(L, index)) return false;
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &red_callback_key);
+    bool matched = lua_rawequal(L, -1, -2);
+    lua_pop(L, 2);
+    return matched;
+}
+
 // A tagged error retains its identity through pcall and rethrow.
-static int wrap_error(lua_State *L) {
-    lua_newuserdatauv(L, 0, 1);
+// Slot 1 holds the message. Slot 2 can preserve a nested module's trace.
+int red_wrap_error(lua_State *L) {
+    lua_newuserdatauv(L, 0, 2);
     lua_rawgetp(L, LUA_REGISTRYINDEX, &red_callback_key);
     lua_setmetatable(L, -2);
     lua_pushvalue(L, -2);
@@ -64,7 +73,7 @@ static int array(lua_State *L) {
     else if (!lua_istable(L, 1)) {
         lua_pushfstring(L, "bad argument #1: error converting Lua %s to table",
                         luaL_typename(L, 1));
-        return wrap_error(L);
+        return red_wrap_error(L);
     }
     red_mark_array(L);
     return 1;
@@ -77,17 +86,21 @@ static Input json_input(lua_State *L, Sink *s) {
         s->input.bytes[0] = status;
         return (Input){s->input.bytes, s->input.length};
     }
+    return red_string_argument(L, 2);
+}
+
+Input red_string_argument(lua_State *L, int index) {
     size_t n;
-    const char *p = lua_tolstring(L, 2, &n);
+    const char *p = lua_tolstring(L, index, &n);
     char reason[96];
     if (!p) {
         lua_pushfstring(
             L, "bad argument #1: error converting Lua %s to String (expected string or number)",
-            luaL_typename(L, 2));
-        wrap_error(L);
+            luaL_typename(L, index));
+        red_wrap_error(L);
     } else if (!valid_utf8(p, n, reason, sizeof(reason))) {
         lua_pushfstring(L, "bad argument #1: error converting Lua string to String (%s)", reason);
-        wrap_error(L);
+        red_wrap_error(L);
     }
     return (Input){(const uint8_t *)p, n};
 }
@@ -109,7 +122,7 @@ static int exchange(lua_State *L) {
         if (s->response == RED_RUNTIME_ERROR) lua_pushliteral(L, "runtime error: ");
         lua_pushlstring(L, (const char *)reply.bytes, reply.length);
         if (s->response == RED_RUNTIME_ERROR) lua_concat(L, 2);
-        if (s->response != RED_JSON_TEXT) return wrap_error(L);
+        if (s->response != RED_JSON_TEXT) return red_wrap_error(L);
     }
     return 1;
 }
