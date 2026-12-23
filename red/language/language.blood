@@ -2,6 +2,9 @@
 // Borrow the language portion of the plugin snapshot without owning plugin state.
 namespace red.language
 
+// Maximum size accepted by Store::load in src/language_tools/store.rs.
+priv const TOOL_STORE_LIMIT: u64 = 4 << 20
+
 /// The enabled package fields used for language validation and tool routing.
 @derive(Copy)
 pub struct ActivePackage {
@@ -19,8 +22,21 @@ pub fn registry(
 ) -> red.syntax.highlighter.LanguageRegistry needs {
     std.sys.Env, std.sys.Fs, red.filetype.Callback
 } fails { red.syntax.highlighter.Error } {
-    todo.port<()>("src/language.rs:21 registry")
-    registry(config, config_dir)?
+    let configured = detector(config.filetypes) catch {
+        red.filetype.Error { message } => {
+            fail red.syntax.highlighter.Error { details: message.clone(), message }
+        }
+    }
+    let registry = red.syntax.highlighter.LanguageRegistry.with_detector(move configured)
+    // BTreeMap gives ID order within each group. User selectors win collisions.
+    for explicit in [false, true] {
+        config.languages.for_each { id, language =>
+            if config.package_language_ids.contains(id) != explicit {
+                registry.install(id, language, config_dir, explicit)?
+            }
+        }
+    }
+    registry
 }
 
 /// Merges one enabled package's languages without replacing explicit user definitions.
@@ -29,7 +45,20 @@ pub fn merge_package_languages(
     languages: std.BTreeMap<str, red.config.LanguageConfig>,
     package_root: std.path.OsPath
 ) {
-    todo.port("src/language.rs:38 merge_package_languages")
+    languages.for_each { id, language =>
+        let existing = config.languages.get_view(id)
+        if existing is .Some(user) && !indentation_only(user) { return }
+
+        let definition = language.clone()
+        if existing is .Some(user) {
+            overlay_indentation(mut definition.indentation, user.indentation)
+        }
+        if definition.grammar.take() is .Some(grammar) {
+            definition.grammar = .Some(package_grammar(move grammar, package_root, id))
+        }
+        config.package_language_ids.insert(id.clone())
+        config.languages.insert(id.clone(), move definition)
+    }
 }
 
 /// Loads enabled package languages, quarantines invalid definitions, and expands LSP settings.
@@ -37,8 +66,8 @@ pub fn finalize_language_configuration(
     mut loaded: red.config.LoadedConfig,
     config_dir: std.path.OsPath
 ) needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { red.config.Error } {
-    todo.port<()>("src/language.rs:81 finalize_language_configuration")
-    finalize_language_configuration(mut loaded, config_dir)?
+    check_package_inventory(config_dir)?
+    finalize_language_configuration_with_packages(mut loaded, config_dir, [])?
 }
 
 /// Applies the same package snapshot used to select runtime entrypoints and keymaps.
@@ -47,8 +76,97 @@ pub fn finalize_language_configuration_with_packages(
     config_dir: std.path.OsPath,
     packages: [ActivePackage]
 ) needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { red.config.Error } {
-    todo.port<()>("src/language.rs:87 finalize_language_configuration_with_packages")
-    finalize_language_configuration_with_packages(mut loaded, config_dir, packages)?
+    let explicit_servers = loaded.explicit_language_server_names()
+    let explicit_comments = loaded.explicit_comment_language_names()
+    if (try detector(loaded.config.filetypes)) is .Err(error) {
+        loaded.add_runtime_diagnostic("CFG401", .Error, ["filetypes"], move error.message,
+            "kept built-in filetype detection")
+        loaded.config.filetypes = red.filetype.Options {}
+    }
+    for package in packages {
+        merge_package_languages(mut loaded.config, package.languages, package.root)
+    }
+
+    let optional = optional_servers()
+    validate_languages(mut loaded, config_dir, packages, optional)
+    loaded.config.apply_language_definitions(explicit_servers, explicit_comments)?
+    apply_language_tools(mut loaded.config, config_dir, explicit_servers)?
+    for pair in optional {
+        let (id, extensions) = pair
+        if explicit_servers.contains(id) {
+            // A command-only override inherits the bundled file selectors.
+            if loaded.config.lsp.servers.remove(id) is .Some(server) {
+                let server = move server
+                if server.documents().is_empty() {
+                    server.documents.push(red.config.document(id, extensions))
+                }
+                loaded.config.lsp.servers.insert(id.clone(), move server)
+            }
+        } else {
+            resolve_optional_server(mut loaded.config, id)
+        }
+    }
+}
+
+// An explicit empty definition still suppresses a package.
+priv fn indentation_only(user: red.config.LanguageConfig) -> bool {
+    if user.indentation == red.config.IndentationConfig.default() { return false }
+    user == red.config.LanguageConfig { indentation: user.indentation.clone() }
+}
+
+// Mirrors src/config.rs:1167 until IndentationConfig.overlay is available.
+priv fn overlay_indentation(
+    mut settings: red.config.IndentationConfig,
+    overrides: red.config.IndentationConfig
+) {
+    if overrides.tabstop.is_some() { settings.tabstop = overrides.tabstop }
+    if overrides.shiftwidth.is_some() { settings.shiftwidth = overrides.shiftwidth }
+    if overrides.softtabstop.is_some() { settings.softtabstop = overrides.softtabstop }
+    if overrides.expandtab.is_some() { settings.expandtab = overrides.expandtab }
+    if overrides.smarttab.is_some() { settings.smarttab = overrides.smarttab }
+    if overrides.shiftround.is_some() { settings.shiftround = overrides.shiftround }
+    if overrides.copyindent.is_some() { settings.copyindent = overrides.copyindent }
+    if overrides.preserveindent.is_some() { settings.preserveindent = overrides.preserveindent }
+    if overrides.vartabstop.is_some() { settings.vartabstop = overrides.vartabstop.clone() }
+    if overrides.varsofttabstop.is_some() { settings.varsofttabstop = overrides.varsofttabstop.clone() }
+}
+
+priv fn package_grammar(
+    move grammar: red.config.LanguageGrammarConfig,
+    root: std.path.OsPath,
+    id: str
+) -> red.config.LanguageGrammarConfig {
+    grammar.path = package_grammar_path(grammar, root, id)
+    grammar.targets.clear()
+    // A package cannot approve executable code on the user's behalf.
+    grammar.trusted = false
+    for path in mut grammar.highlights { path = root.join_str(path).to_str_lossy() }
+    for path in mut grammar.textobjects { path = root.join_str(path).to_str_lossy() }
+    for path in mut grammar.indents { path = root.join_str(path).to_str_lossy() }
+    if grammar.injections is .Some(path) {
+        grammar.injections = .Some(root.join_str(path).to_str_lossy())
+    }
+    grammar
+}
+
+// PluginPackageManifest::grammar_path and grammar_filename in src/plugin/package.rs.
+priv fn package_grammar_path(
+    grammar: red.config.LanguageGrammarConfig,
+    root: std.path.OsPath,
+    id: str
+) -> Option<str> {
+    if grammar.path is .Some(path) { return .Some(root.join_str(path).to_str_lossy()) }
+    let target = red.syntax.highlighter.host_target()
+    let artifact = grammar.targets.get_view(target)?
+    if artifact.path is .Some(path) { return .Some(root.join_str(path).to_str_lossy()) }
+    if artifact.url.is_none() { return .None }
+    let extension = match std.os.target() {
+        .Windows => "dll",
+        .MacOs => "dylib",
+        .Linux | .Wasm => "so",
+    }
+    let directory = root.join_str(".red").join_str("grammars").join_str(target)
+    .Some(directory.join_str("$id.$extension").to_str_lossy())
 }
 
 /// Built-in servers that Red attaches only when their command is installed.
@@ -60,12 +178,157 @@ priv fn optional_servers() -> [(str, Vec<str>); 2] {
     ]
 }
 
+priv fn validate_languages(
+    mut loaded: red.config.LoadedConfig,
+    config_dir: std.path.OsPath,
+    packages: [ActivePackage],
+    optional: [(str, Vec<str>)]
+) needs { std.sys.Env, std.sys.Fs } {
+    let registry = red.syntax.highlighter.LanguageRegistry.bundled()
+    let languages = std.mem.replace(mut loaded.config.languages, move std.BTreeMap.new())
+    while languages.pop_first() is .Some(pair) {
+        let (id, definition) = move pair
+        let definition = move definition
+        // A language-local server override inherits the bundled file selectors.
+        if definition.lsp.is_some() && definition.extensions.is_empty() && definition.filenames.is_empty() {
+            for server in optional {
+                if server.0 == id { definition.extensions = server.1.clone() }
+            }
+        }
+        if semantic_error(loaded.config.lsp, id, definition) is .Some(error) {
+            loaded.add_runtime_diagnostic("CFG401", .Error, ["languages", id.clone()],
+                move error, "quarantined only the affected language")
+            continue
+        }
+        if (try registry.insert_configured(id, definition, config_dir)) is .Err(error) {
+            let packaged = loaded.config.package_language_ids.contains(id)
+            let message = language_diagnostic(error, id, definition, packaged, packages)
+            loaded.add_runtime_diagnostic("CFG401", .Error, ["languages", id.clone()],
+                move message, "skipped the $id language definition")
+            continue
+        }
+        loaded.config.languages.insert(move id, move definition)
+    }
+}
+
+priv fn semantic_error(
+    lsp_config: red.config.LspConfig,
+    id: str,
+    definition: red.config.LanguageConfig
+) -> Option<str> {
+    if definition.comment is .Some(comment) && comment.count("%s") != 1 {
+        return .Some("comment must contain exactly one `%s` placeholder")
+    }
+    if definition.indent_width is .Some(0) { return .Some("indent_width must be positive") }
+    let .Some(lsp) = definition.lsp else { return .None }
+    if lsp.command is .Some(command) {
+        for c in command.chars() {
+            if !std.text.is_whitespace(c) { return .None }
+        }
+        return .Some("LSP command must not be empty")
+    }
+    let server: view str = if lsp.server is .Some(name) { name } else { id }
+    if !lsp_config.servers.contains(server) { return .Some("LSP references an unknown server") }
+    .None
+}
+
+priv fn language_diagnostic(
+    error: red.syntax.highlighter.Error,
+    id: str,
+    definition: red.config.LanguageConfig,
+    packaged: bool,
+    packages: [ActivePackage]
+) -> str {
+    let message = if error.details.contains("different Team IDs")
+        || error.details.contains("library load disallowed by system policy") {
+        "macOS rejected the grammar signature. Check the app and grammar signing identities."
+    } else {
+        error.message.clone()
+    }
+    if packaged {
+        for package in packages {
+            if package.languages.contains(id) {
+                message.push("\nPlugin: ${package.plugin_id}")
+                break
+            }
+        }
+    }
+    if definition.grammar is .Some(grammar) && grammar.path is .Some(path) {
+        message.push("\nGrammar: $path")
+    }
+    if !message.starts_with(error.details) { message.push("\n\nDetails: ${error.details}") }
+    message
+}
+
 /// Only the bundled route is optional. Keep explicit commands intact so users
 /// can diagnose a missing custom server, and avoid attaching two servers.
 priv fn resolve_optional_server(
     mut config: red.config.Config,
     id: str
 ) needs { std.sys.Env, std.sys.Fs } {
-    todo.port<()>("src/language.rs:221 resolve_optional_server")
-    resolve_optional_server(mut config, id)
+    let custom = false
+    config.languages.for_each { language_id, language =>
+        if language.lsp is .Some(lsp) && lsp.command.is_some() {
+            let name: view str = if lsp.server is .Some(server) { server } else { language_id }
+            if name == id { custom = true }
+        }
+    }
+    if custom { return }
+
+    let .Some(bundled) = config.lsp.servers.remove(id) else { return }
+    let claimed = false
+    config.lsp.servers.for_each { _, server =>
+        if server.documents().any({ doc => doc.language_id == id }) { claimed = true }
+    }
+    if claimed { return }
+    if red.system.utils.find_executable(bundled.command) is .Some(path) {
+        bundled.command = path.to_str_lossy()
+        config.lsp.servers.insert(id.clone(), move bundled)
+    }
+}
+
+// src/plugin/package.rs:1159. Without the package manager there is no way to
+// validate an installation record or decide which manifests are enabled.
+priv fn check_package_inventory(
+    config_dir: std.path.OsPath
+) needs { std.sys.Fs } fails { red.config.Error } {
+    let directory = config_dir.join_str("plugins")
+    let .Ok(info) = try std.sys.Fs.stat_follow_os(directory) else { return }
+    if info.kind != .Dir { return }
+    let entries = std.sys.Fs.list(directory.to_str_lossy()) catch {
+        std.sys.IoError { .. } =>
+            fail red.config.Error { message: "failed to list ${directory.to_str_lossy()}" }
+    }
+    for entry in entries {
+        if entry.kind != .Dir || entry.name.starts_with(".red-stage-")
+            || entry.name.starts_with(".red-backup-") || entry.name.starts_with(".package-backup-") {
+            continue
+        }
+        let record = directory.join_str(entry.name).join_str(".red-install.json")
+        if std.sys.Fs.exists_os(record) ?? true {
+            fail red.config.Error { message: "Plugin package discovery is unavailable for ${record.to_str_lossy()}" }
+        }
+    }
+}
+
+// src/language_tools/store.rs:211. Unreadable stores are ignored. A nonempty
+// selection needs the tool store's installation and profile validation.
+priv fn apply_language_tools(
+    mut config: red.config.Config,
+    config_dir: std.path.OsPath,
+    explicit: Set<str>
+) needs { std.sys.Fs } fails { red.config.Error } {
+    config.package_tools = red.config.EffectiveTools { explicit: explicit.clone() }
+    config.lsp.project_servers.clear()
+    config.lsp.profile_servers.clear()
+    let path = config_dir.join_str("language-tools.json")
+    let store = red.system.private_storage.read_json<std.json.Value>(
+        path, "language tools", TOOL_STORE_LIMIT
+    ) ?? .None
+    let .Some(settings) = store else { return }
+    for key in ["choices", "groups"] {
+        if settings.get_view(key) is .Some(values) && values.len() > 0 {
+            fail red.config.Error { message: "Language tool selection is unavailable for ${path.to_str_lossy()}" }
+        }
+    }
 }

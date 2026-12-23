@@ -687,6 +687,7 @@ Nothing is ported yet, so this lists what we already know. Each phase adds what 
 - Only a line feed ends a line, and a `\r` right before it belongs to the ending (improvement 32). In Rust red, a lone `\r`, VT, FF, NEL, U+2028 and U+2029 also do.
 - A color such as `#1éé1` in a theme is reported as invalid. In Rust red, it ends the editor.
 - Old session folders get deleted (proposal 5).
+- If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - Downloads need `curl`.
 - `require` stops with an error inside a `table.sort` or `string.gsub` function of a plugin. In Rust red it works there.

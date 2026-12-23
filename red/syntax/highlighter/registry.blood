@@ -1,6 +1,5 @@
 // Bundled and configured language registration from src/highlighter.rs.
 // Install records grammar sources. Native validation belongs to the language store.
-// Tail calls after todo.port keep the effect rows checked until the bodies are ported.
 namespace red.syntax.highlighter
 
 /// Builds Red's complete set of bundled language definitions.
@@ -9,7 +8,30 @@ pub fn LanguageRegistry.bundled() -> LanguageRegistry needs { std.sys.Env, std.s
 }
 
 pub fn LanguageRegistry.with_detector(move detector: red.filetype.Detector) -> LanguageRegistry {
-    todo.port("src/highlighter.rs:163 with_detector")
+    detector.extended_env = true
+    let registry = LanguageRegistry { detector }
+    let definitions = language_definitions()
+    for definition in move definitions {
+        let id = move definition.id
+        let aliases = [pair.0.clone() for pair in LANGUAGE_NAMES if pair.1 == id]
+        let indents: Vec<QuerySource> = []
+        if bundled_indent_query(id) is .Some(query) { indents.push(move query) }
+        let grammar: Option<GrammarSource> = definition.language.map { move name => .Bundled(move name) }
+        insert(mut registry, move RuntimeLanguageDefinition {
+            shebangs: bundled_shebangs(id),
+            id,
+            extensions: move definition.extensions,
+            filenames: move definition.filenames,
+            aliases,
+            grammar,
+            highlight_queries: move definition.highlight_queries,
+            textobject_queries: move definition.textobject_queries,
+            indent_queries: move indents,
+            injection_query: move definition.injection_query,
+            specialized: definition.specialized
+        })
+    }
+    registry
 }
 
 /// Validates and prepares a complete language snapshot before exposing it to rendering.
@@ -17,8 +39,11 @@ pub fn LanguageRegistry.from_config(
     configured: std.BTreeMap<str, red.config.LanguageConfig>,
     config_dir: std.path.OsPath
 ) -> LanguageRegistry needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    todo.port<()>("src/highlighter.rs:218 from_config")
-    LanguageRegistry.from_config(configured, config_dir)?
+    let registry = LanguageRegistry.bundled()
+    configured.for_each { id, config =>
+        registry.insert_configured(id, config, config_dir)?
+    }
+    registry
 }
 
 /// Validates one definition without rebuilding or reloading accepted grammars.
@@ -38,6 +63,243 @@ pub fn LanguageRegistry.install(
     config_dir: std.path.OsPath,
     explicit: bool
 ) needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    todo.port<()>("src/highlighter.rs:241 install")
-    LanguageRegistry.install(mut registry, id, config, config_dir, explicit)?
+    if !valid_language_id(id) { fail language_error("invalid language identifier `$id`") }
+
+    // Read and validate the entire replacement before changing any selectors.
+    let definition = registry.languages.get_cloned(id) ?? RuntimeLanguageDefinition { id: id.clone() }
+    configure_selectors(mut definition, config)?
+    if config.grammar is .Some(grammar) {
+        configure_grammar(registry, mut definition, grammar, config_dir)?
+    }
+    if !definition.indent_queries.is_empty() && definition.grammar.is_none() {
+        fail language_error("language `$id` declares indentation queries without a grammar")
+    }
+    add_textobject_fallback(mut definition)
+
+    if explicit { replace_selectors(mut registry.detector, definition, config) }
+    insert(mut registry, move definition)
+}
+
+/// Rust target key shared by package manifests and configured grammars (src/grammar.rs).
+pub fn host_target() -> str {
+    let .Some(arch) = std.os.host_arch_raw() else { return "unsupported" }
+    let cpu = match arch { .Aarch64 => "aarch64", .X86_64 => "x86_64" }
+    match std.os.target() {
+        .MacOs => "$cpu-apple-darwin",
+        .Linux => "$cpu-unknown-linux-gnu",
+        .Windows => "$cpu-pc-windows-msvc",
+        .Wasm => "unsupported",
+    }
+}
+
+priv fn language_error(move message: str) -> Error {
+    Error { details: message.clone(), message }
+}
+
+priv fn valid_language_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let byte = id.byte(i)
+        if !(std.text.is_ascii_lower(byte) || std.text.is_ascii_digit(byte) || byte is '-' | '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn configure_selectors(
+    mut definition: RuntimeLanguageDefinition,
+    config: red.config.LanguageConfig
+) fails { Error } {
+    if !config.extensions.is_empty() {
+        definition.extensions = [extension_key(ext) for ext in config.extensions]
+    }
+    if !config.filenames.is_empty() { definition.filenames = config.filenames.clone() }
+    definition.aliases.append_cloned(config.aliases)
+    if config.shebangs.is_empty() { return }
+
+    for name in config.shebangs {
+        if !valid_interpreter(name) {
+            fail language_error("language `${definition.id}` has an invalid shebang interpreter")
+        }
+    }
+    definition.shebangs = config.shebangs.clone()
+}
+
+priv fn valid_interpreter(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in name.chars() {
+        if c is '/' | '\\' || std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn configure_grammar(
+    registry: LanguageRegistry,
+    mut definition: RuntimeLanguageDefinition,
+    grammar: red.config.LanguageGrammarConfig,
+    config_dir: std.path.OsPath
+) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if grammar.builtin is .Some(builtin) {
+        let .Some(bundled) = registry.languages.get_view(builtin) else {
+            fail language_error("language `${definition.id}` refers to unknown bundled grammar `$builtin`")
+        }
+        definition.grammar = bundled.grammar.clone()
+        definition.highlight_queries = bundled.highlight_queries.clone()
+        definition.textobject_queries = bundled.textobject_queries.clone()
+        definition.indent_queries = bundled.indent_queries.clone()
+        definition.injection_query = bundled.injection_query.clone()
+        definition.specialized = bundled.specialized
+    }
+    if grammar_path(grammar, config_dir)? is .Some(path) {
+        let symbol = grammar.symbol.clone() ?? "tree_sitter_${definition.id.replace("-", "_")}"
+        definition.grammar = .Some(.Dynamic(DynamicGrammar {
+            path, symbol, config_dir: config_dir.clone(), trusted: grammar.trusted
+        }))
+        definition.specialized = .None
+    }
+
+    read_queries(mut definition.highlight_queries, grammar.highlights, config_dir, "highlight")?
+    read_queries(mut definition.textobject_queries, grammar.textobjects, config_dir, "text object")?
+    read_queries(mut definition.indent_queries, grammar.indents, config_dir, "indentation")?
+    if grammar.injections is .Some(path) {
+        definition.injection_query = .Some(.Text(read_query(path, config_dir, "injection")?))
+    }
+}
+
+priv fn grammar_path(
+    grammar: red.config.LanguageGrammarConfig,
+    config_dir: std.path.OsPath
+) -> Option<std.path.OsPath> needs { std.sys.Env } fails { Error } {
+    if grammar.path is .Some(path) { return .Some(resolve_language_path(path, config_dir)?) }
+    let .Some(artifact) = grammar.targets.get_view(host_target()) else { return .None }
+    let .Some(path) = artifact.path else { return .None }
+    .Some(resolve_language_path(path, config_dir)?)
+}
+
+priv fn resolve_language_path(
+    path: str,
+    config_dir: std.path.OsPath
+) -> std.path.OsPath needs { std.sys.Env } fails { Error } {
+    let expanded = red.system.utils.expand_user_path(path) catch {
+        red.system.utils.PathError { message } => fail language_error(move message)
+    }
+    if expanded.is_absolute() { return expanded }
+    config_dir.join_path(expanded)
+}
+
+priv fn read_query(
+    path: str,
+    config_dir: std.path.OsPath,
+    kind: str
+) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let resolved = resolve_language_path(path, config_dir)?
+    std.sys.Fs.read_text_os(resolved) catch {
+        std.sys.IoError { kind: reason, .. } =>
+            fail query_error(resolved, kind, query_io_message(reason)),
+        std.Malformed { .. } =>
+            fail query_error(resolved, kind, "stream did not contain valid UTF-8")
+    }
+}
+
+priv fn query_error(path: std.path.OsPath, kind: str, cause: str) -> Error {
+    let message = "failed to read $kind query ${path.to_str_lossy()}"
+    Error { details: "$message: $cause", message }
+}
+
+priv fn query_io_message(kind: std.sys.IoKind) -> str {
+    let code = match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .Other(code) => code
+        .UnexpectedEof => return kind.message()
+    }
+    "${kind.message()} (os error $code)"
+}
+
+priv fn read_queries(
+    mut queries: Vec<QuerySource>,
+    paths: [str],
+    config_dir: std.path.OsPath,
+    kind: str
+) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if paths.is_empty() { return }
+    queries.clear()
+    for path in paths { queries.push(.Text(read_query(path, config_dir, kind)?)) }
+}
+
+// A bundled fallback targets its own grammar. The store must check compatibility
+// with external grammar versions before using it, without rejecting the language.
+priv fn add_textobject_fallback(mut definition: RuntimeLanguageDefinition) {
+    if !definition.textobject_queries.is_empty() { return }
+    let .Some(source) = definition.grammar else { return }
+    if source is .Bundled(other) && other != definition.id { return }
+    if package_textobject_fallback(definition.id) is .Some(query) {
+        definition.textobject_queries.push(move query)
+    }
+}
+
+priv fn replace_selectors(
+    mut detector: red.filetype.Detector,
+    definition: RuntimeLanguageDefinition,
+    config: red.config.LanguageConfig
+) {
+    if !config.extensions.is_empty() {
+        detector.extensions.replace(definition.id, definition.extensions.clone())
+    }
+    if !config.filenames.is_empty() {
+        let names: Vec<str> = []
+        for name in config.filenames {
+            let normalized = detector.environment.normalize(name)
+            names.push(red.filetype.StringValue.into_str(move normalized))
+        }
+        detector.names.replace(definition.id, move names)
+    }
+    if !config.shebangs.is_empty() {
+        detector.interpreters.replace(definition.id, definition.shebangs.clone())
+    }
+}
+
+priv fn insert(mut registry: LanguageRegistry, move definition: RuntimeLanguageDefinition) {
+    let id = definition.id.clone()
+    if registry.languages.remove(id).is_some() {
+        remove_selectors(mut registry.extensions, id)
+        remove_selectors(mut registry.filenames, id)
+        remove_selectors(mut registry.aliases, id)
+        remove_selectors(mut registry.shebangs, id)
+    }
+    for extension in definition.extensions {
+        registry.detector.extensions.add_default(extension, id)
+        registry.extensions.insert(extension.clone(), id.clone())
+    }
+    for filename in definition.filenames {
+        registry.detector.names.add_default(filename, id)
+        registry.filenames.insert(filename.clone(), id.clone())
+    }
+    for interpreter in definition.shebangs {
+        registry.detector.interpreters.add_default(interpreter, id)
+        registry.shebangs.insert(interpreter.clone(), id.clone())
+    }
+    registry.aliases.insert(id.clone(), id.clone())
+    for alias in definition.aliases {
+        registry.aliases.insert(alias.ascii_lower_str(), id.clone())
+    }
+    registry.languages.insert(move id, move definition)
+}
+
+// A competing definition may have claimed some of the previous keys.
+priv fn remove_selectors(mut selectors: std.BTreeMap<str, str>, id: str) {
+    let obsolete: Vec<str> = []
+    selectors.for_each { key, owner =>
+        if owner == id { obsolete.push(key.clone()) }
+    }
+    for key in obsolete { selectors.remove(key) }
 }
