@@ -54,7 +54,7 @@ enum { LP_DOWN, LP_ACROSS, LP_UP };
 enum { LP_CAPTURE_NAME, LP_STRING };
 enum { LP_EXCEEDED = 1, LP_CANCELLED = 2 };
 
-// Optional host-supplied symbol table (weak import). Borrow the key, call
+// Optional host-supplied symbol table (weak default). Borrow the key, call
 // only a known linked grammar function, return its static language or NULL.
 const TSLanguage *lp_linked(const uint8_t *symbol, size_t length);
 
@@ -76,8 +76,6 @@ uint32_t lp_abi(lp_handle language);
 
 // Borrow a validated language, return an owned parser with that language.
 lp_handle lp_parser_new(lp_handle language);
-// Exclusively borrow the parser and discard any suspended parse.
-void lp_parser_reset(lp_handle parser);
 // Consume the parser.
 void lp_parser_delete(lp_handle parser);
 
@@ -87,7 +85,7 @@ void lp_parser_delete(lp_handle parser);
 void lp_chunk_init(const uint8_t *bytes, size_t length, uint32_t start, lp_chunk *out);
 // Borrow parser exclusively, optional old tree, and sorted chunks. TSInput
 // seeks by byte, returning EOF past the last chunk. No input pointer may be
-// used after return, including on resume. Return an owned tree or zero on
+// retained after return. Cancellation resets the parser. Return an owned tree or zero on
 // cancellation. C progress callbacks use a saturating monotonic deadline.
 // timed=0 disables polling, timed=1 with zero budget stops at the first poll.
 lp_handle lp_parse(lp_handle parser, lp_handle old, const lp_chunk *chunks,
