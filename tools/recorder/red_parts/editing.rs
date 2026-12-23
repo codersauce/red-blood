@@ -16,7 +16,8 @@ use crate::window_types::Direction;
 pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(folder)?;
     std::fs::write(folder.join("windows.jsonl"), lines((0..60).map(windows)))?;
-    std::fs::write(folder.join("follow_edits.jsonl"), lines((0..400).map(follow_edits)))?;
+    std::fs::write(folder.join("follow_edits.jsonl"), lines((0..400).map(|seed| follow_edits(seed, 0))))?;
+    std::fs::write(folder.join("long_edits.jsonl"), lines((0..40).map(|seed| follow_edits(seed, 257 + seed as usize * 5))))?;
     std::fs::write(folder.join("hunks.jsonl"), lines((0..400).map(hunks)))?;
     std::fs::write(folder.join("motions.jsonl"), lines(MOTION_TEXTS.iter().map(|text| motions(text))))?;
     Ok(())
@@ -127,10 +128,11 @@ fn text(random: &mut Random, pieces: usize) -> String {
     (0..random.below(pieces)).map(|_| PIECES[random.below(PIECES.len())]).collect()
 }
 
-/// Windows on one text while it changes, each with a random cursor and scroll position.
-fn follow_edits(seed: u64) -> Value {
+/// Windows on one text while it changes, each with a random cursor and scroll position. With `long`, at least that
+/// many edits happen at once, or a single one that pastes 300 KB over a part of the text.
+fn follow_edits(seed: u64, long: usize) -> Value {
     let mut random = Random(seed + 1);
-    let start = text(&mut random, 30);
+    let start = text(&mut random, if long == 0 { 30 } else { 200 });
     let mut buffer = Buffer::new(None, start.clone());
     let mut manager = WindowManager::new(0, (40, 12));
     for _ in 0..random.below(4) {
@@ -162,17 +164,18 @@ fn follow_edits(seed: u64) -> Value {
     let tracked = views.is_some();
     buffer.undo_history.begin_transaction("edit", CursorSnapshot::new(0, 0, 0));
     let mut edits = Vec::new();
-    for _ in 0..1 + random.below(3) {
+    let paste = long > 0 && seed % 4 == 3;
+    for _ in 0..if paste { 1 } else { 1 + long + random.below(3) } {
         let from = random.below(buffer.char_len() + 1);
         let to = (from + random.below(12)).min(buffer.char_len());
         let range = TextRange::new(buffer.char_idx_to_position(from), buffer.char_idx_to_position(to));
-        let new = text(&mut random, 5);
+        let new = if paste { "pasted é\n".repeat(30_000) } else { text(&mut random, if long == 0 { 5 } else { 3 }) };
         buffer.replace_observing(range, &new, |edit, before, after| {
             if let Some(views) = &mut views {
                 views.observe(edit, before, after);
             }
         });
-        edits.push(json!([[range.start.line, range.start.character, range.end.line, range.end.character], new]));
+        edits.push(json!([[range.start.line, range.start.character, range.end.line, range.end.character], if paste { json!(["pasted é\n", 30_000]) } else { json!(new) }]));
     }
     if let Some(views) = views {
         manager.adjust_views(&buffer, views);
@@ -180,7 +183,7 @@ fn follow_edits(seed: u64) -> Value {
     let after: Vec<_> = manager.windows().into_iter().map(scroll_state).collect();
     json!({
         "text": start, "windows": before, "active": active, "scope": scope, "height": height, "tracked": tracked,
-        "edits": edits, "result": buffer.contents(), "after": after,
+        "edits": edits, "result": if paste { json!(buffer.char_len()) } else { json!(buffer.contents()) }, "after": after,
     })
 }
 
