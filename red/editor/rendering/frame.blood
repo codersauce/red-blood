@@ -36,6 +36,7 @@ pub struct Painter {
     priv buffer: red.ui.RenderBuffer
     priv rows: Vec<u64> = []
     priv changes: Vec<red.ui.Change> = []
+    priv painted_full_surface: bool = false
 }
 
 /// Improvement 7. Begin with no cached windows.
@@ -56,8 +57,34 @@ pub fn Editor.prepare_frame(
     mut frame: Frame,
     now: red.config.NotificationTime
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, red.filetype.Callback } {
-    todo.port<()>("improvement 7 prepare_frame")
-    Editor.prepare_frame(mut editor, mut frame, now)
+    frame.now = now
+    let rules_changed = editor.changes.viewport_rules_changed
+    prepare_window_frames(
+        editor.documents, editor.settings, editor.screen, editor.input.mode,
+        mut editor.syntax, mut editor.layout, mut frame.windows, rules_changed
+    )
+    if rules_changed {
+        editor.changes.viewport_rules_changed = false
+        note_change(mut editor.changes, .Layout)
+    }
+
+    frame.brackets.clear()
+    if editor.screen.window_manager.active_window() is .Some(active)
+        && frame.windows.get_view(active.id) is .Some(viewport) {
+        if editor.dialogs.current_dialog.is_none() {
+            let pair = matching_bracket_positions(
+                editor.documents, editor.settings, editor.screen, editor.input.mode, mut editor.syntax
+            )
+            if pair is .Some(positions) {
+                matching_bracket_points(editor.documents, active, viewport, positions, mut frame.brackets)
+            }
+        }
+        prepare_search_highlights(editor.documents, editor.settings, mut editor.search, viewport)
+    }
+
+    frame.cursor = editor.render_cursor_position(frame)
+    frame.splash = splash_should_render(editor.documents, editor.settings, editor.screen)
+    prepare_statusline(mut editor, mut frame.statusline, now)
 }
 
 /// Render the entire settled editor into an independent grid. This is the
@@ -78,15 +105,32 @@ pub fn Editor.paint(
     frame: Frame,
     mut painter: Painter
 ) needs { Terminal, InputSource } fails { Error } {
-    todo.port<()>("improvement 7 paint")
-    Editor.paint(mut editor, frame, mut painter)?
+    if !editor.screen.output.terminal_output_enabled {
+        editor.paint_headless(frame, mut painter)
+        return
+    }
+    let .Some((damage, full, presentation)) = stage_paint(mut editor, frame, mut painter) else { return }
+    errdefer {
+        note_change(mut editor.changes, damage)
+        editor.screen.force_full_redraw = true
+    }
+    render_diff(
+        mut editor.screen.output, painter.buffer, painter.changes,
+        editor.themes.theme.style, presentation.cursor
+    )?
+    let presented_at = InputSource.now().monotonic
+    commit_render_buffer_changes(mut editor, frame, painter, presentation, full, presented_at)
+    painter.painted_full_surface = full && needs_full_surface(editor, frame)
 }
 
 /// Improvement 7. Require output disabled. Stage and commit as in paint,
 /// without terminal services or notification exposure. Replay can compare
 /// Editor.screen() to Editor.render() on the same prepared input.
 pub fn Editor.paint_headless(mut editor: Editor, frame: Frame, mut painter: Painter) {
-    todo.port("improvement 7 paint_headless")
+    assert !editor.screen.output.terminal_output_enabled
+    let .Some((_, full, presentation)) = stage_paint(mut editor, frame, mut painter) else { return }
+    commit_render_buffer_changes(mut editor, frame, painter, presentation, full, frame.now.monotonic)
+    painter.painted_full_surface = full && needs_full_surface(editor, frame)
 }
 
 /// Improvement 7. Take damage, plan once and return None for an empty plan.
@@ -97,7 +141,18 @@ priv fn stage_paint(
     frame: Frame,
     mut painter: Painter
 ) -> Option<(Damage, bool, Presentation)> {
-    todo.port("improvement 7 stage_paint")
+    let damage = take_damage(mut editor.changes)
+    let resized = painter.buffer.width != editor.screen.size.0 || painter.buffer.height != editor.screen.size.1
+    // A dismissed overlay can leave cells outside the new cursor rows.
+    let scope = if resized || (painter.painted_full_surface && damage != .None) {
+        Damage.Everything
+    } else { damage }
+    let rows = plan_paint(editor, frame, scope, mut painter.rows)
+    if rows is .Rows(selected) && selected.is_empty() { return .None }
+
+    let presentation = render_editor_frame(editor, frame, rows, mut painter.buffer)
+    render_buffer_changes(editor.screen, painter.buffer, rows, mut painter.changes)
+    .Some((damage, rows is .All, move presentation))
 }
 
 /// Improvement 7. Reuse unchanged keys without allocating. On a miss, use
@@ -113,17 +168,26 @@ priv fn prepare_window_frames(
     mut windows: Map<red.editing.window.WindowId, WindowFrame>,
     rules_changed: bool
 ) needs { red.filetype.Callback } {
-    todo.port<()>("improvement 7 prepare_window_frames")
-    prepare_window_frames(
-        documents,
-        settings,
-        screen,
-        mode,
-        mut syntax,
-        mut layout,
-        mut windows,
-        rules_changed
-    )
+    if rules_changed { layout.layout_cache.clear() }
+    let presented: u64 = 0
+    for pane in screen.window_manager.windows() {
+        if !screen.window_manager.is_presented(pane.id) { continue }
+        presented += 1
+        if !rules_changed && windows.get_view(pane.id) is .Some(previous)
+            && viewport_matches(previous.key, documents, pane, mode) { continue }
+
+        let _ = layout_for_window(documents, settings, mode, mut syntax, mut layout, pane)
+        let key = prepared_viewport_key(layout, documents, pane, mode)
+        let .Some(viewport) = layout.layout_cache.remove(key) else { assert false }
+        windows.insert(pane.id, WindowFrame { key: move key, layout: move viewport })
+    }
+
+    // retain allocates a mask. The count differs only if an old ID disappeared.
+    if windows.len() != presented {
+        windows.retain { id, _ =>
+            screen.window_manager.is_presented(id) && screen.window_manager.window(id).is_some()
+        }
+    }
 }
 
 /// Use the same layer order on all paths. Reset on All. Rebuild each named
@@ -135,7 +199,38 @@ priv fn render_editor_frame(
     rows: PaintRows,
     mut buffer: red.ui.RenderBuffer
 ) -> Presentation {
-    todo.port("src/editor/rendering.rs:1662 render_editor_frame")
+    let theme = editor.theme()
+    let width = editor.screen.size.0.to_u64()
+    let height = editor.screen.size.1.to_u64()
+    match rows {
+        .All => buffer.reset(width, height, theme.style),
+        .Rows(selected) => {
+            buffer.visual_selection = .None
+            buffer.shortcut_help_regions.clear()
+            buffer.overlay_rects.clear()
+            for y in selected { buffer.fill_ascii_spaces(0, y, width, theme.style) }
+        },
+    }
+
+    for pane in editor.screen.window_manager.windows() {
+        if !editor.screen.window_manager.is_presented(pane.id) { continue }
+        if rows is .All {
+            render_window(editor, frame, mut buffer, pane, rows)
+        } else {
+            render_window_bar(editor, mut buffer, pane, rows)
+            render_window_rows(editor, frame, mut buffer, pane, rows)
+        }
+    }
+    render_all_window_separators(editor.screen, editor.settings, theme, mut buffer, rows)
+    let splash_shown = frame.splash && render_splash(editor, frame, mut buffer, rows)
+    editor.draw_statusline(frame, mut buffer)
+    render_dialog(editor.dialogs, theme, mut buffer)
+    let notice = editor.draw_commandline(frame.now, mut buffer)
+
+    let surface = terminal_cursor_surface(buffer, frame.cursor)
+    let cursor = frame_cursor_state(editor, frame.cursor, surface)
+    render_cursor_cell(editor, mut buffer, frame.cursor)
+    Presentation { position: frame.cursor, cursor, surface, notice, splash_shown }
 }
 
 /// Collect cells changed since the last committed frame. Reuse the index vector
@@ -147,7 +242,23 @@ priv fn render_buffer_changes(
     rows: PaintRows,
     mut changes: Vec<red.ui.Change>
 ) {
-    todo.port("src/editor/rendering.rs:1362 render_buffer_changes")
+    changes.clear()
+    if !screen.force_full_redraw && screen.previous_render_buffer is .Some(previous)
+        && previous.width == current.width && previous.height == current.height {
+        match rows {
+            .All => {
+                for y in 0..current.height { compare_paint_row(current, previous, y, mut changes) }
+            },
+            .Rows(selected) => {
+                for y in selected { compare_paint_row(current, previous, y, mut changes) }
+            },
+        }
+        return
+    }
+
+    for y in 0..current.height {
+        for x in 0..current.width { changes.push(red.ui.Change { x, y }) }
+    }
 }
 
 /// Queue synchronized update, cells, cursor, wrap restore and end marker.
@@ -160,8 +271,26 @@ priv fn render_diff(
     theme_style: red.theme.Style,
     cursor: red.ui.CursorState
 ) needs { Terminal } fails { Error } {
-    todo.port<()>("src/editor/rendering.rs:4027 render_diff")
-    render_diff(mut output, current, changes, theme_style, cursor)?
+    if !output.terminal_output_enabled { return }
+    if changes.is_empty() {
+        draw_cursor(mut output, cursor)
+        return flush_terminal_output(mut output)?
+    }
+    tty.begin_synchronized_update(mut output.stdout)
+    tty.hide_cursor(mut output.stdout)
+    tty.disable_line_wrap(mut output.stdout)
+    queue_diff_cells(mut output.stdout, current, changes, theme_style, current.width)
+    draw_cursor(mut output, cursor)
+    tty.enable_line_wrap(mut output.stdout)
+    tty.end_synchronized_update(mut output.stdout)
+    errdefer {
+        // A short write may have reached either mode switch without its inverse.
+        tty.enable_line_wrap(mut output.stdout)
+        tty.end_synchronized_update(mut output.stdout)
+        let _ = try Terminal.write(output.stdout)
+        output.stdout.clear()
+    }
+    flush_terminal_output(mut output)?
 }
 
 /// After successful output apply cell changes and copy selection and hit regions.
@@ -175,5 +304,97 @@ priv fn commit_render_buffer_changes(
     full: bool,
     presented_at: u64
 ) {
-    todo.port("src/editor/rendering.rs:1388 commit_render_buffer_changes")
+    commit_grid(mut editor.screen, painter)
+    editor.screen.force_full_redraw = false
+    editor.screen.last_rendered_viewport = rendered_viewport(editor.documents, editor.screen)
+    editor.screen.last_rendered_window = editor.screen.window_manager.active_stable_window_id()
+    editor.screen.prev_highlight_y = if editor.screen.window_manager.active_window() is .Some(active) {
+        .Some(active.cursor_line())
+    } else { .None }
+    editor.screen.last_rendered_cursor_position = presentation.position
+    editor.screen.last_rendered_cursor_surface = presentation.surface
+    editor.screen.last_rendered_bracket_rows.clear()
+    for point in frame.brackets { editor.screen.last_rendered_bracket_rows.push(point.y) }
+    editor.screen.last_rendered_bracket_rows.sort_unstable()
+    editor.screen.last_rendered_bracket_rows.dedup()
+    if presentation.splash_shown { editor.screen.splash_shown = true }
+    if full { editor.screen.full_render_count += 1 }
+
+    editor.notifications.notification_frame_candidate = presentation.notice
+    if editor.screen.output.terminal_output_enabled {
+        notification_frame_presented(mut editor.notifications, editor.screen, editor.input.mode, presented_at)
+    }
+}
+
+/// Break indent and tab stops remain valid until viewport_rules_changed.
+/// Compare borrowed paths so cursor motion never copies a long filename.
+priv fn viewport_matches(
+    key: LayoutCacheKey,
+    documents: Documents,
+    pane: red.editing.window.Window,
+    mode: red.editing.Mode
+) -> bool {
+    let buffer = documents.buffers[pane_buffer_index(documents, pane)]
+    let extra: Option<u64> = if pane.active && is_insert(mode) {
+        .Some(pane.cursor_line() + 1)
+    } else { .None }
+    key.buffer_id == buffer.id() && key.revision == buffer.revision() && key.file == buffer.file
+        && key.vtop == pane.vtop && key.vleft == pane.vleft && key.skipcol == pane.skipcol
+        && key.wrap == pane.wrap && key.line_count_override == extra
+        && key.content_width == window_content_width(documents, pane)
+        && key.content_height == window_content_height(documents, pane)
+}
+
+/// layout_for_window lends its result. Copy just the key to remove and own
+/// the layout before the next split can evict it.
+priv fn prepared_viewport_key(
+    layout: Layout,
+    documents: Documents,
+    pane: red.editing.window.Window,
+    mode: red.editing.Mode
+) -> LayoutCacheKey {
+    for key in layout.layout_cache.keys_view() {
+        if viewport_matches(key, documents, pane, mode) { return key.clone() }
+    }
+    assert false
+}
+
+/// As in RenderBuffer.diff_rows, dirty padding must also repaint its wide
+/// head. Cell equality includes the scalar, grapheme and unresolved style.
+priv fn compare_paint_row(
+    current: red.ui.RenderBuffer,
+    previous: red.ui.RenderBuffer,
+    y: u64,
+    mut changes: Vec<red.ui.Change>
+) {
+    if y >= current.height { return }
+    let start = y * current.width
+    for x in 0..current.width {
+        let cell = current.cells[start + x]
+        let width = if cell.text.len() == 1 { 1 } else {
+            std.num.max(1, red.text.unicode_utils.display_width(cell.text))
+        }
+        for column in x..std.num.min(x + width, current.width) {
+            if current.cells[start + column] != previous.cells[start + column] {
+                changes.push(red.ui.Change { x, y })
+                break
+            }
+        }
+    }
+}
+
+priv fn commit_grid(mut screen: Screen, painter: Painter) {
+    let current = painter.buffer
+    let previous = std.mem.take(mut screen.previous_render_buffer)
+    let grid = previous ?? red.ui.RenderBuffer.new(current.width, current.height, red.theme.Style.default())
+    if grid.width != current.width || grid.height != current.height {
+        grid.reset(current.width, current.height, red.theme.Style.default())
+    }
+    grid.apply_changes(current, painter.changes)
+    grid.visual_selection = current.visual_selection
+    grid.overlay_rects.clear()
+    grid.overlay_rects.append_copy(current.overlay_rects)
+    grid.shortcut_help_regions.clear()
+    grid.shortcut_help_regions.append_cloned(current.shortcut_help_regions)
+    screen.previous_render_buffer = .Some(move grid)
 }
