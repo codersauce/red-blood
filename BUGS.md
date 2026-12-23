@@ -20,6 +20,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed. It only matters for a file whose last character is a `\r`.
 - **The port** keeps it. Found by Ada in the job `vimlet-signatures`.
 
+### vimlet 0.2.1: `l` can't move past a carriage return inside a line
+
+- **Where:** `normal_cursor` in vimlet's `src/motion.rs:289`. It treats every `\r` as the end of the line and moves the cursor back.
+- **What happens:** with the text `a\rbc`, `l` stays on the `a` however often you press it. `w` does get past it. In Neovim, `l` moves on to the `\r` and then to `b`.
+- **Shortest test:** the text above and the key `l`.
+- **Status:** confirmed in vimlet. It only matters for files with a `\r` in the middle of a line.
+- **The port** keeps it. Found by Astra in the job `vimlet-resolver`.
+
 ### vimlet 0.2.1: pasting a line at the end of a file can lose its last character
 
 - **Where:** `paste` in vimlet's `src/engine/put.rs:113`, and the same in `src/engine/edits.rs:222`. When the file doesn't end with a line break, both put one before the text and remove the last character, expecting it to be the line break. They don't check.
