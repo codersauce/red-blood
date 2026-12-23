@@ -83,6 +83,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
 - **The port** keeps it. Found by Astra in the job `vimlet-edits-operator`.
 
+### trash 5.2.6: moving to a trash on another file system can lose changes
+
+- **Where:** `move_items_no_replace` in `src/freedesktop.rs:530` of the crate, on Linux only. When a rename isn't possible, it copies and then deletes the original.
+- **What happens:** what another program writes to a folder between the copy and the deletion is gone. For a link it copies the file behind it, so the link itself is lost.
+- **When:** rarely, because red picks a trash on the same mounted folder. It can still happen with btrfs subvolumes and in Docker.
+- **Status:** suspected, from the code.
+- **The port** refuses such a move and leaves the file where it is. Found by Astra in the job `trash`.
+
+### trash 5.2.6: a name with `=` comes back shortened
+
+- **Where:** `list` in `src/freedesktop.rs:136`, on Linux only. It splits the line at every `=` and takes the second part.
+- **What happens:** the crate writes `=` as `%3D`, so its own files are fine. A file that another program put into the trash as `Path=/a=b.txt` shows up as `/a`, and red can't undo that deletion.
+- **Status:** suspected, from the code.
+- **The port** keeps it.
+
 ## Rust libraries
 
 ### unicode-width 0.2.1: two variation selectors keep Arabic lam and alef apart
