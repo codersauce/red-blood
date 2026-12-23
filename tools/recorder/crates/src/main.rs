@@ -4,6 +4,7 @@ mod jsonc;
 mod lua;
 mod skim;
 mod unicode;
+mod syntax;
 mod wrap;
 
 fn main() {
@@ -12,6 +13,8 @@ fn main() {
         Some("skim-history") => skim::show_history(),
         Some("skim-speed") => skim::show_speed(),
         Some("lua-slow-pattern") => lua::show_slow_pattern(),
+        Some("syntax-trees") => syntax::record_trees(),
+        Some("syntax-queries") => syntax::record_queries(),
         Some("lua") => lua::record(),
         Some("wrap-speed") => wrap::show_speed(),
         Some("wrap") => wrap::record(),
