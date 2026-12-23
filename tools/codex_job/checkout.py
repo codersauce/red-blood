@@ -69,8 +69,9 @@ def find_problem(task, tree, log):
 
 def lint(task, tree, log):
     """The linter exits with 0 even when it finds something, so read what it prints."""
-    changed = [name for name in names(git("diff", "--name-only", "-z", "HEAD", cwd=tree)) if name.endswith(".blood")]
-    for package in sorted({package_of(tree / name, tree) for name in changed if (tree / name).is_file()}):
+    changed = names(git("diff", "--name-only", "--diff-filter=d", "-z", "HEAD", cwd=tree))
+    changed = [name for name in changed if name.endswith(".blood")]
+    for package in sorted({package_of(tree / name, tree) for name in changed}):
         inside = [str((tree / name).relative_to(package)) for name in changed if (tree / name).is_relative_to(package)]
         status, output = run_sandboxed(f"blood lint {' '.join(inside)}", package, log.with_suffix(".lint.log"))
         if status != 0 or "ok: 0 lint findings" not in output:
