@@ -13,8 +13,10 @@ assert text.eq_str("and two\n")
 ```
 
 Positions count Unicode characters from zero, and ranges exclude their end.
-A line includes its line break, which can be LF, CR, CRLF, VT, FF, NEL,
-U+2028 or U+2029. After a final line break comes one more, empty line.
+A line includes its line break, LF or CRLF. Any other character is text, unlike
+in Ropey, which also breaks lines at a lone CR, VT, FF, NEL, U+2028 and U+2029
+unless its default features are off. After a final line break comes one more,
+empty line.
 
 A bad position stops the program. For positions from outside, such as a
 plugin or a language server, use the variants with `get_` and `try_`, which

@@ -70,6 +70,7 @@ These compile, but behave differently from the Rust they resemble.
 - **Regex alternatives:** `a|ab` on `ab` matches `a` in Rust, but `ab` in Blood's default search. Use the ordered search, `regex.pike`.
 - **`.clone()` copies everything**, also for a whole text. A Ropey clone is nearly free. Borrow, or pass a view.
 - **`Vec` methods that clone:** `get`, `slice`, `find` and `filter`. Prefer `get_view`, `view_of()[a..b]`, `find_index` and `retain`.
+- **Only a line feed ends a line**, and a `\r` right before it belongs to the ending. Any other `\r` is text (improvement 32). Rust red also breaks lines at VT, FF and other characters, and many places check for `\n` or `\r` themselves. Don't copy those checks: ask `rope` for lines, `at_line_end` in vimlet, or one helper per area.
 - **Text positions are bytes.** Slicing `text[a..b]` inside a character ends the program, as in Rust. Rust's `chars()` gives characters, Blood's gives `u32`.
 - **Arguments can change each other:** in `f(p, g(mut p))`, `f` may get `p` after `g` changed it (Blood issue #917). Copy `p` first.
 - **`Map` keeps insertion order** until something is removed, and Rust's `HashMap` has none. Sort where the Rust sorts. Use `std.SecureMap` for keys that come from outside.

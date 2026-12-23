@@ -4,15 +4,6 @@ Simpler designs that came up while porting, for the port, red or vimlet. **None 
 
 Bugs go in `BUGS.md`. Line numbers are those of the commits pinned in `PLAN.md`.
 
-## One rule for where a line ends
-
-- **Where:** vimlet and the port
-- **Today:** about 20 places in vimlet check for `\n` or `\r` themselves, with three different rules. `at_line_end` (`src/motion.rs:242`) counts a `\r` only before a `\n` or at the end, `line_end` (`src/text.rs:101`) drops any `\r` before the end, and `normal_cursor` (`src/motion.rs:289`) stops at every `\r`.
-- **Simpler:** one function says whether a line break starts at a position, and all of them ask it.
-- **Saves:** repeated conditions, and it fixes both `\r` bugs in `BUGS.md`.
-- **Could break:** files with Windows line endings. The recorded cases have a text with them. A lone `\r` would behave as in Neovim, so a few recordings of single functions change, which needs your approval.
-- **Effort:** medium, because every place needs a look.
-
 ## One test program instead of 16
 
 - **Where:** red. The port doesn't have this problem.

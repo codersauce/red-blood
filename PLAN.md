@@ -304,6 +304,7 @@ The rules:
 |---|---|---|---|---|
 | 30 | Sentence motions read only the text around the cursor | They split the whole file into sentences on every key. | Same | Before 2 |
 | 31 | Pasted lines always end with a line break | Text gets lost when a copied line has none. | Same | Before 2 |
+| 32 | One rule for where a line ends | red also ends lines at a form feed and five other characters, and vimlet doesn't. `dd` can delete two lines. | Same | Before 3a |
 
 ### Problems in Rust red that the port fixes
 
@@ -494,7 +495,7 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - A Lua round trip stays under 1 µs. The probe took 0.05 to 0.1.
   - A first parse takes at most 20% longer than in Rust red.
 - **Measured on 2026-12-23, all three limits met:**
-  - `rope` takes 0.42 to 0.96 times as long as `ropey` in the 12 things that `tools/compare-rope` measures.
+  - `rope` takes 0.42 to 1.20 times as long as `ropey` in the 12 things that `tools/compare-rope` measures, with one rule for line endings in both.
   - A Lua round trip with a small record takes 0.63 to 0.72 µs, and 0.55 to 1.05 in Rust.
   - A first parse needs as many processor instructions as in plain C and with the libraries that Cargo built (within 0.2%). Times varied too much with what else ran on this Mac.
 - **Differences so far:**
@@ -683,6 +684,8 @@ Nothing is ported yet, so this lists what we already know. Each phase adds what 
 - A crash in a background task ends the whole program. In Rust red, the file picker's two threads survive one and show an error. The journal makes up for it.
 - The 12 problems listed under "Design improvements" are gone.
 - A line copied without a line break of its own is pasted completely, on a line of its own (improvement 31).
+- Only a line feed ends a line, and a `\r` right before it belongs to the ending (improvement 32). In Rust red, a lone `\r`, VT, FF, NEL, U+2028 and U+2029 also do.
+- A color such as `#1éé1` in a theme is reported as invalid. In Rust red, it ends the editor.
 - Old session folders get deleted (proposal 5).
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - Downloads need `curl`.
@@ -1094,3 +1097,4 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 | 29 | - | - | `red/providers/codex/`: `models`, `sessions`, `history` | As for number 25, plus a stop and an error at every step. |
 | 30 | - | - | `vimlet/motion/`: `objects` | 300 random texts give the same answers as in Rust. Reading further than three paragraphs from the cursor ends the test. |
 | 31 | - | - | `vimlet/engine/`: `put`; `vimlet/engine/edits/`: `resolve` | 186 pastes, with and without the line break, give the same text and cursor as in Neovim. |
+| 32 | - | `red/search/`: `detail` | `pkg/rope/`: `scan`; `vimlet/`: `text`; `vimlet/motion/`: `resolver`; `vimlet/engine/`: `put`; `red/filetype/`: `document` | 417 key sequences in lines with such characters end as in Neovim. |

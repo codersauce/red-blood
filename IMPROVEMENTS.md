@@ -197,7 +197,7 @@ They come from six reviews of Rust red on 2026-12-23. Paths are relative to `src
 
 ## vimlet
 
-You approved these two after the pilot. They came from `IDEAS.md`.
+You approved the first two after the pilot, and the third after phase 2. They came from `IDEAS.md`.
 
 ### 30. Sentence motions read only the text around the cursor
 
@@ -210,6 +210,12 @@ You approved these two after the pilot. They came from `IDEAS.md`.
 - **Today:** `paste` (`src/engine/put.rs:113`, `src/engine/edits.rs:222`) expects a register of whole lines to end with a line break, but a host can fill one without it. Then lines run together, or the last character gets lost.
 - **In the port:** Pasting adds the missing line break, in one place. The register keeps what the host put in. The idea was to add it there, but that would have changed recorded answers, and red compares the register with its own text before each paste (`src/editor/file_vim.rs:268`). Done.
 - **Keep:** An empty register, and pasting over a block of text by columns when the register holds a block.
+
+### 32. One rule for where a line ends
+
+- **Today:** red's text buffer also ends a line at a lone `\r`, VT, FF, NEL, U+2028 and U+2029, and vimlet only at `\n`. So `dd` can delete two lines. Inside vimlet, about 20 places check for `\n` or `\r` themselves, with three different rules.
+- **In the port:** Only a line feed ends a line, and a `\r` right before it belongs to the ending, as in Neovim. Any other `\r` is text and counts as punctuation. `rope`, `vimlet` and red follow the same rule, and so does [vimlet's pull request 7](https://github.com/codersauce/vimlet/pull/7). Done, except for the parts of red that aren't ported yet.
+- **Keep:** Everything about `\n` and `\r\n`. You approved the recordings that changed.
 
 ## Small ones
 

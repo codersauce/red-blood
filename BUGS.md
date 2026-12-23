@@ -42,7 +42,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** with the text `ab\r` and no line feed, `D` on the `a` leaves the `\r` behind. Neovim 0.12.1 deletes all three characters, and its `$` goes to the third one instead of the second.
 - **Shortest test:** `(&"ab\r").line_end(0)` gives 2 instead of 3.
 - **Status:** confirmed. It only matters for a file whose last character is a `\r`.
-- **The port** keeps it. Found by Ada in the job `vimlet-signatures`.
+- **The port** fixes it with one rule for line endings (improvement 32), as does [vimlet's pull request 7](https://github.com/codersauce/vimlet/pull/7). Found by Ada in the job `vimlet-signatures`.
 
 ### vimlet 0.2.1: `l` can't move past a carriage return inside a line
 
@@ -50,7 +50,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** with the text `a\rbc`, `l` stays on the `a` however often you press it. `w` does get past it. In Neovim, `l` moves on to the `\r` and then to `b`.
 - **Shortest test:** the text above and the key `l`.
 - **Status:** confirmed in vimlet. It only matters for files with a `\r` in the middle of a line.
-- **The port** keeps it. Found by Astra in the job `vimlet-resolver`.
+- **The port** fixes it as above. Found by Astra in the job `vimlet-resolver`.
 
 ### vimlet 0.2.1: `cc` fails on a line that starts with a lone carriage return
 
@@ -61,7 +61,25 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Where:** `parse_rgb` in `src/color.rs:117`. It cuts the text after "#" at fixed places, and `#1éé1` or `#€€` have a letter there that takes several bytes.
 - **Status:** confirmed by calling the function. A typing mistake like that in a theme of your own is unlikely.
-- **The port** has to decide: it can report the same "invalid digit" error as for other wrong colors.
+- **The port** reports the color as invalid, with the same "invalid digit" error as for other wrong colors.
+
+### red 0.17.0: saving a setting may double carriage returns
+
+- **Where:** `src/config.rs:2781`. If every line of `config.toml` ends in `\r\n`, it replaces each `\n` of the new text by `\r\n`, also one that already has a `\r` before it.
+- **Status:** suspected. It depends on whether the function that makes the new text keeps the old line endings.
+- **The port** hasn't got there yet. Found by Ada in the job `signatures-system`.
+
+### vimlet 0.2.1: `o` mixes line endings in a Windows file
+
+- **Where:** `o!` on the first line of `x\r\ny`. The text becomes `x\n!\r\ny`, so the first line loses its `\r`.
+- **Status:** seen in vimlet while recording, not checked in red. Neovim doesn't have the problem, because it takes the `\r` out of such a file while it's open.
+- **The port** keeps it.
+
+### vimlet 0.2.1: words end at a form feed
+
+- **Where:** `kind` in `src/motion.rs`. It counts VT, FF and NEL as spaces, and Neovim as punctuation, so `w` and `e` stop at different places.
+- **Status:** confirmed in vimlet, compared with Neovim. Such characters are rare.
+- **The port** keeps it.
 
 ### vimlet 0.2.1: `d2i(` does nothing when two pairs touch
 
