@@ -1,0 +1,233 @@
+// Durable file publication and crash checkpoints for improvement 4.
+// src/file_io.rs and the other atomic writers share this sequence in save/write.blood.
+namespace red.system.save
+
+// An exact mode includes group write even on hosts whose umask removes it.
+priv const REPLACE_FILE: Options = Options { permissions: .Exact(0o660), replace: true }
+
+priv const OLD_TEXT: str = "old text\n"
+priv const NEW_TEXT: str = "replacement\n"
+priv const WRITE_STEPS: [Step; 9] = [
+    .OpenDirectory, .CreateTemporary, .Write, .SetPermissions, .SyncFile,
+    .CloseFile, .BeforePublish, .Rename, .SyncDirectory
+]
+// Reserve a range of normal exit statuses distinct from success and test traps.
+priv const CHECKPOINT_EXIT: u8 = 40
+
+test "a new file uses the requested creation mode subject to the umask" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("create")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("new")?)
+        // Sample the same umask without changing process-wide state.
+        let reference = std.path.OsPath.from_str(dir.join("reference")?)
+        let fd = std.sys.Fs.open_mode_os(reference, .CreateNew, 0o666)?
+        std.sys.Fs.close(move fd)?
+        let options = Options { permissions: .Create(0o666), replace: false }
+        write(path, NEW_TEXT, options)?
+        assert std.sys.Fs.read_text_os(path)? == NEW_TEXT
+        assert file_permissions(path)? == file_permissions(reference)?
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+
+        red.system.file_io.set_test_mode(path.to_str()?, 0o600)?
+        write(path, OLD_TEXT, Options { replace: true, ..options })?
+        assert std.sys.Fs.read_text_os(path)? == OLD_TEXT
+        assert file_permissions(path)? == file_permissions(reference)?
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "exact permissions apply to new files and replacements" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("exact")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("record")?)
+        write(path, OLD_TEXT, Options { permissions: .Exact(0o600), replace: false })?
+        assert file_permissions(path)? == 0o600
+        assert std.sys.Fs.read_text_os(path)? == OLD_TEXT
+        write(path, NEW_TEXT, REPLACE_FILE)?
+        assert file_permissions(path)? == 0o660
+        assert std.sys.Fs.read_text_os(path)? == NEW_TEXT
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "no replace refuses an existing file and cleans up the temporary" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("occupied")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("existing")?)
+        std.sys.write_text(path.to_str()?, OLD_TEXT)?
+        let options = Options { permissions: .Create(0o666), replace: false }
+        assert_exists_error(try write(path, NEW_TEXT, options))
+        assert_old_file_only(dir, path)?
+    }
+}
+
+test "replacement changes the link itself and leaves its target untouched" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("replace-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let link = dir.join("link")?
+        let target = dir.join("target")?
+        std.sys.write_text(target, OLD_TEXT)?
+        std.sys.Fs.symlink("target", link)?
+        let path = std.path.OsPath.from_str(link)
+        assert_exists_error(try write(path, NEW_TEXT, Options { replace: false, ..REPLACE_FILE }))
+        assert std.sys.Fs.read_link(link)? == "target"
+        assert std.sys.Fs.read_text(target)? == OLD_TEXT
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+
+        write(path, NEW_TEXT, REPLACE_FILE)?
+        assert std.sys.Fs.lstat(link)?.kind == .File
+        assert std.sys.Fs.read_text(link)? == NEW_TEXT
+        assert std.sys.Fs.read_text(target)? == OLD_TEXT
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "a dangling link also occupies a no replace destination" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("dangling")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let link = dir.join("link")?
+        std.sys.Fs.symlink("absent", link)?
+        let options = Options { permissions: .Exact(0o600), replace: false }
+        assert_exists_error(try write(std.path.OsPath.from_str(link), NEW_TEXT, options))
+        assert std.sys.Fs.read_link(link)? == "absent"
+        assert !std.sys.Fs.exists(dir.join("absent")?)?
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "the byte limit is inclusive and oversized contents never reach staging" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("limit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("record")?)
+        std.sys.write_text(path.to_str()?, OLD_TEXT)?
+        let options = Options { max_bytes: .Some(2), ..REPLACE_FILE }
+        let result = try write_observed(
+            .None, path, "é!", options, { _ => .Ok(()) },
+            { step => assert step != .CreateTemporary }
+        )
+        assert result is .Err(error) && error.cause == .TooLarge { size: 3, limit: 2 }
+        assert_old_file_only(dir, path)?
+        write(path, "é", options)?
+        assert std.sys.Fs.read_text_os(path)? == "é"
+    }
+}
+
+test "a missing destination folder fails before creating a temporary" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("missing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("absent/file")?)
+        let result = try write(path, NEW_TEXT, REPLACE_FILE)
+        assert result is .Err(error) && error.step == .OpenDirectory
+            && error.cause is .Io(io) && io.kind == .NotFound
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "a failed final check removes the staged file even after a nested sync failure" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("record")?)
+        std.sys.write_text(path.to_str()?, OLD_TEXT)?
+        let backup = dir.join("backup")?
+        let result = try write_checked(.None, path, NEW_TEXT, REPLACE_FILE) { _ =>
+            .Err(Error {
+                path: std.path.OsPath.from_str(backup),
+                step: .SyncDirectory,
+                cause: .Io(std.sys.io(.Denied, backup))
+            })
+        }
+        assert result is .Err(error) && error.step == .BeforePublish && !error.published()
+        assert_old_file_only(dir, path)?
+    }
+}
+
+test "a crash after every write step leaves only complete old or new text" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        let observed: Vec<Step> = []
+        // At most one checkpoint per byte plus the non-write steps and a final full run.
+        for stop in 1..=WRITE_STEPS.len() + NEW_TEXT.len() {
+            let (status, text) = observe_crash(stop)?
+            assert text == OLD_TEXT || text == NEW_TEXT
+            if status == 0 {
+                assert text == NEW_TEXT
+                assert observed.view_of().eq(WRITE_STEPS)
+                return
+            }
+            // A signal, timeout or trap must never count as a checkpoint.
+            assert (status & 255) == 0
+            let code = status >> 8
+            assert code >= CHECKPOINT_EXIT.to_i32()
+            let index = (code - CHECKPOINT_EXIT.to_i32()).to_u64()
+            assert index < WRITE_STEPS.len()
+            let step = WRITE_STEPS[index]
+            if step is .Rename | .SyncDirectory { assert text == NEW_TEXT }
+            else { assert text == OLD_TEXT }
+            // Adjacent Write checkpoints are partial writes of this same payload.
+            if step == .Write && !observed.is_empty() && observed[observed.len() - 1] == .Write {
+                continue
+            }
+            observed.push(step)
+        }
+        assert false
+    }
+}
+
+priv fn file_permissions(
+    path: std.path.OsPath
+) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_os(path)?.mode & 0o7777
+}
+
+priv fn assert_exists_error(result: Result<(), Error>) needs { std.r#test.Asserts } {
+    assert result is .Err(error) && error.step == .Rename
+        && error.cause is .Io(io) && io.kind == .Exists
+}
+
+priv fn assert_old_file_only(
+    dir: std.r#test.TempDir,
+    path: std.path.OsPath
+) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    assert std.sys.Fs.read_text_os(path)? == OLD_TEXT
+    assert std.sys.Fs.list(dir.path())?.len() == 1
+}
+
+// Remove the entire fixture before asserting on the child's exit. A failing
+// assertion skips defer, and a crash can strand a temporary sibling.
+priv fn observe_crash(
+    stop: u64
+) -> (i32, str) needs { red.system.file_io.TestFiles, std.r#test.TrapChild }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let dir = red.system.file_io.test_directory("crash")?
+    defer std.r#test.TempDir.close(move dir)?
+    let path = std.path.OsPath.from_str(dir.join("record")?)
+    std.sys.write_text(path.to_str()?, OLD_TEXT)?
+    let status = std.r#test.run_child({ => crash_after(path, stop) })?
+    (status, std.sys.Fs.read_text_os(path)?)
+}
+
+priv fn crash_after(
+    path: std.path.OsPath,
+    stop: u64
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } {
+    let count: u64 = 0
+    let result = try write_observed(.None, path, NEW_TEXT, REPLACE_FILE, { _ => .Ok(()) }) { step =>
+        count += 1
+        if count == stop {
+            for i in 0..WRITE_STEPS.len() {
+                if step == WRITE_STEPS[i] { std.os.exit(CHECKPOINT_EXIT + i.to_u8()) }
+            }
+            assert false
+        }
+    }
+    assert result.is_ok()
+    // The uninterrupted run must have passed all checkpoints seen by the parent.
+    assert count + 1 == stop
+}

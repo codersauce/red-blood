@@ -82,6 +82,8 @@ These compile, but behave differently from the Rust they resemble.
 
 ### Packages and tests
 
+- **`package does not declare capability .Ffi`** also appears if a package has `ffi` but one that depends on it doesn't say `allow_ffi: true`. Every `Dep` on a package that reaches C needs it, tests included.
+
 - **Expected values come from running the Rust:** from its tests, or from recordings in `fixtures`. Never work one out by hand.
 - **Tests go into files of their own,** next to the code: `detector.blood` has `detector_tests.blood`.
 - **Private helpers** are shared by all files of a package, so their names have to be unique in it. Name them after their topic, such as `parser_take_count`.

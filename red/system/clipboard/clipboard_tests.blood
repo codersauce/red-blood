@@ -1,0 +1,264 @@
+// Attachment and terminal clipboard tests from src/clipboard.rs and src/clipboard/transport.rs.
+// The frontend supplies a captured stdout and a fresh environment for each session.
+namespace red.system.clipboard
+
+priv bundle TestTerminal = {
+    std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.SystemFs,
+    std.sys.SystemProcess, clipboard.PasteboardSys
+}
+
+test "confirmed system write supersedes an earlier deferred copy only on success" {
+    provide { TestTerminal, std.tasks.PoolTasks } {
+        let owner = ClientClipboard.new()
+        defer ClientClipboard.close(move owner)
+        let provider = ClipboardProvider.from_client(owner.share())
+        defer ClipboardProvider.close(move provider)
+        owner.set_attached(true)
+        let requests = std.sync.Channel.new<ClipboardRequest>(0)
+        defer release_requests(move requests)
+        owner.set_reader(requests.sink(), .Some(ClipboardCapabilities.default()))
+
+        for accepted in [false, true] {
+            provider.set_text("deferred")?
+            scope {
+                let client = fork { acknowledge_copy(requests, accepted) }
+                let result = try provider.copy_system_for_edit("new", { _ => .Ok(()) })
+                std.tasks.Task.join_ok(move client)
+                assert result.is_ok() == accepted
+            }
+            let pending: Option<str> = if accepted { .None } else { .Some("deferred") }
+            assert owner.take_write() == pending
+        }
+    }
+}
+
+test "detached background copies require an attachment and never replay" {
+    provide { TestTerminal } {
+        let client = ClientClipboard.new()
+        defer ClientClipboard.close(move client)
+        let provider = ClipboardProvider.from_client(client.share())
+        defer ClipboardProvider.close(move provider)
+        assert (try provider.set_text("unattached")).is_err()
+        client.set_attached(true)
+        provider.set_text("first")?
+        provider.set_text("latest")?
+        client.begin_input(move .None)
+        assert provider.get_text()? == .Some("latest")
+        client.finish_input()
+        assert client.take_write() == .Some("latest")
+        assert client.take_write().is_none()
+
+        provider.set_text("discard on disconnect")?
+        client.set_attached(false)
+        client.set_attached(true)
+        assert client.take_write().is_none()
+    }
+}
+
+test "detached copy preserves the existing one MiB plugin limit" {
+    provide { TestTerminal } {
+        let client = ClientClipboard.new()
+        defer ClientClipboard.close(move client)
+        let provider = ClipboardProvider.from_client(client.share())
+        defer ClipboardProvider.close(move provider)
+        client.set_attached(true)
+        // Keep the allocation bounded even if the configured limit changes.
+        let mebibyte: u64 = 1024 * 1024
+        assert MAX_CLIPBOARD_BYTES == mebibyte
+        provider.set_text("x".repeat(mebibyte))?
+        assert (try provider.set_text("x".repeat(mebibyte + 1))).is_err()
+        assert client.take_write() is .Some(text) && text.len() == MAX_CLIPBOARD_BYTES
+    }
+}
+
+@target(os: "linux")
+test "native primary selection is independent of system clipboard" {
+    provide { TestTerminal } {
+        let dir = red.system.file_io.test_directory("selections")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        install_xclip(dir)?
+        let config = ClipboardConfig { backend: .Native }
+        let owner = SessionClipboard.new(config)
+        defer SessionClipboard.close(move owner)
+        let peer = SessionClipboard.new(config)
+        defer SessionClipboard.close(move peer)
+        owner.set_text("system")?
+        owner.copy_primary("primary 👻", { _ => .Ok(()) })?
+        assert peer.read_primary()? == .Some("primary 👻")
+        peer.copy_primary("external", { _ => .Ok(()) })?
+        assert owner.read_primary()? == .Some("external")
+        assert owner.get_text()? == .Some("system")
+    }
+}
+
+test "herdr without SSH variables uses the terminal clipboard" {
+    for marker in ["HERDR_ENV", "TERM_PROGRAM"] {
+        provide { TestTerminal } {
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Env.Test.set("TERM", "xterm-256color")
+            std.sys.Env.Test.set(marker, if marker == "HERDR_ENV" { "1" } else { "herdr" })
+            let session = SessionClipboard.new(ClipboardConfig.default())
+            defer SessionClipboard.close(move session)
+            assert session.diagnostic().contains("ssh=false")
+            assert session.backend == .Osc52
+            assert session.diagnostic().contains("herdr=true")
+            let output = std.bytes.Bytes.new()
+            let text = "café 👻\nsecond\r\n\x1b]52;c;bad\x07"
+            assert copy_to_output(session, text, mut output)? == .Sent
+            let bytes = output.view_of()
+            assert bytes[..7].eq(b"\x1b]52;c;")
+            let decoded = std.enc.base64_decode_vec(bytes[7..bytes.len() - 1], .Standard)?
+            assert decoded == std.bytes.of_str(text)
+            assert bytes[bytes.len() - 1] == 7
+            assert session.get_text()?.is_none()
+        }
+    }
+}
+
+test "OSC52 primary selection uses a separate bounded target" {
+    provide { TestTerminal } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let session = SessionClipboard.new(ClipboardConfig { backend: .Osc52, max_bytes: 5 })
+        defer SessionClipboard.close(move session)
+        let output = std.bytes.Bytes.new()
+        assert session.primary_selection() == .WriteOnly
+        assert session.read_primary()?.is_none()
+        let _ = copy_to_output(session, "b", mut output)?
+        primary_to_output(session, "a", mut output)?
+        assert (try primary_to_output(session, "123456", mut output)).is_err()
+        assert output.view_of().eq(b"\x1b]52;c;Yg==\x07\x1b]52;p;YQ==\x07")
+    }
+}
+
+test "automatic routing preserves native and headless behavior" {
+    provide { TestTerminal } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        // On macOS even opening a native session would access the general pasteboard.
+        if std.os.target() is .Linux {
+            let dir = red.system.file_io.test_directory("native")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            install_xclip(dir)?
+            assert preferred_backend() == .Native
+        }
+        std.sys.Env.Test.set("SSH_CONNECTION", "1")
+        assert preferred_backend() == .Osc52
+        std.sys.Env.Test.unset("SSH_CONNECTION")
+        std.sys.Env.Test.set("TMUX", "1")
+        assert preferred_backend() == .Osc52
+        std.sys.Stdio.Capture.set_tty(false)
+        assert preferred_backend() == .None
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert preferred_backend() == .None
+    }
+}
+
+test "denied and oversized copies emit nothing" {
+    provide { TestTerminal } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        std.sys.Env.Test.set("SSH_CONNECTION", "1")
+        let session = SessionClipboard.new(ClipboardConfig { max_bytes: 3 })
+        defer SessionClipboard.close(move session)
+        let output = std.bytes.Bytes.new()
+        assert (try copy_to_output(session, "large", mut output)).is_err()
+        assert output.is_empty()
+        let _ = copy_to_output(session, "ok", mut output)?
+        assert !output.is_empty()
+
+        let disabled = SessionClipboard.new(ClipboardConfig { enabled: false })
+        defer SessionClipboard.close(move disabled)
+        output.clear()
+        assert (try copy_to_output(disabled, "private", mut output)).is_err()
+        assert output.is_empty()
+    }
+    provide { TestTerminal } {
+        std.sys.Stdio.Capture.set_tty(false)
+        let no_tty = SessionClipboard.new(ClipboardConfig { backend: .Osc52 })
+        defer SessionClipboard.close(move no_tty)
+        let output = std.bytes.Bytes.new()
+        assert (try copy_to_output(no_tty, "private", mut output)).is_err()
+        assert output.is_empty()
+    }
+}
+
+test "configured backends and invalid limits are validated" {
+    // The config package owns TOML overrides. Exercise the decoded values here.
+    let backend = std.json.decode<ClipboardBackend>(r#""osc52""#)?
+    assert backend == .Osc52
+    assert deserialize_max_bytes(1234)? == 1234
+    assert (try deserialize_max_bytes(0)).is_err()
+    assert (try deserialize_max_bytes(262145)).is_err()
+    assert (try std.json.decode<ClipboardBackend>(r#""unknown""#)).is_err()
+}
+
+priv fn acknowledge_copy(requests: std.sync.Channel<ClipboardRequest>, accepted: bool) {
+    let .Ok(request) = requests.recv_timeout(REPLY_TIMEOUT_NS) else {
+        assert false
+        return
+    }
+    let matches = request.operation is .Write(.System, text) && text == "new"
+    let reply: Result<Option<str>, str> = if accepted { .Ok(.None) } else { .Err("denied") }
+    let sent = ClipboardRequest.respond(move request, move reply)
+    assert matches && sent
+}
+
+priv fn release_requests(move requests: std.sync.Channel<ClipboardRequest>) {
+    std.sync.Channel.close_drain(move requests, reject_request)
+}
+
+priv fn reject_request(move request: ClipboardRequest) {
+    let _ = ClipboardRequest.respond(move request, move .Err("unexpected request"))
+    assert false
+}
+
+priv fn copy_to_output(
+    session: SessionClipboard,
+    text: str,
+    mut output: std.bytes.Bytes
+) -> CopyOutcome needs { clipboard.PasteboardSys, std.sys.Process } fails { clipboard.Error } {
+    session.copy_text(text, { frame =>
+        output.push_bytes(frame)
+        .Ok(())
+    })?
+}
+
+priv fn primary_to_output(
+    session: SessionClipboard,
+    text: str,
+    mut output: std.bytes.Bytes
+) needs { std.sys.Process } fails { clipboard.Error } {
+    session.copy_primary(text, { frame =>
+        output.push_bytes(frame)
+        .Ok(())
+    })?
+}
+
+priv fn preferred_backend() -> ClipboardBackend needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, clipboard.PasteboardSys
+} {
+    let session = SessionClipboard.new(ClipboardConfig.default())
+    defer SessionClipboard.close(move session)
+    session.backend
+}
+
+// Like pkg/clipboard, give both connections only a private helper on PATH.
+priv fn install_xclip(
+    dir: std.r#test.TempDir
+) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("PATH", dir.path())
+    std.sys.Env.Test.set("DISPLAY", ":1")
+    let file = std.sys.Fs.open(dir.join("xclip")?, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, r#"#!/bin/sh
+set -eu
+file="${0%/*}/$2"
+case "$3" in
+    -in) /bin/cat > "$file" ;;
+    -out) /bin/cat "$file" ;;
+    *) exit 15 ;;
+esac
+"#)?
+    std.sys.set_file_mode(file, 0o700)?
+}

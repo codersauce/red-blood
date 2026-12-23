@@ -1,0 +1,214 @@
+// Ordered writes and per-window settings changes for improvement 4.
+// save/saver.blood replaces the separate save paths in src/config.rs and src/preferences.rs.
+namespace red.system.save
+
+priv enum Edit {
+    Replace(str, str)
+    Refuse
+}
+
+// Model a settings encoder that writes LF. The worker owns CRLF preservation.
+impl Change for Edit {
+    fn apply(change: Edit, current: Option<Vec<u8>>) -> Vec<u8> fails { MergeError } {
+        let .Replace(old, new) = change else { fail MergeError { message: "refused" } }
+        let .Some(bytes) = current else { fail MergeError { message: "missing settings" } }
+        let text = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => fail MergeError { message: "invalid settings" }
+        }
+        if !text.contains(old) { fail MergeError { message: "missing setting" } }
+        std.bytes.of_str(text.replace("\r\n", "\n").replace(old, new))
+    }
+}
+
+test "jobs finish in submission order" {
+    provide { red.system.file_io.TestFiles, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("ordered")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("settings")?)
+        with_saver({ saver =>
+            let first = saver.submit(write_job(path, "size=1\n"))?
+            let second = saver.submit(update_job(path, .Config, .Replace("size=1", "size=2")))?
+            let third = saver.submit(update_job(path, .Config, .Replace("size=2", "size=3")))?
+            assert first < second && second < third
+            saver.wait(third)?
+            assert std.sys.Fs.read_text_os(path)? == "size=3\n"
+            assert saver.wait_all()?.is_empty()
+        })?
+    }
+}
+
+test "wait returns its own error and wait all takes the rest in order" {
+    provide { red.system.file_io.TestFiles, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("tickets")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let first = root.join_str("missing/first")
+        let second = root.join_str("missing/second")
+        let third = root.join_str("missing/third")
+        let valid = root.join_str("valid")
+        let final_path = root.join_str("final")
+        with_saver({ saver =>
+            let first_ticket = saver.submit(write_job(first, "a"))?
+            let second_ticket = saver.submit(write_job(second, "b"))?
+            let third_ticket = saver.submit(write_job(third, "c"))?
+            let last = saver.submit(write_job(valid, "ok"))?
+            saver.wait(last)?
+            let error = wait_error(mut saver, second_ticket)?
+            assert error.path == second && error.step == .OpenDirectory
+
+            let _ = saver.submit(write_job(final_path, "done"))?
+            let rest = saver.wait_all()?
+            assert std.sys.Fs.read_text_os(final_path)? == "done"
+            assert rest.len() == 2
+            assert rest[0].ticket == first_ticket && rest[0].error.path == first
+            assert rest[1].ticket == third_ticket && rest[1].error.path == third
+            assert saver.wait_all()?.is_empty()
+            assert std.sys.Fs.read_text_os(valid)? == "ok"
+        })?
+    }
+}
+
+test "finish waits for outstanding writes and reports unclaimed failures" {
+    provide { red.system.file_io.TestFiles, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("finish")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let first = root.join_str("first")
+        let missing = root.join_str("missing/record")
+        let last = root.join_str("last")
+        let (saver, worker) = Saver.new<Edit>()
+        defer Worker.close(move worker)
+        scope {
+            let task = fork { worker.run() }
+            defer std.tasks.Task.join_ok(move task)
+            let start = try saver.submit(write_job(first, "one"))
+            let refused = try saver.submit(write_job(missing, "two"))
+            let end = try saver.submit(write_job(last, "three"))
+            let failures = Saver.finish(move saver)?
+            // Inspect both files before joining. A join could hide an early return.
+            assert start.is_ok() && end.is_ok()
+            assert failures.len() == 1
+            assert refused is .Ok(ticket) && failures[0].ticket == ticket
+            assert failures[0].error.path == missing
+            assert std.sys.Fs.read_text_os(first)? == "one"
+            assert std.sys.Fs.read_text_os(last)? == "three"
+        }
+    }
+}
+
+test "two savers changing different settings in the same file keep both changes" {
+    provide { red.system.file_io.TestFiles, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("windows")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences")?)
+        std.sys.write_text(path.to_str()?, "size=1\nwrap=no\n")?
+        with_saver({ left =>
+            with_saver({ right =>
+                let a = left.submit(update_job(path, .Preferences, .Replace("size=1", "size=2")))?
+                let b = right.submit(update_job(path, .Preferences, .Replace("wrap=no", "wrap=yes")))?
+                left.wait(a)?
+                right.wait(b)?
+            })?
+        })?
+        assert std.sys.Fs.read_text_os(path)? == "size=2\nwrap=yes\n"
+        assert file_permissions(path)? == 0o600
+    }
+}
+
+test "a refused change leaves the file alone" {
+    provide { red.system.file_io.TestFiles, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("refused")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences")?)
+        std.sys.write_text(path.to_str()?, "size=1\n")?
+        let before = std.sys.Fs.stat_os(path)?
+        with_saver({ saver =>
+            let ticket = saver.submit(update_job(path, .Preferences, .Refuse))?
+            let error = wait_error(mut saver, ticket)?
+            assert error.step == .Merge
+            assert error.cause == .Rejected("refused")
+        })?
+        assert std.sys.Fs.read_text_os(path)? == "size=1\n"
+        assert std.sys.Fs.stat_os(path)? == before
+    }
+}
+
+test "config follows a link and preserves permissions and CRLF" {
+    provide { red.system.file_io.TestFiles, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("config")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let target = dir.join("target")?
+        let link = dir.join("config")?
+        std.sys.write_text(target, "size=1\r\nwrap=no\r\n")?
+        red.system.file_io.set_test_mode(target, 0o640)?
+        std.sys.Fs.symlink("target", link)?
+        let path = std.path.OsPath.from_str(link)
+        with_saver({ saver =>
+            let ticket = saver.submit(update_job(path, .Config, .Replace("size=1", "size=2")))?
+            saver.wait(ticket)?
+        })?
+        assert std.sys.Fs.read_link(link)? == "target"
+        assert std.sys.Fs.read_text(target)? == "size=2\r\nwrap=no\r\n"
+        assert file_permissions(std.path.OsPath.from_str(target))? == 0o640
+    }
+}
+
+test "preferences refuse a link and leave its target alone" {
+    provide { red.system.file_io.TestFiles, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("preferences")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let target = dir.join("target")?
+        let link = dir.join("preferences")?
+        std.sys.write_text(target, "size=1\n")?
+        std.sys.Fs.symlink("target", link)?
+        let path = std.path.OsPath.from_str(link)
+        with_saver({ saver =>
+            let update = update_job(path, .Preferences, .Replace("size=1", "size=2"))
+            let ticket = saver.submit(move update)?
+            let _ = wait_error(mut saver, ticket)?
+        })?
+        assert std.sys.Fs.read_link(link)? == "target"
+        assert std.sys.Fs.read_text(target)? == "size=1\n"
+    }
+}
+
+@inline
+priv fn with_saver(
+    exercise: (mut Saver<Edit>) -> () fails E
+) needs { std.r#test.Asserts, std.tasks.Tasks, std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys }
+    fails { E, std.sync.ChannelClosed } {
+    let (saver, worker) = Saver.new<Edit>()
+    defer Worker.close(move worker)
+    scope {
+        let task = fork { worker.run() }
+        defer std.tasks.Task.join_ok(move task)
+        defer {
+            let failures = Saver.finish(move saver)?
+            assert failures.is_empty()
+        }
+        exercise(mut saver)?
+    }
+}
+
+priv fn write_job(path: std.path.OsPath, text: str) -> Job<Edit> {
+    .Write { path: path.clone(), contents: std.bytes.of_str(text), options: REPLACE_FILE }
+}
+
+priv fn update_job(
+    path: std.path.OsPath,
+    settings: Settings,
+    move change: Edit
+) -> Job<Edit> {
+    .Update { path: path.clone(), settings, change: move change }
+}
+
+priv fn wait_error(
+    mut saver: Saver<Edit>,
+    ticket: Ticket
+) -> Error fails { std.sync.ChannelClosed, NotFound } {
+    saver.wait(ticket) catch {
+        Error { path, step, cause } => return Error { path, step, cause },
+        _ => ?
+    }
+    fail NotFound {}
+}
