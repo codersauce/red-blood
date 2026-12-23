@@ -39,6 +39,7 @@ Two habits prevent accidents:
 6. **Turn repeated mistakes into rules.** When the same error shows up twice, add it to `PORTING.md`, or to an automated check if one can catch it.
 7. **Review with fresh eyes.** Give a reviewer the Rust, the Blood, the fixtures and the task's improvements, but not the author's reasoning, and ask it to find differences in behavior. No model reviews its own work.
 8. **Keep parallel agents apart.** Give each its own worktree, and don't let them use `git stash` or `git reset`. Agents sharing a folder have overwritten each other's work.
+9. **Limit what you run.** Start anything that runs random or generated input, or that runs in the background, with `tools/limited`, which stops it at a memory or time limit. A program that can allocate very fast also needs a limit inside, as in `tools/recorder/limits.rs`.
 
 ## Handing work to Codex
 

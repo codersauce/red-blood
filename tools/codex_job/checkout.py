@@ -1,11 +1,8 @@
 """A job's branch and folder on this machine: taking in results, checking and committing them."""
-import contextlib
-import os
-import signal
 import subprocess
 
 from .common import Stop, git, snapshot
-from .settings import BLOOD_PACKAGES, CHECK_MINUTES, JOBS, LONG_FILE
+from .settings import BLOOD_PACKAGES, CHECK_GB, CHECK_MINUTES, JOBS, LONG_FILE, ROOT
 
 
 def starting_commit(task):
@@ -94,18 +91,12 @@ def run_sandboxed(script, folder, log):
     script = ('export PATH="$HOME/.blood/bin:$PATH"\n'
               f'export BLOOD_PKG_CACHE="$(git rev-parse --show-toplevel)/{BLOOD_PACKAGES}"\n{script}')
     with log.open("wb") as out:
-        process = subprocess.Popen(
-            ["codex", "sandbox", "-P", ":workspace", "--", "sh", "-c", script],
-            cwd=folder, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-        try:
-            status = process.wait(CHECK_MINUTES * 60)
-        except subprocess.TimeoutExpired:
-            status = f"'stopped after {CHECK_MINUTES} minutes'"
-        finally:  # also ends anything the script left running, such as a program stuck in a loop
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        # `limited` also ends anything the script left running, such as a program stuck in a loop.
+        status = subprocess.run(
+            [ROOT / "tools/limited", "--gb", str(CHECK_GB), "--seconds", str(CHECK_MINUTES * 60), "--",
+             "codex", "sandbox", "-P", ":workspace", "--", "sh", "-c", script],
+            cwd=folder, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+        ).returncode
     return status, log.read_text(encoding="utf-8", errors="replace").strip()
 
 

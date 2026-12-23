@@ -376,13 +376,13 @@ Three more dependencies don't need a library of their own. Workspace search gets
 That's about 640 porting jobs. There are no dates here, because nothing has been measured yet. After the pilot I'll add a forecast of time and tokens, in two parts:
 
 - **Codex:** the time, tokens and tries of every job, from `codex-job log`.
-- **Claude:** what I use myself, for recordings, task files, reviews, merges and my subagents, from the script in step 8 of the groundwork. The forecast keeps what grows with the number of jobs apart from what doesn't, such as building the recorder. This part isn't small: the planning has taken about 1.4 million output tokens so far, half of them in subagents.
+- **Claude:** what I use myself, for recordings, task files, reviews, merges and my subagents, from the script in step 8 of the groundwork. The forecast keeps what grows with the number of jobs apart from what doesn't, such as building the recorder. This part isn't small: the planning took about 1.7 million output tokens, 0.76 million of them in subagents.
 
 ### 0. Groundwork
 
-1. **Connect the jail.** Done on 2026-12-23: you ran `tools/codex-job setup` with the pins above, and both copies match. It has to run again whenever a pin changes. The jail runs macOS on arm64. We don't know its tools yet, so the first job lists them.
-2. **Give workers Blood's packages,** since they have no network. A committed copy works offline if it includes all of the cache's receipt files (checked), and takes about 16 MB. `codex-job` needs one change, to set `BLOOD_PKG_CACHE` for workers and checks.
-3. **Set up the workspace:** every package from the table, `todo`, a `.gitignore`, and a `red-blood` program that says what isn't ported.
+1. **Connect the jail.** Done on 2026-12-23: you ran `tools/codex-job setup` with the pins above, and both copies match. It has to run again whenever a pin changes. The jail runs macOS on arm64. `RESEARCH.md` lists its tools.
+2. **Give workers Blood's packages,** since they have no network. Done: `third_party/blood-packages` holds a copy (12 MB), and `tools/codex-job setup` sends it to the folder that `BLOOD_PKG_CACHE` names in the jail. Workers can't make lock files, so I add packages here and commit `package.lock` before a job starts. Packages that need special permissions (`diff`, `walk`, `watch`, `pty`, `vt`) get added when their area starts.
+3. **Set up the workspace.** Done: every package from the table, `todo`, a `.gitignore`, and a `red-blood` program that says what isn't ported.
 4. **Build the recorder and the replayer,** then record what phases 1 and 3 need. For vimlet, that's Neovim 0.12.1's answers to its 393 key sequences. Its 14 command-line cases already contain theirs. The recorder replaces paths from this Mac with placeholders, so recordings work on other machines and show nothing private.
 5. **Measure Rust red's speed** on this Mac.
 6. **Write the first rules in `PORTING.md`,** from "Look-alikes" in `RESEARCH.md` and what I checked for this plan:

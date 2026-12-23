@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Records how vimlet answers key sequences, into vimlet/fixtures/. Run `tools/recorder/setup` first.
+
+keys.jsonl      vimlet's own 393 sequences, with Neovim 0.12.1's final state. Fails if vimlet and Neovim disagree.
+random.jsonl    random sequences, for code that the 393 don't reach. Only Rust vimlet has answered these.
+                Each one runs in a process of its own with limits. One that breaks them is named and left out.
+command_line.json    vimlet's 14 cases for the command line, which already contain Neovim's answers
+"""
+import importlib.util
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RUST = ROOT / ".rust/vimlet"
+NEOVIM = ROOT / ".rust/nvim-0.12.1/bin/nvim"
+COVERAGE_TOOLS = ROOT / ".rust/llvm-tools/llvm-tools-preview/lib/rustlib/aarch64-apple-darwin/bin"
+FIXTURES = ROOT / "vimlet/fixtures"
+
+SEED = 20261223
+CANDIDATES = 1500  # random sequences to choose from
+ANYWAY = 250  # how many to keep even though they reach no new code, because they use other data
+TOO_LONG = "stopped: too long"  # what the recorder writes when a macro calls itself without end
+
+TEXTS = [
+    "one two three\nfour five\n\nsix seven eight\n",
+    "fn main() {\n    let x = foo(bar[1], \"a b\");\n\tprintln!(\"{x}\");\n}\n",
+    "éa\u0301ne zwölf 世界 👨‍👩‍👧 x\u00ady\ttab\n  indented 世\n",
+    "Hello world. This is it!  Next?\n\nNew paragraph here.\nStill it. (\"Yes.\")  No.\n\n\nLast.",
+    "",
+    "\n\n\n",
+    "o",
+    "a_b-c.d foo::bar 'quo\\'ted' `tick` (a (b) c) {d} [e] <f>",
+    "aaa\nbb\n\tc\nbbbb\naaa",
+    "TODO  one  \n  two\t\nthree   \n\n  four",
+    "one\r\ntwo two\r\nthree\r\n",
+]
+
+MOTIONS = ["h", "l", "j", "k", "0", "^", "$", "w", "W", "b", "B", "e", "E", "ge", "gE", "gg", "G", "%", "{", "}", "(", ")",
+           "fo", "Fo", "to", "Tt", "f(", ";", ",", "/", "?", "n", "N", "`a", "'a", "'z", "<BS>", " ", "<Left>",
+           "<Right>", "<Up>", "<Down>", "<Home>", "<End>", "50%", "2G", "3w", "2j", "4l", "2fo", "10h"]
+OBJECTS = [scope + kind for scope in "ia" for kind in "wWsp()b[]{}B<>\"'`z"]
+OPERATORS = ["d", "c", "y", "gu", "gU", "g~", ">", "<", "gq"]
+SINGLE = ["x", "X", "D", "C", "Y", "s", "S", "p", "P", "~", "J", "gJ", "u", "U", "<C-r>", ".", "3.", "3x", "2p", "3J", "<Del>",
+          "2u", "gv", "ro", "r世", "3ro", "r<CR>", "r<Esc>", "<Esc>", "z", "Z", "<CR>", "<Tab>", "gz", "d]a", "y[b"]
+TYPED = ["a", "o", " ", "word", "(x)", "é", "世", "👨‍👩‍👧", "<CR>", "<BS>", "<BS>", "<Del>", "<Tab>", "<Left>", "<Right>",
+         "<Up>", "<Down>", "<Home>", "<End>", "\u0301"]
+MACROS = ["qa", "qB", "q", "q-", "@a", "@@", "2@a", "@b", "@z"]
+
+
+def main():
+    subprocess.run(["cargo", "build", "-q", "--release", "--locked", "--example", "record"], cwd=RUST, check=True)
+    prove_limits()
+    if sys.argv[1:] == ["find-bad"]:
+        record_each(random_cases())
+        return
+    FIXTURES.mkdir(exist_ok=True)
+    known = [
+        {"name": case.get("name", case["keys"]), "text": case["text"], "cursor": case.get("cursor", 0),
+         "keys": case["keys"], "check": case.get("check", ["text", "cursor", "mode", "register", "register_type"])}
+        for case in json.loads((RUST / "tests/conformance.json").read_text())
+    ]
+    recordings = record(known)
+    ask_neovim(known, recordings)
+    save("keys.jsonl", recordings)
+
+    save("random.jsonl", record_each(choose(known, random_cases())))
+    shutil.copy(RUST / "tests/command_line.json", FIXTURES)
+
+
+def record(cases, *options):
+    lines = "".join(json.dumps(case) + "\n" for case in cases)
+    done = subprocess.run([RUST / "target/release/examples/record", *options], input=lines, capture_output=True,
+                          text=True, check=True, timeout=30)
+    return [json.loads(line) for line in done.stdout.splitlines()]
+
+
+def record_each(cases, *options):
+    """Records each sequence in its own process. Names the ones that break a limit and leaves them out."""
+    def attempt(case):
+        try:
+            return record([case], *options)[0]
+        except subprocess.CalledProcessError as error:
+            print(f"Left out: {error.stderr.strip()[-200:]}\n    {json.dumps(case, ensure_ascii=False)}")
+            return None
+
+    with ThreadPoolExecutor(4) as pool:
+        recordings = pool.map(attempt, cases)
+        return [recording for recording in recordings if recording and recording["after"][-1]["steps"][-1] != TOO_LONG]
+
+
+def prove_limits():
+    names = ["allocates without end", "never ends", "behaves"]
+    began = time.monotonic()
+    good = record_each([{"name": name, "text": "a", "keys": "x"} for name in names], "misbehave")
+    if [recording["name"] for recording in good] != ["behaves"] or time.monotonic() - began > 15:
+        raise SystemExit("The limits in tools/recorder/limits.rs don't work, so nothing random gets run.")
+    print("The limits work: both sequences above broke one on purpose.\n")
+
+
+def save(name, recordings):
+    text = "".join(json.dumps(recording, ensure_ascii=False) + "\n" for recording in recordings)
+    (FIXTURES / name).write_text(text)
+    keys = sum(len(recording["after"]) for recording in recordings)
+    print(f"{name}: {len(recordings)} sequences, {keys} keys, {len(text.encode()) // 1024} KB")
+
+
+# --- Neovim -----------------------------------------------------------------------------------
+
+
+def ask_neovim(cases, recordings):
+    """Adds Neovim's final state to each recording, and compares it with vimlet's, the way vimlet's own script does."""
+    spec = importlib.util.spec_from_file_location("conformance", RUST / "scripts/conformance.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    version = subprocess.check_output([NEOVIM, "--version"], text=True).splitlines()[0]
+    if version != script.VERSION:
+        raise SystemExit(f"Expected {script.VERSION}, got {version}")
+
+    def observe(case):
+        with tempfile.TemporaryDirectory(prefix="vimlet-nvim-") as scratch:
+            return script.observe(case, str(NEOVIM), Path(scratch))
+
+    subprocess.run(["cargo", "build", "-q", "--release", "--locked", "--example", "trace"], cwd=RUST, check=True)
+    lines = "".join(json.dumps(case) + "\n" for case in cases)
+    done = subprocess.run([RUST / "target/release/examples/trace"], input=lines, capture_output=True, text=True, check=True)
+    vimlet = [json.loads(line) for line in done.stdout.splitlines()]
+    with ThreadPoolExecutor(8) as pool:
+        neovim = list(pool.map(observe, cases))
+    different = 0
+    for case, recording, theirs, ours in zip(cases, recordings, neovim, vimlet, strict=True):
+        recording["neovim"] = {field: theirs[field] for field in case["check"]}
+        for field in case["check"]:
+            if theirs[field] != ours[field]:
+                different += 1
+                print(f"{case['name']}: {field} is {theirs[field]!r} in Neovim and {ours[field]!r} in vimlet")
+    if different:
+        raise SystemExit(f"{different} differences between Neovim and vimlet")
+
+
+# --- random sequences -------------------------------------------------------------------------
+
+
+def random_cases():
+    generator = random.Random(SEED)
+    return [random_case(generator, number) for number in range(CANDIDATES)]
+
+
+def random_case(generator, number):
+    text = generator.choice(TEXTS)
+    keys = "".join(random_part(generator) for _ in range(generator.randint(3, 9)))
+    return {"name": f"random {number}", "text": text, "cursor": 0, "keys": keys}
+
+
+def random_part(generator):
+    pick = generator.choice
+    count = pick(["", "", "", "2", "3", "12"])
+    typed = "".join(pick(TYPED) for _ in range(generator.randint(0, 4)))
+    kind = generator.random()
+    if kind < 0.25:
+        return pick(MOTIONS)
+    if kind < 0.5:
+        operator = pick(OPERATORS)
+        target = pick([pick(MOTIONS), pick(OBJECTS), operator[-1]])
+        return count + operator + target + (typed + "<Esc>" if operator == "c" else "")
+    if kind < 0.65:
+        return pick(SINGLE)
+    if kind < 0.77:
+        return count + pick("iaIAoOR") + typed + "<Esc>"
+    if kind < 0.92:
+        moves = "".join(pick([pick(MOTIONS), pick(OBJECTS), pick(["o", "O", "v", "V", "<C-v>"])]) for _ in range(generator.randint(0, 3)))
+        end = pick(["d", "c" + typed + "<Esc>", "y", "x", "s" + typed + "<Esc>", "p", "P", "~", "u", "U", "gu", "gU", "g~", "J", "gJ", ">", "<",
+                    "gq", "ro", "r<CR>", "I" + typed + "<Esc>", "A" + typed + "<Esc>", "D", "Y", "S", "<Esc>", "<Esc>gv", "a"])
+        return pick(["v", "V", "<C-v>", "<C-v>"]) + moves + end
+    return pick(MACROS)
+
+
+def choose(known, candidates):
+    """Keeps every candidate that reaches code nothing before it reached, and some more."""
+    flags = dict(os.environ, RUSTFLAGS="-C instrument-coverage", LLVM_PROFILE_FILE="/dev/null")
+    subprocess.run(["cargo", "build", "-q", "--locked", "--example", "record", "--target-dir", "target/coverage"],
+                   cwd=RUST, check=True, env=flags)
+    fine = {recording["name"] for recording in record_each(candidates)}
+    short = [case for case in candidates if case["name"] in fine]
+    with ThreadPoolExecutor(10) as pool:
+        reached = coverage_of(known)
+        total = set(reached)
+        chosen, spare = [], []
+        for case, regions in zip(short, pool.map(lambda case: coverage_of([case]), short)):
+            (chosen if regions - total else spare).append(case)
+            total |= regions
+    print(f"The 393 reach {len(reached)} code regions of vimlet. {len(chosen)} random sequences reach {len(total) - len(reached)} more.")
+    return chosen + spare[:ANYWAY]
+
+
+def coverage_of(cases):
+    program = RUST / "target/coverage/debug/examples/record"
+    with tempfile.TemporaryDirectory(prefix="vimlet-coverage-") as folder:
+        raw, merged = f"{folder}/raw", f"{folder}/merged"
+        lines = "".join(json.dumps(case) + "\n" for case in cases)
+        subprocess.run([program], input=lines, text=True, check=True, stdout=subprocess.DEVNULL, timeout=60,
+                       env=dict(os.environ, LLVM_PROFILE_FILE=raw))
+        subprocess.run([COVERAGE_TOOLS / "llvm-profdata", "merge", "-sparse", raw, "-o", merged], check=True)
+        done = subprocess.run([COVERAGE_TOOLS / "llvm-cov", "export", program, f"-instr-profile={merged}", RUST / "src"],
+                              capture_output=True, text=True, check=True)
+    reached = set()
+    for function in json.loads(done.stdout)["data"][0]["functions"]:
+        for region in function["regions"]:
+            if region[4] > 0 and region[7] == 0:  # reached, and code instead of a gap
+                reached.add((function["filenames"][region[5]], *region[:4]))
+    return reached
+
+
+if __name__ == "__main__":
+    if "RECORDER_LIMITED" in os.environ:
+        sys.exit(main())
+    # Start again under limits, which also end every child when this gets stopped or fails.
+    limited = [ROOT / "tools/limited", "--gb", "6", "--seconds", "600", "--", sys.executable, *sys.argv]
+    os.environ["RECORDER_LIMITED"] = "yes"
+    os.execv(limited[0], [str(part) for part in limited])

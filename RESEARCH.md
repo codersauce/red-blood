@@ -158,7 +158,9 @@ Several scripts in `scripts/` take a binary, so they can time both editors: `key
 - `dbg` prints in tests and debug builds. Release builds leave it out.
 - In a program, the linter flags tested code that nothing calls yet. In a library it doesn't.
 - `blood lint` on a whole project also reports findings in dependencies. `blood lint FILE` doesn't.
-- Packages work offline from a copied cache (`BLOOD_PKG_CACHE`), if the copy includes the `.ws-*`, `.git-*` and `.tag-*` files.
+- Packages work offline from a copied cache, if `BLOOD_PKG_CACHE` names it and it includes the `.ws-*`, `.git-*` and `.tag-*` files. Making a lock file also needs Blood's Git mirror, so that only works with a network. A workspace has one `package.lock`, at its root.
+- An external package that needs capabilities or C code has to be allowed on every dependency line that leads to it, also between our own packages. `diff`, `walk`, `watch`, `pty` and `vt` need that. `image`, `jsonrpc`, `regex`, `semver`, `tar`, `toml` and `zip` don't.
+- The Codex jail runs macOS on arm64 with 18 cores and 128 GiB of memory, which others use too. It has Blood 0.0.19, Apple Clang 21, Python 3.9, Git, ripgrep and Cargo, but no Neovim, no network and so no crates. Pseudo-terminals, child programs and Unix sockets work. `ps` is forbidden. Only 6.4 GiB of its disk were free on 2026-12-23.
 - When a program traps, `std.os.ExitCleanup` still prints a text that was registered before. A normal exit can register a different one.
 
 ### Already covered
@@ -304,7 +306,6 @@ The answers from 2026-12-23 are in `PLAN.md`.
 - Linux x86-64 and Windows. Nothing was run on either.
 - Key handling in real terminals, compared with Rust red.
 - The speed of a text buffer written in Blood.
-- The Codex jail's tools. It runs macOS on arm64, and has the Rust code at the pins.
 - These red docs: `docs/PLUGIN_API.md`, `docs/RPC_PLUGIN_PROTOCOL.md`, `docs/DESIGN.md`, `docs/RELEASING.md`.
 
 ## Where to read more
