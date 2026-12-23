@@ -28,6 +28,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed in vimlet. It only matters for files with a `\r` in the middle of a line.
 - **The port** keeps it. Found by Astra in the job `vimlet-resolver`.
 
+### vimlet 0.2.1: `d2i(` does nothing when two pairs touch
+
+- **Where:** `delimited_object` in vimlet's `src/motion/objects.rs:109`. To find the outer pair it goes on searching from the character before the inner one. If that's a `)`, it skips it, as it does when the cursor is on a `)`, and finds the wrong `(`.
+- **What happens:** with `((a)(b))` and the cursor on the `b`, `d2i(` and `d2a(` do nothing. Neovim deletes the contents of the outer pair, or all of it. The same goes for `[`, `{` and `<`.
+- **Shortest test:** the text above. With a space between the pairs it works.
+- **Status:** confirmed in vimlet, compared with Neovim.
+- **The port** keeps it. Found by Astra in the job `vimlet-objects`.
+
 ### vimlet 0.2.1: pasting a line at the end of a file can lose its last character
 
 - **Where:** `paste` in vimlet's `src/engine/put.rs:113`, and the same in `src/engine/edits.rs:222`. When the file doesn't end with a line break, both put one before the text and remove the last character, expecting it to be the line break. They don't check.
