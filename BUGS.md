@@ -101,6 +101,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed. Found by Astra in the job `wrap`.
 - **The port** keeps it.
 
+### tree-sitter 0.25.10 for Rust: `#any-eq?` accepts matches it should drop
+
+- **Where:** `lib.rs`, `satisfies_text_predicates`. The loops for `EqString` and `MatchString` end in `true`, also when no node fitted.
+- **What happens:** `#any-eq?`, `#any-not-eq?`, `#any-match?` and `#any-not-match?` with a text or a pattern filter nothing. red's own queries don't use them, but a language pack could.
+- **Shortest test:** `((arguments (_)* @a) @b (#any-eq? @a "missing"))` on `pkg/langpack/fixtures/texts/sample.rs` gives 14 matches instead of none. It's in `queries.jsonl` there.
+- **Status:** confirmed with the crate, not in red itself. Found by Ada in the job `langpack-signatures`.
+- **The port** keeps it.
+
 ### crossterm 0.27, red's copy: small mistakes in the keyboard protocol
 
 - **Where:** `src/event.rs:650`: Caps Lock and Num Lock have the same bit. `src/event/sys/unix/parse.rs`, `parse_csi_keyboard_enhancement_flags`: only the first digit of the terminal's answer is read, so 15 counts as 1. `src/terminal/sys/unix.rs:148`: the question to the terminal is written to `/dev/tty`, which was opened only for reading. That always fails, and stdout gets it instead.

@@ -15,6 +15,7 @@ fn main() {
         Some("skim-speed") => skim::show_speed(),
         Some("lua-slow-pattern") => lua::show_slow_pattern(),
         Some("minisign") => minisign::record(),
+        Some("syntax-speed") => syntax::show_speed(),
         Some("lua-speed") => lua::show_speed(),
         Some("lua-modules") => lua::record_modules(),
         Some("syntax-trees") => syntax::record_trees(),

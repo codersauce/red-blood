@@ -3,7 +3,7 @@
 
 use crate::Random;
 use serde_json::{json, Value as Json};
-use std::{fs::read_to_string};
+use std::fs::read_to_string;
 use tree_sitter::{InputEdit, Language, Node, Parser, Point, Query, QueryCursor, QueryPredicateArg, QueryProperty, StreamingIterator};
 
 const EDITS: usize = 60;
@@ -291,4 +291,54 @@ fn answer(name: &str, file: &str, language: &Language, text: &str, source: &str,
     add("matches", found.into());
     add("exceeded", json!(cursor.did_exceed_match_limit()));
     row
+}
+
+/// How long tree-sitter needs for a file of 660 KB: to parse it, again after typing a letter, and to color it with
+/// the query that red uses, all of it or the 50 rows on the screen.
+pub fn show_speed() {
+    let (_, _, language) = languages().into_iter().find(|(name, ..)| *name == "rust").unwrap();
+    let mut text = text_of("sample.rs").repeat(600);
+    let mut parser = parser_for(&language);
+    show_time("parse", 3, || drop(parser.parse(&text, None).unwrap()));
+
+    let mut tree = parser.parse(&text, None).unwrap();
+    let at = text.len() / 2 + text[text.len() / 2..].find("fn ").unwrap() + 3;
+    let start_position = point(&text, at);
+    let new_end_position = Point::new(start_position.row, start_position.column + 1);
+    show_time("parse again after a letter", 100, || {
+        text.insert(at, 'x');
+        tree.edit(&InputEdit {
+            start_byte: at, old_end_byte: at, new_end_byte: at + 1,
+            start_position, old_end_position: start_position, new_end_position,
+        });
+        tree = parser.parse(&text, Some(&tree)).unwrap();
+    });
+    let query = read_to_string("third_party/grammars/rust/queries/highlights.scm").unwrap();
+    let query = Query::new(&language, &query).unwrap();
+    let middle = tree.root_node().end_position().row / 2;
+    for (name, rows, times) in [("color all", 0..usize::MAX, 1), ("color 50 rows", middle..middle + 50, 200)] {
+        let mut captures = 0;
+        show_time(name, times, || {
+            let mut cursor = QueryCursor::new();
+            if rows.end != usize::MAX {
+                cursor.set_point_range(Point::new(rows.start, 0)..Point::new(rows.end, 0));
+            }
+            let mut matches = cursor.matches(&query, tree.root_node(), text.as_bytes());
+            captures = 0;
+            while let Some(found) = matches.next() {
+                captures += found.captures.len();
+            }
+        });
+        println!("  {captures} captures");
+    }
+}
+
+/// The best of ten rounds.
+fn show_time(name: &str, times: u32, mut work: impl FnMut()) {
+    let best = (0..10).map(|_| {
+        let began = std::time::Instant::now();
+        (0..times).for_each(|_| work());
+        began.elapsed() / times
+    });
+    println!("{name}: {:?}", best.min().unwrap());
 }
