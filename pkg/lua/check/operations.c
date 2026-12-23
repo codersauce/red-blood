@@ -67,7 +67,6 @@ static void tables(void) {
     exercise(RED_PAIRS, t);
     assert(at(0) == 1);
     exercise(RED_MARK_ARRAY, t);
-    tag_in(1);
     exercise(RED_INSTALL_DATA, t);
     exercise(RED_RETAIN, t);
     uint64_t copy = at(0);

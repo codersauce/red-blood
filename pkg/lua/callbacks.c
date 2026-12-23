@@ -21,7 +21,7 @@ static char red_callback_key;
 
 int32_t red_lua_respond(uint64_t token, uint32_t kind, const uint8_t *data, size_t n) {
     Sink *s = active;
-    if (!s || s->token != token || s->response != -1 || (!data && n) || kind > RED_RUNTIME_ERROR ||
+    if (!s || s->token != token || s->response != -1 || (!data && n) || kind > RED_EXTERNAL_ERROR ||
         n > PTRDIFF_MAX)
         return RED_INVALID;
     if (kind <= RED_JSON_DATA && (kind == RED_JSON_DATA) != (s->operation == RED_DECODE))
@@ -80,7 +80,7 @@ static int array(lua_State *L) {
 }
 
 static Input json_input(lua_State *L, Sink *s) {
-    if (s->operation != RED_DECODE) {
+    if (s->operation == RED_ENCODE) {
         red_byte(L, &s->input, 0);
         int status = red_decode(L, &s->input, 2);
         s->input.bytes[0] = status;
@@ -119,10 +119,8 @@ static int exchange(lua_State *L) {
         red_push_value(L, &reply, false);
         red_end(L, &reply);
     } else {
-        if (s->response == RED_RUNTIME_ERROR) lua_pushliteral(L, "runtime error: ");
         lua_pushlstring(L, (const char *)reply.bytes, reply.length);
-        if (s->response == RED_RUNTIME_ERROR) lua_concat(L, 2);
-        if (s->response != RED_JSON_TEXT) return red_wrap_error(L);
+        if (s->response == RED_EXTERNAL_ERROR) return red_wrap_error(L);
     }
     return 1;
 }
@@ -150,13 +148,13 @@ static int json(lua_State *L) {
     return 1;
 }
 
-void red_install_data(lua_State *L, int runtime) {
+void red_install_data(lua_State *L) {
     lua_pushcfunction(L, array);
     lua_setfield(L, 2, "array");
     lua_createtable(L, 0, 3);
     lua_pushlightuserdata(L, NULL);
     lua_setfield(L, -2, "null");
-    lua_pushinteger(L, runtime);
+    lua_pushinteger(L, RED_ENCODE);
     lua_pushcclosure(L, json, 1);
     lua_setfield(L, -2, "encode");
     lua_pushinteger(L, RED_DECODE);

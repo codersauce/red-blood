@@ -33,6 +33,8 @@ symlinks. Set `hidden`, `ignored` and `follow` independently. Negated ignore
 rules can admit hidden names. The explicit root is exempt from filtering.
 Nested `.git` and `.bare` entries are always excluded. Followed links retain
 their spelling. Loop detection compares file IDs along the current ancestry.
+Search honors spaces in Git’s `core.excludesFile` path, including spaces
+introduced by expanding `~`.
 
 - `path` is relative to the root and empty for a single-file root. `line` starts at zero.
 - `spans` are half-open byte ranges in the whole line after BOM decoding, without LF.
@@ -65,9 +67,7 @@ regex call.
 
 Raw file names survive in `OsPath`. Blood’s filesystem service requires a
 UTF-8 directory path for listing, so an unlistable directory produces an
-error. Ignore sources larger than 4 MiB are skipped by `walk`. For Rust
-compatibility a space in Git’s `excludesFile` setting selects the default
-global ignore file. Spaces introduced by expanding `~` are allowed.
+error. Ignore sources larger than 4 MiB are skipped by `walk`.
 
 ## Timing
 

@@ -36,7 +36,7 @@ the script. Tables, functions and other rooted results each need a release.
 Copying a handle shares its lifetime. Use `retain` for an independent root.
 Closing the state releases everything still live.
 
-Install `red.array` and `red.json` with `state.install_data(red, .External)`.
+Install `red.array` and `red.json` with `state.install_data(red)`.
 An unmarked empty table is a record. The array marker preserves empty lists
 and `red.json.null` preserves null entries.
 

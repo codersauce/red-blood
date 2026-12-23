@@ -82,7 +82,7 @@ int red_module_reply(lua_State *L, Run *r);
 Input red_string_argument(lua_State *L, int index);
 bool red_callback_error(lua_State *L, int index);
 int red_wrap_error(lua_State *L);
-void red_install_data(lua_State *L, int runtime);
+void red_install_data(lua_State *L);
 void red_init_callback_errors(lua_State *L);
 int red_dispatch(lua_State *L);
 int red_format_error(lua_State *L);

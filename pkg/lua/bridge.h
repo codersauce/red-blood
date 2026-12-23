@@ -81,7 +81,7 @@ enum red_lua_operation {
     RED_RESUME,            // suspension, arguments -> turn
     RED_TO_LUA,            // 0, data -> value
     RED_FROM_LUA,          // 0, value -> data
-    RED_INSTALL_DATA,      // red, runtime-errors flag -> empty
+    RED_INSTALL_DATA,      // red -> empty
     RED_ENVIRONMENT,       // 0 -> sandbox root
     RED_INSTALL_REQUIRE,   // environment, red table root -> gate table root
     RED_RESUME_MODULE,     // module request, source text + chunk name -> turn
@@ -115,14 +115,13 @@ int32_t red_lua_run(uint64_t id, uint32_t operation, uint64_t target,
 int32_t red_lua_copy_reply(uint64_t id, uint8_t *output, size_t capacity);
 
 enum red_lua_json_operation {
-    RED_ENCODE_EXTERNAL, RED_ENCODE_RUNTIME, RED_DECODE
+    RED_ENCODE, RED_DECODE
 };
 
 enum red_lua_response {
     RED_JSON_TEXT,      // raw UTF-8
     RED_JSON_DATA,      // one tagged data value
-    RED_EXTERNAL_ERROR, // raw error text
-    RED_RUNTIME_ERROR   // raw error text
+    RED_EXTERNAL_ERROR  // raw error text
 };
 
 // C owns one sink per invocation. Copy borrowed bytes into that sink, using
