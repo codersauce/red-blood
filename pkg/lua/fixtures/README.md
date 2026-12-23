@@ -11,4 +11,4 @@ A reply of `null` resumes the script without a value. `ask` is `coroutine.yield`
 
 `tools/recorder/record-crates lua-modules` writes this one. It loads modules the way red does while it loads a plugin (`src/plugin/lua/source.rs`). `modules` has the text of each module. If it starts with `!`, the module can't be read, and the rest is the error. The chunk of a module is called `@git/NAME.lua`. Setting `closing.closed` is what red does after loading a plugin.
 
-Here `red.json.encode` reports its errors as red does. In `scripts.jsonl` they have `runtime error: ` in front of them, because the recorder put it there.
+`red.json.encode` reports its errors as red does, in both files.
