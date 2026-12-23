@@ -59,7 +59,10 @@ def tool(*command, stdin=""):
 
 
 def push(commit, repo, ref, cwd=ROOT):
-    patiently(["git", "push", "-q", "--force", f"{JAIL}:{repo}", f"{commit}:{ref}"], cwd=cwd)
+    """One at a time, because two pushes of the same objects at once make Git refuse one of them."""
+    with open(JOBS / "push.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        patiently(["git", "push", "-q", "--force", f"{JAIL}:{repo}", f"{commit}:{ref}"], cwd=cwd)
 
 
 def patiently(command, **options):
