@@ -21,8 +21,14 @@ priv fn handle_key_action(
     action: red.config.KeyAction,
     services: Services
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/edit_batch.rs:417 handle_key_action")
-    handle_key_action(mut editor, event, action, services)?
+    // Non-navigation sequences share a replay budget. Nested bindings borrow
+    // the owner's slice and the outermost call unwinds it even on failure.
+    let parent = editor.changes.replay
+    if parent is .Idle && action is .Multiple(_) | .Repeating(_, _) && !action.is_navigation() {
+        editor.changes.replay = .Active(ReplaySlice { started: services.now.monotonic })
+    }
+    let result = try handle_key_action_inner(mut editor, event, action, services)
+    finish_replay_scope(mut editor, parent, move result, services)?
 }
 
 /// Nested mappings retain the prefix. Use services.now for hint deadlines.
@@ -32,8 +38,22 @@ priv fn handle_key_action_inner(
     action: red.config.KeyAction,
     services: Services
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:12574 handle_key_action_inner")
-    handle_key_action_inner(mut editor, event, action, services)?
+    match action {
+        .None => false,
+        .Single(single) => editor.execute(single, services)?,
+        .Multiple(actions) => execute_key_actions(mut editor, event, actions, services)?,
+        .Nested(_) => {
+            if key_string_for_event(event) is .Some(key) {
+                let prefix = editor.input.waiting_command.take() ?? ""
+                if !prefix.is_empty() { prefix.push(" ") }
+                prefix.push(key)
+                editor.input.waiting_command = .Some(move prefix)
+            }
+            editor.input.waiting_key_action = .Some(action.clone())
+            false
+        },
+        .Repeating(times, repeated) => repeat_key_action(mut editor, event, times, repeated.view(), services)?,
+    }
 }
 
 /// Execute in order, stopping on quit or failure.
@@ -43,8 +63,11 @@ priv fn execute_key_actions(
     actions: [red.config.Action],
     services: Services
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/rpc_commands.rs:305 execute_key_actions")
-    execute_key_actions(mut editor, event, actions, services)?
+    for action in actions {
+        if editor.execute(action, services)? { return true }
+        if editor.changes.replay is .Active(slice) && replay_is_cancelled(slice) { break }
+    }
+    false
 }
 
 /// Counted input settles each step. Observe replay checkpoints between steps.
@@ -55,21 +78,76 @@ priv fn repeat_key_action(
     action: red.config.KeyAction,
     services: Services
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/rpc_commands.rs:337 repeat_key_action")
-    repeat_key_action(mut editor, event, times, action, services)?
+    editor.input.repeater = .None
+    if times == 0 { return false }
+    // Macro playback and dot take the whole count when editing joins.
+    if action is .Single(.Edits(.PlayMacro(_) | .RepeatLastChange)) {
+        return handle_key_action(mut editor, event, action, services)?
+    }
+    for _ in 0..times.to_u64() {
+        if handle_key_action(mut editor, event, action, services)? { return true }
+        let .Active(slice) = editor.changes.replay else { continue }
+        let checkpoint = replay_checkpoint(mut slice, services.now.monotonic)
+        editor.changes.replay = .Active(slice)
+        if checkpoint is .Cancelled { break }
+        if checkpoint is .Yield && is_normal(editor.input.mode)
+            && !is_waiting_for_key_sequence(editor.input, editor.marks) {
+            editor.changes.replay = .Suspended
+            let serviced = try editor.service_background(services)
+            editor.changes.replay = .Active(slice)
+            (move serviced)?
+        }
+    }
+    false
 }
 
 priv fn key_string_for_event(event: tty.Event) -> Option<str> {
-    todo.port("src/editor.rs:15385 key_string_for_event")
+    let .Key(key) = event else { return .None }
+    let modifiers = key.modifiers
+    let name = ""
+    if modifiers.contains(tty.KeyModifiers.CONTROL) { name.push("Ctrl-") }
+    if modifiers.contains(tty.KeyModifiers.ALT) { name.push("Alt-") }
+    if modifiers.contains(tty.KeyModifiers.SUPER) { name.push("Super-") }
+    if modifiers.contains(tty.KeyModifiers.HYPER) { name.push("Hyper-") }
+    if modifiers.contains(tty.KeyModifiers.META) { name.push("Meta-") }
+
+    let modified = !name.is_empty()
+    if modifiers.contains(tty.KeyModifiers.SHIFT) && (modified || !(key.code is .Char(_))) {
+        name.push("Shift-")
+    }
+    match key.code {
+        .Char(' ') => name.push("Space"),
+        .Char(c) if modified && c <= 127 => name.push_byte(std.text.ascii_lower(c.to_u8())),
+        .Char(c) => name.push_char(c),
+        .F(number) => name.push("F$number"),
+        .Media(code) => name.push("Media($code)"),
+        .Modifier(code) => name.push("Modifier($code)"),
+        code => name.push("$code"),
+    }
+    .Some(move name)
 }
 
 priv fn is_waiting_for_key_sequence(input: Input, marks: Marks) -> bool {
-    todo.port("src/editor.rs:3644 is_waiting_for_key_sequence")
+    input.waiting_key_action.is_some() || file_pending(input.file_vim)
+        || marks.pending_mark_action.is_some() || input.repeater.is_some()
 }
 
 /// Panel text input and row search own their digits. Keep the leading zero binding.
 priv fn handle_repeater(mut input: Input, event: tty.Event, panel_accepts_text: bool) -> bool {
-    todo.port("src/editor.rs:15458 handle_repeater")
+    if panel_accepts_text || !(is_normal(input.mode) || is_visual(input.mode)) { return false }
+    let .Key(key) = event else { return false }
+    let .Char(c) = key.code else { return false }
+    if !count_character(c) || (input.repeater.is_none() && c == '0') { return false }
+
+    // Rust accepts Unicode numbers but to_digit(10) only decodes ASCII.
+    let decimal = c >= '0' && c <= '9'
+    let digit: u16 = if decimal { (c - '0').to_u16() } else { 0 }
+    if input.repeater is .Some(count) {
+        input.repeater = .Some(count.saturating_mul(10).saturating_add(digit))
+    } else if decimal {
+        input.repeater = .Some(digit)
+    }
+    true
 }
 
 /// Take the nested binding out of Input before lookup. Preserve the count on a prefix.
@@ -78,5 +156,9 @@ priv fn handle_waiting_command(
     move action: red.config.KeyAction,
     event: tty.Event
 ) -> Option<red.config.KeyAction> {
-    todo.port("src/editor.rs:17041 handle_waiting_command")
+    let .Nested(mappings) = action else {
+        assert false
+        return .None
+    }
+    event_to_key_action(mut editor.input, mut editor.documents, mut editor.screen, mappings, event, false)
 }

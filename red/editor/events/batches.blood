@@ -11,6 +11,15 @@ priv struct ReplaySlice {
     priv cancelled: bool = false
 }
 
+// A non-local command is a publication barrier. Nested work under
+// that command must not consume the enclosing mapping's budget.
+@derive(Copy)
+priv enum ReplayState {
+    Idle
+    Active(ReplaySlice)
+    Suspended
+}
+
 @derive(Copy, Eq, Show)
 priv enum ReplayCheckpoint {
     Continue
@@ -31,7 +40,13 @@ priv const REPLAY_INPUTS_PER_SLICE: u64 = 64
 /// Only vertical wheel input over a window in normal mode. Exclude dialogs,
 /// pending bindings or vimlet input, pane captures, workspaces and focused panels.
 pub fn Editor.can_batch_scroll(editor: Editor, event: tty.Event) -> bool {
-    todo.port("src/editor.rs:12103 can_batch_scroll")
+    let .Mouse(mouse) = event else { return false }
+    if !(mouse.kind is .ScrollUp | .ScrollDown) || !is_normal(editor.input.mode)
+        || editor.dialogs.current_dialog.is_some() || editor.input.waiting_key_action.is_some()
+        || file_pending(editor.input.file_vim) || workspace_active(editor) || has_focused_panel(editor) {
+        return false
+    }
+    editor.screen.window_manager.window_at_position(mouse.column.to_u64(), mouse.row.to_u64()).is_some()
 }
 
 /// Collect identical wheel events (including coordinates and modifiers)
@@ -40,24 +55,34 @@ pub fn read_scroll_batch(
     move first: tty.Event,
     mut pending: std.VecDeque<tty.Event>
 ) -> Vec<tty.Event> needs { InputSource } fails { Error } {
-    todo.port<()>("src/editor.rs:12134 read_scroll_batch")
-    read_scroll_batch(move first, mut pending)?
+    let events: Vec<tty.Event> = [move first]
+    let started = InputSource.now().monotonic
+    while events.len() < SCROLL_EVENTS_PER_BATCH
+        && InputSource.now().monotonic.saturating_sub(started) < INPUT_BATCH_BUDGET {
+        let .Some(next) = read_ready_event(mut pending)? else { break }
+        if !scroll_batch_accepts(events[0], next) {
+            pending.push_front(move next)
+            break
+        }
+        events.push(move next)
+    }
+    move events
 }
 
 /// Preserve every wheel delta, but publish only the final navigation frame.
 /// Nonmatching input stays queued so pointer targets and ordering are stable.
-/// Refresh services.now for each event. Each wheel focuses its hit window
-/// before scrolling. Offset cy against the actual vtop delta to keep
-/// the same source line until scrolloff or the viewport edge clamps it.
-/// Clear skipcol on movement. Finish settles wrap, bounds and the goal
-/// between actions, so the next delta starts at that clamped position.
+/// Each event focuses its hit window and settles the cursor before the next delta.
 pub fn Editor.process_scroll_batch(
     mut editor: Editor,
     events: [tty.Event],
     mut services: Services
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, InputSource } fails { Error } {
-    todo.port<()>("src/editor.rs:12155 process_scroll_batch")
-    Editor.process_scroll_batch(mut editor, events, mut services)?
+    let quit = for event in events {
+        services.now = InputSource.now()
+        if editor.process_editor_event(event, services)?.quit { break true }
+    } else { false }
+    editor.finish_navigation_batch(services)?
+    quit
 }
 
 /// The first press has already run. Service background work before the next batch.
@@ -76,8 +101,7 @@ pub fn Editor.finish_navigation_batch(
     mut editor: Editor,
     services: Services
 ) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:12184 finish_navigation_batch")
-    Editor.finish_navigation_batch(mut editor, services)?
+    editor.service_background(services)?
 }
 
 priv fn scroll_batch_accepts(first: tty.Event, next: tty.Event) -> bool {
@@ -95,8 +119,24 @@ priv fn drain_repeated_motion_with_reader(
     mut services: Services,
     budget_ns: u64
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, InputSource } fails { Error } {
-    todo.port<()>("src/editor.rs:12220 drain_repeated_motion_with_reader")
-    drain_repeated_motion_with_reader(mut editor, signature, mut pending, mut services, budget_ns)?
+    let started = InputSource.now().monotonic
+    let count: u64 = 1
+    let quit = false
+    while count < KEY_EVENTS_PER_BATCH && InputSource.now().monotonic.saturating_sub(started) < budget_ns {
+        let .Some(event) = read_ready_event(mut pending)? else { break }
+        if key_signature(event) != .Some(signature) {
+            pending.push_front(move event)
+            break
+        }
+
+        services.now = InputSource.now()
+        let processed = editor.process_editor_event(event, services)?
+        count += 1
+        quit = processed.quit
+        if quit || processed.repeat_signature.is_none() { break }
+    }
+    editor.finish_navigation_batch(services)?
+    quit
 }
 
 /// Normal, pure, non-repeating motions only. Exclude pending input, counts,
@@ -107,7 +147,10 @@ priv fn should_drain_repeated_motion(
     event: tty.Event,
     action: red.config.KeyAction
 ) -> bool {
-    todo.port("src/editor.rs:12554 should_drain_repeated_motion")
+    key_signature(event).is_some() && is_normal(input.mode) && input.repeater.is_none()
+        && !file_pending(input.file_vim) && input.waiting_key_action.is_none()
+        && input.file_vim.session.recording().is_none() && !input.file_vim.session.is_playing()
+        && !(action is .Repeating(_, _)) && action.is_pure_motion()
 }
 
 /// Bound synthetic work without dropping ordinary queued terminal input.
@@ -117,7 +160,14 @@ priv fn should_drain_repeated_motion(
 /// Background mutations require normal mode, no transaction or pending
 /// key sequence, and no cancellation. Use a fresh host timestamp per step.
 priv fn replay_checkpoint(mut slice: ReplaySlice, now: u64) -> ReplayCheckpoint {
-    todo.port("src/editor/edit_batch.rs:302 replay_checkpoint")
+    if replay_is_cancelled(slice) { return .Cancelled }
+    slice.steps += 1
+    if slice.steps < REPLAY_STEPS_PER_SLICE && now.saturating_sub(slice.started) < slice.budget {
+        return .Continue
+    }
+    slice.steps = 0
+    slice.started = now
+    .Yield
 }
 
 /// Only Ctrl-C Press/Repeat cancels. Queue the other input in order.
@@ -128,7 +178,13 @@ priv fn retain_replay_input(
     mut pending: std.VecDeque<tty.Event>,
     move event: tty.Event
 ) -> bool {
-    todo.port("src/editor/edit_batch.rs:275 retain_replay_input")
+    if event is .Key(key) && key.code is .Char('c') && key.kind is .Press | .Repeat
+        && key.modifiers.contains(tty.KeyModifiers.CONTROL) {
+        slice.cancelled = true
+        return true
+    }
+    pending.push_back(move event)
+    false
 }
 
 priv fn replay_is_cancelled(slice: ReplaySlice) -> bool {
