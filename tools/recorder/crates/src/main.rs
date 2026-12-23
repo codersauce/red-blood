@@ -2,6 +2,7 @@
 
 mod jsonc;
 mod lua;
+mod minisign;
 mod skim;
 mod unicode;
 mod syntax;
@@ -13,6 +14,7 @@ fn main() {
         Some("skim-history") => skim::show_history(),
         Some("skim-speed") => skim::show_speed(),
         Some("lua-slow-pattern") => lua::show_slow_pattern(),
+        Some("minisign") => minisign::record(),
         Some("lua-speed") => lua::show_speed(),
         Some("lua-modules") => lua::record_modules(),
         Some("syntax-trees") => syntax::record_trees(),
