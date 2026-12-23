@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork, the pilot and phase 2 are finished, except for the checks on Linux x86-64, which need your answer about a public repo (question 6 in `QUESTIONS.md`). Phase 3 waits for your OK.
+**Status:** approved on 2026-12-23. The groundwork, the pilot and phase 2 are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Phase 3 is under way: steps 3a and 3b, then I stop.
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
@@ -689,6 +689,9 @@ Nothing is ported yet, so this lists what we already know. Each phase adds what 
 - Old session folders get deleted (proposal 5).
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - Downloads need `curl`.
+- `require` stops with an error inside a `table.sort` or `string.gsub` function of a plugin. In Rust red it works there.
+- Searching the workspace uses no index. It finds the same.
+- An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
 - Searching for a raw byte, such as `(?-u:\xFF)`, finds nothing. Rust red shows an error.
 - The cursor treats a few characters differently (checked). Blood and Rust agree on what counts as one character, except for 57 unassigned characters, and in broken Hindi or similar text, where a vowel-killing sign has no letter before it.
 
