@@ -8,6 +8,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: a pattern in a plugin can freeze the editor
+
+- **Where:** `limited_state` in `src/plugin/lua/mod.rs:109`. It stops a plugin after 2,000,000 Lua instructions, but a whole `string.find`, `match`, `gmatch` or `gsub` counts as one.
+- **What happens:** plugins run on the editor's thread. A pattern that has to try many combinations can keep it busy for minutes, and nothing stops it.
+- **Shortest test:** `('a'):rep(26):find(('a?'):rep(26) .. ('a'):rep(26))` takes 1.9 seconds, and every two letters more take four times as long. Run `tools/recorder/record-crates lua`, then `.rust/crates/release/crates lua-slow-pattern`.
+- **Status:** confirmed with mlua under red's limits, not in red itself. Rare in practice, because it takes an unusual pattern.
+- **The port** has the same limit so far. Lua's own code would have to count the steps in a pattern.
+
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
@@ -87,10 +95,10 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ### crossterm 0.27, red's copy: small mistakes in the keyboard protocol
 
-- **Where:** `src/event.rs:650`: Caps Lock and Num Lock have the same bit. `src/event/sys/unix/parse.rs`, `parse_csi_keyboard_enhancement_flags`: only the first digit of the terminal's answer is read, so 15 counts as 1.
+- **Where:** `src/event.rs:650`: Caps Lock and Num Lock have the same bit. `src/event/sys/unix/parse.rs`, `parse_csi_keyboard_enhancement_flags`: only the first digit of the terminal's answer is read, so 15 counts as 1. `src/terminal/sys/unix.rs:148`: the question to the terminal is written to `/dev/tty`, which was opened only for reading. That always fails, and stdout gets it instead.
 - **What happens:** nothing in red today. It doesn't look at the lock keys, and only checks whether an answer came.
-- **Status:** confirmed by reading the code and by the recordings. Found by Ada in the job `tty-signatures`.
-- **The port** keeps both.
+- **Status:** confirmed by reading the code and by the recordings. Found by Ada in the jobs `tty-signatures` and `tty-reader`.
+- **The port** keeps the first two, and writes the question to stdout right away.
 
 ### crossterm 0.27 on macOS: no input when stdin isn't the terminal
 

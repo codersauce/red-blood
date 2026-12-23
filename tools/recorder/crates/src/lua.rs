@@ -124,7 +124,8 @@ fn scripts() -> Vec<(&'static str, String, Vec<Json>)> {
     add("too much memory in one text", "return #string.rep('x', 100000000)");
     add("too much memory in small parts", "local t = {}; for i = 1, 100000 do t[i] = string.rep('x', 1000) .. i end; return #t");
     add("a lot of memory again and again", "local n = 0; for i = 1, 50 do n = n + #string.rep('x', 10000000) end; return n");
-    add("a slow pattern", "return ('a'):rep(30):find(('a?'):rep(30) .. ('a'):rep(30))");
+    // Nothing counts the steps inside a pattern. With 30 instead of 18 this takes many seconds.
+    add("a slow pattern", "return ('a'):rep(18):find(('a?'):rep(18) .. ('a'):rep(18))");
 
     // Turns: `ask` yields, and returns the reply.
     let mut turns = |name, script: &str, replies: Vec<Json>| all.push((name, script.to_string(), replies));
@@ -138,6 +139,17 @@ fn scripts() -> Vec<(&'static str, String, Vec<Json>)> {
     turns("each turn has its own limit", "for _ = 1, 4 do for i = 1, 700000 do end; ask('next') end; return 'done'", vec![json!(1), json!(1), json!(1), json!(1)]);
     turns("questions don't reset a turn", "for i = 1, 2100000 do end; ask('never')", vec![json!(1)]);
     all
+}
+
+/// How long a pattern keeps Lua busy, although red stops a script after 2,000,000 instructions.
+pub fn show_slow_pattern() {
+    for n in [20, 22, 24, 26] {
+        let (lua, spent) = limited_state();
+        let script = format!("return ('a'):rep({n}):find(('a?'):rep({n}) .. ('a'):rep({n}))");
+        let began = std::time::Instant::now();
+        let results = run(&lua, &spent, &environment(&lua), &script, &[]);
+        println!("{n} letters: {:?}, {}", began.elapsed(), results[0]);
+    }
 }
 
 pub fn record() {
@@ -186,9 +198,14 @@ fn run(lua: &Lua, spent: &AtomicUsize, environment: &Table, script: &str, replie
     }
 }
 
-/// The message as red shows it, and the traceback that mlua puts below it.
+/// The message as red shows it, and the traceback that mlua puts below it. An address differs in each run.
 fn failure(error: &mlua::Error) -> String {
-    format!(r#"{{"error":{}}}"#, quote(&error.to_string()))
+    let mut message = error.to_string();
+    if let Some(at) = message.find("0x") {
+        let digits = message[at + 2..].find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(message.len() - at - 2);
+        message.replace_range(at..at + 2 + digits, "ADDRESS");
+    }
+    format!(r#"{{"error":{}}}"#, quote(&message))
 }
 
 /// JSON, except that a value which red refuses to take becomes `{"refused": message}` and a function `{"function": true}`.
