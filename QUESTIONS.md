@@ -7,3 +7,21 @@ Nothing waits for these. Each has a recommendation, which the work follows until
 3. **May the port search the workspace without an index?** It finds the same, but a search takes 16 instead of 11 ms in red's source, and 67 instead of 30 ms in 7,800 files with 60 MB. It saves half of that part's code and a library we'd have to write. The search gets built so that an index can still be added. See `IDEAS.md`. *Recommendation: yes, and add it only if searching feels slow.*
 4. **May the port obey an `excludesFile` whose path has a space in it?** Git does, and Blood's `walk` does. Rust red overlooks the setting and uses `~/.config/git/ignore`. For now the port does the same, with a small function that only exists for that. *Recommendation: yes, and correct that one recording.*
 5. **Is it fine that I corrected a test of my own?** In `pkg/cmark/scan_links_tests.blood` I had expected 9 where the Rust says 2. I ran the Rust to be sure, and changed the line in a commit of its own (`Correct a wrong expectation`). No recording changed. *Recommendation: yes.*
+6. **May I create a public GitHub repo for the checks on Linux x86-64?** Phase 2 can't end without such a machine. Everything already passes on Linux arm64, in a container on this Mac. `tools/linux/workflow.yml` is ready.
+
+   *Recommendation:* a new public repo `fcoury/red-blood-libs`, filled with **one fresh commit** instead of our history, holding only what the checks need: `pkg`, `vimlet`, `red`, `third_party`, `tools/linux`, `tools/limited`, `tools/check-tty` and the workspace files. I'd ask before every later push, too. The private repo stays as it is.
+
+   What the full repo and its history would show, and what the fresh commit does about it:
+
+   | What | In the fresh commit |
+   |---|---|
+   | Your Gmail address, as the author of every commit | GitHub's noreply address instead |
+   | `tools/codex_job` with the names of the models, and the paths `~/code/red` and `~/code/vimlet` | Left out |
+   | The `port-red` skill, `PLAN.md` and `RESEARCH.md`, which name `red-k1`, `blood-is-red` and the private repo | Left out |
+   | `BUGS.md`, with ways to hang or crash the red that people use | Left out |
+   | `tasks/`, `IDEAS.md`, `QUESTIONS.md`, `probes/` and the recorder | Left out |
+   | Your name in red's licence | Stays, because it has to |
+   | Copied code: 12 crates, 4 grammars, Blood's packages, Lua, tree-sitter | Stays, each with its licence |
+   | A licence for our own code, which is missing today | MIT, like red and vimlet |
+
+   `gitleaks` finds no credentials in any commit.

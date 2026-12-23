@@ -129,7 +129,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `src/event/source/unix/mio.rs`. It then reads from `/dev/tty`, which macOS's kqueue refuses.
 - **What happens:** the first read ends with "Failed to initialize input reader". So something like `git diff | red` can't work on a Mac.
 - **Status:** confirmed with crossterm alone. Not tried in red.
-- **The port** may behave the same way. `tty-reader` finds out.
+- **The port** reads the keys, because it waits with `poll` and not with kqueue. Checked on this Mac with stdin from `/dev/null`: raw mode, letters and arrow keys work.
 
 ### trash 5.2.6: moving to a trash on another file system can lose changes
 
