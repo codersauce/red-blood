@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork has started. The next stop for your OK is after the pilot (phase 1).
+**Status:** approved on 2026-12-23. The groundwork and the pilot are finished. Phase 2 waits for your OK, and the numbers for it are under "Forecast" and "1. vimlet".
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
