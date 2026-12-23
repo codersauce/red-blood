@@ -14,7 +14,7 @@ TRIES = 2  # per model and run, before the decision goes back to Claude
 # Blood's packages, because workers and checks have no network. `setup` copies them to where Blood looks for them
 # in the jail, whose workers have their home folder in .tmp/home.
 BLOOD_PACKAGES = "third_party/blood-packages"
-PACKAGES_IN_JAIL = ".tmp/home/.blood/pkgs"
+PACKAGES_IN_JAIL = ".tmp/home/.cache/blood/pkgs"
 
 CHECK_MINUTES = 20
 WAIT_SECONDS = 20  # before trying again when the jail is full or can't be reached

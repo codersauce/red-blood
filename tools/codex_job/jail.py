@@ -1,7 +1,7 @@
 """Everything that happens in the jail: its folders, Git, and the Codex sessions.
 
     rust/red, rust/vimlet     the Rust code at the pinned commits, read-only
-    .tmp/home/.blood/pkgs     the Blood packages we use
+    .tmp/home/.cache/blood/pkgs    the Blood packages we use
     red-port.git              receives each job's files and holds its result
     worktrees/red-port.NAME   one worker's own copy of this project
 """
