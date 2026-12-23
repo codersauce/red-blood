@@ -1,6 +1,25 @@
 // Search, selection and range projection through the prepared viewport. From src/editor/rendering.rs.
 namespace red.editor
 
+@derive(Copy)
+priv struct TextArea {
+    priv x: u64
+    priv y: u64
+    priv width: u64
+}
+
+priv struct SearchHighlights {
+    priv area: TextArea
+    priv rows: PaintRows
+    priv model: red.config.EditingModel
+    priv tabs: view red.text.tab_stops.TabStops
+    priv theme: view red.theme.Theme
+    priv current: Option<(u64, u64)>
+    priv match_bg: Option<red.theme.Color>
+    priv highlight_bg: Option<red.theme.Color>
+    priv selection: red.theme.Style
+}
+
 /// Improvement 7. Prime search_matches only for the visible query or a configured
 /// search count. Preserve the oversized-line guard and the independent status
 /// query. Invalid patterns must not display stale cached results.
@@ -10,7 +29,20 @@ priv fn prepare_search_highlights(
     mut search: Search,
     viewport: WindowFrame
 ) {
-    todo.port("improvement 7 prepare_search_highlights")
+    let status = settings.config.statusline
+    let count = status.left.contains(.SearchMatches) || status.right.contains(.SearchMatches)
+    let .Some(pattern) = highlight_pattern(
+        search.active_search, search.search_term,
+        count || (settings.config.search.hlsearch && !search.search_highlights_suppressed)
+    ) else { return }
+    if !count && !search_viewport_allowed(current_buffer(documents), viewport.layout) { return }
+
+    // Compilation can fail while editing a draft. Readers check the entire
+    // key before using the previous successful query.
+    let _ = search_matches(
+        documents, settings.config.search, mut search.search_match_cache,
+        mut search.search_match_history, pattern
+    ) ?? .None
 }
 
 /// Partition the ordered matches at the visible range. Use only a matching
@@ -22,7 +54,34 @@ priv fn render_search_highlights_in_window(
     viewport: WindowFrame,
     rows: PaintRows
 ) {
-    todo.port("src/editor/rendering.rs:3518 render_search_highlights_in_window")
+    if !window.active { return }
+    let .Some(matches) = prepared_highlight_matches(editor, viewport) else { return }
+    let segments = viewport.layout.rows.view_of()
+    let first = segments[0].line
+    let last = segments[segments.len() - 1].line
+    let start = matches.partition_point { hit => hit.end_y < first }
+    let visible = matches[start..]
+    let end = visible.partition_point { hit => hit.start_y <= last }
+    if end == 0 { return }
+
+    let highlights = search_highlights(editor, window, viewport, rows)
+    let source = current_buffer(editor.documents)
+    let points: Vec<red.ui.Point> = []
+    let index: u64 = 0
+    let next: u64 = 0
+    // Group by logical line so adjacent matches share the rope slice and
+    // wrapped rows. A multi-line match stays live through its last line.
+    while index < segments.len() && next < end {
+        let line = segments[index].line
+        let begin = index
+        while index < segments.len() && segments[index].line == line { index += 1 }
+        while next < end && visible[next].end_y < line { next += 1 }
+        if next == end || visible[next].start_y > line { continue }
+        let .Some(text) = source.line_text(line) else { continue }
+        render_search_line(
+            mut buffer, highlights, segments[begin..index], text.as_str(), visible[next..end], mut points
+        )
+    }
 }
 
 priv fn display_col_range_points_in_window(
@@ -34,7 +93,10 @@ priv fn display_col_range_points_in_window(
     end_col: u64,
     mut points: Vec<red.ui.Point>
 ) {
-    todo.port("src/editor/rendering.rs:3716 display_col_range_points_in_window")
+    let .Some(viewport) = frame.windows.get_view(window.id) else { return }
+    display_col_range_points_in_layout(
+        editor.documents, window, viewport.layout, line_index, start_col, end_col, mut points
+    )
 }
 
 /// Append the visible cells of the half-open display column interval.
@@ -47,7 +109,11 @@ priv fn display_col_range_points_in_layout(
     end_col: u64,
     mut points: Vec<red.ui.Point>
 ) {
-    todo.port("src/editor/rendering.rs:3727 display_col_range_points_in_layout")
+    if end_col <= start_col { return }
+    let area = text_area(documents, window)
+    for segment in segments_for_line(layout, line_index) {
+        append_text_points(area, segment, start_col, end_col, mut points)
+    }
 }
 
 /// Convert selected cells to window-relative coordinates.
@@ -59,5 +125,220 @@ priv fn selected_cells_in_window(
     rows: PaintRows,
     mut points: Vec<red.ui.Point>
 ) {
-    todo.port("src/editor/rendering.rs:3913 selected_cells_in_window")
+    let .Some(rect) = selection else { return }
+    let segments = viewport.layout.rows.view_of()
+    if segments.is_empty() { return }
+    let area = text_area(editor.documents, window)
+    let source = current_buffer(editor.documents)
+    let start = std.num.max(rect.y0, segments[0].line)
+    let end = std.num.min(rect.y1, segments[segments.len() - 1].line)
+    let tabs = viewport.key.break_indent.tab_width
+    let model = editor.settings.config.editing_model
+    for line in start..=end {
+        let .Some(text) = source.line_text(line) else { continue }
+        let (left, right) = selected_graphemes(editor, rect, line)
+        let content = text.as_str()
+        let start_col = model.source_column(content, left) { col => tabs.advance(col) }
+        let end_col = model.source_column(content, right.saturating_add(1)) { col => tabs.advance(col) }
+        for segment in segments_for_line(viewport.layout, line) {
+            if paints_row(rows, area.y + segment.row) {
+                append_text_points(area, segment, start_col, end_col, mut points)
+            }
+        }
+
+        // Source segments stop before the inclusive line-ending cell.
+        if (content.is_empty() && left == 0 && right == 0)
+            || (editor.mode() == .Visual && right >= red.text.unicode_utils.grapheme_len(content)) {
+            let column = model.source_width(content) { col => tabs.advance(col) }
+            let .Some(segment) = viewport.layout.segment_for_cursor(line, column) else { continue }
+            let x = segment.screen_col_for_display_col(column, area.width)
+            let y = area.y + segment.row
+            if x < area.width && paints_row(rows, y) { points.push(.{ x: area.x + x, y }) }
+        }
+    }
+}
+
+priv fn highlight_pattern(
+    active: Option<SearchSession>,
+    term: str,
+    persistent: bool
+) -> Option<view str> from { active, term } {
+    let borrowed: Option<view SearchSession> = if active is .Some(session) {
+        .Some(session)
+    } else {
+        .None
+    }
+    if borrowed is .Some(session) {
+        let draft = session.draft.text()
+        if !draft.is_empty() { return .Some(draft) }
+    }
+    if persistent && !term.is_empty() { .Some(term) } else { .None }
+}
+
+priv fn search_viewport_allowed(source: red.text.buffer.Buffer, layout: DisplayLayout) -> bool {
+    if layout.rows.is_empty() { return false }
+    let start = layout.rows[0].line
+    let end = layout.rows[layout.rows.len() - 1].line.saturating_add(1)
+    if source.line_range_byte_len(start, end) <= MAX_HIGHLIGHT_SLICE_BYTES { return true }
+    for line in start..end {
+        if source.line_range_byte_len(line, line.saturating_add(1)) > MAX_HIGHLIGHT_SLICE_BYTES {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prepared_highlight_matches(
+    editor: Editor,
+    viewport: WindowFrame
+) -> Option<[red.text.buffer.SearchMatch]> from { editor } {
+    let config = editor.settings.config.search
+    let pattern = highlight_pattern(
+        editor.search.active_search, editor.search.search_term,
+        config.hlsearch && !editor.search.search_highlights_suppressed
+    )?
+    let .Some(cache) = editor.search.search_match_cache else { return .None }
+    let source = current_buffer(editor.documents)
+    if cache.buffer_id != source.id() || cache.revision != source.revision()
+        || cache.pattern != pattern || cache.case_insensitive != search_uses_case_insensitive(config, pattern)
+        || !search_viewport_allowed(source, viewport.layout) {
+        return .None
+    }
+    .Some(cache.matches.view_of())
+}
+
+priv fn search_highlights(
+    editor: Editor,
+    window: red.editing.window.Window,
+    viewport: WindowFrame,
+    rows: PaintRows
+) -> SearchHighlights from { editor, viewport, rows } {
+    let theme = editor.theme()
+    let current: Option<(u64, u64)> = .None
+    if editor.search.active_search is .Some(session) && session.preview is .Some(hit) {
+        current = .Some((hit.start_x, hit.start_y))
+    } else if !is_search(editor.mode()) {
+        let line = window.cursor_line()
+        current = .Some((grapheme_to_char_on_line(editor.documents, window.cx, line), line))
+    }
+    let match_bg = search_background(theme.find_match_style)
+    let highlight_bg = search_background(theme.find_match_highlight_style)
+    SearchHighlights {
+        area: text_area(editor.documents, window),
+        rows,
+        model: editor.settings.config.editing_model,
+        tabs: viewport.key.break_indent.tab_width,
+        theme,
+        current,
+        match_bg,
+        highlight_bg: if highlight_bg.is_some() { highlight_bg } else { match_bg },
+        selection: theme.editor_selection_style()
+    }
+}
+
+priv fn search_background(style: Option<red.theme.Style>) -> Option<red.theme.Color> {
+    style?.bg
+}
+
+priv fn render_search_line(
+    mut buffer: red.ui.RenderBuffer,
+    highlights: SearchHighlights,
+    segments: [LineSegment],
+    text: str,
+    matches: [red.text.buffer.SearchMatch],
+    mut points: Vec<red.ui.Point>
+) {
+    let area = highlights.area
+    let model = highlights.model
+    let tabs = highlights.tabs
+    let line = segments[0].line
+    let ascii = red.text.unicode_utils.is_printable_ascii(text)
+    for hit in matches {
+        if hit.start_y > line { break }
+        let start: u64 = if line == hit.start_y { hit.start_x } else { 0 }
+        let end = if line == hit.end_y { hit.end_x } else { text.char_count() }
+        if end <= start { continue }
+        let left = if ascii { start } else { scalar_column(model, text, start, tabs) }
+        let right = if ascii { end } else { scalar_column(model, text, end, tabs) }
+        let current = highlights.current == .Some((hit.start_x, hit.start_y))
+        let bg = if current { highlights.match_bg } else { highlights.highlight_bg }
+        for segment in segments {
+            let y = area.y + segment.row
+            if !paints_row(highlights.rows, y) { continue }
+            if bg is .Some(color) {
+                let .Some((x, limit)) = text_span(area, segment, left, right) else { continue }
+                buffer.set_bg_for_range(.{ x, y }, .{ x: limit - 1, y }, color, highlights.theme)
+            } else {
+                points.clear()
+                append_text_points(area, segment, left, right, mut points)
+                buffer.apply_selection_for_points(points, highlights.selection, highlights.theme, .Selection)
+            }
+        }
+    }
+}
+
+priv fn scalar_column(
+    model: red.config.EditingModel,
+    text: str,
+    character: u64,
+    tabs: red.text.tab_stops.TabStops
+) -> u64 {
+    model.source_width(red.text.unicode_utils.char_prefix(text, character)) { col => tabs.advance(col) }
+}
+
+priv fn text_area(documents: Documents, window: red.editing.window.Window) -> TextArea {
+    TextArea {
+        x: window_to_terminal_x(window, gutter_width_for_window(documents, window) + 1),
+        y: window.position.y + window_content_top(documents, window),
+        width: window_content_width(documents, window)
+    }
+}
+
+priv fn segments_for_line(layout: DisplayLayout, line: u64) -> [LineSegment] from { layout } {
+    let segments = layout.rows.view_of()
+    let first = segments.partition_point { segment => segment.line < line }
+    let rest = segments[first..]
+    let count = rest.partition_point { segment => segment.line == line }
+    rest[..count]
+}
+
+// Until concealment arrives, visible_screen_spans has at most one interval.
+// Keep it on the stack even for a line with thousands of search hits.
+priv fn text_span(
+    area: TextArea,
+    segment: LineSegment,
+    start: u64,
+    end: u64
+) -> Option<(u64, u64)> {
+    let left = std.num.max(start, segment.start_col)
+    let right = std.num.min(end, segment.end_col)
+    if right <= left { return .None }
+    let x = segment.visual_offset + segment.visible_columns_before(left)
+    let limit = std.num.min(area.width, segment.visual_offset + segment.visible_columns_before(right))
+    if x >= limit { return .None }
+    .Some((area.x + x, area.x + limit))
+}
+
+priv fn append_text_points(
+    area: TextArea,
+    segment: LineSegment,
+    start: u64,
+    end: u64,
+    mut points: Vec<red.ui.Point>
+) {
+    let .Some((left, right)) = text_span(area, segment, start, end) else { return }
+    for x in left..right { points.push(.{ x, y: area.y + segment.row }) }
+}
+
+priv fn selected_graphemes(editor: Editor, rect: Rect, line: u64) -> (u64, u64) {
+    match editor.mode() {
+        .Visual => {
+            let start: u64 = if line == rect.y0 { rect.x0 } else { 0 }
+            let end = if line == rect.y1 { rect.x1 } else { last_cell_for_line(editor.documents, line) }
+            (start, end)
+        },
+        .VisualLine => (0, last_cell_for_line(editor.documents, line)),
+        .VisualBlock => (std.num.min(rect.x0, rect.x1), std.num.max(rect.x0, rect.x1)),
+        _ => { assert false },
+    }
 }
