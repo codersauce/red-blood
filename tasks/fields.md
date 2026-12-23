@@ -1,13 +1,13 @@
 model: astra
 kind: translate
 write: pkg/fields/
-check: cmp tasks/fields_tests.blood.txt pkg/fields/fields_tests.blood && blood check && blood lint pkg/fields && blood test pkg/fields
+check: cmp the test that was here pkg/fields/fields_tests.blood && blood check && blood lint pkg/fields && blood test pkg/fields
 
 # List the fields of a type
 
 red tells people about typos in their settings, so it needs the names of all settings. Today they're written down three times. Create the package `pkg/fields`, which lists them from the types: `@derive(fields.Fields)` on a struct, and then `fields.list<Config>()`.
 
-`probes/deriveprobe` has a small version that works. Start from it, and copy `tasks/fields_tests.blood.txt` to `pkg/fields/fields_tests.blood` unchanged. It shows what's new:
+`probes/deriveprobe` has a small version that works. Start from it, and copy `the test that was here` to `pkg/fields/fields_tests.blood` unchanged. It shows what's new:
 
 - Structs inside `Option` and `Map` get listed too. In a map any name is allowed, so `*` stands for it. The settings of a list's items don't have a path, so a `Vec` is only listed itself.
 - `list` returns `Vec<Entry>`, and an entry has `path` and `description`.
