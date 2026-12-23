@@ -4,17 +4,18 @@ How we write this port. Every Codex worker gets this file with its task, so keep
 
 ## Code style
 
-People will read, review and maintain this code, so write it for them.
+People will read, review and maintain this code, so write it for them. The finished `vimlet/` sets the standard. Before you start, read the files that the rules below name.
 
 - **One topic per file.** Start each file with a comment that says what it holds and which Rust file it comes from. Split a file by topic before it reaches 500 lines.
 - **Small functions.** A function does one job and fits on a screen, about 40 lines. Split a longer Rust function into named steps, in the same order.
 - **Clear names.** Keep red's names, so the two versions can be compared. Give new helpers full words, such as `register_name`, not `reg_nm`.
-- **Read from top to bottom.** Public types and functions come first, and the private helpers they use come below them.
-- **Comments say why**, or state a rule the code relies on. Keep the Rust's doc comments. Don't narrate what the next line does.
+- **Read from top to bottom.** Types come first, then the public functions, then the private helpers they use, as in `vimlet/registers.blood`.
+- **Clear boundaries.** Fields are private unless callers need them, and limits have a name and a comment. Others reach what a type owns only through its functions, as with `registers` and `registers_mut` in `vimlet/engine/session.blood`.
+- **Comments say why**, or state a rule the code relies on, such as "Inner words count spaces as a group, except when crossing a line break" in `vimlet/motion/objects.blood`. Keep the Rust's doc comments. Don't narrate what the next line does.
 - **Plain over clever.** No dead code, commented-out code or options nobody uses.
-- **Blood's own style.** Follow Blood's style and naming guides, and leave no `blood lint` findings.
+- **Blood's own style.** Follow Blood's style and naming guides, and leave no `blood lint` findings. A long signature has one parameter per line, and blank lines separate the steps of a function, as in `vimlet/engine/edits/operator.blood`.
 
-Splitting red's big files and functions is expected, as long as the behavior stays the same. `src/editor.rs` has 51,000 lines, so its parts go into separate files by feature. Where the port can't follow the Rust's structure, say so in the file's first comment.
+Splitting red's big files and functions is expected, as long as the behavior stays the same. `src/editor.rs` has 51,000 lines, so its parts go into separate files by feature. Its structure can't simply be carried over, so take the most care there: give each part its own types, boundaries and order. Where the port can't follow the Rust's structure, say so in the file's first comment.
 
 ## How Rust patterns look in Blood
 

@@ -53,7 +53,7 @@ You plan, write the checks, split the work, review and merge. Codex workers in a
 | `ada` | Work no check can prove, or where a mistake is expensive: the text buffer, crash safety, memory shared with C. Also anything Astra failed twice, and reviews of Astra's work. |
 
 - **Keep tasks small.** One module or one group of functions, with a check that fails before the work, passes after it, and only needs code that the task writes or that's already merged. Name the improvements it includes, or say there are none.
-- **A passing check isn't a review.** Read the diff and the worker's notes before you merge, and send back code that's hard to read. Review Ada's work yourself.
+- **A passing check isn't a review.** Read the diff and the worker's notes before you merge. Compare the code with the `vimlet/` files that `PORTING.md` names, and send back what reads worse, above all where `editor.rs` gets split up. Review Ada's work yourself.
 - **Keep bugs and ideas.** Before you merge or run `clean`, go through every reply, also for versions you don't merge. Bugs go in `BUGS.md`: try to confirm each with a small test. If one can lose work, hang or crash the user's installed red, put it at the top and tell the user right away. Good ideas for a simpler design go in `IDEAS.md`, and nothing there gets built without the user's approval. Show the best three to five at every stop, with your recommendation, or sooner if waiting would mean redoing work.
 - **Let Ada go first, then Astra.** When Ada solves a new kind of problem, put the pattern in `PORTING.md` so Astra can do the rest.
 - **Go by results.** On vimlet both models were equally good (`PLAN.md`, phase 1). Check `tools/codex-job log`, and update this table when it turns out wrong.
