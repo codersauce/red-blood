@@ -62,6 +62,19 @@ pub fn with_log(move engine: Engine, line: str) -> Engine {
 
 **Errors.** `Result` becomes `fails { E }`, and `?` stays. Keep `Option` where the Rust has it.
 
+**`Drop` that has to run.** A lock, a hold on a buffer's history or a claim becomes a `linear struct`, so the compiler refuses code that forgets to give it back. Let the function that takes it back accept an `Option`, and defer it right away. To give it back earlier, pass `views.take()`. The deferred call then finds `None`:
+
+```blood
+let views = manager.track_views(mut buffer, scope, tabs, height)
+defer manager.adjust_views(mut buffer, move views)
+```
+
+**`&mut self` on the editor.** `Editor` is split into groups such as `Documents`, `Screen` and `Layout`. A function takes the groups it needs, with `mut` only for those it changes. Then text can be read while the screen changes, and nobody copies a buffer to please the compiler. Only what can run any other action takes the whole `Editor`. Pass a group's own field, `mut editor.screen`, not a copy.
+
+**A feature of a later phase** is asked about in one place. The function that owns the question says `if red.config.disabled(.Plugins) { return false }`, with `todo.port` behind it. Callers never check the list themselves.
+
+**A test double for a trait object** is a service with two layers, one for the program and one for tests.
+
 ### Look-alikes
 
 These compile, but behave differently from the Rust they resemble.
