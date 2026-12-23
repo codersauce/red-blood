@@ -1,0 +1,133 @@
+// Refill, cancellation and worker boundaries of crates/red-workspace-search/src/lib.rs.
+namespace red.search
+
+// Force par_for's serial path without changing the process-wide pool.
+priv layer Tasks.Single: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1 }
+    ..
+}
+
+// Interrupt a file after one full refill and observe its descriptor's lifetime.
+priv layer Fs.Interrupt(
+    signal: std.tasks.CancelSource,
+    reads: Atomic<u64>,
+    closes: Atomic<u64>
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(
+        file: std.os.Fd,
+        mut buffer: std.bytes.Bytes,
+        limit: u64
+    ) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Fs.read_some_max(file, mut buffer, limit)?
+        if reads.fetch_add(1, .Relaxed) == 1 { signal.cancel() }
+        count
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        let _ = closes.fetch_add(1, .Relaxed)
+    }
+    ..
+}
+
+test "split BOMs, UTF-8 scalars and UTF-16 pairs are decoded across reads" {
+    check_splits(b"\xff\xfe\x3d\xd8\x00\xde\x21\x00", "😀!")
+    check_splits(b"\xfe\xff\xd8\x3d\xde\x00\x00\x21", "😀!")
+    check_splits(b"\xef\xbb\xbf\xf0\x9f\x98\x80\x21", "😀!")
+    check_splits(b"\xff\xfe\x00\xd8\x21\x00\xff", "�!�")
+}
+
+priv fn check_splits(input: [u8], expected: str) {
+    assert input.len() <= 8
+    for at in 1..input.len() {
+        let decoder = Decoder { pending: std.bytes.Bytes.new() }
+        let output = std.bytes.Bytes.new()
+        decode_chunk(mut decoder, input[..at], false, mut output)
+        decode_chunk(mut decoder, input[at..], false, mut output)
+        decode_chunk(mut decoder, b"", true, mut output)
+        assert decoder.pending.is_empty()
+        assert output.view_of().eq(expected)
+    }
+}
+
+test "a match straddling a refill belongs to one complete line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "split")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let prefix = "x".repeat(READ_BYTES - 4)
+        std.sys.write_text(temp.join("file")?, "\n${prefix}needle\nneedle")?
+        let result = search_needle(temp.path())?
+        assert result.matches.len() == 2
+        assert result.matches[0].line == 1
+        assert result.matches[0].spans == [Span { start: prefix.len(), end: prefix.len() + 6 }]
+        assert result.matches[1].line == 2
+        assert result.matches[1].spans == [Span { start: 0, end: 6 }]
+    }
+}
+
+test "NUL discards the second refill but preserves the first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "binary")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let padding = "x".repeat(READ_BYTES - 8)
+        std.sys.write_text(temp.join("file")?, "needle\n$padding\nneedle\n\0needle")?
+        let result = search_needle(temp.path())?
+        assert result.matches.len() == 1
+        assert result.matches[0].line == 0
+    }
+}
+
+test "cancellation during a refill closes the file before returning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "interrupt")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let padding = "x".repeat(READ_BYTES - 15)
+        let file = temp.join("sample")?
+        std.sys.write_text(file, "needle\nneedle\n$padding\nneedle")?
+        let signal = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move signal)
+        let reads = Atomic.new(0u64)
+        let closes = Atomic.new(0u64)
+        let result = interrupt_search(file, signal, reads, closes)?
+        assert signal.is_cancelled()
+        assert reads.load(.Relaxed) == 2 && closes.load(.Relaxed) == 1
+        assert result.error.is_none() && !result.truncated
+        assert result.matches.len() == 2
+        assert result.matches[1].line == 1
+        assert search_needle(temp.path())?.matches.len() == 3
+    }
+}
+
+test "one worker retires queued directories, full batches and the remainder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Tasks.Single } {
+        assert std.tasks.Tasks.width() == 1
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "single")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all(temp.join("dir")?)?
+        for i in 0u64..19 { std.sys.write_text(temp.join("dir/$i")?, "needle")? }
+        let result = search_needle(temp.path())?
+        assert result.matches.len() == 19
+        for i in 0u64..19 { assert has_path(result, "dir/$i") }
+    }
+}
+
+priv fn interrupt_search(
+    file: str,
+    signal: std.tasks.CancelSource,
+    reads: Atomic<u64>,
+    closes: Atomic<u64>
+) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    provide { Fs.Interrupt(signal, reads, closes) } {
+        isolated_engine().search(std.path.OsPath.from_str(file), needle_query(), signal)?
+    }
+}
+
+priv fn search_needle(folder: str) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    let result = {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        isolated_engine().search(std.path.OsPath.from_str(folder), needle_query(), cancel)?
+    }
+    assert result.error.is_none() && !result.truncated
+    result
+}

@@ -28,7 +28,12 @@ priv struct Searcher {
 }
 
 priv fn new_searcher(matcher: Matcher) -> Searcher {
-    todo.port("crates/red-workspace-search/src/lib.rs:120 SearcherBuilder")
+    Searcher {
+        work: matcher.program.work(),
+        input: std.bytes.Bytes.with_capacity(READ_BYTES),
+        lines: std.bytes.Bytes.with_capacity(READ_BYTES),
+        decoder: Decoder { pending: std.bytes.Bytes.new() },
+    }
 }
 
 priv fn scan_file(
@@ -37,13 +42,51 @@ priv fn scan_file(
     root: std.path.OsPath,
     relative: std.path.OsPath
 ) needs { std.sys.Fs, FirstRow } fails { std.sys.IoError } {
-    let path: std.path.OsPath = todo.port("crates/red-workspace-search/src/lib.rs:175 scan")
+    if stopped(run) { return }
+    let path = if relative.is_empty() { root.clone() } else { root.join_path(relative) }
     let file = std.sys.Fs.open_mode_os(path, .Read, 0)?
     defer std.sys.Fs.close_quiet(move file)
+    searcher.decoder.encoding = .Detect
+    searcher.decoder.pending.clear()
+    searcher.lines.clear()
     let number: u64 = 1
-    let count = read_chunk(run, file, mut searcher.input, READ_BYTES)?
+
+    while !stopped(run) {
+        let saved = searcher.lines.len()
+        let eof = refill(run, mut searcher, file)?
+        let bytes = searcher.lines.view_of()
+        // The retained suffix has no LF or NUL. Do not rescan it as a long line grows.
+        if std.bytes.find_byte(bytes, saved, bytes.len(), 0) < bytes.len() { return }
+        let end = if eof { bytes.len() } else {
+            let .Some(last) = std.bytes.rfind_byte(bytes[saved..], '\n') else { continue }
+            saved + last + 1
+        }
+        if !scan_lines(run, mut searcher.work, relative, mut number, bytes[..end]) { return }
+        if eof { return }
+        searcher.lines.consume(end)
+    }
+}
+
+priv fn refill(
+    run: SearchRun,
+    mut searcher: Searcher,
+    file: std.os.Fd
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let limit = READ_BYTES - searcher.lines.len() % READ_BYTES
+    if searcher.decoder.encoding is .Raw {
+        return read_chunk(run, file, mut searcher.lines, limit)? == 0
+    }
+    searcher.input.clear()
+    let count = read_chunk(run, file, mut searcher.input, limit)?
+    // Transfer the first raw buffer directly. Split BOMs still need the decoder.
+    if searcher.decoder.encoding is .Detect && searcher.decoder.pending.is_empty()
+        && count >= 3 && detect_encoding(searcher.input) is .Raw {
+        searcher.decoder.encoding = .Raw
+        std.mem.swap(mut searcher.input, mut searcher.lines)
+        return false
+    }
     decode_chunk(mut searcher.decoder, searcher.input, count == 0, mut searcher.lines)
-    let _ = scan_lines(run, mut searcher.work, relative, mut number, searcher.lines)
+    count == 0
 }
 
 // Append one bounded read, treating cancellation like EOF.
@@ -53,18 +96,11 @@ priv fn read_chunk(
     mut buffer: std.bytes.Bytes,
     limit: u64
 ) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let cancelled: bool = todo.port("crates/red-workspace-search/src/lib.rs:152 read")
-    if cancelled { return 0 }
+    if stopped(run) { return 0 }
     std.sys.Fs.read_some_max(file, mut buffer, limit)?
 }
 
-// Strip an initial BOM, transcode marked input and flush incomplete units at EOF.
-priv fn decode_chunk(mut decoder: Decoder, input: [u8], eof: bool, mut lines: std.bytes.Bytes) {
-    todo.port("crates/red-workspace-search/src/lib.rs:190 search_reader")
-}
-
-// Only complete lines, plus an unterminated final line at EOF. Advance the
-// one-based line counter even across regions skipped by the literal filter.
+// Only complete lines, plus an unterminated final line at EOF.
 priv fn scan_lines(
     run: SearchRun,
     mut work: regex.PikeWork,
@@ -72,11 +108,28 @@ priv fn scan_lines(
     mut number: u64,
     bytes: [u8]
 ) -> bool needs { FirstRow } {
-    let bounds: Span = todo.port("crates/red-workspace-search/src/lib.rs:201 matched")
-    let line = bytes[bounds.start..bounds.end]
-    let spans: Vec<Span> = []
-    let partial = line_spans(run, mut work, line, mut spans)
-    if spans.is_empty() { return !stopped(run) }
-    let row = matching_row(relative, number, line, move spans)
-    collect_row(run, move row, partial)
+    let from: u64 = 0
+    while from < bytes.len() && !stopped(run) {
+        let .Some(hit) = next_candidate(run.matcher.filter, bytes, from) else {
+            number += std.bytes.count_byte(bytes[from..], '\n')
+            break
+        }
+        let start = match std.bytes.rfind_byte(bytes[from..hit], '\n') {
+            .Some(last) => from + last + 1,
+            .None => from,
+        }
+        number += std.bytes.count_byte(bytes[from..start], '\n')
+        let end = std.bytes.find_byte(bytes, hit, bytes.len(), '\n')
+        let line = bytes[start..end]
+        let spans: Vec<Span> = []
+        let partial = line_spans(run, mut work, line, mut spans)
+        if stopped(run) { return false }
+        if !spans.is_empty() {
+            let row = matching_row(relative, number, line, move spans)
+            if !collect_row(run, move row, partial) { return false }
+        }
+        number += 1
+        from = end + 1
+    }
+    !stopped(run)
 }
