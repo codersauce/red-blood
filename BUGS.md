@@ -24,6 +24,20 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** read in the code, not run, because the function doesn't exist on macOS. Macs aren't affected.
 - **The port** skips damaged info files. Found by Astra in the job `trash`.
 
+### red 0.17.0: a misspelled action in a key group stops red from starting
+
+- **Where:** `merge_at_path` in `src/config.rs:2323`, which `load_user_toml` uses while it recovers from a mistake. It expects a table where red's own config has a single action, and panics.
+- **What happens:** a config turns a built-in key into a group, and one action in the group is wrong. Instead of reporting the mistake, red ends. The same config without the mistake works, and so does a group with nothing but mistakes. red reads the config at startup, and again when a language pack gets installed or removed while it runs (`src/editor.rs:3329`), so unsaved changes could be affected too.
+- **Shortest test:** a `config.toml` with
+
+  ```toml
+  [keys.normal]
+  j = { a = "MoveUp", b = "Nope" }
+  ```
+
+- **Status:** confirmed by calling `load_user_toml`. The second case is read in the code.
+- **The port** reports the mistake and keeps the rest. Found by Astra in the job `config-actions`.
+
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
@@ -63,11 +77,11 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed by calling the function. A typing mistake like that in a theme of your own is unlikely.
 - **The port** reports the color as invalid, with the same "invalid digit" error as for other wrong colors.
 
-### red 0.17.0: saving a setting may double carriage returns
+### red 0.17.0: saving a setting could double carriage returns
 
 - **Where:** `src/config.rs:2781`. If every line of `config.toml` ends in `\r\n`, it replaces each `\n` of the new text by `\r\n`, also one that already has a `\r` before it.
-- **Status:** suspected. It depends on whether the function that makes the new text keeps the old line endings.
-- **The port** hasn't got there yet. Found by Ada in the job `signatures-system`.
+- **Status:** confirmed for the function, but red's settings don't run into it. They're written with `toml_edit`, which turns every `\r\n` into `\n` first.
+- **The port** keeps the line endings as they are. Found by Ada in the job `signatures-system`.
 
 ### red 0.17.0: an empty preview can be edited
 
@@ -81,6 +95,33 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** as soon as red reads a config setting by setting, because of `[keys.normal]` for example, it reports the table as unknown and ignores it.
 - **Status:** suspected from the code.
 - **The port** keeps it, since its answers have to match. Found by Ada in the job `signatures-config`.
+
+### red 0.17.0: smaller mistakes confirmed by recordings or small tests
+
+None of them loses work, and the port does the same unless noted.
+
+| Where | What happens |
+|---|---|
+| `src/window.rs:1361` | Restoring a layout with one missing file loses the whole layout. The comment at line 1624 says that only happens when every file is missing. |
+| `src/window.rs:1540` | After an edit in another window, a wrapped line can stay scrolled past the cursor, as in recording 346 of `follow_edits.jsonl`. |
+| `src/window.rs:1810` | `set_active` with a number that doesn't exist leaves no window marked as active. |
+| `src/assets.rs:300,624` | A file of the wrong kind is accepted: `resolve_plugin("unicode_demo.md")` finds one. |
+| `src/ui/render_buffer.rs:482` | Comparing a grid with fewer cells than its size says panics. Only tests make such a grid. |
+| `src/ui/render_buffer.rs:573` | `dump(true)` drops the first character after a change of style. Only used for debugging. |
+| `src/action/keys.rs:50` | An empty list of actions counts as a motion. |
+| `src/editing/line_hunks.rs:70` | With a lone `\r` in the text, the differences between two versions can carry too little of the new text. `"\n\r"` and `"\r\ra"` show it. |
+| `src/unicode_utils.rs:190,202` | `"\r\n"` counts as two positions but one character. |
+| `src/unicode_utils.rs:413` | The column after the emoji variant of `#` is 1, although `display_width` says that it's 2 wide. |
+
+### red 0.17.0: smaller mistakes read in the code
+
+| Where | What happens |
+|---|---|
+| `src/matchit.rs:161` | A pair of two equal characters, such as `["\|", "\|"]`, never gets a partner. |
+| `src/undo.rs:515,675` | If two edits get joined after a jump back to an older branch, the check of a restored session rejects the undo tree. A macro would have to do it, and I found no way to get there. |
+| `src/clipboard.rs:320` | "text kept in Red's register" appears twice for a detached copy of more than 1 MB. |
+| `src/command.rs:135` | `e` finds the command `edit` as the initials of its one word, so a command that should need its full name doesn't. |
+| Locks for shared files on macOS | Two programs that create the same lock at once can fail with "no such file". The port tries once more. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
