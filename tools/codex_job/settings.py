@@ -11,7 +11,10 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")  # not "ultra", which starts
 SESSIONS = {"astra": 4, "ada": 2}  # at once. The jail allows 8 jobs, counting Git and other tools.
 TRIES = 2  # per model and run, before the decision goes back to Claude
 
-BLOOD_PACKAGES = "third_party/blood-packages"  # what BLOOD_PKG_CACHE points to, because there's no network
+# Blood's packages, because workers and checks have no network. `setup` copies them to where Blood looks for them
+# in the jail, whose workers have their home folder in .tmp/home.
+BLOOD_PACKAGES = "third_party/blood-packages"
+PACKAGES_IN_JAIL = ".tmp/home/.blood/pkgs"
 
 CHECK_MINUTES = 20
 WAIT_SECONDS = 20  # before trying again when the jail is full or can't be reached

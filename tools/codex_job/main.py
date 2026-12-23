@@ -1,6 +1,6 @@
 """Give one task to a jailed Codex worker, and check the result on this machine.
 
-    tools/codex-job setup --red COMMIT --vimlet COMMIT    once, and when the pinned commits change
+    tools/codex-job setup --red COMMIT --vimlet COMMIT    once, and when the pins or Blood's packages change
     tools/codex-job run tasks/registers.md                add --model ada to hand it to GPT-Ada
     tools/codex-job clean registers                       after merging job/registers
     tools/codex-job log                                   how well each model does, by kind of task
@@ -48,7 +48,7 @@ def main():
     parser = argparse.ArgumentParser(
         prog="codex-job", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    setup = commands.add_parser("setup", help="send the Rust code to the jail")
+    setup = commands.add_parser("setup", help="send the Rust code and Blood's packages to the jail")
     setup.add_argument("--red", required=True, metavar="COMMIT", help="the red commit pinned in PLAN.md")
     setup.add_argument("--vimlet", required=True, metavar="COMMIT", help="the vimlet commit pinned in PLAN.md")
     run = commands.add_parser("run", help="run a task")
@@ -167,7 +167,7 @@ def run_session(task, sent, tree, problem, number, stem):
     for sessions_left in (1, 0):
         jail.open_folder(task.name, sent)
         try:
-            session = jail.ask(task.model, task.effort, prompt, jail.folder_of(task.name), stem)
+            session = jail.ask(task.model, task.effort, prompt, stem)
         except jail.ConnectionLost as lost:
             if not sessions_left:
                 raise Stop(3, f"The connection dropped twice during the session: {lost}") from None
