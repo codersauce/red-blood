@@ -81,7 +81,7 @@ These compile, but behave differently from the Rust they resemble.
 
 ### Packages and tests
 
-- Tests go into files of their own, next to the code: `detector.blood` has `detector_tests.blood`.
+- **Tests go into files of their own,** next to the code: `detector.blood` has `detector_tests.blood`.
 - **Private helpers** are shared by all files of a package, so their names have to be unique in it. Name them after their topic, such as `parser_take_count`.
 - **A test that names a missing function breaks every test in its package.** The signatures come first.
 - **`blood lint` takes your files or packages,** as in `blood lint vimlet`. Without a name, it also reports on packages that aren't ours.

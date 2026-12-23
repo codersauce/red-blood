@@ -22,6 +22,4 @@ red's callbacks are Lua. Here they have names: `yes` accepts, `no` declines, `la
 
 **`tables.jsonl`** has every row of red's tables, in their order. `filetype_tables.rs` writes it.
 
-**`needs_no_handler.txt`** has one character for each line of `filetypes.jsonl`: `.` if Rust got there without calling `handle` or `contents`, and `#` otherwise. It lets us check the detector before those are ported, and goes away afterwards.
-
 The cases from red's tests come from Neovim 0.12.6. Its licence is in `licenses/neovim.txt` of red.

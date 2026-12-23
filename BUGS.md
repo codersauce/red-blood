@@ -163,15 +163,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 ### red 0.17.0: a typing mistake in the file type table
 
 - **Where:** `crates/red-filetype/src/generated.rs`, the row with `rmpnew`. RPM's files end in `rpmnew`. The table comes from Neovim, so the mistake may be there too.
-- **What happens:** a file like `foo.conf.rpmnew` doesn't get the type of `foo.conf`.
-- **Status:** suspected. Found by Astra in the job `filetype-tables`.
+- **What happens:** `a.json.rpmnew` gets no file type. `a.json.rpmsave` gets `json`, and so does the misspelled `a.json.rmpnew`.
+- **Status:** confirmed by running Rust. Found by Astra in the job `filetype-tables`.
 - **The port** keeps it.
 
-### red 0.17.0: XHTML documents without an extension aren't recognized
+### red 0.17.0: XHTML documents without an extension count as HTML
 
-- **Where:** `crates/red-filetype/src/generated.rs`, table `TEXT`, the row for `xhtml`. Its pattern has twice as many backslashes as it should, so it looks for a real `\` in front of `<DTD`.
-- **What happens:** a file named `page` that starts with an XHTML doctype doesn't become `xhtml`.
-- **Status:** suspected, from the code. Found by Astra in the job `filetype-tables`.
+- **Where:** `crates/red-filetype/src/generated.rs`, table `TEXT`, the row for `xhtml`. Its pattern has twice as many backslashes as it should, so it looks for real ones.
+- **What happens:** a file named `page` that starts with the doctype of XHTML 1.0 becomes `html`, from the next row, instead of `xhtml`.
+- **Status:** confirmed by running Rust. Found by Astra in the job `filetype-tables`.
 - **The port** keeps it.
 
 ### pulldown-cmark 0.13.6: the last line of a code block can lose a carriage return
