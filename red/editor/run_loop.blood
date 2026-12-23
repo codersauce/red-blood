@@ -16,8 +16,26 @@ pub fn Editor.run(
     mut editor: Editor,
     mut services: Services
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, red.assets.Data, red.filetype.Callback, Terminal, InputSource, JobControl, Workers } fails { Error } {
-    let result = try run_interactive(mut editor, mut services)
-    finish_interactive(mut editor)?
+    editor.run_logged(mut services, move red.system.logger.Logger.disabled())?
+}
+
+/// Keep a share of the configured log through terminal and service shutdown.
+pub fn Editor.run_logged(
+    mut editor: Editor,
+    mut services: Services,
+    move logger: red.system.logger.Logger
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, red.assets.Data, red.filetype.Callback, Terminal, InputSource, JobControl, Workers } fails { Error } {
+    let trace = new_trace(move logger)
+    defer close_trace(move trace)
+    let session = red.system.perf.PerfSession.start(trace.perf)
+    trace.startup = start_span(trace, "startup:interactive")
+    let result = try run_interactive(mut editor, mut services, mut trace)
+    let startup = trace.startup.take()
+    finish_span(trace, move startup)
+    finish_events(mut trace)
+    let restored = try finish_interactive(mut editor, trace)
+    if session is .Some(active) { active.finish(trace.perf, trace.logger) }
+    (move restored)?
     (move result)?
 }
 
@@ -31,7 +49,8 @@ pub fn Editor.run(
 /// this boundary with edit publication in 3c and macro playback in phase 4.
 priv fn run_interactive(
     mut editor: Editor,
-    mut services: Services
+    mut services: Services,
+    mut trace: Trace
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, red.assets.Data, red.filetype.Callback, Terminal, InputSource, JobControl, Workers } fails { Error } {
     reenter_terminal(mut editor.screen, mut editor.themes, mut editor.changes)?
     services.now = InputSource.now()
@@ -45,22 +64,16 @@ priv fn run_interactive(
 
     loop {
         if editor.screen.output.suspend_requested {
-            suspend_interactive(mut editor, mut services)?
+            suspend_interactive(mut editor, mut services, mut trace)?
             last_size_check = services.now.monotonic
         }
         let more = receive_filetypes(mut editor.syntax, mut services)?
         services.now = InputSource.now()
         if services.now.monotonic.saturating_sub(last_size_check) >= TERMINAL_SIZE_RECONCILE_INTERVAL {
             last_size_check = services.now.monotonic
-            let _ = reconcile_observed_terminal_size(mut editor, Terminal.size()?, services)?
+            let _ = reconcile_observed_terminal_size(mut editor, Terminal.size()?, services, mut trace)?
         }
-        editor.service_background(services)?
-        if wall_display_changed(editor, frame.now, services.now) { note_change(mut editor.changes, .Everything) }
-        if !(editor.changes.pending is .None) || editor.screen.force_full_redraw
-            || !editor.screen.output.stdout.is_empty() {
-            editor.prepare_frame(mut frame, services.now)
-            editor.paint(frame, mut painter)?
-        }
+        present_turn(mut editor, services, mut frame, mut painter, mut trace)?
         submit_filetypes(editor.documents, mut editor.syntax)?
 
         if !more && pending.is_empty() {
@@ -69,9 +82,33 @@ priv fn run_interactive(
             let .Some(event) = InputSource.read(wait)? else { continue }
             pending.push_back(move event)
         }
-        if drain_input(mut editor, mut pending, mut services)? { return }
+        if drain_input(mut editor, mut pending, mut services, mut trace)? { return }
         continue
     }
+}
+
+priv fn present_turn(
+    mut editor: Editor,
+    services: Services,
+    mut frame: Frame,
+    mut painter: Painter,
+    mut trace: Trace
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, red.assets.Data, red.filetype.Callback, Terminal, InputSource } fails { Error } {
+    let background = start_span(trace, "editor:background")
+    let serviced = try editor.service_background(services)
+    finish_span(trace, move background)
+    (move serviced)?
+    if wall_display_changed(editor, frame.now, services.now) { note_change(mut editor.changes, .Everything) }
+    if !(editor.changes.pending is .None) || editor.screen.force_full_redraw
+        || !editor.screen.output.stdout.is_empty() {
+        present_frame(mut editor, mut frame, mut painter, services.now, mut trace)?
+        if trace.startup.is_some() {
+            let startup = trace.startup.take()
+            finish_span(trace, move startup)
+        }
+    }
+    // An input-only turn may have no damage and therefore no write.
+    finish_events(mut trace)
 }
 
 /// A navigation drain is itself a bounded batch. End the turn immediately
@@ -79,8 +116,9 @@ priv fn run_interactive(
 priv fn drain_input(
     mut editor: Editor,
     mut pending: std.VecDeque<tty.Event>,
-    mut services: Services
-) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, InputSource } fails { Error } {
+    mut services: Services,
+    mut trace: Trace
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, InputSource } fails { Error } {
     let started = InputSource.now().monotonic
     for _ in 0..KEY_EVENTS_PER_BATCH {
         let .Some(event) = read_ready_event(mut pending)? else { break }
@@ -88,16 +126,28 @@ priv fn drain_input(
         if event is .Resize(_, _) { editor.screen.force_full_redraw = true }
         if editor.can_batch_scroll(event) {
             let batch = read_scroll_batch(move event, mut pending)?
-            return editor.process_scroll_batch(batch, mut services)?
+            red.system.perf.increment(trace.perf, "scroll_batches", 1)
+            red.system.perf.increment(trace.perf, "scroll_batch_events", batch.len())
+            let quit = dispatch_scroll_batch(mut editor, batch, mut services) { state, next =>
+                trace_dispatch(mut trace, state, next, "DeferredMotion")
+            }?
+            publish_navigation(mut editor, services, mut trace)?
+            return quit
         }
-        let processed = editor.process_editor_event(event, services)?
+        let processed = dispatch_event(mut editor, event, services, mut trace, "CoalescedNavigation")?
         if processed.quit { return true }
         if editor.screen.output.suspend_requested { break }
         if processed.navigation {
             if processed.repeat_signature is .Some(signature) {
-                return editor.drain_repeated_motion_events(signature, mut pending, mut services)?
+                red.system.perf.increment(trace.perf, "repeated_motion_batches", 1)
+                let (quit, count) = drain_repeated_motion_with_reader(
+                    mut editor, signature, mut pending, mut services, INPUT_BATCH_BUDGET
+                ) { state, next => trace_dispatch(mut trace, state, next, "DeferredMotion") }?
+                red.system.perf.increment(trace.perf, "repeated_motion_events", count)
+                publish_navigation(mut editor, services, mut trace)?
+                return quit
             }
-            editor.finish_navigation_batch(services)?
+            publish_navigation(mut editor, services, mut trace)?
             break
         }
         if InputSource.now().monotonic.saturating_sub(started) >= INPUT_BATCH_BUDGET { break }
@@ -105,10 +155,44 @@ priv fn drain_input(
     false
 }
 
+priv fn dispatch_event(
+    mut editor: Editor,
+    event: tty.Event,
+    services: Services,
+    mut trace: Trace,
+    mode: str
+) -> ProcessedEvent needs { std.sys.Clock, std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    trace_dispatch(mut trace, editor, event, mode)
+    if event is .Resize(_, _) {
+        let span = start_span(trace, "resize:publish")
+        defer finish_span(trace, move span)
+        return editor.process_editor_event(event, services)?
+    }
+    editor.process_editor_event(event, services)?
+}
+
+priv fn publish_navigation(
+    mut editor: Editor,
+    services: Services,
+    mut trace: Trace
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    trace.navigation = start_span(trace, "navigation:publish")
+    let background = start_span(trace, "editor:background")
+    defer finish_span(trace, move background)
+    editor.finish_navigation_batch(services)?
+}
+
 /// Restore terminal modes first. Shutdown must run even if cleanup fails.
-priv fn finish_interactive(mut editor: Editor) needs { Terminal, Workers } fails { Error } {
+priv fn finish_interactive(
+    mut editor: Editor,
+    trace: Trace
+) needs { Terminal, Workers, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let restore = start_span(trace, "shutdown:restore_terminal")
     let restored = try editor.cleanup()
+    finish_span(trace, move restore)
+    let shutdown = start_span(trace, "shutdown:services")
     shutdown_services(mut editor)
+    finish_span(trace, move shutdown)
     (move restored)?
 }
 
@@ -134,10 +218,12 @@ priv fn publish_resize(
 priv fn reconcile_observed_terminal_size(
     mut editor: Editor,
     observed_size: (u16, u16),
-    services: Services
-) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    services: Services,
+    mut trace: Trace
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
     if observed_size == editor.screen.size { return false }
-    let _ = editor.process_editor_event(.Resize(observed_size.0, observed_size.1), services)?
+    let resize = tty.Event.Resize(observed_size.0, observed_size.1)
+    let _ = dispatch_event(mut editor, resize, services, mut trace, "Immediate")?
     true
 }
 
@@ -145,15 +231,16 @@ priv fn reconcile_observed_terminal_size(
 /// refresh the clocks and size, and invalidate even if the grid is unchanged.
 priv fn suspend_interactive(
     mut editor: Editor,
-    mut services: Services
-) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, Terminal, InputSource, JobControl } fails { Error } {
+    mut services: Services,
+    mut trace: Trace
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, Terminal, InputSource, JobControl } fails { Error } {
     editor.screen.output.suspend_requested = false
     editor.notifications.notification_exposure = .None
     editor.cleanup()?
     JobControl.suspend()?
     reenter_terminal(mut editor.screen, mut editor.themes, mut editor.changes)?
     services.now = InputSource.now()
-    if !reconcile_observed_terminal_size(mut editor, Terminal.size()?, services)? {
+    if !reconcile_observed_terminal_size(mut editor, Terminal.size()?, services, mut trace)? {
         publish_resize(mut editor, services)?
     }
 }

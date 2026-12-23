@@ -1,0 +1,153 @@
+// Session and dispatch timings from src/editor.rs. A bounded input turn
+// shares one presentation, so retain each dispatch until that turn ends.
+namespace red.editor
+
+priv struct Trace {
+    priv perf: red.system.perf.Perf
+    priv logger: red.system.logger.Logger
+    priv input: Option<red.system.perf.InputTrace>
+    priv startup: Option<red.system.perf.PerfSpan> = .None
+    priv navigation: Option<red.system.perf.PerfSpan> = .None
+    priv events: Vec<red.system.perf.PerfSpan> = []
+}
+
+priv fn new_trace(move logger: red.system.logger.Logger) -> Trace needs { std.sys.Env, std.sys.Clock } {
+    let perf = red.system.perf.Perf.new()
+    let input = red.system.perf.InputTrace.start(perf)
+    Trace { perf: move perf, logger: move logger, input }
+}
+
+priv fn close_trace(move trace: Trace) needs { std.sys.Fs } {
+    let Trace { perf, logger, .. } = move trace
+    red.system.perf.Perf.close(move perf)
+    red.system.logger.Logger.close(move logger)
+}
+
+priv fn start_span(
+    trace: Trace,
+    label: str
+) -> Option<red.system.perf.PerfSpan> needs { std.sys.Clock, std.sys.Fs } {
+    red.system.perf.PerfSpan.start(trace.perf, trace.logger, label)
+}
+
+priv fn finish_span(
+    trace: Trace,
+    move span: Option<red.system.perf.PerfSpan>
+) needs { std.sys.Clock, std.sys.Fs } {
+    if move span is .Some(active) {
+        red.system.perf.PerfSpan.finish(move active, trace.perf, trace.logger)
+    }
+}
+
+priv fn trace_dispatch(
+    mut trace: Trace,
+    editor: Editor,
+    event: tty.Event,
+    mode: str
+) needs { std.sys.Clock, std.sys.Fs } {
+    if !red.system.perf.enabled(trace.perf) { return }
+    if event is .TerminalAppearance(_) { return }
+    if event is .Key(key) && key.kind is .Release { return }
+    if trace.input is .Some(input) {
+        let current = input
+        current.dispatch(trace.perf, trace.logger)
+        trace.input = .Some(current)
+    }
+    let label = if editor.dialogs.current_dialog is .Some(dialog) && red.ui.Component.is_sensitive_input(dialog) {
+        "sensitive_input"
+    } else { event_label(event) }
+    let span = red.system.perf.PerfSpan.with_detail(trace.perf, trace.logger, "event", "$label $mode")
+    if move span is .Some(active) { trace.events.push(move active) }
+}
+
+// Navigation publication includes the deferred paint. Finish in dispatch
+// order even when quit or a terminal error ends the turn without a frame.
+priv fn finish_events(mut trace: Trace) needs { std.sys.Clock, std.sys.Fs } {
+    if trace.navigation.is_some() {
+        let navigation = trace.navigation.take()
+        finish_span(trace, move navigation)
+    }
+    if trace.events.is_empty() { return }
+    trace.events.reverse()
+    while (try trace.events.pop()).ok() is .Some(span) {
+        red.system.perf.PerfSpan.finish(move span, trace.perf, trace.logger)
+    }
+}
+
+priv fn trace_flushed(mut trace: Trace, editor: Editor) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(input) = trace.input else { return }
+    let .Some(pane) = editor.screen.window_manager.active_window() else { assert false }
+    let buffer = current_buffer(editor.documents)
+    let current = input
+    current.flushed(trace.logger, (pane.cx, pane.vtop + pane.cy), (pane.vleft, pane.vtop),
+        buffer.id().as_u64(), buffer.revision())
+    trace.input = .Some(current)
+}
+
+// The benchmark readers recognize crossterm's Debug spelling.
+priv fn event_label(event: tty.Event) -> str {
+    match event {
+        .Key(key) => key_label(key),
+        .Paste(text) => "Paste(${ex_debug_string(text)})",
+        .Resize(width, height) => "Resize($width, $height)",
+        .Mouse(mouse) => {
+            let kind = match mouse.kind {
+                .Down(button) => "Down(${red.text.variant_name.variant_name(button)})",
+                .Up(button) => "Up(${red.text.variant_name.variant_name(button)})",
+                .Drag(button) => "Drag(${red.text.variant_name.variant_name(button)})",
+                other => red.text.variant_name.variant_name(other),
+            }
+            let fields = "kind: $kind, column: ${mouse.column}, row: ${mouse.row}"
+            "Mouse(MouseEvent { $fields, modifiers: ${modifier_label(mouse.modifiers)} })"
+        },
+        .FocusGained => "FocusGained",
+        .FocusLost => "FocusLost",
+        .TerminalAppearance(value) => "TerminalAppearance(${red.text.variant_name.variant_name(value)})",
+    }
+}
+
+priv fn key_label(key: tty.KeyEvent) -> str {
+    let code = match key.code {
+        .Char(c) => "Char('${trace_character(c)}')",
+        .F(n) => "F($n)",
+        .Media(value) => "Media(${red.text.variant_name.variant_name(value)})",
+        .Modifier(value) => "Modifier(${red.text.variant_name.variant_name(value)})",
+        other => red.text.variant_name.variant_name(other),
+    }
+    let kind = red.text.variant_name.variant_name(key.kind)
+    let fields = "code: $code, modifiers: ${modifier_label(key.modifiers)}, kind: $kind"
+    let names: Vec<str> = []
+    if key.state.contains(tty.KeyEventState.KEYPAD) { names.push("KEYPAD") }
+    if key.state.contains(tty.KeyEventState.CAPS_LOCK) { names.push("CAPS_LOCK") }
+    let state = if names.is_empty() { "0x0" } else { std.text.join(names, " | ") }
+    "Key(KeyEvent { $fields, state: KeyEventState($state) })"
+}
+
+priv fn modifier_label(keys: tty.KeyModifiers) -> str {
+    if keys.is_empty() { return "KeyModifiers(0x0)" }
+    let names: Vec<str> = []
+    if keys.contains(tty.KeyModifiers.SHIFT) { names.push("SHIFT") }
+    if keys.contains(tty.KeyModifiers.CONTROL) { names.push("CONTROL") }
+    if keys.contains(tty.KeyModifiers.ALT) { names.push("ALT") }
+    if keys.contains(tty.KeyModifiers.SUPER) { names.push("SUPER") }
+    if keys.contains(tty.KeyModifiers.HYPER) { names.push("HYPER") }
+    if keys.contains(tty.KeyModifiers.META) { names.push("META") }
+    let flags = std.text.join(names, " | ")
+    "KeyModifiers($flags)"
+}
+
+priv fn trace_character(c: std.text.Char) -> str {
+    match c {
+        '\'' => "\\'",
+        '\\' => "\\\\",
+        '\n' => "\\n",
+        '\r' => "\\r",
+        '\t' => "\\t",
+        '\0' => "\\0",
+        value if ex_unicode_escape(value) => {
+            let hex = std.text.fmt_hex_u64(value.to_u64(), 1)
+            "\\u{$hex}"
+        },
+        _ => std.text.from_scalar(c),
+    }
+}
