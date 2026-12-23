@@ -43,6 +43,21 @@ priv struct Recorder {
     priv gauges: std.BTreeMap<str, u64>
 }
 
+@derive(std.Json)
+priv struct BucketReport {
+    priv counts: Vec<u64>
+    priv max_us: u64
+}
+
+@derive(std.Json)
+priv struct BoundedReport {
+    priv upper_bounds_us: Vec<u64>
+    priv dropped_samples: u64
+    priv timings: Map<str, BucketReport>
+    priv counters: Map<str, u64>
+    priv gauges: Map<str, u64>
+}
+
 priv struct Recording {
     priv trace_start: u64
     priv next_span: Shared<Atomic<u64>>
@@ -78,20 +93,44 @@ pub struct PerfSpan {
 
 /// Read RED_PERF once. For enabled recording, start span IDs at one.
 pub fn Perf.new() -> Perf needs { std.sys.Env, std.sys.Clock } {
-    todo.port<()>("src/perf.rs:29 Perf.new")
-    Perf.new()
+    let value = std.sys.Env.var("RED_PERF") ?? ""
+    let mode: Mode = if value.eq_ignore_ascii_case("bounded") {
+        .Bounded
+    } else if value.eq_ignore_ascii_case("trace") {
+        .Trace
+    } else if value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("summary") {
+        .Summary
+    } else {
+        return Perf { mode: .Disabled, recording: .None }
+    }
+    let recording = Recording {
+        trace_start: std.sys.Clock.now(),
+        next_span: Shared.new_atomic<u64>(1),
+        recorder: Shared.new_mutex(move Recorder.default())
+    }
+    Perf { mode, recording: .Some(move recording) }
 }
 
 /// Share the enabled recorder and span counter with a worker.
 pub fn Perf.share(perf: Perf) -> Perf {
-    todo.port<()>("src/perf.rs:104 Perf.share")
-    Perf.share(perf)
+    let .Some(recording) = perf.recording else {
+        return Perf { mode: .Disabled, recording: .None }
+    }
+    let shared = Recording {
+        trace_start: recording.trace_start,
+        next_span: recording.next_span.share(),
+        recorder: recording.recorder.share()
+    }
+    Perf { mode: perf.mode, recording: .Some(move shared) }
 }
 
 /// Release this worker’s share after finishing its spans.
 pub fn Perf.close(move perf: Perf) {
-    todo.port<()>("src/perf.rs:104 Perf.close")
-    Perf.close(move perf)
+    let Perf { recording, .. } = move perf
+    let .Some(active) = move recording else { return }
+    let Recording { next_span, recorder, .. } = move active
+    Shared.release_atomic(move next_span)
+    Shared.release_mutex(move recorder)
 }
 
 @inline
@@ -100,13 +139,19 @@ pub fn enabled(perf: Perf) -> bool {
 }
 
 pub fn increment(perf: Perf, label: str, amount: u64) {
-    if !enabled(perf) { return }
-    todo.port("src/perf.rs:110 increment")
+    let .Some(active) = perf.recording else { return }
+    active.recorder.with_mutex { recorder =>
+        let previous = recorder.counters.get_cloned(label) ?? 0
+        recorder.counters.insert(label.clone(), previous + amount)
+    }
 }
 
 pub fn gauge_max(perf: Perf, label: str, value: u64) {
-    if !enabled(perf) { return }
-    todo.port("src/perf.rs:118 gauge_max")
+    let .Some(active) = perf.recording else { return }
+    active.recorder.with_mutex { recorder =>
+        let previous = recorder.gauges.get_cloned(label) ?? 0
+        recorder.gauges.insert(label.clone(), std.num.max(previous, value))
+    }
 }
 
 pub fn InputTrace.start(perf: Perf) -> Option<InputTrace> {
@@ -118,8 +163,13 @@ pub fn InputTrace.dispatch(
     perf: Perf,
     logger: red.system.logger.Logger
 ) needs { std.sys.Clock, std.sys.Fs } {
-    todo.port<()>("src/perf.rs:141 dispatch")
-    InputTrace.dispatch(mut trace, perf, logger)
+    let now = std.sys.Clock.now()
+    trace.input += 1
+    if trace.first_pending.is_none() { trace.first_pending = .Some((trace.input, now)) }
+    trace.last_dispatch = .Some(now)
+    if perf.recording is .Some(active) && logger.enabled(.Info) {
+        logger.log("[PERF] dispatch input=${trace.input} t=${elapsed_us(active.trace_start)}us")
+    }
 }
 
 pub fn InputTrace.flushed(
@@ -130,8 +180,21 @@ pub fn InputTrace.flushed(
     buffer: u64,
     revision: u64
 ) needs { std.sys.Clock, std.sys.Fs } {
-    todo.port<()>("src/perf.rs:153 flushed")
-    InputTrace.flushed(mut trace, logger, cursor, viewport, buffer, revision)
+    trace.flush += 1
+    let pending = trace.first_pending.take()
+    let latest = trace.last_dispatch.take()
+    if !logger.enabled(.Info) { return }
+
+    let inputs = "none"
+    if pending is .Some((first, oldest)) && latest is .Some(newest) {
+        let now = std.sys.Clock.now()
+        let oldest_us = now.saturating_sub(oldest) / 1_000
+        let newest_us = now.saturating_sub(newest) / 1_000
+        inputs = "$first..=${trace.input} oldest_us=$oldest_us newest_us=$newest_us"
+    }
+    let message = "[PERF] flush id=${trace.flush} inputs=$inputs cursor=(${cursor.0}, ${cursor.1})"
+    message.push(" viewport=(${viewport.0}, ${viewport.1}) buffer=$buffer revision=$revision")
+    logger.log(message)
 }
 
 /// Emits one summary for the current process and clears recorded samples.
@@ -139,9 +202,16 @@ pub fn emit_summary(
     perf: Perf,
     logger: red.system.logger.Logger
 ) needs { std.sys.Clock, std.sys.Fs } {
-    if !enabled(perf) { return }
-    todo.port<()>("src/perf.rs:173 emit_summary")
-    emit_summary(perf, logger)
+    let .Some(active) = perf.recording else { return }
+    active.recorder.with_mutex { recorder =>
+        if !recorder.bounded.is_empty() || !recorder.timings.is_empty()
+            || !recorder.counters.is_empty() || !recorder.gauges.is_empty() {
+            if logger.enabled(.Info) {
+                log_summary(mut recorder, perf.mode, logger)
+            }
+            recorder = Recorder.default()
+        }
+    }
 }
 
 pub fn PerfSession.start(perf: Perf) -> Option<PerfSession> {
@@ -171,9 +241,14 @@ pub fn PerfSpan.with_detail(
     label: str,
     detail: str
 ) -> Option<PerfSpan> needs { std.sys.Clock, std.sys.Fs } {
-    if !enabled(perf) { return .None }
-    todo.port<()>("src/perf.rs:255 with_detail")
-    PerfSpan.with_detail(perf, logger, label, detail)
+    let .Some(active) = perf.recording else { return .None }
+    let id = active.next_span.with { counter => counter.fetch_add(1, .Relaxed) }
+    if perf.mode == .Trace && logger.enabled(.Info) {
+        let time = elapsed_us(active.trace_start)
+        let thread = std.perf.thread_id()
+        logger.log("[PERF] begin id=$id t=${time}us thread=ThreadId($thread) $label $detail")
+    }
+    .Some(PerfSpan { id, label: label.clone(), detail: detail.clone(), start: std.sys.Clock.now() })
 }
 
 pub fn PerfSpan.finish(
@@ -181,6 +256,82 @@ pub fn PerfSpan.finish(
     perf: Perf,
     logger: red.system.logger.Logger
 ) needs { std.sys.Clock, std.sys.Fs } {
-    todo.port<()>("src/perf.rs:278 drop")
-    PerfSpan.finish(move span, perf, logger)
+    let .Some(active) = perf.recording else { return }
+    let micros = elapsed_us(span.start)
+    if perf.mode == .Bounded {
+        active.recorder.with_mutex { recorder =>
+            let buckets = recorder.bounded.remove(span.label) ?? TimingBuckets.default()
+            buckets.record(micros)
+            recorder.bounded.insert(span.label.clone(), move buckets)
+        }
+        return
+    }
+
+    let key = move span.label
+    if !span.detail.is_empty() { key.push(" ${span.detail}") }
+    active.recorder.with_mutex { recorder =>
+        let samples = recorder.timings.remove(key) ?? []
+        samples.push(micros)
+        recorder.timings.insert(key.clone(), move samples)
+    }
+    if perf.mode == .Trace && logger.enabled(.Info) {
+        let time = elapsed_us(active.trace_start)
+        logger.log("[PERF] end id=${span.id} t=${time}us $key: ${micros}us")
+    }
+}
+
+priv fn elapsed_us(start: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_sub(start) / 1_000
+}
+
+priv fn TimingBuckets.record(mut buckets: TimingBuckets, micros: u64) {
+    let index: u64 = 0
+    while BOUNDS_US[index] < micros { index += 1 }
+    buckets.counts[index] += 1
+    buckets.max_us = std.num.max(buckets.max_us, micros)
+}
+
+priv fn log_summary(
+    mut recorder: Recorder,
+    mode: Mode,
+    logger: red.system.logger.Logger
+) needs { std.sys.Clock, std.sys.Fs } {
+    logger.log("[PERF] summary begin")
+    if mode == .Bounded { logger.log("[PERF] bounded ${bounded_report(recorder)}") }
+    while recorder.timings.pop_first() is .Some((label, samples)) {
+        let sorted = move samples
+        sorted.sort()
+        let count = sorted.len()
+        let p50 = percentile(sorted, 50)
+        let p95 = percentile(sorted, 95)
+        let p99 = percentile(sorted, 99)
+        let max = if count == 0 { 0u64 } else { sorted[count - 1] }
+        let message = "[PERF] timing $label: count=$count p50=${p50}us p95=${p95}us"
+        message.push(" p99=${p99}us max=${max}us")
+        logger.log(message)
+    }
+    recorder.counters.for_each { label, value => logger.log("[PERF] counter $label: $value") }
+    recorder.gauges.for_each { label, value => logger.log("[PERF] gauge $label: $value") }
+    logger.log("[PERF] summary end")
+}
+
+priv fn percentile(samples: [u64], percentile: u64) -> u64 {
+    if samples.len() == 0 { return 0 }
+    samples[(samples.len() - 1) * percentile / 100]
+}
+
+// Insert labels in BTreeMap order when converting the fixed buckets for JSON.
+priv fn bounded_report(recorder: Recorder) -> str {
+    let counters: Map<str, u64> = []
+    let gauges: Map<str, u64> = []
+    let timings: Map<str, BucketReport> = []
+    recorder.counters.for_each { name, value => counters.insert(name.clone(), value) }
+    recorder.gauges.for_each { name, value => gauges.insert(name.clone(), value) }
+    recorder.bounded.for_each { name, buckets =>
+        let counts = [count for count in buckets.counts]
+        timings.insert(name.clone(), BucketReport { counts, max_us: buckets.max_us })
+    }
+    std.json.encode(BoundedReport {
+        upper_bounds_us: [bound for bound in BOUNDS_US], dropped_samples: 0, timings, counters, gauges
+    })
 }

@@ -50,8 +50,34 @@ pub fn deserialize_max_bytes(value: u64) -> u64 fails { clipboard.Error } {
 pub fn SessionClipboard.new(
     config: ClipboardConfig
 ) -> SessionClipboard needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, clipboard.PasteboardSys } {
-    todo.port<()>("src/clipboard/transport.rs:93 new")
-    SessionClipboard.new(config)
+    let env = Environment.detect()
+    let backend = if config.backend == .Auto { env.preferred() } else { config.backend }
+    let reason = if config.backend == .Auto {
+        "auto: tty=${env.terminal}, ssh=${env.remote}, herdr=${env.herdr}, tmux=${env.tmux}"
+    } else {
+        "explicit configuration"
+    }
+
+    if !config.enabled {
+        backend = .None
+        reason = "clipboard.enabled = false"
+    } else if backend == .Native {
+        match move (try clipboard.Clipboard.open()) {
+            .Ok(board) => return SessionClipboard { config, backend, native: .Some(move board), reason }
+            .Err(_) if config.backend == .Auto && env.terminal && env.term != "dumb" => {
+                backend = .Osc52
+                reason.push("; native clipboard unavailable, attempting terminal delivery")
+            }
+            .Err(_) => {
+                backend = .None
+                reason = "native clipboard unavailable"
+            }
+        }
+    } else if backend == .Osc52 && !env.terminal {
+        backend = .None
+        reason = "OSC 52 requires an attached terminal; stdout is not a tty"
+    }
+    SessionClipboard { config, backend, native: .None, reason }
 }
 
 /// Release the native connection when the frontend detaches.
@@ -61,27 +87,50 @@ pub fn SessionClipboard.close(move session: SessionClipboard) needs { clipboard.
 }
 
 pub fn SessionClipboard.test_text(session: SessionClipboard) -> str {
-    todo.port("src/clipboard/transport.rs:146 test_text")
+    "red clipboard test (${session.backend}) — café 👻"
 }
 
 /// Reports routing without reading or displaying clipboard contents.
 pub fn SessionClipboard.diagnostic(session: SessionClipboard) -> str {
-    todo.port("src/clipboard/transport.rs:151 diagnostic")
+    let support = if session.backend == .Native && session.config.sync_on_paste {
+        "native clipboard"
+    } else {
+        "internal register; use the terminal paste shortcut for external text"
+    }
+    let report = "Clipboard backend: ${session.backend}\nSelection: ${session.reason}\n"
+    report.push("Read support: $support\nOSC 52 copy limit: ${session.config.max_bytes} UTF-8 bytes\n")
+    report.push("OSC 52 delivery is unconfirmed until pasted on the client.")
+    report
 }
 
 pub fn SessionClipboard.report(outcome: Result<CopyOutcome, clipboard.Error>) -> str {
-    todo.port("src/clipboard/transport.rs:181 report")
+    match outcome {
+        .Ok(.Written) => "copied to clipboard"
+        .Ok(.Sent) => "clipboard copy sent (delivery unconfirmed)"
+        .Ok(.Deferred) => "clipboard delivery pending"
+        .Err(error) => "clipboard: ${error.message}; text kept in Red's register"
+    }
 }
 
 pub fn SessionClipboard.primary_selection(session: SessionClipboard) -> PrimarySelection {
-    todo.port("src/clipboard/transport.rs:192 primary_selection")
+    if session.backend == .Osc52 { return .WriteOnly }
+    if session.native is .Some(board) && board.primary_selection() is .ReadWrite {
+        if session.config.sync_on_paste { return .ReadWrite }
+        return .WriteOnly
+    }
+    .Unavailable
 }
 
 pub fn SessionClipboard.read_primary(
     session: SessionClipboard
 ) -> Option<str> needs { std.sys.Process } fails { clipboard.Error } {
-    todo.port<()>("src/clipboard/transport.rs:209 read_primary")
-    SessionClipboard.read_primary(session)?
+    if session.primary_selection() == .WriteOnly { return .None }
+    if session.native is .Some(board) && board.primary_selection() == .ReadWrite {
+        return board.read_primary() catch {
+            clipboard.Error { .. } => fail clipboard.Error { message: "failed to read primary selection" }
+        }
+    }
+    fail clipboard.Error { message: "Primary selection clipboard is unavailable" }
 }
 
 @inline
@@ -90,8 +139,16 @@ pub fn SessionClipboard.copy_primary(
     text: str,
     output: [u8] -> Result<(), std.sys.IoError>
 ) needs { std.sys.Process } fails { clipboard.Error } {
-    if session.native is .Some(board) { return board.copy_primary(text)? }
-    fail todo.port<clipboard.Error>("src/clipboard/transport.rs:223 copy_primary")
+    if session.native is .Some(board) && board.primary_selection() == .ReadWrite {
+        return board.copy_primary(text) catch {
+            clipboard.Error { .. } => fail clipboard.Error { message: "failed to write primary selection" }
+        }
+    }
+    if session.backend != .Osc52 {
+        fail clipboard.Error { message: "Primary selection clipboard is unavailable" }
+    }
+    let frame = session.osc52_frame("p", text)?
+    if output(frame) is .Err(error) { fail clipboard.Error { message: io_message(error.kind) } }
 }
 
 pub fn SessionClipboard.is_available(session: SessionClipboard) -> bool {
@@ -106,7 +163,11 @@ pub fn SessionClipboard.get_text(
     session: SessionClipboard
 ) -> Option<str> needs { clipboard.PasteboardSys, std.sys.Process } fails { clipboard.Error } {
     if !session.config.sync_on_paste { return .None }
-    if session.native is .Some(board) { return board.get_text()? }
+    if session.native is .Some(board) {
+        return board.get_text() catch {
+            clipboard.Error { .. } => fail clipboard.Error { message: "failed to read system clipboard" }
+        }
+    }
     .None
 }
 
@@ -114,7 +175,11 @@ pub fn SessionClipboard.set_text(
     session: SessionClipboard,
     text: str
 ) needs { clipboard.PasteboardSys, std.sys.Process } fails { clipboard.Error } {
-    if session.native is .Some(board) { return board.set_text(text)? }
+    if session.native is .Some(board) {
+        return board.set_text(text) catch {
+            clipboard.Error { .. } => fail clipboard.Error { message: "failed to write system clipboard" }
+        }
+    }
     fail clipboard.Error { message: "terminal clipboard delivery requires the frontend output writer" }
 }
 
@@ -128,5 +193,42 @@ pub fn SessionClipboard.copy_text(
         session.set_text(text)?
         return .Written
     }
-    fail todo.port<clipboard.Error>("src/clipboard/transport.rs:267 copy")
+    if session.backend != .Osc52 { fail clipboard.Error { message: session.reason.clone() } }
+    let frame = session.osc52_frame("c", text)?
+    if output(frame) is .Err(error) { fail clipboard.Error { message: io_message(error.kind) } }
+    .Sent
+}
+
+priv fn Environment.detect() -> Environment needs { std.sys.Stdio, std.sys.Env } {
+    let remote = std.sys.Env.var_non_empty("SSH_CONNECTION").is_some()
+        || std.sys.Env.var_non_empty("SSH_CLIENT").is_some()
+        || std.sys.Env.var_non_empty("SSH_TTY").is_some()
+    // Persistent Herdr panes may outlive the SSH connection that created them.
+    let herdr = std.sys.Env.var("HERDR_ENV") == .Some("1")
+        || std.sys.Env.var("TERM_PROGRAM") == .Some("herdr")
+    Environment {
+        terminal: std.sys.Stdio.is_tty(1),
+        remote,
+        herdr,
+        tmux: std.sys.Env.var_non_empty("TMUX").is_some(),
+        term: std.sys.Env.var("TERM") ?? ""
+    }
+}
+
+priv fn Environment.preferred(env: Environment) -> ClipboardBackend {
+    if !env.terminal || env.term == "dumb" { return .None }
+    if env.remote || env.herdr || env.tmux { return .Osc52 }
+    .Native
+}
+
+priv fn SessionClipboard.osc52_frame(
+    session: SessionClipboard,
+    selection: str,
+    text: str
+) -> str fails { clipboard.Error } {
+    let limit = deserialize_max_bytes(session.config.max_bytes)?
+    if text.len() > limit {
+        fail clipboard.Error { message: "copy exceeds clipboard.max_bytes ($limit bytes)" }
+    }
+    "\x1b]52;$selection;${std.enc.base64_str(text, .Standard)}\x07"
 }

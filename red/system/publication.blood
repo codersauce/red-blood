@@ -3,6 +3,9 @@
 // Backup paths are owned by the journal until commit, restore or explicit retention.
 namespace red.system.publication
 
+// Bound exclusive sibling creation as in tempfile's retry loop.
+priv const BACKUP_ATTEMPTS: u64 = 1 << 31
+
 /// A process-scoped claim on a publication directory.
 pub linear struct Claim {
     priv file: std.os.Fd
@@ -33,14 +36,22 @@ pub fn hex_digest(bytes: [u8]) -> str {
 }
 
 pub fn Claim.acquire(root: std.path.OsPath) -> Claim needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/publication.rs:27 acquire")
-    Claim.acquire(root)?
+    let directory = if root.is_empty() { std.path.OsPath.from_str(".") } else { root.clone() }
+    let file = std.sys.Fs.open_os(directory, .Read) catch {
+        error => fail claim_error(directory, error)
+    }
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking) catch {
+        error => fail claim_error(directory, error)
+    }
+    Claim { file: move file }
 }
 
 /// Unlock and close the claim on every structured exit.
 pub fn Claim.release(move claim: Claim) needs { std.sys.Fs } {
-    todo.port<()>("src/publication.rs:64 drop")
-    Claim.release(move claim)
+    let Claim { file } = move claim
+    let _ = (try std.sys.Fs.lock(file, .Unlock)).is_ok()
+    std.sys.Fs.close_quiet(move file)
 }
 
 /// Serialize cooperating writers and revert successful changes on an error.
@@ -67,8 +78,18 @@ pub fn Publication.retire_directory(
     mut publication: Publication,
     path: std.path.OsPath
 ) needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/publication.rs:214 retire_directory")
-    Publication.retire_directory(mut publication, path)?
+    let .Some(metadata) = metadata_if_present(path)? else { return }
+    if metadata.kind != .Dir {
+        fail Error { message: "installation path `${path.to_str_lossy()}` is not a regular directory" }
+    }
+    let backup = backup_sibling(path)?
+    std.sys.Fs.rename_os(path, backup.join_str("previous")) catch {
+        error => {
+            discard_backup(backup)
+            fail io_context("back up", path, error)
+        }
+    }
+    publication.changes.push(.Restore { path: path.clone(), backup })
 }
 
 pub fn Publication.replace_directory(
@@ -88,8 +109,18 @@ pub fn Publication.install_artifact(
     move staged: std.path.OsPath,
     path: std.path.OsPath
 ) needs { std.sys.Fs, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/publication.rs:240 install_artifact")
-    Publication.install_artifact(mut publication, move staged, path)?
+    errdefer { let _ = (try std.sys.Fs.remove_os(staged)).is_ok() }
+    let undo = artifact_backup(path)?
+    let result = if undo is .NewFile(_) {
+        try red.system.file_io.rename_new(staged, path)
+    } else {
+        try std.sys.Fs.rename_os(staged, path)
+    }
+    if result is .Err(error) {
+        if undo is .Restore { backup, .. } { discard_backup(backup) }
+        fail io_context("publish", path, error)
+    }
+    publication.changes.push(move undo)
 }
 
 /// Check the original and skip identical bytes. Journal a successful rename even
@@ -100,8 +131,21 @@ pub fn Publication.write(
     move original: Option<Vec<u8>>,
     contents: [u8]
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/publication.rs:287 write")
-    Publication.write(mut publication, path, move original, contents)?
+    if original is .Some(expected) {
+        if read_optional_regular_file(path)? != original {
+            fail Error { message: "`${path.to_str_lossy()}` changed before publication" }
+        }
+        if expected.view_of().eq(contents) { return }
+    }
+
+    let result = try publish_file(path, contents, original.is_some())
+    // A directory sync failure leaves the rename visible. Include it in rollback.
+    if result is .Ok(_) || (result is .Err(error) && error.cause is .Some(cause) && cause.published()) {
+        publication.changes.push(.File {
+            path: path.clone(), original: move original, written: std.crypto.sha256(contents)
+        })
+    }
+    if result is .Err(error) { fail error }
 }
 
 /// Publish a regenerable cache file, avoiding a write for identical contents.
@@ -109,20 +153,43 @@ pub fn write_generated_file(
     path: std.path.OsPath,
     contents: [u8]
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/publication.rs:340 write_generated_file")
-    write_generated_file(path, contents)?
+    if metadata_if_present(path)? is .Some(metadata) {
+        return replace_generated_file(path, contents, metadata)?
+    }
+    publish_file(path, contents, false) catch {
+        error => {
+            // A competing creator won. Inspect its entry before deciding to replace it.
+            if error.cause is .Some(cause) && cause.cause is .Io(io) && io.kind == .Exists {
+                let metadata = std.sys.Fs.stat_os(path) catch { e => fail io_error(e) }
+                return replace_generated_file(path, contents, metadata)?
+            }
+            fail error
+        }
+    }
 }
 
 pub fn ensure_directory(path: std.path.OsPath) -> bool needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/publication.rs:371 ensure_directory")
-    ensure_directory(path)?
+    match (try std.sys.Fs.create_dir_os(path)) {
+        .Ok(_) => true
+        .Err(error) if error.kind == .Exists => {
+            let metadata = std.sys.Fs.stat_os(path) catch { e => fail io_error(e) }
+            if metadata.kind != .Dir {
+                fail Error { message: "package path `${path.to_str_lossy()}` is not a regular directory" }
+            }
+            false
+        }
+        .Err(error) => fail io_context("create", path, error)
+    }
 }
 
 pub fn read_optional_regular_file(
     path: std.path.OsPath
 ) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/publication.rs:416 read_optional_regular_file")
-    read_optional_regular_file(path)?
+    let .Some(metadata) = metadata_if_present(path)? else { return .None }
+    if metadata.kind != .File {
+        fail Error { message: "project file `${path.to_str_lossy()}` is not a regular file" }
+    }
+    .Some(read_bounded(path, metadata.len)?)
 }
 
 @inline
@@ -140,8 +207,19 @@ priv fn finish_transaction<T>(
     mut publication: Publication,
     move result: Result<T, Error>
 ) -> T needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/publication.rs:143 run")
-    finish_transaction(mut publication, move result)?
+    match move result {
+        .Ok(value) => {
+            publication.commit()?
+            move value
+        }
+        .Err(error) => {
+            let failure = move error
+            if (try publication.rollback()) is .Err(rollback) {
+                failure.message.push("; ${rollback.message}")
+            }
+            fail failure
+        }
+    }
 }
 
 priv fn Publication.publish_bundle(
@@ -149,8 +227,13 @@ priv fn Publication.publish_bundle(
     staged: std.path.OsPath,
     destination: std.path.OsPath
 ) needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/publication.rs:275 publish_bundle")
-    Publication.publish_bundle(mut publication, staged, destination)?
+    if metadata_if_present(destination)?.is_some() {
+        fail Error { message: "destination `${destination.to_str_lossy()}` already exists" }
+    }
+    std.sys.Fs.rename_os(staged, destination) catch {
+        error => fail io_context("publish bundle", destination, error)
+    }
+    publication.changes.push(.Bundle(destination.clone()))
 }
 
 /// Use save.write with the existing mode on replacement or a private,
@@ -160,6 +243,249 @@ priv fn publish_file(
     contents: [u8],
     replace: bool
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/publication.rs:313 publish_file")
-    publish_file(path, contents, replace)?
+    let permissions: red.system.save.Permissions = if replace {
+        let metadata = std.sys.Fs.stat_os(path) catch { error => fail io_error(error) }
+        .Exact(metadata.mode.to_u32() & 0o7777)
+    } else {
+        .Create(0o600)
+    }
+    let options = red.system.save.Options { permissions, replace }
+    red.system.save.write(path, contents, options) catch {
+        error => fail publication_error(move error)
+    }
+}
+
+priv fn claim_error(path: std.path.OsPath, error: std.sys.IoError) -> Error {
+    Error { message: "claim package directory `${path.to_str_lossy()}` for publication: ${io_message(error.kind)}" }
+}
+
+// Commit drains the whole journal even when one backup cannot be removed.
+priv fn Publication.commit(
+    mut publication: Publication
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let errors: Vec<str> = []
+    let changes = std.mem.take(mut publication.changes)
+    for change in move changes {
+        if change is .Restore { backup, .. } {
+            if (try remove_tree(backup)) is .Err(error) {
+                errors.push("${backup.to_str_lossy()} (${io_message(error.kind)})")
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let paths = std.text.join(errors, ", ")
+        fail Error { message: "publication committed, failed to clean up $paths" }
+    }
+}
+
+priv fn Publication.rollback(
+    mut publication: Publication
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    while !publication.changes.is_empty() {
+        let last = publication.changes.len() - 1
+        if (try publication.changes[last].apply()) is .Err(error) {
+            // The failed change and earlier publications may still be referenced.
+            let retained = ""
+            for change in publication.changes {
+                if change is .Restore { path, backup } {
+                    let saved = backup.join_str("previous")
+                    retained.push(". Previous `${path.to_str_lossy()}` saved in `${saved.to_str_lossy()}`")
+                }
+            }
+            publication.changes.clear()
+            fail Error { message: "package rollback failed: ${error.message}$retained" }
+        }
+        publication.changes.truncate(last)
+    }
+}
+
+priv fn Undo.apply(
+    undo: Undo
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    match undo {
+        .Restore { path, backup } => {
+            std.sys.Fs.rename_os(backup.join_str("previous"), path) catch {
+                error => fail io_context("restore", path, error)
+            }
+            discard_backup(backup)
+        }
+        .NewFile(path) => remove_file(path)?
+        .Directory(path) => std.os.rmdir_bytes(path.view_of()) catch {
+            std.os.Errno { code } => fail io_context("remove", path, std.sys.io_of(code, ""))
+        }
+        .Bundle(path) => remove_tree(path) catch {
+            error => fail io_context("remove bundle", path, error)
+        }
+        .File { path, original, written } => {
+            let .Some(current) = read_optional_regular_file(path)? else {
+                if original.is_none() { return }
+                fail Error { message: "`${path.to_str_lossy()}` was removed after publication" }
+            }
+            if !std.crypto.sha256(current)[..].eq(written) {
+                fail Error { message: "`${path.to_str_lossy()}` changed after publication" }
+            }
+            if original is .Some(bytes) {
+                publish_file(path, bytes, true)?
+            } else {
+                remove_file(path)?
+            }
+        }
+    }
+}
+
+priv fn remove_file(path: std.path.OsPath) needs { std.os.Libc } fails { Error } {
+    std.os.unlink_bytes(path.view_of()) catch {
+        std.os.Errno { code } => fail io_context("remove", path, std.sys.io_of(code, ""))
+    }
+}
+
+priv fn remove_tree(
+    path: std.path.OsPath
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    // Rust remove_dir_all unlinks a symlink but rejects a missing path or regular file.
+    let metadata = std.sys.Fs.stat_os(path)?
+    if metadata.kind == .Symlink { return std.sys.Fs.remove_os(path)? }
+    if metadata.kind != .Dir { fail std.sys.io_of(std.os.ENOTDIR, path.to_str_lossy()) }
+    if (try path.to_str()) is .Ok(name) { return std.sys.Fs.remove_tree(name)? }
+
+    // A lossy conversion could remove a different directory.
+    let .Some(parent) = path.parent() else { fail std.sys.io_of(std.os.EINVAL, path.to_str_lossy()) }
+    let .Some(leaf) = path.file_name() else { fail std.sys.io_of(std.os.EINVAL, path.to_str_lossy()) }
+    try {
+        let directory = if parent.len() == 0 {
+            std.os.DirFd.open_dir(".")?
+        } else {
+            std.os.DirFd.open_dir_bytes(parent)?
+        }
+        defer std.os.DirFd.close_quiet(move directory)
+        directory.remove_tree_at_bytes(leaf)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path.to_str_lossy())
+    }
+}
+
+priv fn discard_backup(backup: std.path.OsPath) needs { std.sys.Fs } {
+    // Before publication or after restore, only a staged artifact link or copy can remain.
+    let _ = (try std.sys.Fs.remove_os(backup.join_str("previous"))).is_ok()
+    let _ = (try std.sys.Fs.remove_os(backup)).is_ok()
+}
+
+priv fn artifact_backup(path: std.path.OsPath) -> Undo needs { std.sys.Fs } fails { Error } {
+    let .Some(metadata) = metadata_if_present(path)? else { return .NewFile(path.clone()) }
+    if metadata.kind != .File {
+        fail Error { message: "artifact `${path.to_str_lossy()}` is not a regular file" }
+    }
+    let backup = backup_sibling(path)?
+    errdefer discard_backup(backup)
+    let previous = backup.join_str("previous")
+    if (try std.sys.Fs.link_os(path, previous)).is_err() {
+        copy_artifact(path, previous, metadata.mode)?
+    }
+    .Restore { path: path.clone(), backup }
+}
+
+priv fn copy_artifact(
+    path: std.path.OsPath,
+    previous: std.path.OsPath,
+    mode: u16
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        let source = std.sys.Fs.open_os(path, .Read)?
+        defer std.sys.Fs.close_quiet(move source)
+        let target = std.sys.Fs.open_mode_os(previous, .Truncate, mode.to_u32() & 0o7777)?
+        defer std.sys.Fs.close_quiet(move target)
+        std.sys.set_file_mode(target, mode.to_u32())?
+        let buffer = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(source, mut buffer)? > 0 {
+            std.sys.Fs.write_all(target, buffer)?
+            buffer.clear()
+        }
+    } catch { error => fail io_error(error) }
+}
+
+priv fn replace_generated_file(
+    path: std.path.OsPath,
+    contents: [u8],
+    metadata: std.sys.Stat
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    if metadata.kind != .File {
+        fail Error { message: "output `${path.to_str_lossy()}` is not a regular file" }
+    }
+    if metadata.len == contents.len() && (try read_bounded(path, metadata.len)) is .Ok(bytes)
+        && bytes.view_of().eq(contents) {
+        return
+    }
+    publish_file(path, contents, true)?
+}
+
+priv fn read_bounded(
+    path: std.path.OsPath,
+    limit: u64
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes = try {
+        let file = std.sys.Fs.open_os(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let length = std.sys.Fs.stat_fd(file)?.len
+        red.system.file_io.read_bounded_bytes(file, length, limit)?
+    } catch { error => fail io_context("read", path, error) }
+    let .Some(contents) = bytes else {
+        fail Error { message: "read `${path.to_str_lossy()}`: file is larger than $limit bytes" }
+    }
+    contents
+}
+
+priv fn backup_sibling(
+    path: std.path.OsPath
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    let .Some(parent) = path.parent() else {
+        fail Error { message: "package entry has no parent directory" }
+    }
+    let directory = std.path.OsPath.from_bytes(parent)
+    let (pid, nonce) = std.sys.Fs.temp_seed(".package-backup-")
+    // Like tempfile, retry only collisions, never reuse an existing directory.
+    for attempt in 0..BACKUP_ATTEMPTS {
+        let backup = directory.join_str(".package-backup-$pid-$nonce-$attempt")
+        match (try std.sys.Fs.create_dir_os(backup)) {
+            .Ok(_) => return backup
+            .Err(error) if error.kind == .Exists => continue
+            .Err(error) => fail io_context("create backup for", path, error)
+        }
+    }
+    fail io_context("create backup for", path, std.sys.io_of(std.os.EEXIST, ""))
+}
+
+priv fn metadata_if_present(
+    path: std.path.OsPath
+) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    match (try std.sys.Fs.stat_os(path)) {
+        .Ok(metadata) => .Some(metadata)
+        .Err(error) if error.kind == .NotFound => .None
+        .Err(error) => fail io_context("inspect", path, error)
+    }
+}
+
+priv fn io_error(error: std.sys.IoError) -> Error {
+    Error { message: io_message(error.kind) }
+}
+
+priv fn io_context(operation: str, path: std.path.OsPath, error: std.sys.IoError) -> Error {
+    Error { message: "$operation `${path.to_str_lossy()}`: ${io_message(error.kind)}" }
+}
+
+priv fn publication_error(move error: red.system.save.Error) -> Error {
+    let operation = match error.step {
+        .OpenDirectory | .CreateTemporary => "stage"
+        .Write => "write"
+        .SyncFile | .SyncDirectory => "sync"
+        _ => "publish"
+    }
+    let detail = match error.cause {
+        .Io(io) => io_message(io.kind)
+        .Rejected(reason) => reason.clone()
+        .TooLarge { limit, .. } => "file is larger than $limit bytes"
+    }
+    // Rust attaches no path context to a failure setting the staged file's mode.
+    if error.step == .SetPermissions { return Error { message: detail, cause: .Some(move error) } }
+    let message = "$operation `${error.path.to_str_lossy()}`: $detail"
+    Error { message, cause: .Some(move error) }
 }
