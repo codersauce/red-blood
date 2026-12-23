@@ -1,0 +1,184 @@
+// Serde record visitors for src/config.rs. Generate the field assignments and
+// their inverse together so a new setting participates in both directions.
+namespace red.config
+
+@deriver(derive_toml_record, attr_owner: Settings, uses: [
+    read_scalar, write_scalar, read_sequence, write_sequence,
+    read_record, write_record,
+    read_record_map, write_record_map,
+    read_optional, write_optional,
+    read_custom, write_custom,
+    read_indentation, unknown_field, require_field
+])
+priv trait TomlRecord {
+    fn read_field(mut item: Self, key: str, value: toml.Value, actions: ActionNames) fails { Error }
+    fn write_fields(item: Self, mut entries: Vec<toml.Entry>, only: str) fails { Error }
+    fn check_required(value: toml.Value) fails { Error }
+}
+
+priv struct RecordPlan {
+    priv reads: Vec<std.meta.MatchArm> = []
+    priv writes: Vec<std.meta.Expr> = []
+    priv checks: Vec<std.meta.Expr> = []
+    priv keys: Vec<str> = []
+    priv indentation: Option<std.meta.Expr> = .None
+}
+
+@budget(max_steps: 4_000_000)
+priv fn derive_toml_record(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let builder = std.meta.builder(schema)
+        let plan = RecordPlan {}
+        for field in schema.fields() {
+            if std.meta.attr_bool(field.attrs, "skip")? { continue }
+            record_field(schema, mut builder, mut plan, field)?
+        }
+        let other = record_fallback(schema, mut builder, plan)?
+        let wildcard = std.meta.wild_pat(mut builder)
+        plan.reads.push(std.meta.arm(mut builder, wildcard, other))
+        let key = std.meta.param(mut builder, 1)
+        let read = std.meta.match_expr(mut builder, key, plan.reads)
+        let write = std.meta.block_stmts(mut builder, plan.writes)
+        let check = std.meta.block_stmts(mut builder, plan.checks)
+        std.meta.emit(builder, [
+            std.meta.ImplFn { name: "read_field", overflow: .Default, body: read },
+            std.meta.ImplFn { name: "write_fields", overflow: .Default, body: write },
+            std.meta.ImplFn { name: "check_required", overflow: .Default, body: check }
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason }
+    }
+}
+
+priv fn record_field(
+    schema: std.meta.Schema,
+    mut builder: std.meta.Builder,
+    mut plan: RecordPlan,
+    field: std.meta.Field
+) fails { std.meta.Refused } {
+    let item = std.meta.param(mut builder, 0)
+    let place = std.meta.field_expr(mut builder, item, field.name)
+    let key = std.meta.str_lit(mut builder, field.name)
+    let (codec, expected, ty) = record_codec(schema, field)
+    let kind = std.meta.str_lit(mut builder, expected)
+    let entries = std.meta.param(mut builder, 1)
+    let only = std.meta.param(mut builder, 2)
+    plan.writes.push(record_call(schema, mut builder, "write_$codec", [ty], [
+        std.meta.inout_arg(entries), std.meta.read_arg(only), std.meta.read_arg(key),
+        std.meta.read_arg(place)
+    ])?)
+    if field.name == "indentation" {
+        plan.indentation = .Some(place)
+        return
+    }
+
+    plan.keys.push("`${field.name}`")
+    if field.default is .Required {
+        plan.checks.push(record_call(schema, mut builder, "require_field", [], [
+            std.meta.read_arg(item), std.meta.read_arg(key)
+        ])?)
+    }
+    let value = std.meta.param(mut builder, 2)
+    let actions = std.meta.param(mut builder, 3)
+    let read = record_call(schema, mut builder, "read_$codec", [ty], [
+        std.meta.read_arg(value), std.meta.read_arg(actions), std.meta.read_arg(kind)
+    ])?
+    let assign = std.meta.push_expr(mut builder, .Assign { place, value: read })
+    let pattern = std.meta.push_pat(mut builder, .Str(field.name.clone()))
+    plan.reads.push(std.meta.arm(mut builder, pattern, assign))
+}
+
+priv fn record_fallback(
+    schema: std.meta.Schema,
+    mut builder: std.meta.Builder,
+    plan: RecordPlan
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let owner = std.meta.def_info(schema, schema.target).name
+    let key = std.meta.param(mut builder, 1)
+    if plan.indentation is .Some(place) {
+        let value = std.meta.param(mut builder, 2)
+        let strict = std.meta.bool_lit(mut builder, owner == "LanguageConfig")
+        return record_call(schema, mut builder, "read_indentation", [], [
+            std.meta.inout_arg(place), std.meta.read_arg(key), std.meta.read_arg(value),
+            std.meta.read_arg(strict)
+        ])?
+    }
+    // Serde ignores extras unless the record opts into deny_unknown_fields.
+    if owner is "AppearanceConfig" | "CursorConfig" | "SearchConfig" | "PickerConfig"
+        | "KeyHintsConfig" | "MatchitConfig" | "MatchitLanguageConfig" {
+        return std.meta.unit(mut builder)
+    }
+    let expected = std.meta.str_lit(mut builder, expected_names(plan.keys))
+    record_call(schema, mut builder, "unknown_field", [], [
+        std.meta.read_arg(key), std.meta.read_arg(expected)
+    ])?
+}
+
+priv fn record_call(
+    schema: std.meta.Schema,
+    mut builder: std.meta.Builder,
+    name: str,
+    types: Vec<std.meta.Ty>,
+    move args: Vec<std.meta.CallArg>
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let callee = std.meta.declared_use(schema, "red.config.$name")?
+    let call = std.meta.push_expr(mut builder, .Call {
+        callee, type_args: types.clone(), has_member: false, member: "", args: move args
+    })
+    std.meta.push_expr(mut builder, .Propagate(call))
+}
+
+priv fn record_codec(
+    schema: std.meta.Schema,
+    field: std.meta.Field
+) -> (str, str, std.meta.Ty) {
+    let optional = std.meta.instance_item(schema, field.ty, "std.Option")
+    let ty = optional ?? field.ty
+    let custom = ("custom", field.name.clone(), field.ty)
+    if field.name is "revide" | "keys" | "filetypes" | "pairs" | "clipboard"
+        | "settings" | "initialization_options" | "servers" { return custom }
+    match std.meta.ty_node(schema, ty) {
+        .Scalar(.U64) if field.name is "delay_ms" | "debounce_ms" => ("scalar", "u64", field.ty),
+        .Named { def, args } => {
+            let info = std.meta.def_info(schema, def)
+            if info.name == "BTreeMap" {
+                let params = if args.is_empty() { info.type_args } else { args }
+                if std.meta.ty_node(schema, params[1]) is .Named { def: child, .. } {
+                    let nested = std.meta.def_info(schema, child)
+                    if nested.path.starts_with("red.config.") {
+                        return ("record_map", nested.name.clone(), params[1])
+                    }
+                }
+                return custom
+            }
+            if info.name == "Vec" && optional.is_none() {
+                let params = if args.is_empty() { info.type_args } else { args }
+                return ("sequence", scalar_kind(schema, params[0]), params[0])
+            }
+            if info.shape is .Struct { .. } && info.path.starts_with("red.config.") {
+                let codec = if optional.is_some() { "optional" } else { "record" }
+                return (codec, info.name.clone(), ty)
+            }
+            ("scalar", scalar_kind(schema, ty), field.ty)
+        },
+        _ => ("scalar", scalar_kind(schema, ty), field.ty),
+    }
+}
+
+priv fn scalar_kind(schema: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if std.meta.ty_node(schema, ty) is .Named { def, .. } {
+        let info = std.meta.def_info(schema, def)
+        if info.name == "Vec" { return "a sequence" }
+        if info.shape is .Enum { variants, .. } {
+            let names = ["`${std.text.camel_case(v.name, '_')}`" for v in variants]
+            return expected_names(names)
+        }
+        return "struct ${info.name}"
+    }
+    wire_field_kind(schema, ty)
+}
+
+priv fn expected_names(names: Vec<str>) -> str {
+    if names.len() <= 2 { return std.text.join(names, " or ") }
+    "one of ${std.text.join(names, ", ")}"
+}

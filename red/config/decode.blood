@@ -1,0 +1,226 @@
+// TOML record decoding and serde errors from src/config.rs. The derived
+// visitor assigns one field only after its complete value has decoded.
+namespace red.config
+
+// TOML has no null. Optional record fields are absent, whereas Rust only
+// filters null array members when writing server initialization options.
+@derive(Copy)
+priv enum Nulls {
+    Reject
+    OmitFields
+    OmitAll
+}
+
+/// Fields with a wire representation that differs from their Blood type.
+priv trait TomlField {
+    fn from_setting(value: toml.Value, actions: ActionNames, key: str) -> Self from {} fails { Error }
+    fn to_setting(item: Self, key: str) -> Option<toml.Value> fails { Error }
+}
+
+priv fn read_scalar<T: std.Json>(
+    value: toml.Value,
+    actions: ActionNames,
+    expected: str
+) -> T fails { Error } {
+    decode_scalar<T>(value, expected)?
+}
+
+priv fn write_scalar<T: std.Json>(
+    mut entries: Vec<toml.Entry>,
+    only: str,
+    key: str,
+    item: T
+) fails { Error } {
+    if !only.is_empty() && only != key { return }
+    let json = std.json.Value.parse(std.json.encode(item)) catch {
+        std.json.Bad { .. } => fail Error { message: "cannot serialize `$key`" }
+    }
+    if !json.is_null() {
+        entries.push(toml.Entry { key: key.clone(), value: json_toml(json, .OmitFields)? })
+    }
+}
+
+// Serde reports the failing element, even when the sequence itself is valid.
+priv fn read_sequence<T: std.Json>(
+    value: toml.Value,
+    actions: ActionNames,
+    expected: str
+) -> Vec<T> fails { Error } {
+    decode_sequence<T>(value, expected)?
+}
+
+priv fn decode_sequence<T: std.Json>(value: toml.Value, expected: str) -> Vec<T> fails { Error } {
+    let .Array(items) = value else { fail invalid_type(value, "a sequence") }
+    let result: Vec<T> = Vec.with_capacity(items.len())
+    for item in items { result.push(decode_scalar<T>(item, expected)?) }
+    move result
+}
+
+priv fn write_sequence<T: std.Json>(
+    mut entries: Vec<toml.Entry>,
+    only: str,
+    key: str,
+    items: Vec<T>
+) fails { Error } {
+    write_scalar(mut entries, only, key, items)?
+}
+
+priv fn read_record<T: TomlRecord + Default>(
+    value: toml.Value,
+    actions: ActionNames,
+    name: str
+) -> T fails { Error } {
+    decode_record(Default.default<T>(), value, actions, name)?
+}
+
+priv fn write_record<T: TomlRecord>(
+    mut entries: Vec<toml.Entry>,
+    only: str,
+    key: str,
+    item: T
+) fails { Error } {
+    if key == "indentation" {
+        item.write_fields(mut entries, only)?
+    } else if only.is_empty() || key == only {
+        entries.push(toml.Entry { key: key.clone(), value: record_value(item)? })
+    }
+}
+
+priv fn read_custom<T: TomlField>(
+    value: toml.Value,
+    actions: ActionNames,
+    key: str
+) -> T fails { Error } {
+    TomlField.from_setting<T>(value, actions, key)?
+}
+
+priv fn write_custom<T: TomlField>(
+    mut entries: Vec<toml.Entry>,
+    only: str,
+    key: str,
+    item: T
+) fails { Error } {
+    if !only.is_empty() && only != key { return }
+    if item.to_setting(key)? is .Some(value) {
+        entries.push(toml.Entry { key: key.clone(), value })
+    }
+}
+
+priv fn require_field(value: toml.Value, key: str) fails { Error } {
+    if value_at_path(value, [key.clone()]).is_none() {
+        fail Error { message: "missing field `$key`" }
+    }
+}
+
+priv fn unknown_field(key: str, expected: str) fails { Error } {
+    fail Error { message: "unknown field `$key`, expected $expected" }
+}
+
+priv fn decode_record<T: TomlRecord>(
+    move item: T,
+    value: toml.Value,
+    actions: ActionNames,
+    name: str
+) -> T fails { Error } {
+    let .Table(entries) = value else { fail invalid_type(value, "struct $name") }
+    for index in sorted_table_entries(entries) {
+        let key = entries[index].key.clone()
+        item.read_field(key, entries[index].value, actions) catch {
+            Error { message } => fail field_context(key, message)
+        }
+    }
+    TomlRecord.check_required<T>(value)?
+    move item
+}
+
+priv fn record_value<T: TomlRecord>(item: T) -> toml.Value fails { Error } {
+    let entries: Vec<toml.Entry> = []
+    item.write_fields(mut entries, "")?
+    .Table(move entries)
+}
+
+priv fn decode_scalar<T: std.Json>(value: toml.Value, expected: str) -> T fails { Error } {
+    // The JSON bridge renders dates and non-finite floats as strings, but
+    // serde checks their TOML type before deserializing a string field.
+    if value is .DateTime { .. } || (value is .Float(n) && !n.is_finite()) {
+        fail invalid_type(value, expected)
+    }
+    std.json.decode<T>(toml.encode_json(value, false)) catch {
+        std.json.Bad { field, expected: wanted, found, .. } => {
+            if field is .Some(key) {
+                if found is .Missing { fail Error { message: "missing field `$key`" } }
+                if value_at_path(value, [key.clone()]) is .Some(child) {
+                    fail field_context(key, invalid_type(child, serde_type(wanted)).message)
+                }
+            }
+            fail invalid_type(value, expected)
+        }
+    }
+}
+
+priv fn serde_type(name: str) -> str {
+    match name {
+        "str" => "a string",
+        "bool" => "a boolean",
+        "Vec" | "a list" => "a sequence",
+        _ => name.clone(),
+    }
+}
+
+priv fn field_context(key: str, message: str) -> Error {
+    let marker = "\nin `"
+    if (try message.find(marker)) is .Ok(at) {
+        return Error { message: "${message[..at]}\nin `$key.${message[at + marker.len()..]}" }
+    }
+    Error { message: "$message\nin `$key`\n" }
+}
+
+priv fn invalid_type(value: toml.Value, expected: str) -> Error {
+    let enumerated = expected.starts_with("one of ") || expected.starts_with("`")
+    if enumerated && value is .Str(name) {
+        return Error { message: "unknown variant `$name`, expected $expected" }
+    }
+    let found = match value {
+        .Bool(b) => "boolean `$b`",
+        .Str(s) => "string ${debug_string(s)}",
+        .Int(n) => "integer `$n`",
+        .Float(n) => "floating point `${std.json.encode(n)}`",
+        .Array(_) => "sequence",
+        .Table(_) | .DateTime { .. } => "map",
+    }
+    let numeric = expected is "usize" | "u64" | "i32" | "i64"
+    let reason = if numeric && value is .Int(_) { "value" } else { "type" }
+    Error { message: "invalid $reason: $found, expected $expected" }
+}
+
+priv fn json_toml(value: std.json.Value, nulls: Nulls) -> toml.Value fails { Error } {
+    match value {
+        .Null => fail Error { message: "unsupported unit type" },
+        .Str(s) => .Str(s.clone()),
+        .Bool(b) => .Bool(b),
+        .Number(n) => {
+            if value.as_i64() is .Some(integer) { return .Int(integer) }
+            if value.as_u64().is_some() { fail Error { message: "out-of-range value for u64 type" } }
+            let .Some(number) = value.as_f64() else {
+                fail Error { message: "invalid number ${n.text}" }
+            }
+            .Float(number)
+        },
+        .List(items) => {
+            let array: Vec<toml.Value> = []
+            for i in 0..items.len() {
+                if nulls is .OmitAll && items[i].is_null() { continue }
+                array.push(json_toml(items[i], nulls)?)
+            }
+            .Array(move array)
+        },
+        .Object { keys, values } => {
+            let entries: Vec<toml.Entry> = []
+            for i in 0..keys.len() {
+                if !(nulls is .Reject) && values[i].is_null() { continue }
+                entries.push(toml.Entry { key: keys[i].clone(), value: json_toml(values[i], nulls)? })
+            }
+            .Table(move entries)
+        },
+    }
+}
