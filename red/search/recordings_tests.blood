@@ -1,0 +1,262 @@
+// Replay crates/red-workspace-search/src/lib.rs like tools/recorder/crates/src/search.rs.
+// Only the test sorts rows. Both files must agree on the identity and order of queries.
+namespace red.search
+
+priv const FIXTURES: str = "red/search/fixtures"
+priv const TREE_COUNT: u64 = 26
+priv const QUERY_COUNT: u64 = 125
+priv const DIFFERENCES_TO_SHOW: u64 = 5
+
+// Bound expansions before allocating, even if a repeat count is wrong.
+priv const MAX_REPEAT_BYTES: u64 = 1_048_576
+
+priv struct Recordings {
+    priv answers: Vec<str>
+    priv ran: u64 = 0
+    priv different: u64 = 0
+}
+
+test "workspace search agrees with every Rust recording" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = std.json.Value.parse(std.sys.Fs.read_text(std.path.join(FIXTURES, "trees.json"))?)?
+        let answers = std.sys.Fs.read_text(std.path.join(FIXTURES, "answers.jsonl"))?.lines()
+        let recordings = Recordings { answers }
+        let trees = data.get("trees")?
+        let home = data.get("home")?
+        assert trees.is_array() && trees.len() == TREE_COUNT
+        assert recordings.answers.len() == QUERY_COUNT
+
+        for i in 0..trees.len() {
+            run_tree(mut recordings, trees.at(i)?, home)?
+        }
+        std.sys.Stdio.eprintln("Ran ${recordings.ran} searches, ${recordings.different} differences")
+        assert recordings.ran == QUERY_COUNT
+        assert recordings.different == 0
+    }
+}
+
+priv fn run_tree(
+    mut recordings: Recordings,
+    tree: std.json.Value,
+    default_home: std.json.Value
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+  fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, NotFound, std.json.Bad } {
+    let name = fixture_text(tree.get("name")?)
+    let queries = tree.get("queries")?
+    assert queries.is_array() && queries.len() > 0
+
+    let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "recording")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let place = std.path.resolve(temp.path())?
+    let home = std.path.join(place, "home")
+    let folder = std.path.join(place, "tree")
+    let closed: Vec<str> = []
+    defer reopen_folders(closed)
+
+    write_tree(home, tree.get("home") ?? default_home.clone(), mut closed)?
+    write_tree(folder, tree.get("files")?, mut closed)?
+    // PathBuf::join("") leaves a trailing slash in the ancestor-loop diagnostic.
+    let suffix = tree.get("root") ?? std.json.Value.Str("")
+    let root = std.path.OsPath.from_str("$folder/${fixture_text(suffix)}")
+    let engine = WorkspaceSearch { home: home.clone(), xdg_config_home: std.path.join(home, ".config") }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+
+    for i in 0..queries.len() {
+        let pair = queries.at(i)?
+        let pattern = fixture_text(pair.at(0)?)
+        let flags = fixture_text(pair.at(1)?)
+        let expected = recorded_answer(recordings, name, pattern, flags)?
+        let result = try engine.search(root, fixture_query(pattern, flags), cancel)
+        let difference = compare_answer(expected, move result, place)?
+        recordings.ran += 1
+        if difference is .Some(reason) {
+            recordings.different += 1
+            if recordings.different <= DIFFERENCES_TO_SHOW {
+                std.sys.Stdio.eprintln("$name ${std.json.encode(pattern)} [$flags] $reason")
+            }
+        }
+    }
+}
+
+priv fn recorded_answer(
+    recordings: Recordings,
+    name: str,
+    pattern: str,
+    flags: str
+) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let expected = std.json.Value.parse(recordings.answers[recordings.ran])?
+    assert fixture_text(expected.get("tree")?) == name
+    assert fixture_text(expected.get("pattern")?) == pattern
+    assert fixture_text(expected.get("flags")?) == flags
+    expected
+}
+
+priv fn fixture_query(pattern: str, flags: str) -> Query {
+    let words = flags.split(" ")
+    Query {
+        pattern: pattern.clone(),
+        regex: words.contains("regex"),
+        visibility: Visibility {
+            hidden: words.contains("hidden"),
+            ignored: words.contains("ignored"),
+            follow: words.contains("follow"),
+        },
+    }
+}
+
+priv fn fixture_text(value: std.json.Value) -> str {
+    let .Some(text) = value.as_str() else {
+        assert false
+        return ""
+    }
+    text
+}
+
+priv fn write_tree(
+    folder: str,
+    files: std.json.Value,
+    mut closed: Vec<str>
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, NotFound } {
+    std.sys.Fs.make_dir_all(folder)?
+    let .Object { keys, values } = files else {
+        assert false
+        return
+    }
+    // Apply directory permissions only after creating all children.
+    let first = closed.len()
+    for i in 0..keys.len() {
+        let path = std.path.join(folder, keys.get(i))
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        write_entry(path, values.get(i), mut closed)?
+    }
+    for i in first..closed.len() { chmod_fixture(closed[i], "000")? }
+}
+
+priv fn write_entry(
+    path: str,
+    entry: std.json.Value,
+    mut closed: Vec<str>
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, NotFound } {
+    if entry.as_str_view() is .Some(text) {
+        std.sys.write_text(path, text)?
+    } else if entry.get_view("link") is .Some(target) {
+        std.sys.Fs.symlink(fixture_text(target), path)?
+    } else if entry.get_view("hex") is .Some(hex) {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_hex_decoded(fixture_text(hex))?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move bytes))?
+    } else if entry.get_view("repeat") is .Some(pair) {
+        let part = fixture_text(pair.at(0)?)
+        let count = pair.at(1)?.as_u64() ?? std.u64.MAX
+        assert count <= MAX_REPEAT_BYTES / std.num.max(part.len(), 1)
+        let text = part.repeat(count)
+        text.push(fixture_text(entry.get("end")?))
+        std.sys.write_text(path, text)?
+    } else if entry.get_view("closed") is .Some(text) {
+        std.sys.write_text(path, fixture_text(text))?
+        chmod_fixture(path, "000")?
+    } else if entry.get_view("closed_folder") is .Some(flag) {
+        assert flag.as_bool() == .Some(true)
+        std.sys.Fs.make_dir_all(path)?
+        closed.push(path.clone())
+    } else {
+        assert entry.get("folder")?.as_bool() == .Some(true)
+        std.sys.Fs.make_dir_all(path)?
+    }
+}
+
+// Fs has no chmod and the search package does not grant direct libc access.
+priv fn chmod_fixture(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn reopen_folders(closed: Vec<str>) needs { std.sys.Process } {
+    for folder in closed {
+        let reopened: Option<()> = try chmod_fixture(folder, "700")
+        assert reopened.is_some()
+    }
+}
+
+priv fn compare_answer(
+    expected: std.json.Value,
+    move result: Result<Outcome, Refused>,
+    place: str
+) -> Option<str> fails { NotFound, std.json.Bad } {
+    let refusal = expected.get_view("refused")
+    match move result {
+        .Err(error) => {
+            if refusal.is_none() { return .Some("unexpected refusal ${error.message}") }
+            if error.message.is_empty() { return .Some("missing refusal message") }
+            .None
+        },
+        .Ok(outcome) => {
+            if refusal is .Some(why) { return .Some("expected refusal ${fixture_text(why)}") }
+            compare_outcome(expected, outcome, place)?
+        },
+    }
+}
+
+priv fn compare_outcome(
+    expected: std.json.Value,
+    outcome: Outcome,
+    place: str
+) -> Option<str> fails { NotFound, std.json.Bad } {
+    let error: std.json.Value = match outcome.error {
+        .Some(text) => .Str(text.replace(place, "PLACE")),
+        .None => .Null,
+    }
+    let recorded = expected.get("error")?
+    if recorded != error { return .Some("error ${error.encode()}, expected ${recorded.encode()}") }
+    if expected.get("truncated")?.as_bool() != .Some(outcome.truncated) {
+        return .Some("unexpected truncated=${outcome.truncated}")
+    }
+
+    let .Some(rows) = expected.get_view("matches") else { fail NotFound {} }
+    assert rows.is_array()
+    if rows.len() != outcome.matches.len() {
+        return .Some("${outcome.matches.len()} rows, expected ${rows.len()}")
+    }
+    let order = [i for i in 0..rows.len()]
+    order.sort_by { a, b => compare_rows(outcome.matches[a], outcome.matches[b]) }
+    for i in 0..order.len() {
+        let row = outcome.matches[order[i]]
+        if !row.path.is_valid_utf8() { return .Some("row $i path is not UTF-8") }
+        let actual = recorded_row(row)?
+        let wanted = rows.at(i)?
+        if actual != wanted { return .Some("row $i ${actual.encode()}, expected ${wanted.encode()}") }
+    }
+    .None
+}
+
+// Rust orders paths by components. "a/z" sorts before "a.rs".
+priv fn compare_rows(a: SearchMatch, b: SearchMatch) -> Ordering {
+    let left = a.path.view_of()
+    let right = b.path.view_of()
+    let from: u64 = 0
+    while from < left.len() && from < right.len() {
+        let x = std.bytes.find_byte(left, from, left.len(), '/')
+        let y = std.bytes.find_byte(right, from, right.len(), '/')
+        let order = std.slice.cmp(left[from..x], right[from..y])
+        if order != .Equal { return order }
+        from = x + 1
+    }
+    if left.len() != right.len() { return left.len().cmp(right.len()) }
+    a.line.cmp(b.line)
+}
+
+priv fn recorded_row(row: SearchMatch) -> std.json.Value fails { std.json.Bad } {
+    let path = std.json.encode(row.path.to_str_lossy())
+    let detail = std.json.encode(row.detail)
+    let spans = recorded_spans(row.spans)
+    let highlights = recorded_spans(row.detail_matches)
+    std.json.Value.parse("[$path,${row.line},$detail,$spans,$highlights]")?
+}
+
+priv fn recorded_spans(spans: Vec<Span>) -> str {
+    let pairs: Vec<Vec<u64>> = [[s.start, s.end] for s in spans]
+    std.json.encode(pairs)
+}
