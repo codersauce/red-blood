@@ -5,10 +5,14 @@ namespace red.search
 // Rust caps available_parallelism at eight.
 priv const MAX_WORKERS: u64 = 8
 
+// Share full batches from wide directories. The listing worker scans the remainder.
+priv const FILE_BATCH: u64 = 8
+
 priv struct Directory {
     priv relative: std.path.OsPath
-    priv rules: walk.Ignore
-    priv ancestors: Vec<(std.sys.FileId, std.path.OsPath)>
+    // Most directories inherit the shared root rules unchanged.
+    priv local: Vec<walk.Ignore> = []
+    priv ancestors: Vec<(std.sys.FileId, std.path.OsPath)> = []
 }
 
 priv enum Job {
@@ -19,6 +23,7 @@ priv enum Job {
 priv linear struct Walker {
     priv root: std.path.OsPath
     priv visibility: Visibility
+    priv rules: walk.Ignore
     priv jobs: std.sync.Channel<Job>
     // Queued plus active jobs. The last finisher closes the channel.
     priv outstanding: Atomic<u64>
@@ -30,23 +35,56 @@ priv fn walk_workspace(
     visibility: Visibility,
     run: SearchRun
 ) needs { std.sys.Fs, std.tasks.Tasks, FirstRow } {
-    let seed: Job = todo.port("crates/red-workspace-search/src/lib.rs:116 search_with_preview")
-    let walker = Walker {
-        root: root.clone(), visibility,
-        jobs: std.sync.Channel.unbounded(),
-        outstanding: Atomic.new(1),
+    let stat = std.sys.Fs.stat_follow_os(root) catch {
+        std.sys.IoError { kind, path } => {
+            record_error(run, file_error(root, std.sys.IoError { kind, path }))
+            return
+        }
     }
-    let _ = walker.jobs.try_send(move seed)
-    let slots: Vec<u64> = todo.port("crates/red-workspace-search/src/lib.rs:117 threads")
+    let seed: Job = match stat.kind {
+        .Dir => .Directory(Directory { relative: std.path.OsPath.new() }),
+        .File => .Files([std.path.OsPath.new()]),
+        .Symlink | .Other => return,
+    }
+    let rules = if visibility.ignored || stat.kind != .Dir {
+        walk.Ignore.empty()
+    } else {
+        root_rules(engine, root, run)
+    }
+    let walker = Walker {
+        root: root.clone(), visibility, rules,
+        jobs: std.sync.Channel.unbounded(),
+        outstanding: Atomic.new(0),
+    }
+    submit_job(walker, move seed)
+    let width = std.num.min(MAX_WORKERS, std.tasks.Tasks.width())
+    let slots = [i for i in 0..width]
     std.tasks.par_for(slots) { _ => walk_worker(walker, run) }
     let Walker { jobs, .. } = move walker
     std.sync.Channel.release(move jobs)
 }
 
+priv fn submit_job(walker: Walker, move job: Job) {
+    walker.outstanding.fetch_add(1, .Relaxed)
+    // An unbounded queue can only refuse after another worker closes it on stop.
+    if walker.jobs.try_send(move job).is_err() {
+        let _ = walker.outstanding.fetch_sub(1, .Relaxed)
+    }
+}
+
 priv fn walk_worker(walker: Walker, run: SearchRun) needs { std.sys.Fs, FirstRow } {
-    let directory: Directory = todo.port("crates/red-workspace-search/src/lib.rs:118 build_parallel")
     let searcher = new_searcher(run.matcher)
-    visit_directory(walker, run, mut searcher, move directory)
+    while !stopped(run) {
+        let job = walker.jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if stopped(run) { break }
+        match move job {
+            .Directory(dir) => visit_directory(walker, run, mut searcher, move dir),
+            .Files(files) => scan_batch(walker, run, mut searcher, files),
+        }
+        if walker.outstanding.fetch_sub(1, .Relaxed) == 1 { break }
+    }
+    // Also wake blocked receivers on cancellation or row overflow.
+    walker.jobs.close()
 }
 
 priv fn visit_directory(
@@ -55,30 +93,136 @@ priv fn visit_directory(
     mut searcher: Searcher,
     move directory: Directory
 ) needs { std.sys.Fs, FirstRow } {
-    let relative: std.path.OsPath = todo.port("crates/red-workspace-search/src/lib.rs:33 walker")
-    scan_file(run, mut searcher, walker.root, relative) catch {
-        std.sys.IoError { kind, path } => {
-            let full_path = walker.root.join_path(relative)
-            record_error(run, file_error(full_path, std.sys.IoError { kind, path }))
+    let path = walker.root.join_path(directory.relative)
+    let name = path.to_str() catch {
+        std.Malformed { .. } => {
+            record_error(run, "Cannot list non-UTF-8 directory ${path.to_str_lossy()}")
+            return
         }
+    }
+    if walker.visibility.follow && !enter_directory(run, mut directory, path) { return }
+    let listing = std.sys.Fs.list_lossless(name) catch {
+        std.sys.IoError { kind, path: source } => {
+            record_error(run, file_error(path, std.sys.IoError { kind, path: source }))
+            return
+        }
+    }
+    if !walker.visibility.ignored && !directory.relative.is_empty() {
+        extend_rules(walker, mut directory, name, listing.entries)
+    }
+    let files: Vec<std.path.OsPath> = []
+    for entry in listing.entries {
+        if stopped(run) { return }
+        visit_entry(walker, run, directory, entry.name, entry.kind, entry.hidden, mut files)
+    }
+    for raw in listing.invalid {
+        if stopped(run) { return }
+        let child = path.join(raw)
+        let stat = std.sys.Fs.stat_os(child) catch {
+            std.sys.IoError { kind, path: source } => {
+                record_error(run, file_error(child, std.sys.IoError { kind, path: source }))
+                continue
+            }
+        }
+        visit_entry(walker, run, directory, raw, stat.kind, false, mut files)
+    }
+    scan_batch(walker, run, mut searcher, files)
+}
+
+priv fn enter_directory(
+    run: SearchRun,
+    mut directory: Directory,
+    path: std.path.OsPath
+) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(path) catch {
+        std.sys.IoError { kind, path: source } => {
+            record_error(run, file_error(path, std.sys.IoError { kind, path: source }))
+            return false
+        }
+    }
+    let .Some(id) = stat.file_id() else { return true }
+    for ancestor in directory.ancestors {
+        if ancestor.0 == id {
+            let parent = ancestor.1.to_str_lossy()
+            record_error(run, "File system loop found: ${path.to_str_lossy()} points to an ancestor $parent")
+            return false
+        }
+    }
+    directory.ancestors.push((id, path.clone()))
+    true
+}
+
+priv fn visit_entry(
+    walker: Walker,
+    run: SearchRun,
+    directory: Directory,
+    name: [u8],
+    listed: std.sys.FileKind,
+    hidden: bool,
+    mut files: Vec<std.path.OsPath>
+) needs { std.sys.Fs } {
+    if name.eq(b".git") || name.eq(b".bare") { return }
+    let relative = directory.relative.join(name)
+    let target = listed
+    if listed == .Symlink && walker.visibility.follow {
+        let full = walker.root.join_path(relative)
+        let stat = std.sys.Fs.stat_follow_os(full) catch {
+            std.sys.IoError { kind, path } => {
+                record_error(run, file_error(full, std.sys.IoError { kind, path }))
+                return
+            }
+        }
+        target = stat.kind
+    }
+    if !(target is .Dir | .File) { return }
+    let entry: walk.EntryKind = if target == .Dir { .Dir } else { .File }
+    let verdict = directory_rules(walker, directory).verdict_bytes(relative.view_of(), entry)
+    if verdict is .Some(true) { return }
+    if !walker.visibility.hidden && (hidden || name[0] == '.') && verdict.is_none() { return }
+
+    if target == .Dir {
+        let child = Directory {
+            relative, local: directory.local.clone(), ancestors: directory.ancestors.clone(),
+        }
+        submit_job(walker, .Directory(move child))
+    } else {
+        files.push(move relative)
+        if files.len() == FILE_BATCH { submit_job(walker, .Files(std.mem.take(mut files))) }
     }
 }
 
-// Isolate ignore's excludesFile-with-spaces bug from the rest of traversal.
-priv fn global_ignore(engine: WorkspaceSearch) -> Option<str> needs { std.sys.Fs } {
-    let fallback: bool = todo.port("crates/red-workspace-search/src/lib.rs:36 standard_filters")
-    if fallback {
-        let config = if engine.xdg_config_home.is_empty() {
-            std.path.join(engine.home, ".config")
-        } else {
-            engine.xdg_config_home.clone()
+priv fn scan_batch(
+    walker: Walker,
+    run: SearchRun,
+    mut searcher: Searcher,
+    files: Vec<std.path.OsPath>
+) needs { std.sys.Fs, FirstRow } {
+    for relative in files {
+        if stopped(run) { return }
+        scan_file(run, mut searcher, walker.root, relative) catch {
+            std.sys.IoError { kind, path } => {
+                record_error(run, file_error(walker.root.join_path(relative), std.sys.IoError { kind, path }))
+            }
         }
-        return .Some(std.path.join(config, "git/ignore"))
     }
-    walk.resolve_global_ignore(engine.home, engine.xdg_config_home)
 }
 
 // Keep the original path spelling and Rust's OS error text.
 priv fn file_error(path: std.path.OsPath, error: std.sys.IoError) -> str {
-    todo.port("crates/red-workspace-search/src/lib.rs:187 context")
+    let description = "${path.to_str_lossy()}: ${error.kind.message()}"
+    let code = match error.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .Other(n) => n,
+        .UnexpectedEof => return description,
+    }
+    "$description (os error $code)"
 }
