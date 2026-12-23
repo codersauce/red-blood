@@ -1,6 +1,7 @@
 model: astra
 kind: translate-unproven
-write: pkg/embed/, pkg/embed_check/
+write: pkg/embed/
+write: pkg/embed_check/
 check: blood check && blood lint pkg/embed pkg/embed_check && blood test pkg/embed pkg/embed_check && pkg/embed_check/check
 
 # Put files into the program

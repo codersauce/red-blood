@@ -16,6 +16,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with mlua under red's limits, not in red itself. Rare in practice, because it takes an unusual pattern.
 - **The port** has the same limit so far. Lua's own code would have to count the steps in a pattern.
 
+### red 0.17.0 on Linux: a damaged file in the trash ends the editor
+
+- **Where:** `list` in `src/freedesktop.rs:140` of the crate `trash` 5.2.6. It expects a `=` in every line of an info file but the first, and panics if there's none. red calls it on the editor's thread (`restore_paths` in `src/plugin/filesystem.rs:300`).
+- **What happens:** if any info file in any of your trash folders has such a line, even an empty one at the end, undoing a deletion in the file tree ends red. The file in question doesn't have to be the damaged one.
+- **Shortest test:** on Linux, an info file with an empty line at its end, then `trash::os_limited::list()`.
+- **Status:** read in the code, not run, because the function doesn't exist on macOS. Macs aren't affected.
+- **The port** skips damaged info files. Found by Astra in the job `trash`.
+
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.

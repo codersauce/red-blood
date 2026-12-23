@@ -70,6 +70,8 @@ def find_problem(task):
     if bool(task.write) != bool(task.check):
         return "`write` and `check` go together, so that every change gets checked"
     for name in task.write:
+        if "," in name or " " in name:
+            return f"give each file or folder a `write:` line of its own, not {name!r}"
         if name.startswith("/") or ".." in Path(name).parts or is_locked(name):
             return f"workers can't change {name}"
     return ""
