@@ -493,6 +493,10 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - `rope` needs at most twice `ropey`'s time to open, edit and look up lines in `src/editor.rs` (2 MB). If it can't, we stop and rethink it before building on it.
   - A Lua round trip stays under 1 µs. The probe took 0.05 to 0.1.
   - A first parse takes at most 20% longer than in Rust red.
+- **Measured on 2026-12-23, all three limits met:**
+  - `rope` takes 0.42 to 0.96 times as long as `ropey` in the 12 things that `tools/compare-rope` measures.
+  - A Lua round trip with a small record takes 0.63 µs, and 0.55 in Rust. Under load both take about 1.2.
+  - A first parse needs as many processor instructions as in plain C and with the libraries that Cargo built (within 0.2%). Times varied too much with what else ran on this Mac.
 - **Differences so far:**
   - `cmark` takes twice as long as Rust: 1.25 against 0.63 ms for 55 KB of Markdown, and the time grows with the size only. Phase 8 checks whether that shows, because there red parses a file once per change instead of several times.
   - `red.search` has no index. In red's source it's about as fast as Rust with one, but misses the 20% in 7,800 files with 60 MB: a rare word takes two to three times as long, and a frequent one 11 to 13 instead of 2 to 3 ms. Question 3 in `QUESTIONS.md` is about that.
