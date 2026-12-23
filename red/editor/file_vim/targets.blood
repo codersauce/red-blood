@@ -11,7 +11,8 @@ priv fn file_block_target(
     document: vimlet.DocumentView<FileText, FileGeometry>,
     selection: vimlet.Selection
 ) -> vimlet.HostOutcome {
-    todo.port("src/editor/file_vim/targets.rs:15 file_block_target")
+    let resolver = vimlet.MotionResolver.from_view(document)
+    .Target(resolver.block_range(selection))
 }
 
 /// Recheck the version before restoring the search origin. Cancel stale work.
@@ -22,8 +23,34 @@ priv fn finish_file_search(
     services: Services,
     mut step: ActionStep
 ) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_vim/targets.rs:22 finish_file_search")
-    finish_file_search(mut editor, commit, services, mut step)?
+    let .Some(op) = editor.input.file_vim.search.take() else { return }
+    let session = editor.search.active_search.take()
+    editor.input.mode = .Normal
+    if !op.is_current(file_version(editor.documents)) || session.is_none() {
+        editor.input.file_vim.session.lifecycle(mut editor.input.file_vim.state, .CancelPending)
+        set_legacy_message(mut editor.notifications, .Some("buffer changed during operator search"),
+            services.now.monotonic)
+        step.damage = .Everything
+        return
+    }
+    let .Some(active) = session else { assert false }
+    restore_search_origin(editor.documents, editor.settings, editor.input.mode, mut editor.syntax,
+        mut editor.layout, editor.selection, mut editor.screen, active.origin, active.origin_vtop)
+
+    let .Resolve { count, .. } = op.kind else { assert false }
+    let outcome: vimlet.HostOutcome = if commit {
+        commit_file_search(editor.documents, editor.settings, editor.screen, mut editor.search,
+            mut editor.prompt.preferences, mut editor.input.file_vim, mut editor.notifications,
+            services.now, active, count)
+    } else {
+        .Rejected
+    }
+    let vim = std.mem.take(mut editor.input.file_vim)
+    defer { editor.input.file_vim = move vim }
+    let next = resume_file_operation(editor.documents, editor.settings, mut editor.syntax,
+        editor.screen, editor.input.mode, editor.selection, mut vim, op, move outcome)
+    finish_file_steps(mut editor, mut vim, move next, .None, services, mut step)?
+    step.damage = .Everything
 }
 
 priv fn file_search_target(
@@ -36,7 +63,38 @@ priv fn file_search_target(
     direction: red.config.SearchDirection,
     count: u64
 ) -> vimlet.HostOutcome {
-    todo.port("src/editor/file_vim/targets.rs:87 file_search_target")
+    let origin = current_history_entry(documents, screen)
+    let buffer = current_buffer(documents)
+    let cursor = file_cursor_byte(documents, screen)
+    let target = cursor
+    // Keep the match index across the count without borrowing the interactive search.
+    let cache: Option<SearchMatchCache> = .None
+    let history: Vec<SearchMatchCache> = []
+    for _ in 0..count {
+        let found = search_match_from_origin(documents, screen, settings.config.search,
+            mut cache, mut history, pattern, origin, direction, settings.config.search.wrapscan) catch {
+            Error { message } => {
+                set_legacy_message(mut notifications, .Some(move message), now.monotonic)
+                return .Rejected
+            },
+        }
+        let .Some(matched) = found else {
+            set_routine_warning(mut notifications, .Some(pattern_not_found_message(pattern)), now.monotonic)
+            return .Rejected
+        }
+        origin.y = matched.start_y
+        origin.x = char_to_grapheme_on_line(documents, matched.start_x, matched.start_y)
+        let position = red.text.undo.TextPosition { line: matched.start_y, character: matched.start_x }
+        target.value = buffer.position_to_byte_idx(position)
+    }
+
+    let text = FileText { rope: buffer.contents_snapshot() }
+    let resolver = vimlet.MotionResolver.new(text, cursor)
+    let .Some(range) = resolver.exclusive_range(target) else { return .Rejected }
+    .RememberedTarget {
+        range: move range,
+        replay: .Search { backward: direction == .Backward, repeat: true }
+    }
 }
 
 /// Matchit is available in 3b. Structural and comment objects join later.
@@ -51,5 +109,52 @@ priv fn file_syntax_target(
     id: u64,
     count: u64
 ) -> vimlet.HostOutcome {
-    todo.port("src/editor/file_vim/targets.rs:135 file_syntax_target")
+    if id > std.u16.MAX { return .Rejected }
+    let prefix = (id >> 8).to_u8()
+    let key = std.text.Char(id.to_u8().to_u32())
+    let range = match prefix {
+        'g' if key == 'c' => todo.port("src/editor/file_vim/targets.rs:148 comment_text_object_range"),
+        '%' => {
+            let .Some(matched) = matchit_motion_range(documents, settings, screen, language, .Forward) else {
+                set_routine_warning(mut notifications, .Some("match not found"), now.monotonic)
+                return .Rejected
+            }
+            matched
+        },
+        '[' | ']' if file_structural_key(key) => todo.port("src/editor/file_vim/targets.rs:165 syntax_motion_range"),
+        'i' | 'a' if file_object_key(key) => todo.port("src/editor/file_vim/targets.rs:188 syntax_text_object"),
+        _ => return .Rejected,
+    }
+    let buffer = current_buffer(documents)
+    let bytes = vimlet.TextRange.new(buffer.position_to_byte_idx(range.start), buffer.position_to_byte_idx(range.end))
+    .RememberedTarget {
+        range: vimlet.ResolvedRange { ranges: [bytes], shape: .Character },
+        replay: request
+    }
+}
+
+// Only a resolved target replaces the query that dot will replay.
+priv fn commit_file_search(
+    documents: Documents,
+    settings: Settings,
+    screen: Screen,
+    mut search: Search,
+    mut preferences: Preferences,
+    mut vim: FileVim,
+    mut notifications: Notifications,
+    now: red.config.NotificationTime,
+    session: SearchSession,
+    count: u64
+) -> vimlet.HostOutcome {
+    let draft = session.draft.text()
+    let pattern = if draft.is_empty() { search.search_term.clone() } else { draft.to_owned() }
+    if pattern.is_empty() { return .Rejected }
+    record_search_history(mut preferences, pattern)
+    search.search_direction = session.direction
+    search.search_term = pattern.clone()
+    search.search_highlights_suppressed = false
+    let outcome = file_search_target(documents, settings, screen, mut notifications, now,
+        pattern, session.direction, count)
+    if outcome is .RememberedTarget { .. } { vim.last_search = .Some(move pattern) }
+    outcome
 }
