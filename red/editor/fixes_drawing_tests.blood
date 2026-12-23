@@ -1,0 +1,162 @@
+// Drawing and search regressions from src/editor/rendering.rs, src/editor.rs
+// and src/editor/display_layout.rs.
+namespace red.editor
+
+test "statusline checks permissions again while Git metadata is still fresh" {
+    // src/editor/rendering.rs:861-865, 4264-4265, 366-375.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "permissions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("document")?
+        let buffer = red.text.buffer.Buffer.new(red.text.buffer.BufferIds.new(), .Some(file.clone()), "")
+        let bar = StatuslineBar.default()
+        let config = red.theme.StatuslineConfig { left: [.ReadOnly], right: [] }
+        let git = StatuslineGitCache.default()
+        git.refreshed_at = .Some(0)
+
+        std.sys.write_text(file, "")?
+        let _ = prepare_statusline_paths(mut bar, config, buffer, mut git, 0, true)
+        assert !bar.context.read_only
+        std.sys.Fs.remove(file)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o444)?
+        std.sys.Fs.close(move fd)?
+        assert prepare_statusline_paths(mut bar, config, buffer, mut git, 0, false)
+        assert bar.context.read_only
+
+        std.sys.Fs.remove(file)?
+        assert prepare_statusline_paths(mut bar, config, buffer, mut git, 0, false)
+        assert !bar.context.read_only
+    }
+}
+
+test "a line edit keeps the cached prefix and suffix" {
+    // src/editor/display_layout.rs:1893-1916. Improvement 8 reuses both unchanged lines.
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "one\nto\nthree\n")
+    let cache = RowCache.default()
+    let _ = drawing_layout(buffer, mut cache)
+    let before = cache.lines_laid_out
+    buffer.insert_str(1, 1, "w")
+    let layout = drawing_layout(buffer, mut cache)
+    assert layout.row(0) is .Some(first) && first.line == 0
+    assert layout.row(2) is .Some(last) && last.line == 2
+    assert layout.row(3).is_none()
+    assert cache.lines_laid_out == before + 1
+    let cold = RowCache.default()
+    assert layout.rows == drawing_layout(buffer, mut cold).rows
+}
+
+test "whole line changes rebase untouched rows through multiple revisions" {
+    // src/editor/display_layout.rs:1893-1916. The suffix starts at the edit boundary.
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "three\n")
+    let cache = RowCache.default()
+    let _ = drawing_layout(buffer, mut cache)
+    let before = cache.lines_laid_out
+    buffer.insert_line(0, "two")
+    buffer.insert_line(0, "one")
+    let layout = drawing_layout(buffer, mut cache)
+    assert layout.row(2) is .Some(last) && last.line == 2
+    assert cache.lines_laid_out == before + 2
+    let warm = cache.lines_laid_out
+    buffer.remove_line(0)
+    buffer.remove_line(0)
+    let restored = drawing_layout(buffer, mut cache)
+    assert restored.row(0) is .Some(first) && first.line == 0
+    assert cache.lines_laid_out == warm
+    assert cache.retained_bytes <= MAX_ROW_CACHE_BYTES
+}
+
+test "a complete wrapped viewport can scroll even though its last index is below its height" {
+    // src/editor/display_layout.rs:1561-1568 and src/editor.rs:6882.
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "abcdef\nshort\n")
+    let viewport = example_view(buffer, 3, 2)
+    let cache = RowCache.default()
+    let display = walk_rows(viewport, mut cache, display_walk(viewport)) { _, _ => true }
+    assert display.physical == 1
+    let walk = RowWalk {
+        path: .Viewport, origin: .{ line: 0, column: 0 }, down: true, limit: 1, stop: .FullPage
+    }
+    let moved = walk_rows(viewport, mut cache, walk) { _, _ => true }
+    assert moved.position.line == 0 && moved.position.column == 3
+}
+
+test "search accepts the runtime repetition bound" {
+    // src/editor.rs:16465-16469 uses Rust RegexBuilder with its runtime limits.
+    // Rust regex match spans recorded with rg --json. src/buffer.rs:544 skips empty hits.
+    check_search_span("a{0,4097}", "aaa\n", 3)
+}
+
+test "search leaves literal and commented zero escapes alone" {
+    // src/editor.rs:16465-16469. Rust regex match spans recorded with rg --json.
+    check_search_span(r"\\0", "\\0\n", 2)
+    check_search_span("(?x)a # \\0\n", "a\n", 1)
+}
+
+test "search reports backreferences and reversed ranges in the original query" {
+    // src/editor.rs:16465-16469. Diagnostics from Rust regex via rg.
+    let config = red.config.SearchConfig { ignorecase: true }
+    let assert .Err(zero) = try compile_search_regex(config, r"\0")
+    let heading = "invalid search pattern: regex parse error:"
+    assert zero.message == "$heading\n    \\0\n    ^^\nerror: backreferences are not supported"
+    let assert .Err(range) = try compile_search_regex(config, "[z-a]")
+    let reason = "invalid character class range, the start must be <= the end"
+    assert range.message == "$heading\n    [z-a]\n     ^^^\nerror: $reason"
+}
+
+test "statusline and layout use the same configured and built-in indentation" {
+    // src/editor/indentation.rs:17-39, 95-104, 124-147 and rendering.rs:4297-4303.
+    let config = red.config.Config.default()
+    config.languages.insert("custom", red.config.LanguageConfig {
+        extensions: [".JS"], indentation: .{ expandtab: .Some(false) }
+    })
+    let rules = indentation_rules(config)
+    assert indentation_label(config, rules, .Some("rust"), .None) == "spaces:4"
+    assert indentation_label(config, rules, .Some("typescript"), .None) == "spaces:2"
+    assert indentation_label(config, rules, .Some("rust"), .Some("js")) == "tabs:2"
+    assert indentation_tabs(rules, .Some("rust"), .Some("js")).interval_width(0) == 2
+
+    // tests/editing.rs:6064-6098 uses the first variable stop for shiftwidth zero.
+    config.indentation.shiftwidth = .Some(0)
+    config.indentation.vartabstop = .Some([4, 8, 2])
+    let variable = indentation_rules(config)
+    assert indentation_label(config, variable, .Some("python"), .Some("py")) == "spaces:4"
+}
+
+test "a full paint followed by a row update keeps the complete committed grid" {
+    // src/editor/rendering.rs:5826-5850 and src/ui/render_buffer.rs:609-632, 654-666.
+    let services = Services {
+        buffer_ids: red.text.buffer.BufferIds.new(),
+        window_ids: red.editing.window.WindowIds.new(),
+        now: .{ monotonic: 0, wall: .{ ns: 0 } }
+    }
+    let screen = initial_screen(services, (4, 3), [], true, .Headless)
+    let painter = Painter.new(4, 3)
+    let style = red.theme.Style.default()
+    painter.buffer.set_text(0, 0, "👩‍💻界", style)
+    clear_paint_rows(mut painter.buffer, 4, 3, .All, style)
+    for cell in painter.buffer.cells { assert cell.text == " " && cell.style == style }
+    painter.buffer.set_text(2, 1, "x", style)
+    let expected = painter.buffer.clone()
+    commit_grid(mut screen, mut painter, true)
+    assert screen.previous_render_buffer is .Some(grid) && grid.cells == expected.cells
+
+    let selected: [u64; 1] = [0]
+    clear_paint_rows(mut painter.buffer, 4, 3, .Rows(selected), style)
+    painter.buffer.set_text(0, 0, "界", style)
+    expected.set_text(0, 0, "界", style)
+    render_buffer_changes(screen, painter.buffer, .Rows(selected), mut painter.changes)
+    commit_grid(mut screen, mut painter, false)
+    assert screen.previous_render_buffer is .Some(grid) && grid.cells == expected.cells
+}
+
+priv fn check_search_span(pattern: str, text: str, end: u64) {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+    let assert .Ok(compiled) = try compile_search_regex(red.config.SearchConfig.default(), pattern)
+    let matches = buffer.regex_matches(compiled)
+    assert matches.len() == 1
+    assert matches[0].start_x == 0 && matches[0].end_x == end
+}
+
+priv fn drawing_layout(buffer: red.text.buffer.Buffer, mut cache: RowCache) -> DisplayLayout {
+    let viewport = example_view(buffer, 80, 3)
+    layout_lines_with_tables(.Buffer(buffer), mut cache, viewport.line_count, viewport.config)
+}
