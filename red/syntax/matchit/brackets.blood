@@ -13,32 +13,23 @@ pub struct BracketMatchCache {
     priv configured_pairs: Vec<[str; 2]>
     priv is_rust: bool
     priv pairs: Vec<BracketPair>
-    priv matches: Vec<Bracket>
-    priv scan: BracketScan
+    priv starts: Vec<BracketScan> = []
+    priv scan: BracketScan = BracketScan {}
+    // Avoid checking ordinary ASCII text against every configured pair.
+    priv ascii_delimiters: [bool; 128] = [false; 128]
+    // Keep individual positions for just one rope chunk, at most 2 KiB of source.
+    priv loaded: Option<u64> = .None
+    priv brackets: Vec<Bracket> = []
+    priv last_cursor: Option<u64> = .None
+    priv last_partner: Option<u64> = .None
 }
 
-priv struct BracketPair {
-    priv open: std.text.Char
-    priv close: std.text.Char
-    priv stack: Vec<u64> = []
-}
-
-// Entries are in document order. Each pair's stack holds indices into this list.
 @derive(Copy)
-priv struct Bracket {
-    priv index: u64
-    priv partner: Option<u64> = .None
-    // Number of pair stacks still waiting for a close at this opener.
-    priv pending: u64 = 0
-}
-
 priv struct BracketScan {
     priv byte: u64 = 0
     priv index: u64 = 0
     priv state: BracketScanState = .Code
     priv skip_next: bool = false
-    // Most characters in code are ASCII and need no search through the pairs.
-    priv ascii_delimiters: [bool; 128] = [false; 128]
 }
 
 @derive(Copy, Eq, Show)
@@ -95,24 +86,23 @@ priv fn BracketMatchCache.build(
     config: red.config.MatchitConfig,
     is_rust: bool
 ) -> BracketMatchCache {
-    let pairs: Vec<BracketPair> = []
-    let scan = BracketScan {}
-    for pair in config.pairs {
-        let .Some(open) = single_character(pair[0]) else { continue }
-        let .Some(close) = single_character(pair[1]) else { continue }
-        if open < scan.ascii_delimiters.len() { scan.ascii_delimiters[open.to_u64()] = true }
-        if close < scan.ascii_delimiters.len() { scan.ascii_delimiters[close.to_u64()] = true }
-        pairs.push(BracketPair { open, close })
-    }
-    BracketMatchCache {
+    let entry = BracketMatchCache {
         buffer_id: buffer.id(),
         revision: buffer.revision(),
         configured_pairs: config.pairs.clone(),
         is_rust,
-        pairs: move pairs,
-        matches: [],
-        scan: move scan
+        pairs: []
     }
+    for pair in config.pairs {
+        let .Some(open) = single_character(pair[0]) else { continue }
+        let .Some(close) = single_character(pair[1]) else { continue }
+        // Rust always takes the open branch first, so equal ends never match.
+        if open == close { continue }
+        if open < entry.ascii_delimiters.len() { entry.ascii_delimiters[open.to_u64()] = true }
+        if close < entry.ascii_delimiters.len() { entry.ascii_delimiters[close.to_u64()] = true }
+        entry.pairs.push(BracketPair { open, close })
+    }
+    entry
 }
 
 priv fn BracketMatchCache.partner_at(
@@ -120,93 +110,175 @@ priv fn BracketMatchCache.partner_at(
     text: view rope.Rope,
     cursor: u64
 ) -> Option<u64> {
+    if entry.last_cursor == .Some(cursor) { return entry.last_partner }
+    entry.last_cursor = .Some(cursor)
+    entry.last_partner = .None
+
     let chunks = text.chunks_at_byte(entry.scan.byte)
     while entry.scan.index <= cursor {
-        let chunk = chunks.next()?
-        entry.scan_chunk(text, chunk)
+        entry.extend_index(text, chunks.next()?)
     }
+    let origin = entry.starts.view_of().partition_point { start => start.index <= cursor } - 1
+    entry.load_chunk(text, origin)
+    let slot = entry.brackets.view_of().partition_point { bracket => bracket.index < cursor }
+    let bracket = entry.brackets.get_cloned(slot)?
+    if bracket.index != cursor { return .None }
 
-    let slot = entry.matches.view_of().partition_point { bracket => bracket.index < cursor }
-    if slot == entry.matches.len() || entry.matches[slot].index != cursor { return .None }
-
-    // An opener can belong to several pairs. Rust's last matching close wins.
-    while entry.matches[slot].pending > 0 {
-        let .Some(chunk) = chunks.next() else { break }
-        entry.scan_chunk(text, chunk)
+    // At a shared close, the last pair in configuration order wins. A later
+    // close overwrites that answer if the cursor also acts as an opener.
+    for i in 0..entry.pairs.len() {
+        let backward = bracket.character == entry.pairs[i].close
+        if !backward && bracket.character != entry.pairs[i].open { continue }
+        let .Some(index) = entry.search(text, i, origin, slot, backward) else { continue }
+        if entry.last_partner is .Some(previous) && previous > cursor && previous > index {
+            continue
+        }
+        entry.last_partner = .Some(index)
     }
-    entry.matches[slot].partner
+    entry.last_partner
+}
+
+priv fn BracketMatchCache.search(
+    mut entry: BracketMatchCache,
+    text: view rope.Rope,
+    pair: u64,
+    origin: u64,
+    slot: u64,
+    backward: bool
+) -> Option<u64> {
+    entry.load_chunk(text, origin)
+    let depth: u64 = 0
+    let near = if backward { entry.brackets[..slot] } else { entry.brackets[slot + 1..] }
+    if partner_in_chunk(entry.pairs[pair], near, backward, mut depth) is .Some(index) {
+        return .Some(index)
+    }
+    if partner_chunk(entry.pairs[pair], origin, backward, mut depth) is .Some(target) {
+        entry.load_chunk(text, target)
+        return partner_in_chunk(entry.pairs[pair], entry.brackets, backward, mut depth)
+    }
+    if backward { return .None }
+
+    let chunks = text.chunks_at_byte(entry.scan.byte)
+    while chunks.next() is .Some(chunk) {
+        let next = entry.starts.len()
+        entry.extend_index(text, chunk)
+        if !skip_brackets(entry.pairs[pair].levels[0][next], false, mut depth) {
+            return partner_in_chunk(entry.pairs[pair], entry.brackets, false, mut depth)
+        }
+    }
+    .None
+}
+
+priv fn BracketMatchCache.extend_index(
+    mut entry: BracketMatchCache,
+    text: rope.Rope,
+    chunk: str
+) {
+    entry.loaded = .Some(entry.starts.len())
+    entry.starts.push(entry.scan)
+    let start = entry.scan
+    entry.scan = entry.scan_chunk(text, chunk, start)
+    for pair in mut entry.pairs { index_brackets(mut pair, entry.brackets) }
+}
+
+priv fn BracketMatchCache.load_chunk(
+    mut entry: BracketMatchCache,
+    text: view rope.Rope,
+    target: u64
+) {
+    if entry.loaded == .Some(target) { return }
+    let start = entry.starts[target]
+    let chunk = text.chunk_at_byte(start.byte)
+    let _ = entry.scan_chunk(text, chunk.text, start)
+    entry.loaded = .Some(target)
 }
 
 priv fn BracketMatchCache.scan_chunk(
     mut entry: BracketMatchCache,
     text: rope.Rope,
-    chunk: str
-) {
+    chunk: str,
+    start: BracketScan
+) -> BracketScan {
+    entry.brackets.clear()
+    let scan = start
     let byte: u64 = 0
     while byte < chunk.len() {
-        let index = entry.scan.index
-        entry.scan.index += 1
+        let index = scan.index
+        scan.index += 1
         let decoded = std.text.decode_char(chunk, byte)
         byte += decoded.len
         let c = decoded.c
-
-        // An escape or the second half of a comment marker may cross a chunk boundary.
-        if entry.scan.skip_next {
-            entry.scan.skip_next = false
-            continue
-        }
-        match entry.scan.state {
-            .LineComment => {
-                if c == '\n' { entry.scan.state = .Code }
-            },
-            .BlockComment => {
-                if c == '*' && following_byte(text, chunk, byte, index) == '/' {
-                    entry.scan.state = .Code
-                    entry.scan.skip_next = true
-                }
-            },
-            .SingleQuoted | .DoubleQuoted => {
-                let quote: u32 = if entry.scan.state == .SingleQuoted { '\'' } else { '"' }
-                if c == '\\' { entry.scan.skip_next = true }
-                else if c == quote { entry.scan.state = .Code }
-            },
-            .Code => {
-                if (c is '/' | '\'' | '"') && entry.scan_marker(text, chunk, byte, index, c) {
-                    continue
-                }
-                if c >= entry.scan.ascii_delimiters.len() || entry.scan.ascii_delimiters[c.to_u64()] {
-                    entry.record_bracket(index, c)
-                }
-            },
+        if !scan.in_code(text, chunk, byte, c, entry.is_rust) { continue }
+        if c >= entry.ascii_delimiters.len() || entry.ascii_delimiters[c.to_u64()] {
+            entry.brackets.push(Bracket { index, character: c })
         }
     }
-    entry.scan.byte += chunk.len()
+    scan.byte += chunk.len()
+    scan
+}
+
+// An escape or the second half of a comment marker may cross a chunk boundary.
+priv fn BracketScan.in_code(
+    mut scan: BracketScan,
+    text: rope.Rope,
+    chunk: str,
+    byte: u64,
+    c: std.text.Char,
+    is_rust: bool
+) -> bool {
+    if scan.skip_next {
+        scan.skip_next = false
+        return false
+    }
+    let index = scan.index - 1
+    match scan.state {
+        .LineComment => {
+            if c == '\n' { scan.state = .Code }
+        },
+        .BlockComment => {
+            if c == '*' && following_byte(text, chunk, byte, index) == '/' {
+                scan.state = .Code
+                scan.skip_next = true
+            }
+        },
+        .SingleQuoted | .DoubleQuoted => {
+            let quote: u32 = if scan.state == .SingleQuoted { '\'' } else { '"' }
+            if c == '\\' { scan.skip_next = true }
+            else if c == quote { scan.state = .Code }
+        },
+        .Code => {
+            if !(c is '/' | '\'' | '"') { return true }
+            return !scan.scan_marker(text, chunk, byte, index, c, is_rust)
+        },
+    }
+    false
 }
 
 // A lone slash can itself be configured as a delimiter. Quotes and Rust
 // lifetime markers are always consumed, even when they do not change state.
-priv fn BracketMatchCache.scan_marker(
-    mut entry: BracketMatchCache,
+priv fn BracketScan.scan_marker(
+    mut scan: BracketScan,
     text: rope.Rope,
     chunk: str,
     byte: u64,
     index: u64,
-    character: std.text.Char
+    character: std.text.Char,
+    is_rust: bool
 ) -> bool {
     if character == '/' {
-        entry.scan.state = match following_byte(text, chunk, byte, index) {
+        scan.state = match following_byte(text, chunk, byte, index) {
             '/' => .LineComment,
             '*' => .BlockComment,
             _ => return false,
         }
-        entry.scan.skip_next = true
+        scan.skip_next = true
     } else if character == '\'' {
-        if entry.is_rust && is_rust_lifetime_start(text.get_char(index + 1), text.get_char(index + 2)) {
+        if is_rust && is_rust_lifetime_start(text.get_char(index + 1), text.get_char(index + 2)) {
             return true
         }
-        entry.scan.state = .SingleQuoted
+        scan.state = .SingleQuoted
     } else {
-        entry.scan.state = .DoubleQuoted
+        scan.state = .DoubleQuoted
     }
     true
 }
@@ -216,28 +288,6 @@ priv fn following_byte(text: rope.Rope, chunk: str, byte: u64, index: u64) -> u3
     if byte < chunk.len() { return chunk.byte(byte).to_u32() }
     if text.get_char(index + 1) is .Some(c) { return c }
     0
-}
-
-priv fn BracketMatchCache.record_bracket(
-    mut entry: BracketMatchCache,
-    index: u64,
-    character: std.text.Char
-) {
-    let bracket = Bracket { index }
-    let slot = entry.matches.len()
-    for pair in mut entry.pairs {
-        if character == pair.open {
-            pair.stack.push(slot)
-            bracket.pending += 1
-        } else if character == pair.close {
-            if (try pair.stack.pop()) is .Ok(open) {
-                entry.matches[open].partner = .Some(index)
-                entry.matches[open].pending -= 1
-                bracket.partner = .Some(entry.matches[open].index)
-            }
-        }
-    }
-    if bracket.pending > 0 || bracket.partner.is_some() { entry.matches.push(bracket) }
 }
 
 /// Distinguishes a Rust lifetime or loop label from a quoted character.
