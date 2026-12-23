@@ -153,6 +153,20 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** suspected, from the code.
 - **The port** keeps it.
 
+### ignore 0.4.26: a global ignore file with a space in its path is overlooked
+
+- **Where:** `parse_excludes_file` in `src/gitignore.rs:641`. Its pattern takes the path as `\S+`.
+- **What happens:** with `excludesFile = ~/my ignore` in `.gitconfig`, red's workspace search shows files that Git ignores, and reads `~/.config/git/ignore`, which Git doesn't read then.
+- **Status:** confirmed for the search, recorded in `red/search/fixtures`.
+- **The port** does the same until question 4 in `QUESTIONS.md` is answered.
+
+### unicase 2.9.0: a letter that folds to three comes out in the wrong order
+
+- **Where:** `Fold::next` in `src/unicode/mod.rs`. `ﬃ` becomes `iff` instead of `ffi`.
+- **What happens:** in Markdown, the link label `[ﬃ]` doesn't match a definition written `[ffi]`.
+- **Status:** confirmed by the recorded folds in `pkg/cmark/fixtures/tables.json`. Found by Astra in the job `cmark-scan-words`.
+- **The port** keeps it.
+
 ## Blood 0.0.19
 
 ### A call can change its own earlier argument (issue #917)
