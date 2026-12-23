@@ -4,9 +4,9 @@ kind: question
 
 # Check that Blood's packages work without a network
 
-`BLOOD_PKG_CACHE` should point to `third_party/blood-packages` in your folder. Check that a program can use those packages here:
+Blood's packages should already be in `~/.blood/pkgs`, copied from `third_party/blood-packages`. Check that a program can use them here:
 
-1. Print `BLOOD_PKG_CACHE`, and count the files in it.
+1. Print `$HOME` and count the files in `~/.blood/pkgs`, without its `.git` folder.
 2. In a new folder `scratch/`, write a package with the twelve dependencies from `tools/fetch-blood-packages` (copy the list exactly). Its `main` finds the first match of the regex `a+b` in "xxaab", and parses the TOML text `answer = 42`. Print both results.
 3. Run `blood pkg lock --offline`, `blood check` and `blood run`.
 4. Run `blood check` in the project's root.
