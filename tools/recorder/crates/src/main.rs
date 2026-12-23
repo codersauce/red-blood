@@ -1,6 +1,7 @@
 //! Prints what the Rust libraries answer, for the fixtures of the packages that replace them. `record-crates` runs it.
 
 mod filetype;
+mod filetype_tables;
 mod jsonc;
 mod lua;
 mod minisign;
@@ -13,6 +14,7 @@ mod wrap;
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("filetypes") => filetype::record(),
+        Some("filetype-tables") => filetype_tables::record(),
         Some("interpreters") => filetype::record_interpreters(),
         Some("filetype-speed") => filetype::show_speed(),
         Some("search") => search::record(),
