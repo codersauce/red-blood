@@ -3,6 +3,14 @@ namespace red.editor
 
 @derive(Default)
 priv struct StatuslineBar {
+    priv config: Option<red.theme.StatuslineConfig>
+    priv document: Option<(red.text.buffer.BufferId, u64)>
+    priv theme_generation: u64
+    priv cursor_line: u64
+    priv syntax_selection: Option<red.text.buffer.SyntaxSelection>
+    priv name: str
+    priv root: Option<std.path.OsPath>
+    priv permissions_checked: Option<u64>
     priv context: StatuslineContext
     priv left: Vec<StatuslineSegment>
     priv right: Vec<StatuslineSegment>
@@ -10,7 +18,23 @@ priv struct StatuslineBar {
 
 /// Paint the right side first and clip the left to the remaining space.
 pub fn Editor.draw_statusline(editor: Editor, frame: Frame, mut buffer: red.ui.RenderBuffer) {
-    todo.port("src/editor/rendering.rs:4074 draw_statusline")
+    let width = editor.screen.size.0.to_u64()
+    if width == 0 || editor.screen.size.1 < 2 { return }
+    let y = editor.screen.size.1.to_u64() - 2
+    let styles = editor.theme().statusline_style
+    let base = styles.inner_style
+    buffer.fill_ascii_spaces(0, y, width, base)
+    let start = draw_statusline_right(
+        mut buffer, y, width, frame.statusline.right, base, std.text.Char(styles.outer_chars[2])
+    )
+    draw_statusline_left(
+        mut buffer, y, start, frame.statusline.left, base, std.text.Char(styles.outer_chars[1])
+    )
+    if editor.screen.zoomed_pane.is_some() {
+        let hint = red.text.unicode_utils.truncate_display_width(" ZOOM · Ctrl-w z ", width)
+        let x = width.saturating_sub(red.text.unicode_utils.display_width(hint))
+        buffer.set_text(x, y, hint, base)
+    }
 }
 
 /// Improvement 7. Refresh only configured sections. Reuse unchanged labels and
@@ -22,8 +46,277 @@ priv fn prepare_statusline(
     mut bar: StatuslineBar,
     now: red.config.NotificationTime
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, red.filetype.Callback } {
-    todo.port<()>("improvement 7 prepare_statusline")
-    prepare_statusline(mut editor, mut bar, now)
+    if editor.screen.size.0 == 0 || editor.screen.size.1 < 2 { return }
+    let pane = window(editor.screen)
+    let index = pane_buffer_index(editor.documents, pane)
+    let buffer = editor.documents.buffers[index]
+    let config: view red.theme.StatuslineConfig = editor.settings.config.statusline
+    let same_config = bar.config is .Some(previous) && previous == config
+    if !same_config { bar.config = .Some(config.to_owned()) }
+
+    let path_changed = bar.context.file_path != buffer.file
+    if path_changed { bar.context.file_path = buffer.file.clone() }
+    let document = (buffer.id(), buffer.revision())
+    let changed = !same_config || path_changed || bar.document != .Some(document)
+    let refresh = changed || bar.name != buffer.name() || editor.changes.pending is .Everything | .Layout
+        || editor.changes.viewport_rules_changed
+    let metadata = prepare_statusline_paths(
+        mut bar, config, buffer, mut editor.git, now.monotonic, !same_config || path_changed
+    )
+    let language = prepare_statusline_language(
+        mut bar, editor.documents, editor.settings, mut editor.syntax, index, refresh
+    )
+    let clock = prepare_statusline_clock(mut bar.context, config, now.wall)
+    let symbol = prepare_statusline_buffer(mut bar, config, buffer, pane.cursor_line(), changed)
+    let cursor = prepare_statusline_cursor(mut bar.context, editor, index)
+    let theme = bar.theme_generation != editor.themes.theme_generation
+    bar.theme_generation = editor.themes.theme_generation
+    bar.document = .Some(document)
+    bar.cursor_line = pane.cursor_line()
+
+    // Every nonempty damage scope already includes the status row.
+    let rebuild = changed || metadata || language || clock || symbol || cursor || theme
+    if editor.changes.pending == .None && rebuild { note_change(mut editor.changes, .Cursor) }
+    prepare_statusline_segments(mut bar, config, editor.theme(), rebuild)
+}
+
+// Cursor motion often changes only the position. Leave long paths, colored
+// icons and the reversed right side in their slots until a label changes.
+priv fn prepare_statusline_segments(
+    mut bar: StatuslineBar,
+    config: red.theme.StatuslineConfig,
+    theme: red.theme.Theme,
+    rebuild: bool
+) {
+    if !rebuild {
+        for segment in mut bar.left {
+            if segment.section == .Position { segment.text = bar.context.position.clone() }
+        }
+        for segment in mut bar.right {
+            if segment.section == .Position { segment.text = bar.context.position.clone() }
+        }
+        return
+    }
+    let icons = config.icons
+    statusline_segments(config.left, bar.context, theme, icons.style, icons.color, mut bar.left)
+    statusline_segments(config.right, bar.context, theme, icons.style, icons.color, mut bar.right)
+    bar.right.reverse()
+}
+
+priv fn statusline_configured(
+    config: red.theme.StatuslineConfig,
+    section: red.theme.StatuslineSection
+) -> bool {
+    config.left.contains(section) || config.right.contains(section)
+}
+
+priv fn prepare_statusline_paths(
+    mut bar: StatuslineBar,
+    config: red.theme.StatuslineConfig,
+    buffer: red.text.buffer.Buffer,
+    mut git: StatuslineGitCache,
+    now: u64,
+    changed: bool
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let file: Option<view str> = if buffer.file is .Some(path) { .Some(path) } else { .None }
+    let workspace = statusline_configured(config, .Workspace)
+    let relative = statusline_configured(config, .RelativePath)
+    let branch = statusline_configured(config, .GitBranch)
+    let wants_git = branch || workspace || relative || statusline_configured(config, .GitChanges)
+    // A host may supply fresh metadata without a filesystem search directory.
+    let lookup = !statusline_git_fresh(git, now) || (changed && git.search_dir.is_some())
+    if wants_git && lookup {
+        let _ = refresh_statusline_git(mut git, file, now)
+    }
+
+    let repaint = false
+    if branch && bar.context.git_branch != git.branch {
+        bar.context.git_branch = git.branch.clone()
+        repaint = true
+    }
+    if (workspace || relative) && (changed || bar.root != git.repository_root) {
+        bar.root = git.repository_root.clone()
+        let root: view std.path.OsPath = if git.repository_root is .Some(path) {
+            path
+        } else {
+            git.working_directory
+        }
+        if workspace { bar.context.workspace = statusline_workspace_name(root) }
+        if relative { bar.context.relative_path = statusline_relative_path(file, root) }
+        repaint = true
+    }
+    let fresh = bar.permissions_checked is .Some(last)
+        && now.saturating_sub(last) < STATUSLINE_GIT_CACHE_TTL
+    if statusline_configured(config, .ReadOnly) && (changed || !fresh) {
+        let read_only = statusline_file_is_read_only(file)
+        repaint = repaint || bar.context.read_only != read_only
+        bar.context.read_only = read_only
+        bar.permissions_checked = .Some(now)
+    }
+    if changed || bar.name != buffer.name() || bar.context.modified != buffer.is_dirty()
+        || bar.context.external_file_change != buffer.external_file_change() {
+        prepare_statusline_filename(mut bar, config, buffer, git.working_directory)
+        repaint = true
+    }
+    repaint
+}
+
+priv fn prepare_statusline_filename(
+    mut bar: StatuslineBar,
+    config: red.theme.StatuslineConfig,
+    buffer: red.text.buffer.Buffer,
+    folder: std.path.OsPath
+) {
+    bar.context.modified = buffer.is_dirty()
+    bar.context.external_file_change = buffer.external_file_change()
+    bar.name = buffer.name().to_owned()
+    if !statusline_configured(config, .Filename)
+        && !(statusline_configured(config, .Syntax) && buffer.file.is_none()) {
+        return
+    }
+    let name = statusline_file_name(bar.name, folder)
+    if name.is_empty() && buffer.directory.is_some() { name.push(".") }
+    if bar.context.external_file_change is .Some(change) {
+        name.push(if change is .Deleted { " [DELETED]" } else { " [CONFLICT]" })
+    }
+    if bar.context.modified && !statusline_configured(config, .Modified) { name.push(" [+]") }
+    bar.context.filename = move name
+}
+
+priv fn prepare_statusline_language(
+    mut bar: StatuslineBar,
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax,
+    index: u64,
+    refresh: bool
+) -> bool needs { red.filetype.Callback } {
+    let config: view red.theme.StatuslineConfig = settings.config.statusline
+    let label = statusline_configured(config, .Syntax)
+    let indentation = statusline_configured(config, .Indentation)
+    if !label && !indentation { return false }
+    let selection = documents.buffers[index].syntax_selection()
+    if !refresh && bar.syntax_selection is .Some(old) {
+        if old == selection { return false }
+    }
+    bar.syntax_selection = .Some(selection.to_owned())
+
+    let changed = false
+    if label {
+        let next = filetype_label(documents, mut syntax, index)
+        if bar.context.syntax != next {
+            bar.context.syntax = move next
+            changed = true
+        }
+    }
+    if indentation {
+        let next = statusline_indentation(documents, settings, mut syntax)
+        if bar.context.indentation != next {
+            bar.context.indentation = move next
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn prepare_statusline_clock(
+    mut context: StatuslineContext,
+    config: red.theme.StatuslineConfig,
+    wall: std.time.Timestamp
+) -> bool needs { std.sys.Clock } {
+    if !statusline_configured(config, .Clock) { return false }
+    let .Ok(local) = try std.time.local(wall) else { assert false }
+    let clock = std.time.format_civil(local, "%H:%M")
+    if clock == context.clock { return false }
+    context.clock = move clock
+    true
+}
+
+priv fn prepare_statusline_buffer(
+    mut bar: StatuslineBar,
+    config: red.theme.StatuslineConfig,
+    buffer: red.text.buffer.Buffer,
+    line: u64,
+    changed: bool
+) -> bool {
+    let symbol_changed = false
+    if (changed || bar.cursor_line != line) && statusline_configured(config, .CurrentSymbol) {
+        let symbol = statusline_symbol_at(buffer, line)
+        if bar.context.current_symbol != symbol {
+            bar.context.current_symbol = move symbol
+            symbol_changed = true
+        }
+    }
+    if !changed { return symbol_changed }
+    if statusline_configured(config, .Encoding) { bar.context.encoding = "utf-8" }
+    if statusline_configured(config, .LineEndings) {
+        let crlf = buffer.get(0) is .Some(first) && first.ends_with("\r\n")
+        bar.context.line_endings = if crlf { "CRLF" } else { "LF" }
+    }
+    if statusline_configured(config, .FileSize) {
+        bar.context.file_size = statusline_file_size(buffer.byte_len())
+    }
+    symbol_changed
+}
+
+priv fn prepare_statusline_cursor(
+    mut context: StatuslineContext,
+    editor: Editor,
+    index: u64
+) -> bool {
+    let config: view red.theme.StatuslineConfig = editor.settings.config.statusline
+    let mode = editor.mode()
+    let changed = false
+    if statusline_configured(config, .Mode) {
+        update_statusline_label(mut context.mode, format_mode_name(mode), mut changed)
+    }
+    if statusline_configured(config, .Selection) {
+        let label = statusline_selection_label(editor.documents, mode, editor.selection)
+        update_statusline_label(mut context.selection, move label, mut changed)
+    }
+    if statusline_configured(config, .Recording) {
+        if prepare_statusline_recording(mut context, editor.input) { changed = true }
+    }
+    if statusline_configured(config, .SearchMatches) {
+        let matches = statusline_search_position(editor.documents, editor.screen, editor.search)
+        update_statusline_label(mut context.search_matches, matches, mut changed)
+    }
+    if statusline_configured(config, .BufferIndex) {
+        let label = "${index + 1}/${std.num.max(editor.buffers().len(), 1)}"
+        update_statusline_label(mut context.buffer_index, move label, mut changed)
+    }
+    let current = editor.windows().active_window_id() + 1
+    let count = editor.windows().window_count()
+    let separate = statusline_configured(config, .WindowIndex)
+    if separate {
+        let label = "$current/${std.num.max(count, 1)}"
+        update_statusline_label(mut context.window_index, move label, mut changed)
+    }
+    if statusline_configured(config, .Position) {
+        let pane = window(editor.screen)
+        let indicator = if count > 1 && !separate { " [$current/$count] " } else { " " }
+        context.position = " ${pane.cursor_line() + 1}:${pane.cx + 1}$indicator"
+    }
+    changed
+}
+
+priv fn prepare_statusline_recording(mut context: StatuslineContext, input: Input) -> bool {
+    let recording = input.file_vim.session.recording().map { move name =>
+        std.text.Char(std.text.ascii_lower(name.to_u8()).to_u32())
+    }
+    let changed = match (context.recording, recording) {
+        (.Some(old), .Some(next)) => old != next,
+        (.None, .None) => false,
+        _ => true,
+    }
+    context.recording = recording
+    changed
+}
+
+priv fn update_statusline_label<T: Eq>(mut label: T, move next: T, mut changed: bool) {
+    if label == next { return }
+    label = move next
+    changed = true
 }
 
 priv fn statusline_selection_label(
@@ -31,7 +324,13 @@ priv fn statusline_selection_label(
     mode: red.editing.Mode,
     selection: Selection
 ) -> Option<str> {
-    todo.port("src/editor/rendering.rs:4479 statusline_selection_label")
+    let rect = selection.selection?
+    if mode == .VisualLine || rect.y0 != rect.y1 {
+        let lines = std.num.max(rect.y0, rect.y1) - std.num.min(rect.y0, rect.y1) + 1
+        return .Some("$lines lines")
+    }
+    let text = selected_text(documents, mode, selection)?
+    .Some("${text.char_count()} chars")
 }
 
 /// Binary search prepared matches, using the preview even when hlsearch is off.
@@ -40,5 +339,24 @@ priv fn statusline_search_position(
     screen: Screen,
     search: Search
 ) -> Option<(u64, u64)> {
-    todo.port("src/editor/rendering.rs:4489 statusline_search_position")
+    let .Some(cache) = search.search_match_cache else { return .None }
+    let buffer = current_buffer(documents)
+    if cache.buffer_id != buffer.id() || cache.revision != buffer.revision() { return .None }
+    let pattern: view str = if active_search_text(search) is .Some(draft) && !draft.is_empty() {
+        draft
+    } else {
+        search.search_term
+    }
+    if pattern.is_empty() || cache.pattern != pattern || cache.matches.is_empty() { return .None }
+    let (line, column) = if search.active_search is .Some(session) && session.preview is .Some(preview) {
+        (preview.start_y, preview.start_x)
+    } else {
+        let y = buffer_line(screen)
+        (y, grapheme_to_char_on_line(documents, window(screen).cx, y))
+    }
+    let index = cache.matches.view_of().partition_point { hit =>
+        hit.start_y < line || (hit.start_y == line && hit.start_x < column)
+    }
+    let count = cache.matches.len()
+    .Some((std.num.min(index, count - 1) + 1, count))
 }

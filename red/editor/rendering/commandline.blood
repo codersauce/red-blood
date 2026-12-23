@@ -1,6 +1,22 @@
 // Prompt, transient feedback and notice exposure candidates. From src/editor/rendering.rs.
 namespace red.editor
 
+priv struct CommandlineMessage {
+    priv text: str
+    priv severity: red.config.Severity
+    priv candidate: Option<NotificationExposureKey> = .None
+    priv required_width: u64 = 0
+}
+
+// A pending key sequence owns the last ten cells, even for a single key.
+priv const WAITING_COMMAND_WIDTH: u64 = 10
+// Prefer the full badge only if a message can still use this many cells.
+priv const BADGE_MESSAGE_RESERVE: u64 = 16
+// A notice needs its prefix and up to eight columns of summary to count as visible.
+priv const NOTICE_SUMMARY_COLUMNS: u64 = 8
+// Narrow messages use every cell for content.
+priv const ELLIPSIS_MIN_WIDTH: u64 = 10
+
 /// Only return a candidate when enough summary text fits. Missing or covered
 /// messages break exposure on commit. Never mark a notice seen while drawing.
 pub fn Editor.draw_commandline(
@@ -8,7 +24,192 @@ pub fn Editor.draw_commandline(
     now: red.config.NotificationTime,
     mut buffer: red.ui.RenderBuffer
 ) -> Option<NotificationExposureKey> {
-    todo.port("src/editor/rendering.rs:4531 draw_commandline")
+    let width = editor.screen.size.0.to_u64()
+    if width == 0 || editor.screen.size.1 == 0 { return .None }
+    let y = editor.screen.size.1.to_u64() - 1
+    let theme = editor.theme()
+    buffer.fill_ascii_spaces(0, y, width, theme.style)
+
+    if has_term(editor.input.mode) {
+        draw_prompt(editor, now.monotonic, mut buffer, width, y)
+        return .None
+    }
+
+    let waiting = waiting_command_text(editor.input)
+    let reserved = if waiting.is_empty() { 0 } else { std.num.min(width, WAITING_COMMAND_WIDTH) }
+    let available = width - reserved
+    let counts = editor.notifications.notifications.inbox_counts(now.monotonic)
+    let message = commandline_message(editor.notifications, now, mut counts)
+    let (badge, space, candidate) = commandline_space(counts, available, message)
+    if !message.text.is_empty() {
+        let style = commandline_message_style(theme, message.severity)
+        buffer.set_text(0, y, notification_summary(message.text, space), style)
+    }
+    draw_notification_badge(mut buffer, theme, available, y, badge)
+    if reserved > 0 {
+        let text = red.text.unicode_utils.fit_display_width(waiting, reserved)
+        buffer.set_text(available, y, text, theme.style)
+    }
+    candidate
+}
+
+priv fn draw_prompt(
+    editor: Editor,
+    now: u64,
+    mut buffer: red.ui.RenderBuffer,
+    width: u64,
+    y: u64
+) {
+    let line = commandline_prompt(editor.input.mode, editor.prompt, editor.search, width)
+    buffer.set_text(0, y, line, editor.theme().style)
+    let badge = notification_badge(editor.notifications.notifications.counts(now), width, false)
+    let used = red.text.unicode_utils.display_width(line)
+    if used.saturating_add(red.text.unicode_utils.display_width(badge) + 2) <= width {
+        draw_notification_badge(mut buffer, editor.theme(), width, y, badge)
+    }
+}
+
+// Blood 0.0.20 cannot emit a native call returning prompt_view's tuple of
+// owned and borrowed text. Keep its caret clipping here until it can.
+priv fn commandline_prompt(
+    mode: red.editing.Mode,
+    prompt: Prompt,
+    search: Search,
+    width: u64
+) -> str {
+    let draft = prompt_draft(mode, prompt, search)
+    let prefix = if mode == .Command { ":" } else { search_commandline_prefix(search) }
+    let caret = if mode == .Command {
+        prompt.command.caret().value
+    } else if active_search_session(search) is .Some(session) {
+        session.draft.caret().value
+    } else {
+        draft.len()
+    }
+    let before: view str = draft[..caret]
+    let column = red.text.unicode_utils.display_width(before)
+    let start: u64 = 0
+    while column > width.saturating_sub(2) {
+        let end = before.next_grapheme(start)
+        column = column.saturating_sub(red.text.unicode_utils.display_width(before[start..end]))
+        start = end
+    }
+    prefix.push(draft[start..])
+    move prefix
+}
+
+priv fn waiting_command_text(input: Input) -> str {
+    if input.waiting_command is .Some(text) { return text.clone() }
+    if input.repeater is .Some(count) { return "$count" }
+    ""
+}
+
+priv fn commandline_message(
+    notifications: Notifications,
+    now: red.config.NotificationTime,
+    mut counts: red.config.NotificationCounts
+) -> CommandlineMessage {
+    if notifications.notification_fallback is .Some(fallback) {
+        counts.active += 1
+        counts.needs_acknowledgment += 1
+        return CommandlineMessage { text: "! $fallback [not retained]", severity: .Error }
+    }
+    if notifications.transient_message is .Some(status) && now.monotonic < status.until {
+        let text = if status.severity == .Info {
+            status.text.clone()
+        } else {
+            "${status.severity.marker()} ${status.text}"
+        }
+        return CommandlineMessage { text, severity: status.severity }
+    }
+    let .Some(record) = notifications.notifications.primary(now.monotonic) else {
+        return CommandlineMessage { text: "", severity: .Info }
+    }
+    let elapsed = now.monotonic.saturating_sub(notifications.notification_animation_start)
+    commandline_notice(record, now.wall, elapsed / 1_000_000)
+}
+
+priv fn commandline_notice(
+    record: red.config.Notification,
+    now: std.time.Timestamp,
+    elapsed_ms: u64
+) -> CommandlineMessage {
+    let prefix = if record.is_running() {
+        "${red.ui.spinner_frame(elapsed_ms)} "
+    } else if record.severity != .Info {
+        "${record.severity.marker()} "
+    } else {
+        ""
+    }
+    let source = if record.source is .Editor { "" } else { "${record.source.label()}: " }
+    let text = "$prefix$source${record.content.summary}"
+    if record.state is .Running(.Some(value)) {
+        text.push(" ($value%)")
+    } else if !record.is_running() && relative_notice_age(record.updated_at, now) is .Some(age) {
+        text.push(" ($age)")
+    }
+
+    let offset = red.text.unicode_utils.display_width(prefix) + red.text.unicode_utils.display_width(source)
+    let summary = red.text.unicode_utils.display_width(record.content.summary)
+    CommandlineMessage {
+        text,
+        severity: record.severity,
+        candidate: if record.state is .Notice { notification_exposure_key(record) } else { .None },
+        required_width: offset + std.num.clamp(summary, 1, NOTICE_SUMMARY_COLUMNS)
+    }
+}
+
+// Exclude the candidate from the missed count only if its summary will fit.
+// Otherwise restore the count and lay the badge out again.
+priv fn commandline_space(
+    counts: red.config.NotificationCounts,
+    available: u64,
+    message: CommandlineMessage
+) -> (str, u64, Option<NotificationExposureKey>) {
+    let visible = counts
+    if message.candidate.is_some() { visible.unseen = visible.unseen.saturating_sub(1) }
+    let badge = notification_badge(visible, available, !message.text.is_empty())
+    let space = commandline_message_width(available, badge)
+    if message.candidate.is_some() && space < message.required_width {
+        visible.unseen += 1
+        let restored = notification_badge(visible, available, !message.text.is_empty())
+        let remaining = commandline_message_width(available, restored)
+        return (restored, remaining, .None)
+    }
+    (badge, space, message.candidate)
+}
+
+priv fn commandline_message_width(available: u64, badge: str) -> u64 {
+    let width = red.text.unicode_utils.display_width(badge)
+    if width > 0 { available.saturating_sub(width + 1) } else { available }
+}
+
+priv fn commandline_message_style(
+    theme: red.theme.Theme,
+    severity: red.config.Severity
+) -> red.theme.Style {
+    let tone: red.theme.Tone = match severity {
+        .Error => .Error,
+        .Warning => .Warning,
+        .Success => .Success,
+        .Info => return theme.style,
+    }
+    let .Some(color) = theme.tone_color(tone) else { return theme.style }
+    theme.ensure_text_contrast(red.theme.Style { fg: .Some(color), ..theme.style })
+}
+
+priv fn draw_notification_badge(
+    mut buffer: red.ui.RenderBuffer,
+    theme: red.theme.Theme,
+    end: u64,
+    y: u64,
+    badge: str
+) {
+    let width = red.text.unicode_utils.display_width(badge)
+    if width == 0 { return }
+    let style = theme.style
+    if theme.ui_style.muted.fg.is_some() { style.fg = theme.ui_style.muted.fg }
+    buffer.set_text(end - width, y, badge, style)
 }
 
 priv fn notification_badge(
@@ -16,9 +217,34 @@ priv fn notification_badge(
     width: u64,
     has_message: bool
 ) -> str {
-    todo.port("src/editor/rendering.rs:86 notification_badge")
+    let parts: Vec<str> = []
+    let attention = counts.needs_acknowledgment
+    if attention > 0 {
+        let verb = if attention == 1 { "needs" } else { "need" }
+        parts.push("$attention $verb attention")
+    }
+    if counts.unseen > 0 { parts.push("${counts.unseen} missed") }
+    if counts.running > 1 || (counts.running > 0 && (!has_message || !parts.is_empty())) {
+        parts.push("${counts.running} running")
+    }
+    if parts.is_empty() { return "" }
+    let full = "[${std.text.join(parts, " · ")} · :messages]"
+    let reserve = if has_message { BADGE_MESSAGE_RESERVE } else { 0 }
+    if red.text.unicode_utils.display_width(full) + reserve <= width { return full }
+
+    let pending = attention + counts.unseen + counts.running
+    let compact = "[$pending]"
+    let gap: u64 = if has_message { 1 } else { 0 }
+    if pending > 0 && red.text.unicode_utils.display_width(compact) + gap < width {
+        return compact
+    }
+    ""
 }
 
 priv fn notification_summary(text: str, width: u64) -> str {
-    todo.port("src/editor/rendering.rs:123 notification_summary")
+    if width >= ELLIPSIS_MIN_WIDTH && red.text.unicode_utils.display_width(text) > width {
+        let prefix = red.text.unicode_utils.truncate_display_width(text, width - 1)
+        return "$prefix…"
+    }
+    red.text.unicode_utils.truncate_display_width(text, width)
 }
