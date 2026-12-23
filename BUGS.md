@@ -253,3 +253,11 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** `fn three(part: view Part) -> (view str, u64, u64) from { part } { (part.text, 1, 2) }`, called with `let (text, a, _) = three(part)`.
 - **Status:** confirmed. Found by Ada in the job `rope`.
 - **The port** returns a small struct instead (`rope.Chunk`).
+
+### `regex`: the list of required literals can hold alternatives
+
+- **Where:** package `regex`, `RequiredLiteral` in `parse.blood`
+- **What happens:** its documentation says that each literal is "guaranteed to appear inside every match". When the list has several, they can be alternatives, so a match has only one of them. A search that skips lines without the first one loses matches.
+- **Shortest test:** `regex.parse_runtime_bytes("foo|bar")?.info().required_literals` has both `foo` and `bar`.
+- **Status:** confirmed. Found by Ada in the job `search-bodies`.
+- **The port** uses the list only when it has a single entry.

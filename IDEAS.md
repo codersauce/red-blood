@@ -28,5 +28,5 @@ Bugs go in `BUGS.md`. Line numbers are those of the commits pinned in `PLAN.md`.
 - **Today:** red keeps a filter over the letter pairs of up to 8,192 files (`src/index.rs`, `src/stamp.rs`), builds it on a thread of its own, and checks each file's length, inode and time before it trusts it. It needs the crate `fff-search`.
 - **Simpler:** no index. Every search reads the files, which it does today anyway until the index is ready, and for every regex.
 - **Saves:** 248 of 479 lines, a crate, a background thread and memory. In the port, a library that we'd have to write.
-- **Could break:** nothing in what's found, since 125 recorded searches gave the same with and without it. Searches get slower: 16 instead of 11 ms in red's source, and 67 instead of 30 ms in 7,800 files with 60 MB (measured on this Mac, files already in memory). A disk that's slow or not cached would show more.
+- **Could break:** nothing in what's found, since 125 recorded searches gave the same with and without it. Searches get slower in big folders: the port is about level with Rust in red's source, but takes two to three times as long for a rare word in 7,800 files with 60 MB (question 3 in `QUESTIONS.md` has the numbers, with files already in memory). A disk that's slow or not cached would show more.
 - **Effort:** none in the port, small in red.

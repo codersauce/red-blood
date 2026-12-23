@@ -495,6 +495,8 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - A first parse takes at most 20% longer than in Rust red.
 - **Differences so far:**
   - `cmark` takes twice as long as Rust: 1.25 against 0.63 ms for 55 KB of Markdown, and the time grows with the size only. Phase 8 checks whether that shows, because there red parses a file once per change instead of several times.
+  - `red.search` has no index. In red's source it's about as fast as Rust with one, but misses the 20% in 7,800 files with 60 MB: a rare word takes two to three times as long, and a frequent one 11 to 13 instead of 2 to 3 ms. Question 3 in `QUESTIONS.md` is about that.
+  - `red.search` can't look into folders whose names aren't valid UTF-8, because Blood's file system calls can't list them. It says so in its result. Rust red can.
 - **If we stop here,** each library is useful to other Blood programs.
 
 ### 3. First editor
