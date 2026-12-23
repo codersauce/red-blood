@@ -28,6 +28,9 @@ pub service Workers {
     fn shutdown()
 }
 
+// The status clock displays hours and minutes in local time.
+priv const CLOCK_MINUTE: i64 = 60_000_000_000
+
 /// Apply take_ready invalidation, tick the dialog, notifications and status
 /// metadata, settle affected views and note damage. Also callable headless or
 /// from a navigation batch. Never read input, wait for a worker or paint.
@@ -35,8 +38,29 @@ pub fn Editor.service_background(
     mut editor: Editor,
     services: Services
 ) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:9805 service_background")
-    Editor.service_background(mut editor, services)?
+    // Settlement and status metadata must refer to the same live document.
+    if !editor.documents.buffers.is_empty() && active_buffer(editor.documents).is_none() {
+        fail Error { message: "active buffer index is out of bounds" }
+    }
+    let now = services.now.monotonic
+    if editor.syntax.filetypes.take_ready() {
+        editor.changes.viewport_rules_changed = true
+        editor.layout.layout_cache.clear()
+        editor.syntax.bracket_match_cache = .None
+        editor.screen.force_full_redraw = true
+        let _ = settle_editor_view(mut editor)
+        note_change(mut editor.changes, .Everything)
+    }
+
+    let changed = false
+    update_dialog(mut editor.dialogs) { move dialog => red.ui.Component.tick(move dialog, now, mut changed) }
+    if changed { note_change(mut editor.changes, .Everything) }
+    if notification_presentation_changed(mut editor, now) { note_change(mut editor.changes, .Everything) }
+
+    if wants_git(editor.settings.config.statusline) && git_due(editor, now) {
+        let file = active_file_path(editor.documents)
+        if refresh_statusline_git(mut editor.git, file, now) { note_change(mut editor.changes, .Everything) }
+    }
 }
 
 /// Improvement 7. Skip closed, renamed or superseded requests. Submit each
@@ -45,8 +69,21 @@ priv fn submit_filetypes(
     documents: Documents,
     mut syntax: Syntax
 ) needs { Workers } fails { Error } {
-    todo.port<()>("improvement 7 submit_filetypes")
-    submit_filetypes(documents, mut syntax)?
+    if syntax.pending.is_empty() { return }
+    let pending = std.mem.take(mut syntax.pending)
+    // The last cache miss for a document supersedes all earlier tickets.
+    let latest: Map<red.text.buffer.BufferId, u64> = []
+    for i in 0..pending.len() { latest.insert(pending[i].buffer_id, i) }
+    let index: u64 = 0
+    for item in move pending {
+        let current = latest.lookup(item.buffer_id) == .Some(index)
+        index += 1
+        if !current { continue }
+        let .Some(position) = buffer_index(documents, item.buffer_id) else { continue }
+        let buffer: view red.text.buffer.Buffer = documents.buffers[position]
+        if buffer.revision() != item.revision || !request_matches_name(item.request, buffer) { continue }
+        Workers.submit_filetype(move item.request, buffer, syntax.registry)?
+    }
 }
 
 /// Improvement 7. Drain ready replies within the input budget. Refresh time per
@@ -56,8 +93,14 @@ priv fn receive_filetypes(
     mut syntax: Syntax,
     mut services: Services
 ) -> bool needs { Workers, InputSource } fails { Error } {
-    todo.port<()>("improvement 7 receive_filetypes")
-    receive_filetypes(mut syntax, mut services)?
+    let started = InputSource.now().monotonic
+    for _ in 0..KEY_EVENTS_PER_BATCH {
+        let .Some(reply) = Workers.receive_filetype()? else { return false }
+        services.now = InputSource.now()
+        syntax.filetypes.complete(reply.request, move reply.detection)
+        if services.now.monotonic.saturating_sub(started) >= INPUT_BATCH_BUDGET { return true }
+    }
+    true
 }
 
 /// Improvement 7. Earliest monotonic deadline for reconciliation, dialog tick,
@@ -68,5 +111,106 @@ priv fn next_deadline(
     now: red.config.NotificationTime,
     last_size_check: u64
 ) -> u64 {
-    todo.port("improvement 7 next_deadline")
+    let next = last_size_check.saturating_add(TERMINAL_SIZE_RECONCILE_INTERVAL)
+    if editor.dialogs.current_dialog is .Some(.Confirmation(dialog))
+        && dialog.armed_at is .Some(at) && at > now.monotonic {
+        next = std.num.min(next, at)
+    }
+    let status: view red.theme.StatuslineConfig = editor.settings.config.statusline
+    if wants_git(status) && editor.git.refreshed_at is .Some(last) {
+        next = std.num.min(next, last.saturating_add(STATUSLINE_GIT_CACHE_TTL))
+    }
+    if configured_section(status, .Clock) {
+        let elapsed = (now.wall.ns % CLOCK_MINUTE + CLOCK_MINUTE) % CLOCK_MINUTE
+        next = std.num.min(next, now.monotonic.saturating_add((CLOCK_MINUTE - elapsed).to_u64()))
+    }
+    std.num.min(next, notification_deadline(editor.notifications, editor.input.mode, now))
+}
+
+priv fn request_matches_name(request: red.language.PendingDetection, buffer: red.text.buffer.Buffer) -> bool {
+    if buffer.file is .Some(path) { return request.name is .Some(name) && name == path }
+    if buffer.is_read_only() { return request.name is .Some(name) && name == buffer.name() }
+    request.name.is_none()
+}
+
+priv fn active_file_path(documents: Documents) -> Option<view str> from { documents } {
+    let buffer = active_buffer(documents)?
+    if buffer.file is .Some(path) { .Some(path) } else { .None }
+}
+
+priv fn configured_section(status: red.theme.StatuslineConfig, section: red.theme.StatuslineSection) -> bool {
+    status.left.contains(section) || status.right.contains(section)
+}
+
+priv fn wants_git(status: red.theme.StatuslineConfig) -> bool {
+    configured_section(status, .GitBranch) || configured_section(status, .GitChanges)
+        || configured_section(status, .Workspace) || configured_section(status, .RelativePath)
+}
+
+priv fn git_due(editor: Editor, now: u64) -> bool {
+    let .Some(last) = editor.git.refreshed_at else { return true }
+    !(editor.changes.pending is .None) || now.saturating_sub(last) >= STATUSLINE_GIT_CACHE_TTL
+}
+
+priv fn notification_deadline(
+    notifications: Notifications,
+    mode: red.editing.Mode,
+    now: red.config.NotificationTime
+) -> u64 {
+    let next = notifications.notification_presentation.status_until ?? std.u64.MAX
+    for record in notifications.notifications.records() {
+        if record.visible_until() is .Some(until) && until > now.monotonic {
+            next = std.num.min(next, until)
+        }
+    }
+    if notifications.notification_exposure is .Some(exposure) {
+        let seen = exposure.since.saturating_add(NOTIFICATION_SEEN_AFTER)
+        if notifications.notifications.get(exposure.key.id) is .Some(record)
+            && seen <= (record.visible_until() ?? std.u64.MAX) {
+            next = std.num.min(next, seen)
+        }
+    }
+    if has_term(mode) { return next }
+    let .Some(primary) = notifications.notifications.primary(now.monotonic) else { return next }
+    if primary.is_running() {
+        let period = red.ui.SPINNER_FRAME_INTERVAL_MS * 1_000_000
+        let elapsed = now.monotonic.saturating_sub(notifications.notification_animation_start)
+        next = std.num.min(next, now.monotonic.saturating_add(period - elapsed % period))
+    }
+    std.num.min(next, age_deadline(primary.updated_at, now))
+}
+
+// Match the units displayed by relative_notice_age, including future timestamps.
+priv fn age_deadline(updated: std.time.Timestamp, now: red.config.NotificationTime) -> u64 {
+    if now.wall < updated {
+        let future = updated.ns.to_u64().wrapping_sub(now.wall.ns.to_u64())
+        return now.monotonic.saturating_add(future).saturating_add(NOTICE_AGE_THRESHOLD)
+    }
+    let age = now.wall.ns.to_u64().wrapping_sub(updated.ns.to_u64())
+    if age < NOTICE_AGE_THRESHOLD { return now.monotonic.saturating_add(NOTICE_AGE_THRESHOLD - age) }
+    let second: u64 = 1_000_000_000
+    let unit = if age < 60 * second { second }
+        else if age < 3_600 * second { 60 * second }
+        else if age < 86_400 * second { 3_600 * second }
+        else { 86_400 * second }
+    now.monotonic.saturating_add(unit - age % unit)
+}
+
+// Compare with the delivered frame, including after a wall clock adjustment.
+priv fn wall_display_changed(
+    editor: Editor,
+    before: red.config.NotificationTime,
+    now: red.config.NotificationTime
+) -> bool {
+    if configured_section(editor.settings.config.statusline, .Clock)
+        && wall_minute(before.wall.ns) != wall_minute(now.wall.ns) { return true }
+    if has_term(editor.input.mode) { return false }
+    let .Some(record) = editor.notifications.notifications.primary(now.monotonic) else { return false }
+    relative_notice_age(record.updated_at, before.wall) != relative_notice_age(record.updated_at, now.wall)
+}
+
+// Timestamps before the epoch still tick at the start of each minute.
+priv fn wall_minute(ns: i64) -> i64 {
+    let minute = ns / CLOCK_MINUTE
+    if ns % CLOCK_MINUTE < 0 { minute - 1 } else { minute }
 }

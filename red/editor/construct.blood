@@ -105,6 +105,135 @@ priv fn with_clipboard(
     move preferences: Preferences,
     host: HostMode
 ) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:3736 with_clipboard")
-    with_clipboard(services, size, move config, move theme, move buffers, move preferences, host)?
+    let roots = red.assets.Roots.from_env()
+    let registry = red.language.registry(config, red.config.Config.config_dir()) catch {
+        error => fail Error { message: error.details }
+    }
+    let bundled = red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail Error { message: "invalid embedded runtime index" }
+    }
+    let themes = Themes {
+        theme: move theme, terminal_appearance: .None, committed_theme: config.theme.clone(),
+        terminal_theme_errors: [.None, .None], theme_generation: 0, roots, bundled
+    }
+    let indentation = indentation_rules(config)
+    let screen = initial_screen(services, size, buffers, config.wrap ?? true, host)
+    let settings = Settings {
+        config: move config, config_diagnostics: [], config_diagnostics_acknowledged: true,
+        config_path: red.config.Config.path("config.toml"), language_config_overrides: [], indentation
+    }
+    Editor {
+        documents: with_buffers(move buffers), settings, themes, screen,
+        syntax: .{ registry, filetypes: red.language.Filetypes.default(), work: red.filetype.Work.new(),
+            pending: [], bracket_match_cache: .None },
+        layout: .{ line_rows: RowCache.default(), layout_cache: [] },
+        input: .{ mode: .Normal, waiting_command: .None, waiting_key_action: .None,
+            file_vim: FileVim.default(), repeater: .None },
+        changes: .{ pending: .Everything },
+        marks: .{ pending_mark_action: .None, local_marks: [], global_marks: [],
+            special_marks: [], last_visual_selections: [] },
+        selection: .{ selection_start: .None, selection: .None },
+        prompt: .{ command: vimlet.CommandLine.empty(.Ex), preferences: move preferences,
+            command_history_navigation: .None },
+        search: .{ search_term: "", search_direction: .Forward, active_search: .None,
+            search_match_cache: .None, search_match_history: [], search_highlights_suppressed: false },
+        notifications: initial_notifications(services.now.monotonic),
+        dialogs: .{ current_dialog: .None },
+        git: StatuslineGitCache { working_directory: red.system.utils.get_workspace_path(),
+            ..StatuslineGitCache.default() }
+    }
+}
+
+priv fn initial_screen(
+    services: Services,
+    size: (u64, u64),
+    buffers: [red.text.buffer.Buffer],
+    wrap: bool,
+    host: HostMode
+) -> Screen {
+    // An empty list has no live document. Zero is outside the allocator's range.
+    let id = if buffers.is_empty() { red.text.buffer.BufferId.from_test_id(0) } else { buffers[0].id() }
+    let digits = if buffers.is_empty() { 0u64 } else { "${buffers[0].len()}".len() }
+    let manager = red.editing.window.WindowManager.new(services.window_ids, id, size)
+    manager.windows_mut { mut windows =>
+        for window in mut windows {
+            window.vx = digits + 2
+            window.wrap = wrap
+        }
+    }
+    let output = TerminalOutput {
+        stdout: std.bytes.Bytes.with_capacity(TERMINAL_BUFFER_CAPACITY),
+        keyboard_protocol: .Legacy, terminal_active: false, terminal_output_enabled: host == .Interactive,
+        pending_terminal_cursor: .None, flushed_terminal_cursor: .None, terminal_flush_generation: 0
+    }
+    Screen {
+        window_manager: manager, size: (size.0.to_u16(), size.1.to_u16()), is_focused: true,
+        zoomed_pane: .None, half_page_keeps_screen_row: false, splash_shown: false, splash_dismissed: false,
+        prev_highlight_y: .None, last_rendered_window: .None, last_rendered_viewport: .None,
+        last_rendered_cursor_position: .None, last_rendered_bracket_rows: [], last_rendered_cursor_surface: .None,
+        previous_render_buffer: .None, full_render_count: 0, force_full_redraw: false, output
+    }
+}
+
+priv fn initial_notifications(now: u64) -> Notifications {
+    Notifications {
+        notifications: red.config.NotificationCenter.default(), transient_message: .None,
+        notification_presentation: NotificationPresentation.default(), notification_frame_candidate: .None,
+        notification_exposure: .None, notification_client_attached: false, notification_animation_start: now,
+        notification_fallback: .None, config_notification: .None,
+        persistent_notification_messages: [.None, .None], last_error: .None
+    }
+}
+
+// src/editor/indentation.rs. Definitions are visited by ID. The first extension
+// wins, but an explicit language ID always replaces an extension of that name.
+priv fn indentation_rules(config: red.config.Config) -> IndentationRules {
+    let widths: Map<str, u64> = []
+    for name in ["rs", "rust", "fish", "python", "blood"] { widths.insert(name.clone(), 4) }
+    for name in ["js", "javascript", "jsx", "mjs", "cjs", "ts", "typescript", "tsx",
+        "json", "jsonc", "toml", "yaml", "yml", "sh", "bash", "zsh"] {
+        widths.insert(name.clone(), 2)
+    }
+
+    let rules = IndentationRules {
+        configured: std.BTreeMap.new(), builtin: std.BTreeMap.new(),
+        fallback: resolve_indentation(4, config.indentation)
+    }
+    widths.for_each { name, width =>
+        rules.builtin.insert(name.clone(), resolve_indentation(width, config.indentation))
+    }
+    config.languages.for_each { id, language =>
+        if language.indent_width.is_none() && language.indentation == (red.config.IndentationConfig {}) { return }
+        let extensions = [indentation_extension(name) for name in language.extensions]
+        let baseline = language.indent_width ?? widths.lookup(id) ?? extension_width(widths, extensions)
+        let options = config.indentation.overlay(language.indentation)
+        let indentation = resolve_indentation(baseline, options)
+        for name in move extensions {
+            if !rules.configured.contains(name) { rules.configured.insert(move name, indentation.clone()) }
+        }
+        rules.configured.insert(id.clone(), move indentation)
+    }
+    rules
+}
+
+priv fn indentation_extension(name: str) -> str {
+    let start: u64 = 0
+    while start < name.len() && name.byte(start) == '.' { start += 1 }
+    let suffix: view str = name[start..]
+    std.text.ascii_lower_str(suffix.to_owned())
+}
+
+priv fn extension_width(widths: Map<str, u64>, extensions: [str]) -> u64 {
+    for name in extensions {
+        if widths.lookup(name) is .Some(width) { return width }
+    }
+    4
+}
+
+priv fn resolve_indentation(baseline: u64, options: red.config.IndentationConfig) -> Indentation {
+    let width = options.tabstop ?? baseline
+    let stops = if options.vartabstop is .Some(variable) {
+        red.text.tab_stops.TabStops.new(width, variable)
+    } else { red.text.tab_stops.TabStops.from_width(width) }
+    Indentation { tab_stops: stops }
 }
