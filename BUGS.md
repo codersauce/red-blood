@@ -42,7 +42,23 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** if the copied line has no line break of its own, a real character disappears. red's `YankCurrentLine` and `YankCurrentLines` copy the last line of such a file without one. `yy` and `dd` aren't affected, because vimlet adds it there.
 - **Shortest test:** in red, with the text `one\ntwo`, `j`, the action `YankCurrentLine` (from a key you mapped to it), then `p`. The new line says `tw`. Neovim pastes `two`.
 - **Status:** confirmed in vimlet and in red 0.17.0. The copied line itself stays as it was.
-- **The port** keeps it. Found by Astra in the jobs `vimlet-edits-resolve` and `vimlet-put-visual`.
+- **The port** fixes it (improvement 31). Found by Astra in the jobs `vimlet-edits-resolve` and `vimlet-put-visual`.
+
+### vimlet 0.2.1: the cursor is in column 0 after pasting an indented line
+
+- **Where:** `paste` in vimlet's `src/engine/put.rs:113`. The cursor goes to the start of the first pasted line.
+- **What should happen:** in Vim it goes to the first letter.
+- **Shortest test:** the text `  one\ntwo` and `yyp`. The cursor is at 6 in vimlet and at 8 in Neovim. `ddp` and `P` do the same.
+- **Status:** confirmed in vimlet, compared with Neovim. red corrects the cursor itself, so you won't see it there.
+- **The port** keeps it. Found while recording pastes for improvement 31.
+
+### vimlet 0.2.1: `<C-v>P` at the end of a line pastes lines above instead of below
+
+- **Where:** pasting over a selection by columns, in vimlet's `src/engine/edits.rs:222`.
+- **What should happen:** when the selection contains the last character of a line and the register holds whole lines, Neovim pastes them below, also for `P`.
+- **Shortest test:** the text `one\ntwo\n` and `yyj$<C-v>P`. vimlet gives `one\none\ntw`, Neovim `one\ntw\none`.
+- **Status:** confirmed in vimlet, compared with Neovim. Not tried in red.
+- **The port** keeps it. Found while recording pastes for improvement 31.
 
 ### vimlet 0.2.1: `~` can leave the cursor in the wrong place
 
