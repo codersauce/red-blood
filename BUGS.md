@@ -160,6 +160,20 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed for the search, recorded in `red/search/fixtures`.
 - **The port** does the same until question 4 in `QUESTIONS.md` is answered.
 
+### pulldown-cmark 0.13.6: the last line of a code block can lose a carriage return
+
+- **Where:** `append_code_text` and `append_html_line` in `src/firstpass.rs`. They take the second to last byte of a line for the start of `\r\n`, also when the line is the last one and has no line break.
+- **What happens:** a code block that ends the text with `a\rb` shows `ab`.
+- **Status:** suspected, from the code. Found by Ada in the job `cmark-blocks`.
+- **The port** keeps it.
+
+### pulldown-cmark 0.13.6: a huge table can leave a row open
+
+- **Where:** `parse_table_row_inner` in `src/firstpass.rs`. After filling 262,144 missing cells it stops in the middle of a row and doesn't close it.
+- **What happens:** what follows such a table ends up inside of it. No real document is like that.
+- **Status:** suspected, from the code. Found by Ada in the job `cmark-blocks`.
+- **The port** keeps it.
+
 ### unicase 2.9.0: a letter that folds to three comes out in the wrong order
 
 - **Where:** `Fold::next` in `src/unicode/mod.rs`. `ﬃ` becomes `iff` instead of `ffi`.
