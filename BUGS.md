@@ -93,6 +93,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed. 0.3.7 is the newest version.
 - **The port** keeps it, so that rows stay in the same order.
 
+### textwrap 0.16.1: a hyphen at the end hides the last place to break
+
+- **Where:** `src/word_separators.rs`, `find_words_unicode_break_properties`. It removes breaks after a hyphen, and then always drops the last one left, which should be the end of the text. If the text ends in a hyphen, that one is already gone.
+- **What happens:** the last space isn't seen as a place to break. In red, `gq` on a paragraph that ends in a hyphen can leave its last line too long. Other wrapped texts break inside the word instead.
+- **Shortest test:** `foo bar-` with a width of 4 and `break_words(false)` stays on one line. Run `tools/recorder/record-crates wrap`, then `.rust/crates/release/crates wrap-final-hyphen`.
+- **Status:** confirmed. Found by Astra in the job `wrap`.
+- **The port** keeps it.
+
 ### crossterm 0.27, red's copy: small mistakes in the keyboard protocol
 
 - **Where:** `src/event.rs:650`: Caps Lock and Num Lock have the same bit. `src/event/sys/unix/parse.rs`, `parse_csi_keyboard_enhancement_flags`: only the first digit of the terminal's answer is read, so 15 counts as 1. `src/terminal/sys/unix.rs:148`: the question to the terminal is written to `/dev/tty`, which was opened only for reading. That always fails, and stdout gets it instead.

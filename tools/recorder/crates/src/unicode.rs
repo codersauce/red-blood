@@ -14,6 +14,11 @@ pub fn identifiers() {
     });
 }
 
+/// `char::is_alphanumeric` belongs to Rust itself, so this depends on the compiler's version.
+pub fn alphanumeric() {
+    stretches(0..=0x10ffff, |code| char::from_u32(code).is_some_and(char::is_alphanumeric).to_string());
+}
+
 pub fn old_widths() {
     stretches(0..=0x10ffff, |code| {
         char::from_u32(code).and_then(|c| c.width()).map_or("-".into(), |width| width.to_string())

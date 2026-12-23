@@ -52,6 +52,9 @@ assert unicode.is_identifier_part(std.text.Char(0x0301))
 assert !unicode.is_identifier_part(std.text.Char('-'))
 ```
 
+`is_alphanumeric` is Rust's `char::is_alphanumeric`. Blood's own function knows a newer
+Unicode version, and answers differently for 12,833 characters.
+
 ## Table sources
 
 | Operation | Rust source | Unicode version | Licence files |

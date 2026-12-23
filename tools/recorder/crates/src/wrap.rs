@@ -59,3 +59,12 @@ pub fn show_speed() {
         }
     }
 }
+
+/// A hyphen at the end of a text hides the last place where it could break.
+pub fn show_final_hyphen() {
+    for text in ["foo bar", "foo bar-", "foo bar- baz"] {
+        for (way, options) in ways(4, "", "").into_iter().take(2) {
+            println!("{way}: {text:?} becomes {:?}", wrap(text, options));
+        }
+    }
+}
