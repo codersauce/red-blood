@@ -13,7 +13,6 @@ write: red/ui/icons.blood
 write: red/ui/file_icons.blood
 write: red/ui/statusline_layout/styles.blood
 check: blood check && blood lint red/ui && blood test red/ui
-on: ui-grid
 
 # Port red's action bars, confirmations and icons
 
