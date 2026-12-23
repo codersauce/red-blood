@@ -18,4 +18,67 @@ Splitting red's big files and functions is expected, as long as the behavior sta
 
 ## How Rust patterns look in Blood
 
-The pilot fills this in, starting from "Look-alikes" in `RESEARCH.md`.
+The examples compile with Blood 0.0.19. Add a pattern when it comes up a second time.
+
+**Code that isn't ported yet** calls `todo.port` with its place in the Rust. It ends the program, so nothing pretends to work. The signature is already final:
+
+```blood
+pub fn undo(mut buffer: Buffer) -> bool {
+    todo.port("src/undo.rs:441 undo")
+}
+```
+
+**Changing what's inside an enum.** `match` gives you a copy or a read-only view, so a change made there is lost. Take the value out, change it, and put it back. Nothing gets copied:
+
+```blood
+let pending = std.mem.replace(mut engine.pending, move .None)
+engine.pending = match move pending {
+    .None => .None,
+    .Operator { name, counts } => {
+        let counts = move counts
+        counts.push(count)
+        .Operator { name: move name, counts: move counts }
+    },
+}
+```
+
+**A list inside a value that a function takes and returns.** Move the list into a local before you change it:
+
+```blood
+pub fn with_log(move engine: Engine, line: str) -> Engine {
+    let log = std.mem.take(mut engine.log)
+    log.push(line.clone())
+    engine.log = move log
+    move engine
+}
+```
+
+**`&dyn Trait`.** Blood has no trait objects. If callers bring their own types, make the function generic. If red knows every type, make it an enum.
+
+**`Rc`, `RefCell` and stored closures.** One value owns the data, and functions that need it get it as an argument. Store an enum that says what to do instead of a closure.
+
+**`async`.** Code that only awaits other functions becomes plain code. Code that really waits goes into a worker, which may only wait in Blood's own calls. A worker that waits inside C keeps its thread, and there are only as many as cores.
+
+**Errors.** `Result` becomes `fails { E }`, and `?` stays. Keep `Option` where the Rust has it.
+
+### Look-alikes
+
+These compile, but behave differently from the Rust they resemble.
+
+- **Overflow** ends the program, also in release builds. Rust's release build wraps silently. Where the Rust relied on that, as in a hash, use `wrapping_add` or `wrapping_mul`. Elsewhere, keep plain arithmetic, and `saturating_sub` stays `saturating_sub`.
+- **Regex alternatives:** `a|ab` on `ab` matches `a` in Rust, but `ab` in Blood's default search. Use the ordered search, `regex.pike`.
+- **`.clone()` copies everything**, also for a whole text. A Ropey clone is nearly free. Borrow, or pass a view.
+- **`Vec` methods that clone:** `get`, `slice`, `find` and `filter`. Prefer `get_view`, `view_of()[a..b]`, `find_index` and `retain`.
+- **Text positions are bytes.** Slicing `text[a..b]` inside a character ends the program, as in Rust. Rust's `chars()` gives characters, Blood's gives `u32`.
+- **Arguments can change each other:** in `f(p, g(mut p))`, `f` may get `p` after `g` changed it (Blood issue #917). Copy `p` first.
+- **`Map` keeps insertion order** until something is removed, and Rust's `HashMap` has none. Sort where the Rust sorts. Use `std.SecureMap` for keys that come from outside.
+- **Clean-up after a crash:** Blood skips `defer`, while Rust runs `Drop` during a panic.
+- **Program arguments:** `std.os.args()[0]` is the first argument, not the program's name.
+- **Memory shared with C:** a view doesn't keep its buffer alive (Blood issue #717). Keep the buffer in a local until C is done with it.
+
+### Packages and tests
+
+- **Private helpers** are shared by all files of a package, so their names have to be unique in it. Name them after their topic, such as `parser_take_count`.
+- **A test that names a missing function breaks every test in its package.** The signatures come first.
+- **`blood lint` takes your files or packages,** as in `blood lint vimlet`. Without a name, it also reports on packages that aren't ours.
+- **A test needs a check on every path.** `let .Some(x) = y else { return }` can pass without checking anything, so write `else { assert false; return }`.
