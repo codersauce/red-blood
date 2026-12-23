@@ -1,4 +1,6 @@
 // Language-aware indentation decisions in display columns. From src/indent.rs.
+// Scan the rope through the target line, retaining only the top and nesting
+// of the bracket stack at each line instead of copying the whole stack.
 namespace red.text.indent
 
 // Bound the search for an unmatched Python opener.
@@ -29,7 +31,10 @@ priv struct QuoteState {
 priv struct PythonLineAnalysis {
     priv code: str
     priv starts_in_multiline_string: bool
-    priv stack_before: Vec<OpenBracket>
+    priv opener: Option<OpenBracket>
+    priv nested: bool
+    priv indent: u64
+    priv blank: bool
     priv last_closed_opener: Option<OpenBracket>
 }
 
@@ -44,7 +49,10 @@ pub fn indent_for_line(
     shift_stops: red.text.tab_stops.TabStops,
     tab_width: red.text.tab_stops.TabStops
 ) -> IndentDecision {
-    todo.port("src/indent.rs:44 indent_for_line")
+    if language_id is .Some(id) && id == "python" {
+        return python_indent_for_line(document, target_line, shift_stops, tab_width)
+    }
+    .Keep
 }
 
 /// Mirrors the useful parts of Vim's `indentkeys` for the bundled providers.
@@ -53,7 +61,12 @@ pub fn should_reindent_after(
     inserted: std.text.Char,
     current_line: str
 ) -> bool {
-    todo.port("src/indent.rs:58 should_reindent_after")
+    let .Some(id) = language_id else { return false }
+    if id != "python" { return false }
+    if inserted is ':' | ')' | ']' | '}' { return true }
+
+    let line = trim_end(trim_start(current_line))
+    line == "elif" || line == "except"
 }
 
 /// Only spaces and tabs are editable indentation. Keep other Unicode
@@ -63,5 +76,273 @@ pub fn is_indentation(character: std.text.Char) -> bool {
 }
 
 pub fn indentation_columns(line: str, stops: red.text.tab_stops.TabStops) -> u64 {
-    todo.port("src/indent.rs:234 indentation_columns")
+    let column: u64 = 0
+    for c in line.chars() {
+        if !is_indentation(c) { break }
+        column = if c == '\t' { stops.next(column) } else { column.saturating_add(1) }
+    }
+    column
+}
+
+priv fn python_indent_for_line(
+    document: rope.Rope,
+    target_line: u64,
+    shift_stops: red.text.tab_stops.TabStops,
+    tab_width: red.text.tab_stops.TabStops
+) -> IndentDecision {
+    if target_line >= document.len_lines() { return .Keep }
+    let analysis = analyze_python(document, target_line, tab_width)
+    let target = analysis[target_line]
+    if target.starts_in_multiline_string { return .Keep }
+    let .Some(previous_line) = previous_nonblank(analysis, target_line) else {
+        return .Columns(0)
+    }
+    let previous_indent = analysis[previous_line].indent
+    let previous_code = trim_end(analysis[previous_line].code)
+
+    // Explicit continuations use two shift widths once, then retain that indent.
+    if previous_code.ends_with("\\") {
+        if previous_nonblank(analysis, previous_line) is .Some(before)
+            && trim_end(analysis[before].code).ends_with("\\") {
+            return .Columns(previous_indent)
+        }
+        return .Columns(shift_stops.shift_indent(previous_indent, 2))
+    }
+
+    // The stack is in source order. If its top is too old, so is every other opener.
+    if target.opener is .Some(opener)
+        && target_line - opener.line <= PYTHON_BRACKET_LOOKBACK_LINES {
+        return bracket_indent(analysis, target, previous_line, opener, shift_stops)
+    }
+
+    // The lexical pass blanks comments and strings before looking for suite colons.
+    if previous_code.ends_with(":") {
+        return .Columns(shift_stops.shift_indent(previous_indent, 1))
+    }
+    statement_indent(analysis, target_line, previous_line, shift_stops)
+}
+
+priv fn bracket_indent(
+    analysis: [PythonLineAnalysis],
+    target: PythonLineAnalysis,
+    previous_line: u64,
+    opener: OpenBracket,
+    shift_stops: red.text.tab_stops.TabStops
+) -> IndentDecision {
+    let opener_indent = analysis[opener.line].indent
+    let code = trim_start(target.code)
+    if !code.is_empty() && matching_brackets(opener.character, code.decode_char(0).c) {
+        return preserve_manual_dedent(target.indent, opener_indent, shift_stops)
+    }
+
+    let after = red.text.unicode_utils.char_suffix(analysis[opener.line].code, opener.char_index + 1)
+    if !trim_start(after).is_empty() { return .Columns(opener.column + 1) }
+    if previous_line > opener.line { return .Columns(analysis[previous_line].indent) }
+
+    let levels: i64 = if target.nested { 1 } else { 2 }
+    .Columns(shift_stops.shift_indent(opener_indent, levels))
+}
+
+priv fn statement_indent(
+    analysis: [PythonLineAnalysis],
+    target_line: u64,
+    previous_line: u64,
+    shift_stops: red.text.tab_stops.TabStops
+) -> IndentDecision {
+    let current = analysis[target_line].indent
+    let target_code = trim_start(analysis[target_line].code)
+    if starts_with_any_keyword(target_code, ["except", "finally"]) {
+        let line = target_line
+        while line > 0 {
+            line -= 1
+            if starts_with_any_keyword(trim_start(analysis[line].code), ["try", "except"]) {
+                return preserve_manual_dedent(current, analysis[line].indent, shift_stops)
+            }
+        }
+        return .Keep
+    }
+
+    let previous = analysis[previous_line]
+    let previous_code = trim_end(previous.code)
+    let statement = trim_start(previous_code)
+    let branch = starts_with_any_keyword(target_code, ["elif", "else"])
+    if branch && starts_with_any_keyword(statement, ["for", "if", "elif", "try"]) {
+        return .Columns(previous.indent)
+    }
+    if branch || starts_with_any_keyword(statement, ["break", "continue", "raise", "return", "pass"]) {
+        let expected = shift_stops.shift_indent(previous.indent, -1)
+        return preserve_manual_dedent(current, expected, shift_stops)
+    }
+    if previous.last_closed_opener is .Some(opener) && !previous_code.is_empty() {
+        let last = previous_code.char_start_before(previous_code.len())
+        if matching_brackets(opener.character, previous_code.decode_char(last).c) {
+            return preserve_manual_dedent(current, analysis[opener.line].indent, shift_stops)
+        }
+    }
+    .Keep
+}
+
+priv fn preserve_manual_dedent(
+    current: u64,
+    expected: u64,
+    shift_stops: red.text.tab_stops.TabStops
+) -> IndentDecision {
+    if current == expected || shift_stops.shift_indent(current, 1) <= expected { return .Keep }
+    .Columns(expected)
+}
+
+priv fn previous_nonblank(analysis: [PythonLineAnalysis], before: u64) -> Option<u64> {
+    let line = before
+    while line > 0 {
+        line -= 1
+        if !analysis[line].blank { return .Some(line) }
+    }
+    .None
+}
+
+priv fn starts_with_any_keyword(line: str, keywords: [str]) -> bool {
+    for keyword in keywords {
+        if !line.starts_with(keyword) { continue }
+        if line.len() == keyword.len()
+            || !red.text.unicode_utils.is_keyword_char(line.decode_char(keyword.len()).c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matching_brackets(open: std.text.Char, close: std.text.Char) -> bool {
+    (open == '(' && close == ')') || (open == '[' && close == ']') || (open == '{' && close == '}')
+}
+
+// Rust's trim methods include Unicode whitespace. Blood's trim_view is ASCII-only.
+priv fn trim_start(text: str) -> view str from { text } {
+    for (byte, c) in text.char_indices() {
+        if !std.text.is_whitespace(c) { return text[byte..] }
+    }
+    text[text.len()..]
+}
+
+priv fn trim_end(text: str) -> view str from { text } {
+    let end = text.len()
+    while end > 0 {
+        let start = text.char_start_before(end)
+        if !std.text.is_whitespace(text.decode_char(start).c) { break }
+        end = start
+    }
+    text[..end]
+}
+
+priv fn analyze_python(
+    document: rope.Rope,
+    target_line: u64,
+    tab_width: red.text.tab_stops.TabStops
+) -> Vec<PythonLineAnalysis> {
+    let analyses: Vec<PythonLineAnalysis> = Vec.with_capacity(target_line + 1)
+    let stack: Vec<OpenBracket> = []
+    let quote: Option<QuoteState> = .None
+    let lines = document.lines()
+    while lines.next() is .Some(part) {
+        let source: red.text.unicode_utils.Text = if part.as_str() is .Some(chunk) {
+            .Borrowed(chunk)
+        } else {
+            .Owned(part.to_str())
+        }
+        let line = red.text.unicode_utils.trim_line_ending(source.as_str())
+        let index = analyses.len()
+        let analysis = analyze_line(line, index, tab_width, mut stack, mut quote)
+        analyses.push(move analysis)
+        if index == target_line { break }
+    }
+    move analyses
+}
+
+priv fn analyze_line(
+    line: str,
+    line_index: u64,
+    tab_width: red.text.tab_stops.TabStops,
+    mut stack: Vec<OpenBracket>,
+    mut quote: Option<QuoteState>
+) -> PythonLineAnalysis {
+    let analysis = PythonLineAnalysis {
+        code: std.text.with_capacity(line.len()),
+        starts_in_multiline_string: quote is .Some(state) && state.triple,
+        opener: if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1]) },
+        nested: stack.len() > 1,
+        last_closed_opener: .None,
+        indent: indentation_columns(line, tab_width),
+        blank: trim_start(line).is_empty()
+    }
+    scan_python_code(line, line_index, tab_width, mut stack, mut quote, mut analysis)
+    if quote is .Some(state) && !state.triple { quote = .None }
+    move analysis
+}
+
+priv fn scan_python_code(
+    line: str,
+    line_index: u64,
+    tab_width: red.text.tab_stops.TabStops,
+    mut stack: Vec<OpenBracket>,
+    mut quote: Option<QuoteState>,
+    mut analysis: PythonLineAnalysis
+) {
+    let byte: u64 = 0
+    let index: u64 = 0
+    while byte < line.len() {
+        let scalar = line.decode_char(byte)
+        let c = scalar.c
+        if quote.is_none() && c == '#' {
+            let comment: view str = line[byte..]
+            for _ in comment.chars() { analysis.code.push(" ") }
+            break
+        }
+        if quote.is_some() || c is '\'' | '"' {
+            let count = quoted_characters(line, byte, c, mut quote)
+            for _ in 0..count { analysis.code.push(" ") }
+            index += count
+            byte += scalar.len * count
+            continue
+        }
+        if c is '(' | '[' | '{' {
+            let prefix: view str = line[..byte]
+            stack.push(OpenBracket {
+                character: c, line: line_index, char_index: index,
+                column: red.text.unicode_utils.display_width_with_tabs(prefix, tab_width)
+            })
+        } else if !stack.is_empty() && matching_brackets(stack[stack.len() - 1].character, c) {
+            analysis.last_closed_opener = (try stack.pop()).ok()
+        }
+        analysis.code.push_char(c)
+        index += 1
+        byte += scalar.len
+    }
+}
+
+// Blanking one scalar per source character keeps opener indices valid.
+// Only a triple delimiter consumes more than one scalar at a time.
+priv fn quoted_characters(
+    line: str,
+    byte: u64,
+    c: std.text.Char,
+    mut quote: Option<QuoteState>
+) -> u64 {
+    if quote is .Some(state) {
+        if state.escaped || c == '\\' {
+            quote = .Some(QuoteState { escaped: !state.escaped, ..state })
+        } else if c == state.delimiter {
+            if !state.triple { quote = .None }
+            else if triple_quote(line, byte, c) {
+                quote = .None
+                return 3
+            }
+        }
+        return 1
+    }
+    let triple = triple_quote(line, byte, c)
+    quote = .Some(QuoteState { delimiter: c, triple, escaped: false })
+    if triple { 3 } else { 1 }
+}
+
+priv fn triple_quote(line: str, byte: u64, delimiter: std.text.Char) -> bool {
+    byte + 2 < line.len() && line.byte(byte + 1) == delimiter && line.byte(byte + 2) == delimiter
 }
