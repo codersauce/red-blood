@@ -1,2 +1,175 @@
-/// The editor: state, input, edits, drawing and every feature that needs them
+// Single-surface, read-only state and event dispatch from src/editor.rs.
+// Terminal ownership stays in the executable. No event can mutate the document.
 namespace red.editor
+
+pub struct Editor {
+    priv document: Document
+    priv surface: Surface
+    priv layout: Layout
+    priv input: Input
+    priv search: Search
+}
+
+@derive(Default)
+priv struct Input {
+    priv session: vimlet.Session
+    priv state: vimlet.EditingState
+    priv pending: str
+    priv prompt: str
+    priv message: str
+    priv count: u64
+}
+
+priv const READ_ONLY: str = "This version can't edit yet"
+
+pub fn Editor.new(name: str, move source: str, line: u64) -> Editor {
+    let lines = rope.Rope.from_str(source)
+    let doc = Document { name: name.clone(), source: move source, lines: move lines }
+    let start = doc.line_offset(std.num.min(line.saturating_sub(1), last_line(doc)))
+    Editor {
+        document: move doc, surface: Surface { cursor: vimlet.ByteOffset { value: start } },
+        layout: Layout {}, input: Input.default(), search: Search.default()
+    }
+}
+
+pub fn Editor.resize(mut editor: Editor, columns: u16, rows: u16) {
+    if editor.layout.rows != rows { editor.layout.half_page = 0 }
+    editor.layout.columns = std.num.max(columns.to_u64(), 1)
+    editor.layout.rows = std.num.max(rows.to_u64(), 1)
+    follow(editor.document, editor.surface, mut editor.layout)
+}
+
+pub fn Editor.wheel(mut editor: Editor, down: bool) {
+    if !editor.input.prompt.is_empty() { return }
+    scroll(editor.document, mut editor.surface, mut editor.layout, if down { 'e' } else { 'y' }, 3)
+    follow(editor.document, editor.surface, mut editor.layout)
+}
+
+/// True requests shutdown. Literal suffixes (for example f/) belong to vimlet.
+pub fn Editor.key(mut editor: Editor, move key: vimlet.Key) -> bool {
+    editor.input.message = ""
+    let previous = editor.surface.cursor
+    let quit = if !editor.input.prompt.is_empty() {
+        prompt_key(editor.document, mut editor.surface, mut editor.input, mut editor.search, key)
+    } else if editor.input.pending.ends_with("z") || editor.input.pending.ends_with("Z") {
+        finish_prefix(editor.document, mut editor.surface, mut editor.layout, mut editor.input, key)
+    } else if host_key(mut editor, key) {
+        false
+    } else {
+        dispatch(editor.document, mut editor.surface, mut editor.input, move key)
+        follow(editor.document, editor.surface, mut editor.layout)
+        return false
+    }
+    // A host jump invalidates vimlet's preferred column for the next j/k.
+    if previous != editor.surface.cursor {
+        let mode = editor.input.state.mode()
+        editor.input.session.lifecycle(mut editor.input.state, .LeaveMode)
+        editor.input.state.sync_mode(mode)
+    }
+    follow(editor.document, editor.surface, mut editor.layout)
+    quit
+}
+
+priv fn host_key(mut editor: Editor, key: vimlet.Key) -> bool {
+    let pending = editor.input.state.has_pending_input()
+    let counted = editor.input.state.has_motion_count() && digits_only(editor.input.pending)
+    if pending && !counted { return false }
+    let count = std.num.parse_u64(editor.input.pending) ?? 0
+    match key {
+        .Char(c) if c == 'z' || c == 'Z' => {
+            editor.input.count = count
+            editor.input.state.set_count(0)
+            editor.input.pending.push_char(c)
+            return true
+        },
+        .Char(c) if c == ':' || c == '/' || c == '?' => {
+            editor.input.count = count
+            editor.input.prompt.push_char(c)
+        },
+        .Char(c) if c == 'n' || c == 'N' => {
+            editor.input.message = repeat_search(editor.document, mut editor.surface, editor.search, c == 'N', count)
+        },
+        .Ctrl(c) if c == 'd' || c == 'u' || c == 'b' || c == 'f' || c == 'e' || c == 'y' => {
+            scroll(editor.document, mut editor.surface, mut editor.layout, c, count)
+        },
+        _ if blocked_key(key, editor.input.state.mode()) => editor.input.message = READ_ONLY,
+        _ => return false,
+    }
+    editor.input.state.set_count(0)
+    editor.input.pending = ""
+    true
+}
+
+// Reject entry into editing modes before vimlet can move the cursor or
+// allocate a replacement. Visual i/a and o/O have non-editing meanings.
+priv fn blocked_key(key: vimlet.Key, mode: vimlet.Mode) -> bool {
+    match key {
+        .Char('i') | .Char('a') | .Char('o') | .Char('O') => !mode.is_visual(),
+        .Char('d') | .Char('c') | .Char('>') | .Char('<') => mode.is_visual(),
+        .Char('I') | .Char('A') | .Char('R') | .Char('x') | .Char('X') |
+        .Char('s') | .Char('S') | .Char('D') | .Char('C') | .Char('p') |
+        .Char('P') | .Char('~') | .Char('J') | .Char('u') | .Char('U') |
+        .Char('.') | .Char('q') | .Char('@') | .Ctrl('r') | .Delete => true,
+        _ => false,
+    }
+}
+
+priv fn dispatch(doc: Document, mut surface: Surface, mut input: Input, move key: vimlet.Key) {
+    if key is .Char(c) { input.pending.push_char(c) }
+    let down = key is .Down | .Char('j')
+    let first = input.session.handle(mut input.state, vimlet.Input.key(move key), document_view(doc, surface))
+    loop (step: vimlet.Step = move first) {
+        match move step {
+            .HostOperation(operation) => {
+                let result = acknowledge(doc, mut surface, mut input, operation, down)
+                continue(input.session.resume(mut input.state, move result, document_view(doc, surface)))
+            },
+            .AwaitingInput => return,
+            .Error(_) => { input.message = "Motion failed" },
+            .Replay(_) => { input.message = READ_ONLY },
+            .Consumed | .Unhandled => (),
+        }
+        break
+    }
+    input.pending = ""
+}
+
+priv fn acknowledge(
+    doc: Document,
+    mut surface: Surface,
+    mut input: Input,
+    operation: vimlet.HostOperation,
+    down: bool
+) -> vimlet.HostResult {
+    let outcome: vimlet.HostOutcome = if operation.kind is .Move { cursor, selection } {
+        let previous = surface.cursor.value
+        surface.cursor = cursor
+        surface.selection = selection
+        if doc.line_index(cursor.value) > last_line(doc) {
+            let resolver = vimlet.MotionResolver.from_view(document_view(doc, surface))
+            // Rope's empty row after the final LF is not navigable in red.
+            let last = last_line(doc)
+            let target = if down {
+                resolver.at_column(doc.line_offset(last), resolver.column(previous))
+            } else {
+                resolver.normal_cursor(content_end(doc, last))
+            }
+            place_cursor(mut surface, target)
+        }
+        .Applied { edits: [], changed: false }
+    } else {
+        input.message = READ_ONLY
+        .Rejected
+    }
+    vimlet.HostResult {
+        operation: operation.id, before: VERSION, after: VERSION,
+        cursor: surface.cursor, selection: surface.selection, outcome: move outcome
+    }
+}
+
+priv fn digits_only(keys: str) -> bool {
+    for c in keys.chars() {
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
