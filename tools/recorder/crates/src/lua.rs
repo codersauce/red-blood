@@ -310,7 +310,8 @@ fn environment(lua: &Lua) -> Table {
         Ok(table)
     });
     let to_json = lua.create_function(|lua, value: Value| {
-        decode(lua, value, &mut Vec::new()).map(|value| value.to_string()).map_err(mlua::Error::runtime)
+        decode(lua, value, &mut Vec::new()).map(|value| value.to_string())
+            .map_err(|message| mlua::Error::external(anyhow::anyhow!(message)))
     });
     let from_json = lua.create_function(|lua, text: String| {
         let value: Json = serde_json::from_str(&text).map_err(mlua::Error::external)?;
@@ -369,12 +370,6 @@ pub fn record_modules() {
         let (lua, spent) = limited_state();
         let environment = environment(&lua);
         let red: Table = environment.get("red").unwrap();
-        let encode = lua.create_function(|lua, value: Value| {
-            decode(lua, value, &mut Vec::new())
-                .map(|value| value.to_string())
-                .map_err(|message| mlua::Error::external(anyhow::anyhow!(message)))
-        });
-        red.get::<Table>("json").unwrap().set("encode", encode.unwrap()).unwrap();
         let sources = modules.iter().map(|(name, source)| (name.to_string(), source.to_string())).collect();
         install_require(&lua, &environment, &red, sources);
         let results = run(&lua, &spent, &environment, script, &[]);
