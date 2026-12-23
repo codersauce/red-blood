@@ -1,2 +1,134 @@
-/// Text search across the workspace
+// Workspace content search with byte-accurate line matching.
+// From crates/red-workspace-search/src/lib.rs. The caller owns the cancellation
+// source and supplies a scoped service in place of Rust's stored first-row closure.
+//
+// With std.sys.Host and std.tasks.PoolTasks provided:
+// let engine = red.search.WorkspaceSearch.from_env()
+// let cancel = std.tasks.CancelSource.new()
+// defer std.tasks.CancelSource.close(move cancel)
+// let query = red.search.Query { pattern: "scroll_offset", regex: false }
+// let result = engine.search(std.path.OsPath.from_str("."), query, cancel)?
 namespace red.search
+
+/// File selection for one query. All three switches are independent.
+@derive(Copy, Eq)
+pub struct Visibility {
+    /// Include hidden entries.
+    pub hidden: bool = false
+    /// Disable ignore rules. Nested .git and .bare entries are still excluded.
+    pub ignored: bool = false
+    /// Follow symbolic links, detecting loops on the current ancestor chain.
+    pub follow: bool = false
+}
+
+/// One search under the captured workspace root.
+pub struct Query {
+    /// Empty input returns an empty outcome without touching the root.
+    pub pattern: str
+    /// Interpret the pattern as a regular expression. Both modes use smart case.
+    pub regex: bool
+    /// The plugin supplies these switches as flat fields alongside pattern and regex.
+    pub visibility: Visibility = Visibility {}
+}
+
+/// A half-open interval. Its containing field specifies the units.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    /// Inclusive offset.
+    pub start: u64
+    /// Exclusive offset.
+    pub end: u64
+}
+
+/// One matching line, regardless of how many occurrences it contains.
+pub struct SearchMatch {
+    /// Lossless path relative to the root, retaining the spelling of followed links.
+    pub path: std.path.OsPath
+    /// Zero-based line number.
+    pub line: u64
+    /// Lossy UTF-8 display window with trailing carriage returns removed.
+    pub detail: str
+    /// Byte ranges in the complete line after any BOM decoding.
+    pub spans: Vec<Span>
+    /// Scalar ranges relative to the display window before trimming carriage returns.
+    pub detail_matches: Vec<Span>
+}
+
+/// Bounded results in arrival order. Cancellation preserves rows already collected.
+pub struct Outcome {
+    /// The preview, when published, is the first element.
+    pub matches: Vec<SearchMatch> = []
+    /// Another row or span existed beyond a limit.
+    pub truncated: bool = false
+    /// First traversal or read error. Other files can still contribute rows.
+    pub error: Option<str> = .None
+}
+
+/// A query that could not be compiled. File errors belong in the outcome.
+pub struct Refused {
+    /// Diagnostic for the picker.
+    pub message: str
+}
+
+/// Environment paths captured on the editor thread. Ignore files are read afresh.
+pub struct WorkspaceSearch {
+    priv home: str
+    priv xdg_config_home: str
+}
+
+/// Scoped preview receiver, callable from any search worker.
+pub shareable service FirstRow {
+    /// Called once under the collection lock, before insertion. Do not wait or re-enter.
+    fn publish(row: SearchMatch)
+}
+
+/// Capture HOME and XDG_CONFIG_HOME before forking. Env is not a shareable service.
+pub fn WorkspaceSearch.from_env() -> WorkspaceSearch needs { std.sys.Env } {
+    WorkspaceSearch {
+        home: todo.port("crates/red-workspace-search/src/lib.rs:33 walker"),
+        xdg_config_home: std.sys.Env.var("XDG_CONFIG_HOME") ?? "",
+    }
+}
+
+/// Search under the captured cwd. Call from one background worker per editor.
+pub fn WorkspaceSearch.search(
+    engine: WorkspaceSearch,
+    root: std.path.OsPath,
+    query: Query,
+    cancel: std.tasks.CancelSource
+) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    provide { FirstRow.Discard } {
+        todo.port<()>("crates/red-workspace-search/src/lib.rs:81 search")
+        engine.search_with_preview(root, query, cancel)?
+    }
+}
+
+/// Publish the first row immediately, then return the complete bounded result.
+/// All workers have joined before the borrowed source and preview layer go out of scope.
+pub fn WorkspaceSearch.search_with_preview(
+    engine: WorkspaceSearch,
+    root: std.path.OsPath,
+    query: Query,
+    cancel: std.tasks.CancelSource
+) -> Outcome needs { std.sys.Fs, std.tasks.Tasks, FirstRow } fails { Refused } {
+    let initial: Outcome = todo.port("crates/red-workspace-search/src/lib.rs:86 search_with_preview")
+    let matcher = compile_query(query)?
+    let run = SearchRun {
+        matcher,
+        cancel: cancel.share(),
+        full: Atomic.new(false),
+        outcome: Mutex.new(move initial),
+    }
+    walk_workspace(engine, root, query.visibility, run)
+    let SearchRun { cancel: signal, outcome, .. } = move run
+    std.tasks.CancelSource.close(move signal)
+    Mutex.into_inner(move outcome)
+}
+
+// search supplies this layer when nobody needs a preview.
+priv layer FirstRow.Discard: FirstRow {
+    fn publish(row: SearchMatch) {
+        todo.port("crates/red-workspace-search/src/lib.rs:82 search")
+    }
+}
+

@@ -1,0 +1,206 @@
+// Worker lifetime, concurrent writes, and live ignore rules.
+// From crates/red-workspace-search/tests/freshness.rs, with cancellation at the first row.
+namespace red.search
+
+// This is well beyond one read buffer. Both the writer and the reader are bounded.
+priv const PREFIX_LINES: u64 = 70_000
+priv const REWRITES: u64 = 24
+
+priv layer FirstRow.Record(rows: Mutex<Vec<SearchMatch>>): FirstRow {
+    fn publish(row: SearchMatch) {
+        rows.with { list => list.push(row.clone()) }
+    }
+}
+
+priv layer FirstRow.Cancel(signal: std.tasks.CancelSource): FirstRow {
+    fn publish(row: SearchMatch) { signal.cancel() }
+}
+
+// Force one truncation while the file is open, even on a single-worker pool.
+priv layer FirstRow.Rewrite(path: str, content: str): FirstRow needs { std.sys.Fs } {
+    fn publish(row: SearchMatch) {
+        assert row.line == 0
+        assert (try std.sys.write_text(path, content)).is_ok()
+    }
+}
+
+test "the first row is published once and survives the limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "preview")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for n in 0u64..8 {
+            std.sys.write_text(temp.join("$n")?, "match\n".repeat(100))?
+        }
+        let query = Query { pattern: "match", regex: true }
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let rows = Mutex.new<Vec<SearchMatch>>([])
+        let result = try search_recording_preview(temp.path(), query, cancel, rows)
+        let published = Mutex.into_inner(move rows)
+        let .Ok(outcome) = result else {
+            assert false
+            return
+        }
+        assert outcome.error.is_none()
+        assert outcome.truncated && outcome.matches.len() == 500
+        assert published.len() == 1
+        assert_same_row(published[0], outcome.matches[0])
+    }
+}
+
+test "cancelling before the search produces no rows or preview" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "cancel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text(temp.join("file")?, "needle")?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        cancel.cancel()
+        let rows = Mutex.new<Vec<SearchMatch>>([])
+        let result = try search_recording_preview(temp.path(), needle_query(), cancel, rows)
+        let published = Mutex.into_inner(move rows)
+        let .Ok(outcome) = result else {
+            assert false
+            return
+        }
+        assert published.is_empty()
+        assert outcome.matches.is_empty() && !outcome.truncated && outcome.error.is_none()
+    }
+}
+
+test "cancelling in the preview stops a single large file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "cancel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text(temp.join("large")?, "needle\n".repeat(PREFIX_LINES))?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let outcome = cancel_on_first(temp.path(), cancel)?
+        assert cancel.is_cancelled()
+        assert !outcome.truncated && outcome.error.is_none()
+        assert outcome.matches.len() == 1
+        assert outcome.matches[0].line == 0
+        assert outcome.matches[0].path.eq_bytes("large")
+    }
+}
+
+test "replacement and changed ignore rules take effect on the next search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "rules")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for n in 0u64..100 {
+            std.sys.write_text(temp.join("$n")?, if n < 10 { "needle" } else { "absent" })?
+        }
+        std.sys.write_text(temp.join(".rgignore")?, "hidden-by-rule\n")?
+        std.sys.write_text(temp.join("hidden-by-rule")?, "needle")?
+        let engine = isolated_engine()
+        let root = std.path.OsPath.from_str(temp.path())
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let query = needle_query()
+        let before = engine.search(root, query, cancel)?
+        assert !before.truncated && before.error.is_none()
+        assert before.matches.len() == 10
+        for n in 0u64..10 { assert has_path(before, "$n") }
+
+        std.sys.write_text(temp.join("replacement")?, "needle")?
+        std.sys.Fs.remove(temp.join("99")?)?
+        std.sys.Fs.rename(temp.join("replacement")?, temp.join("99")?)?
+        std.sys.write_text(temp.join("98")?, "needle")?
+        std.sys.Fs.remove(temp.join("0")?)?
+        std.sys.write_text(temp.join(".rgignore")?, "")?
+        let after = engine.search(root, query, cancel)?
+        assert !after.truncated && after.error.is_none()
+        assert after.matches.len() == 12
+        for n in 1u64..10 { assert has_path(after, "$n") }
+        assert has_path(after, "98") && has_path(after, "99")
+        assert has_path(after, "hidden-by-rule")
+    }
+}
+
+test "rewriting a large file during search keeps the worker usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new_in(std.path.resolve("red/search")?, "rewrite")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let content = "0123456789abcdef\n".repeat(PREFIX_LINES)
+        content.push("tail position\n")
+        let path = temp.join("changing")?
+        std.sys.write_text(path, "tail position\n$content")?
+        let engine = isolated_engine()
+        let root = std.path.OsPath.from_str(temp.path())
+        let query = Query { pattern: "tail position", regex: false }
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+
+        let during = provide { FirstRow.Rewrite(path, content) } {
+            engine.search_with_preview(root, query, cancel)?
+        }
+        assert during.error.is_none() && !during.matches.is_empty()
+        assert during.matches[0].line == 0
+        assert std.sys.Fs.read_text(path)? == content
+
+        // A racing read can observe any prefix. Check the final search after joining.
+        let _ = all { rewrite_file(path, content)?, repeated_search(engine, root, query, cancel)? }
+        let result = engine.search(root, query, cancel)?
+        assert result.error.is_none() && !result.truncated
+        assert result.matches.len() == 1
+        assert result.matches[0].line == PREFIX_LINES
+        assert result.matches[0].spans == [Span { start: 0, end: 13 }]
+    }
+}
+
+priv fn isolated_engine() -> WorkspaceSearch {
+    WorkspaceSearch { home: "", xdg_config_home: "" }
+}
+
+priv fn needle_query() -> Query {
+    Query { pattern: "needle", regex: true }
+}
+
+priv fn search_recording_preview(
+    folder: str,
+    query: Query,
+    cancel: std.tasks.CancelSource,
+    rows: Mutex<Vec<SearchMatch>>
+) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    provide { FirstRow.Record(rows) } {
+        isolated_engine().search_with_preview(std.path.OsPath.from_str(folder), query, cancel)?
+    }
+}
+
+priv fn cancel_on_first(
+    folder: str,
+    cancel: std.tasks.CancelSource
+) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    provide { FirstRow.Cancel(cancel) } {
+        isolated_engine().search_with_preview(std.path.OsPath.from_str(folder), needle_query(), cancel)?
+    }
+}
+
+priv fn assert_same_row(a: SearchMatch, b: SearchMatch) {
+    assert a.path.eq_bytes(b.path.view_of())
+    assert a.line == b.line
+    assert a.detail == b.detail
+    assert a.spans == b.spans
+    assert a.detail_matches == b.detail_matches
+}
+
+priv fn has_path(outcome: Outcome, path: str) -> bool {
+    for row in outcome.matches {
+        if row.path.eq_bytes(path) { return true }
+    }
+    false
+}
+
+priv fn rewrite_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for _ in 0..REWRITES { std.sys.write_text(path, content)? }
+}
+
+priv fn repeated_search(
+    engine: WorkspaceSearch,
+    root: std.path.OsPath,
+    query: Query,
+    cancel: std.tasks.CancelSource
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    for _ in 0..REWRITES { let _ = engine.search(root, query, cancel)? }
+}
