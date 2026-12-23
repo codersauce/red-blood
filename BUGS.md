@@ -123,6 +123,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/command.rs:135` | `e` finds the command `edit` as the initials of its one word, so a command that should need its full name doesn't. |
 | `src/editor.rs:16023` | `:p`, `:ps`, `:cd` and `:L` do nothing, and show no message. The command list takes them for the initials of `plugins`, `plugin-status`, `config-diagnostics` and `LspStatus`, but only the full names run. |
 | `src/editor.rs:16124` | `:wa!` ignores the `!`. |
+| `src/editor.rs:20957` | `MoveLineToViewportBottom` (`zb`) does nothing for a line that's on the screen. It only acts on a cursor below the window, which never happens. |
 | `src/editor.rs:29954` | Restoring a session limits the cursor's column by a line's number of code points, but the column counts characters. After a line with accents gets shorter, the cursor can end up past its end. |
 | Locks for shared files on macOS | Two programs that create the same lock at once can fail with "no such file". The port tries once more. |
 
