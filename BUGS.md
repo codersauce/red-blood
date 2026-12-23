@@ -36,7 +36,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
   ```
 
 - **Status:** confirmed by calling `load_user_toml`. The second case is read in the code.
-- **The port** reports the mistake and keeps the rest. Found by Astra in the job `config-actions`.
+- **The port** ends as well for now, because it does what Rust red does. Reporting the mistake instead needs your OK. Found by Astra in the job `config-actions`.
 
 ## red and vimlet
 
@@ -93,7 +93,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Where:** `known_schema_path` in `src/config.rs:2110`. It knows `picker.icons.style`, but not the table `picker.icons` itself.
 - **What happens:** as soon as red reads a config setting by setting, because of `[keys.normal]` for example, it reports the table as unknown and ignores it.
-- **Status:** suspected from the code.
+- **Status:** confirmed by a recording.
 - **The port** keeps it, since its answers have to match. Found by Ada in the job `signatures-config`.
 
 ### red 0.17.0: smaller mistakes confirmed by recordings or small tests
