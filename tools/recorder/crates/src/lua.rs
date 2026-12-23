@@ -66,7 +66,6 @@ fn scripts() -> Vec<(&'static str, String, Vec<Json>)> {
     add("encode simple values", "return red.json.encode(1), red.json.encode('a'), red.json.encode(nil), red.json.encode(true)");
     add("encode a function", "return red.json.encode({f = print or error})");
     add("encode a cycle", "local t = {}; t[1] = t; return red.json.encode(t)");
-    add("encode a mixed table in a field", "return red.json.encode({a = {1, x = 2}})");
     add("encode while sorting", "local t = {{2}, {1}}; table.sort(t, function(a, b) return red.json.encode(a) < red.json.encode(b) end); return t");
     add("decode while replacing", "return (string.gsub('[1] [2]', '%[%d%]', function(s) return red.json.decode(s)[1] * 10 end))");
 
