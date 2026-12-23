@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork, the pilot and phase 2 are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Phase 3 is under way: steps 3a and 3b, then I stop.
+**Status:** approved on 2026-12-23. The groundwork, the pilot and phase 2 are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Phase 3 is under way: steps 3a and 3b, then I stop. [STATUS.md](STATUS.md) says what's running and what comes next.
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
@@ -528,7 +528,7 @@ This is the biggest phase, because red can't start without its config, themes, s
 | Step | What it covers | Rust lines | Done when |
 |---|---|---|---|
 | 3a. Base | Files, text, windows, config, themes, basic dialogs, and what red knows about each language | 25,500 | Its translated tests pass. red's default config and yours load with the same values as in Rust red, and all 134 theme files give the same styles. Yours only gets tested on this Mac and never gets committed. |
-| 3b. Open and move | Startup, input, vimlet's motions, scrolling, wrapping, splits, search, marks, messages, status line | 19,900 | Every recording that only opens, moves and searches passes |
+| 3b. Open and move | Startup, input, vimlet's motions, scrolling, wrapping, splits, search, marks, messages, status line | 19,900 | Every recording that only opens, moves and searches passes: 339 of 1,118 |
 | 3c. Edit and save | Edits, registers, system clipboard, undo tree, repeat, saving, changes on disk | 5,500 | Every recording that uses only ported actions passes |
 | 3d. Survive a crash | Snapshots, saved workspaces, `--resume` and the new journal | 2,800, plus the journal | 200 random kills and traps. Each time, `--resume` brings back the text and the undo tree as they were after the last finished action. The three tests under "Crashes" pass too, except for the detached session, which comes in phase 9. |
 
