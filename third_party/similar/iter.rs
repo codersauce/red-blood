@@ -50,7 +50,7 @@ where
     }
 }
 
-impl<Old, New, T> Iterator for ChangesIter<'_, Old, New, T>
+impl<'lookup, Old, New, T> Iterator for ChangesIter<'lookup, Old, New, T>
 where
     Old: Index<usize, Output = T> + ?Sized,
     New: Index<usize, Output = T> + ?Sized,

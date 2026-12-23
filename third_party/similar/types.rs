@@ -489,7 +489,7 @@ mod text_additions {
         }
     }
 
-    impl<T: DiffableStr + ?Sized> fmt::Display for Change<&T> {
+    impl<'s, T: DiffableStr + ?Sized> fmt::Display for Change<&'s T> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(
                 f,

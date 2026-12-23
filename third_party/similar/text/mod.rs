@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod abstraction;
 #[cfg(feature = "inline")]
@@ -15,7 +15,6 @@ pub use self::inline::InlineChange;
 
 use self::utils::{upper_seq_ratio, QuickSeqRatio};
 use crate::algorithms::IdentifyDistinct;
-use crate::deadline_support::{duration_to_deadline, Instant};
 use crate::iter::{AllChangesIter, ChangesIter};
 use crate::udiff::UnifiedDiff;
 use crate::{capture_diff_deadline, get_diff_ratio, group_diff_ops, Algorithm, DiffOp};
@@ -27,10 +26,10 @@ enum Deadline {
 }
 
 impl Deadline {
-    fn into_instant(self) -> Option<Instant> {
+    fn into_instant(self) -> Instant {
         match self {
-            Deadline::Absolute(instant) => Some(instant),
-            Deadline::Relative(duration) => duration_to_deadline(duration),
+            Deadline::Absolute(instant) => instant,
+            Deadline::Relative(duration) => Instant::now() + duration,
         }
     }
 }
@@ -319,7 +318,7 @@ impl TextDiffConfig {
         new: Cow<'bufs, [&'new T]>,
         newline_terminated: bool,
     ) -> TextDiff<'old, 'new, 'bufs, T> {
-        let deadline = self.deadline.and_then(|x| x.into_instant());
+        let deadline = self.deadline.map(|x| x.into_instant());
         let ops = if old.len() > 100 || new.len() > 100 {
             let ih = IdentifyDistinct::<u32>::new(&old[..], 0..old.len(), &new[..], 0..new.len());
             capture_diff_deadline(
@@ -544,13 +543,11 @@ impl<'old, 'new, 'bufs, T: DiffableStr + ?Sized + 'old + 'new> TextDiff<'old, 'n
     pub fn iter_inline_changes<'slf>(
         &'slf self,
         op: &DiffOp,
-    ) -> impl Iterator<Item = InlineChange<'slf, T>> + 'slf
+    ) -> impl Iterator<Item = InlineChange<'slf, T>> + '_
     where
         'slf: 'old + 'new,
     {
-        use crate::deadline_support::duration_to_deadline;
-
-        inline::iter_inline_changes(self, op, duration_to_deadline(Duration::from_millis(500)))
+        inline::iter_inline_changes(self, op, Some(Instant::now() + Duration::from_millis(500)))
     }
 
     /// Iterates over the changes the op expands to with inline emphasis with a deadline.
@@ -561,7 +558,7 @@ impl<'old, 'new, 'bufs, T: DiffableStr + ?Sized + 'old + 'new> TextDiff<'old, 'n
         &'slf self,
         op: &DiffOp,
         deadline: Option<Instant>,
-    ) -> impl Iterator<Item = InlineChange<'slf, T>> + 'slf
+    ) -> impl Iterator<Item = InlineChange<'slf, T>> + '_
     where
         'slf: 'old + 'new,
     {
