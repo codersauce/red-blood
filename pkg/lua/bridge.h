@@ -24,13 +24,12 @@
 // unpublished roots and free scratch on failure. Error formatting can itself
 // fail: return a fixed memory status without allocating in that case.
 
-// red/src/plugin/lua/mod.rs, value.rs and source.rs use these limits even
+// red/src/plugin/lua/mod.rs and value.rs use these limits even
 // when the caller selects a different VM heap or instruction budget.
 enum {
     RED_HOOK_INTERVAL = 500,
     RED_PAYLOAD_LIMIT = 64 * 1024 * 1024,
-    RED_TABLE_DEPTH = 64,
-    RED_IMPORT_DEPTH = 32
+    RED_TABLE_DEPTH = 64
 };
 
 enum red_lua_status {
@@ -82,7 +81,7 @@ enum red_lua_operation {
     RED_TO_LUA,            // 0, data -> value
     RED_FROM_LUA,          // 0, value -> data
     RED_INSTALL_DATA,      // red, runtime-errors flag -> empty
-    RED_INSTALL_REQUIRE    // environment, red root + resolver ID -> gate root
+    RED_ENVIRONMENT        // 0 -> sandbox root
 };
 
 // Caller owns the resulting state until close. Zero means creation failed
@@ -118,7 +117,6 @@ enum red_lua_json_operation {
 enum red_lua_response {
     RED_JSON_TEXT,      // raw UTF-8
     RED_JSON_DATA,      // one tagged data value
-    RED_MODULE,         // path text + source text
     RED_EXTERNAL_ERROR, // raw error text
     RED_RUNTIME_ERROR   // raw error text
 };
@@ -136,17 +134,5 @@ int32_t red_lua_respond(uint64_t sink, uint32_t kind,
 // separately so even a failed push frees the reply. red.array stays in C.
 int32_t red_lua_json(uint64_t sink, uint32_t operation,
                      const uint8_t *input, size_t length);
-
-// Optional host export. C supplies a weak definition returning RED_INVALID.
-// The host roots its strong export with a direct Blood call (sink zero is a
-// link probe), owns the resolver and lends no host storage to Lua. Borrow name
-// only until return and return lua.source_reply's status. No reply is an error.
-// Check cache before gate. Track up to 32 active names, rejecting cycles.
-// After the export returns, load text as @path in the same environment and
-// call under pcall without yielding or resetting the budget. Nested imports
-// get fresh sinks. Cache the first return value (false is valid), reject a
-// nil first result and always unwind the loading set, including on OOM.
-int32_t red_lua_source(uint64_t sink, uint64_t resolver,
-                       const uint8_t *name, size_t length);
 
 #endif
