@@ -70,8 +70,24 @@ priv fn file_view(
     text: view FileText,
     geometry: view FileGeometry
 ) -> vimlet.DocumentView<FileText, FileGeometry> from { text, geometry } {
-    todo.port<()>("src/editor/file_vim.rs:75 file_view")
-    file_view(documents, screen, mode, selection, text, geometry)
+    let cursor = file_cursor_byte(documents, screen)
+    let document = vimlet.DocumentView.with_geometry(text, file_version(documents), cursor, geometry)
+    if !is_visual(mode) { return document }
+    let .Some(point) = selection.selection_start else { return document }
+    let position = text_position_for_point(documents, point)
+    let anchor = vimlet.ByteOffset { value: current_buffer(documents).position_to_byte_idx(position) }
+    let shape: vimlet.Shape = match mode {
+        .VisualLine => .Line,
+        .VisualBlock => {
+            let resolver = vimlet.MotionResolver.from_view(document)
+            let start = resolver.column(anchor.value)
+            let end = resolver.column(cursor.value)
+            .Block(std.num.max(start, end) - std.num.min(start, end) + 1)
+        },
+        _ => .Character,
+    }
+    document.selection = .Some(vimlet.Selection { anchor, cursor, shape })
+    document
 }
 
 /// Inside execute_action_inner_body, return Some(Return(false)) for a handled
@@ -82,8 +98,15 @@ priv fn execute_file_or_native_action(
     services: Services,
     mut step: ActionStep
 ) -> Option<ActionOutcome> needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_vim.rs:210 execute_file_or_native_action")
-    execute_file_or_native_action(mut editor, action, services, mut step)?
+    if action is .Edits(.VimletInput(input)) {
+        set_legacy_message(mut editor.notifications, .None, services.now.monotonic)
+        drive_file_vim(mut editor, input.clone(), .None, services, mut step)?
+        return .Some(.Return(false))
+    }
+    if file_inserting(editor.input.file_vim) && continue_file_vim(mut editor, action, services, mut step)? {
+        return .Some(.Return(false))
+    }
+    .None
 }
 
 priv fn run_file_vim_command(
@@ -93,8 +116,9 @@ priv fn run_file_vim_command(
     services: Services,
     mut step: ActionStep
 ) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_vim.rs:137 run_file_vim_command")
-    run_file_vim_command(mut editor, key, move command, services, mut step)?
+    let input = vimlet.Input.key(.Char(key))
+    input.binding = .Command(command)
+    drive_file_vim(mut editor, move input, .None, services, mut step)?
 }
 
 /// Insert navigation only continues for the same document version. Otherwise leave Vimlet mode.
@@ -104,8 +128,15 @@ priv fn continue_file_vim(
     services: Services,
     mut step: ActionStep
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_vim.rs:171 continue_file_vim")
-    continue_file_vim(mut editor, action, services, mut step)?
+    if is_insert(editor.input.mode) && editor.input.file_vim.document == .Some(file_version(editor.documents)) {
+        if file_insert_key(action) is .Some(key) {
+            let input = vimlet.Input.key(move key)
+            drive_file_vim(mut editor, move input, .Some(action), services, mut step)?
+            return true
+        }
+    }
+    editor.input.file_vim.session.lifecycle(mut editor.input.file_vim.state, .LeaveMode)
+    false
 }
 
 /// Take FileVim out of Input before calling handle. Restore it on every exit,
@@ -117,8 +148,36 @@ priv fn drive_file_vim(
     services: Services,
     mut step: ActionStep
 ) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_vim.rs:238 drive_file_vim")
-    drive_file_vim(mut editor, move input, native, services, mut step)?
+    if current_buffer(editor.documents).directory.is_some() {
+        set_legacy_message(mut editor.notifications, .Some("Directory buffers are read-only"), services.now.monotonic)
+        return
+    }
+    if input.binding is .Command(command) && command.action is .Paste(_) {
+        todo.port<()>("src/editor/file_vim.rs:257 refresh paste register (3c)")
+    }
+
+    // Recursive native hooks see an empty session while this one owns the request.
+    let vim = std.mem.take(mut editor.input.file_vim)
+    defer { editor.input.file_vim = move vim }
+    errdefer vim.session.lifecycle(mut vim.state, .LeaveMode)
+
+    let pending = vim.state.has_pending_input()
+    let literal = vim.state.pending_character_motion().is_some()
+    let escape = input.key is .Escape
+    let key: Option<std.text.Char> = if input.key is .Char(c) { .Some(c) } else { .None }
+    input.origin = .Injected
+    let next = {
+        let indent = file_indent(editor.documents, editor.settings, mut editor.syntax)
+        let geometry = FileGeometry { tabs: indent.tab_width }
+        let text = FileText { rope: current_buffer(editor.documents).contents_snapshot() }
+        let document = file_view(editor.documents, editor.screen, editor.input.mode, editor.selection, text, geometry)
+        vim.session.handle(mut vim.state, move input, document)
+    }
+    if pending {
+        update_file_prefix(mut editor.input, mut editor.notifications, services.now, next, key, escape, literal)
+    }
+
+    finish_file_steps(mut editor, mut vim, move next, native, services, mut step)?
 }
 
 /// Drain HostOperation iteratively. Suspend interactive search in vim.search.
@@ -133,6 +192,129 @@ priv fn finish_file_steps(
     services: Services,
     mut step: ActionStep
 ) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_vim.rs:322 finish_file_steps")
-    finish_file_steps(mut editor, mut vim, move next, native, services, mut step)?
+    loop (current: vimlet.Step = move next) {
+        match move current {
+            .HostOperation(op) => {
+                if op.kind is .Resolve { request: .Search { backward, repeat: false }, .. }
+                    && op.is_current(file_version(editor.documents)) {
+                    let direction: red.config.SearchDirection = if backward { .Backward } else { .Forward }
+                    begin_search(editor.documents, editor.screen, mut editor.search, mut editor.input,
+                        mut editor.notifications, direction, services.now.monotonic)
+                    vim.search = .Some(move op)
+                    step.damage = .Everything
+                    return
+                }
+                let outcome = resolve_file_operation(mut editor, vim, op, native, services, mut step)?
+                let accepted = !(outcome is .Rejected)
+                let resumed = resume_file_operation(editor.documents, editor.settings, mut editor.syntax,
+                    editor.screen, editor.input.mode, editor.selection, mut vim, op, move outcome)
+                if !accepted { vim.session.lifecycle(mut vim.state, .LeaveMode) }
+                if accepted && vim.register_revision != vim.session.registers().unnamed_revision() {
+                    todo.port<()>("src/editor/file_vim.rs:396 synchronize Red registers (3c)")
+                }
+                continue(move resumed)
+            },
+            done => {
+                vim.document = .Some(file_version(editor.documents))
+                if done is .Error(error) { fail Error { message: "file Vim input: $error" } }
+                if done is .Unhandled && native is .Some(action) {
+                    let _ = editor.execute(action, services)?
+                }
+                return
+            },
+        }
+    }
+}
+
+priv fn file_insert_key(action: red.config.Action) -> Option<vimlet.Key> {
+    match action {
+        .Edits(.InsertCharAtCursorPos(c)) => .Some(.Char(c)),
+        .Edits(.InsertPastedText(text)) | .Edits(.InsertString(text)) => .Some(.Text(text.clone())),
+        .Edits(.InsertNewLine) => .Some(.Enter),
+        .Edits(.InsertTab) => .Some(.Tab),
+        .Edits(.DeletePreviousChar) => .Some(.Backspace),
+        .Motions(.MoveLeft) => .Some(.Left),
+        .Motions(.MoveRight) => .Some(.Right),
+        .Motions(.MoveUp) => .Some(.Up),
+        .Motions(.MoveDown) => .Some(.Down),
+        .Motions(.MoveToLineStart) => .Some(.Home),
+        .Motions(.MoveToLineEnd) => .Some(.End),
+        .App(.EnterMode(.Normal)) => .Some(.Escape),
+        _ => .None,
+    }
+}
+
+priv fn update_file_prefix(
+    mut input: Input,
+    mut notifications: Notifications,
+    now: red.config.NotificationTime,
+    next: vimlet.Step,
+    key: Option<std.text.Char>,
+    escape: bool,
+    literal: bool
+) {
+    if next is .AwaitingInput {
+        if key is .Some(c) {
+            let waiting = input.waiting_command.take() ?? ""
+            waiting.push_char(c)
+            input.waiting_command = .Some(move waiting)
+        }
+        return
+    }
+    input.waiting_command = .None
+    if next is .Consumed && !escape {
+        if literal {
+            set_routine_warning(mut notifications, .Some("character not found"), now.monotonic)
+        } else {
+            set_legacy_message(mut notifications, .Some("invalid operator motion"), now.monotonic)
+        }
+    }
+}
+
+priv fn file_indent(
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax
+) -> BreakIndentOptions needs { red.filetype.Callback } {
+    break_indent_options_for_buffer_index(documents, settings, mut syntax, active_index(documents))
+}
+
+priv fn resolve_file_operation(
+    mut editor: Editor,
+    vim: FileVim,
+    op: vimlet.HostOperation,
+    native: Option<view red.config.Action>,
+    services: Services,
+    mut step: ActionStep
+) -> vimlet.HostOutcome needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    if op.kind is .Resolve { request: .Search { backward, .. }, count } {
+        if !op.is_current(file_version(editor.documents)) { return .Rejected }
+        let .Some(pattern) = vim.last_search else { return .Rejected }
+        let direction: red.config.SearchDirection = if backward { .Backward } else { .Forward }
+        return file_search_target(editor.documents, editor.settings, editor.screen,
+            mut editor.notifications, services.now, pattern, direction, count)
+    }
+    apply_file_operation(mut editor, op, vim.state.pending_edit_command(), native, services, mut step)?
+}
+
+priv fn resume_file_operation(
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax,
+    screen: Screen,
+    mode: red.editing.Mode,
+    selection: Selection,
+    mut vim: FileVim,
+    op: vimlet.HostOperation,
+    move outcome: vimlet.HostOutcome
+) -> vimlet.Step needs { red.filetype.Callback } {
+    let indent = file_indent(documents, settings, mut syntax)
+    let geometry = FileGeometry { tabs: indent.tab_width }
+    let text = FileText { rope: current_buffer(documents).contents_snapshot() }
+    let document = file_view(documents, screen, mode, selection, text, geometry)
+    let result = vimlet.HostResult {
+        operation: op.id, before: op.expected, after: document.version,
+        cursor: document.cursor, selection: document.selection, outcome: move outcome
+    }
+    vim.session.resume(mut vim.state, move result, document)
 }
