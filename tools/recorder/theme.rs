@@ -84,6 +84,11 @@ fn colors() -> Vec<Value> {
     answers
 }
 
+/// A theme for other recorders.
+pub fn bundled_theme(name: &str) -> anyhow::Result<Theme> {
+    super::load(name, Path::new("/nonexistent"))
+}
+
 fn bundled() -> anyhow::Result<Vec<Value>> {
     let nowhere = Path::new("/nonexistent");
     crate::assets::bundled_theme_files().iter().map(|(name, _)| Ok(answers(name, &super::load(name, nowhere)?))).collect()

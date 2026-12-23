@@ -3,6 +3,7 @@
 mod config;
 mod editing;
 mod text;
+mod ui;
 
 use std::path::Path;
 
@@ -21,6 +22,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     crate::theme::recorder::run(&root.join("red/theme/fixtures"))?;
     text::run(&root.join("red/text/fixtures"))?;
     editing::run(&root.join("red/editing/fixtures"))?;
+    ui::run(&root.join("red/ui/fixtures"))?;
     config::run(&root.join("red/config/fixtures"))
 }
 
