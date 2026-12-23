@@ -1,0 +1,304 @@
+// Replay src/window.rs layouts, drags and session restores from red_parts/editing.rs.
+namespace red.editing.window
+
+// The recorder runs forty commands, using the step number as the split's buffer index.
+priv const WINDOW_STEPS: u64 = 40
+priv const RECORDED_DIRECTIONS: [Direction; 4] = [.Up, .Down, .Left, .Right]
+
+test "windows agree with every Rust recording" {
+    provide { std.sys.Host } {
+        let ids = WindowIds.new()
+        let logger = red.system.logger.Logger.disabled()
+        defer logger.close()
+        let buffers = saved_buffers(WINDOW_STEPS)
+        let lines = fixture_lines("windows", 60)?
+        let compared: u64 = 0
+        let commands: u64 = 0
+        for i in 0..lines.len() {
+            let row = std.json.Value.parse(lines[i])?
+            let label = "windows line ${i + 1}"
+            let size = row.get_view("size").get()?
+            let dimensions = (number_at(size, 0)?, number_at(size, 1)?)
+            let manager = WindowManager.new(ids, test_buffer_id(0), dimensions)
+            let seen: Vec<WindowId> = []
+            let steps = row.get_view("steps").get()?
+            assert_recorded("$label steps", steps.len(), WINDOW_STEPS)
+            for index in 0..steps.len() {
+                let step = steps.at_view(index).get()?
+                let name = recorded_text(step, "do")?
+                let path = "$label step $index ($name)"
+                let actual = window_step(mut manager, ids, logger, buffers, mut seen, step, path)?
+                compared += check_recording(path, step, move actual)?
+                commands += 1
+            }
+            let snapshot = manager.snapshot(buffers).get()?
+            compared += check_restored(label, row, ids, snapshot)?
+        }
+        assert commands == 2400
+        // All step fields plus the final layout and missing-buffer refusal.
+        assert compared == 224_047 + 3178 + 60
+    }
+}
+
+priv fn window_step(
+    mut manager: WindowManager,
+    ids: WindowIds,
+    logger: red.system.logger.Logger,
+    buffers: Map<red.text.buffer.BufferId, u64>,
+    mut seen: Vec<WindowId>,
+    step: std.json.Value,
+    path: str
+) -> std.json.Writer needs { std.sys.Fs, std.sys.Clock, std.r#test.Asserts } fails { NotFound, std.json.Bad } {
+    let name = recorded_text(step, "do")?
+    let input = step.get_view("with").get()?
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("do", name)
+    out.field_raw("with", input.encode())?
+    out.key("answer")
+    run_window_command(mut out, mut manager, ids, logger, name, input)?
+
+    let saved = std.json.Value.parse(recorded_text(step, "saved")?)?
+    assert_recorded("$path.active", manager.active_window_id(), recorded_number(step, "active")?)
+    std.r#test.assert_msg(manager.active_window().is_some(), "$path.active window missing")
+    set_active_state(mut manager, saved)?
+    out.field_u64("active", manager.active_window_id())
+    out.field_bool("dividers", manager.presents_dividers())
+    write_windows(mut out, manager, mut seen)
+    write_directions(mut out, manager)
+    let points = step.get_view("points").get()?
+    assert_recorded("$path.points length", points.len(), 8)
+    write_points(mut out, manager, points)?
+
+    // Compare the exact session string, including key order, omitted fields and f32 spelling.
+    if manager.snapshot(buffers) is .Some(snapshot) {
+        out.field_str("saved", std.json.encode(snapshot))
+    } else { out.field_null("saved") }
+    out.end_object()
+    out
+}
+
+priv fn run_window_command(
+    mut out: std.json.Writer,
+    mut manager: WindowManager,
+    ids: WindowIds,
+    logger: red.system.logger.Logger,
+    name: str,
+    input: std.json.Value
+) needs { std.sys.Fs, std.sys.Clock } fails { NotFound, std.json.Bad } {
+    match name {
+        "split_horizontal" => {
+            let buffer = test_buffer_id(input.as_u64().get()?)
+            out.bool(manager.split_horizontal(ids, buffer, logger).is_some())
+        },
+        "split_vertical" => {
+            let buffer = test_buffer_id(input.as_u64().get()?)
+            out.bool(manager.split_vertical(ids, buffer, logger).is_some())
+        },
+        "close_window" => out.bool(manager.close_window(logger).is_some()),
+        "move_window_to_edge" => {
+            let direction = std.json.decode<Direction>(input.encode())?
+            out.bool(manager.move_window_to_edge(direction).is_some())
+        },
+        "resize_window" | "resize_window_by_cells" => {
+            let direction = std.json.decode<Direction>(input.at_view(0).get()?.encode())?
+            let amount = number_at(input, 1)?
+            if name == "resize_window" {
+                out.bool(resize_window(mut manager, direction, amount, logger).is_some())
+            } else { out.bool(manager.resize_window_by_cells(direction, amount)) }
+        },
+        "balance_windows" => out.bool(manager.balance_windows().is_some()),
+        "maximize_window" => out.bool(manager.maximize_window().is_some()),
+        "only_window" => out.bool(manager.only_window().is_some()),
+        "drag_divider" => drag_divider(mut out, mut manager, input)?,
+        "set_active" | "set_presentation" | "resize_with_origin" => {
+            set_window_layout(mut manager, name, input)?
+            out.null()
+        },
+        _ => fail NotFound {},
+    }
+}
+
+priv fn set_window_layout(
+    mut manager: WindowManager,
+    name: str,
+    input: std.json.Value
+) fails { NotFound } {
+    match name {
+        "set_active" => manager.set_active(input.as_u64().get()?),
+        "set_presentation" => {
+            if input is .Str("hidden") { manager.set_presentation(.Hidden) }
+            else if input is .Str("all") { manager.set_presentation(.All) }
+            else {
+                let id = manager.window_at_index(input.as_u64().get()?).get()?.id
+                manager.set_presentation(.Zoomed(id))
+            }
+        },
+        "resize_with_origin" => {
+            let origin = Point.new(number_at(input, 0)?, number_at(input, 1)?)
+            manager.resize_with_origin(origin, (number_at(input, 2)?, number_at(input, 3)?))
+        },
+        _ => fail NotFound {},
+    }
+}
+
+priv fn drag_divider(
+    mut out: std.json.Writer,
+    mut manager: WindowManager,
+    input: std.json.Value
+) fails { NotFound } {
+    let start = Point.new(number_at(input, 0)?, number_at(input, 1)?)
+    let end = Point.new(number_at(input, 2)?, number_at(input, 3)?)
+    let .Some(divider) = manager.divider_at_position(start.x, start.y) else {
+        out.null()
+        return
+    }
+    let delta = divider.coordinate_delta(start, end)
+    out.begin_array()
+    out.bool(divider.is_vertical())
+    out.i64(delta)
+    if manager.divider_span(divider) is .Some(span) {
+        let moved = span.moved_by(delta)
+        write_pair(mut out, (moved.x, moved.y))
+    } else { out.null() }
+    out.bool(manager.resize_divider(divider, end.x, end.y))
+    out.end_array()
+}
+
+// The recorder assigns only these four fields after each command. The stored
+// index still selects the active window after an invalid set_active cleared its flag.
+priv fn set_active_state(mut manager: WindowManager, saved: std.json.Value) fails { NotFound } {
+    let index = recorded_number(saved, "active_window_id")?
+    let root = saved.get_view("root").get()?
+    let state = saved_leaf(root, mut index).get()?
+    let vtop = recorded_number(state, "vtop")?
+    let cx = recorded_number(state, "cx")?
+    let wrap = state.get_view("wrap").get()?.as_bool().get()?
+    let scroll_lines: Option<u16> = if state.get_view("scroll_lines") is .Some(value) {
+        .Some(value.as_u64().get()?.to_u16())
+    } else { .None }
+    manager.active_window_mut { window =>
+        window.vtop = vtop
+        window.cx = cx
+        window.wrap = wrap
+        window.scroll_lines = scroll_lines
+    }.get()?
+}
+
+// Read the inputs from serde's tree independently of the snapshot codec under test.
+priv fn saved_leaf(
+    node: std.json.Value,
+    mut index: u64
+) -> Option<view std.json.Value> from { node } {
+    let kind = node.get_view("kind")?.as_str_view()?
+    if kind == "window" {
+        if index == 0 { return .Some(node) }
+        index -= 1
+        return .None
+    }
+    let (first, second) = match kind {
+        "vertical" => ("left", "right"),
+        "horizontal" => ("top", "bottom"),
+        _ => return .None,
+    }
+    if saved_leaf(node.get_view(first)?, mut index) is .Some(leaf) { return .Some(leaf) }
+    saved_leaf(node.get_view(second)?, mut index)
+}
+
+priv fn write_windows(
+    mut out: std.json.Writer,
+    manager: WindowManager,
+    mut seen: Vec<WindowId>
+) {
+    out.key("windows")
+    out.begin_array()
+    for window in manager.windows() {
+        // Process-wide IDs are compared by their first appearance in this recording.
+        let first = if (seen.find_index { id => id == window.id }) is .Some(index) {
+            index
+        } else {
+            seen.push(window.id)
+            seen.len() - 1
+        }
+        out.begin_array()
+        out.u64(first)
+        out.u64(window.buffer_id.as_u64())
+        write_pair(mut out, (window.position.x, window.position.y))
+        write_pair(mut out, window.size)
+        out.bool(window.active)
+        out.bool(manager.is_presented(window.id))
+        out.end_array()
+    }
+    out.end_array()
+}
+
+priv fn write_directions(mut out: std.json.Writer, manager: WindowManager) {
+    out.field_array("towards") { directions =>
+        for direction in RECORDED_DIRECTIONS {
+            directions.begin_array()
+            directions.value(manager.find_window_in_direction(direction))
+            directions.value(manager.find_window_across_edge(direction))
+            directions.end_array()
+        }
+    }
+}
+
+priv fn write_points(
+    mut out: std.json.Writer,
+    manager: WindowManager,
+    points: std.json.Value
+) fails { NotFound } {
+    out.key("points")
+    out.begin_array()
+    for i in 0..points.len() {
+        let point = points.at_view(i).get()?
+        let x = number_at(point, 0)?
+        let y = number_at(point, 1)?
+        out.begin_array()
+        out.u64(x)
+        out.u64(y)
+        if manager.window_at_position(x, y) is .Some(hit) { out.u64(hit.0) }
+        else { out.null() }
+        if manager.divider_at_position(x, y) is .Some(divider) &&
+            manager.divider_span(divider) is .Some(span) {
+            out.begin_array()
+            out.bool(divider.is_vertical())
+            out.bool(span.contains(x, y))
+            out.bool(span.contains(x + 1, y))
+            out.end_array()
+        } else { out.null() }
+        out.end_array()
+    }
+    out.end_array()
+}
+
+priv fn check_restored(
+    label: str,
+    row: std.json.Value,
+    ids: WindowIds,
+    snapshot: WindowManagerSnapshot
+) -> u64 needs { std.r#test.Asserts } fails { NotFound, std.json.Bad } {
+    let buffers: Map<u64, red.text.buffer.BufferId> = Map.new()
+    for index in 0..WINDOW_STEPS { buffers.insert(index, test_buffer_id(100 - index)) }
+    let restored = WindowManager.from_snapshot(ids, snapshot, (77, 33), buffers)
+    let refused = WindowManager.from_snapshot(ids, snapshot, (77, 33), Map.new()).is_none()
+    let expected = row.get_view("refused").get()?.as_bool().get()?
+    assert_recorded("$label.refused", refused, expected)
+
+    let out = std.json.Writer.new()
+    if restored is .Some(manager) {
+        out.begin_array()
+        for window in manager.windows() {
+            out.begin_array()
+            out.u64(window.buffer_id.as_u64())
+            write_pair(mut out, (window.position.x, window.position.y))
+            write_pair(mut out, window.size)
+            out.bool(window.active)
+            out.u64(window.vtop)
+            out.end_array()
+        }
+        out.end_array()
+    } else { out.null() }
+    let layout = row.get_view("restored").get()?
+    1 + check_recording("$label.restored", layout, move out)?
+}
