@@ -13,3 +13,5 @@
 Positions are bytes. A table's columns are `-`, `l`, `c` or `r`. `null` stands for something missing.
 
 Most texts from the library's tests are examples from the [CommonMark](https://spec.commonmark.org/0.31.2/) and [GitHub Flavored Markdown](https://github.github.com/gfm/) specifications, by John MacFarlane and GitHub, under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+`scanners.jsonl` has the answers of the small scanners in `scanners.rs` and `linklabel.rs` to 2,568 short texts, most of them random. `tools/recorder/cmark/scanners.rs` says what each field is. `tables.json` has everything that the scanners look up: the 2,125 entities, the ranges of punctuation, and how `unicase` folds each letter that it changes.

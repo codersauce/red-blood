@@ -93,15 +93,15 @@ are no definitions. Definitions remain available after link emission.
 | `scan_start`, `scan_bytes` | scanners.rs 99–513 | Partial tabs, rollback, list indentation, task whitespace, alerts, CR/LF/CRLF/EOF, byte classes |
 | `scan_blocks` | scanners.rs 514–751, 799–845 | Fence closing rules, thematic-break failure offset, heading limits, empty columns, alignments, list overflow |
 | `scan_entities`, `scan_tables` | scanners.rs 846–934, 1159–1206, entities.rs 25–end, puncttable.rs 25–end | Every generated entry, scalar boundaries, multi-scalar entities, numeric limits, invalid scalars, CR removal, escaped table pipes |
-| `scan_links`, `scan_labels` | scanners.rs 952–1007, 1340–1439, linklabel.rs 34–154, parse.rs 47 | Raw destinations, nesting, scheme and domain limits, escaped brackets and pipes, whitespace, blank lines, label length and case folding |
+| `scan_links`, `scan_labels`, `fold` | scanners.rs 952–1007, 1340–1439, linklabel.rs 34–154, parse.rs 47 | Raw destinations, nesting, scheme and domain limits, escaped brackets and pipes, whitespace, blank lines, label length and case folding |
 | `scan_html` | scanners.rs 34–98, 1009–1158, 1208–1339, 1440–1522 and parse.rs 2175–2180 | Block types 6/7, attributes, newline rejection or prefix removal, failed and repeated terminator searches |
-| `scanners_tests` | scanners.rs 1524–end, linklabel.rs 156–end, puncttable.rs 1516–end | Independent of both parser passes |
+| `scan_lines_tests`, `scan_words_tests`, `scan_links_tests` | scanners.rs 1524–end, linklabel.rs 156–end, puncttable.rs 1516–end | Independent of both parser passes. `fixtures/scanners.jsonl` and `tables.json` have Rust's answers. |
 
 The scanner job writes `make-tables`, following `pkg/unicode/make-text-tables`.
 Read the vendored entity and punctuation arrays and generate data files of
 under 500 lines. Preserve all 2,125 names, Unicode expansions, mask offsets
 and the upper cutoff. Match UniCase 2.9.0 for labels, including multi-scalar
-folds. The pulldown sources name UniCase but do not contain its folding table.
+folds. Its folding is in `third_party/unicase/map.rs`.
 Single-character lowercase is insufficient.
 
 `LineStart.default()` starts at zero. Pass the same byte suffix on every

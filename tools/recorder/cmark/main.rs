@@ -20,6 +20,8 @@ mod tree;
 #[path = "../../../third_party/pulldown-cmark/utils.rs"]
 mod utils;
 mod record;
+#[path = "scanners.rs"]
+mod small;
 mod speed;
 
 include!(concat!(env!("OUT_DIR"), "/root.rs"));
@@ -27,7 +29,9 @@ include!(concat!(env!("OUT_DIR"), "/root.rs"));
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("record") => record::record(),
+        Some("scanners") => small::record(),
+        Some("tables") => small::tables(),
         Some("speed") => speed::show(),
-        other => panic!("record or speed, not {other:?}"),
+        other => panic!("record, scanners, tables or speed, not {other:?}"),
     }
 }
