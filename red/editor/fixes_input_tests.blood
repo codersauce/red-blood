@@ -1,0 +1,198 @@
+// Input and command regressions from src/editor.rs and src/editor/edit_batch.rs.
+namespace red.editor
+
+priv bundle InputTestHost = {
+    std.sys.MemFs, std.sys.Env.Test, red.assets.Data, red.filetype.Callback.Disabled
+}
+
+// Rust's UI recorder waits 360 ms for the prompt to arm.
+priv const INPUT_PROMPT_ARMED_NS: u64 = 360_000_000
+
+priv fn input_services() -> Services needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/user")
+    Services {
+        buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
+        now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+}
+
+priv fn input_editor(
+    services: Services
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "value\n")
+    Editor.test_with_size(
+        services, 80, 20, move red.config.Config.default(), move red.theme.Theme.default(), [move buffer]
+    )?
+}
+
+priv fn input_key(code: tty.KeyCode) -> tty.Event {
+    .Key(tty.KeyEvent.new(code, tty.KeyModifiers.NONE))
+}
+
+test "editor buffer and command errors share Rust Debug escaping" {
+    // src/editor.rs:8721,16060. Rust Debug values from red/text/fixtures/layouts.jsonl:101.
+    assert quoted_buffer_name("éá") == "\"éa\\u{301}\""
+    assert ex_debug_string("éá") == "\"éa\\u{301}\""
+    assert quoted_buffer_name("👨‍👩‍👧") == "\"👨\\u{200d}👩\\u{200d}👧\""
+    assert ex_debug_string("👨‍👩‍👧") == "\"👨\\u{200d}👩\\u{200d}👧\""
+}
+
+test "editor replay checkpoint observes cancellation already retained by its caller" {
+    // src/editor/edit_batch.rs:275,302. The checkpoint itself does not poll yet.
+    let slice = ReplaySlice { started: 0 }
+    let pending = std.VecDeque.new<tty.Event>()
+    let event = tty.Event.Key(tty.KeyEvent.new(.Char(std.text.Char('c')), tty.KeyModifiers.CONTROL))
+    assert retain_replay_input(mut slice, mut pending, move event)
+    assert replay_checkpoint(mut slice, 0) == .Cancelled
+    assert slice.steps == 0
+    assert pending.is_empty()
+}
+
+test "editor unreadable files publish the read error on the same action" {
+    // src/buffer.rs:269 and src/editor.rs:20604,21220. Start with a settled, clean frame.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        std.sys.Fs.write("/invalid", [255])?
+        let location = red.config.PluginLocation { path: "/invalid", line: 0, column: 0 }
+        let files: Vec<red.config.Files> = [.OpenFile("/invalid"), .OpenLocation(location, .Current)]
+        for file in files {
+            let _ = settle_editor_view(mut editor)
+            editor.screen.force_full_redraw = false
+            let _ = take_damage(mut editor.changes)
+            assert !editor.execute(.Files(file.clone()), services)?
+            assert editor.notifications.last_error == .Some("stream did not contain valid UTF-8")
+            assert take_damage(mut editor.changes) == .Everything
+        }
+    }
+}
+
+test "editor stops before forced quit when a binding cannot save" {
+    // src/editor/rpc_commands.rs:315 propagates failures. The port treats an
+    // unavailable action as a stop, as with an uncommitted Ex write at line 404.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        editor.settings.config.keys.normal.insert("Q", .Multiple([.Files(.ForceSave), .App(.Quit(true))]))
+        let event = input_key(.Char(std.text.Char('Q')))
+        assert !editor.process_editor_event(event, services)?.quit
+        assert editor.notifications.last_error == .Some("Action ForceSave is not ported yet")
+        assert editor.notifications.transient_message is .Some(message)
+            && message.text == "Action ForceSave is not ported yet"
+        // src/editor/rpc_commands.rs:315 continues after an ordinary Print.
+        let printed = red.config.Action.Messages(.Print("Action ForceSave is not ported yet"))
+        editor.settings.config.keys.normal.insert("Q", .Multiple([move printed, .App(.Quit(true))]))
+        assert editor.process_editor_event(event, services)?.quit
+    }
+}
+
+test "editor stops a counted nested binding after the first unsupported command" {
+    // src/editor.rs:12589,12610 and src/editor/rpc_commands.rs:358,404.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let nested = std.BTreeMap.new<str, red.config.KeyAction>()
+        nested.insert("Q", .Multiple([.Motions(.MoveRight), .App(.Command("w!")), .App(.Quit(true))]))
+        editor.settings.config.keys.normal.insert("Z", .Nested(move nested))
+        for c in "3ZQ".chars() {
+            assert !editor.process_editor_event(input_key(.Char(c)), services)?.quit
+        }
+        assert window(editor.screen).cx == 1
+        assert editor.notifications.last_error == .Some("Action ForceSave is not ported yet")
+        assert editor.input.repeater.is_none()
+        assert editor.input.waiting_key_action.is_none()
+        assert editor.changes.replay is .Idle
+    }
+}
+
+test "editor Tab leaves an empty command alone and preserves a nonempty draft" {
+    // src/editor.rs:16845,16981 and src/command_completion.rs:52,246.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        assert !editor.execute(.App(.EnterMode(.Command)), services)?
+        assert !editor.process_editor_event(input_key(.Tab), services)?.quit
+        assert editor.prompt.command.text().is_empty()
+        assert editor.notifications.last_error.is_none()
+        let _ = editor.process_editor_event(input_key(.Char(std.text.Char('w'))), services)?
+        assert !editor.process_editor_event(input_key(.Tab), services)?.quit
+        assert editor.prompt.command.text() == "w"
+        assert editor.notifications.last_error == .Some("Command completion is not ported yet")
+        let frame = red.ui.RenderBuffer.new(80, 20, red.theme.Style.default())
+        let _ = editor.draw_commandline(services.now, mut frame)
+        assert frame.dump(false).contains("Command·completion·is·not·ported·yet")
+    }
+}
+
+test "editor rejects unavailable comment and syntax targets and releases the operator" {
+    // src/editor/file_vim/targets.rs:148,165,188 and src/editor/file_vim.rs:396.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        for sequence in ["dgc", "d]f", "d[m", "d]c", "dif", "daf", "dik", "dac"] {
+            for c in sequence.chars() {
+                assert !editor.process_editor_event(input_key(.Char(c)), services)?.quit
+            }
+            assert editor.notifications.last_error == .Some("Changing text is not ported yet")
+            assert !file_pending(editor.input.file_vim)
+            assert editor.input.waiting_command.is_none()
+        }
+    }
+}
+
+test "editor consumes only the reactivation press before a dialog button" {
+    // src/editor.rs:14430,14734,14752,49496. Button and reply from src/ui/confirmation.rs:682,729.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let prompt = red.ui.Confirmation.new_prompt(
+            red.ui.SurfaceView { width: 80, height: 18 }, "Enable K1 language support?",
+            "Red found k1lsp.\nNothing to download.", ("Use this server", .Messages(.Print("use"))),
+            ("Not now", .Messages(.Print("skip"))), ("More options", .Messages(.Print("more"))), 0
+        )
+        let frame = red.ui.RenderBuffer.new(80, 20, red.theme.Style.default())
+        red.ui.Component.draw(prompt, mut frame, editor.theme())
+        let button = frame.cells.find_index { cell => cell.text == "U" }.get()?
+        let click = tty.Event.Mouse(tty.MouseEvent {
+            kind: .Down(.Left), column: (button % frame.width).to_u16(),
+            row: (button / frame.width).to_u16(), modifiers: tty.KeyModifiers.NONE
+        })
+        editor.dialogs.current_dialog = .Some(.Confirmation(move prompt))
+        services.now.monotonic = INPUT_PROMPT_ARMED_NS
+        let _ = editor.process_editor_event(.FocusLost, services)?
+        let _ = editor.process_editor_event(.FocusGained, services)?
+        let _ = editor.process_editor_event(click, services)?
+        assert editor.dialogs.current_dialog.is_some()
+        assert editor.notifications.last_error.is_none()
+        let _ = editor.process_editor_event(click, services)?
+        assert editor.dialogs.current_dialog.is_none()
+        assert editor.notifications.last_error == .Some("use")
+    }
+}
+
+test "editor closes the shortcut menu and reports unavailable activation" {
+    // src/editor/keyboard_shortcuts.rs:135 closes the overlay before activating the selection.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let menu = red.ui.ActionMenuDialog.new([red.ui.UiAction.new("select", "Enter", "Select")])
+        editor.dialogs.current_dialog = .Some(.ActionMenu(move menu))
+        assert !editor.process_editor_event(input_key(.Enter), services)?.quit
+        assert editor.dialogs.current_dialog.is_none()
+        assert editor.notifications.last_error == .Some("Menu selection is not ported yet")
+    }
+}
+
+test "editor stops a binding when its Ex command is unavailable" {
+    // src/editor.rs:20185,20202 and src/editor/rpc_commands.rs:315.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let binding = red.config.KeyAction.Multiple([.App(.Command("help")), .App(.Quit(true))])
+        editor.settings.config.keys.normal.insert("Q", move binding)
+        let event = input_key(.Char(std.text.Char('Q')))
+        assert !editor.process_editor_event(event, services)?.quit
+        assert editor.notifications.transient_message is .Some(message)
+            && message.text == "Command :help is not ported yet"
+    }
+}
