@@ -4,40 +4,28 @@ For a session that starts fresh. Last updated 2026-12-23, evening. Update it at 
 
 ## In short
 
-- **Phase 3a** (text, windows, config, UI, brackets, file types): the code is finished and merged, with no `todo.port` left. Open: fixes from its reviews, below.
-- **Phase 3b** (open, move, search): signatures are merged, and workers are filling them in. It's finished when all **339 recordings** that only open, move and search pass, of 1,118 in total. After 3b, stop with the comparison that `PLAN.md` describes.
+- **Phase 3a** (text, windows, config, UI, brackets, file types) is finished, reviewed and merged.
+- **Phase 3b** (open, move, search): the code is merged and works. Reviews and measurements are left. After 3b, stop with the comparison that `PLAN.md` describes.
 - **Backup:** `tools/push` after merges. Since 2026-12-23 it pushes `main` over HTTPS with GitHub's command-line login, which the user approved because 1Password refuses the SSH key while they're away. The remote, the Git config and the SSH settings stay as they are.
 
-## Merged for 3b
+## 3b so far
 
-All signatures in `red/editor`, startup and options; opening documents, windows, splits and messages (`editor-documents`); the command line (`editor-colon`); the replay of red's recordings (`red/editor/recordings`, `red/play_recordings.blood`). `./red-blood` still starts the small preview, `red.preview`.
-
-## Jobs
-
-Each job NAME has its task in `tasks/NAME.md` and its result on the branch `job/NAME`, with replies in `.jobs/NAME/`. `git branch --list 'job/*'` also shows old branches from earlier phases, which are merged or replaced.
-
-| Job | Model | State |
-|---|---|---|
-| `editor-rows`, then `editor-vim`, `editor-frame`, `editor-loop` | Ada | first one running, the others wait in a queue (two at a time) |
-| `editor-moves`, `editor-input`, `editor-search`, `editor-draw-text`, then `editor-draw-bars` | Astra | first four running, the last waits (four at a time) |
-| `review-editing` | Ada | running, answer goes to `.jobs/review-editing/01-reply.md` |
-
-The queues are background scripts of this session. If they're gone, start what has no reply yet with `tools/codex-job run tasks/NAME.md`.
+- All code is merged, and `./red-blood` starts the full editor (`red.program`). Build it with `blood build red.main --release -o red-blood`. The small preview is gone.
+- `tools/play-recordings` plays red's recordings. **274 of the 339 pass**, each step in full and with only the changed rows painted. The other 65 need something that comes later: 50 use Helix mode, which the port leaves out as planned, 9 enter insert mode (3c), 4 show Markdown, 1 needs a syntax motion and 1 completes a command. The selection stays as it is until the user agrees to change it, so four tests in `red.editor` fail.
+- The fixes from the 3a reviews are merged, with 22 new recordings of configs with wrong values.
 
 ## Next
 
-1. Read each reply and diff, merge, `tools/codex-job clean NAME`, then `blood check`, `blood lint` and the tests. Ada's work gets reviewed by the main session, Astra's by Ada.
-2. Close the gaps that the replay found: reading a whole config from JSON (50 recordings use Helix's settings, which the port leaves out), a clipboard for tests (`with_clipboard`), and access to registers, background work and drawing. Write `tools/play-recordings`, which starts the replay through `tools/limited`. Workers can't write to `tools/`.
-3. Play the 339 recordings until all pass, and compare partial with full painting. Then set `USE_EDITOR` in `red/main.blood` and remove `red.preview`.
-4. Fix what the 3a reviews found (`.jobs/review-config`, `review-syntax`, `review-ui`, each with `01-reply.md`):
-   - config: numbers like `nan` and dates become text before they're checked; a binding left over from a table with a mistake gets the wrong kind; language servers on the inherited `PATH` aren't looked up; recovery takes quadratic memory. Reviewers guessed what Rust does with lists in place of tables, so `tools/recorder/red_parts/config.rs` is getting new cases, written to `red/config/fixtures/leftovers.jsonl` by `tools/recorder/record-parts config`. Existing recordings must not change.
-   - syntax: a bracket search can keep far too much memory in a file full of brackets; a damaged `language-tools.json` must be ignored; reload has to use `Filetypes.clear()`, never a new `Filetypes`; `%` groups accept other regex sizes than Rust.
-   - ui: comparing equal frames takes 23–45 µs, above the 20 µs target; `dump_diff` shows the old character; a dialog at an extreme position ends the program. Two bugs that Rust shares belong in `BUGS.md`: a menu too small to show its action still runs it, and an action bar can overwrite the cell next to it.
-5. Run all checks on macOS and with `tools/check-linux` (Linux arm64).
-6. Rebuild the public copy with `tools/public-copy`, show the user the file list, and ask before the first push.
+1. Reviews of Astra's 3b code by Ada (`tasks/review-editor-*.md`, answers in `.jobs/NAME/01-reply.md`), then fix what they find.
+2. Speed against Rust red: start, a key press, Ctrl-D and searching in a big file.
+3. All checks on macOS and with `tools/check-linux` (Linux arm64).
+4. Rebuild the public copy with `tools/public-copy`, show the user the file list, and ask before the first push.
+5. Stop with the comparison table, the forecast and the best ideas.
 
 ## For the user, at the next stop
 
+- May the 3b check leave out the 65 recordings that need later steps or Helix?
+- May the port fix the wrong order of lines in an agent's edit (`BUGS.md`, top)? Its recordings come from Rust red and would change.
 - May the port report a misspelled action in a key group, instead of ending as Rust red 0.17.0 does (`BUGS.md`, top)?
 - `sentences.jsonl` changed 131 texts, not 124 as announced, and there are 417 new recordings of line endings that Neovim confirmed.
 - The public file list, the comparison table, an updated forecast, and the best three to five ideas.

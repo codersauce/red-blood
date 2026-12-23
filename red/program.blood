@@ -1,0 +1,265 @@
+// Terminal, workers and start of the interactive editor, from src/main.rs.
+namespace red.program
+
+// Snapshot only the detector's inputs. Undo history and other buffer state
+// stay on the UI thread. A registry reload cannot affect an in-flight job.
+priv struct DetectionJob {
+    priv request: red.language.PendingDetection
+    priv text: str
+    priv registry: red.syntax.highlighter.LanguageRegistry
+}
+
+priv layer Workers.Live(
+    requests: std.sync.Sink<DetectionJob>,
+    replies: std.sync.Channel<red.editor.FiletypeReply>
+): red.editor.Workers {
+    fn submit_filetype(
+        move request: red.language.PendingDetection,
+        buffer: red.text.buffer.Buffer,
+        registry: red.syntax.highlighter.LanguageRegistry
+    ) fails { red.editor.Error } {
+        let job = DetectionJob { request: move request, text: buffer.contents(), registry: registry.clone() }
+        if requests.try_send(move job).is_err() { fail red.editor.Error { message: "filetype worker stopped" } }
+    }
+
+    fn receive_filetype() -> Option<red.editor.FiletypeReply> fails { red.editor.Error } {
+        let result = replies.try_recv()
+        if result is .Err(.Closed) { fail red.editor.Error { message: "filetype worker stopped" } }
+        result.ok()
+    }
+
+    fn shutdown() {
+        requests.close()
+        replies.close()
+    }
+}
+
+/// Improvement 7. One reader serves input, keyboard negotiation and cleanup.
+/// Utility commands never open this layer. Keep the wake handle for workers
+/// before moving the reader in. Join them before dropping the layer.
+priv layer Terminal.Live(move reader: tty.Reader): red.editor.Terminal, red.editor.InputSource, red.editor.JobControl
+    needs { tty.InputServices, std.os.ExitCleanup, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
+    // Layer operations borrow their state. Only this layer locks the reader.
+    let input: Mutex<tty.Reader> = Mutex.new(move reader)
+    defer close_reader(move input)
+
+    /// Improvement 7. Check the tty descriptors for hangup when reconciling size.
+    fn size() -> (u16, u16) fails { red.editor.Error } {
+        // With no requested events poll reports only hangup, error or a closed fd.
+        for fd in [0i32, 1i32] {
+            let result = std.os.term_poll(fd, 0, 0)
+            if result > 0 { fail terminal_error(std.sys.io(.UnexpectedEof, "terminal closed")) }
+            if result < 0 && result != -std.os.EINTR { fail terminal_error(std.sys.io_of(-result, "poll terminal")) }
+        }
+        let _ = std.os.term_winsize(1) catch {
+            std.os.Errno { code } => fail terminal_error(std.sys.io_of(code, "stdout must be a terminal"))
+        }
+        tty.size() catch { error => fail terminal_error(error) }
+    }
+
+    /// Arm ExitCleanup before raw mode. Register mouse and appearance
+    /// inverses as well as the keyboard reset. Unwind partial entry here.
+    fn enter() -> red.editing.keyboard.KeyboardProtocol fails { red.editor.Error } {
+        let result = input.with { source => try enter_terminal(mut source) }
+        match move result {
+            .Ok(protocol) => protocol,
+            .Err(error) => fail terminal_error(error),
+        }
+    }
+
+    /// Stop keyboard and appearance reporting, then use restore_terminal_output.
+    /// Attempt every inverse, including termios after a failed write. Clear
+    /// the crash fallback only after successful restoration.
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) fails { red.editor.Error } {
+        let result = input.with { source => try leave_terminal(mut source, protocol) }
+        if result is .Err(error) { fail terminal_error(error) }
+    }
+
+    fn write(bytes: [u8]) fails { red.editor.Error } {
+        std.sys.Stdio.write_out(bytes) catch { error => fail terminal_error(error) }
+    }
+
+    fn now() -> red.config.NotificationTime {
+        red.config.NotificationTime { monotonic: std.sys.Clock.now(), wall: std.sys.Clock.wall() }
+    }
+
+    /// Improvement 7. Poll the reader once. Read only on true. On false
+    /// return None so the loop can service wakes as well as timeouts.
+    fn read(timeout_ns: u64) -> Option<tty.Event> fails { red.editor.Error } {
+        let result = input.with { source => try poll_input(mut source, timeout_ns) }
+        (move result)?
+    }
+
+    /// Improvement 7. Stop only after a successful leave.
+    fn suspend() fails { red.editor.Error } {
+        let _ = std.sys.ProcSys.send_signal(std.os.current_pid().to_i32(), std.os.SIGSTOP) catch {
+            std.os.Errno { code } => fail terminal_error(std.sys.io_of(code, "suspend"))
+        }
+    }
+}
+
+pub bundle Host = {
+    tty.InputServices, std.os.ExitCleanup, std.sys.SystemStdio, std.sys.ProcSys,
+    std.sys.SystemEnv, std.sys.SystemFs, red.assets.Data, red.filetype.Callback.Disabled,
+    red.startup.WorkingDirectory, std.tasks.PoolTasks, tty.WakeSys
+}
+
+/// The manifest entry grants host services to exactly one startup path.
+pub fn start() -> u8 needs { Host } {
+    let args = std.os.args()
+    let .Err(error) = try run(args) else { return 0 }
+    // Error carries only text. Classify usage failures without re-running startup.
+    if (try red.cli.Args.parse(args)).is_err() {
+        std.sys.Stdio.eprintln(error.message)
+        return 2
+    }
+    if error.message == BROKEN_STDOUT { return 141 }
+    print_error(error)
+    1
+}
+
+/// Validate utilities before opening the TTY. Preserve print-config precedence,
+/// diagnostic ordering and exit status. Route interactive operands to run_editor.
+priv fn run(args: [str]) needs { Host } fails { red.editor.Error } {
+    match red.cli.Args.parse(args)? {
+        .Help(text) => write_stdout(text)?,
+        .Version => write_stdout("red ${red.cli.VERSION}\n")?,
+        .Run(options) => {
+            options.validate_utility_args()?
+            if options.utility_requested() { run_utility(options)? } else { run_editor(options)? }
+        },
+    }
+}
+
+/// Capture the wake handle before lending the terminal to the interactive loop.
+priv fn run_editor(args: red.cli.Args) needs { Host } fails { red.editor.Error } {
+    let reader = tty.Reader.open() catch { error => fail terminal_error(error) }
+    let waker = reader.waker()
+    defer tty.Waker.release(move waker)
+    provide { Terminal.Live(move reader) } { run_editor_inner(args, waker)? }
+}
+
+/// Prepare the editor before starting workers. Provide Workers with the
+/// result queues and waker. Keep the logger and ID allocators until shutdown.
+priv fn run_editor_inner(
+    args: red.cli.Args,
+    waker: tty.Waker
+) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl } fails { red.editor.Error } {
+    let services = red.editor.Services {
+        buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
+        now: red.editor.InputSource.now()
+    }
+    let (editor, logger) = red.startup.prepare_editor(args, services, .None)?
+    defer red.startup.close_logger(move logger)
+    run_with_workers(mut editor, mut services, waker)?
+}
+
+priv fn enter_terminal(
+    mut reader: tty.Reader
+) -> red.editing.keyboard.KeyboardProtocol needs { tty.InputServices, std.os.ExitCleanup, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    reader.register_cleanup()?
+    let protocol: red.editing.keyboard.KeyboardProtocol = .Legacy
+    errdefer { let _ = try leave_terminal(mut reader, protocol) }
+    reader.enable_raw_mode()?
+    let on = std.bytes.Bytes.new()
+    let off = std.bytes.Bytes.new()
+    tty.enable_mouse_capture(mut on)
+    tty.enable_focus_change(mut on)
+    tty.enable_bracketed_paste(mut on)
+    tty.enter_alternate_screen(mut on)
+    tty.disable_mouse_capture(mut off)
+    // tty's panic suffix handles focus, paste and the alternate screen.
+    let code = std.os.term_exit_step_for(1, 0, on, off)
+    if code != 0 { fail std.sys.io_of(code, "enter alternate screen") }
+
+    protocol = red.editing.keyboard.KeyboardProtocol.start(mut reader, .Auto)?
+    on.clear()
+    off.clear()
+    tty.clear(mut on, .All)
+    red.editor.start_appearance_reports(mut on)
+    red.editor.stop_appearance_reports(mut off)
+    let reports = std.os.term_exit_step_for(1, 0, on, off)
+    if reports != 0 { fail std.sys.io_of(reports, "start appearance reports") }
+    protocol
+}
+
+priv fn leave_terminal(
+    mut reader: tty.Reader,
+    protocol: red.editing.keyboard.KeyboardProtocol
+) needs { std.os.Libc, std.os.ExitCleanup, std.sys.Stdio } fails { std.sys.IoError } {
+    let active = protocol
+    let keyboard = try active.stop(mut reader)
+    let out = std.bytes.Bytes.new()
+    red.editor.stop_appearance_reports(mut out)
+    let reports = try std.sys.Stdio.write_out(out)
+    out.clear()
+    red.editor.restore_terminal_output(mut out)
+    let display = try std.sys.Stdio.write_out(out)
+    let raw = try reader.disable_raw_mode()
+    (move keyboard)?
+    (move reports)?
+    (move display)?
+    (move raw)?
+    reader.clear_cleanup()?
+}
+
+/// Improvement 7. Release the linear reader last. Report descriptor close failures.
+priv fn close_reader(move input: Mutex<tty.Reader>) needs { tty.SourceServices, std.sys.Stdio } {
+    if (try tty.Reader.close(move Mutex.into_inner(move input))) is .Err(error) {
+        std.sys.Stdio.eprintln(terminal_error(error).message)
+    }
+}
+
+/// Improvement 7. A worker wake must never turn into a blocking read.
+priv fn poll_input(
+    mut reader: tty.Reader,
+    timeout_ns: u64
+) -> Option<tty.Event> needs { tty.InputServices } fails { red.editor.Error } {
+    let ready = reader.poll(timeout_ns) catch { error => fail terminal_error(error) }
+    if !ready { return .None }
+    .Some(reader.read() catch { error => fail terminal_error(error) })
+}
+
+/// Improvement 7. Preserve the failing operation and OS reason at the editor boundary.
+priv fn terminal_error(error: std.sys.IoError) -> red.editor.Error {
+    red.editor.Error { message: "${error.path}: ${error.kind.message()}" }
+}
+
+priv fn run_with_workers(
+    mut editor: red.editor.Editor,
+    mut services: red.editor.Services,
+    waker: tty.Waker
+) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl } fails { red.editor.Error } {
+    let requests = std.sync.Channel.unbounded<DetectionJob>()
+    let replies = std.sync.Channel.unbounded<red.editor.FiletypeReply>()
+    defer std.sync.Channel.release(move requests)
+    defer std.sync.Channel.release(move replies)
+    let sender = requests.sink()
+    let responder = replies.sink()
+    defer std.sync.Sink.release(move sender)
+    defer std.sync.Sink.release(move responder)
+    scope {
+        let task = fork { detect_filetypes(requests, responder, waker) }
+        defer std.tasks.Task.join_ok(move task)
+        provide { Workers.Live(sender, replies) } { editor.run(mut services)? }
+    }
+}
+
+priv fn detect_filetypes(
+    requests: std.sync.Channel<DetectionJob>,
+    replies: std.sync.Sink<red.editor.FiletypeReply>,
+    waker: tty.Waker
+) needs { std.sys.Fs, tty.WakeSys } {
+    defer replies.close()
+    let work = red.filetype.Work.new()
+    while (try requests.recv()) is .Ok(job) {
+        if requests.is_closed() { return }
+        let name: Option<view str> = if job.request.name is .Some(path) { .Some(path) } else { .None }
+        let detection = provide { red.filetype.FileFacts.LocalFiles, red.filetype.Callback.Disabled } {
+            job.registry.resolve_filetype(mut work, name, .String(job.text), job.request.input)
+        }
+        let reply = red.editor.FiletypeReply { request: move job.request, detection }
+        if replies.send(move reply).is_err() { return }
+        waker.wake()
+    }
+}
