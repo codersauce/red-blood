@@ -77,6 +77,28 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed in 0.2.1 (red's version) and 0.2.2. Fixed in 0.2.3.
 - **The port** keeps it, because its widths have to match red's. Found by Ada and Astra in the job `unicode-width`.
 
+### fuzzy-matcher 0.3.7: a score can depend on the rows before it
+
+- **Where:** `src/skim.rs:690`, `build_score_matrix`. A matcher reuses its cells, and a matching cell keeps the `bonus` of an earlier row.
+- **What happens:** in red's pickers, a row can score slightly differently depending on the rows above it. It takes a doubled letter in the pattern and the row. In random texts made for this, 94 of 40,000 scores changed. In ordinary ones, none did.
+- **Shortest test:** `/_fO_fOf` with the pattern `ffo` scores 60 with a new matcher, and 61 after some other rows. Run `tools/recorder/record-crates`, then `.rust/crates/release/crates skim-history`.
+- **Status:** confirmed. 0.3.7 is the newest version.
+- **The port** keeps it, so that rows stay in the same order.
+
+### crossterm 0.27, red's copy: small mistakes in the keyboard protocol
+
+- **Where:** `src/event.rs:650`: Caps Lock and Num Lock have the same bit. `src/event/sys/unix/parse.rs`, `parse_csi_keyboard_enhancement_flags`: only the first digit of the terminal's answer is read, so 15 counts as 1.
+- **What happens:** nothing in red today. It doesn't look at the lock keys, and only checks whether an answer came.
+- **Status:** confirmed by reading the code and by the recordings. Found by Ada in the job `tty-signatures`.
+- **The port** keeps both.
+
+### crossterm 0.27 on macOS: no input when stdin isn't the terminal
+
+- **Where:** `src/event/source/unix/mio.rs`. It then reads from `/dev/tty`, which macOS's kqueue refuses.
+- **What happens:** the first read ends with "Failed to initialize input reader". So something like `git diff | red` can't work on a Mac.
+- **Status:** confirmed with crossterm alone. Not tried in red.
+- **The port** may behave the same way. `tty-reader` finds out.
+
 ## Blood 0.0.19
 
 ### A call can change its own earlier argument (issue #917)
@@ -121,3 +143,10 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** the pattern `.Ctrl('w')` is refused in some functions and accepted in others, depending on whether `std.text.Char` was used before it.
 - **Status:** suspected, without a small test yet. Reported by Astra in the job `vimlet-command-line`.
 - **The port** isn't affected. The code that compiles is right.
+
+### The quick compiler refuses a tuple that contains a borrowed text
+
+- **What happens:** `blood test` refuses to compile a call that returns a tuple such as `(view str, u64, u64)`: "passes arguments unlike its callee's parameters". Release builds work, and so does `BLOOD_DEV_BACKEND=llvm`.
+- **Shortest test:** `fn three(part: view Part) -> (view str, u64, u64) from { part } { (part.text, 1, 2) }`, called with `let (text, a, _) = three(part)`.
+- **Status:** confirmed. Found by Ada in the job `rope`.
+- **The port** returns a small struct instead (`rope.Chunk`).

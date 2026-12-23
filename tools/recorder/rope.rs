@@ -149,6 +149,11 @@ fn speed(text: &str) {
         }
         rope.len_chars()
     });
+    let (mut edited, mut random) = (rope.clone(), Random(3));
+    for _ in 0..EDITS {
+        edited.insert(random.below(edited.len_chars()), "x");
+    }
+    report("copy an edited text to a string", 1, || edited.to_string().len());
     let look_up = |ask: &dyn Fn(usize) -> usize, most: usize| {
         let mut random = Random(2);
         (0..LOOKUPS).map(|_| ask(random.below(most))).fold(0, usize::wrapping_add)
