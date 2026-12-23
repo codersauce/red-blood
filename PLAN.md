@@ -414,13 +414,13 @@ The pilot, because Neovim can judge it and it touches no terminal or files. The 
 | Job | Rust file (lines) | Blood files in `vimlet/` | Model |
 |---|---|---|---|
 | Signatures | `lib.rs` (98) and all public types and functions | `vimlet`, and all files below | Ada |
-| Tests and case runner | `examples/trace.rs`, 46 tests | `*_tests`, `trace` | Astra |
+| Tests and case runner | `examples/trace.rs`, 46 tests | `pkg/vimlet_host`, a package of its own | Astra |
 | Text and types | `text.rs` (260), `types.rs` (155) | `text`, `types` | Both |
 | Registers | `registers.rs` (165) | `registers` | Both |
 | Text objects | `motion/objects.rs` (453) | `motion/objects` | Both |
-| Key parser | `engine/parser.rs` (459) | `engine/parser` | Both |
+| Key parser | `engine/parser.rs` (459), `EditingState` from `engine/mod.rs` (216) | `engine/parser`, `engine/state` 157 | Both |
 | Motions, 3 jobs | `motion.rs` (813), `motion/block.rs` (102) | `motion/types` 9, `motion/resolver` 196, `motion/resolve` 358, `motion/operator` 607, `motion/block` | Astra |
-| Engine, 3 jobs | `engine/mod.rs` (998) | `engine/pending` 31, `engine/state` 157, `engine/session` 373, `engine/resume` 767 | Ada |
+| Engine, 2 jobs | `engine/mod.rs` (782) | `engine/pending` 31, `engine/session` 373, `engine/resume` 767 | Ada |
 | API, 2 jobs | `engine/api.rs` (574) | `engine/keys` 8, `engine/actions` 135, `engine/operations` 350 | Astra |
 | Edits, 2 jobs | `engine/edits.rs` (550) | `engine/edits/resolve` 12, `engine/edits/operator` 275 | Astra |
 | Commands, 2 jobs | `execute.rs`, `insert.rs`, `put.rs`, `visual.rs` (1,132) | Same names in `engine/` | Astra |
