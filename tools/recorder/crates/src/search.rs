@@ -24,7 +24,10 @@ pub fn record() {
     std::env::set_var("HOME", &home);
     std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
     for tree in trees["trees"].as_array().unwrap() {
-        write_tree(&home, tree.get("home").unwrap_or(&trees["home"]));
+        // Rust's `ignore` overlooks an `excludesFile` with a space in its path, a bug that the port doesn't copy.
+        // So Rust gets the same file under a name without one.
+        let files = tree.get("home").unwrap_or(&trees["home"]).to_string().replace("my ignore", "my-ignore");
+        write_tree(&home, &serde_json::from_str(&files).unwrap());
         let folder = place.join("tree");
         write_tree(&folder, &tree["files"]);
         let root = folder.join(tree["root"].as_str().unwrap_or(""));
