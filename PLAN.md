@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork and the pilot are finished. Phase 2 waits for your OK, and the numbers for it are under "Forecast" and "1. vimlet".
+**Status:** approved on 2026-12-23. The groundwork and the pilot are finished. You approved phase 2 on the same day, after two small ideas for vimlet. The next stop for your OK is after phase 2.
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
@@ -49,8 +49,9 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 - I run Codex jobs in the jail on your account, repeat its setup when a pin moves, and commit to this repo as described here.
 - I push `main` to your private backup repo, `fcoury/red-port`, after each merge and at the end of each step. Before that, `gitleaks git .` checks the commits for credentials. I never force a push, push job branches or change the repo's settings.
 - I don't create another repo, push anywhere else or publish anything without asking you first. I don't change your red and vimlet repos.
-- After every phase I show you the results. Twice I also wait for your OK before going on, and show you the best ideas from `IDEAS.md` with a recommendation:
+- After every phase I show you the results. Three times I also wait for your OK before going on, and show you the best ideas from `IDEAS.md` with a recommendation:
   - **After the pilot (phase 1),** because that's when we know what a job costs in time and tokens, for Codex and for Claude.
+  - **After phase 2,** with an updated forecast. If the text buffer misses its speed limit, I stop right there and show you the numbers.
   - **After step 3b,** because the pilot tests none of the improvements. You get a comparison of how they're working out.
 
 ### What I'll still ask you about
