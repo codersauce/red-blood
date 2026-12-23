@@ -136,11 +136,11 @@ struct Limits {
 }
 
 pub fn record_queries() {
-    let red = |path: &str| read_to_string(format!("rust/red/src/queries/{path}")).unwrap();
+    let red = |path: &str| read_to_string(format!(".rust/red-plain/src/queries/{path}")).unwrap();
     let vendored = |path: &str| read_to_string(format!("third_party/grammars/{path}")).unwrap();
     for (name, file, language) in languages() {
         let text = text_of(file);
-        let mut ask = |query: &str, limits: Limits| println!("{}", answer(name, file, &language, &text, query, limits));
+        let ask = |query: &str, limits: Limits| println!("{}", answer(name, file, &language, &text, query, limits));
         let all = Limits::default();
         let real = match name {
             "rust" => vec![vendored("rust/queries/highlights.scm"), vendored("rust/queries/injections.scm"), red("textobjects/rust.scm"), red("indents/rust.scm")],
