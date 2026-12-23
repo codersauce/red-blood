@@ -33,8 +33,9 @@ pub fn Buffer.begin_transaction_with_origin(
     before_cursor: red.text.undo.CursorSnapshot,
     move origin: red.text.undo.EditOrigin
 ) needs { std.sys.Clock, std.sys.Random } {
-    todo.port<()>("improvement 1 begin_transaction_with_origin")
-    buffer.begin_transaction_with_origin(move label, before_cursor, move origin)
+    if buffer.undo_history.is_transaction_active() { return }
+    buffer.undo_history.begin_transaction_with_origin(move label, before_cursor, move origin)
+    record_begin(mut buffer)
 }
 
 /// Improvement 1. Restore a journaled Begin without generating a new ID or timestamp.
@@ -43,7 +44,8 @@ pub fn Buffer.begin_recorded_transaction(
     mut buffer: Buffer,
     move transaction: red.text.undo.EditTransaction
 ) fails { red.text.undo.Error } {
-    fail todo.port<red.text.undo.Error>("improvement 1 begin_recorded_transaction")
+    buffer.undo_history.begin_recorded_transaction(move transaction)?
+    record_begin(mut buffer)
 }
 
 /// Improvement 1. Finish an ordinary step without joining a previous user edit.
@@ -61,22 +63,43 @@ pub fn Buffer.commit_with_previous_user_edit(
     after_cursor: red.text.undo.CursorSnapshot,
     previous_id: Option<view str>
 ) -> bool {
-    todo.port("improvement 1 commit_with_previous_user_edit")
+    let active = buffer.undo_history.is_transaction_active()
+    let committed = buffer.undo_history.commit_with_previous_user_edit(after_cursor, previous_id)
+    if committed {
+        if previous_id is .Some(id) && id.len() > MAX_RECENT_BYTES {
+            record_buffer_change(mut buffer, move .None)
+        } else {
+            let previous: Option<str> = if previous_id is .Some(id) { .Some(id.to_owned()) } else { .None }
+            record_buffer_change(mut buffer, move .Some(.Commit { after_cursor, previous_id: move previous }))
+        }
+    } else if active {
+        record_buffer_change(mut buffer, move .Some(.Cancel))
+    }
+    buffer.refresh_dirty()
+    committed
 }
 
 /// Improvement 1. Log Cancel only when an empty step was actually dropped.
 pub fn Buffer.cancel_transaction_if_empty(mut buffer: Buffer) {
-    todo.port<()>("improvement 1 cancel_transaction_if_empty")
+    if !buffer.undo_history.is_transaction_active() { return }
+    buffer.undo_history.cancel_transaction_if_empty()
+    if !buffer.undo_history.is_transaction_active() {
+        record_buffer_change(mut buffer, move .Some(.Cancel))
+    }
 }
 
 /// Improvement 1. Log a successful forward branch selection without a text edit.
 pub fn Buffer.select_next_branch(mut buffer: Buffer) -> Option<(u64, u64)> {
-    todo.port("improvement 1 select_next_branch")
+    let result = buffer.undo_history.select_next_branch()
+    if result.is_some() { record_buffer_change(mut buffer, move .Some(.SelectBranch(true))) }
+    result
 }
 
 /// Improvement 1. Log a successful backward branch selection without a text edit.
 pub fn Buffer.select_previous_branch(mut buffer: Buffer) -> Option<(u64, u64)> {
-    todo.port("improvement 1 select_previous_branch")
+    let result = buffer.undo_history.select_previous_branch()
+    if result.is_some() { record_buffer_change(mut buffer, move .Some(.SelectBranch(false))) }
+    result
 }
 
 /// Records and applies one replacement inside an already-open undo transaction.
@@ -94,13 +117,24 @@ pub fn Buffer.apply_transactional_replacement(
 
 /// Let another view track the exact preimage and replacement in mutation order.
 /// Pass the preimage to apply_buffer_edit before moving it into history.
+@inline
 pub fn Buffer.replace_observing(
     mut buffer: Buffer,
     range: red.text.undo.TextRange,
     replacement: str,
     observe: (red.text.undo.AppliedTextEdit, str, str) -> ()
 ) -> Option<red.text.undo.AppliedTextEdit> {
-    todo.port("src/buffer/history.rs:30 replace_observing")
+    let start = buffer.position_to_char_idx(range.start)
+    let end = buffer.position_to_char_idx(range.end)
+    if start > end { return .None }
+    let previous = text_in_char_range(buffer, start, end)
+    if previous == replacement { return .None }
+    assert buffer.undo_history.is_transaction_active()
+    let inserted = replacement.clone()
+    let edit = apply_replacement(mut buffer, start, end, previous, inserted, .Transaction(range))
+    observe(edit, previous, inserted)
+    buffer.undo_history.record_replace(range, start, move previous, move inserted)
+    .Some(edit)
 }
 
 pub fn Buffer.replay(
@@ -118,7 +152,18 @@ pub fn Buffer.replay_observing(
     direction: red.text.undo.HistoryDirection,
     observe: (red.text.undo.AppliedTextEdit, str, str) -> ()
 ) -> Option<ReplayedTransaction> {
-    todo.port("src/buffer/history.rs:58 replay_observing")
+    let history = std.mem.take(mut buffer.undo_history)
+    let result = history.replay_with(direction) { transaction =>
+        replay_edits(mut buffer, transaction, direction, observe)
+    }
+    buffer.undo_history = move history
+    buffer.refresh_dirty()
+    if result is .Some(step) {
+        let change: Option<Change> = if step.transaction_id.len() > MAX_RECENT_BYTES { .None }
+            else { .Some(.Replay { direction, transaction_id: step.transaction_id.clone() }) }
+        record_buffer_change(mut buffer, move change)
+    }
+    result
 }
 
 /// Prepares inverse edits when a committed transaction still matches the current text.
@@ -128,7 +173,9 @@ pub fn Buffer.prepare_revert(
     buffer: Buffer,
     transaction_id: str
 ) -> Vec<red.text.undo.RevertEdit> fails { red.text.undo.Error } {
-    fail todo.port<red.text.undo.Error>("src/buffer/history.rs:143 prepare_revert")
+    buffer.undo_history.prepare_checked_revert(transaction_id, { start, end, text =>
+        text_in_char_range_matches(buffer, start, end, text)
+    })?
 }
 
 /// Replays the current transaction backward and selects its parent.
@@ -151,4 +198,52 @@ pub fn Buffer.redo(
 ) -> Option<(red.text.undo.CursorSnapshot, Vec<red.text.undo.AppliedTextEdit>)> {
     let .Some(step) = buffer.replay(.Redo) else { return .None }
     .Some((step.cursor, move step.edits))
+}
+
+priv fn record_begin(mut buffer: Buffer) {
+    let .Some(tx) = buffer.undo_history.active_transaction() else { return }
+    let change: Option<Change> = if begin_bytes(tx) > MAX_RECENT_BYTES { .None }
+        else { .Some(.Begin(tx.to_owned())) }
+    record_buffer_change(mut buffer, move change)
+}
+
+priv fn replay_edits(
+    mut buffer: Buffer,
+    tx: red.text.undo.EditTransaction,
+    direction: red.text.undo.HistoryDirection,
+    observe: (red.text.undo.AppliedTextEdit, str, str) -> ()
+) -> ReplayedTransaction {
+    let undo = direction is .Undo
+    let count = tx.edits.len()
+    let edits: Vec<red.text.undo.AppliedTextEdit> = Vec.with_capacity(count)
+    for i in 0..count {
+        let index = if undo { count - i - 1 } else { i }
+        let .Replace { start_char, old_text, new_text, .. } = tx.edits[index]
+        let removed: view str = if undo { new_text } else { old_text }
+        let inserted: view str = if undo { old_text } else { new_text }
+        let start = std.num.min(start_char, buffer.char_len())
+        let end = std.num.min(start.saturating_add(removed.char_count()), buffer.char_len())
+        let applied = apply_replacement(mut buffer, start, end, removed, inserted, .Replay)
+        if undo { observe(applied, new_text, old_text) } else { observe(applied, old_text, new_text) }
+        edits.push(applied)
+    }
+    let cursor = if undo { tx.before_cursor } else { tx.after_cursor }
+    ReplayedTransaction { transaction_id: tx.id.clone(), cursor, edits }
+}
+
+// Rust reports the replacement even when a preview refuses the write.
+priv fn apply_replacement(
+    mut buffer: Buffer,
+    start: u64,
+    end: u64,
+    removed: str,
+    inserted: str,
+    source: EditSource
+) -> red.text.undo.AppliedTextEdit {
+    if buffer.is_read_only() {
+        return red.text.undo.AppliedTextEdit {
+            start_char: start, end_char: end, new_char_len: inserted.char_count(),
+        }
+    }
+    apply_buffer_edit(mut buffer, start, end, inserted, .Some(removed), source)
 }

@@ -26,16 +26,29 @@ pub fn Buffer.preserves_unsaved_edits(
     buffer: Buffer,
     proposed: str
 ) -> bool needs { std.sys.Clock } {
-    todo.port<()>("src/buffer.rs:666 preserves_unsaved_edits")
-    Buffer.preserves_unsaved_edits(buffer, proposed)
+    if !buffer.is_dirty() || buffer.content.eq_str(proposed) { return true }
+    let .Some(saved) = buffer.saved_content else { return false }
+    let current = buffer.contents()
+    let protected = changed_spans(saved, current, true)
+    let changes = changed_spans(current, proposed, false)
+    let first: u64 = 0
+    for span in protected {
+        while first < changes.len() && changes[first].end < span.start { first += 1 }
+        for i in first..changes.len() {
+            if changes[i].start > span.end { break }
+            if protected_overlap(span, changes[i]) { return false }
+        }
+    }
+    true
 }
 
 /// Compares the backing file's exact bytes with its last loaded or saved baseline.
 pub fn Buffer.detect_external_file_change(
     buffer: Buffer
 ) -> Option<ExternalFileChange> needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/buffer.rs:711 detect_external_file_change")
-    Buffer.detect_external_file_change(buffer)?
+    let .Some(backing) = buffer.backing_file else { return .None }
+    let actual = read_disk_contents(backing.path)?
+    disk_change(disk_image(buffer, .Some(backing)), disk_bytes(actual))
 }
 
 /// Updates conflict state without mutating the text, history, or saved baseline.
@@ -43,7 +56,9 @@ pub fn Buffer.set_external_file_change(
     mut buffer: Buffer,
     change: Option<ExternalFileChange>
 ) -> bool {
-    todo.port("src/buffer.rs:733 set_external_file_change")
+    if buffer.external_file_change == change { return false }
+    buffer.external_file_change = change
+    true
 }
 
 /// Rejects writes when the destination no longer matches its last known disk state.
@@ -51,13 +66,20 @@ pub fn Buffer.ensure_backing_file_unchanged(
     buffer: Buffer,
     path: std.path.OsPath
 ) needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/buffer.rs:764 ensure_backing_file_unchanged")
-    Buffer.ensure_backing_file_unchanged(buffer, path)?
+    let actual = read_disk_contents(path)?
+    let backing = backing_file_at(buffer, path)
+    if disk_change(disk_image(buffer, backing), disk_bytes(actual)).is_some() {
+        fail save_conflict(path, backing)
+    }
 }
 
 /// Keeps the last known contents attached to a file moved by Red or an LSP server.
 pub fn Buffer.rename_backing_file(mut buffer: Buffer, path: std.path.OsPath) {
-    todo.port<()>("src/buffer.rs:794 rename_backing_file")
+    if std.mem.take(mut buffer.backing_file) is .Some(backing) {
+        backing.path = path.clone()
+        buffer.backing_file = .Some(move backing)
+    }
+    buffer.external_file_change = .None
 }
 
 /// Drops the backing identity when a removed file becomes an unnamed scratch buffer.
@@ -104,12 +126,33 @@ pub fn Buffer.write(
     target: Option<view str>,
     force: bool
 ) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/buffer.rs:827 write")
-    Buffer.write(mut buffer, target, force)?
+    if buffer.is_read_only() { fail Error { message: "Preview is read-only" } }
+    let name = if target is .Some(path) { path.to_owned() }
+        else if buffer.file is .Some(file) { file.clone() }
+        else { fail Error { message: "No file name" } }
+    if buffer.directory.is_some() { fail Error { message: "Directory buffers cannot be written to disk" } }
+    // An absolute destination needs no home expansion, including on a save worker.
+    let destination = std.path.OsPath.from_str(name)
+    let path = if destination.is_absolute() { destination.normalize() } else { buffer_path(name)? }
+    let contents = buffer.contents()
+    if (try write_buffer_contents(buffer, path, contents, force)) is .Err(error) {
+        if backing_file_at(buffer, path).is_some() {
+            if (try buffer.detect_external_file_change()) is .Ok(change) {
+                let _ = buffer.set_external_file_change(change)
+            }
+        }
+        fail error
+    }
+    let file = path.to_str_lossy()
+    let message = buffer.file_message(file, "written")
+    buffer.file = .Some(move file)
+    install_saved_image(mut buffer, move contents)
+    message
 }
 
 pub fn Buffer.file_message(buffer: Buffer, file: str, action: str) -> str {
-    todo.port("src/buffer.rs:852 file_message")
+    let lines = if buffer.is_empty() { 0 } else { buffer.navigable_line_count() }
+    "${escape_name(file, true)} ${lines}L, ${buffer.byte_len()}B $action"
 }
 
 /// Returns whether the buffer has unsaved changes
@@ -123,12 +166,28 @@ pub fn Buffer.is_dirty(buffer: Buffer) -> bool {
 /// Compare exact Rope contents so manually restoring saved text is clean as well.
 /// Recovery without a trustworthy baseline remains dirty until save or reload.
 pub fn Buffer.refresh_dirty(mut buffer: Buffer) {
-    todo.port<()>("src/buffer.rs:1566 refresh_dirty")
+    if buffer.dirty_revision == buffer.revision { return }
+    buffer.dirty_revision = buffer.revision
+    let .Some(saved) = buffer.saved_content else {
+        buffer.dirty = true
+        return
+    }
+    if buffer.byte_len() != saved.len() {
+        buffer.dirty = true
+        return
+    }
+    // The equal ends exclude all changes since the last exact match. Their
+    // boundaries belong to both UTF-8 strings once the lengths agree again.
+    let start = buffer.equal_prefix
+    let end = saved.len() - buffer.equal_suffix
+    let expected: view str = saved[start..end]
+    buffer.dirty = start < end && !buffer.content.byte_slice(start, end).eq_str(expected)
 }
 
 /// Records the current contents and history revision as the saved state.
 pub fn Buffer.mark_saved(mut buffer: Buffer) {
-    todo.port<()>("src/buffer.rs:1581 mark_saved")
+    let text = buffer.contents()
+    install_saved_image(mut buffer, move text)
 }
 
 /// Number of times this buffer has been saved.
@@ -146,27 +205,40 @@ priv fn disk_change(
     expected: Option<view str>,
     actual: Option<[u8]>
 ) -> Option<ExternalFileChange> {
-    todo.port("src/buffer.rs:722 disk_change")
+    let .Some(saved) = expected else {
+        return if actual.is_some() { .Some(.Created) } else { .None }
+    }
+    let .Some(bytes) = actual else { return .Some(.Deleted) }
+    if bytes.eq(saved) { .None } else { .Some(.Modified) }
 }
 
 priv fn read_disk_contents(
     path: std.path.OsPath
 ) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/buffer.rs:741 read_disk_contents")
-    read_disk_contents(path)?
+    let bytes = std.sys.Fs.read_os(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, .. } => fail buffer_io_error(kind),
+    }
+    .Some(move bytes)
 }
 
 priv fn backing_file_at(
     buffer: Buffer,
     path: std.path.OsPath
 ) -> Option<view BackingFileSnapshot> from { buffer } needs { std.sys.Fs } {
-    todo.port<()>("src/buffer.rs:774 backing_file_at")
-    backing_file_at(buffer, path)
+    if buffer.backing_file is .Some(backing) && red.system.utils.same_file_path(backing.path, path) {
+        return .Some(backing)
+    }
+    .None
 }
 
 /// Keep both diagnostics verbatim, including the :diffdisk, :e!, :w and :w! advice.
 priv fn save_conflict(path: std.path.OsPath, backing: Option<view BackingFileSnapshot>) -> Error {
-    todo.port("src/buffer.rs:780 save_conflict")
+    let name = escape_name(path.to_str_lossy(), true)
+    if backing.is_none() {
+        return Error { message: "Refusing to overwrite existing file $name; it was not opened or saved by Red" }
+    }
+    Error { message: "File changed on disk since Red last read or saved it: $name; use :diffdisk to compare, :e! to reload, :w <file> to save elsewhere, or :w! to overwrite" }
 }
 
 /// Missing baseline without force uses red.system.file_io.write_new_file.
@@ -180,6 +252,116 @@ priv fn write_buffer_contents(
     contents: [u8],
     force: bool
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/buffer.rs:862 write_buffer_contents")
-    write_buffer_contents(buffer, path, contents, force)?
+    let backing = backing_file_at(buffer, path)
+    let expected = disk_image(buffer, backing)
+    if !force && expected.is_none() {
+        red.system.file_io.write_new_file(path, contents) catch {
+            red.system.save.Error { cause: .Io(error), .. } => {
+                if error.kind == .Exists { fail save_conflict(path, backing) }
+                fail buffer_io_error(error.kind)
+            },
+            red.system.save.Error { cause: .Rejected(message), .. } => fail Error { message: message.clone() },
+            red.system.save.Error { cause: .TooLarge { .. }, .. } => fail Error { message: "file too large" },
+        }
+        return
+    }
+    let fd = open_destination(path, force) catch {
+        std.sys.IoError { kind, .. } => {
+            if !force && kind == .NotFound { fail save_conflict(path, backing) }
+            fail buffer_io_error(kind)
+        },
+    }
+    write_open_file(buffer, move fd, path, contents, force, backing) catch {
+        std.sys.IoError { kind, .. } => fail buffer_io_error(kind),
+        _ => ?,
+    }
+}
+
+priv fn install_saved_image(mut buffer: Buffer, move text: str) {
+    buffer.saved_content = .Some(move text)
+    buffer.backing_file = if buffer.file is .Some(file) {
+        .Some(BackingFileSnapshot { path: std.path.OsPath.from_str(file), contents: .Saved })
+    } else { .None }
+    buffer.external_file_change = .None
+    buffer.undo_history.mark_saved()
+    buffer.dirty = false
+    buffer.dirty_revision = buffer.revision
+    buffer.save_generation = buffer.save_generation.wrapping_add(1)
+}
+
+priv fn disk_image(
+    buffer: Buffer,
+    backing: Option<view BackingFileSnapshot>
+) -> Option<view str> from { buffer, backing } {
+    let .Some(file) = backing else { return .None }
+    match file.contents {
+        .Saved => buffer.saved_contents_snapshot(),
+        .Missing => .None,
+        .Separate(text) => .Some(text),
+    }
+}
+
+priv fn disk_bytes(actual: Option<Vec<u8>>) -> Option<[u8]> from { actual } {
+    if actual is .Some(bytes) { .Some(bytes.view_of()) } else { .None }
+}
+
+priv fn open_destination(
+    path: std.path.OsPath,
+    force: bool
+) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !force { return std.sys.Fs.open_os(path, .ReadWrite)? }
+    std.sys.Fs.open_os(path, .WriteOnly) catch {
+        std.sys.IoError { kind: .NotFound, .. } => std.sys.Fs.open_os(path, .ReadWriteCreate)?,
+        _ => ?,
+    }
+}
+
+priv fn write_open_file(
+    buffer: Buffer,
+    move fd: std.os.Fd,
+    path: std.path.OsPath,
+    contents: [u8],
+    force: bool,
+    backing: Option<view BackingFileSnapshot>
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let metadata = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail buffer_io_error(kind)
+        },
+    }
+    if metadata.kind != .File {
+        defer std.sys.Fs.close_quiet(move fd)
+        if !force { buffer.ensure_backing_file_unchanged(path)? }
+        std.sys.Fs.write_all(fd, contents)?
+        return
+    }
+    let .Some(lock) = red.system.private_storage.WorkspaceLock.try_lock_file(move fd)? else {
+        fail Error { message: "File is locked: ${escape_name(path.to_str_lossy(), true)}. Retry the save." }
+    }
+    defer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
+    let file = lock.file()
+    if !force && disk_image(buffer, backing) is .Some(expected) {
+        let actual = red.system.file_io.read_bounded_bytes(file, std.sys.Fs.size(file)?, expected.len())?
+        if disk_change(.Some(expected), disk_bytes(actual)).is_some() { fail save_conflict(path, backing) }
+    }
+    // Positional writes start at zero on the same locked descriptor after the read.
+    let at: u64 = 0
+    while at < contents.len() {
+        let written = std.sys.Fs.write_at(file, at, contents[at..])?
+        if written == 0 { fail Error { message: "failed to write whole buffer" } }
+        at += written
+    }
+    std.sys.Fs.truncate(file, contents.len())?
+}
+
+priv fn buffer_io_error(kind: std.sys.IoKind) -> Error {
+    let code = match kind {
+        .NotFound => std.os.ENOENT, .Denied => std.os.EACCES, .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR, .IsDir => std.os.EISDIR, .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY, .TimedOut => std.os.ETIMEDOUT, .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN, .Other(code) => code,
+        .UnexpectedEof => return Error { message: kind.message() },
+    }
+    Error { message: "${kind.message()} (os error $code)" }
 }

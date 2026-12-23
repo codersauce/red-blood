@@ -1,0 +1,210 @@
+// Generate the payload conversions for src/action.rs from the same variants
+// as the serde name index. Only non-unit, serializable cases need field code.
+namespace red.config
+
+@deriver(red.config.derive_wire_payload, attr_owner: red.config.Wire, uses: [
+    red.config.wire_read, red.config.wire_write, red.config.wire_invalid,
+    red.config.wire_read_char, red.config.wire_write_char,
+    red.config.wire_read_modifiers, red.config.wire_write_modifiers,
+    red.config.wire_read_custom, red.config.wire_write_custom
+])
+pub trait WirePayload {
+    fn describe(tag: u64) -> (str, u64) from {}
+    fn read_payload(tag: u64, input: WireInput) -> Self from {} fails { ActionError }
+    fn write_payload(item: Self, mut writer: std.json.Writer) fails { ActionError }
+}
+
+@budget(max_steps: 2_000_000)
+pub fn derive_wire_payload(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let builder = std.meta.builder(schema)
+        let variants = schema.variants()
+        let (read, write) = wire_payloads(schema, mut builder, variants)?
+        let describe = wire_descriptions(schema, mut builder, variants)?
+        std.meta.emit(builder, [read, write, describe])
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason }
+    }
+}
+
+priv fn wire_payloads(
+    schema: std.meta.Schema,
+    mut builder: std.meta.Builder,
+    variants: [std.meta.Variant]
+) -> (std.meta.ImplFn, std.meta.ImplFn) fails { std.meta.Refused } {
+    let reads: Vec<std.meta.MatchArm> = []
+    let writes: Vec<std.meta.MatchArm> = []
+    for tag in 0..variants.len() {
+        let v = variants[tag]
+        if v.fields.is_empty() || std.meta.attr_bool(v.attrs, "skip")? { continue }
+        let read_tag = std.meta.push_pat(mut builder, .U64(tag))
+        let write_pat = std.meta.variant_bind_pat(mut builder, schema.target, v.name, "arg_", v.fields)
+        let (read, write) = wire_fields(schema, mut builder, v)?
+        reads.push(std.meta.arm(mut builder, read_tag, read))
+        writes.push(std.meta.arm(mut builder, write_pat, write))
+    }
+
+    let invalid = std.meta.declared_use(schema, "red.config.wire_invalid")?
+    let error = std.meta.fn_call(mut builder, invalid, [])
+    let bad = std.meta.push_expr(mut builder, .Fail(error))
+    let other = std.meta.wild_pat(mut builder)
+    reads.push(std.meta.arm(mut builder, other, bad))
+    writes.push(std.meta.arm(mut builder, other, bad))
+    let first = std.meta.param(mut builder, 0)
+    let read = std.meta.match_expr(mut builder, first, reads)
+    let write = std.meta.match_expr(mut builder, first, writes)
+    (
+        std.meta.ImplFn { name: "read_payload", overflow: .Default, body: read },
+        std.meta.ImplFn { name: "write_payload", overflow: .Default, body: write }
+    )
+}
+
+priv fn wire_fields(
+    schema: std.meta.Schema,
+    mut builder: std.meta.Builder,
+    variant: std.meta.Variant
+) -> (std.meta.Expr, std.meta.Expr) fails { std.meta.Refused } {
+    let fields: Vec<std.meta.FieldInit> = []
+    let writes: Vec<std.meta.Expr> = []
+    let second = std.meta.param(mut builder, 1)
+    for i in 0..variant.fields.len() {
+        let field = variant.fields[i]
+        let name = if variant.positional { "" } else { field.name.clone() }
+        let key = std.meta.str_lit(mut builder, name)
+        let index = std.meta.u64_lit(mut builder, i)
+        // Blood uses u64 for both usize and Rust's explicit 64-bit IDs and ranges.
+        let kind = if variant.name == "OpenBufferById" { "u64" }
+            else if variant.name == "BufferDo" && field.name != "command" { "optional u64" }
+            else { wire_field_kind(schema, field.ty) }
+        let kind_arg = std.meta.str_lit(mut builder, kind)
+        let value = wire_field_call(schema, mut builder, field, kind, "read", [
+            std.meta.read_arg(second), std.meta.read_arg(index),
+            std.meta.read_arg(key), std.meta.read_arg(kind_arg)
+        ])?
+        fields.push(std.meta.FieldInit { name: field.name.clone(), value })
+
+        let local = std.meta.local(mut builder, "arg_${field.name}")
+        writes.push(wire_field_call(schema, mut builder, field, kind, "write", [
+            std.meta.inout_arg(second), std.meta.read_arg(key), std.meta.read_arg(local)
+        ])?)
+    }
+    let read = if variant.positional {
+        std.meta.positional_variant(mut builder, schema.target, variant.name, fields)
+    } else {
+        std.meta.push_expr(mut builder, .EnumInit {
+            ty: schema.target, type_args: [], variant: variant.name.clone(), fields
+        })
+    }
+    (read, std.meta.block_stmts(mut builder, writes))
+}
+
+priv fn wire_field_call(
+    schema: std.meta.Schema,
+    mut builder: std.meta.Builder,
+    field: std.meta.Field,
+    kind: str,
+    operation: str,
+    move args: Vec<std.meta.CallArg>
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let suffix = if field.refined.is_some() { "_char" }
+        else if field.name == "modifiers" { "_modifiers" }
+        else if kind.starts_with("custom") { "_custom" } else { "" }
+    let callee = std.meta.declared_use(schema, "red.config.wire_$operation$suffix")?
+    let types: Vec<std.meta.Ty> = if suffix == "_char" || suffix == "_modifiers" { [] } else { [field.ty] }
+    let call = std.meta.push_expr(mut builder, .Call {
+        callee, type_args: types, has_member: false, member: "", args: move args
+    })
+    if operation == "write" && suffix != "_custom" { return call }
+    std.meta.push_expr(mut builder, .Propagate(call))
+}
+
+priv fn wire_field_kind(schema: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(schema, ty) {
+        .Scalar(.U64) => "usize",
+        .Scalar(.U16) => "u16",
+        .Scalar(.U8) => "u8",
+        .Scalar(.I32) => "i32",
+        .Scalar(.I64) => "i64",
+        .Bool => "a boolean",
+        .Str => "a string",
+        .Named { def, .. } => {
+            let info = std.meta.def_info(schema, def)
+            let path = if info.generic_path.is_empty() { info.path } else { info.generic_path }
+            if path == "std.Box" { return "custom" }
+            if path == "std.Option" || path == "std.Vec" {
+                let item = std.meta.instance_item(schema, ty, path)
+                if item is .Some(inner) {
+                    let kind = wire_field_kind(schema, inner)
+                    if kind == "custom" {
+                        return if path == "std.Option" { "custom option" } else { "custom" }
+                    }
+                    if path == "std.Option" { return "optional $kind" }
+                }
+            }
+            if path == "std.json.Value" { return "custom" }
+            if info.name is "PickerHandle" | "ComposerHandle" { return "i32" }
+            if info.name is "NotificationId" | "BufferId" { return "u64" }
+            if info.name is "ThemeBrowserAction" | "MessageAction" | "HistoryAction" | "PickerItem"
+                | "ProgressParams" | "CatalogPackage" | "CommitCharacter" {
+                return "custom"
+            }
+            if info.shape is .Enum { variants, .. } && path != "std.Option" {
+                return wire_enum_expected(info.name, variants)
+            }
+            info.name.clone()
+        },
+        .Tuple(_) => "custom",
+        _ => "value",
+    }
+}
+
+// Serde lists the spellings of unit enums in declaration order. The three
+// snake_case enums and the lowercase location target use ASCII names.
+priv fn wire_enum_expected(name: str, variants: [std.meta.Variant]) -> str {
+    let choices: Vec<str> = []
+    for variant in variants {
+        if !variant.fields.is_empty() { return name.clone() }
+        let spelling = match name {
+            "AgentUnsavedChoice" | "TutorialTrack" | "TextPanelTurnPart" =>
+                std.text.camel_case(variant.name, '_'),
+            "OpenLocationTarget" => std.text.ascii_lower_str(variant.name),
+            _ => variant.name.clone(),
+        }
+        choices.push("`$spelling`")
+    }
+    if choices.len() <= 2 { return std.text.join(choices, " or ") }
+    "one of ${std.text.join(choices, ", ")}"
+}
+
+// Serde uses the original enum and variant names in length and skip errors.
+// The five nested enums keep their own type names.
+priv fn wire_descriptions(
+    schema: std.meta.Schema,
+    mut builder: std.meta.Builder,
+    variants: [std.meta.Variant]
+) -> std.meta.ImplFn fails { std.meta.Refused } {
+    let name = std.meta.def_info(schema, schema.target).name
+    let owner = match name {
+        "MessageAction" | "HistoryAction" | "ThemeBrowserAction"
+        | "PickerCallback" | "ComposerCallback" => name,
+        _ => "Action",
+    }
+    let arms: Vec<std.meta.MatchArm> = []
+    for tag in 0..variants.len() {
+        let v = variants[tag]
+        if !std.meta.attr_bool(v.attrs, "skip")? && (v.fields.is_empty() || v.positional) { continue }
+        let pat = std.meta.push_pat(mut builder, .U64(tag))
+        let label = std.meta.str_lit(mut builder, "$owner::${v.name}")
+        let size = std.meta.u64_lit(mut builder, v.fields.len())
+        let pair = std.meta.push_expr(mut builder, .Tuple([label, size]))
+        arms.push(std.meta.arm(mut builder, pat, pair))
+    }
+    let other = std.meta.wild_pat(mut builder)
+    let empty = std.meta.str_lit(mut builder, "")
+    let zero = std.meta.u64_lit(mut builder, 0)
+    let unused = std.meta.push_expr(mut builder, .Tuple([empty, zero]))
+    arms.push(std.meta.arm(mut builder, other, unused))
+    let tag = std.meta.param(mut builder, 0)
+    let body = std.meta.match_expr(mut builder, tag, arms)
+    std.meta.ImplFn { name: "describe", overflow: .Default, body }
+}

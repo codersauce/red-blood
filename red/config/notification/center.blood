@@ -73,8 +73,8 @@ pub fn NotificationCenter.get(
     center: NotificationCenter,
     id: NotificationId
 ) -> Option<view Notification> from { center } {
-    todo.port<()>("src/notification.rs:530 get")
-    NotificationCenter.get(center, id)
+    let index = (try notification_index(center, id)).ok()?
+    center.records.get_view(index)
 }
 
 pub fn NotificationCenter.publish(
@@ -82,8 +82,30 @@ pub fn NotificationCenter.publish(
     move notice: Notice,
     now: NotificationTime
 ) -> NotificationId fails { NotificationError } {
-    todo.port<()>("src/notification.rs:577 publish")
-    NotificationCenter.publish(mut center, move notice, now)?
+    if notice.key is .Some(key) { validate_notification_key(key)? }
+    let content = bounded_content(move notice.content)
+    let display = notice_display_state(notice.lifetime, now.monotonic)
+    let read = notice.attention == .Quiet
+    if notice.key is .Some(key) {
+        if active_key(center, notice.source, key, now.monotonic) is .Some(index) {
+            if center.records[index].state != .Notice { fail .KeyInUse }
+            let id = center.records[index].id
+            replace_notice(mut center.records[index], notice.severity, notice.attention,
+                notice.display_priority, move content, display, now)
+            center.changed()
+            return id
+        }
+    }
+
+    let id = center.allocate(now.monotonic)?
+    center.records.push(Notification {
+        id, source: move notice.source, key: move notice.key, severity: notice.severity,
+        attention: notice.attention, content_version: 0, content: move content,
+        state: .Notice, created_at: now.wall, updated_at: now.wall, occurrences: 1, read,
+        display_priority: notice.display_priority, priority: .Background, display
+    })
+    center.changed()
+    id
 }
 
 pub fn NotificationCenter.begin_progress(
@@ -94,8 +116,18 @@ pub fn NotificationCenter.begin_progress(
     priority: ProgressPriority,
     now: NotificationTime
 ) -> NotificationId fails { NotificationError } {
-    todo.port<()>("src/notification.rs:630 begin_progress")
-    NotificationCenter.begin_progress(mut center, move source, move key, move content, priority, now)?
+    validate_notification_key(key)?
+    if active_key(center, source, key, now.monotonic).is_some() { fail .KeyInUse }
+    let id = center.allocate(now.monotonic)?
+    center.records.push(Notification {
+        id, source: move source, key: .Some(move key), severity: .Info,
+        attention: .IfMissed, content_version: 0, content: bounded_content(move content),
+        state: .Running(.None), created_at: now.wall, updated_at: now.wall,
+        occurrences: 1, read: false, display_priority: .Normal, priority,
+        display: .UntilAcknowledged
+    })
+    center.changed()
+    id
 }
 
 /// Replaces progress content in place. `None` means indeterminate progress.
@@ -107,8 +139,19 @@ pub fn NotificationCenter.update_progress(
     percentage: Option<u8>,
     now: NotificationTime
 ) -> bool fails { NotificationError } {
-    todo.port<()>("src/notification.rs:667 update_progress")
-    NotificationCenter.update_progress(mut center, id, move content, percentage, now)?
+    let index = notification_index(center, id)?
+    if !center.records[index].is_running() { fail .NotRunning }
+    let bounded = bounded_content(move content)
+    let percent: Option<u8> = if percentage is .Some(p) { .Some(std.num.min(p, 100)) } else { .None }
+    let state = NotificationState.Running(percent)
+    if center.records[index].content == bounded && center.records[index].state == state {
+        return false
+    }
+    center.records[index].content = move bounded
+    center.records[index].state = state
+    center.records[index].updated_at = now.wall
+    center.changed()
+    true
 }
 
 pub fn NotificationCenter.finish_progress(
@@ -118,16 +161,29 @@ pub fn NotificationCenter.finish_progress(
     move content: MessageContent,
     now: NotificationTime
 ) fails { NotificationError } {
-    todo.port<()>("src/notification.rs:692 finish_progress")
-    NotificationCenter.finish_progress(mut center, id, outcome, move content, now)?
+    let index = notification_index(center, id)?
+    if !center.records[index].is_running() { fail .NotRunning }
+    center.records[index].state = .Finished(outcome)
+    center.records[index].severity = progress_severity(outcome)
+    // Completed output belongs in :jobs. An actionable issue needs a separate notice.
+    center.records[index].attention = .Quiet
+    center.records[index].content_version = center.records[index].content_version.wrapping_add(1)
+    center.records[index].content = bounded_content(move content)
+    center.records[index].updated_at = now.wall
+    center.records[index].display = notice_display_state(.Transient(DEFAULT_NOTICE_DURATION), now.monotonic)
+    center.records[index].read = true
+    center.changed()
 }
 
 pub fn NotificationCenter.mark_read(
     mut center: NotificationCenter,
     id: NotificationId
 ) fails { NotificationError } {
-    todo.port<()>("src/notification.rs:718 mark_read")
-    NotificationCenter.mark_read(mut center, id)?
+    let index = notification_index(center, id)?
+    if !center.records[index].read {
+        center.records[index].read = true
+        center.changed()
+    }
 }
 
 /// Hides a notice/completion. Running work is only marked read, never cancelled.
@@ -135,8 +191,10 @@ pub fn NotificationCenter.acknowledge(
     mut center: NotificationCenter,
     id: NotificationId
 ) fails { NotificationError } {
-    todo.port<()>("src/notification.rs:728 acknowledge")
-    NotificationCenter.acknowledge(mut center, id)?
+    let index = notification_index(center, id)?
+    center.records[index].read = true
+    if !center.records[index].is_running() { center.records[index].display = .Hidden }
+    center.changed()
 }
 
 /// Resolves a condition without claiming the user has read it.
@@ -145,26 +203,31 @@ pub fn NotificationCenter.resolve(
     mut center: NotificationCenter,
     id: NotificationId
 ) fails { NotificationError } {
-    todo.port<()>("src/notification.rs:740 resolve")
-    NotificationCenter.resolve(mut center, id)?
+    let index = notification_index(center, id)?
+    if center.records[index].is_running() { fail .StillRunning }
+    center.records[index].display = .Hidden
+    center.changed()
 }
 
-pub fn NotificationCenter.counts(center: NotificationCenter, now: u64) -> NotificationCounts {
-    todo.port("src/notification.rs:750 counts")
+pub fn NotificationCenter.counts(
+    center: NotificationCenter,
+    now: u64
+) -> NotificationCounts {
+    count_records(center, now, .None)
 }
 
 pub fn NotificationCenter.inbox_counts(
     center: NotificationCenter,
     now: u64
 ) -> NotificationCounts {
-    todo.port("src/notification.rs:754 inbox_counts")
+    count_records(center, now, .Some(false))
 }
 
 pub fn NotificationCenter.task_counts(
     center: NotificationCenter,
     now: u64
 ) -> NotificationCounts {
-    todo.port("src/notification.rs:758 task_counts")
+    count_records(center, now, .Some(true))
 }
 
 /// Highest-priority active entry. Updates do not change creation-order ties.
@@ -172,11 +235,104 @@ pub fn NotificationCenter.primary(
     center: NotificationCenter,
     now: u64
 ) -> Option<view Notification> from { center } {
-    todo.port<()>("src/notification.rs:787 primary")
-    NotificationCenter.primary(center, now)
+    let best: Option<u64> = .None
+    for i in 0..center.records.len() {
+        if !center.records[i].is_active(now) { continue }
+        // IDs increase in creation order, so the last equal rank wins.
+        if best is .Some(j) && notification_rank(center.records[i]) < notification_rank(center.records[j]) {
+            continue
+        }
+        best = .Some(i)
+    }
+    center.records.get_view(best?)
 }
 
 /// Explicit history clearing never removes active messages or running work.
-pub fn NotificationCenter.clear_inactive(mut center: NotificationCenter, now: u64) -> u64 {
-    todo.port("src/notification.rs:795 clear_inactive")
+pub fn NotificationCenter.clear_inactive(
+    mut center: NotificationCenter,
+    now: u64
+) -> u64 {
+    let before = center.records.len()
+    center.records.retain { record => record.is_active(now) }
+    let removed = before - center.records.len()
+    if removed > 0 { center.changed() }
+    removed
+}
+
+priv fn NotificationCenter.changed(mut center: NotificationCenter) {
+    center.revision = center.revision.wrapping_add(1)
+}
+
+priv fn notification_index(
+    center: NotificationCenter,
+    id: NotificationId
+) -> u64 fails { NotificationError } {
+    center.records.find_index({ record => record.id == id }) ?? fail .UnknownId
+}
+
+priv fn active_key(
+    center: NotificationCenter,
+    source: NotificationSource,
+    key: NotificationKey,
+    now: u64
+) -> Option<u64> {
+    center.records.find_index { record =>
+        record.source == source && record.key is .Some(existing) && existing == key
+            && !(record.state is .Finished(_)) && record.is_active(now)
+    }
+}
+
+priv fn NotificationCenter.allocate(
+    mut center: NotificationCenter,
+    now: u64
+) -> NotificationId fails { NotificationError } {
+    if center.records.len() >= center.capacity {
+        let index = center.records.find_index { record => !record.is_active(now) }
+        let .Some(oldest) = index else { fail .CapacityReached }
+        let _ = center.records.try_remove(oldest)
+    }
+    let id = NotificationId { value: center.next_id }
+    center.next_id += 1
+    id
+}
+
+priv fn replace_notice(
+    mut record: Notification,
+    severity: Severity,
+    attention: AttentionPolicy,
+    priority: DisplayPriority,
+    move content: MessageContent,
+    display: DisplayState,
+    now: NotificationTime
+) {
+    record.severity = severity
+    record.attention = attention
+    record.display_priority = priority
+    record.content_version = record.content_version.wrapping_add(1)
+    record.content = move content
+    record.display = display
+    record.updated_at = now.wall
+    record.occurrences = record.occurrences.saturating_add(1)
+    record.read = attention == .Quiet
+}
+
+priv fn count_records(
+    center: NotificationCenter,
+    now: u64,
+    tasks: Option<bool>
+) -> NotificationCounts {
+    let counts = NotificationCounts.default()
+    for record in center.records {
+        if tasks is .Some(only_tasks) {
+            if only_tasks == (record.state is .Notice) { continue }
+            if !only_tasks && record.is_dismissed() { continue }
+        }
+        counts.total += 1
+        if record.is_active(now) { counts.active += 1 }
+        if record.is_running() { counts.running += 1 }
+        if !record.read { counts.unread += 1 }
+        if record.needs_acknowledgment(now) { counts.needs_acknowledgment += 1 }
+        if record.is_unseen() { counts.unseen += 1 }
+    }
+    counts
 }

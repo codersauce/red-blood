@@ -1,0 +1,141 @@
+// Scalar diffs for src/buffer.rs::preserves_unsaved_edits. A linear-space
+// Myers search replaces similar::TextDiff. An expired search treats the
+// remaining unmatched region as one replacement.
+namespace red.text.buffer
+
+@derive(Copy)
+priv struct Span {
+    priv start: u64
+    priv end: u64
+}
+
+@derive(Copy)
+priv struct DiffRegion {
+    priv old: Span
+    priv new: Span
+}
+
+// At the edge of an insertion an agent may add text. At a deletion
+// point it must neither reinsert text nor replace the following scalar.
+priv fn protected_overlap(user: Span, agent: Span) -> bool {
+    if user.start == user.end {
+        if agent.start == agent.end { return user.start == agent.start }
+        return agent.start <= user.start && user.start < agent.end
+    }
+    user.start < agent.end && agent.start < user.end
+}
+
+priv fn changed_spans(before: str, after: str, use_new: bool) -> Vec<Span> needs { std.sys.Clock } {
+    let old = diff_scalars(before)
+    let new = diff_scalars(after)
+    let deadline = std.sys.Clock.now().saturating_add(UNSAVED_DIFF_TIMEOUT_MS * 1_000_000)
+    let regions: Vec<DiffRegion> = [DiffRegion {
+        old: Span { start: 0, end: old.len() }, new: Span { start: 0, end: new.len() },
+    }]
+    let spans: Vec<Span> = []
+    while (try regions.pop()).ok() is .Some(part) {
+        let trimmed = trim_common(part, old, new)
+        let left = old.view_of()[trimmed.old.start..trimmed.old.end]
+        let right = new.view_of()[trimmed.new.start..trimmed.new.end]
+        if left.len() == 0 && right.len() == 0 { continue }
+        if left.len() > 0 && right.len() > 0 {
+            if middle_split(left, right, deadline) is .Some(split) &&
+                split != (0, 0) && split != (left.len(), right.len()) {
+                split_region(mut regions, trimmed, split)
+                continue
+            }
+        }
+        let span = if use_new { trimmed.new } else { trimmed.old }
+        // Consecutive insert/delete operations form one replacement.
+        if !spans.is_empty() && spans[spans.len() - 1].end == span.start {
+            spans[spans.len() - 1].end = span.end
+        } else { spans.push(span) }
+    }
+    spans
+}
+
+priv fn trim_common(part: DiffRegion, old: [std.text.Char], new: [std.text.Char]) -> DiffRegion {
+    let a = part.old
+    let b = part.new
+    while a.start < a.end && b.start < b.end && old[a.start] == new[b.start] {
+        a.start += 1
+        b.start += 1
+    }
+    while a.start < a.end && b.start < b.end && old[a.end - 1] == new[b.end - 1] {
+        a.end -= 1
+        b.end -= 1
+    }
+    DiffRegion { old: a, new: b }
+}
+
+priv fn split_region(mut stack: Vec<DiffRegion>, part: DiffRegion, split: (u64, u64)) {
+    let a = part.old.start + split.0
+    let b = part.new.start + split.1
+    stack.push(DiffRegion { old: Span { start: a, ..part.old }, new: Span { start: b, ..part.new } })
+    stack.push(DiffRegion { old: Span { end: a, ..part.old }, new: Span { end: b, ..part.new } })
+}
+
+// Each frontier holds the furthest old-text offset reachable with i deletions
+// and depth-i insertions. Visiting i in descending order preserves the two
+// previous-depth neighbors until both have been read.
+priv fn middle_split(
+    old: [std.text.Char],
+    new: [std.text.Char],
+    deadline: u64
+) -> Option<(u64, u64)> needs { std.sys.Clock } {
+    let forward: Vec<i64> = [0]
+    let reverse: Vec<i64> = [0]
+    let limit = (old.len() + new.len() + 1) / 2
+    for depth in 1..=limit {
+        if std.sys.Clock.now() >= deadline { return .None }
+        if advance_frontier(mut forward, reverse, old, new, false) is .Some(point) { return .Some(point) }
+        if advance_frontier(mut reverse, forward, old, new, true) is .Some(point) { return .Some(point) }
+    }
+    .None
+}
+
+priv fn advance_frontier(
+    mut offsets: Vec<i64>,
+    opposite: [i64],
+    old: [std.text.Char],
+    new: [std.text.Char],
+    backward: bool
+) -> Option<(u64, u64)> {
+    let depth = offsets.len()
+    offsets.push(-1)
+    let distance = (depth + opposite.len() - 1).to_i64()
+    let twice_deletions = distance + old.len().to_i64() - new.len().to_i64()
+    for step in 0..=depth {
+        let i = depth - step
+        let x = offsets[i]
+        let diagonal = i.to_i64() - step.to_i64()
+        if x >= 0 && x - diagonal > new.len().to_i64() { x = -1 }
+        if i > 0 && offsets[i - 1] >= 0 && offsets[i - 1] < old.len().to_i64() {
+            x = std.num.max(x, offsets[i - 1] + 1)
+        }
+        offsets[i] = x
+        if x < 0 { continue }
+        let a = x.to_u64()
+        let b = (x - diagonal).to_u64()
+        while a < old.len() && b < new.len() {
+            let left = if backward { old.len() - 1 - a } else { a }
+            let right = if backward { new.len() - 1 - b } else { b }
+            if old[left] != new[right] { break }
+            a += 1
+            b += 1
+        }
+        offsets[i] = a.to_i64()
+        let other = (twice_deletions / 2 - i.to_i64()).to_u64()
+        if twice_deletions % 2 == 0 && other < opposite.len() &&
+            opposite[other] >= (old.len() - a).to_i64() {
+            return if backward { .Some((old.len() - a, new.len() - b)) } else { .Some((a, b)) }
+        }
+    }
+    .None
+}
+
+priv fn diff_scalars(text: str) -> Vec<std.text.Char> {
+    let values: Vec<std.text.Char> = Vec.with_capacity(text.char_count())
+    for c in text.chars() { values.push(c) }
+    values
+}
