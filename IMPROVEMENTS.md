@@ -215,7 +215,7 @@ You approved the first two after the pilot, and the third after phase 2. They ca
 
 - **Today:** red's text buffer also ends a line at a lone `\r`, VT, FF, NEL, U+2028 and U+2029, and vimlet only at `\n`. So `dd` can delete two lines. Inside vimlet, about 20 places check for `\n` or `\r` themselves, with three different rules.
 - **In the port:** Only a line feed ends a line, and a `\r` right before it belongs to the ending, as in Neovim. Any other `\r` is text and counts as punctuation. `rope`, `vimlet` and red follow the same rule, and so does [vimlet's pull request 7](https://github.com/codersauce/vimlet/pull/7). Done, except for the parts of red that aren't ported yet.
-- **Keep:** Everything about `\n` and `\r\n`. You approved the recordings that changed.
+- **Keep:** Everything about `\n` and `\r\n`. A lone `\r` in pasted text still becomes a line break, because terminals send one for each. You approved the recordings that changed.
 
 ## Small ones
 
