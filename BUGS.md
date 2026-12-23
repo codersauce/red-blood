@@ -174,6 +174,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed by running it. Found by Ada in the job `cmark-blocks`.
 - **The port** keeps it.
 
+### pulldown-cmark 0.13.6: a link's title in a table can lose a pipe
+
+- **Where:** `scan_link_title` in `src/parse.rs`. After `\\|` it goes on to look for a backslash escape at the pipe, and drops the pipe if punctuation follows.
+- **What happens:** in a table, `[x](y "a\\|!b")` gets the title `a!b`. It should be `a|!b`, as with `\|`.
+- **Status:** confirmed by running it. Found by Ada in the job `cmark-inlines`.
+- **The port** keeps it.
+
 ### unicase 2.9.0: a letter that folds to three comes out in the wrong order
 
 - **Where:** `Fold::next` in `src/unicode/mod.rs`. `ﬃ` becomes `iff` instead of `ffi`.

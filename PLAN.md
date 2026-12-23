@@ -493,6 +493,8 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - `rope` needs at most twice `ropey`'s time to open, edit and look up lines in `src/editor.rs` (2 MB). If it can't, we stop and rethink it before building on it.
   - A Lua round trip stays under 1 µs. The probe took 0.05 to 0.1.
   - A first parse takes at most 20% longer than in Rust red.
+- **Differences so far:**
+  - `cmark` takes twice as long as Rust: 1.25 against 0.63 ms for 55 KB of Markdown, and the time grows with the size only. Phase 8 checks whether that shows, because there red parses a file once per change instead of several times.
 - **If we stop here,** each library is useful to other Blood programs.
 
 ### 3. First editor
