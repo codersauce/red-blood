@@ -1,5 +1,20 @@
-// Delimiter lookup before paint and projection into visible cells. From src/editor/rendering.rs.
+// Delimiter lookup and projection from src/editor/rendering.rs. The editor owns
+// the full revision index from src/matchit.rs, so its scan lives here too.
 namespace red.editor
+
+priv struct DelimiterPair {
+    priv open: std.text.Char
+    priv close: std.text.Char
+    priv stack: Vec<u64> = []
+}
+
+@derive(Copy)
+priv enum BracketScanState {
+    Code
+    Quoted(std.text.Char)
+    LineComment
+    BlockComment
+}
 
 /// Preparation only. Probe the cursor and, in Insert, the preceding scalar.
 /// Only a configured delimiter can trigger building the revision-specific index.
@@ -10,8 +25,17 @@ priv fn matching_bracket_positions(
     mode: red.editing.Mode,
     mut syntax: Syntax
 ) -> Option<[red.text.undo.TextPosition; 2]> needs { red.filetype.Callback } {
-    todo.port<()>("src/editor/rendering.rs:3403 matching_bracket_positions")
-    matching_bracket_positions(documents, settings, screen, mode, mut syntax)
+    if !is_normal(mode) && !is_insert(mode) && !is_visual(mode) { return .None }
+    let cursor = cursor_text_position(documents, screen)
+    let source = active_buffer(documents)?
+    let config = settings.config.matchit
+    let bracket = bracket_at_cursor(source, cursor, config, mode)?
+
+    let language = buffer_language_id(settings, mut syntax, source)
+    let partner = bracket_partner(
+        mut syntax.bracket_match_cache, source, bracket, config, language is .Some("rust")
+    )?
+    .Some([bracket, partner])
 }
 
 /// Project into reusable storage for the active, unobscured window only.
@@ -22,7 +46,21 @@ priv fn matching_bracket_points(
     positions: [red.text.undo.TextPosition; 2],
     mut points: Vec<red.ui.Point>
 ) {
-    todo.port("src/editor/rendering.rs:3442 matching_bracket_points")
+    points.clear()
+    if !window.active { return }
+    let .Some(index) = buffer_index(documents, window.buffer_id) else { return }
+    let tabs = viewport.key.break_indent.tab_width
+    // Vim is the only editing model of source rows in this port.
+    let model = red.config.EditingModel.default()
+    for position in positions {
+        let .Some(line) = documents.buffers[index].line_text(position.line) else { continue }
+        let text = line.as_str()
+        let start = scalar_column(model, text, position.character, tabs)
+        let end = scalar_column(model, text, position.character.saturating_add(1), tabs)
+        display_col_range_points_in_layout(
+            documents, window, viewport.layout, position.line, start, end, mut points
+        )
+    }
 }
 
 /// Use prepared points. Skip the synthetic cursor cell so its contrast does
@@ -34,5 +72,158 @@ priv fn render_matching_brackets_in_window(
     window: red.editing.window.Window,
     rows: PaintRows
 ) {
-    todo.port("src/editor/rendering.rs:3480 render_matching_brackets_in_window")
+    if !window.active || editor.dialogs.current_dialog.is_some() || frame.brackets.is_empty() { return }
+    let cursor: Option<(u64, u64)> = if editor.uses_synthetic_block_cursor() {
+        frame.cursor
+    } else {
+        .None
+    }
+    for point in frame.brackets {
+        if !paints_row(rows, point.y) || cursor == .Some((point.x, point.y))
+            || point.x >= buffer.width || point.y >= buffer.height {
+            continue
+        }
+        let index = point.y * buffer.width + point.x
+        if index < buffer.cells.len() {
+            let content = buffer.cells[index].style
+            buffer.cells[index].style = editor.theme().matched_bracket_style(content)
+        }
+    }
+}
+
+// An unmatched delimiter under the cursor still wins over its predecessor.
+priv fn bracket_at_cursor(
+    source: red.text.buffer.Buffer,
+    cursor: red.text.undo.TextPosition,
+    config: red.config.MatchitConfig,
+    mode: red.editing.Mode
+) -> Option<red.text.undo.TextPosition> {
+    if red.syntax.matchit.BracketMatchCache.is_configured_delimiter(source, cursor, config) {
+        return .Some(cursor)
+    }
+    if !is_insert(mode) || cursor.character == 0 { return .None }
+    let previous = red.text.undo.TextPosition.new(cursor.line, cursor.character - 1)
+    if red.syntax.matchit.BracketMatchCache.is_configured_delimiter(source, previous, config) {
+        return .Some(previous)
+    }
+    .None
+}
+
+priv fn bracket_partner(
+    mut cache: Option<BracketMatchCache>,
+    source: red.text.buffer.Buffer,
+    position: red.text.undo.TextPosition,
+    config: red.config.MatchitConfig,
+    is_rust: bool
+) -> Option<red.text.undo.TextPosition> {
+    let index = source.position_to_char_idx(position)
+    if cache is .Some(entry) && entry.buffer_id == source.id()
+        && entry.revision == source.revision() && entry.is_rust == is_rust
+        && entry.configured_pairs == config.pairs {
+        return .Some(source.char_idx_to_position(entry.matches.lookup(index)?))
+    }
+
+    let matches = index_brackets(source.contents_snapshot(), config, is_rust)
+    let partner = matches.lookup(index)
+    cache = .Some(BracketMatchCache {
+        buffer_id: source.id(), revision: source.revision(), is_rust,
+        configured_pairs: config.pairs.clone(), matches: move matches
+    })
+    .Some(source.char_idx_to_position(partner?))
+}
+
+priv fn index_brackets(
+    text: view rope.Rope,
+    config: red.config.MatchitConfig,
+    is_rust: bool
+) -> Map<u64, u64> {
+    let pairs = delimiter_pairs(config)
+    let matches: Map<u64, u64> = Map.new()
+    let state: BracketScanState = .Code
+    let index: u64 = 0
+    let characters = text.chars()
+    while characters.next() is .Some(character) {
+        let at = index
+        index += 1
+        match state {
+            .LineComment => {
+                if character == '\n' { state = .Code }
+            },
+            .BlockComment => {
+                if character == '*' && text.get_char(index) is .Some('/') {
+                    let _ = characters.next()
+                    index += 1
+                    state = .Code
+                }
+            },
+            .Quoted(quote) => {
+                if character == '\\' {
+                    let _ = characters.next()
+                    index += 1
+                } else if character == quote { state = .Code }
+            },
+            .Code => {
+                state = bracket_code_state(text, at, character, is_rust)
+                if state is .LineComment | .BlockComment {
+                    let _ = characters.next()
+                    index += 1
+                } else if state is .Code && character != '\'' {
+                    record_bracket(mut pairs, mut matches, at, character)
+                }
+            },
+        }
+    }
+    matches
+}
+
+priv fn delimiter_pairs(config: red.config.MatchitConfig) -> Vec<DelimiterPair> {
+    let pairs: Vec<DelimiterPair> = []
+    for pair in config.pairs {
+        if pair[0].char_count() != 1 || pair[1].char_count() != 1 { continue }
+        pairs.push(.{ open: pair[0].decode_char(0).c, close: pair[1].decode_char(0).c })
+    }
+    pairs
+}
+
+priv fn bracket_code_state(
+    text: rope.Rope,
+    index: u64,
+    character: std.text.Char,
+    is_rust: bool
+) -> BracketScanState {
+    if character == '/' {
+        match text.get_char(index + 1) {
+            .Some('/') => return .LineComment,
+            .Some('*') => return .BlockComment,
+            _ => {},
+        }
+    }
+    if character == '\'' {
+        // A Rust lifetime or loop label consumes the apostrophe without
+        // opening a string. An immediate closing quote keeps 'a' quoted.
+        if is_rust && text.get_char(index + 1) is .Some(next)
+            && (next == '_' || (std.text.is_alphabetic(next) && unicode.is_alphanumeric(next)))
+            && !(text.get_char(index + 2) is .Some('\'')) {
+            return .Code
+        }
+        return .Quoted(character)
+    }
+    if character == '"' { .Quoted(character) } else { .Code }
+}
+
+// Each configured pair nests independently, including pairs sharing a token.
+priv fn record_bracket(
+    mut pairs: Vec<DelimiterPair>,
+    mut matches: Map<u64, u64>,
+    index: u64,
+    character: std.text.Char
+) {
+    for pair in mut pairs {
+        if character == pair.open {
+            pair.stack.push(index)
+        } else if character == pair.close && (try pair.stack.pop()) is .Ok(open) {
+            matches.insert(open, index)
+            matches.insert(index, open)
+        }
+    }
 }
