@@ -6,7 +6,8 @@ namespace tty
 priv struct UnixSource {
     priv tty_fd: i32
     priv owns_tty_fd: bool
-    priv resize_fd: i32
+    priv input_ended: bool = false
+    priv has_waker: bool = false
     priv poll: std.sys.Poller
     priv ready: Vec<std.sys.PollEvent>
     priv parser: Parser
@@ -14,14 +15,38 @@ priv struct UnixSource {
     priv tty_buffer: [u8; 1024]
 }
 
-/// Register the terminal and SIGWINCH with the poller. Roll back partial setup on failure.
+priv const TTY_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
+
+/// Maximum delay before checking a shared waker.
+priv const WAKE_INTERVAL_NS: u64 = 10_000_000
+
+/// Register the terminal, then start the resize watch. Roll back partial setup on failure.
 priv fn open_source() -> UnixSource needs { SourceServices } fails { std.sys.IoError } {
-    fail todo.port<std.sys.IoError>("vendor/crossterm/src/event/source/unix/mio.rs:35 new")
+    let owns_tty_fd = (try get_mode(STDIN)).is_err()
+    let tty_fd = if owns_tty_fd { open_terminal(std.os.O_RDWR)? } else { STDIN }
+    register_input(tty_fd, owns_tty_fd)?
+}
+
+priv fn register_input(
+    tty_fd: i32,
+    owns_tty_fd: bool
+) -> UnixSource needs { SourceServices } fails { std.sys.IoError } {
+    errdefer { if owns_tty_fd { let _ = try close_descriptor(tty_fd) } }
+    let poll = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll, tty_fd, TTY_TOKEN, std.sys.Interest.of(.Readable))?
+    watch_resize(tty_fd)?
+    UnixSource { tty_fd, owns_tty_fd, poll, ready: [], parser: Parser.new(), tty_buffer: [0; 1024] }
 }
 
 /// Unregister SIGWINCH and close the poller and any owned descriptors.
 priv fn close_source(move source: UnixSource) needs { SourceServices } fails { std.sys.IoError } {
-    fail todo.port<std.sys.IoError>("vendor/crossterm/src/terminal/sys/file_descriptor.rs:55 drop")
+    // A negative input discards the resize watch without flushing the tty.
+    let _ = std.os.term_leave(-1)
+    let poll = move source.poll
+    let closed = try std.sys.Poll.close(mut poll)
+    if source.owns_tty_fd { close_descriptor(source.tty_fd)? }
+    (move closed)?
 }
 
 /// Drain parsed events before polling. Retry interrupted system calls, but report an
@@ -30,5 +55,94 @@ priv fn try_read(
     mut source: UnixSource,
     timeout_ns: Option<u64>
 ) -> Option<InternalEvent> needs { InputServices } fails { std.sys.IoError } {
-    fail todo.port<std.sys.IoError>("vendor/crossterm/src/event/source/unix/mio.rs:67 try_read")
+    let parsed = source.parser.next()
+    if parsed.is_some() { return move parsed }
+    let start = std.sys.Clock.now()
+    loop {
+        if source.ready.is_empty() {
+            let left = remaining(timeout_ns, start)
+            let wait = source.parser.poll_timeout(left, std.sys.Clock.now())
+            let resized = wait_ready(mut source, wait) catch {
+                std.sys.IoError { kind, path } => {
+                    if kind.is_interrupted() { continue }
+                    fail std.sys.io(kind, path)
+                },
+            }
+            if resized {
+                let (columns, rows) = size()?
+                return .Some(.Event(.Resize(columns, rows)))
+            }
+            if source.ready.is_empty() {
+                return source.parser.next_after_timeout(std.sys.Clock.now())
+            }
+        }
+        while (try source.ready.pop()).ok() is .Some(ready) {
+            if ready.token == std.sys.WAKE_TOKEN { fail std.sys.io_of(std.os.EINTR, "wake") }
+            read_ready(mut source, ready)?
+            let event = source.parser.next()
+            if event.is_some() { return move event }
+        }
+        if remaining(timeout_ns, start) is .Some(0) { return .None }
+    }
+}
+
+priv fn open_terminal(flags: i32) -> i32 needs { std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.os.open("/dev/tty", flags, 0) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "/dev/tty"),
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn close_descriptor(raw: i32) needs { std.os.Libc } fails { std.sys.IoError } {
+    std.os.close(move std.os.from_raw(raw)) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "close"),
+    }
+}
+
+/// The SIGWINCH pipe and Poller's Waker are private to separate std queues.
+/// Once a waker exists, cap the terminal wait to bound explicit wake latency.
+/// Keep the entire poll batch across reads because Poll.wait consumes wake notifications.
+priv fn wait_ready(
+    mut source: UnixSource,
+    wait: Option<u64>
+) -> bool needs { SourceServices } fails { std.sys.IoError } {
+    let timeout: Option<u64> = if source.has_waker {
+        .Some(std.num.min(wait ?? WAKE_INTERVAL_NS, WAKE_INTERVAL_NS))
+    } else { wait }
+    let fd = if source.input_ended { -1 } else { source.tty_fd }
+    if wait_terminal(fd, timeout)? { return true }
+    let _ = std.sys.Poll.wait(mut source.poll, mut source.ready, .Some(0))?
+    if source.poll.was_interrupted() { fail std.sys.io_of(std.os.EINTR, "poll") }
+    source.ready.reverse()
+    false
+}
+
+/// Drain readable bytes, then retire EOF or hangup from both level-triggered waits
+/// so only deadlines, resizes and wakes can end a wait on closed input.
+priv fn read_ready(
+    mut source: UnixSource,
+    ready: std.sys.PollEvent
+) needs { InputServices } fails { std.sys.IoError } {
+    if ready.readable {
+        loop {
+            let read = try std.os.Libc.read(source.tty_fd, mut source.tty_buffer)
+            match read {
+                .Ok(count) => {
+                    if count == 0 { break }
+                    let n = count.to_u64()
+                    let more = n == source.tty_buffer.len()
+                    source.parser.advance(source.tty_buffer[..n], more, std.sys.Clock.now())
+                    return
+                },
+                .Err(e) => {
+                    if e.code == std.os.EINTR { continue }
+                    if ready.hangup { break }
+                    if e.code == std.os.EAGAIN { return }
+                    fail std.sys.io_of(e.code, "read terminal")
+                },
+            }
+        }
+    } else if !ready.hangup { return }
+    std.sys.Poll.deregister(mut source.poll, source.tty_fd)?
+    source.input_ended = true
 }
