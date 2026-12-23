@@ -4,11 +4,10 @@ kind: question
 
 # Check that Blood's packages work without a network
 
-Blood's packages should already be in `~/.blood/pkgs`, copied from `third_party/blood-packages`. Check that a program can use them here:
+Packages such as `regex` and `toml` should work here without a network, from `~/.blood/pkgs` and the `package.lock` in the project's root.
 
-1. Print `$HOME` and count the files in `~/.blood/pkgs`, without its `.git` folder.
-2. In a new folder `scratch/`, write a package with the twelve dependencies from `tools/fetch-blood-packages` (copy the list exactly). Its `main` finds the first match of the regex `a+b` in "xxaab", and parses the TOML text `answer = 42`. Print both results.
-3. Run `blood pkg lock --offline`, `blood check` and `blood run`.
-4. Run `blood check` in the project's root.
+1. In `red/search`, which depends on `regex`, add a test that finds the first match of `a+b` in "xxaab".
+2. In `red/config`, which depends on `toml`, add a test that parses `answer = 42` and reads the number.
+3. Run both with `blood test`, then `blood check` in the project's root.
 
-Reply with the exact output of every command, and nothing else besides what failed. If a command fails, say what you tried.
+Reply with the two tests and the exact output of the commands. If a command fails, say what you tried. Your changes get thrown away.
