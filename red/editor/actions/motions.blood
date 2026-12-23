@@ -20,11 +20,44 @@ priv fn execute_motions(
     action: red.config.Motions,
     mut step: ActionStep
 ) -> ActionOutcome needs { red.filetype.Callback } {
-    todo.port<()>("src/editor.rs:18536 dispatch_actions_before_commands")
-    execute_motions(
-        context, mut syntax, mut layout, mut screen, mut input, mut marks,
-        mut selection, mut notifications, now, action, mut step
-    )
+    match action {
+        .JumpToMark { .. } | .JumpBack | .JumpForward => {
+            // The dispatcher must give recursive jumps the whole editor.
+            assert false
+            return .Return(false)
+        }
+        .RestoreLastVisualSelection => {
+            step.add_to_history = false
+            if restore_last_visual_selection(
+                context, mut layout.line_rows, mut screen, mut input, mut marks, mut selection
+            ) {
+                step.damage = merge_damage(step.damage, .Layout)
+            } else {
+                set_legacy_message(mut notifications, .Some("last visual selection is not set"), now.monotonic)
+                step.damage = merge_damage(step.damage, .Cursor)
+            }
+        }
+        .SetMark(mark) => {
+            step.add_to_history = false
+            set_named_mark(context.documents, screen, mut marks, mark)
+        }
+        .GoToLine(_) | .MoveTo(_, _) | .MoveToFilePercent(_) | .SetCursor(_, _) => {
+            execute_position_motion(
+                context, mut syntax, mut layout, mut screen, selection, action, mut step
+            )
+        }
+        .MoveToViewportTop(_) | .MoveToViewportBottom(_) | .MoveToViewportMiddle => {
+            if screen.window_manager.active_window().is_none() { return .Return(false) }
+            move_to_viewport_line(context, mut layout.line_rows, mut screen, action, mut step)
+        }
+        .MoveToTop | .MoveToBottom | .MoveLineToViewportCenter | .MoveLineToViewportBottom =>
+            reposition_viewport(context, mut layout.line_rows, mut screen, action, mut step)
+        .MoveLeft | .MoveRight | .MoveUp | .MoveDown | .MoveScreenLineUp | .MoveScreenLineDown
+            | .MoveToScreenLineStart | .MoveToScreenLineEnd | .MoveToScreenLineFirstNonBlank
+            | .MoveToLineStart | .MoveToLineEnd | .MoveToFirstLineChar | .MoveToLastLineChar =>
+            execute_cursor_motion(context, mut layout.line_rows, mut screen, action, mut step)
+    }
+    .Continue
 }
 
 /// These arms can recursively open a marked file or execute an untracked
@@ -35,6 +68,267 @@ priv fn execute_jump_motion(
     services: Services,
     mut step: ActionStep
 ) -> ActionOutcome needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:19508 dispatch_actions_before_commands")
-    execute_jump_motion(mut editor, action, services, mut step)?
+    let now = services.now.monotonic
+    let entry = match action {
+        .JumpToMark { mark: '\'', .. } => {
+            step.add_to_history = false
+            active_jump_list(editor.screen).previous_context
+        }
+        .JumpToMark { mark, linewise } =>
+            return jump_to_named_mark(mut editor, mark, linewise, services, mut step)?
+        .JumpBack | .JumpForward => {
+            step.add_to_history = false
+            // Pending definition requests can defer navigation once LSP joins in phase 6.
+            if action == .JumpBack {
+                jump_back_entry(editor.documents, mut editor.screen)
+            } else {
+                jump_forward_entry(editor.documents, mut editor.screen)
+            }
+        }
+        _ => {
+            assert false
+            return .Return(false)
+        }
+    }
+    if entry is .Some(destination) {
+        let origin = current_jump_entry(editor.documents, editor.screen)
+        remember_previous_context(mut editor.screen, origin)
+        jump_to_entry(mut editor, destination, services, mut step)?
+    } else {
+        if action is .JumpToMark { .. } {
+            set_legacy_message(mut editor.notifications, .Some("previous jump is not set"), now)
+        } else {
+            let message = if action == .JumpBack { "at start of jump list" } else { "at end of jump list" }
+            set_routine_warning(mut editor.notifications, .Some(move message), now)
+        }
+        step.damage = merge_damage(step.damage, .Cursor)
+    }
+    .Continue
+}
+
+priv fn execute_cursor_motion(
+    context: MotionContext,
+    mut cache: RowCache,
+    mut screen: Screen,
+    action: red.config.Motions,
+    mut step: ActionStep
+) {
+    match action {
+        .MoveUp | .MoveDown => {
+            move_vertical(context, mut cache, mut screen, action == .MoveDown, mut step)
+            return
+        }
+        .MoveLeft => window_mut(mut screen) { active => active.cx = active.cx.saturating_sub(1) }
+        .MoveRight => {
+            let limit = max_cursor_x_for_line_length(
+                context.mode, context.mouse_allows_line_end, line_length(context.documents, screen)
+            )
+            window_mut(mut screen) { active => active.cx = std.num.min(active.cx.saturating_add(1), limit) }
+        }
+        .MoveScreenLineUp | .MoveScreenLineDown => {
+            let delta: i64 = if action == .MoveScreenLineUp { -1 } else { 1 }
+            move_screen_line(context, mut cache, mut screen, delta)
+            finish_cursor_motion(mut step, true)
+            return
+        }
+        .MoveToScreenLineStart => move_to_screen_line_start(context, mut cache, mut screen)
+        .MoveToScreenLineFirstNonBlank => move_to_screen_line_first_non_blank(context, mut cache, mut screen)
+        .MoveToScreenLineEnd => move_to_screen_line_end(context, mut cache, mut screen)
+        .MoveToLineStart | .MoveToLineEnd | .MoveToFirstLineChar | .MoveToLastLineChar => {
+            move_to_line_edge(context.documents, mut screen, action)
+            step.damage = merge_damage(step.damage, .Cursor)
+            return
+        }
+        _ => assert false
+    }
+    finish_cursor_motion(mut step, false)
+}
+
+priv fn move_vertical(
+    context: MotionContext,
+    mut cache: RowCache,
+    mut screen: Screen,
+    down: bool,
+    mut step: ActionStep
+) {
+    let line = buffer_line(screen)
+    if buffer_line_has_markdown_image(context, screen, line) {
+        // Walk the declaration's own wraps. Picture rows are not cursor stops.
+        move_screen_line(context, mut cache, mut screen, if down { 1 } else { -1 })
+        finish_cursor_motion(mut step, true)
+        return
+    }
+    if context.tables_or_blocks {
+        todo.port<()>("src/editor/markdown_blocks.rs:680-689 markdown_line_after_block and markdown_line_before_block")
+    }
+    if down {
+        if line >= last_navigable_line(context.documents) {
+            finish_cursor_motion(mut step, true)
+            return
+        }
+        let height = active_height(context.documents, screen)
+        window_mut(mut screen) { active =>
+            active.cy += 1
+            if active.cy >= height {
+                active.vtop += 1
+                active.cy -= 1
+            }
+        }
+    } else if window(screen).cy > 0 {
+        window_mut(mut screen) { active => active.cy -= 1 }
+    } else if window(screen).vtop > 0 {
+        window_mut(mut screen) { active => active.vtop -= 1 }
+    } else {
+        return
+    }
+    apply_cursor_goal_to_current_line(context, mut screen)
+    finish_cursor_motion(mut step, true)
+}
+
+priv fn move_to_line_edge(documents: Documents, mut screen: Screen, action: red.config.Motions) {
+    match action {
+        .MoveToLineStart => window_mut(mut screen) { active => active.cx = 0 }
+        .MoveToLineEnd => {
+            let last = line_length(documents, screen).saturating_sub(1)
+            window_mut(mut screen) { active =>
+                active.cx = last
+                active.cursor_goal = .LineEnd
+            }
+        }
+        .MoveToFirstLineChar => move_to_first_non_blank_on_current_line(documents, mut screen)
+        .MoveToLastLineChar => {
+            let .Some(text) = current_buffer(documents).line_text(buffer_line(screen)) else { return }
+            let line = text.as_str()
+            let index: u64 = 0
+            let last: Option<u64> = .None
+            let start: u64 = 0
+            while start < line.len() {
+                let end = line.next_grapheme(start)
+                if !motion_blank_grapheme(line[start..end]) { last = .Some(index) }
+                index += 1
+                start = end
+            }
+            // On all-whitespace lines Rust falls back to the last grapheme.
+            window_mut(mut screen) { active => active.cx = last ?? index.saturating_sub(1) }
+        }
+        _ => assert false
+    }
+}
+
+priv fn execute_position_motion(
+    context: MotionContext,
+    mut syntax: Syntax,
+    mut layout: Layout,
+    mut screen: Screen,
+    selection: Selection,
+    action: red.config.Motions,
+    mut step: ActionStep
+) needs { red.filetype.Callback } {
+    let documents = context.documents
+    let last = last_navigable_line(documents)
+    if action is .SetCursor(x, y) {
+        set_motion_cursor(documents, mut screen, x, std.num.min(y, last))
+    } else if action is .GoToLine(line) && line > last {
+        reveal_cursor_destination(context, mut layout.line_rows, mut screen, last)
+    } else {
+        let line = match action {
+            .GoToLine(y) | .MoveTo(_, y) => y
+            .MoveToFilePercent(percent) => {
+                let count = current_buffer(documents).navigable_line_count()
+                // Round up. Even the empty buffer has one navigable line.
+                let scaled = std.num.clamp(percent, 1, 100) * count
+                (scaled - 1) / 100 + 1
+            }
+            _ => {
+                assert false
+                return
+            }
+        }
+        position_at_line(
+            documents, context.settings, context.mode, mut syntax, mut layout, selection, mut screen,
+            line, .Center
+        )
+        if action is .MoveTo(x, _) {
+            let limit = line_length(documents, screen).saturating_sub(1)
+            window_mut(mut screen) { active => active.cx = std.num.min(x, limit) }
+        }
+    }
+    finish_position_motion(context, mut syntax, mut layout, mut screen, selection, action, mut step)
+}
+
+priv fn finish_position_motion(
+    context: MotionContext,
+    mut syntax: Syntax,
+    mut layout: Layout,
+    mut screen: Screen,
+    selection: Selection,
+    action: red.config.Motions,
+    mut step: ActionStep
+) needs { red.filetype.Callback } {
+    step.damage = merge_damage(step.damage, .Layout)
+    if action is .MoveTo(_, _) | .SetCursor(_, _) {
+        let _ = check_bounds(
+            context.documents, context.settings, context.mode, mut syntax, mut layout, selection, mut screen
+        )
+        if action is .SetCursor(_, _) {
+            refresh_cursor_goal(context.documents, mut screen, context.break_indent.tab_width)
+            // LSP document opening joins action settlement in phase 6.
+        }
+    } else if action is .MoveToFilePercent(_) {
+        // Rust renders here before seeking the first nonblank.
+        let _ = settle_view(
+            context.documents, context.settings, context.mode, mut syntax, mut layout, selection, mut screen
+        )
+        move_to_first_non_blank_on_current_line(context.documents, mut screen)
+        finish_cursor_motion(mut step, false)
+    }
+}
+
+priv fn set_motion_cursor(documents: Documents, mut screen: Screen, x: u64, line: u64) {
+    let height = active_height(documents, screen)
+    window_mut(mut screen) { active =>
+        if line < active.vtop {
+            active.vtop = line
+        } else if line >= active.vtop + std.num.max(height, 1) {
+            active.vtop = line.saturating_sub(height.saturating_sub(1))
+        }
+        active.cy = line.saturating_sub(active.vtop)
+        active.cx = x
+    }
+}
+
+priv fn reposition_viewport(
+    context: MotionContext,
+    mut cache: RowCache,
+    mut screen: Screen,
+    action: red.config.Motions,
+    mut step: ActionStep
+) {
+    let line = buffer_line(screen)
+    let height = std.num.max(active_height(context.documents, screen), 1)
+    match action {
+        .MoveToTop => window_mut(mut screen) { active =>
+            active.vtop = 0
+            active.cy = 0
+            active.skipcol = 0
+        }
+        .MoveToBottom =>
+            reveal_cursor_destination(context, mut cache, mut screen, last_navigable_line(context.documents))
+        .MoveLineToViewportCenter => {
+            let max_top = last_navigable_line(context.documents).saturating_sub(height - 1)
+            window_mut(mut screen) { active =>
+                active.vtop = std.num.min(line.saturating_sub(height / 2), max_top)
+                active.cy = line.saturating_sub(active.vtop)
+            }
+        }
+        .MoveLineToViewportBottom => {
+            if line <= window(screen).vtop + height { return }
+            window_mut(mut screen) { active =>
+                active.vtop = line.saturating_sub(height - 1)
+                active.cy = height - 1
+            }
+        }
+        _ => assert false
+    }
+    step.damage = merge_damage(step.damage, .Layout)
 }
