@@ -419,12 +419,15 @@ The pilot, because Neovim can judge it and it touches no terminal or files. The 
 | Registers | `registers.rs` (165) | `registers` | Both |
 | Text objects | `motion/objects.rs` (453) | `motion/objects` | Both |
 | Key parser | `engine/parser.rs` (459), `EditingState` from `engine/mod.rs` (216) | `engine/parser`, `engine/state` 157 | Both |
-| Motions, 3 jobs | `motion.rs` (813), `motion/block.rs` (102) | `motion/types` 9, `motion/resolver` 196, `motion/resolve` 358, `motion/operator` 607, `motion/block` | Astra |
-| Engine, 2 jobs | `engine/mod.rs` (782) | `engine/pending` 31, `engine/session` 373, `engine/resume` 767 | Ada |
-| API, 2 jobs | `engine/api.rs` (574) | `engine/keys` 8, `engine/actions` 135, `engine/operations` 350 | Astra |
+| Resolver and blocks | `motion.rs` (161), `motion/block.rs` (102) | `motion/types` 9, `motion/resolver` 196, `motion/block` | Astra |
+| Motions | `motion.rs` (456) | `motion/resolve` 358, `motion/operator` 607 | Astra |
+| Session | `engine/mod.rs` (782) | `engine/pending` 31, `engine/session` 373, `engine/resume` 767 | Ada |
 | Edits, 2 jobs | `engine/edits.rs` (550) | `engine/edits/resolve` 12, `engine/edits/operator` 275 | Astra |
-| Commands, 2 jobs | `execute.rs`, `insert.rs`, `put.rs`, `visual.rs` (1,132) | Same names in `engine/` | Astra |
-| Playback and command line | `playback.rs`, `macro_transaction.rs`, `command_line.rs` (506) | Same names | Astra |
+| Commands, 3 jobs | `execute.rs`, `insert.rs`, `put.rs`, `visual.rs` (1,132) | Same names in `engine/` | Astra |
+| Playback | `playback.rs`, `macro_transaction.rs` (267) | Same names in `engine/` | Astra |
+| Command line | `command_line.rs` (239) | `command_line` | Astra |
+
+The signatures already contain all of `engine/api.rs`. The engine's jobs run at the same time, so their check only compiles them. The recorded cases run once all of them are merged.
 
 Numbers after a Blood file say where it starts in the Rust file. vimlet's `guide/` (423 lines) is only documentation and becomes the README.
 
