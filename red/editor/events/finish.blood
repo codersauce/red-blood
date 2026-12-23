@@ -13,9 +13,11 @@ priv enum Damage {
     Everything
 }
 
-@derive(Copy)
 priv struct Changes {
     priv pending: Damage = .None
+    priv replay: ReplayState = .Idle
+    /// Leaving the primary row reenters the block action before changing mode.
+    priv pending_select_action: Option<Box<red.config.Action>> = .None
     /// Rules can change viewport geometry while its coordinates and text stay fixed.
     priv viewport_rules_changed: bool = false
     // Edit publication joins in 3c, deferred plugin snapshots in 7.
@@ -28,13 +30,21 @@ priv struct ActionStep {
     priv jump_origin: Option<red.editing.window.JumpEntry>
     priv add_to_history: bool
     priv damage: Damage = .None
+    priv message: Option<str> = .None
     priv preserve_cursor_goal: Option<bool> = .None
 }
 
 /// Improvement 7. Read the facts once and save the pre-action snapshot.
 /// Capture a tracked jump's origin even if the motion may stay in place.
 priv fn begin_action(editor: Editor, action: red.config.Action, tracking: bool) -> ActionStep {
-    todo.port("improvement 7 begin_action")
+    let facts = action.facts()
+    let before = event_snapshot(editor.documents, editor.screen, editor.input.mode)
+    let jump_origin: Option<red.editing.window.JumpEntry> = if tracking && facts.records_jump {
+        .Some(jump_origin_for_action(editor.documents, editor.screen, facts, .None))
+    } else {
+        .None
+    }
+    ActionStep { facts, before: move before, jump_origin, add_to_history: tracking }
 }
 
 /// Improvement 7. Settle the view before the next action, even in a batch.
@@ -54,8 +64,40 @@ priv fn finish(
     move outcome: Result<ActionOutcome, Error>,
     services: Services
 ) -> bool needs { red.filetype.Callback } fails { Error } {
-    todo.port<()>("improvement 7 finish")
-    finish(mut editor, action, move step, move outcome, services)?
+    if step.preserve_cursor_goal.take() is .Some(false) { refresh_action_goal(mut editor) }
+    if step.message.take() is .Some(message) {
+        set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+    }
+    let geometry_changed = settle_editor_view(mut editor)
+    let damage = settled_action_damage(editor, step, geometry_changed)
+    note_change(mut editor.changes, damage)
+    settle_splash(editor.documents, editor.settings, mut editor.screen, mut editor.changes)
+    if outcome is .Err(_) { note_change(mut editor.changes, .Everything) }
+    let result = (move outcome)?
+    if result is .Return(quit) { return quit }
+
+    if step.facts.refresh_cursor_goal { refresh_action_goal(mut editor) }
+    if is_visual(editor.input.mode) && step.facts.selection_motion {
+        update_action_selection(mut editor, false)
+        note_change(mut editor.changes, .Layout)
+    }
+    if step.add_to_history && step.jump_origin is .Some(origin) {
+        save_jump_after_action(editor.documents, mut editor.screen, origin, step.facts)
+    }
+
+    let buffer = current_buffer(editor.documents)
+    let revised = buffer.id() == step.before.buffer_id && buffer.revision() != step.before.buffer_revision
+    if revised && !(step.damage is .Lines { .. }) { note_change(mut editor.changes, .Layout) }
+    if editor.screen.window_manager.window_count() > 1 && !step.facts.navigation {
+        let damage: Damage = if revised && step.facts.batch_local { .Layout } else { .Everything }
+        note_change(mut editor.changes, damage)
+    }
+    let cause = action_cause(action, step.facts)
+    notify_editor_event_changes(
+        editor.documents, editor.screen, editor.input.mode, mut editor.changes,
+        move step.before, cause, .CheckForChanges
+    )?
+    false
 }
 
 /// Improvement 7. Borrow the text during settlement. Each mutable cache
@@ -79,15 +121,37 @@ priv fn settle_view(
     selection: Selection,
     mut screen: Screen
 ) -> bool needs { red.filetype.Callback } {
-    todo.port<()>("improvement 7 settle_view")
-    settle_view(documents, settings, mode, mut syntax, mut layout, selection, mut screen)
+    let before = rendered_viewport(documents, screen)
+    update_gutter_width(documents, mut screen)
+    apply_panel_layout(mut screen)
+
+    let options = action_break_indent(documents, settings, mut syntax)
+    // This boundary has no editor-owned overlays in 3b.
+    let context = MotionContext {
+        documents, settings, mode, break_indent: options,
+        inline_comments: false, expanded_markdown: false, tables_or_blocks: false
+    }
+    fix_cursor_pos(context, mut layout.line_rows, mut screen)
+    let changed = check_bounds(documents, settings, mode, mut syntax, mut layout, selection, mut screen)
+    changed || before != rendered_viewport(documents, screen)
 }
 
 /// Improvement 7. Keep the wider scope. Union same-buffer ranges and promote
 /// different buffers to Layout. Cursor damage must cover both old and new
 /// cursor rows, brackets, relative numbers and selection or widen to Layout.
 priv fn merge_damage(prior: Damage, next: Damage) -> Damage {
-    todo.port("improvement 7 merge_damage")
+    if prior is .Everything || next is .Everything { return .Everything }
+    if prior is .Layout || next is .Layout { return .Layout }
+    if prior is .Lines { buffer, start, end } {
+        if next is .Lines { buffer: other, start: first, end: last } {
+            if buffer != other { return .Layout }
+            return .Lines { buffer, start: std.num.min(start, first), end: std.num.max(end, last) }
+        }
+        return prior
+    }
+    if next is .Lines { .. } { return next }
+    if prior is .Cursor || next is .Cursor { return .Cursor }
+    .None
 }
 
 /// Improvement 7. Accumulate action, input-only and background changes between paints.
@@ -100,4 +164,45 @@ priv fn note_change(mut changes: Changes, damage: Damage) {
 /// A long macro yields to the loop at progress and cancellation checkpoints.
 priv fn take_damage(mut changes: Changes) -> Damage {
     std.mem.replace(mut changes.pending, move .None)
+}
+
+// A nested action may have moved the view since the previous paint.
+// Cursor-only changes can reuse cells only in the committed viewport.
+priv fn settled_action_damage(editor: Editor, step: ActionStep, geometry_changed: bool) -> Damage {
+    if editor.screen.force_full_redraw { return .Everything }
+    if geometry_changed && !step.facts.navigation { return .Everything }
+    if step.damage is .Cursor
+        && editor.screen.last_rendered_viewport != rendered_viewport(editor.documents, editor.screen) {
+        return .Layout
+    }
+    if geometry_changed { return merge_damage(step.damage, .Layout) }
+    step.damage
+}
+
+priv fn refresh_action_goal(mut editor: Editor) needs { red.filetype.Callback } {
+    let options = action_break_indent(editor.documents, editor.settings, mut editor.syntax)
+    refresh_cursor_goal(editor.documents, mut editor.screen, options.tab_width)
+}
+
+priv fn action_break_indent(
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax
+) -> BreakIndentOptions needs { red.filetype.Callback } {
+    break_indent_options_for_buffer_index(documents, settings, mut syntax, active_index(documents))
+}
+
+priv fn update_action_selection(mut editor: Editor, start: bool) needs { red.filetype.Callback } {
+    let options = action_break_indent(editor.documents, editor.settings, mut editor.syntax)
+    let context = MotionContext {
+        documents: editor.documents, settings: editor.settings, mode: editor.input.mode, break_indent: options,
+        inline_comments: has_inline_comments(editor, current_buffer(editor.documents).id()),
+        expanded_markdown: expanded_markdown_active(editor),
+        tables_or_blocks: markdown_tables_or_blocks_active(editor)
+    }
+    if start {
+        start_selection(context, mut editor.layout.line_rows, mut editor.screen, mut editor.selection)
+    } else {
+        update_selection(context, mut editor.layout.line_rows, mut editor.screen, mut editor.selection)
+    }
 }

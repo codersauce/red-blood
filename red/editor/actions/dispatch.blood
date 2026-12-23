@@ -1,4 +1,5 @@
-// Family dispatch from src/editor.rs. Handlers report damage to their own action step.
+// Family dispatch from src/editor.rs. The two Rust matches share motion handlers.
+// Each handler reports damage to its own action step.
 namespace red.editor
 
 /// Only Continue runs the Rust history, selection and event tail.
@@ -16,8 +17,21 @@ priv fn dispatch_actions_before_commands(
     tracking: bool,
     mut step: ActionStep
 ) -> Option<ActionOutcome> needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:18471 dispatch_actions_before_commands")
-    dispatch_actions_before_commands(mut editor, action, services, tracking, mut step)?
+    match action {
+        .App(app) => dispatch_app_before_commands(mut editor, app, services, mut step)?,
+        .Search(search) => dispatch_search_before_commands(mut editor, search, services, mut step)?,
+        .Motions(motion) => {
+            if motion is .JumpToMark { .. } | .JumpBack | .JumpForward {
+                return .Some(execute_jump_motion(mut editor, motion, services, mut step)?)
+            }
+            .Some(dispatch_motion(mut editor, action, services.now, mut step))
+        },
+        .TextMotions(.MoveToNextCall | .MoveToPreviousCall | .MoveToNextFunction
+            | .MoveToPreviousFunction | .MoveToNextClass | .MoveToPreviousClass) =>
+            .Some(unported_action(mut editor.notifications, mut step, action)),
+        .TextMotions(_) | .Scrolling(_) => .Some(dispatch_motion(mut editor, action, services.now, mut step)),
+        _ => .None,
+    }
 }
 
 /// Reset half-page placement at action entry only, never for a count digit.
@@ -33,8 +47,33 @@ priv fn execute_action_inner_body(
     tracking: bool,
     mut step: ActionStep
 ) -> ActionOutcome needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:20042 execute_action_inner_body")
-    execute_action_inner_body(mut editor, action, services, tracking, mut step)?
+    editor.screen.half_page_keeps_screen_row = false
+    if execute_file_or_native_action(mut editor, action, services, mut step)? is .Some(outcome) {
+        return outcome
+    }
+    if !(action is .App(.CloseDialog)) || !code_action_picker_is_open(editor) {
+        if editor.notifications.last_error.is_some() { step.damage = .Cursor }
+        set_legacy_message(mut editor.notifications, .None, services.now.monotonic)
+    }
+    if block_readonly_mutation(editor.documents, mut editor.notifications, action, services.now.monotonic) {
+        step.damage = .Everything
+        return .Return(false)
+    }
+
+    // Visual-block action history joins in 3c. Exclude step.facts.sensitive there.
+    if step.facts.clears_pane_zoom && clear_pane_zoom(mut editor.screen) {
+        invalidate_terminal_render_state(mut editor.screen, mut editor.changes)
+        let _ = settle_editor_view(mut editor)
+        step.before = event_snapshot(editor.documents, editor.screen, editor.input.mode)
+        if tracking && step.facts.records_jump {
+            step.jump_origin = .Some(jump_origin_for_action(editor.documents, editor.screen, step.facts, .None))
+        }
+    }
+
+    if dispatch_actions_before_commands(mut editor, action, services, tracking, mut step)? is .Some(outcome) {
+        return outcome
+    }
+    dispatch_remaining_actions(mut editor, action, services, mut step)?
 }
 
 /// Improvement 7. Show the unresolved action without exposing its arguments.
@@ -43,7 +82,101 @@ priv fn unported_action(
     mut step: ActionStep,
     action: red.config.Action
 ) -> ActionOutcome {
-    notifications.last_error = .Some("Action ${action.name()} is not ported yet")
+    // Finish supplies the timestamp for the transient display slot.
+    step.message = .Some("Action ${action.name()} is not ported yet")
     step.damage = .Everything
     .Return(false)
+}
+
+priv fn dispatch_remaining_actions(
+    mut editor: Editor,
+    action: red.config.Action,
+    services: Services,
+    mut step: ActionStep
+) -> ActionOutcome needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    match action {
+        .App(app) => execute_app_action(mut editor, app, services, mut step)?,
+        .Search(search) => execute_search_action(mut editor, search, services, mut step)?,
+        .Files(.ListBuffers | .NewBuffer | .OpenBufferById(_) | .OpenBuffer(_) | .SetBufferName(_))
+        | .Windows(.SplitHorizontalNewBuffer | .SplitVerticalNewBuffer) => {
+            if action is .Files(.ListBuffers) { step.add_to_history = false }
+            execute_buffer_action(mut editor, action, services, mut step)?
+        },
+        .Files(files) => execute_files_action(mut editor, files, services, mut step)?,
+        .Windows(.EnterPaneResizeMode | .ExitPaneResizeMode | .MovePaneDividerUp(_)
+            | .MovePaneDividerDown(_) | .MovePaneDividerLeft(_) | .MovePaneDividerRight(_) | .ResetPanelLayout(_)) =>
+            unported_action(mut editor.notifications, mut step, action),
+        .Windows(windows) => execute_windows(
+            mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen,
+            mut editor.notifications, mut editor.changes, windows, services, mut step
+        )?,
+        .Messages(.Print(message)) => {
+            set_legacy_message(mut editor.notifications, .Some(message.clone()), services.now.monotonic)
+            step.damage = .Cursor
+            .Continue
+        },
+        .Messages(.PrintWarning(message)) => {
+            set_routine_warning(mut editor.notifications, .Some(message.clone()), services.now.monotonic)
+            step.damage = .Cursor
+            .Continue
+        },
+        _ => unported_action(mut editor.notifications, mut step, action),
+    }
+}
+
+// Each motion family has arms in both Rust matches. No work intervenes
+// between them, so they can share one borrowed motion context.
+priv fn dispatch_motion(
+    mut editor: Editor,
+    action: red.config.Action,
+    now: red.config.NotificationTime,
+    mut step: ActionStep
+) -> ActionOutcome needs { red.filetype.Callback } {
+    let options = action_break_indent(editor.documents, editor.settings, mut editor.syntax)
+    let context = MotionContext {
+        documents: editor.documents, settings: editor.settings, mode: editor.input.mode, break_indent: options,
+        inline_comments: has_inline_comments(editor, current_buffer(editor.documents).id()),
+        expanded_markdown: expanded_markdown_active(editor),
+        tables_or_blocks: markdown_tables_or_blocks_active(editor)
+    }
+    match action {
+        .Motions(motion) => execute_motions(
+            context, mut editor.syntax, mut editor.layout, mut editor.screen, mut editor.input,
+            mut editor.marks, mut editor.selection, mut editor.notifications, now, motion, mut step
+        ),
+        .TextMotions(motion) => {
+            let language = current_language_id(editor.documents, editor.settings, mut editor.syntax)
+            execute_text_motions(
+                context, mut editor.layout.line_rows, mut editor.screen, mut editor.selection,
+                editor.input.file_vim, language, mut editor.notifications, now, motion, mut step
+            )
+        },
+        .Scrolling(scroll) => execute_scrolling(
+            context, mut editor.layout.line_rows, mut editor.screen, scroll, mut step
+        ),
+        _ => unported_action(mut editor.notifications, mut step, action),
+    }
+}
+
+// src/editor/readonly_preview.rs:227 checks typed edits only on previews.
+priv fn block_readonly_mutation(
+    documents: Documents,
+    mut notifications: Notifications,
+    action: red.config.Action,
+    now: u64
+) -> bool {
+    let buffer = current_buffer(documents)
+    let directory = buffer.directory.is_some()
+    let preview = buffer.is_read_only()
+    if !directory && !preview { return false }
+    let structural = action is .Files(.Save | .ForceSave | .SaveAs(_) | .ForceSaveAs(_) | .SetBufferName(_))
+        | .App(.EnterMode(.Insert)) | .Language(.SetSyntax(_))
+    let typed = preview && action is .Edits(.InsertCharAtCursorPos(_) | .InsertNewLine
+        | .InsertString(_) | .InsertPastedText(_) | .DeleteCharAtCursorPos | .DeletePreviousChar
+        | .DeleteCharAt(_, _) | .ReplaceCharsAtCursor { .. } | .ReplaceSelection(_)
+        | .Paste | .PasteBefore | .ChangeSelection | .Delete)
+    if !structural && !typed { return false }
+    let message = if directory { "Directory buffers are read-only" } else { "Preview is read-only" }
+    set_legacy_message(mut notifications, .Some(move message), now)
+    true
 }
