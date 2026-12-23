@@ -1,0 +1,130 @@
+// Failure paths for src/file_io.rs and the ordered worker (improvement 4).
+// The native errors come from Rust File::create_new, try_lock and io::Error.
+// Inject mount and space errors at rename without filling a disk or leaving the fixture.
+namespace red.system.save
+
+priv layer RenameSys.Failing: red.system.file_io.RenameSys {
+    fn rename_exclusive(
+        _old_parent: i32,
+        _old_leaf: [u8],
+        _new_parent: i32,
+        new_leaf: [u8]
+    ) fails { std.os.Errno } {
+        if new_leaf.eq(b"other-disk") { fail std.os.Errno { code: std.os.EXDEV } }
+        fail std.os.Errno { code: std.os.ENOSPC }
+    }
+}
+
+priv layer Fs.FixedSeed: std.sys.Fs needs { std.sys.Fs } {
+    fn temp_seed(_leaf: str) -> (i32, u64) { (1, 0) }
+    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
+    ..
+}
+
+test "a leftover temporary survives a collision with the next save" {
+    provide { red.system.file_io.TestFiles, Fs.FixedSeed } {
+        let dir = red.system.file_io.test_directory("leftover")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let leftover = dir.join(".red-save-1-0")?
+        let record = std.path.OsPath.from_str(dir.join("record")?)
+        std.sys.write_text(leftover, "leftover")?
+        write(record, NEW_TEXT, REPLACE_FILE)?
+        assert std.sys.Fs.read_text(leftover)? == "leftover"
+        assert std.sys.Fs.read_text_os(record)? == NEW_TEXT
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "directory permissions govern staging even if the file is writable" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = red.system.file_io.test_directory("permission")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("record")?)
+        std.sys.write_text(path.to_str()?, OLD_TEXT)?
+        red.system.file_io.set_test_mode(dir.path(), 0o555)?
+        defer red.system.file_io.set_test_mode(dir.path(), 0o700)?
+        // Privileged runners may create files despite the mode. Sample the
+        // same authority as File::create_new before checking the save.
+        let probe = dir.join("probe")?
+        match move (try std.sys.Fs.open(probe, .CreateNew)) {
+            .Ok(fd) => {
+                std.sys.Fs.close(move fd)?
+                std.sys.Fs.remove(probe)?
+                write(path, NEW_TEXT, REPLACE_FILE)?
+                assert std.sys.Fs.read_text_os(path)? == NEW_TEXT
+            },
+            .Err(io) => {
+                assert io.kind == .Denied
+                let result = try write(path, NEW_TEXT, REPLACE_FILE)
+                assert result is .Err(error) && error.step == .CreateTemporary
+                    && error.cause is .Io(cause) && cause.kind == .Denied
+                assert_old_file_only(dir, path)?
+            },
+        }
+    }
+}
+
+test "cross device and full disk failures reach their own tickets" {
+    provide { std.sys.SystemFs, std.os.Libc, RenameSys.Failing, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("io-errors")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let other = std.path.OsPath.from_str(dir.join("other-disk")?)
+        let full = std.path.OsPath.from_str(dir.join("full")?)
+        let options = Options { replace: false, ..REPLACE_FILE }
+        with_saver({ saver =>
+            let first = saver.submit(.Write { path: other.clone(), contents: b"x", options })?
+            let second = saver.submit(.Write { path: full.clone(), contents: b"y", options })?
+            let disk = wait_error(mut saver, second)?
+            let mount = wait_error(mut saver, first)?
+            assert disk.path == full && disk.step == .Rename
+                && disk.cause is .Io(io) && io.kind == .Other(std.os.ENOSPC)
+            assert mount.path == other && mount.step == .Rename
+                && mount.cause is .Io(io) && io.kind == .Other(std.os.EXDEV)
+        })?
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "an early worker close wakes wait and refuses further submissions" {
+    let (saver, worker) = Saver.new<Edit>()
+    let path = std.path.OsPath.from_str("record")
+    let queued = try saver.submit(write_job(path, OLD_TEXT))
+    Worker.close(move worker)
+    let .Ok(ticket) = queued else {
+        let _ = try Saver.finish(move saver)
+        assert false
+        return
+    }
+    let closed = try {
+        saver.wait(ticket)?
+        false
+    } catch {
+        std.sync.ChannelClosed { .. } => true,
+        Error { .. } => false,
+    }
+    let submitted = try saver.submit(write_job(path, NEW_TEXT))
+    let finished = try Saver.finish(move saver)
+    assert closed && submitted.is_err() && finished.is_err()
+}
+
+test "a config locked by another editor is refused without blocking the next job" {
+    provide { red.system.file_io.TestFiles, std.tasks.PoolTasks } {
+        let dir = red.system.file_io.test_directory("busy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("record")?)
+        std.sys.write_text(path.to_str()?, OLD_TEXT)?
+        let lock = std.sys.Fs.open(dir.join(".record.red-lock")?, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let other = std.path.OsPath.from_str(dir.join("other")?)
+        with_saver({ saver =>
+            let busy = saver.submit(update_job(path, .Config, .Replace("old", "new")))?
+            let next = saver.submit(write_job(other, NEW_TEXT))?
+            saver.wait(next)?
+            let error = wait_error(mut saver, busy)?
+            assert error.step == .Lock && error.cause is .Io(io) && io.kind == .WouldBlock
+        })?
+        assert std.sys.Fs.read_text_os(path)? == OLD_TEXT
+        assert std.sys.Fs.read_text_os(other)? == NEW_TEXT
+    }
+}
