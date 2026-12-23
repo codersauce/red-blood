@@ -1,0 +1,70 @@
+# Bugs found while porting
+
+Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Nothing here gets fixed in red or vimlet, and no issue gets filed, unless the user decides so.
+
+**Confirmed** means a small test showed it. **Suspected** means someone read it in the code or reported it.
+
+## Can lose work, hang or crash the installed red
+
+- **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
+
+## red and vimlet
+
+- **The other seven of the 12 problems** are in the same table.
+
+### vimlet 0.1: `$` and `D` stop before a carriage return that ends the file
+
+- **Where:** `line_end` in vimlet's `src/text.rs:101`. It drops a `\r` before the end of the text, although only a `\r\n` ends a line.
+- **What happens:** with the text `ab\r` and no line feed, `D` on the `a` leaves the `\r` behind. Neovim 0.12.1 deletes all three characters, and its `$` goes to the third one instead of the second.
+- **Shortest test:** `(&"ab\r").line_end(0)` gives 2 instead of 3.
+- **Status:** confirmed. It only matters for a file whose last character is a `\r`.
+- **The port** keeps it. Found by Ada in the job `vimlet-signatures`.
+
+## Rust libraries
+
+### unicode-width 0.2.1: two variation selectors keep Arabic lam and alef apart
+
+- **Where:** `src/tables.rs:93`, `set_emoji_presentation`, and the same mistake in `set_text_presentation` (121) and `set_vs1_2` (145). Rust reads `a | b & !c` as `a | (b & !c)`, so an earlier selector isn't cleared.
+- **What happens:** lam, U+FE01, U+FE0E, alef has a width of 2. It should be 1, as with one selector or none.
+- **Shortest test:** `"\u{644}\u{FE01}\u{FE0E}\u{627}".width()`. The two selectors the other way round give 2 as well.
+- **Status:** confirmed in 0.2.1 (red's version) and 0.2.2. Fixed in 0.2.3.
+- **The port** keeps it, because its widths have to match red's. Found by Ada and Astra in the job `unicode-width`.
+
+## Blood 0.0.19
+
+### A call can change its own earlier argument (issue #917)
+
+- **Where:** the compiler
+- **What happens:** in `f(p, g(mut p))`, `f` gets `p` as `g` left it. Blood should refuse the call, as Rust does, or pass the value from before.
+- **Shortest test:** `struct P { n: u64 }`, `fn bump(mut p: P) -> u64 { p.n += 1; p.n }` and `fn both(p: P, m: u64) -> u64 { p.n * 10 + m }`. With `n` at 1, `both(p, bump(mut p))` gives 22 instead of 12. Plain numbers aren't affected.
+- **Status:** confirmed. The issue is open.
+- **The port** works around it: copy the value first (`PORTING.md`).
+
+### C can read memory that Blood has already freed (issue #717)
+
+- **Where:** the compiler
+- **What happens:** a local `Vec` or `Bytes` is freed after its last use in Blood, even if C still has a pointer to it. The guide says it lives until the end of the scope.
+- **Shortest test:** give a C function the `view_of()` of a 64-byte `Bytes` of `A`, and let it keep the pointer. Don't use the `Bytes` again. Then fill 50 other `Bytes` with `B`, and let C read the first one: it finds a `B`.
+- **Status:** confirmed, in debug and release builds. The issue is open.
+- **The port** works around it: use the buffer again after the C call (`PORTING.md`).
+
+### `blood test` passes when the tested code ends the program with 0 (issue #403)
+
+- **Where:** the test runner
+- **What happens:** the checks after `exit(0)` never run, and the test counts as passed.
+- **Shortest test:** a test that calls a function with `std.os.exit(0)` in it and then says `assert false`. It passes.
+- **Status:** confirmed. The issue is open.
+- **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
+
+### Programs for Intel Macs don't build, and neither do Linux programs on a Mac
+
+- **What happens:** `blood build --target` fails for an Intel Mac even with an empty program. For Linux, it fails at linking.
+- **Status:** confirmed. Details in `RESEARCH.md`, "Status and risks".
+- **The port** works around it: Linux programs are built on Linux, and Intel Macs stay on Rust red.
+
+### Broken Devanagari text can join two characters
+
+- **Where:** the grapheme rules in `std.text`
+- **What happens:** a virama without a consonant before it joins the consonant after it. The Rust crate `unicode-segmentation` 1.13.3 keeps them apart. The Unicode rule needs a consonant before the virama, so Rust is right.
+- **Status:** confirmed, once in 200,000 random mixtures. No real text we tried is affected.
+- **The port** keeps it.

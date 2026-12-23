@@ -48,7 +48,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 
 - I run Codex jobs in the jail on your account, repeat its setup when a pin moves, and commit to this repo as described here.
 - I don't create a GitHub repo, push or publish anything without asking you first. I don't change your red and vimlet repos.
-- After every phase I show you the results. Twice I also wait for your OK before going on:
+- After every phase I show you the results. Twice I also wait for your OK before going on, and show you the best ideas from `IDEAS.md` with a recommendation:
   - **After the pilot (phase 1),** because that's when we know what a job costs in time and tokens, for Codex and for Claude.
   - **After step 3b,** because the pilot tests none of the improvements. You get a comparison of how they're working out.
 

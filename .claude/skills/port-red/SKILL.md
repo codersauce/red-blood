@@ -45,7 +45,7 @@ Two habits prevent accidents:
 
 You plan, write the checks, split the work, review and merge. Codex workers in a jail write most of the code.
 
-`tools/codex-job` gives a worker one task in its own copy of this project, where it can compile and test. Then it runs the check and the linter on this machine, and commits the result to `job/NAME` if both pass. Its `--help` covers the setup and the task format. Commit the tests and fixtures first, because workers get the project as last committed. Run jobs in the background, several at a time when they touch different files. Use the script instead of `ssh`, so that every job is checked and logged.
+`tools/codex-job` gives a worker one task in its own copy of this project, where it can compile and test. Then it runs the check and the linter on this machine, and commits the result to `job/NAME` if both pass. Its `--help` covers the setup and the task format. Commit the tests and fixtures first, because workers get the project as last committed. Run jobs in the background, several at a time when they touch different files. Use the script instead of `ssh`, so every job is checked and logged.
 
 | Model | Give it |
 |---|---|
@@ -54,6 +54,7 @@ You plan, write the checks, split the work, review and merge. Codex workers in a
 
 - **Keep tasks small.** One module or one group of functions, with a check that fails before the work and passes after it. Name the improvements it includes, or say there are none.
 - **A passing check isn't a review.** Read the diff and the worker's notes before you merge, and send back code that's hard to read. Review Ada's work yourself.
+- **Keep bugs and ideas.** Before you merge or run `clean`, go through every reply, also for versions you don't merge. Bugs go in `BUGS.md`: try to confirm each with a small test. If one can lose work, hang or crash the user's installed red, put it at the top and tell the user right away. Good ideas for a simpler design go in `IDEAS.md`, and nothing there gets built without the user's approval. Show the best three to five at every stop, with your recommendation, or sooner if waiting would mean redoing work.
 - **Let Ada go first, then Astra.** When Ada solves a new kind of problem, put the pattern in `PORTING.md` so Astra can do the rest.
 - **Go by results.** Run the first few vimlet tasks on both models. Compare them with `tools/codex-job log`, and update this table when it turns out wrong.
 

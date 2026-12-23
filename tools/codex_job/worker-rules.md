@@ -14,4 +14,4 @@ You are helping to port red, a terminal editor written in Rust, to a new languag
 - **Don't leave silent stubs.** Anything unfinished must fail loudly and be in your reply.
 - **Change only the files the task lists.** Changes to other files are thrown away. Don't commit: your files are collected when you finish.
 
-End with a short reply: what the reviewer should look at, suspected bugs in the Rust, and anything unfinished. Leave out what the diff already shows.
+End with a short reply: what the reviewer should look at, suspected bugs in the Rust or in Blood, and anything unfinished. You may also name up to two simpler designs you noticed, each with its place in the code and what it would save, but don't build them. Leave out what the diff already shows.
