@@ -6,6 +6,7 @@
 //!
 //! It ends itself when it has allocated too much or one sequence takes too long, because a random sequence once
 //! used up the whole computer's memory.
+#![allow(unexpected_cfgs)] // `speed`, from time-vimlet
 mod limits;
 mod support;
 
