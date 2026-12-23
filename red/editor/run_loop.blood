@@ -27,14 +27,82 @@ pub fn Editor.run(
 /// tickets before sleeping. If work remains, start the next round immediately.
 /// Otherwise InputSource.read waits until the nearest deadline. Queue its event
 /// before read_ready_event. None means recheck all queues and clocks.
-/// Handle suspend before consuming more input. Replay yields here for progress
-/// and Ctrl-C without losing queued keys.
+/// Handle suspend before consuming more input. Block and macro replay join
+/// this boundary with edit publication in 3c and macro playback in phase 4.
 priv fn run_interactive(
     mut editor: Editor,
     mut services: Services
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, red.assets.Data, red.filetype.Callback, Terminal, InputSource, JobControl, Workers } fails { Error } {
-    todo.port<()>("src/editor.rs:9453 run_interactive")
-    run_interactive(mut editor, mut services)?
+    reenter_terminal(mut editor.screen, mut editor.themes, mut editor.changes)?
+    services.now = InputSource.now()
+    let (width, height) = Terminal.size()?
+    resize_terminal_surface(editor.documents, mut editor.screen, mut editor.dialogs, mut editor.changes, width, height)
+    let _ = settle_editor_view(mut editor)
+    let frame = Frame.new(services.now)
+    let painter = Painter.new(width.to_u64(), height.to_u64())
+    let pending = std.VecDeque.new<tty.Event>()
+    let last_size_check = services.now.monotonic
+
+    loop {
+        if editor.screen.output.suspend_requested {
+            suspend_interactive(mut editor, mut services)?
+            last_size_check = services.now.monotonic
+        }
+        let more = receive_filetypes(mut editor.syntax, mut services)?
+        services.now = InputSource.now()
+        if services.now.monotonic.saturating_sub(last_size_check) >= TERMINAL_SIZE_RECONCILE_INTERVAL {
+            last_size_check = services.now.monotonic
+            let _ = reconcile_observed_terminal_size(mut editor, Terminal.size()?, services)?
+        }
+        editor.service_background(services)?
+        if wall_display_changed(editor, frame.now, services.now) { note_change(mut editor.changes, .Everything) }
+        if !(editor.changes.pending is .None) || editor.screen.force_full_redraw
+            || !editor.screen.output.stdout.is_empty() {
+            editor.prepare_frame(mut frame, services.now)
+            editor.paint(frame, mut painter)?
+        }
+        submit_filetypes(editor.documents, mut editor.syntax)?
+
+        if !more && pending.is_empty() {
+            let deadline = next_deadline(editor, services.now, last_size_check)
+            let wait = deadline.saturating_sub(InputSource.now().monotonic)
+            let .Some(event) = InputSource.read(wait)? else { continue }
+            pending.push_back(move event)
+        }
+        if drain_input(mut editor, mut pending, mut services)? { return }
+        continue
+    }
+}
+
+/// A navigation drain is itself a bounded batch. End the turn immediately
+/// afterwards so an uninterrupted stream of repeats cannot starve replies.
+priv fn drain_input(
+    mut editor: Editor,
+    mut pending: std.VecDeque<tty.Event>,
+    mut services: Services
+) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, InputSource } fails { Error } {
+    let started = InputSource.now().monotonic
+    for _ in 0..KEY_EVENTS_PER_BATCH {
+        let .Some(event) = read_ready_event(mut pending)? else { break }
+        services.now = InputSource.now()
+        if event is .Resize(_, _) { editor.screen.force_full_redraw = true }
+        if editor.can_batch_scroll(event) {
+            let batch = read_scroll_batch(move event, mut pending)?
+            return editor.process_scroll_batch(batch, mut services)?
+        }
+        let processed = editor.process_editor_event(event, services)?
+        if processed.quit { return true }
+        if editor.screen.output.suspend_requested { break }
+        if processed.navigation {
+            if processed.repeat_signature is .Some(signature) {
+                return editor.drain_repeated_motion_events(signature, mut pending, mut services)?
+            }
+            editor.finish_navigation_batch(services)?
+            break
+        }
+        if InputSource.now().monotonic.saturating_sub(started) >= INPUT_BATCH_BUDGET { break }
+    }
+    false
 }
 
 /// Restore terminal modes first. Shutdown must run even if cleanup fails.
@@ -46,8 +114,9 @@ priv fn finish_interactive(mut editor: Editor) needs { Terminal, Workers } fails
 
 /// Cancel outstanding work. Close queues and join workers before closing the reader.
 priv fn shutdown_services(mut editor: Editor) needs { Workers } {
-    todo.port<()>("src/editor.rs:9634 shutdown_services")
-    shutdown_services(mut editor)
+    editor.syntax.pending.clear()
+    editor.syntax.filetypes.clear()
+    Workers.shutdown()
 }
 
 /// Invalidate even on a same-size resize event. Publish settled geometry and
@@ -56,8 +125,9 @@ priv fn publish_resize(
     mut editor: Editor,
     services: Services
 ) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:11841 publish_resize")
-    publish_resize(mut editor, services)?
+    invalidate_terminal_render_state(mut editor.screen, mut editor.changes)
+    let _ = settle_editor_view(mut editor)
+    editor.service_background(services)?
 }
 
 /// Unlike an explicit resize event, skip an unchanged size sample.
@@ -66,8 +136,9 @@ priv fn reconcile_observed_terminal_size(
     observed_size: (u16, u16),
     services: Services
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:12069 reconcile_observed_terminal_size")
-    reconcile_observed_terminal_size(mut editor, observed_size, services)?
+    if observed_size == editor.screen.size { return false }
+    let _ = editor.process_editor_event(.Resize(observed_size.0, observed_size.1), services)?
+    true
 }
 
 /// Improvement 7. Consume the request, restore before SIGSTOP, reenter on resume,
@@ -76,6 +147,13 @@ priv fn suspend_interactive(
     mut editor: Editor,
     mut services: Services
 ) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, Terminal, InputSource, JobControl } fails { Error } {
-    todo.port<()>("improvement 7 suspend_interactive")
-    suspend_interactive(mut editor, mut services)?
+    editor.screen.output.suspend_requested = false
+    editor.notifications.notification_exposure = .None
+    editor.cleanup()?
+    JobControl.suspend()?
+    reenter_terminal(mut editor.screen, mut editor.themes, mut editor.changes)?
+    services.now = InputSource.now()
+    if !reconcile_observed_terminal_size(mut editor, Terminal.size()?, services)? {
+        publish_resize(mut editor, services)?
+    }
 }

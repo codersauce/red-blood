@@ -1,6 +1,13 @@
 // Shared configured startup. The caller retains the logger and both ID allocators. From src/startup.rs.
 namespace red.startup
 
+// Other preference fields belong to later phases.
+@derive(std.Json)
+priv struct Histories {
+    priv command_history: Vec<str> = []
+    priv search_history: Vec<str> = []
+}
+
 /// Change the process directory once before starting workers or resolving files.
 /// Reject embedded NULs and propagate errno. Do not rewrite individual operands.
 pub extern service WorkingDirectory {
@@ -13,8 +20,8 @@ pub fn prepare_editor(
     services: red.editor.Services,
     grid: Option<(u64, u64)>
 ) -> (red.editor.Editor, Option<red.system.logger.Logger>) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, WorkingDirectory, red.editor.Terminal } fails { red.editor.Error } {
-    todo.port<()>("src/startup.rs:30 prepare_editor")
-    prepare_editor(args, services, grid)?
+    let loaded = load_config(args)?
+    prepare_configured_editor(args, services, grid, move loaded)?
 }
 
 /// Consume the same configuration snapshot used to measure the initial grid.
@@ -28,8 +35,41 @@ pub fn prepare_configured_editor(
     grid: Option<(u64, u64)>,
     move loaded: red.config.LoadedConfig
 ) -> (red.editor.Editor, Option<red.system.logger.Logger>) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, WorkingDirectory, red.editor.Terminal } fails { red.editor.Error } {
-    todo.port<()>("src/startup.rs:37 prepare_configured_editor")
-    prepare_configured_editor(args, services, grid, move loaded)?
+    let directory = red.config.Config.config_dir()
+    std.sys.Fs.make_dir_all(directory.to_str_lossy()) catch { error => fail startup_io(error) }
+    let config_file = directory.join_str("config.toml")
+    let (effective, theme, logger) = finalize_runtime_config(move loaded)?
+    errdefer close_logger(move logger)
+    let preferences = read_preferences(directory.join_str("preferences.json")) ?? red.editor.Preferences.default()
+    let config = move effective.config
+    config.startup_file_count = args.files.len()
+    config.startup_session_resumed = args.resume
+    if args.resume { fail red.editor.Error { message: "--resume is not ported yet" } }
+    if args.root is .Some(root) { change_directory(root)? }
+
+    let buffers: Vec<red.text.buffer.Buffer> = if args.files.is_empty() {
+        [red.text.buffer.Buffer.new(services.buffer_ids, .None, "")]
+    } else {
+        load_startup_buffers(services.buffer_ids, args.files) catch {
+            error => fail red.editor.Error { message: error.message }
+        }
+    }
+    let editor = if grid is .Some(size) {
+        match config.clipboard.backend {
+            .Auto => config.clipboard.backend = .Native,
+            .Osc52 => config.clipboard.enabled = false,
+            .Native | .None => (),
+        }
+        red.editor.Editor.with_size_and_preferences(
+            services, size.0, size.1, move config, move theme, move buffers, move preferences
+        )?
+    } else {
+        red.editor.Editor.new_with_preferences(services, move config, move theme, move buffers, move preferences)?
+    }
+    editor.set_language_reload_source(move config_file, args.config_overrides.clone())
+    report_later_features(mut editor, services.now)?
+    editor.set_config_diagnostics(move effective.diagnostics, effective.recovery, services.now)
+    (move editor, move logger)
 }
 
 /// Finalize languages and theme, recovering CFG302 and CFG303 as in Rust.
@@ -37,16 +77,144 @@ pub fn prepare_configured_editor(
 pub fn finalize_runtime_config(
     move loaded: red.config.LoadedConfig
 ) -> (red.config.LoadedConfig, red.theme.Theme, Option<red.system.logger.Logger>) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { red.editor.Error } {
-    todo.port<()>("src/startup.rs:162 finalize_runtime_config")
-    finalize_runtime_config(move loaded)?
+    let effective = move loaded
+    let directory = red.config.Config.config_dir()
+    red.language.finalize_language_configuration(mut effective, directory) catch {
+        error => fail red.editor.Error { message: error.message }
+    }
+    let roots = red.assets.Roots.from_env()
+    let bundled = open_assets()?
+    for plugin in effective.config.missing_plugins(mut bundled, roots) {
+        let _ = effective.config.plugins.remove(plugin)
+        effective.add_runtime_diagnostic("CFG301", .Error, ["plugins", plugin.clone()],
+            "configured plugin could not be found", "quarantined the affected plugin")
+    }
+    let theme = load_runtime_theme(mut effective, mut bundled, roots)?
+    let logger = open_logger(mut effective, directory)
+    if effective.recovery is .WholeFileFallback {
+        effective.config.disable_ai = true
+        effective.config.plugins.clear()
+        effective.config.plugin_permissions.clear()
+        effective.config.lsp.enabled = false
+        effective.config.lsp.servers.clear()
+        effective.config.log_file = .None
+    }
+    (move effective, move theme, move logger)
+}
+
+/// Shared with --print-config and --check-config, before a possible chdir.
+pub fn load_config(
+    args: red.cli.Args
+) -> red.config.LoadedConfig needs { std.sys.Env, std.sys.Fs, red.assets.Data } fails { red.editor.Error } {
+    let bundled = open_assets()?
+    let roots = red.assets.Roots.from_env()
+    let path = red.config.Config.path("config.toml")
+    red.config.Config.load_user_file(mut bundled, roots, path, args.config_overrides) catch {
+        error => fail red.editor.Error { message: error.message }
+    }
+}
+
+pub fn close_logger(move logger: Option<red.system.logger.Logger>) needs { std.sys.Fs } {
+    if move logger is .Some(handle) { red.system.logger.Logger.close(move handle) }
+}
+
+priv fn open_assets() -> red.assets.Bundled needs { red.assets.Data } fails { red.editor.Error } {
+    red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail red.editor.Error { message: "invalid embedded runtime index" }
+    }
+}
+
+priv fn load_runtime_theme(
+    mut loaded: red.config.LoadedConfig,
+    mut bundled: red.assets.Bundled,
+    roots: red.assets.Roots
+) -> red.theme.Theme needs { std.sys.Fs, red.assets.Data } fails { red.editor.Error } {
+    let result = try red.theme.load(mut bundled, loaded.config.theme, roots)
+    match move result {
+        .Ok(theme) => return move theme,
+        .Err(error) => loaded.add_runtime_diagnostic("CFG302", .Error, ["theme"],
+            "configured theme could not be loaded: ${error.message}", "used the embedded default theme"),
+    }
+    loaded.config.theme = "red.json"
+    // Bypass the runtime search path, even when the user's red.json is broken.
+    let .Some(source) = red.assets.bundled_theme(mut bundled, "red.json") else {
+        fail red.editor.Error { message: "embedded default theme is missing" }
+    }
+    let contents = source.to_owned()
+    red.theme.parse_vscode_theme_contents(mut bundled, contents, roots) catch {
+        error => fail red.editor.Error { message: "embedded default theme is invalid: ${error.message}" }
+    }
+}
+
+priv fn open_logger(
+    mut loaded: red.config.LoadedConfig,
+    directory: std.path.OsPath
+) -> Option<red.system.logger.Logger> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(configured) = loaded.config.log_file.take() else { return .None }
+    let result = try {
+        let path = resolve_log_path(directory, configured)?
+        let logger = red.system.logger.Logger.try_new(path) catch { error => fail startup_io(error) }
+        loaded.config.log_file = .Some(path.to_str_lossy())
+        move logger
+    }
+    match move result {
+        .Ok(logger) => .Some(move logger),
+        .Err(error) => {
+            loaded.add_runtime_diagnostic("CFG303", .Error, ["log_file"],
+                "configured log file could not be opened: ${error.message}", "disabled logging")
+            .None
+        },
+    }
+}
+
+priv fn startup_io(error: std.sys.IoError) -> red.editor.Error {
+    red.editor.Error { message: red.assets.read_error_message(error.kind) }
+}
+
+priv fn change_directory(root: str) needs { WorkingDirectory } fails { red.editor.Error } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_bytes(root) catch {
+            std.Malformed { .. } => fail red.editor.Error { message: "file name contained an unexpected NUL byte" }
+        }
+        let _ = WorkingDirectory.chdir(path) catch {
+            std.os.Errno { code } => fail startup_io(std.sys.io_of(code, root))
+        }
+    }
+}
+
+priv fn read_preferences(
+    path: std.path.OsPath
+) -> red.editor.Preferences needs { std.sys.Fs } fails { red.system.private_storage.Error, std.sys.IoError, std.json.Bad } {
+    let file = red.system.private_storage.open_regular(path, "preferences")?
+    defer std.sys.Fs.close_quiet(move file)
+    if !(std.os.target() is .Windows) { std.sys.set_file_mode(file, 0o600)? }
+    let contents = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(file, mut contents)? > 0 {}
+    let saved = std.json.decode_bytes<Histories>(contents)?
+    red.editor.Preferences { command_history: move saved.command_history, search_history: move saved.search_history }
+}
+
+priv fn report_later_features(
+    mut editor: red.editor.Editor,
+    now: red.config.NotificationTime
+) fails { red.editor.Error } {
+    let names = ["$feature" for feature in red.config.later_features()]
+    let message = "Not ported yet: ${std.text.join(names, ", ")}"
+    let notice = red.config.Notice.new(move .Editor, .Info, move message)
+    let _ = editor.publish_notification(move notice, now) catch {
+        error => fail red.editor.Error { message: "could not report inactive features: $error" }
+    }
 }
 
 priv fn resolve_log_path(
     config_dir: std.path.OsPath,
     configured_path: str
 ) -> std.path.OsPath needs { std.sys.Env } fails { red.editor.Error } {
-    todo.port<()>("src/startup.rs:331 resolve_log_path")
-    resolve_log_path(config_dir, configured_path)?
+    let path = red.system.utils.expand_user_path(configured_path) catch {
+        error => fail red.editor.Error { message: error.message }
+    }
+    if path.is_absolute() { return path }
+    config_dir.join_path(path)
 }
 
 priv fn load_startup_buffers(

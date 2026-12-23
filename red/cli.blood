@@ -1,4 +1,5 @@
-// Interactive and configuration utility arguments. Explicitly reject deferred modes. From src/cli.rs.
+// Arguments, shell scripts and utility output from src/cli.rs, src/main.rs and src/cli_style.rs.
+// Blood's CLI spec serves help and completions as well as parsing.
 namespace red.cli
 
 /// Parse conflicts before dispatch. Positional file constraints also apply
@@ -78,6 +79,8 @@ pub enum Invocation {
     Run(Args)
 }
 
+pub const VERSION: str = "0.17.0"
+
 /// Argument zero is the first operand. Preserve --, attached values, ordered
 /// overrides and utility conflicts. --resume conflicts with root and files.
 /// Check the Sessions and Clipboard gates before dispatching either mode.
@@ -86,8 +89,36 @@ pub enum Invocation {
 /// --agent-check, --strict, --process-editor-replace, plugin, language and update.
 /// Reject Husk and --no-typecheck explicitly. After -- even these are filenames.
 pub fn Args.parse(args: [str]) -> Invocation fails { red.editor.Error } {
-    todo.port<()>("src/cli.rs:17 Args::parse")
-    Args.parse(args)?
+    if validate_words(args)? is .Some(help) { return .Help(move help) }
+    let words = [word.clone() for word in args]
+    let parsed = cli.matches(command_spec(), words) catch {
+        usage => match usage.kind {
+            .Help(_) => return .Help(scope_help(move usage.message)),
+            .Version => return .Version,
+            .Completion(_) | .Error(_) => fail red.editor.Error { message: usage.message },
+        },
+    }
+    let root = cli.ROOT_CMD
+    for field in ["print_config", "check_config", "resume"] {
+        if cli.count_hits(parsed, root, field) > 1 {
+            let name = field.replace("_", "-")
+            fail red.editor.Error { message: "the argument '--$name' cannot be used multiple times" }
+        }
+    }
+    let options = Args {
+        command: root_command(parsed)?,
+        root: option_text(parsed, root, "root"),
+        config_overrides: cli.texts(parsed, root, "config"),
+        print_config: cli.count_hits(parsed, root, "print_config") > 0,
+        check_config: cli.count_hits(parsed, root, "check_config") > 0,
+        resume: cli.count_hits(parsed, root, "resume") > 0,
+        files: cli.texts(parsed, cli.chosen(parsed, root), "files")
+    }
+    if options.resume && !options.files.is_empty() {
+        fail red.editor.Error { message: "--resume cannot be used with files to edit" }
+    }
+    if options.resume && red.config.disabled(.Sessions) { fail unported("--resume") }
+    .Run(move options)
 }
 
 pub fn Args.utility_requested(args: Args) -> bool {
@@ -102,5 +133,317 @@ pub fn Args.validate_utility_args(args: Args) fails { red.editor.Error } {
 
 /// Writes the completion script for shell to out.
 pub fn write_completions(shell: CompletionShell, mut out: std.bytes.Bytes) {
-    todo.port("src/cli.rs:169 write_completions")
+    let spec = command_spec()
+    let script = match shell {
+        .Bash => cli.complete(spec, .Bash),
+        .Zsh => cli.complete(spec, .Zsh),
+        .Fish => cli.complete(spec, .Fish),
+        .Powershell => powershell_script(),
+        .Elvish => elvish_script(),
+    }
+    out.push_str(script)
+}
+
+priv fn command_spec() -> cli.Spec {
+    let spec = cli.with_version(cli.root("red", ""), VERSION)
+    let root = cli.ROOT_CMD
+    cli.arg(mut spec, root, "root", .Maybe, .{ role: .Option { short: "r" }, help: "Root path" })
+    cli.arg(mut spec, root, "config", .Many, .{
+        role: .Option { short: "c", aliases: ["config-override"], value_name: "key=value" },
+        help: "Override one configuration value. Repeat to set several. --config-override also accepts TOML."
+    })
+    cli.arg(mut spec, root, "print_config", .Flag, .{ help: "Print the merged configuration and exit" })
+    cli.arg(mut spec, root, "check_config", .Flag, .{ help: "Validate the effective configuration and exit" })
+    cli.arg(mut spec, root, "resume", .Flag, .{
+        help: "Restore the latest session snapshot (not ported yet)", opts: .{ conflicts: ["root"] }
+    })
+    let interactive = cli.default_sub(mut spec, root, "")
+    cli.arg(mut spec, interactive, "files", .Many, .{ role: .Positional {}, help: "Files to edit" })
+
+    let keys = cli.sub(mut spec, root, "keys", "Inspect keyboard shortcuts")
+    cli.arg(mut spec, keys, "protocol", .Maybe, .{ choices: ["auto", "legacy", "kitty", "xterm"] })
+    cli.arg(mut spec, keys, "count", .Maybe, .{ help: "Exit after this many decoded key events" })
+    let completions = cli.sub(mut spec, root, "completions", "Print a shell completion script")
+    cli.arg(mut spec, completions, "shell", .One, .{
+        role: .Positional {}, choices: ["bash", "zsh", "fish", "powershell", "elvish"]
+    })
+    if !red.config.disabled(.Clipboard) {
+        let clipboard = cli.sub(mut spec, root, "clipboard", "Diagnose clipboard transport")
+        cli.arg(mut spec, clipboard, "test_copy", .Flag, .{})
+    }
+    cli.with_after_help(move spec, """
+        Precedence is embedded defaults, then config.toml, then these flags.
+        Keys are dotted paths. Values parse as TOML or fall back to plain text.
+        Later flags win. Red does not load configuration from an environment variable.
+          -c theme=onedark.json
+          -c languages.rust.indent_width=2
+          -c 'markdown_conceal=false'
+          -c 'disabled_plugins=["indent_guides"]'
+          -c 'search={ignorecase=true, smartcase=true}'
+        """)
+}
+
+priv fn root_command(parsed: cli.Matches) -> Option<RootCommand> fails { red.editor.Error } {
+    let cmd = cli.chosen(parsed, cli.ROOT_CMD)
+    if cmd == cli.ROOT_CMD || parsed.spec.command_name(cmd).is_empty() { return .None }
+    match parsed.spec.command_name(cmd) {
+        "keys" => .Some(.Keys(keyboard_options(parsed, cmd)?)),
+        "clipboard" => .Some(.Clipboard(.{ test_copy: cli.count_hits(parsed, cmd, "test_copy") > 0 })),
+        "completions" => {
+            let name = option_text(parsed, cmd, "shell") ?? ""
+            let shell: CompletionShell = match name {
+                "bash" => .Bash, "zsh" => .Zsh, "fish" => .Fish,
+                "powershell" => .Powershell, "elvish" => .Elvish,
+                _ => fail red.editor.Error { message: "invalid value '$name' for shell" },
+            }
+            .Some(.Completions(.{ shell }))
+        },
+        name => fail unported(name),
+    }
+}
+
+priv fn option_text(parsed: cli.Matches, cmd: cli.CmdId, field: str) -> Option<str> {
+    let values = cli.texts(parsed, cmd, field)
+    (try values.pop()).ok()
+}
+
+priv fn keyboard_options(parsed: cli.Matches, cmd: cli.CmdId) -> KeyboardArgs fails { red.editor.Error } {
+    let options = KeyboardArgs.default()
+    if option_text(parsed, cmd, "protocol") is .Some(name) {
+        options.protocol = match name {
+            "auto" => .Auto, "legacy" => .Legacy, "kitty" => .Kitty, "xterm" => .Xterm,
+            _ => fail red.editor.Error { message: "invalid value '$name' for --protocol" },
+        }
+    }
+    if option_text(parsed, cmd, "count") is .Some(text) {
+        let count = std.num.parse_u64(text) catch {
+            _ => fail red.editor.Error { message: "invalid value '$text' for --count" }
+        }
+        options.count = .Some(count)
+    }
+    options
+}
+
+priv fn unported(name: str) -> red.editor.Error {
+    red.editor.Error { message: "$name is not ported yet" }
+}
+
+// Blood allows inherited flags and hyphen-leading separate values. Clap
+// restricts options to their own command and requires such values to be attached.
+priv fn validate_words(args: [str]) -> Option<str> fails { red.editor.Error } {
+    let child = false
+    let value = false
+    for i in 0..args.len() {
+        let word: view str = args[i]
+        if value {
+            if word.starts_with("-") && word != "-" {
+                fail red.editor.Error { message: "expected a value for '${args[i - 1]}' before '$word'" }
+            }
+            value = false
+            continue
+        }
+        if word == "--" || word == "-h" || word == "--help" { break }
+        let name: view str = word[..word.find("=") ?? word.len()]
+        if name == "--help-all" || name == "--completions" || (child && root_switch(name)) {
+            fail red.editor.Error { message: "unexpected argument '$name'" }
+        }
+        if !child {
+            if word == "-V" || word == "--version" { break }
+            if word == "help" { return .Some(command_help(args[i + 1..])?) }
+            if deferred_command(word) { fail unported(word) }
+            if deferred_flag(name) { fail unported(name) }
+            child = word == "keys" || word == "completions" || word == "clipboard"
+        }
+        value = word == "-r" || word == "--root" || word == "-c" || word == "--config"
+            || word == "--config-override" || (child && (word == "--protocol" || word == "--count"))
+    }
+    .None
+}
+
+priv fn root_switch(name: str) -> bool {
+    name.starts_with("-r") || name.starts_with("-c") || name == "-V"
+        || name == "--version" || name == "--config" || name == "--config-override"
+        || name == "--root" || name == "--print-config" || name == "--check-config" || name == "--resume"
+}
+
+priv fn deferred_command(name: str) -> bool {
+    name == "plugin" || name == "language" || name == "update" || name == "husk"
+        || (name == "clipboard" && red.config.disabled(.Clipboard))
+}
+
+priv fn deferred_flag(name: str) -> bool {
+    match name {
+        "--detach" | "--attach" | "--stop" | "--core-session" | "--self-check" |
+        "--runtime-files" | "--eject" | "--eject-force" | "--agent-check" | "--strict" |
+        "--process-editor-replace" | "--no-typecheck" | "--husk" => true,
+        _ => false,
+    }
+}
+
+priv fn command_help(words: [str]) -> str fails { red.editor.Error } {
+    let spec = command_spec()
+    let cmd = cli.ROOT_CMD
+    for word in words {
+        if deferred_command(word) { fail unported(word) }
+        let .Some(child) = spec.find_child(cmd, word) else {
+            fail red.editor.Error { message: "unrecognized subcommand '$word'" }
+        }
+        cmd = child
+    }
+    scope_help(cli.help(spec, cmd, .Long))
+}
+
+// Root options are accepted only before the command.
+priv fn scope_help(move text: str) -> str {
+    if (try text.find("\nGlobal Options:")).ok() is .Some(start) {
+        let scoped: view str = text[..start]
+        return scoped.to_owned()
+    }
+    move text
+}
+
+priv fn powershell_script() -> str {
+    r"Register-ArgumentCompleter -Native -CommandName red -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $words = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })
+    $choices = if ($words -contains 'completions') {
+        'bash','zsh','fish','powershell','elvish'
+    } elseif ($words -contains 'keys') {
+        if ($words -contains '--protocol') { 'auto','legacy','kitty','xterm' }
+        '--protocol','--count','--help'
+    } else {
+        '-r','--root','-c','--config','--config-override','--print-config','--check-config','--help','--version','keys','completions'
+    }
+    $choices | Where-Object { $_.StartsWith($wordToComplete) }
+}
+"
+}
+
+priv fn elvish_script() -> str {
+    r"set edit:completion:arg-completer[red] = {|@words|
+    if (has-value $words completions) {
+        put bash zsh fish powershell elvish
+    } elif (has-value $words keys) {
+        if (eq $words[-2] --protocol) { put auto legacy kitty xterm } else { put --protocol --count --help }
+    } else {
+        put -r --root -c --config --config-override --print-config --check-config --help --version keys completions
+        edit:complete-filename $words[-1]
+    }
+}
+"
+}
+
+// Pre-terminal utility dispatch and diagnostics from src/main.rs and src/cli_style.rs.
+namespace red.program
+
+// A closed utility pipe follows the shell's SIGPIPE exit convention.
+priv const BROKEN_STDOUT: str = "broken stdout pipe"
+
+priv fn run_utility(args: red.cli.Args) needs { Host } fails { red.editor.Error } {
+    if args.print_config {
+        if args.command.is_some() {
+            fail red.editor.Error {
+                message: "--print-config only loads configuration and cannot be combined with a subcommand"
+            }
+        }
+        print_config(args)?
+        return
+    }
+    match args.command {
+        .Some(.Keys(options)) => red.editing.keyboard.inspect_keys(options.protocol, options.count) catch {
+            error => fail terminal_error(error)
+        },
+        .Some(.Completions(options)) => {
+            let out = std.bytes.Bytes.new()
+            red.cli.write_completions(options.shell, mut out)
+            std.sys.Stdio.write_out(out) catch { error => fail terminal_error(error) }
+        },
+        .Some(.Clipboard(_)) => fail red.editor.Error { message: "clipboard is not ported yet" },
+        .None => check_config(args)?,
+    }
+}
+
+priv fn print_config(args: red.cli.Args) needs { Host } fails { red.editor.Error } {
+    let loaded = red.startup.load_config(args)?
+    write_stdout(loaded.render_effective_toml())?
+    let bundled = red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail red.editor.Error { message: "invalid embedded runtime index" }
+    }
+    let roots = red.assets.Roots.from_env()
+    let name = move loaded.config.theme
+    let resolved = red.theme.resolved_vscode_theme_json(mut bundled, name, roots) catch {
+        error => fail red.editor.Error { message: "could not resolve theme $name: ${error.message}" }
+    }
+    let json = std.json.encode_pretty(resolved).replace("\n", "\n# ")
+    write_stdout("# resolved theme $name\n# $json\n")?
+}
+
+priv fn check_config(args: red.cli.Args) needs { Host } fails { red.editor.Error } {
+    let initial = red.startup.load_config(args)?
+    let (loaded, _, logger) = red.startup.finalize_runtime_config(move initial)?
+    defer red.startup.close_logger(move logger)
+    loaded.check_server_commands()
+    loaded.diagnostics.sort_by(compare_diagnostics)
+    let color = color_enabled(1)
+    if loaded.diagnostics.is_empty() {
+        write_stdout(if color { "\x1b[32m✓\x1b[0m config ok\n" } else { "config ok\n" })?
+        return
+    }
+    for diagnostic in loaded.diagnostics {
+        write_stdout("${render_config_diagnostic(diagnostic, color)}\n")?
+    }
+    fail red.editor.Error { message: "configuration validation failed with ${loaded.diagnostics.len()} problem(s)" }
+}
+
+priv fn compare_diagnostics(left: red.config.ConfigDiagnostic, right: red.config.ConfigDiagnostic) -> Ordering {
+    let source = left.source.to_str().cmp(right.source.to_str())
+    if source != .Equal { return source }
+    // An absent span sorts before a span at byte zero.
+    let position = match (left.span, right.span) {
+        (.None, .None) => Ordering.Equal,
+        (.None, .Some(_)) => Ordering.Less,
+        (.Some(_), .None) => Ordering.Greater,
+        (.Some(a), .Some(b)) => a.start.cmp(b.start),
+    }
+    if position != .Equal { return position }
+    let path = left.path.cmp(right.path)
+    if path != .Equal { return path }
+    left.code.cmp(right.code)
+}
+
+/// Render one --check-config diagnostic. Plain output matches ConfigDiagnostic.format.
+/// Color the severity, bold the setting path and dim the location and fallback.
+priv fn render_config_diagnostic(diagnostic: red.config.ConfigDiagnostic, color: bool) -> str {
+    if !color { return diagnostic.format() }
+    let location = diagnostic.source.to_str()
+    if diagnostic.line is .Some(line) && diagnostic.column is .Some(column) {
+        location.push(":$line:$column")
+    }
+    let severity = match diagnostic.severity {
+        .Warning => "\x1b[1;33mwarning\x1b[0m",
+        .Error => "\x1b[1;31merror\x1b[0m",
+    }
+    let prefix = "\x1b[2m$location\x1b[0m: \x1b[2m${diagnostic.code}\x1b[0m $severity"
+    let setting = "at \x1b[1m${diagnostic.path}\x1b[0m: ${diagnostic.message}"
+    "$prefix $setting\x1b[2m; fallback: ${diagnostic.fallback}\x1b[0m"
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { red.editor.Error } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail red.editor.Error { message: BROKEN_STDOUT },
+        error => fail terminal_error(error),
+    }
+}
+
+priv fn color_enabled(fd: i32) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Env.var_bytes("NO_COLOR").is_none() && std.sys.Stdio.is_tty(fd)
+}
+
+priv fn print_error(error: red.editor.Error) needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.eprintln(format_error(error, color_enabled(2)))
+}
+
+priv fn format_error(error: red.editor.Error, color: bool) -> str {
+    let label = if color { "\x1b[1;31mError:\x1b[0m" } else { "Error:" }
+    "$label ${error.message}"
 }
