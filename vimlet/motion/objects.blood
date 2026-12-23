@@ -2,6 +2,20 @@
 // From vimlet/src/motion/objects.rs.
 namespace vimlet
 
+@derive(Copy, Eq)
+priv enum SentenceKind {
+    Text
+    Whitespace
+    Paragraph
+    End
+}
+
+@derive(Copy)
+priv struct SentenceUnit {
+    priv start: u64
+    priv kind: SentenceKind
+}
+
 /// Resolve the counted object at the cursor, returning `None` when no such object exists.
 pub fn MotionResolver.text_object<T: TextSource, G: Geometry>(
     resolver: MotionResolver<T, G>, scope: TextObjectScope, kind: TextObjectKind, count: u64
@@ -19,20 +33,6 @@ pub fn MotionResolver.text_object<T: TextSource, G: Geometry>(
         .Delimited { open, close } => delimited_object(resolver, scope, open, close, count),
         .Quote(quote) => quote_object(resolver, scope, quote, count),
     }
-}
-
-@derive(Copy, Eq)
-priv enum SentenceKind {
-    Text
-    Whitespace
-    Paragraph
-}
-
-@derive(Copy)
-priv struct SentenceUnit {
-    priv start: u64
-    priv end: u64
-    priv kind: SentenceKind
 }
 
 priv fn word_object<T: TextSource, G: Geometry>(
@@ -245,63 +245,221 @@ priv fn paragraph_group_start<T: TextSource>(text: view T, line: u64, blank: boo
     first
 }
 
-priv fn sentence_units<T: TextSource, G: Geometry>(
-    resolver: MotionResolver<T, G>
-) -> Vec<SentenceUnit> {
-    let units: Vec<SentenceUnit> = []
+priv fn sentence_target<T: TextSource, G: Geometry>(
+    resolver: MotionResolver<T, G>,
+    count: u64,
+    backward: bool
+) -> u64 {
+    if count == 0 { return resolver.cursor }
+    if backward { return previous_sentence(resolver, count) }
+
     let len = resolver.text.len_bytes()
-    let start: u64 = 0
-    while start < len {
-        if sentence_paragraph_break(resolver, start) {
-            let end = resolver.text.next_line(start)
-            while end < len && resolver.text.line_end(end) == end {
-                let next = resolver.text.next_line(end)
-                if next <= end { break }
-                end = next
+    let unit = sentence_restart(resolver, resolver.cursor)
+    let remaining = count
+    let last: u64 = 0
+    while unit.kind != .End {
+        if unit.kind != .Whitespace {
+            last = unit.start
+            if last > resolver.cursor {
+                remaining -= 1
+                if remaining == 0 { return last }
             }
-            if end <= start { break }
-            units.push(SentenceUnit { start, end, kind: .Paragraph })
-            start = end
-            continue
         }
-        let end = sentence_text_end(resolver, start)
-        if end == start { break }
-        units.push(SentenceUnit { start, end, kind: .Text })
-        start = end
-        while start < len && head(resolver, start) is .Some(c) && std.text.is_whitespace(c) {
-            if sentence_paragraph_break(resolver, start) { break }
-            start = resolver.next(start)
+        unit = sentence_next(resolver, unit, len)
+    }
+
+    let eof = resolver.normal_cursor(len)
+    // A paragraph can end inside the final opaque span. In that case the
+    // last text start and the clamped EOF alternate on further steps.
+    if last > eof && remaining % 2 == 0 { last } else { eof }
+}
+
+priv fn previous_sentence<T: TextSource, G: Geometry>(
+    resolver: MotionResolver<T, G>,
+    count: u64
+) -> u64 {
+    let limit = resolver.cursor
+    let remaining = count
+    let starts: Vec<u64> = []
+    while limit > 0 {
+        let unit = sentence_restart(resolver, limit - 1)
+        let start = unit.start
+        starts.clear()
+        while unit.start < limit {
+            if unit.kind != .Whitespace { starts.push(unit.start) }
+            unit = sentence_next(resolver, unit, limit)
         }
-        if start > end {
-            units.push(SentenceUnit { start: end, end: start, kind: .Whitespace })
+        if remaining <= starts.len() { return starts[starts.len() - remaining] }
+        remaining -= starts.len()
+        limit = start
+    }
+    0
+}
+
+priv fn sentence_object<T: TextSource, G: Geometry>(
+    resolver: MotionResolver<T, G>,
+    scope: TextObjectScope,
+    count: u64
+) -> Option<ResolvedRange> {
+    let len = resolver.text.len_bytes()
+    if resolver.cursor >= len { return .None }
+    let current = sentence_restart(resolver, resolver.cursor)
+    let previous = current
+    let after = sentence_next(resolver, current, len)
+    while after.start <= resolver.cursor {
+        previous = current
+        current = after
+        after = sentence_next(resolver, current, len)
+    }
+
+    let start = current.start
+    let groups = std.num.max(count, 1)
+    if scope == .Inner {
+        for _ in 1..groups {
+            if after.kind == .End { break }
+            if after.kind == .Paragraph && current.kind != .Paragraph { break }
+            let next = sentence_next(resolver, after, len)
+            if after.kind == .Whitespace && next.kind == .Paragraph
+                && resolver.text.slice(after.start, next.start).as_str().contains("\n") {
+                break
+            }
+            after = next
+        }
+    } else {
+        after = around_sentence_end(resolver, current, after, groups)
+        if after.kind == .End && previous.kind == .Whitespace {
+            start = previous.start
         }
     }
-    move units
+    .Some(sentence_range(resolver, start, after.start))
+}
+
+priv fn around_sentence_end<T: TextSource, G: Geometry>(
+    resolver: MotionResolver<T, G>,
+    current: SentenceUnit,
+    after: SentenceUnit,
+    count: u64
+) -> SentenceUnit {
+    let len = resolver.text.len_bytes()
+    let next = after
+    for index in 0..count {
+        if next.kind == .End { break }
+        if index > 0 { next = sentence_next(resolver, next, len) }
+        // Starting in whitespace always takes pairs, even across paragraphs.
+        if current.kind == .Whitespace || next.kind == .Whitespace {
+            next = sentence_next(resolver, next, len)
+        }
+    }
+    next
+}
+
+// A visible CR or LF at a line start forces a paragraph, or is already
+// part of one. Even a lone leading CR consumes its line, then the paragraph
+// absorbs every physically empty line, including opaque ones. Its first
+// nonempty successor therefore starts a unit with no preceding whitespace.
+priv fn sentence_restart<T: TextSource, G: Geometry>(
+    resolver: MotionResolver<T, G>,
+    position: u64
+) -> SentenceUnit {
+    let line = resolver.text.line_start(position)
+    let successor: Option<u64> = .None
+    while line > 0 {
+        if !sentence_empty_line(resolver.text, line) { successor = .Some(line) }
+        line = resolver.text.line_start(line - 1)
+        if successor is .Some(start) && sentence_paragraph_break(resolver, line) {
+            return sentence_unit(resolver, start, false)
+        }
+    }
+    sentence_unit(resolver, 0, false)
+}
+
+// Only a text unit can leave a separate run of whitespace behind it.
+priv fn sentence_unit<T: TextSource, G: Geometry>(
+    resolver: MotionResolver<T, G>,
+    start: u64,
+    after_text: bool
+) -> SentenceUnit {
+    let kind: SentenceKind = if start == resolver.text.len_bytes() {
+        .End
+    } else if sentence_paragraph_break(resolver, start) {
+        .Paragraph
+    } else if after_text && head(resolver, start) is .Some(c) && std.text.is_whitespace(c) {
+        .Whitespace
+    } else {
+        .Text
+    }
+    SentenceUnit { start, kind }
+}
+
+// Each unit ends where the next one begins. A backward motion only needs
+// starts strictly before its cursor, so it can stop partway through a unit.
+priv fn sentence_next<T: TextSource, G: Geometry>(
+    resolver: MotionResolver<T, G>,
+    unit: SentenceUnit,
+    limit: u64
+) -> SentenceUnit {
+    let end = match unit.kind {
+        .End => return unit,
+        .Paragraph => {
+            // A lone leading CR can introduce an arbitrarily long line.
+            if limit < resolver.text.len_bytes() && unit.start == resolver.text.line_start(limit) {
+                return SentenceUnit { start: limit, kind: .End }
+            }
+            let p = resolver.text.next_line(unit.start)
+            while p < limit && sentence_empty_line(resolver.text, p) {
+                p = resolver.text.next_line(p)
+            }
+            p
+        },
+        .Text => sentence_text_end(resolver, unit.start, limit),
+        .Whitespace => {
+            let p = unit.start
+            while p < limit && head(resolver, p) is .Some(c) && std.text.is_whitespace(c) {
+                if sentence_paragraph_break(resolver, p) { break }
+                p = resolver.next(p)
+            }
+            p
+        },
+    }
+    if end >= limit { return SentenceUnit { start: limit, kind: .End } }
+    sentence_unit(resolver, end, unit.kind == .Text)
+}
+
+// Equivalent to line_end(line) == line without reading the next nonempty line.
+priv fn sentence_empty_line<T: TextSource>(text: view T, line: u64) -> bool {
+    match text.byte_at(line) {
+        .Some('\n') | .None => true,
+        .Some('\r') => text.byte_at(line + 1) is .Some('\n') | .None,
+        _ => false,
+    }
 }
 
 // A spaces-only line counts as blank for paragraph objects, but only a CR or LF
 // at the start of a line begins a paragraph unit for sentence motions.
 priv fn sentence_paragraph_break<T: TextSource, G: Geometry>(
-    resolver: MotionResolver<T, G>, p: u64
+    resolver: MotionResolver<T, G>,
+    p: u64
 ) -> bool {
     (p == 0 || resolver.text.byte_at(p - 1) is .Some('\n')) && head(resolver, p) is .Some('\n' | '\r')
 }
 
 priv fn sentence_text_end<T: TextSource, G: Geometry>(
-    resolver: MotionResolver<T, G>, start: u64
+    resolver: MotionResolver<T, G>,
+    start: u64,
+    limit: u64
 ) -> u64 {
-    let len = resolver.text.len_bytes()
     let end = start
-    while end < len {
+    while end < limit {
         if end > start && sentence_paragraph_break(resolver, end) { break }
         if head(resolver, end) is .Some('.' | '!' | '?') {
             let candidate = resolver.next(end)
-            while head(resolver, candidate) is .Some(')' | ']' | '"' | '\'') {
+            while candidate < limit && head(resolver, candidate) is .Some(')' | ']' | '"' | '\'') {
                 candidate = resolver.next(candidate)
             }
-            if candidate == len || (head(resolver, candidate) is .Some(c) && std.text.is_whitespace(c)) {
+            if candidate >= limit { return limit }
+            if head(resolver, candidate) is .Some(c) && std.text.is_whitespace(c) {
                 // A line break immediately after punctuation belongs to the sentence.
-                if head(resolver, candidate) is .Some('\n' | '\r') { return resolver.next(candidate) }
+                if c is '\n' | '\r' { return resolver.next(candidate) }
                 return candidate
             }
         }
@@ -310,81 +468,10 @@ priv fn sentence_text_end<T: TextSource, G: Geometry>(
     end
 }
 
-priv fn sentence_target<T: TextSource, G: Geometry>(
-    resolver: MotionResolver<T, G>, count: u64, backward: bool
-) -> u64 {
-    let units = sentence_units(resolver)
-    let cursor = resolver.cursor
-    for _ in 0..count {
-        if backward {
-            let i = units.view_of().partition_point { unit => unit.start < cursor }
-            while i > 0 && units[i - 1].kind == .Whitespace { i -= 1 }
-            cursor = if i == 0 { 0 } else { units[i - 1].start }
-        } else {
-            let i = units.view_of().partition_point { unit => unit.start <= cursor }
-            while i < units.len() && units[i].kind == .Whitespace { i += 1 }
-            cursor = if i < units.len() {
-                units[i].start
-            } else {
-                resolver.normal_cursor(resolver.text.len_bytes())
-            }
-        }
-    }
-    cursor
-}
-
-priv fn sentence_object<T: TextSource, G: Geometry>(
-    resolver: MotionResolver<T, G>, scope: TextObjectScope, count: u64
-) -> Option<ResolvedRange> {
-    let units = sentence_units(resolver)
-    let current = units.find_index { unit =>
-        unit.start <= resolver.cursor && resolver.cursor < unit.end
-    }?
-    let first = current
-    let last = current
-    if scope == .Inner {
-        last = inner_sentence_last(resolver.text, units, current, count)
-    } else if units[current].kind == .Whitespace {
-        for index in 0..std.num.max(count, 1) {
-            if last + 1 < units.len() { last += 1 }
-            if index + 1 < count && last + 1 < units.len() { last += 1 }
-        }
-    } else {
-        for index in 0..std.num.max(count, 1) {
-            if index > 0 && last + 1 < units.len() { last += 1 }
-            if last + 1 < units.len() && units[last + 1].kind == .Whitespace {
-                last += 1
-            }
-        }
-        if last + 1 == units.len() && first > 0 && units[first - 1].kind == .Whitespace {
-            first -= 1
-        }
-    }
-    .Some(sentence_range(resolver, units[first].start, units[last].end))
-}
-
-priv fn inner_sentence_last<T: TextSource>(
-    text: view T, units: [SentenceUnit], current: u64, count: u64
-) -> u64 {
-    let last = current
-    for _ in 1..std.num.max(count, 1) {
-        if last + 1 >= units.len() { break }
-        let next = units[last + 1]
-        if next.kind == .Whitespace {
-            let spaces = text.slice(next.start, next.end)
-            if spaces.as_str().contains("\n") && last + 2 < units.len()
-                && units[last + 2].kind == .Paragraph {
-                break
-            }
-        }
-        if next.kind == .Paragraph && units[current].kind != .Paragraph { break }
-        last += 1
-    }
-    last
-}
-
 priv fn sentence_range<T: TextSource, G: Geometry>(
-    resolver: MotionResolver<T, G>, start: u64, end: u64
+    resolver: MotionResolver<T, G>,
+    start: u64,
+    end: u64
 ) -> ResolvedRange {
     if end > start && end == resolver.text.line_start(end) {
         if start <= resolver.first_non_blank(start) {
