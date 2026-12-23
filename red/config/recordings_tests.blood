@@ -1,0 +1,389 @@
+// Config recordings from src/config.rs and tools/recorder/red_parts/config.rs.
+// TOML omits absent options. Restore serde's nulls from the typed fields.
+namespace red.config
+
+priv struct RecordingReport {
+    priv compared: u64 = 0
+    priv errors: Vec<str> = []
+}
+
+priv struct RecordedSettings {
+    priv values: Map<str, std.json.Value> = Map.new()
+}
+
+// Count both the physical lines and the paths in the pretty-printed defaults.
+priv const DEFAULT_LINES: u64 = 888
+priv const DEFAULT_PATHS: u64 = 567
+// Keep the first ten bad rows, but run the entire recording.
+priv const REPORT_LIMIT: u64 = 10
+// The recorder stores only the count above this many changed settings.
+priv const CHANGE_LIMIT: u64 = 60
+
+test "default settings match every recorded path" {
+    let data = provide { std.sys.Host } { fixture_text("default.json")? }
+    let lines = data.lines_views()
+    assert lines.len() == DEFAULT_LINES
+    let expected = std.json.Value.parse(data)?
+    provide { std.sys.MemFs, std.sys.SystemStdio, red.assets.Data } {
+        let loaded = load_at("config.toml", "", [])?
+        let actual = recorded_settings(loaded.config)?
+        check_default_settings(lines, expected, actual)?
+    }
+}
+
+test "whole files match Rust config recovery and diagnostics" {
+    let data = provide { std.sys.Host } { fixture_text("files.jsonl")? }
+    provide { std.sys.MemFs, std.sys.SystemStdio, red.assets.Data } {
+        check_config_rows("files", data, 44)?
+    }
+}
+
+test "command line overrides match Rust config results" {
+    let data = provide { std.sys.Host } { fixture_text("overrides.jsonl")? }
+    provide { std.sys.MemFs, std.sys.SystemStdio, red.assets.Data } {
+        check_config_rows("overrides", data, 40)?
+    }
+}
+
+test "every setting type and misspelling matches Rust" {
+    let data = provide { std.sys.Host } { fixture_text("settings.jsonl")? }
+    provide { std.sys.MemFs, std.sys.SystemStdio, red.assets.Data } {
+        check_config_rows("settings", data, 1_988)?
+    }
+}
+
+priv fn fixture_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("red/config/fixtures/$name")?
+}
+
+priv fn check_default_settings(
+    lines: [view str],
+    expected: std.json.Value,
+    actual: RecordedSettings
+) needs { std.sys.Stdio, std.r#test.Asserts } fails { NotFound, std.json.Bad } {
+    let report = RecordingReport {}
+    // Only the outer keys have two spaces of indentation in the pretty JSON.
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !line.starts_with("  \"") { continue }
+        let at: u64 = 0
+        let key = std.json.get_str(line, mut at)?
+        let wanted = expected.get_view(key).get()?
+        let label = "default line ${i + 1} $key"
+        compare_field(mut report, label, wanted, actual.values.get_view(key))
+    }
+    actual.values.for_each { key, value =>
+        if expected.get_view(key).is_none() {
+            record_difference(mut report, "default line 1 unexpected path $key = ${value.encode()}")
+        }
+    }
+    assert expected.len() == DEFAULT_PATHS
+    assert_recordings(report, DEFAULT_PATHS)
+}
+
+priv fn check_config_rows(
+    name: str,
+    data: str,
+    count: u64
+) needs { std.sys.Fs, std.sys.Stdio, red.assets.Data, std.r#test.Asserts }
+    fails { std.Malformed, std.json.Bad, Error, NotFound } {
+    let report = RecordingReport {}
+    let bundled = red.assets.Bundled.open()?
+    let path = std.path.OsPath.from_str("config.toml")
+    let roots = config_test_roots()
+    let base = Config.load_user_toml(mut bundled, roots, "", path, [])?
+    let defaults = recorded_settings(base.config)?
+    for line in data.lines_views() {
+        let expected = std.json.Value.parse(line)?
+        let answer = config_answer(mut bundled, roots, path, defaults, expected) catch {
+            Error { message } => {
+                recording_failure(mut report, name, "changes", message)
+                continue
+            },
+            std.json.Bad { at, expected, .. } => {
+                recording_failure(mut report, name, "JSON", "expected $expected at byte $at")
+                continue
+            },
+            _ => ?
+        }
+        compare_row(mut report, name, expected, answer)
+    }
+    assert_recordings(report, count)
+}
+
+priv fn config_answer(
+    mut bundled: red.assets.Bundled,
+    roots: red.assets.Roots,
+    path: std.path.OsPath,
+    defaults: RecordedSettings,
+    row: std.json.Value
+) -> std.json.Value needs { std.sys.Fs, red.assets.Data } fails { std.json.Bad, Error, NotFound } {
+    let file = row.get_view("file").get()?.as_str_view().get()?
+    let flags: Vec<str> = if row.get_view("flags") is .Some(values) {
+        std.json.decode<Vec<str>>(values.encode())?
+    } else { [] }
+
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("file", file)
+    if !flags.is_empty() { writer.field("flags", flags) }
+    match (try Config.load_user_toml(mut bundled, roots, file, path, flags)) {
+        .Ok(loaded) => describe_config(mut writer, defaults, loaded)?,
+        .Err(error) => writer.field_str("error", error.message)
+    }
+    writer.end_object()
+    std.json.Value.parse(writer.finish())?
+}
+
+priv fn describe_config(
+    mut writer: std.json.Writer,
+    defaults: RecordedSettings,
+    loaded: LoadedConfig
+) fails { Error, std.json.Bad } {
+    let now = recorded_settings(loaded.config)?
+    let changes = std.json.object()
+    now.values.for_each { path, value =>
+        if defaults.values.get_view(path) is .Some(old) {
+            if recording_difference(path, old, value).is_some() { changes.push(path, value) }
+        } else { changes.push(path, value) }
+    }
+    let gone = std.json.Value.parse(r#"{"gone":true}"#)?
+    for path in defaults.values.keys_view() {
+        if !now.values.contains(path) { changes.push(path, gone) }
+    }
+    let changed = changes.finish()
+    if changed.len() > CHANGE_LIMIT { writer.field("changes", changed.len()) }
+    else { writer.field("changes", changed) }
+
+    writer.field_str("recovery", recovery_name(loaded.recovery))
+    writer.field_array("diagnostics") { items =>
+        for diagnostic in loaded.diagnostics {
+            items.array { pair =>
+                pair.str(diagnostic.format())
+                pair.value(diagnostic.span)
+            }
+        }
+    }
+}
+
+// Blood's Show includes the type name. Rust Debug emits only the variant.
+priv fn recovery_name(recovery: ConfigRecovery) -> str {
+    match recovery {
+        .Clean => "Clean",
+        .Partial => "Partial",
+        .WholeFileFallback => "WholeFileFallback"
+    }
+}
+
+priv fn recorded_settings(config: Config) -> RecordedSettings fails { Error, std.json.Bad } {
+    let settings = RecordedSettings {}
+    let value = std.json.Value.parse(toml.encode_json(config.to_toml()?, false))?
+    let path: Vec<str> = []
+    flatten_settings(mut settings, mut path, value)
+    restore_nulls(mut settings, config)?
+
+    // BTreeMap iteration already has the ordering of the recorder's sorted pairs.
+    let disabled = std.json.Writer.new()
+    disabled.array { entries =>
+        config.disabled_plugin_paths.for_each { name, file =>
+            entries.array { pair =>
+                pair.str(name)
+                pair.str(file)
+            }
+        }
+    }
+    settings.values.insert(r#"["(disabled plugins)"]"#, std.json.Value.parse(disabled.finish())?)
+    move settings
+}
+
+// Empty tables and arrays (even arrays of tables) are values in the recording.
+priv fn flatten_settings(
+    mut settings: RecordedSettings,
+    mut path: Vec<str>,
+    value: std.json.Value
+) {
+    if value is .Object { keys, values } && keys.len() > 0 {
+        for i in 0..keys.len() {
+            path.push(keys.get(i).clone())
+            flatten_settings(mut settings, mut path, values.get(i))
+            path.truncate(path.len() - 1)
+        }
+    } else {
+        settings.values.insert(std.json.encode(path), value.clone())
+    }
+}
+
+priv fn restore_nulls(mut settings: RecordedSettings, config: Config) fails { std.json.Bad } {
+    if config.log_file.is_none() { settings.values.insert(r#"["log_file"]"#, .Null) }
+    if config.agent.command.is_none() { settings.values.insert(r#"["agent","command"]"#, .Null) }
+    if config.agent.claude_command.is_none() {
+        settings.values.insert(r#"["agent","claude_command"]"#, .Null)
+    }
+    if config.appearance.light_theme.is_none() {
+        settings.values.insert(r#"["appearance","light_theme"]"#, .Null)
+    }
+    if config.appearance.dark_theme.is_none() {
+        settings.values.insert(r#"["appearance","dark_theme"]"#, .Null)
+    }
+    config.lsp.servers.for_each { name, server =>
+        if server.workspace_name.is_none() {
+            let path: Vec<str> = ["lsp", "servers", name.clone(), "workspace_name"]
+            settings.values.insert(std.json.encode(path), .Null)
+        }
+    }
+    config.languages.for_each { name, language =>
+        restore_language_nulls(mut settings, name, language)
+    }
+    // Rule arrays stay intact, including null callback and contents fields.
+    let rules = std.json.Value.parse(std.json.encode(config.filetypes.rules))?
+    settings.values.insert(r#"["filetypes","rules"]"#, move rules)
+}
+
+priv fn restore_language_nulls(
+    mut settings: RecordedSettings,
+    name: str,
+    language: LanguageConfig
+) {
+    let path: Vec<str> = ["languages", name.clone()]
+    for field in [
+        ("comment", language.comment.is_none()), ("text_width", language.text_width.is_none()),
+        ("indent_width", language.indent_width.is_none()), ("grammar", language.grammar.is_none()),
+        ("formatter", language.formatter.is_none()), ("lsp", language.lsp.is_none())
+    ] {
+        if field.1 {
+            path.push(field.0.clone())
+            settings.values.insert(std.json.encode(path), .Null)
+            path.truncate(2)
+        }
+    }
+    if language.lsp is .Some(lsp) {
+        path.push("lsp")
+        for field in [
+            ("command", lsp.command.is_none()), ("server", lsp.server.is_none()),
+            ("initialization_options", lsp.initialization_options.is_none()),
+            ("settings", lsp.settings.is_none()), ("workspace_name", lsp.workspace_name.is_none())
+        ] {
+            if field.1 {
+                path.push(field.0.clone())
+                settings.values.insert(std.json.encode(path), .Null)
+                path.truncate(3)
+            }
+        }
+    }
+}
+
+priv fn recording_failure(
+    mut report: RecordingReport,
+    name: str,
+    field: str,
+    message: str
+) {
+    report.compared += 1
+    let reason = "$name line ${report.compared}.$field serialization failed: $message"
+    record_difference(mut report, move reason)
+}
+
+priv fn compare_row(
+    mut report: RecordingReport,
+    name: str,
+    expected: std.json.Value,
+    actual: std.json.Value
+) {
+    let label = "$name line ${report.compared + 1}"
+    compare_field(mut report, label, expected, .Some(actual))
+}
+
+priv fn compare_field(
+    mut report: RecordingReport,
+    label: str,
+    expected: std.json.Value,
+    actual: Option<view std.json.Value>
+) {
+    report.compared += 1
+    let .Some(found) = actual else {
+        record_difference(mut report, "$label missing, expected ${expected.encode()}")
+        return
+    }
+    if recording_difference(label, expected, found) is .Some(reason) {
+        record_difference(mut report, move reason)
+    }
+}
+
+priv fn record_difference(mut report: RecordingReport, move reason: str) {
+    if report.errors.len() < REPORT_LIMIT { report.errors.push(move reason) }
+}
+
+priv fn assert_recordings(
+    report: RecordingReport,
+    count: u64
+) needs { std.sys.Stdio, std.r#test.Asserts } {
+    // The test runner truncates a single assertion message at 200 bytes.
+    for reason in report.errors { std.sys.Stdio.eprintln(reason) }
+    assert report.compared == count
+    assert report.errors.is_empty()
+}
+
+// Object order varies across serializers. Array order and scalar spelling are exact.
+priv fn recording_difference(
+    path: str,
+    expected: std.json.Value,
+    actual: std.json.Value
+) -> Option<str> {
+    if expected == actual { return .None }
+    if expected is .Object { keys, values } && actual is .Object { keys: found, values: items } {
+        if expected.get_view("error").is_none() && actual.get_view("error") is .Some(error) {
+            return .Some("$path.error unexpected, got ${error.encode()}")
+        }
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let wanted = values.get(i)
+            let .Some(value) = actual.get_view(key) else {
+                return .Some("$path.$key missing, expected ${wanted.encode()}")
+            }
+            if recording_difference("$path.$key", wanted, value) is .Some(reason) {
+                return .Some(reason)
+            }
+        }
+        for i in 0..found.len() {
+            let key = found.get(i)
+            if expected.get_view(key).is_none() {
+                return .Some("$path.$key unexpected, got ${items.get(i).encode()}")
+            }
+        }
+        if keys.len() == found.len() { return .None }
+    }
+    if expected is .List(wanted) && actual is .List(found) {
+        if expected.len() != actual.len() {
+            return .Some("$path has ${actual.len()} items, expected ${expected.len()}")
+        }
+        for i in 0..expected.len() {
+            if recording_difference("$path[$i]", wanted.get(i), found.get(i)) is .Some(reason) {
+                return .Some(reason)
+            }
+        }
+        return .None
+    }
+    if expected is .Str(wanted) && actual is .Str(found) {
+        return .Some(string_difference(path, wanted, found))
+    }
+    .Some("$path got ${actual.encode()}, expected ${expected.encode()}")
+}
+
+// Unknown-action diagnostics contain hundreds of names. Show context at
+// the first different byte so a late mismatch remains visible in test output.
+priv fn string_difference(path: str, expected: str, actual: str) -> str {
+    let at: u64 = 0
+    while at < expected.len() && at < actual.len() && expected.byte(at) == actual.byte(at) {
+        at += 1
+    }
+    let got = difference_context(actual, at)
+    let wanted = difference_context(expected, at)
+    "$path at byte $at got $got, expected $wanted"
+}
+
+priv fn difference_context(value: str, at: u64) -> str {
+    // Include the preceding name and the next few tokens in a serde error.
+    let start = value.floor_char_boundary(at.saturating_sub(32))
+    let end = value.floor_char_boundary(std.num.min(at + 80, value.len()))
+    std.json.encode(value[start..end])
+}

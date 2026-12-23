@@ -1,0 +1,487 @@
+// Layered loading, recovery and diagnostics from src/config.rs.
+namespace red.config
+
+test "independent invalid values do not hide valid siblings" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config(r##"
+mouse_scroll_lines = "many"
+scrolloff = "near"
+wrap = "yes"
+
+[keys.normal]
+"j" = "MoveScreenLineDown"
+"x" = "NotAnAction"
+"##, [])?
+        assert loaded.diagnostics.len() >= 4
+        assert_single(loaded.config.keys.normal, "j", .Motions(.MoveScreenLineDown))
+        assert loaded.config.keys.normal.get_cloned("x") != .Some(.Single(.Motions(.MoveScreenLineDown)))
+    }
+}
+
+test "valid configuration sections merge once without losing defaults or overrides" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config(r##"
+scrolloff = 4
+wrap = false
+
+[search]
+ignorecase = true
+smartcase = false
+
+[completion]
+enabled = true
+auto_trigger = false
+max_buffer_words = 2048
+
+[formatting]
+on_save = false
+
+[key_hints]
+enabled = false
+delay_ms = 75
+"##, ["completion.max_buffer_words = 4096"])?
+        assert loaded.is_clean()
+        assert loaded.config.scrolloff == .Some(4)
+        assert loaded.config.wrap == .Some(false)
+        assert loaded.config.search.ignorecase
+        assert !loaded.config.search.smartcase
+        assert !loaded.config.completion.auto_trigger
+        assert loaded.config.completion.max_buffer_words == 4096
+        assert !loaded.config.formatting.on_save
+        assert !loaded.config.key_hints.enabled
+        assert loaded.config.plugins.contains("theme_browser")
+    }
+}
+
+test "bulk configuration falls back for unknown and invalid sibling settings" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config(r##"
+scrolloff = 6
+
+[completion]
+auto_trigger = false
+debounce_ms = "soon"
+unknown_setting = true
+"##, [])?
+        assert loaded.recovery == .Partial
+        assert loaded.config.scrolloff == .Some(6)
+        assert !loaded.config.completion.auto_trigger
+        assert has_diagnostic(loaded, "CFG102", "completion.debounce_ms")
+        assert has_diagnostic(loaded, "CFG101", "completion.unknown_setting")
+    }
+}
+
+test "relative line numbers are an optional opt in setting" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let defaults = load_config("", [])?
+        assert defaults.config.relative_line_numbers == .Some(false)
+        let enabled = load_config("relative_line_numbers = true", [])?
+        assert enabled.is_clean()
+        assert enabled.config.relative_line_numbers == .Some(true)
+    }
+}
+
+test "wrap window navigation is enabled by default and configurable" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let defaults = load_config("", [])?
+        assert defaults.config.wrap_window_navigation == .Some(true)
+        let disabled = load_config("wrap_window_navigation = false", [])?
+        assert disabled.is_clean()
+        assert disabled.config.wrap_window_navigation == .Some(false)
+    }
+}
+
+test "invalid wrap window navigation falls back independently" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config(r##"wrap_window_navigation = "yes""##, [])?
+        assert loaded.config.wrap_window_navigation == .Some(true)
+        assert kept_previous(loaded, "wrap_window_navigation")
+    }
+}
+
+test "invalid relative line numbers falls back independently" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config(r##"relative_line_numbers = "yes""##, [])?
+        assert loaded.config.relative_line_numbers == .Some(false)
+        assert kept_previous(loaded, "relative_line_numbers")
+    }
+}
+
+test "malformed user config uses fail closed profile" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config("[keys.normal", [])?
+        assert loaded.recovery == .WholeFileFallback
+        assert loaded.config.disable_ai
+        assert loaded.config.plugins.is_empty()
+        assert loaded.config.plugin_permissions.is_empty()
+        assert !loaded.config.lsp.enabled
+        assert !loaded.config.formatting.on_save
+        assert loaded.config.lsp.servers.is_empty()
+        assert loaded.config.log_file.is_none()
+        assert loaded.config.theme == "red.json"
+    }
+}
+
+test "unreadable user config uses fail closed profile" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        std.sys.Fs.make_dir_all("config")?
+        let loaded = load_config_file("config")?
+        assert loaded.recovery == .WholeFileFallback
+        assert loaded.diagnostics[0].code == "CFG001"
+        assert loaded.config.disable_ai
+        assert !loaded.config.lsp.enabled
+        assert !loaded.config.formatting.on_save
+    }
+}
+
+test "invalid action sequence is rejected as one unit" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config(r##"
+[keys.normal]
+"q" = [ "MoveDown", "NotAnAction", "MoveUp" ]
+"##, [])?
+        let defaults = load_config("", [])?
+        assert loaded.config.keys.normal.get_cloned("q") == defaults.config.keys.normal.get_cloned("q")
+        let count: u64 = 0
+        for diagnostic in loaded.diagnostics {
+            if diagnostic.path == r#"keys.normal["q"]"# { count += 1 }
+        }
+        assert count == 1
+    }
+}
+
+test "invalid capability entries fail closed" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config(r##"
+[plugin_permissions.git]
+process = "git"
+
+[lsp.servers.rust]
+command = ["rust-analyzer"]
+"##, [])?
+        assert !loaded.config.plugin_permissions.contains("git")
+        assert !loaded.config.lsp.servers.contains("rust")
+    }
+}
+
+test "diagnostics never include rejected values" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let secret = "credential-value-that-must-not-appear"
+        let loaded = load_config("\n[agent]\nargs = \"$secret\"\n", [])?
+        assert loaded.diagnostics.all { diagnostic => !diagnostic.format().contains(secret) }
+
+        let malformed = load_config("agent = \"$secret", [])?
+        assert !malformed.diagnostics[0].format().contains(secret)
+    }
+}
+
+test "loading never rewrites user config" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        std.sys.Fs.make_dir_all("config")?
+        let path = "config/config.toml"
+        let contents = "[commands]\nwrite = \"Save\"\n"
+        std.sys.write_text(path, contents)?
+        let _ = load_config_file(path)?
+        assert std.sys.Fs.read_text(path)? == contents
+    }
+}
+
+test "strict override does not restore quarantined default servers" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let loaded = load_config(r##"
+[lsp.servers.rust]
+command = ["rust-analyzer"]
+"##, [r#"theme = "mocha.json""#])?
+        assert !loaded.config.lsp.servers.contains("rust")
+    }
+}
+
+test "strict override identifies its index" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let error = override_error([r#"theme = "mocha.json""#, "commands.foo = 1"])?
+        assert error.contains("override #2")
+    }
+}
+
+test "diagnostic paths quote dynamic keys" {
+    assert render_path(["keys", "normal", "/"]) == r#"keys.normal["/"]"#
+    assert render_path(["lsp", "servers", "foo.bar"]) == r#"lsp.servers["foo.bar"]"#
+}
+
+test "diagnostic spans use the full table path" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let contents = r##"
+[keys.normal." "]
+"c" = "NotAnAction"
+
+[keys.normal."d"]
+"c" = "DumpCapabilities"
+"##
+        let loaded = load_config(contents, [])?
+        let found = false
+        for diagnostic in loaded.diagnostics {
+            if diagnostic.path != r#"keys.normal[" "]["c"]"# { continue }
+            found = true
+            assert diagnostic.line == .Some(3)
+            let span = diagnostic.span.get()?
+            assert contents[span.start..span.end] == r#""c""#
+        }
+        assert found
+    }
+}
+
+test "check server commands only reports configured executables" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let source = "[lsp.servers.rust]\ncommand = '/missing/red-test-executable'"
+        let loaded = load_at("config.toml", source, [])?
+        loaded.check_server_commands()
+        assert loaded.diagnostics.len() == 1
+        assert loaded.diagnostics[0].path == r#"lsp.servers["rust"]["command"]"#
+        assert loaded.diagnostics[0].message.contains("/missing/red-test-executable")
+    }
+}
+
+test "user config is layered over bundled defaults" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let config = user_config(r##"
+theme = "latte.json"
+disabled_plugins = ["fidget"]
+
+[keys.normal]
+"Ctrl-x" = "FilePicker"
+"##, [])?
+        assert config.theme == "latte.json"
+        assert_single(config.keys.normal, "Ctrl-t", .Plugins(.PluginCommand("LspDocumentSymbols")))
+        assert_single(config.keys.normal, "Ctrl-x", .Pickers(.FilePicker))
+        assert !config.plugins.contains("fidget")
+        assert config.disabled_plugin_paths.contains("fidget")
+        assert config.plugins.contains("theme_browser")
+    }
+}
+
+test "disable ai removes the bundled agent surface" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let config = user_config("disable_ai = true", [])?
+        assert config.disable_ai
+        assert !config.plugins.contains("agent")
+    }
+}
+
+test "custom codex command is parsed without shell expansion" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let config = user_config(r##"
+[agent]
+command = "/opt/codex"
+args = ["--strict-config"]
+env = { NO_BROWSER = "1" }
+"##, [])?
+        assert config.agent.command == .Some("/opt/codex")
+        assert config.agent.args == ["--strict-config"]
+        assert config.agent.env.get_view("NO_BROWSER") is .Some(value) && value == "1"
+        assert config.agent.native_codex
+        assert !config.agent.follow_tool_calls
+        assert config.agent.auto_apply_inline_edits
+        assert !config.agent.allow_sensitive_paths
+        assert config.agent.enabled_mcp_servers.is_empty()
+        assert config.agent.enabled_codex_features.is_empty()
+    }
+}
+
+test "native codex is the default and editor only is sticky" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        assert AgentConfig.default().native_codex
+        assert user_config("", [])?.agent.native_codex
+        assert user_config("[agent]\nfollow_tool_calls = true", [])?.agent.native_codex
+        let restricted = "[agent]\nnative_codex = false"
+        assert !user_config(restricted, [])?.agent.native_codex
+        assert !user_config("", ["agent.native_codex=false"])?.agent.native_codex
+        assert user_config(restricted, ["agent.native_codex=true"])?.agent.native_codex
+    }
+}
+
+test "agent runtime policy and behavior are configurable" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let config = user_config(r##"
+[agent]
+follow_tool_calls = true
+auto_apply_inline_edits = false
+allow_sensitive_paths = true
+enabled_mcp_servers = ["github", "linear"]
+enabled_codex_features = ["apps", "plugins", "orchestrator_mcp"]
+"##, [])?
+        assert config.agent.follow_tool_calls
+        assert !config.agent.auto_apply_inline_edits
+        assert config.agent.allow_sensitive_paths
+        assert config.agent.enabled_mcp_servers == ["github", "linear"]
+        assert config.agent.enabled_codex_features == [.Apps, .Plugins, .OrchestratorMcp]
+    }
+}
+
+test "markdown images mode loads defaults and recovers invalid user values" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let cases: Vec<(str, MarkdownImagesMode, u64)> = [
+            ("", .Auto, 0), ("markdown_images = 'halfblocks'", .Halfblocks, 0),
+            ("markdown_images = 'off'", .Off, 0), ("markdown_images = 'nope'", .Auto, 1)
+        ]
+        for item in cases {
+            let loaded = load_at("config.toml", item.0, [])?
+            assert loaded.config.markdown_images == item.1
+            assert loaded.diagnostics.len() == item.2
+        }
+        let defaults = load_at("config.toml", "", [])?
+        assert defaults.config.markdown_image_max_height == 16
+        let loaded = load_at("config.toml", "markdown_image_max_height = 9", [])?
+        assert loaded.config.markdown_image_max_height == 9
+        assert loaded.config.markdown_images == .Auto
+    }
+}
+
+test "markdown link split focus loads defaults and recovers invalid user values" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let cases: Vec<(str, MarkdownLinkSplitFocus, u64)> = [
+            ("", .Source, 0), ("markdown_link_split_focus = 'target'", .Target, 0),
+            ("markdown_link_split_focus = 'unknown'", .Source, 1)
+        ]
+        for item in cases {
+            let loaded = load_at("config.toml", item.0, [])?
+            assert loaded.config.markdown_link_split_focus == item.1
+            assert loaded.diagnostics.len() == item.2
+        }
+        let bundled = red.assets.Bundled.open()?
+        let path = std.path.OsPath.from_str("config.toml")
+        let flags = ["markdown_link_split_focus = 'unknown'"]
+        assert (try Config.load_user_toml(mut bundled, config_test_roots(), "", path, flags)).is_err()
+    }
+}
+
+test "user config can disable or delay key hints" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let config = user_config("[key_hints]\nenabled = false\ndelay_ms = 750\n", [])?
+        assert !config.key_hints.enabled
+        assert config.key_hints.delay_ms == 750
+    }
+}
+
+test "update mode defaults to auto and can be overridden" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let defaults = user_config("", [])?
+        assert defaults.updates.mode == .Auto
+        assert !defaults.updates.language_tools
+        let checked = user_config("[updates]\nlanguage_tools = true\n", [])?
+        assert checked.updates.language_tools
+        let notify = user_config("[updates]\nmode = \"notify\"\n", [])?
+        assert notify.updates.mode == .Notify
+        let off = user_config("[updates]\nmode = \"off\"\n", [])?
+        assert off.updates.mode == .Off
+    }
+}
+
+test "user config controls completion sources and triggering" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let config = user_config(r##"
+[completion]
+auto_trigger = false
+min_prefix_length = 3
+debounce_ms = 250
+buffer_words = false
+max_buffer_words = 20
+"##, [])?
+        assert !config.completion.auto_trigger
+        assert config.completion.min_prefix_length == 3
+        assert config.completion.debounce_ms == 250
+        assert !config.completion.buffer_words
+        assert config.completion.max_buffer_words == 20
+    }
+}
+
+test "signature help configuration accepts user settings and overrides" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let defaults = user_config("", [])?
+        assert defaults.signature_help == SignatureHelpConfig.default()
+        let source = "[signature_help]\nauto_trigger = false\ndebounce_ms = 350\nshow_documentation = false\n"
+        let config = user_config(source, ["signature_help.debounce_ms = 75"])?
+        assert !config.signature_help.auto_trigger
+        assert !config.signature_help.show_documentation
+        assert config.signature_help.debounce_ms == 75
+        assert known_top_level_field("signature_help", Names {})
+    }
+}
+
+test "copilot configuration is opt in and accepts overrides" {
+    provide { std.sys.MemFs, red.assets.Data } {
+        let defaults = user_config("", [])?
+        assert !defaults.copilot.enabled
+        let source = "[copilot]\nenabled = true\ncommand = 'custom-copilot'\ndebounce_ms = 250\n"
+        let config = user_config(source, [])?
+        assert config.copilot.enabled
+        assert config.copilot.command == "custom-copilot"
+        assert config.copilot.debounce_ms == 250
+        assert known_top_level_field("copilot", Names {})
+    }
+}
+
+// All loader tests use these roots inside MemFs. The absolute source name
+// below is only a diagnostic label, as in the Rust in-memory tests.
+priv fn config_test_roots() -> red.assets.Roots {
+    red.assets.Roots { config_dir: std.path.OsPath.from_str("config"), runtime_dir: .None }
+}
+
+priv fn load_config(
+    source: str,
+    flags: [str]
+) -> LoadedConfig needs { red.assets.Data, std.sys.Fs } fails { Error, std.Malformed } {
+    load_at("/tmp/config.toml", source, flags)?
+}
+
+priv fn load_at(
+    path: str,
+    source: str,
+    flags: [str]
+) -> LoadedConfig needs { red.assets.Data, std.sys.Fs } fails { Error, std.Malformed } {
+    let bundled = red.assets.Bundled.open()?
+    Config.load_user_toml(mut bundled, config_test_roots(), source, std.path.OsPath.from_str(path), flags)?
+}
+
+priv fn load_config_file(
+    path: str
+) -> LoadedConfig needs { red.assets.Data, std.sys.Fs } fails { Error, std.Malformed } {
+    let bundled = red.assets.Bundled.open()?
+    Config.load_user_file(mut bundled, config_test_roots(), std.path.OsPath.from_str(path), [])?
+}
+
+priv fn user_config(
+    source: str,
+    flags: [str]
+) -> Config needs { red.assets.Data, std.sys.Fs } fails { Error, std.Malformed } {
+    let bundled = red.assets.Bundled.open()?
+    Config.from_user_toml_with_overrides(mut bundled, config_test_roots(), source, flags)?
+}
+
+priv fn strict_config(
+    source: str,
+    flags: [str]
+) -> Config needs { red.assets.Data } fails { Error, std.Malformed } {
+    let bundled = red.assets.Bundled.open()?
+    Config.from_toml_with_overrides(mut bundled, source, flags)?
+}
+
+priv fn parse_config(source: str) -> Config fails { Error, toml.Error } {
+    deserialize_config(parse_toml(source)?, Names {})?
+}
+
+priv fn has_diagnostic(loaded: LoadedConfig, code: str, path: str) -> bool {
+    loaded.diagnostics.any { d => d.code == code && d.path == path }
+}
+
+priv fn kept_previous(loaded: LoadedConfig, path: str) -> bool {
+    loaded.diagnostics.any { d => d.path == path && d.fallback == "kept the previous valid value" }
+}
+
+priv fn assert_single(
+    mappings: std.BTreeMap<str, KeyAction>,
+    key: str,
+    expected: Action
+) needs { std.r#test.Asserts } {
+    let found = mappings.get_view(key)
+    std.r#test.assert_msg(found is .Some(.Single(action)) && action == expected, "binding for $key")
+}

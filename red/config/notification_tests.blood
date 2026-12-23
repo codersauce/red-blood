@@ -1,0 +1,343 @@
+// Notification history and progress from src/notification.rs and src/notification/tests.rs.
+namespace red.config
+
+test "quiet feedback is retained without unread attention" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let notices: Vec<Notice> = [
+        notice(.Success, "saved"),
+        notice(.Info, "copied").with_attention(.Quiet),
+        notice(.Error, "unknown command").with_attention(.Quiet)
+    ]
+    for item in move notices { let _ = center.publish(move item, now)? }
+    for at in [now, later(now, 10)?] {
+        let counts = center.counts(at.monotonic)
+        assert counts.total == 3
+        assert counts.unread == 0
+        assert counts.unseen == 0
+        assert counts.needs_acknowledgment == 0
+    }
+    assert center.counts(now.monotonic).active == 3
+    assert center.counts(later(now, 10)?.monotonic).active == 0
+}
+
+test "reading information does not acknowledge a warning" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let info = center.publish(notice(.Info, "finished"), now)?
+    let warning = center.publish(notice(.Warning, "check this"), now)?
+    assert center.counts(now.monotonic).unseen == 1
+    assert center.counts(now.monotonic).needs_acknowledgment == 1
+    center.mark_read(info)?
+    center.mark_read(warning)?
+    assert center.counts(now.monotonic).unseen == 0
+    assert center.counts(now.monotonic).needs_acknowledgment == 1
+    center.resolve(warning)?
+    assert center.counts(now.monotonic).needs_acknowledgment == 0
+}
+
+test "successful progress is retained as task output without attention" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let id = start_progress(mut center, "push", .UserInitiated, now)?
+    assert center.counts(now.monotonic).unseen == 0
+    center.finish_progress(id, .Succeeded, MessageContent.new("pushed"), now)?
+    assert center.get(id).get()?.attention == .Quiet
+    assert center.counts(later(now, 10)?.monotonic).unseen == 0
+    center.mark_read(id)?
+    assert center.counts(later(now, 10)?.monotonic).unseen == 0
+}
+
+test "expiry removes a notice from active messages but not history" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let id = center.publish(notice(.Info, "saved"), now)?
+    assert center.primary(now.monotonic).get()?.id == id
+    assert center.counts(later(now, 4)?.monotonic).active == 0
+    assert center.counts(later(now, 4)?.monotonic).unread == 1
+    assert center.get(id).get()?.content.summary == "saved"
+}
+
+test "acknowledgement hides an error without deleting it" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let id = center.publish(notice(.Error, "failed"), now)?
+    center.mark_read(id)?
+    assert center.counts(later(now, 600)?.monotonic).active == 1
+    assert center.counts(now.monotonic).unread == 0
+    center.acknowledge(id)?
+    assert center.counts(now.monotonic).active == 0
+    assert center.get(id).is_some()
+}
+
+test "foreground result temporarily leads without hiding an older error" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let error = center.publish(notice(.Error, "diagnostics failed"), now)?
+    let saved = notice(.Success, ":wa — no modified buffers").with_display_priority(.Foreground)
+    let result = center.publish(move saved, now)?
+    assert center.primary(now.monotonic).get()?.id == result
+    assert center.counts(now.monotonic).needs_acknowledgment == 1
+    assert center.primary(later(now, 5)?.monotonic).get()?.id == error
+    assert center.get(error).is_some()
+}
+
+test "progress updates and completion retain one identity" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let id = start_progress(mut center, "push", .UserInitiated, now)?
+    center.mark_read(id)?
+    assert center.update_progress(id, MessageContent.new("pushing"), .Some(20), later(now, 1)?)?
+    assert !center.update_progress(id, MessageContent.new("pushing"), .Some(20), later(now, 2)?)?
+    assert center.get(id).get()?.updated_at == later(now, 1)?.wall
+    assert center.counts(now.monotonic).unread == 0
+    center.acknowledge(id)?
+    assert center.counts(now.monotonic).running == 1
+    assert (try center.resolve(id)) is .Err(.StillRunning)
+
+    center.finish_progress(id, .Succeeded, MessageContent.new("pushed"), later(now, 3)?)?
+    assert center.records().len() == 1
+    assert center.get(id).get()?.created_at == now.wall
+    assert center.counts(later(now, 3)?.monotonic).running == 0
+    assert center.counts(later(now, 3)?.monotonic).unread == 0
+    assert center.counts(later(now, 7)?.monotonic).active == 0
+    let late = later(now, 8)?
+    assert (try center.update_progress(id, MessageContent.new("late"), .None, late)) is .Err(.NotRunning)
+}
+
+test "failed progress expires but keeps output in jobs" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let id = start_progress(mut center, "push", .UserInitiated, now)?
+    let message = MessageContent.new("push rejected").with_details("remote error\nfull output")
+    center.finish_progress(id, .Failed, move message, now)?
+    assert center.get(id).get()?.severity == .Error
+    assert center.counts(later(now, 600)?.monotonic).active == 0
+    center.acknowledge(id)?
+    assert center.counts(now.monotonic).active == 0
+    assert center.get(id).get()?.content.details == .Some("remote error\nfull output")
+}
+
+test "keyed notices coalesce only while active" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let first = notice(.Warning, "snapshot failed").with_key(.Text("snapshot"))
+    let id = center.publish(move first, now)?
+    center.mark_read(id)?
+    let again = notice(.Warning, "snapshot still failing").with_key(.Text("snapshot"))
+    let repeated = center.publish(move again, later(now, 1)?)?
+    assert repeated == id
+    assert center.get(id).get()?.occurrences == 2
+    assert !center.get(id).get()?.read
+    center.resolve(id)?
+    assert !center.get(id).get()?.read
+
+    let next = notice(.Warning, "snapshot failed").with_key(.Text("snapshot"))
+    let recurrence = center.publish(move next, later(now, 2)?)?
+    assert recurrence != id
+    assert center.records().len() == 2
+}
+
+test "identical unkeyed notices remain distinct" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let first = center.publish(notice(.Info, "saved"), now)?
+    let second = center.publish(notice(.Info, "saved"), now)?
+    assert first != second
+    assert center.counts(now.monotonic).active == 2
+}
+
+test "producer keys do not collide across sources or generations" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let sources: Vec<NotificationSource> = [
+        .Plugin { name: "git", generation: 1 },
+        .Plugin { name: "git", generation: 2 },
+        .LanguageServer { name: "rust-analyzer", workspace_root: "/one", generation: 1 },
+        .LanguageServer { name: "rust-analyzer", workspace_root: "/two", generation: 1 }
+    ]
+    for source in move sources {
+        let _ = center.begin_progress(
+            move source, .Text("1"), MessageContent.new("working"), .Background, now
+        )?
+    }
+    assert center.counts(now.monotonic).running == 4
+}
+
+test "numeric and text progress tokens are distinct" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let text = start_progress(mut center, "1", .Background, now)?
+    let number = center.begin_progress(
+        .Editor, .Number(1), MessageContent.new("numeric token"), .Background, now
+    )?
+    assert text != number
+    assert center.counts(now.monotonic).running == 2
+}
+
+test "invalid keys are rejected instead of truncated into collisions" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    for key in ["", "x".repeat(MAX_KEY_BYTES + 1)] {
+        let warning = notice(.Warning, "warning").with_key(.Text(key.clone()))
+        assert (try center.publish(move warning, now)) is .Err(.InvalidKey)
+        let result = try center.begin_progress(
+            .Editor, .Text(key.clone()), MessageContent.new("working"), .Background, now
+        )
+        assert result is .Err(.InvalidKey)
+    }
+    assert center.records().is_empty()
+}
+
+test "a key cannot replace running work and a retry gets a new id" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let original = start_progress(mut center, "push", .UserInitiated, now)?
+    let collision = notice(.Error, "collision").with_key(.Text("push"))
+    assert (try center.publish(move collision, now)) is .Err(.KeyInUse)
+    let result = try center.begin_progress(
+        .Editor, .Text("push"), MessageContent.new("again"), .UserInitiated, now
+    )
+    assert result is .Err(.KeyInUse)
+
+    center.finish_progress(original, .Cancelled, MessageContent.new("cancelled"), now)?
+    let retry = start_progress(mut center, "push", .UserInitiated, now)?
+    assert retry != original
+    let late = try center.finish_progress(original, .Succeeded, MessageContent.new("late completion"), now)
+    assert late is .Err(.NotRunning)
+    assert center.get(retry).get()?.is_running()
+}
+
+test "capacity evicts oldest inactive entry and never active work" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.with_capacity(2)
+    let running = start_progress(mut center, "index", .Background, now)?
+    let expired = center.publish(notice(.Info, "saved"), now)?
+    assert (try center.publish(notice(.Error, "cannot fit"), now)) is .Err(.CapacityReached)
+    let warning = center.publish(notice(.Warning, "warning"), later(now, 4)?)?
+    assert center.get(expired).is_none()
+    assert center.get(running).is_some()
+    assert center.get(warning).is_some()
+    assert center.clear_inactive(later(now, 60)?.monotonic) == 0
+    center.acknowledge(warning)?
+    assert center.clear_inactive(later(now, 60)?.monotonic) == 1
+    assert center.get(running).is_some()
+    assert (try center.mark_read(expired)) is .Err(.UnknownId)
+}
+
+test "zero capacity returns explicit overflow" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.with_capacity(0)
+    assert (try center.publish(notice(.Info, "message"), now)) is .Err(.CapacityReached)
+}
+
+test "primary prefers severity then user work and does not rotate on updates" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let background = start_progress(mut center, "index", .Background, now)?
+    let user = start_progress(mut center, "push", .UserInitiated, now)?
+    let _ = center.publish(notice(.Success, "saved"), now)?
+    assert center.primary(now.monotonic).get()?.id == user
+    let _ = center.update_progress(background, MessageContent.new("indexing"), .Some(10), later(now, 1)?)?
+    assert center.primary(now.monotonic).get()?.id == user
+    let error = center.publish(notice(.Error, "failed"), now)?
+    assert center.primary(now.monotonic).get()?.id == error
+    center.acknowledge(error)?
+    assert center.primary(now.monotonic).get()?.id == user
+}
+
+test "retained text is utf8 safe bounded and keeps multiline details" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let message = "界\n".repeat(MAX_DETAILS_BYTES)
+    let id = center.publish(notice(.Error, message.clone()).with_details(move message), now)?
+    let content: view MessageContent = center.get(id).get()?.content
+    assert content.truncated
+    assert content.summary.len() <= MAX_SUMMARY_BYTES
+    assert !content.summary.contains("\n")
+    assert content.summary.ends_with("…")
+    let .Some(details) = content.details else { fail NotFound {} }
+    assert details.len() <= MAX_DETAILS_BYTES
+    assert details.contains("\n")
+    assert_capacity_limit(mut center.records[0].content.summary, MAX_SUMMARY_BYTES)
+    assert_details_capacity(mut center)
+}
+
+test "short details do not retain an oversized producer allocation" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let details = std.text.with_capacity(MAX_DETAILS_BYTES * 4)
+    details.push("short details")
+    let id = center.publish(notice(.Info, "summary").with_details(move details), now)?
+    let content: view MessageContent = center.get(id).get()?.content
+    assert !content.truncated
+    assert content.details == .Some("short details")
+    assert_details_capacity(mut center)
+}
+
+test "progress percentage is clamped" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let id = start_progress(mut center, "index", .Background, now)?
+    let _ = center.update_progress(id, MessageContent.new("index"), .Some(255), now)?
+    assert center.get(id).get()?.state == .Running(.Some(100))
+}
+
+test "notification text is safe to paint without losing copyable details" {
+    let now = provide { std.sys.Clock.Fixed } { NotificationTime.now() }
+    let center = NotificationCenter.default()
+    let original = "line\n\x1b[31m\ttext"
+    let id = center.publish(notice(.Error, original.clone()).with_details(original.clone()), now)?
+    let content: view MessageContent = center.get(id).get()?.content
+    for ch in content.summary.chars() {
+        assert ch >= 32 && (ch < 127 || ch > 159)
+    }
+    assert content.details == .Some(original.clone())
+    let painted = detail_text(original)
+    assert !painted.contains("\x1b")
+    assert !painted.contains("\t")
+    assert painted.contains("\n")
+}
+
+priv fn later(now: NotificationTime, seconds: u64) -> NotificationTime fails { std.Overflow } {
+    let elapsed = std.time.seconds(seconds.to_i64())
+    NotificationTime {
+        monotonic: now.monotonic + elapsed.ns.to_u64(),
+        wall: std.time.add(now.wall, elapsed)?
+    }
+}
+
+priv fn notice(severity: Severity, move summary: str) -> Notice {
+    Notice.new(.Editor, severity, move summary)
+}
+
+priv fn start_progress(
+    mut center: NotificationCenter,
+    key: str,
+    priority: ProgressPriority,
+    now: NotificationTime
+) -> NotificationId fails { NotificationError } {
+    center.begin_progress(.Editor, .Text(key.clone()), MessageContent.new(key.clone()), priority, now)?
+}
+
+// Inspect the retained allocation itself. A clone can discard spare capacity.
+priv fn assert_details_capacity(mut center: NotificationCenter) needs { std.r#test.Asserts } {
+    let details = std.mem.take(mut center.records[0].content.details)
+    let .Some(text) = details else {
+        std.r#test.fail_msg("expected retained details")
+        return
+    }
+    assert_capacity_limit(mut text, MAX_DETAILS_BYTES)
+    center.records[0].content.details = .Some(move text)
+}
+
+// Blood exposes reserve but no str.capacity(). Asking for one byte beyond
+// the limit must allocate if and only if the original capacity was in bounds.
+priv fn assert_capacity_limit(mut text: str, limit: u64) needs { std.r#test.Asserts } {
+    assert text.len() <= limit
+    let spare = limit + 1 - text.len()
+    let before = std.perf.heap_allocs()
+    text.reserve(spare)
+    let after = std.perf.heap_allocs()
+    assert after > before
+}
