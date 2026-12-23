@@ -40,6 +40,8 @@ priv struct RowKey {
 /// Rows have line-local ordinals and byte offsets. The end byte, grapheme
 /// and column let a scan resume at a real wrap boundary without copying text.
 priv struct RowPage {
+    /// Recency survives swap-removal without shifting the other pages.
+    priv touched: u64 = 0
     priv key: RowKey
     priv rows: Vec<LineSegment>
     priv indent: u64
@@ -47,7 +49,8 @@ priv struct RowPage {
 
 @derive(Default)
 priv struct RowCache {
-    /// Oldest first. Charge allocated capacities, including variable tab stops.
+    priv clock: u64
+    /// Charge allocated capacities, including variable tab stops.
     priv pages: Vec<RowPage>
     priv retained_bytes: u64
     /// Count cold line starts and actual segments produced, including rescans.
@@ -103,6 +106,9 @@ priv enum WalkStop {
 /// Resolve the window's own buffer, including for an inactive split. Keep
 /// the effective drawing limit separate from the last navigable source line.
 priv struct RowViewport {
+    priv inline_comments: bool = false
+    /// Some loops preserve cy during travel, others pin the cursor to its source line.
+    priv insert_cy: Option<u64> = .None
     priv buffer: view red.text.buffer.Buffer
     priv config: LayoutConfig
     priv line_count: u64
@@ -160,8 +166,12 @@ priv fn row_viewport(
     context: MotionContext,
     window: red.editing.window.Window
 ) -> Option<RowViewport> from { context } {
-    todo.port<()>("improvement 8 row_viewport")
-    row_viewport(context, window)
+    let viewport = make_viewport(
+        context.documents, context.settings, context.mode, window, context.break_indent.to_owned()
+    )?
+    viewport.expanded_markdown = context.expanded_markdown
+    viewport.inline_comments = context.inline_comments
+    .Some(move viewport)
 }
 
 /// Improvement 8. Select and memoize one line's rows, returning one owned
@@ -181,7 +191,13 @@ priv fn line_rows(
     line: u64,
     lookup: RowLookup
 ) -> Option<LineSegment> {
-    todo.port("improvement 8 line_rows")
+    if config.content_width == 0 && (config.wrap || purpose == .Draw) { return .None }
+    if source is .Buffer(buffer) {
+        if purpose != .Draw && line > buffer.len() { return .None }
+        let version = vimlet.DocumentVersion { id: buffer.id().as_u64(), revision: buffer.revision() }
+        return cached_rows(source, mut cache, config, purpose, line, version, lookup)
+    }
+    seek_rows(source, mut cache, config, purpose, line, lookup, .None)
 }
 
 /// Improvement 8. At a known edit, drop [first, old_end), including
@@ -194,12 +210,29 @@ priv fn invalidate_line_rows(
     old_end: u64,
     new_end: u64
 ) {
-    todo.port("improvement 8 invalidate_line_rows")
+    let index = cache.pages.len()
+    while index > 0 {
+        index -= 1
+        let old = cache.pages[index].key.version
+        if old.id != version.id { continue }
+        let line = cache.pages[index].key.line
+        if old.revision.wrapping_add(1) != version.revision || (line >= first && line < old_end) {
+            let _ = take_page(mut cache, index)
+            continue
+        }
+        cache.pages[index].key.version = version
+        if line >= old_end {
+            let rebased = new_end + (line - old_end)
+            cache.pages[index].key.line = rebased
+            for row in mut cache.pages[index].rows { row.line = rebased }
+        }
+    }
+    release_empty_cache(mut cache)
 }
 
 /// Improvement 8. Release all pages for a closed or replaced document.
 priv fn forget_line_rows(mut cache: RowCache, id: red.text.buffer.BufferId) {
-    todo.port("improvement 8 forget_line_rows")
+    forget_document(mut cache, id.as_u64())
 }
 
 /// Improvement 8. Move or count up to limit transitions. Visit the origin
@@ -232,5 +265,78 @@ priv fn walk_rows(
     walk: RowWalk,
     visit: (LineSegment, u64) -> bool
 ) -> WalkResult {
-    todo.port("improvement 8 walk_rows")
+    match walk.path {
+        .Display => display_rows(
+            .Buffer(viewport.buffer), mut cache, viewport.line_count, viewport.config,
+            walk.origin, walk.limit, visit
+        ),
+        .Cursor => walk_cursor(viewport, mut cache, walk, visit),
+        .Viewport => walk_viewport(viewport, mut cache, walk, visit),
+    }
+}
+
+priv fn empty_walk(origin: RowPosition) -> WalkResult {
+    WalkResult { position: origin, segment: .None, moved: 0, physical: 0 }
+}
+
+priv fn row_position(row: LineSegment) -> RowPosition {
+    RowPosition { line: row.line, column: row.start_col }
+}
+
+priv fn display_walk(viewport: RowViewport) -> RowWalk {
+    RowWalk {
+        path: .Display, origin: RowPosition { line: viewport.config.vtop, column: viewport.config.skipcol },
+        down: true, limit: std.u64.MAX, stop: .Distance
+    }
+}
+
+priv fn walk_cursor(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    walk: RowWalk,
+    visit: (LineSegment, u64) -> bool
+) -> WalkResult {
+    let result = empty_walk(walk.origin)
+    let source = RowSource.Buffer(viewport.buffer)
+    let line = walk.origin.line
+    let last = viewport.buffer.last_navigable_line()
+    let config: view LayoutConfig = viewport.config
+    result.segment = line_rows(source, mut cache, config, .Navigate, line, .Cursor(walk.origin.column))
+    if result.segment.is_none() {
+        result.segment = line_rows(source, mut cache, config, .Navigate, line, .Last)
+    }
+    while result.segment is .Some(row) {
+        if !visit(row, result.physical) || result.moved == walk.limit { break }
+        let next = adjacent_cursor_row(source, mut cache, config, row, last, walk.down)
+        let .Some(reached) = next else { break }
+        result.position = row_position(reached)
+        result.segment = move next
+        result.moved += 1
+        result.physical += 1
+    }
+    result
+}
+
+priv fn adjacent_cursor_row(
+    source: RowSource,
+    mut cache: RowCache,
+    config: LayoutConfig,
+    row: LineSegment,
+    last: u64,
+    down: bool
+) -> Option<LineSegment> {
+    if down && !row.last_segment {
+        return line_rows(source, mut cache, config, .Navigate, row.line, .Index(row.row + 1))
+    }
+    if !down && row.row > 0 {
+        return line_rows(source, mut cache, config, .Navigate, row.line, .Index(row.row - 1))
+    }
+    let line = row.line
+    while (down && line < last) || (!down && line > 0) {
+        line = if down { line + 1 } else { line - 1 }
+        let lookup: RowLookup = if down { .Index(0) } else { .Last }
+        let next = line_rows(source, mut cache, config, .Navigate, line, lookup)
+        if next.is_some() { return next }
+    }
+    .None
 }
