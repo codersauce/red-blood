@@ -1,0 +1,480 @@
+// Startup paths, saved baselines and disk conflicts from src/buffer.rs and buffer/directory.rs.
+namespace red.text.buffer
+
+// Wiring std.os.Libc here requires ffi in red.text. Once enabled, provide
+// red.system.file_io.TestFiles and TestSave.Native in DiskFiles.
+priv bundle DiskFiles = { std.sys.SystemFs, std.sys.SystemEnv, TestSave.Unavailable }
+
+@derive(Copy)
+priv enum SaveRequest {
+    Save
+    SaveAs(view str)
+    Force
+    ForceAs(view str)
+}
+
+priv shareable service TestSave {
+    fn run(mut buffer: Buffer, request: SaveRequest) -> str fails { Error }
+}
+
+priv layer TestSave.Unavailable: TestSave {
+    fn run(mut buffer: Buffer, request: SaveRequest) -> str fails { Error } {
+        fail todo.port<Error>("src/buffer.rs:808 save tests require red.text FFI for std.os.Libc")
+    }
+}
+
+priv layer TestSave.Native: TestSave needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } {
+    fn run(mut buffer: Buffer, request: SaveRequest) -> str fails { Error } {
+        provide { std.sys.Env.Empty } {
+            match request {
+                .Save => buffer.save()?,
+                .SaveAs(path) => buffer.save_as(path)?,
+                .Force => buffer.force_save()?,
+                .ForceAs(path) => buffer.force_save_as(path)?,
+            }
+        }
+    }
+}
+
+test "neotree serialization accepts non utf8 paths" {
+    let entry = DirectoryEntry {
+        name: "file-\u{fffd}.txt",
+        path: std.path.OsPath.from_str("nested").join(b"file-\xff.txt"),
+        kind: "file",
+        sort_name: "file-\u{fffd}.txt",
+    }
+    let expected = std.json.Value.parse(
+        r#"[{"name":"file-�.txt","path":"nested/file-�.txt","kind":"file"}]"#
+    )?
+    let out = std.json.Writer.new()
+    out.array { items => items.value(entry.to_json()) }
+    let _ = check_recording("neotree", expected, move out)?
+}
+
+test "startup file loading preserves order and deduplicates missing paths" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("first.rs")?
+        let missing = dir.join("not-created.rs")?
+        let last = dir.join("last.rs")?
+        std.sys.write_text(first, "first\n")?
+        std.sys.write_text(last, "last\n")?
+        let paths = [first.clone(), missing.clone(), first.clone(), last.clone(), missing.clone()]
+        let buffers = load_startup_buffers(BufferIds.new(), paths)?
+        assert buffers.len() == 3
+        assert buffers[0].file == .Some(first)
+        assert buffers[1].file == .Some(missing.clone())
+        assert buffers[2].file == .Some(last)
+        assert buffers[1].contents() == "\n"
+        assert !std.sys.Fs.exists(missing)?
+    }
+}
+
+test "startup file loading collapses hard links and symbolic aliases" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let original = dir.join("original.rs")?
+        let hard_link = dir.join("hard-link.rs")?
+        let symbolic = dir.join("symbolic.rs")?
+        let distinct = dir.join("distinct.rs")?
+        std.sys.write_text(original, "shared\n")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(original), std.path.OsPath.from_str(hard_link))?
+        std.sys.Fs.symlink(original, symbolic)?
+        std.sys.write_text(distinct, "distinct\n")?
+        let paths = [hard_link.clone(), original, symbolic, distinct.clone()]
+        let buffers = load_startup_buffers(BufferIds.new(), paths)?
+        assert buffers.len() == 2
+        assert buffers[0].file == .Some(hard_link)
+        assert buffers[0].contents() == "shared\n"
+        assert buffers[1].file == .Some(distinct)
+    }
+}
+
+test "dirty tracks exact contents during an open transaction" {
+    provide { std.sys.Host } {
+        let original = "a👋\r\nbeta\n"
+        let buffer = scratch(original)
+        buffer.begin_transaction(move "insert session", red.text.undo.CursorSnapshot.default())
+        let revision = buffer.revision()
+        for changed in ["a🙂\r\nbeta\n", "a👋\nbeta\n", "a👋\r\nbeta"] {
+            replace_all(mut buffer, changed)
+            assert buffer.is_dirty()
+            assert !buffer.undo_history().is_dirty()
+            replace_all(mut buffer, original)
+            assert !buffer.is_dirty()
+        }
+        assert buffer.revision() > revision
+        assert buffer.undo_history().is_transaction_active()
+    }
+}
+
+test "dirty clears on an equivalent undo branch and after history pruning" {
+    provide { std.sys.Host } {
+        let buffer = scratch("abc")
+        commit_text(mut buffer, "saved")
+        buffer.mark_saved()
+        let _ = buffer.replay(.Undo).get()?
+        assert buffer.is_dirty()
+
+        commit_text(mut buffer, "saved")
+        assert buffer.undo_history().is_dirty()
+        assert buffer.undo_history().node_count() == 2
+        assert !buffer.is_dirty()
+
+        buffer.undo_history.set_max_nodes(1)
+        commit_text(mut buffer, "other")
+        commit_text(mut buffer, "saved")
+        assert buffer.undo_history().node_count() == 1
+        assert !buffer.is_dirty()
+    }
+}
+
+test "dirty baseline moves only after a successful save" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("first.txt")?
+        let second = dir.join("second.txt")?
+        std.sys.write_text(first, "abc")?
+        let buffer = named_buffer(first, "abc")
+
+        replace_all(mut buffer, "def")
+        let invalid = dir.join("missing/failed.txt")?
+        assert (try TestSave.run(mut buffer, .SaveAs(invalid))).is_err()
+        assert buffer.file == .Some(first.clone())
+        assert buffer.is_dirty()
+        replace_all(mut buffer, "abc")
+        assert !buffer.is_dirty()
+
+        replace_all(mut buffer, "def")
+        let _ = TestSave.run(mut buffer, .Save)?
+        assert !buffer.is_dirty()
+        replace_all(mut buffer, "abc")
+        assert buffer.is_dirty()
+        let _ = TestSave.run(mut buffer, .SaveAs(second))?
+        replace_all(mut buffer, "def")
+        assert buffer.is_dirty()
+        replace_all(mut buffer, "abc")
+        assert !buffer.is_dirty()
+        assert std.sys.Fs.read_text(first)? == "def"
+        assert std.sys.Fs.read_text(second)? == "abc"
+    }
+}
+
+test "concurrent saves from the same baseline have one winner" {
+    provide { DiskFiles, std.tasks.PoolTasks } {
+        for exists in [false, true] {
+            let dir = buffer_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("shared")?
+            let original = if exists { "baseline".repeat(32_768) } else { "" }
+            if exists { std.sys.write_text(path, original)? }
+            let ids = BufferIds.new()
+            let barrier = std.sync.Barrier.new(4)
+            let (a, b, c, d) = all {
+                competing_save(ids, barrier, path, original, "0"),
+                competing_save(ids, barrier, path, original, "1"),
+                competing_save(ids, barrier, path, original, "2"),
+                competing_save(ids, barrier, path, original, "3"),
+            }
+            let winners: Vec<str> = []
+            for (dirty, saved) in [a, b, c, d] {
+                assert dirty == saved.is_none()
+                if saved is .Some(text) { winners.push(text.clone()) }
+            }
+            assert winners.len() == 1
+            assert std.sys.Fs.read_text(path)? == winners[0]
+        }
+    }
+}
+
+test "save refuses same size external changes and preserves local edits" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("document.txt")?
+        std.sys.write_text(path, "first\n")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(path))?
+        replace_all(mut buffer, "local\n")
+        std.sys.write_text(path, "other\n")?
+        assert_changed_on_disk(mut buffer)?
+        assert std.sys.Fs.read_text(path)? == "other\n"
+        assert buffer.contents() == "local\n"
+        assert buffer.is_dirty()
+        assert buffer.external_file_change() == .Some(.Modified)
+        assert buffer.has_external_file_conflict()
+    }
+}
+
+test "backing file change distinguishes modification creation and deletion" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("existing.txt")?
+        std.sys.write_text(path, "first\n")?
+        let ids = BufferIds.new()
+        let existing = Buffer.load_or_create(ids, .Some(path))?
+        assert existing.detect_external_file_change()? == .None
+        std.sys.write_text(path, "other\n")?
+        assert existing.detect_external_file_change()? == .Some(.Modified)
+        std.sys.write_text(path, "first\n")?
+        assert existing.detect_external_file_change()? == .None
+        std.sys.Fs.remove(path)?
+        assert existing.detect_external_file_change()? == .Some(.Deleted)
+
+        let missing_path = dir.join("created.txt")?
+        let missing = Buffer.load_or_create(ids, .Some(missing_path))?
+        assert missing.detect_external_file_change()? == .None
+        std.sys.write_text(missing_path, "created\n")?
+        assert missing.detect_external_file_change()? == .Some(.Created)
+    }
+}
+
+test "forced save explicitly overwrites and refreshes the disk baseline" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("document.txt")?
+        std.sys.write_text(path, "first\n")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(path))?
+        replace_all(mut buffer, "local\n")
+        std.sys.write_text(path, "other\n")?
+
+        assert (try TestSave.run(mut buffer, .Save)).is_err()
+        assert buffer.has_external_file_conflict()
+        let _ = TestSave.run(mut buffer, .Force)?
+        assert std.sys.Fs.read_text(path)? == "local\n"
+        assert !buffer.is_dirty()
+        assert !buffer.has_external_file_conflict()
+        std.sys.write_text(path, "again\n")?
+        assert (try TestSave.run(mut buffer, .Save)).is_err()
+    }
+}
+
+test "forced save as overwrites only the explicit destination" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source.txt")?
+        let destination = dir.join("destination.txt")?
+        std.sys.write_text(source, "source\n")?
+        std.sys.write_text(destination, "destination\n")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(source))?
+        replace_all(mut buffer, "local\n")
+
+        assert (try TestSave.run(mut buffer, .SaveAs(destination))).is_err()
+        let _ = TestSave.run(mut buffer, .ForceAs(destination))?
+        assert std.sys.Fs.read_text(source)? == "source\n"
+        assert std.sys.Fs.read_text(destination)? == "local\n"
+        assert buffer.file == .Some(destination)
+        assert !buffer.has_external_file_conflict()
+    }
+}
+
+test "save refuses files created or deleted outside red" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ids = BufferIds.new()
+        let created_path = dir.join("created.txt")?
+        let created = Buffer.load_or_create(ids, .Some(created_path))?
+        replace_all(mut created, "local\n")
+        std.sys.write_text(created_path, "external\n")?
+        assert_changed_on_disk(mut created)?
+        assert std.sys.Fs.read_text(created_path)? == "external\n"
+        assert created.is_dirty()
+
+        let deleted_path = dir.join("deleted.txt")?
+        std.sys.write_text(deleted_path, "original\n")?
+        let deleted = Buffer.from_file(ids, .Some(deleted_path))?
+        replace_all(mut deleted, "local\n")
+        std.sys.Fs.remove(deleted_path)?
+        assert_changed_on_disk(mut deleted)?
+        assert !std.sys.Fs.exists(deleted_path)?
+        assert deleted.is_dirty()
+    }
+}
+
+test "successful saves advance the disk baseline" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("document.txt")?
+        std.sys.write_text(path, "first\n")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(path))?
+        replace_all(mut buffer, "second\nlast")
+        assert TestSave.run(mut buffer, .Save)?.ends_with(" 2L, 11B written")
+        replace_all(mut buffer, "third\n")
+        let _ = TestSave.run(mut buffer, .Save)?
+        assert std.sys.Fs.read_text(path)? == "third\n"
+
+        replace_all(mut buffer, "local\n")
+        std.sys.write_text(path, "other\n")?
+        assert_changed_on_disk(mut buffer)?
+        assert std.sys.Fs.read_text(path)? == "other\n"
+    }
+}
+
+test "save as preserves existing destinations and external source changes" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = dir.join("source.txt")?
+        let existing = dir.join("existing.txt")?
+        let recovered = dir.join("recovered.txt")?
+        std.sys.write_text(source, "source\n")?
+        std.sys.write_text(existing, "existing\n")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(source))?
+        replace_all(mut buffer, "local\n")
+
+        let error = (try TestSave.run(mut buffer, .SaveAs(existing))).err().get()?
+        assert error.message.contains("Refusing to overwrite")
+        assert std.sys.Fs.read_text(existing)? == "existing\n"
+        assert buffer.file == .Some(source.clone())
+        assert buffer.is_dirty()
+
+        std.sys.write_text(source, "external\n")?
+        let _ = TestSave.run(mut buffer, .SaveAs(recovered))?
+        assert std.sys.Fs.read_text(source)? == "external\n"
+        assert std.sys.Fs.read_text(recovered)? == "local\n"
+        assert buffer.file == .Some(recovered)
+        assert !buffer.is_dirty()
+    }
+}
+
+test "recovered buffers preserve their original saved disk baseline" {
+    provide { DiskFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("recovered.txt")?
+        std.sys.write_text(path, "external\n")?
+        let buffer = Buffer.from_session_snapshot(
+            BufferIds.new(), move .Some(path.clone()), move "local\n", move .Some("saved\n"),
+            true, 1, red.text.undo.UndoHistory.default()
+        )
+        assert_changed_on_disk(mut buffer)?
+        assert std.sys.Fs.read_text(path)? == "external\n"
+        assert buffer.is_dirty()
+    }
+}
+
+test "load or create expands home paths" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let home = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        std.sys.Env.Test.set("HOME", home.path())
+        let dir = home.join(".red-load-home")?
+        std.sys.Fs.make_dir_all(dir)?
+        let file = std.path.join(dir, "config.toml")
+        std.sys.write_text(file, "theme = \"kanso\"\n")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some("~/.red-load-home/config.toml"))?
+        assert buffer.contents() == "theme = \"kanso\"\n"
+        assert buffer.file == .Some(file)
+    }
+}
+
+test "load or create stores relative paths as absolute" {
+    provide { DiskFiles } {
+        let cwd = std.sys.Fs.resolve(".")?
+        let dir = std.r#test.TempDir.new_in(cwd, "red-relative-buffer-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let absolute = dir.join("main.c")?
+        std.sys.write_text(absolute, "int main(void) { return 0; }\n")?
+        let relative = std.path.relative(cwd, absolute)
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(relative))?
+        assert buffer.file == .Some(absolute)
+    }
+}
+
+test "load or create reads through symlinked directory" {
+    provide { DiskFiles } {
+        let root = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let (real, link) = linked_paths(root)?
+        std.sys.write_text(real, "theme = \"latte\"\n")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(link))?
+        assert buffer.contents() == "theme = \"latte\"\n"
+        assert buffer.file == .Some(link)
+    }
+}
+
+test "save writes through symlinked directory" {
+    provide { DiskFiles } {
+        let root = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let (real, link) = linked_paths(root)?
+        let buffer = named_buffer(link, "theme = \"zen\"\n")
+        let _ = TestSave.run(mut buffer, .Save)?
+        assert std.sys.Fs.read_text(real)? == "theme = \"zen\"\n"
+    }
+}
+
+test "load and save preserves empty file" {
+    provide { DiskFiles } {
+        let root = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let file = root.join("empty.txt")?
+        std.sys.write_text(file, "")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(file))?
+        assert buffer.contents() == ""
+        assert TestSave.run(mut buffer, .Save)?.ends_with(" 0L, 0B written")
+        assert std.sys.Fs.read(file)?.is_empty()
+    }
+}
+
+test "load or create errors for broken symlink" {
+    provide { DiskFiles } {
+        let root = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let link = root.join("config.toml")?
+        std.sys.Fs.symlink(root.join("missing.toml")?, link)?
+        let error = (try Buffer.load_or_create(BufferIds.new(), .Some(link))).err().get()?
+        assert error.message.contains("not found")
+    }
+}
+
+priv fn linked_paths(
+    root: std.r#test.TempDir
+) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = root.join("real")?
+    let link = root.join("link")?
+    std.sys.Fs.make_dir_all(real)?
+    std.sys.Fs.symlink(real, link)?
+    (std.path.join(real, "config.toml"), std.path.join(link, "config.toml"))
+}
+
+priv fn competing_save(
+    ids: BufferIds,
+    barrier: std.sync.Barrier,
+    path: str,
+    original: str,
+    digit: str
+) -> (bool, Option<str>) needs { std.sys.Fs, TestSave } {
+    let buffer = Buffer.new(ids, move .Some(path.clone()), original.clone())
+    buffer.insert_str(0, 0, digit.repeat(262_144))
+    let _ = barrier.wait()
+    let saved = (try TestSave.run(mut buffer, .Save)).is_ok()
+    (buffer.is_dirty(), if saved { .Some(buffer.contents()) } else { .None })
+}
+
+priv fn buffer_directory() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/text")?, "buffer")?
+}
+
+priv fn assert_changed_on_disk(
+    mut buffer: Buffer
+) needs { TestSave, std.r#test.Asserts } fails { NotFound } {
+    let error = (try TestSave.run(mut buffer, .Save)).err().get()?
+    assert error.message.contains("changed on disk")
+}
+
+priv fn commit_text(mut buffer: Buffer, text: str) needs { std.sys.Clock, std.sys.Random } {
+    let cursor = red.text.undo.CursorSnapshot.default()
+    buffer.begin_transaction(move "replace text", cursor)
+    let range = whole_buffer(buffer)
+    let _ = buffer.apply_transactional_replacement(range, text)
+    let _ = buffer.commit_transaction(cursor)
+    buffer.refresh_dirty()
+}

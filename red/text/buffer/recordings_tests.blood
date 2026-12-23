@@ -1,0 +1,249 @@
+// Read and edit src/buffer.rs as in tools/recorder/red_parts/text.rs.
+namespace red.text.buffer
+
+// Keep the recorder's pattern order, including the zero-width matches.
+priv const SEARCH_PATTERNS: [str; 14] = [
+    "needle", "(?i)needle", "a", "aa", "^", "$", r"\s+", r"\w+", r"\n", r"e\n",
+    r"\r", "o|w", r"(?m)^\s*$", "世|é",
+]
+
+test "buffer reads agree with every Rust recording" {
+    provide { std.sys.Host } {
+        let ids = BufferIds.new()
+        let lines = fixture_lines("buffers", 16)?
+        let patterns: Vec<regex.Pike> = []
+        for pattern in SEARCH_PATTERNS { patterns.push(regex.pike_unicode(pattern)?) }
+        let compared: u64 = 0
+        let panics: u64 = 0
+        for i in 0..lines.len() {
+            let label = "buffers line ${i + 1}"
+            let row = std.json.Value.parse(lines[i])?
+            let text = recorded_text(row, "text")?
+            let buffer = Buffer.new(ids, move .None, text.to_owned())
+            let actual = buffer_answers(buffer, text, patterns)
+            let expected = checked_buffer_rows(label, row, buffer, mut panics)?
+            compared += check_recording(label, expected, move actual)?
+        }
+        assert panics == 16
+        assert compared == 11_850
+    }
+}
+
+test "raw edits agree with every Rust recording" {
+    provide { std.sys.Host } {
+        let ids = BufferIds.new()
+        let lines = fixture_lines("edits", 16)?
+        let compared: u64 = 0
+        let edits: u64 = 0
+        for i in 0..lines.len() {
+            let row = std.json.Value.parse(lines[i])?
+            let text = recorded_text(row, "text")?
+            let answer = edit_answers(ids, text)
+            compared += check_recording("edits line ${i + 1}", row, move answer)?
+            edits += row.get_view("edits").get()?.len()
+        }
+        assert edits == 1000
+        assert compared == 7016
+    }
+}
+
+// The recorder probes one line past the rope. Validate its panic marker
+// separately, so the JSON comparison covers only calls that returned.
+priv fn checked_buffer_rows(
+    label: str,
+    row: std.json.Value,
+    buffer: Buffer,
+    mut panics: u64
+) -> std.json.Value needs { std.r#test.Asserts } fails { NotFound } {
+    let .Object { keys, values } = row else { fail NotFound {} }
+    let expected = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key != "rows" {
+            expected.push(key, values.get(i))
+            continue
+        }
+        let .List(rows) = values.get(i) else { fail NotFound {} }
+        let count = buffer.contents_snapshot().len_lines()
+        assert_recorded("$label.rows length", rows.len(), count + 1)
+        let valid = std.buf.new<std.json.Value>()
+        for y in 0..rows.len() {
+            if rows.get(y) == .Str("panics") {
+                std.r#test.assert_msg(y >= count, "$label.rows[$y] panicked within the rope")
+                panics += 1
+            } else {
+                valid.push(rows.get(y).clone())
+            }
+        }
+        expected.push(key, .List(move valid))
+    }
+    expected.finish()
+}
+
+priv fn buffer_answers(buffer: Buffer, text: str, patterns: [regex.Pike]) -> std.json.Writer {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("text", text)
+    out.field_u64("lines", buffer.len())
+    out.field_u64("bytes", buffer.byte_len())
+    out.field_u64("chars", buffer.char_len())
+    out.field_bool("ascii", buffer.is_ascii())
+    out.field_bool("empty", buffer.is_empty())
+    out.field_bool("blank", buffer.is_blank())
+    out.field_u64("last_navigable_line", buffer.last_navigable_line())
+    out.field_u64("navigable_lines", buffer.navigable_line_count())
+    out.field_array("positions_at_chars") { a =>
+        for i in 0..buffer.char_len() + 2 {
+            let p = buffer.char_idx_to_position(i)
+            write_pair(mut a, .Some((p.line, p.character)))
+        }
+    }
+    // The recorder uses the original input length even for an empty scratch buffer.
+    out.field_array("positions_at_bytes") { a =>
+        for i in 0..text.len() + 2 {
+            let p = buffer.byte_idx_to_position(i)
+            write_pair(mut a, p.map { move at => (at.line, at.character) })
+        }
+    }
+    out.field_array("rows") { rows =>
+        for y in 0..buffer.contents_snapshot().len_lines() { write_line_answers(mut rows, buffer, y) }
+    }
+    write_search_answers(mut out, buffer, patterns)
+    out.end_object()
+    out
+}
+
+priv fn write_line_answers(mut out: std.json.Writer, buffer: Buffer, y: u64) {
+    let text = buffer.get(y)
+    let count = if text is .Some(line) { line.char_count() } else { 0 }
+    let columns = [x for x in 0..count + 2]
+    let positions = [red.text.undo.TextPosition.new(y, x) for x in columns]
+    out.begin_object()
+    out.field("text", text)
+    out.field_u64("length", buffer.line_char_len_without_ending(y))
+    out.field_u64("width", buffer.line_display_width(y))
+    out.field("chars_at_columns", [buffer.column_to_char_index(x, y) for x in columns])
+    out.field("columns_at_chars", [buffer.char_index_to_column(x, y) for x in columns])
+    out.field("byte_columns", [buffer.byte_column(y, x) for x in columns])
+    write_word_answers(mut out, buffer, y, columns)
+    out.field("char_index", [buffer.position_to_char_idx(p) for p in positions])
+    out.field("byte_index", [buffer.position_to_byte_idx(p) for p in positions])
+    out.field_array("utf16") { a =>
+        for p in positions { write_pair(mut a, .Some(buffer.position_to_utf16(p))) }
+    }
+    out.field_array("ranges") { a =>
+        for end in y..buffer.len() + 2 {
+            a.array { pair =>
+                pair.str(buffer.line_range_contents(y, end))
+                pair.u64(buffer.line_range_byte_len(y, end))
+            }
+        }
+    }
+    out.field("prefixes", [buffer.line_prefix_contents(y, n) for n in 0u64..4])
+    out.field("viewport", [buffer.viewport(y, height) for height in 0u64..4])
+    out.end_object()
+}
+
+priv fn write_word_answers(
+    mut out: std.json.Writer,
+    buffer: Buffer,
+    y: u64,
+    columns: [u64]
+) {
+    out.field("in_word", [buffer.is_in_word((x, y)) for x in columns])
+    out.field_array("word_start") { a =>
+        for x in columns { write_pair(mut a, buffer.find_word_start((x, y))) }
+    }
+    out.field_array("word_end") { a =>
+        for x in columns { write_pair(mut a, buffer.find_word_end((x, y))) }
+    }
+    out.field_array("next_word") { a =>
+        for x in columns { write_pair(mut a, buffer.find_next_word((x, y))) }
+    }
+    out.field_array("previous_word") { a =>
+        for x in columns { write_pair(mut a, buffer.find_prev_word((x, y))) }
+    }
+    out.field_array("find_next") { a =>
+        for x in columns { write_pair(mut a, buffer.find_next("e", (x, y))) }
+    }
+    out.field_array("find_previous") { a =>
+        for x in columns { write_pair(mut a, buffer.find_prev("e", (x, y))) }
+    }
+}
+
+priv fn write_search_answers(mut out: std.json.Writer, buffer: Buffer, patterns: [regex.Pike]) {
+    out.field_array("matches") { matches =>
+        for i in 0..patterns.len() {
+            matches.object { entry =>
+                entry.field_str("pattern", SEARCH_PATTERNS[i])
+                entry.field_array("all") { answers =>
+                    for found in buffer.regex_matches(patterns[i]) {
+                        let SearchMatch { start_x, start_y, end_x, end_y } = found
+                        answers.str("SearchMatch { start_x: $start_x, start_y: $start_y, end_x: $end_x, end_y: $end_y }")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn edit_answers(ids: BufferIds, text: str) -> std.json.Writer needs { std.sys.Fs } {
+    let rows = Buffer.new(ids, move .None, text.clone()).len()
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("text", text)
+    out.field_array("edits") { edits =>
+        for y in 0..=rows {
+            for x in [0u64, 1, 3, 50] {
+                if y < rows {
+                    for name in ["insert_str", "insert", "remove", "delete_word", "remove_range"] {
+                        write_raw_edit(mut edits, ids, text, name, x, y)
+                    }
+                }
+                if x == 0 {
+                    write_raw_edit(mut edits, ids, text, "insert_line", x, y)
+                    if y < rows {
+                        for name in ["remove_line", "replace_line", "set"] {
+                            write_raw_edit(mut edits, ids, text, name, x, y)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.end_object()
+    out
+}
+
+priv fn write_raw_edit(
+    mut out: std.json.Writer,
+    ids: BufferIds,
+    text: str,
+    name: str,
+    x: u64,
+    y: u64
+) needs { std.sys.Fs } {
+    let buffer = Buffer.new(ids, move .None, text.clone())
+    let answer: Option<str> = .None
+    match name {
+        "insert_str" => buffer.insert_str(x, y, "né\nw"),
+        "insert" => buffer.insert(x, y, std.text.Char(0xfc)),
+        "remove" => buffer.remove(x, y),
+        "delete_word" => { answer = buffer.delete_word((x, y)) },
+        "remove_range" => buffer.remove_range(x, y, 1, y + 1),
+        "insert_line" => buffer.insert_line(y, "new"),
+        "remove_line" => buffer.remove_line(y),
+        "replace_line" => buffer.replace_line(y, move "new"),
+        "set" => buffer.set(y, "new"),
+        _ => { assert false },
+    }
+    out.array { item =>
+        item.str(name)
+        item.u64(y)
+        item.u64(x)
+        item.value(answer)
+        item.str(buffer.contents())
+        item.u64(buffer.revision())
+        item.bool(buffer.is_dirty())
+    }
+}

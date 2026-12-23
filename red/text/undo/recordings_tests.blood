@@ -1,0 +1,251 @@
+// Replay src/undo.rs and src/buffer/history.rs from tools/recorder/red_parts/text.rs.
+// Use the buffer namespace so the recorded capacity can be set before replay.
+namespace red.text.buffer
+
+test "undo history agrees with every Rust step and final tree" {
+    provide { std.sys.Host } {
+        let ids = BufferIds.new()
+        let lines = fixture_lines("histories", 40)?
+        let steps_compared: u64 = 0
+        let tree_compared: u64 = 0
+        for i in 0..lines.len() {
+            let label = "histories line ${i + 1}"
+            let row = std.json.Value.parse(lines[i])?
+            let buffer = history_buffer(ids, row, i)?
+            let steps = row.get_view("steps").get()?
+            assert_recorded("$label steps", steps.len(), 30)
+            for j in 0..steps.len() {
+                let expected = steps.at_view(j).get()?
+                let step = expected.get_view("step").get()?
+                let actual = history_step(mut buffer, step)?
+                steps_compared += check_recording("$label.steps[$j]", expected, move actual)?
+            }
+            let tree = recorded_tree(buffer.undo_history())
+            let expected_tree = row.get_view("tree").get()?
+            tree_compared += check_recording("$label.tree", expected_tree, move tree)?
+        }
+        assert steps_compared == 27_966
+        assert tree_compared == 10_210
+    }
+}
+
+test "saved session histories round trip byte for byte apart from branch selection order" {
+    provide { std.sys.Host } {
+        let lines = fixture_lines("histories", 40)?
+        let compared: u64 = 0
+        for i in 0..lines.len() {
+            let row = std.json.Value.parse(lines[i])?
+            let saved = recorded_text(row, "saved")?
+            let label = "histories line ${i + 1}.saved"
+            let history = std.json.decode<red.text.undo.UndoHistory>(saved) catch {
+                std.json.Bad { .. } => {
+                    std.r#test.fail_msg("$label could not decode the recorded history")
+                    return
+                },
+            }
+            let encoded = std.json.encode(history)
+            let actual = sorted_selection(encoded) catch {
+                NotFound { .. } => {
+                    std.r#test.fail_msg("$label missing branch_selection in $encoded")
+                    return
+                },
+            }
+            check_saved(label, actual, saved)
+            compared += 1
+        }
+        assert compared == 40
+    }
+}
+
+// A session can span thousands of bytes. Report the first different byte
+// even when a test runner truncates the printed JSON.
+priv fn check_saved(label: str, actual: str, expected: str) needs { std.r#test.Asserts } {
+    if actual == expected { return }
+    let common = std.num.min(actual.len(), expected.len())
+    for i in 0..common {
+        if actual.byte(i) != expected.byte(i) {
+            assert_recorded("$label byte $i", actual.byte(i), expected.byte(i))
+            return
+        }
+    }
+    assert_recorded("$label byte length", actual.len(), expected.len())
+}
+
+// The recorder sorts the comma-separated map entries as strings. Preserve
+// every other byte, including field order, escaping and numeric spelling.
+priv fn sorted_selection(encoded: str) -> str fails { NotFound } {
+    let marker = "\"branch_selection\":{"
+    let start = encoded.find(marker)? + marker.len()
+    let end = encoded.find_from("}", start)?
+    let body: view str = encoded[start..end]
+    let entries = body.to_owned().split(",")
+    entries.sort()
+    let result = ""
+    result.push(encoded[..start])
+    result.push(std.text.join(entries, ","))
+    result.push(encoded[end..])
+    result
+}
+
+priv fn history_buffer(
+    ids: BufferIds,
+    row: std.json.Value,
+    seed: u64
+) -> Buffer needs { std.sys.Fs, std.r#test.Asserts } fails { NotFound } {
+    let start = recorded_text(row, "start")?
+    let buffer = Buffer.new(ids, move .None, start.to_owned())
+    let limit = row.get_view("limit").get()?.as_u64().get()?
+    if seed % 5 == 4 { buffer.undo_history.set_max_nodes(4) }
+    assert_recorded("histories line ${seed + 1}.limit", buffer.undo_history().max_nodes(), limit)
+    buffer
+}
+
+priv fn history_step(
+    mut buffer: Buffer,
+    step: std.json.Value
+) -> std.json.Writer needs { std.sys.Clock, std.sys.Random } fails { NotFound, std.json.Bad } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("step")
+    out.begin_object()
+    if step.get_view("edit").is_some() {
+        history_transaction(mut out, mut buffer, step)?
+    } else if step.get_view("undo").is_some() {
+        out.key("undo")
+        write_replay(mut out, buffer.replay(.Undo))
+    } else if step.get_view("redo").is_some() {
+        out.key("redo")
+        write_replay(mut out, buffer.replay(.Redo))
+    } else if step.get_view("next_branch").is_some() {
+        out.key("next_branch")
+        write_pair(mut out, buffer.select_next_branch())
+    } else if step.get_view("previous_branch").is_some() {
+        out.key("previous_branch")
+        write_pair(mut out, buffer.select_previous_branch())
+    } else if step.get_view("save").is_some() {
+        buffer.mark_saved()
+        out.field_bool("save", true)
+    } else { fail NotFound {} }
+    out.end_object()
+
+    out.field_str("text", buffer.contents())
+    out.field_bool("dirty", buffer.is_dirty())
+    out.field("node", buffer.undo_history().current_index())
+    out.field_u64("nodes", buffer.undo_history().node_count())
+    out.field_u64("revision", buffer.revision())
+    out.key("revert")
+    write_revert(mut out, buffer)
+    out.end_object()
+    out
+}
+
+priv fn history_transaction(
+    mut out: std.json.Writer,
+    mut buffer: Buffer,
+    step: std.json.Value
+) needs { std.sys.Clock, std.sys.Random } fails { NotFound, std.json.Bad } {
+    let label = recorded_text(step, "edit")?
+    let before = std.json.decode<red.text.undo.CursorSnapshot>(step.get_view("before").get()?.encode())?
+    let after = std.json.decode<red.text.undo.CursorSnapshot>(step.get_view("after").get()?.encode())?
+    let joins = step.get_view("joins").get()?.as_bool().get()?
+    buffer.begin_transaction(label.to_owned(), before)
+    out.field_str("edit", label)
+    out.field("before", before)
+    out.field("after", after)
+    out.field_bool("joins", joins)
+    let edits = step.get_view("edits").get()?
+    out.key("edits")
+    out.begin_array()
+    for i in 0..edits.len() {
+        let edit = edits.at_view(i).get()?
+        history_replacement(mut out, mut buffer, edit)?
+    }
+    out.end_array()
+
+    // The commit can prune the node that owns the requested id.
+    let previous: Option<str> = .None
+    if joins && buffer.undo_history().latest_transaction() is .Some(last) {
+        previous = .Some(last.id.clone())
+    }
+    let committed = if previous is .Some(id) {
+        buffer.commit_with_previous_user_edit(after, .Some(id))
+    } else { buffer.commit_with_previous_user_edit(after, .None) }
+    buffer.refresh_dirty()
+    out.field_bool("committed", committed)
+}
+
+priv fn history_replacement(
+    mut out: std.json.Writer,
+    mut buffer: Buffer,
+    edit: std.json.Value
+) fails { NotFound, std.json.Bad } {
+    let coordinates = std.json.decode<Vec<u64>>(edit.at_view(0).get()?.encode())?
+    let text = edit.at_view(1).get()?.as_str_view().get()?
+    let range = red.text.undo.TextRange.new(
+        red.text.undo.TextPosition.new(coordinates[0], coordinates[1]),
+        red.text.undo.TextPosition.new(coordinates[2], coordinates[3])
+    )
+    let applied = buffer.apply_transactional_replacement(range, text)
+    out.array { item =>
+        item.value(coordinates)
+        item.str(text)
+        if applied is .Some(result) { write_applied(mut item, result) } else { item.null() }
+    }
+}
+
+priv fn write_applied(mut out: std.json.Writer, edit: red.text.undo.AppliedTextEdit) {
+    out.value<Vec<u64>>([edit.start_char, edit.end_char, edit.new_char_len])
+}
+
+priv fn write_replay(mut out: std.json.Writer, replayed: Option<ReplayedTransaction>) {
+    let .Some(done) = replayed else {
+        out.null()
+        return
+    }
+    out.array { pair =>
+        pair.value(done.cursor)
+        pair.array { edits =>
+            for edit in done.edits { write_applied(mut edits, edit) }
+        }
+    }
+}
+
+priv fn write_revert(mut out: std.json.Writer, buffer: Buffer) {
+    let .Some(last) = buffer.undo_history().latest_transaction() else {
+        out.null()
+        return
+    }
+    out.object { result =>
+        match (try buffer.prepare_revert(last.id)) {
+            .Err(error) => result.field_str("Err", error.message),
+            .Ok(edits) => result.field_array("Ok") { items =>
+                for edit in edits {
+                    items.array { item =>
+                        item.u64(edit.start_char)
+                        item.u64(edit.end_char)
+                        item.str(edit.replacement)
+                    }
+                }
+            },
+        }
+    }
+}
+
+// Only the randomly assigned transaction ids and wall-clock timestamps are omitted.
+priv fn recorded_tree(history: red.text.undo.UndoHistory) -> std.json.Writer {
+    let out = std.json.Writer.new()
+    out.array { nodes =>
+        for entry in history.undo_tree() {
+            nodes.object { node =>
+                node.field_u64("index", entry.index)
+                node.field("parent", entry.parent)
+                node.field("children", entry.children)
+                node.field_bool("current", entry.current)
+                node.field_str("label", entry.label)
+                node.field("origin", entry.origin)
+                node.field("edits", entry.edits)
+            }
+        }
+    }
+    out
+}
