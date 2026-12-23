@@ -8,6 +8,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: an agent's edit can put lines in the wrong order, and red saves them
+
+- **Where:** `hunks_from_diff` in `src/editing/line_hunks.rs:55`. It trusts the positions that the diff library `similar` 2.6.0 returns. When `similar` tidies up its result, some positions of inserted and deleted lines stay as they were before, while the lengths are right.
+- **What happens:** an agent hands red the new text of a file. red works out the changed lines, applies them, and saves the file (`apply_agent_contents`, `src/editor.rs:8953`). With wrong positions the file ends up with lines swapped, and nobody gets told. `u` brings the old text back.
+- **How often:** in 14 of 3,774 real changes from red's own history, about 1 in 270. It takes repeated lines near a change, such as empty lines or closing braces.
+- **Shortest test:** `line_hunks("a\n\n", "\n\nb")`, applied to the first text, gives `"\nb\n"`.
+- **Fix:** don't read positions from the result. Go through it, and add up the lengths of the old and the new lines. Tested: all 14 come out right, and the other 3,760 give the same changes as today.
+- **Status:** confirmed in Rust red by applying the changes, not with a live agent.
+- **The port** does the same for now, because its recordings come from Rust red. Fixing it needs your OK. Found by Ada in the review of `red/editing`.
+
 ### red 0.17.0: a pattern in a plugin can freeze the editor
 
 - **Where:** `limited_state` in `src/plugin/lua/mod.rs:109`. It stops a plugin after 2,000,000 Lua instructions, but a whole `string.find`, `match`, `gmatch` or `gsub` counts as one.
