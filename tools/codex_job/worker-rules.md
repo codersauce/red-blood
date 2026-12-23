@@ -11,6 +11,7 @@ You are helping to port red, a terminal editor written in Rust, to a new languag
 - **Compile and test as you go.** Finish when the check at the end of this message passes and `blood lint` has no findings in your files, or when you're stuck and can say why.
 - **Limit what you run.** Other people use this computer's memory too. Start anything that runs random or generated input, or that runs in the background, with `tools/limited --gb 4 --seconds 60 -- COMMAND`. A test program that generates its own input also needs limits inside.
 - **Never make a check easier to pass.** Don't skip cases, loosen comparisons or hard-code expected answers.
+- **Take expected values from the Rust,** from its own tests or from recordings, never from your own reasoning. If a case you need has neither, leave the test out and name the case in your reply, so that it gets recorded.
 - **Don't leave silent stubs.** Anything unfinished must fail loudly and be in your reply.
 - **Change only the files the task lists.** Changes to other files are thrown away. Don't commit: your files are collected when you finish.
 
