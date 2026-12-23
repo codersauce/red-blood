@@ -52,6 +52,7 @@ fn main() -> std::io::Result<()> {
         .collect();
     let files = [
         ("text.jsonl", lines(TEXTS.iter().map(|text| text_answers(text)))),
+        ("graphemes.jsonl", lines((0..3000).map(grapheme_answers))),
         ("motions.jsonl", lines(views.iter().map(|(text, opaque)| motion_answers(text, opaque)))),
         ("operators.jsonl", lines(views.iter().map(|(text, opaque)| operator_answers(text, opaque)))),
         ("objects.jsonl", lines(views.iter().map(|(text, opaque)| object_answers(text, opaque)))),
@@ -133,6 +134,26 @@ fn source_answers(text: &str, source: &dyn TextSource) -> Value {
         "scalars": { "scalar_to_byte": per_position(&scalars, |p| source.scalar_to_byte(p)) },
         "lines": { "line_offset": per_position(&line_numbers, |p| source.line_offset(p)) },
     })
+}
+
+/// Random mixtures of characters that the grapheme rules treat differently.
+fn grapheme_answers(number: u64) -> Value {
+    const PIECES: [&str; 40] = [
+        "a", "a", " ", "\r", "\n", "\r\n", "\t", "é", "\u{301}", "\u{308}", "\u{200d}", "\u{200d}", "\u{200c}",
+        "\u{fe0f}", "\u{fe0e}", "👩", "👧", "❤", "🏽", "🇧", "🇷", "🇷", "\u{e0061}", "\u{ad}", "\u{200b}",
+        "क", "ष", "\u{94d}", "\u{94d}", "\u{93c}", "\u{93f}", "\u{903}", "ᄀ", "ᅡ", "ᆨ", "가", "각", "\u{600}", "\u{e33}",
+        "\u{20e3}",
+    ];
+    let mut random = Random(number * 104729 + 11);
+    let text: String = (0..2 + random.below(11)).map(|_| *random.pick(&PIECES)).collect();
+    let text = text.as_str();
+    let characters: Vec<usize> = (0..=text.len()).filter(|p| text.is_char_boundary(*p)).collect();
+    let next = per_position(&characters, |p| (&text).next_grapheme(p));
+    let previous = per_position(&characters, |p| (&text).prev_grapheme(p));
+    let chunks = Chunks(text);
+    assert_eq!(next, per_position(&characters, |p| chunks.next_grapheme(p)));
+    assert_eq!(previous, per_position(&characters, |p| chunks.prev_grapheme(p)));
+    json!({ "text": text, "next": next, "previous": previous })
 }
 
 fn resolver<'a>(text: &'a &'a str, opaque: &'a [TextRange], cursor: usize) -> MotionResolver<'a> {
