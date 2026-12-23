@@ -122,6 +122,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editing/line_hunks.rs:70` | With a lone `\r` in the text, the differences between two versions can carry too little of the new text. `"\n\r"` and `"\r\ra"` show it. |
 | `src/unicode_utils.rs:190,202` | `"\r\n"` counts as two positions but one character. |
 | `src/unicode_utils.rs:413` | The column after the emoji variant of `#` is 1, although `display_width` says that it's 2 wide. |
+| `src/config.rs`, `log_file` | `--check-config` reports a problem, CFG303, if red's config folder doesn't exist yet, because it can't open the default log there. A normal start creates the folder. |
 
 ### red 0.17.0: smaller mistakes read in the code
 
@@ -140,6 +141,12 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:20957` | The action `MoveLineToViewportBottom` does nothing for a line on the screen. It only acts on a cursor below the window, which never happens. red binds no key to it, but a user can. |
 | `src/editor.rs:29954` | Restoring a session limits the cursor's column by a line's number of code points, but the column counts characters. After a line with accents gets shorter, the cursor can end up past its end. |
 | Locks for shared files on macOS | Two programs that create the same lock at once can fail with "no such file". The port tries once more. |
+| `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. |
+| `src/editor.rs:17342` | Two backticks don't jump back to the last position, although two apostrophes do. red asks for a letter instead. |
+| `src/editor.rs:19548` | A jump to a mark in a closed file that can't be opened any more puts the mark into the file on the screen. |
+| `src/editor.rs:15469` | A digit of another script, such as `٣`, starts a count and then adds nothing to it. |
+| `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
+| `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
