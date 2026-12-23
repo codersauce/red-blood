@@ -1,0 +1,175 @@
+// Accessors, validation and pruning of the branching history from src/undo.rs.
+namespace red.text.undo
+
+test "node accessors find transactions without projecting the tree" {
+    provide { std.sys.Host } {
+        let history = UndoHistory.default()
+        commit_insertion(mut history, 0, "a")
+        commit_insertion(mut history, 1, "b")
+        let second = history.node_transaction(1).get()?
+        assert history.transaction_by_id(second.id).get()?.label == "insert"
+        assert history.transaction_by_id("missing").is_none()
+        assert history.current_index() == .Some(1)
+
+        let summaries: Vec<(u64, Option<u64>)> = []
+        history.node_summaries { index, parent, _ => summaries.push((index, parent)) }
+        assert summaries == [(0, .None), (1, .Some(0))]
+        let entry = history.undo_tree_entry(1, false).get()?
+        assert entry.current && entry.edits.is_empty()
+        assert history.undo_tree_entry(1, true).get()?.edits.len() == 1
+    }
+}
+
+test "validate rejects disconnected undo revisions" {
+    provide { std.sys.Host } {
+        let history = UndoHistory.default()
+        commit_insertion(mut history, 0, "a")
+        commit_insertion(mut history, 1, "b")
+        history.validate()?
+
+        let current = history.clone()
+        current.tree.current_revision = 1
+        assert (try current.validate()).is_err()
+
+        let child = history.clone()
+        child.tree.nodes[1].transaction.before_revision = 0
+        assert (try child.validate()).is_err()
+
+        let invalid = history.clone()
+        invalid.tree.nodes[1].transaction.after_revision = invalid.tree.nodes[1].transaction.before_revision
+        assert (try invalid.validate()).is_err()
+
+        let saved = history.clone()
+        saved.tree.saved_revision = saved.tree.next_revision
+        assert (try saved.validate()).is_err()
+
+        let active = history.clone()
+        active.begin_transaction(move "insert", CursorSnapshot.default())
+        active.validate()?
+        let first = std.mem.take(mut active.tree.active_transaction).get()?
+        first.before_revision = 0
+        active.tree.active_transaction = .Some(move first)
+        assert (try active.validate()).is_err()
+
+        history.begin_transaction(move "insert", CursorSnapshot.default())
+        let second = std.mem.take(mut history.tree.active_transaction).get()?
+        second.after_revision = 1
+        history.tree.active_transaction = .Some(move second)
+        assert (try history.validate()).is_err()
+    }
+}
+
+test "validate rejects disconnected root revisions" {
+    provide { std.sys.Host } {
+        let history = UndoHistory.default()
+        commit_insertion(mut history, 0, "a")
+        history.tree.current = .None
+        history.tree.current_revision = 0
+        commit_insertion(mut history, 0, "b")
+        history.validate()?
+
+        history.tree.nodes[1].transaction.before_revision = 1
+        assert (try history.validate()).is_err()
+
+        history.tree.nodes[1].transaction.before_revision = 0
+        history.tree.nodes[0].transaction.after_revision = 2
+        history.tree.nodes[1].transaction.after_revision = 1
+        history.tree.current_revision = 1
+        assert (try history.validate()).is_err()
+    }
+}
+
+test "capacity compacts the newest active history" {
+    provide { std.sys.Host } {
+        let history = UndoHistory.default()
+        let pieces = ["a", "b", "c", "d", "e"]
+        for i in 0..pieces.len() { commit_insertion(mut history, i, pieces[i]) }
+        history.set_max_nodes(3)
+
+        assert history.node_count() == 3
+        assert history.tree.root_revision == 2
+        assert history.tree.current == .Some(2)
+        assert history.tree.root_children == [0]
+        assert history.tree.nodes[0].parent == .None
+        assert history.tree.nodes[0].children == [1]
+        assert history.tree.nodes[1].parent == .Some(0)
+        assert history.tree.nodes[1].children == [2]
+        assert history.tree.nodes[2].parent == .Some(1)
+        assert history.tree.nodes[2].children.is_empty()
+        history.validate()?
+    }
+}
+
+test "capacity is enforced as transactions are committed" {
+    provide { std.sys.Host } {
+        let history = UndoHistory.default()
+        history.set_max_nodes(2)
+        let pieces = ["a", "b", "c", "d"]
+        for i in 0..pieces.len() {
+            commit_insertion(mut history, i, pieces[i])
+            assert history.node_count() <= 2
+            history.validate()?
+        }
+        let revisions = [entry.index for entry in history.undo_tree()]
+        assert revisions == [0, 1]
+        assert history.tree.root_revision == 2
+    }
+}
+
+test "compacted history round trips through serde" {
+    provide { std.sys.Host } {
+        let history = UndoHistory.default()
+        let pieces = ["a", "b", "c"]
+        for i in 0..pieces.len() { commit_insertion(mut history, i, pieces[i]) }
+        history.set_max_nodes(2)
+        let decoded = std.json.decode<UndoHistory>(std.json.encode(history))?
+        assert decoded.node_count() == 2
+        assert decoded.tree.root_revision == 1
+        decoded.validate()?
+    }
+}
+
+priv fn commit_insertion(
+    mut history: UndoHistory,
+    character: u64,
+    text: str
+) needs { std.sys.Clock, std.sys.Random, std.r#test.Asserts } {
+    history.begin_transaction(move "insert", CursorSnapshot.default())
+    let range = TextRange.insertion(TextPosition.new(0, character))
+    history.record_replace(range, character, move "", text.clone())
+    assert history.commit_transaction(CursorSnapshot.default())
+}
+
+// Buffer owns the history in Blood. Seed its tree directly to pair it with
+// the same pre-existing text as the separate history and buffer in Rust.
+namespace red.text.buffer
+
+test "capacity keeps the active branch undoable and redoable" {
+    provide { std.sys.Host } {
+        let buffer = Buffer.new(BufferIds.new(), move .None, move "abc")
+        buffer.undo_history.set_max_nodes(3)
+        let pieces = ["a", "b", "c"]
+        for i in 0..pieces.len() { seed_insertion(mut buffer, i, pieces[i]) }
+
+        let _ = buffer.undo().get()?
+        let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 2))
+        buffer.replace_range_raw(range, "x")
+        seed_insertion(mut buffer, 2, "x")
+        assert buffer.undo_history().node_count() == 3
+        assert buffer.contents() == "abx"
+        buffer.undo_history().validate()?
+
+        let _ = buffer.undo().get()?
+        assert buffer.contents() == "ab"
+        let _ = buffer.redo().get()?
+        assert buffer.contents() == "abx"
+    }
+}
+
+priv fn seed_insertion(
+    mut buffer: Buffer,
+    at: u64,
+    text: str
+) needs { std.sys.Clock, std.sys.Random, std.r#test.Asserts } {
+    red.text.undo.commit_insertion(mut buffer.undo_history, at, text)
+}

@@ -1,0 +1,290 @@
+// Improvement 1 adds a bounded change log to src/buffer.rs and buffer/history.rs.
+// Reconstruct documents independently from the replacements exposed to consumers.
+namespace red.text.buffer
+
+priv struct Revision {
+    priv number: u64
+    priv text: str
+}
+
+test "recent edits reconstruct each recorded history from the start and previous step" {
+    provide { std.sys.Host } {
+        let ids = BufferIds.new()
+        let lines = fixture_lines("histories", 40)?
+        let compared: u64 = 0
+        for i in 0..lines.len() {
+            let row = std.json.Value.parse(lines[i])?
+            let buffer = history_buffer(ids, row, i)?
+            let start = revision_snapshot(buffer)
+            let steps = row.get_view("steps").get()?
+            assert_recorded("histories line ${i + 1} steps", steps.len(), 30)
+            for j in 0..steps.len() {
+                let label = "histories line ${i + 1}.steps[$j]"
+                let expected = steps.at_view(j).get()?
+                let step = expected.get_view("step").get()?
+                let previous = revision_snapshot(buffer)
+                let _ = history_step(mut buffer, step)?
+                let text = recorded_text(expected, "text")?
+                std.r#test.assert_eq_str("$label.text", buffer.contents(), text)
+                let revision = expected.get_view("revision").get()?.as_u64().get()?
+                assert_recorded("$label.revision", buffer.revision(), revision)
+
+                check_change_limits(label, buffer)
+                check_edits("$label from start", buffer, start)
+                check_edits("$label from previous", buffer, previous)
+                check_current_revision(label, buffer)
+                compared += 1
+            }
+        }
+        assert compared == 1200
+    }
+}
+
+test "edits include a file reload and its undo" {
+    provide { std.sys.Host } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("document.txt")?
+        std.sys.write_text(path, "first\n")?
+        let buffer = Buffer.load_or_create(BufferIds.new(), .Some(path))?
+        let before = revision_snapshot(buffer)
+        std.sys.write_text(path, "second\nlast")?
+
+        // src/editor.rs reloads through an ordinary whole-document transaction.
+        let (file, contents) = buffer.read_backing_file()?
+        let cursor = red.text.undo.CursorSnapshot.default()
+        buffer.begin_transaction(move "reload file", cursor)
+        let end = buffer.char_idx_to_position(std.u64.MAX)
+        let range = red.text.undo.TextRange.new(red.text.undo.TextPosition.default(), end)
+        let _ = buffer.apply_transactional_replacement(range, contents)
+        buffer.file = .Some(move file)
+        assert buffer.commit_transaction(cursor)
+        buffer.mark_saved()
+        assert buffer.contents() == std.sys.Fs.read_text(path)?
+        check_edits("reload", buffer, before)
+        check_change_limits("reload", buffer)
+
+        let loaded = revision_snapshot(buffer)
+        let _ = buffer.undo().get()?
+        assert buffer.contents() == before.text
+        check_edits("undo reload", buffer, loaded)
+        check_edits("reload and undo", buffer, before)
+        check_change_limits("undo reload", buffer)
+    }
+}
+
+test "generated text replacements remain visible across history resets" {
+    provide { std.sys.Host } {
+        let lines = fixture_lines("buffers", 16)?
+        let buffer = Buffer.readonly_text(BufferIds.new(), move "preview", move "")
+        let start = revision_snapshot(buffer)
+        let compared: u64 = 0
+        for i in 0..lines.len() {
+            let label = "buffers line ${i + 1} generated"
+            let row = std.json.Value.parse(lines[i])?
+            let text = recorded_text(row, "text")?
+            let previous = revision_snapshot(buffer)
+            buffer.replace_generated_text(text)
+            std.r#test.assert_eq_str("$label.text", buffer.contents(), text)
+            assert_recorded("$label.revision", buffer.revision(), previous.number + 1)
+            check_change_limits(label, buffer)
+            check_edits(label, buffer, previous)
+            check_edits("$label from start", buffer, start)
+            compared += 1
+        }
+        assert compared == 16
+    }
+}
+
+test "the change count evicts old revisions and retains the contiguous suffix" {
+    provide { std.sys.MemFs } {
+        let buffer = scratch("abc")
+        let first = revision_snapshot(buffer)
+        let position = buffer.change_position()
+        buffer.insert_str(0, 0, "a")
+        let retained = revision_snapshot(buffer)
+        // A single small raw edit per iteration isolates the entry limit.
+        assert MAX_RECENT_CHANGES <= 4096
+        for i in 0..MAX_RECENT_CHANGES {
+            let previous = revision_snapshot(buffer)
+            buffer.insert_str(0, 0, "a")
+            check_change_limits("raw insert $i", buffer)
+            check_edits("raw insert $i", buffer, previous)
+        }
+        assert buffer.edits_since(first.number).is_none()
+        assert buffer.changes_since(position).is_none()
+        check_edits("retained suffix", buffer, retained)
+        check_current_revision("count limit", buffer)
+    }
+}
+
+test "the byte limit counts removed and inserted UTF8 even below the entry limit" {
+    provide { std.sys.MemFs } {
+        assert MAX_RECENT_BYTES <= 1_048_576
+        let piece = "世".repeat(MAX_RECENT_BYTES / 9)
+        let buffer = scratch("abc")
+        let first = revision_snapshot(buffer)
+        let position = buffer.change_position()
+        replace_all(mut buffer, piece)
+        let middle = revision_snapshot(buffer)
+        check_edits("first replacement", buffer, first)
+        check_change_limits("first replacement", buffer)
+        replace_all(mut buffer, "é".repeat(MAX_RECENT_BYTES / 4))
+        assert buffer.change_position() - position < MAX_RECENT_CHANGES
+        assert buffer.edits_since(first.number).is_none()
+        assert buffer.changes_since(position).is_none()
+        check_edits("retained second replacement", buffer, middle)
+        check_change_limits("second replacement", buffer)
+    }
+}
+
+test "a single oversized change breaks continuity and later edits start a new suffix" {
+    provide { std.sys.MemFs } {
+        assert MAX_RECENT_BYTES <= 1_048_576
+        let buffer = scratch("abc")
+        let first = revision_snapshot(buffer)
+        buffer.insert_str(0, 0, "a")
+        let previous = revision_snapshot(buffer)
+        let position = buffer.change_position()
+        buffer.insert_str(0, 0, "x".repeat(MAX_RECENT_BYTES + 1))
+        assert buffer.changes_since(position).is_none()
+        assert buffer.edits_since(first.number).is_none()
+        assert buffer.edits_since(previous.number).is_none()
+        check_current_revision("oversized insert", buffer)
+        check_change_limits("oversized insert", buffer)
+
+        let large = revision_snapshot(buffer)
+        replace_all(mut buffer, "abc")
+        assert buffer.edits_since(large.number).is_none()
+        check_change_limits("oversized deletion", buffer)
+        let small = revision_snapshot(buffer)
+        buffer.insert_str(0, 0, "né\nw")
+        check_edits("after gap", buffer, small)
+        assert buffer.edits_since(large.number).is_none()
+        check_change_limits("after gap", buffer)
+    }
+}
+
+test "a restored revision cannot supply edits from before its snapshot" {
+    provide { std.sys.MemFs } {
+        let buffer = Buffer.from_session_snapshot(
+            BufferIds.new(), move .None, move "modified", move .Some("saved"), true, 19,
+            red.text.undo.UndoHistory.default()
+        )
+        let restored = revision_snapshot(buffer)
+        check_current_revision("restored", buffer)
+        assert buffer.edits_since(restored.number - 1).is_none()
+        replace_all(mut buffer, "saved")
+        check_edits("after restoration", buffer, restored)
+        assert buffer.edits_since(restored.number - 1).is_none()
+    }
+}
+
+priv fn revision_snapshot(buffer: Buffer) -> Revision {
+    Revision { number: buffer.revision(), text: buffer.contents() }
+}
+
+priv fn check_current_revision(label: str, buffer: Buffer) needs { std.r#test.Asserts } {
+    let .Some(edits) = buffer.edits_since(buffer.revision()) else {
+        std.r#test.fail_msg("$label current revision missing")
+        return
+    }
+    std.r#test.assert_msg(edits.next().is_none(), "$label current revision has edits")
+    std.r#test.assert_msg(buffer.edits_since(buffer.revision() + 1).is_none(), "$label future revision")
+}
+
+// Count the live suffix, excluding any dead slots waiting for compaction.
+// Check the payloads independently of the log's own accounting.
+priv fn check_change_limits(label: str, buffer: Buffer) needs { std.r#test.Asserts } {
+    let log = buffer.changes
+    if log.oldest_revision > 0 {
+        let gap = log.oldest_revision - 1
+        std.r#test.assert_msg(buffer.edits_since(gap).is_none(), "$label returned edits across gap $gap")
+    }
+    let count = log.entries.len() - log.first
+    std.r#test.assert_msg(count <= MAX_RECENT_CHANGES, "$label retained $count changes")
+    std.r#test.assert_msg(log.bytes <= MAX_RECENT_BYTES, "$label retained ${log.bytes} bytes")
+    let oldest = buffer.change_position() - count
+    let .Some(changes) = buffer.changes_since(oldest) else {
+        std.r#test.fail_msg("$label missing changes since position $oldest")
+        return
+    }
+    assert_recorded("$label change count", changes.len(), count)
+    if oldest > 0 {
+        std.r#test.assert_msg(buffer.changes_since(oldest - 1).is_none(), "$label truncated changes")
+    }
+    let bytes: u64 = 0
+    for change in changes {
+        match change {
+            .Replace(edit) => { bytes += edit.removed.len() + edit.inserted.len() },
+            .Begin(transaction) => {
+                bytes += transaction.id.len() + transaction.label.len()
+                bytes += match transaction.origin {
+                    .User => 0,
+                    .Agent { session_id, turn_id } => session_id.len() + turn_id.len(),
+                    .Plugin(name) | .Formatter(name) => name.len(),
+                    .Lsp(server) => server.len(),
+                }
+            },
+            .Commit { previous_id, .. } => {
+                if previous_id is .Some(id) { bytes += id.len() }
+            },
+            .Replay { transaction_id, .. } => { bytes += transaction_id.len() },
+            .Cancel | .SelectBranch(_) => (),
+        }
+    }
+    std.r#test.assert_msg(bytes <= MAX_RECENT_BYTES, "$label retained $bytes UTF8 bytes")
+}
+
+priv fn check_edits(
+    label: str,
+    buffer: Buffer,
+    earlier: Revision
+) needs { std.r#test.Asserts } {
+    let .Some(edits) = buffer.edits_since(earlier.number) else {
+        std.r#test.fail_msg("$label missing edits since revision ${earlier.number}")
+        return
+    }
+    let doc = rope.Rope.from_str(earlier.text)
+    let revision = earlier.number
+    while edits.next() is .Some(edit) {
+        revision += 1
+        if revision - earlier.number > MAX_RECENT_CHANGES {
+            std.r#test.fail_msg("$label too many edits")
+            return
+        }
+        assert_recorded("$label edit revision", edit.revision, revision)
+        let path = "$label edit $revision"
+        check_point("$path.start", doc, edit.start)
+        check_point("$path.old_end", doc, edit.old_end)
+        let start = edit.start.char_index
+        let end = edit.old_end.char_index
+        std.r#test.assert_eq_str("$path.removed", doc.slice(start, end).to_str(), edit.removed)
+        doc.remove(start, end)
+        doc.insert(start, edit.inserted)
+        check_point("$path.new_end", doc, edit.new_end)
+        assert_recorded("$path.new_end.byte", edit.new_end.byte, edit.start.byte + edit.inserted.len())
+    }
+    assert_recorded("$label final revision", revision, buffer.revision())
+    std.r#test.assert_eq_str("$label reconstructed text", doc.to_str(), buffer.contents())
+}
+
+priv fn check_point(
+    label: str,
+    doc: rope.Rope,
+    point: EditPoint
+) needs { std.r#test.Asserts } {
+    let index = point.char_index
+    let byte = doc.char_to_byte(index)
+    let line = doc.char_to_line(index)
+    let start = doc.line_to_char(line)
+    let utf16 = doc.char_to_utf16_cu(index) - doc.char_to_utf16_cu(start)
+    let split = index > 0 && index < doc.len_chars() &&
+        doc.char(index - 1) == '\r' && doc.char(index) == '\n'
+    assert_recorded("$label.byte", point.byte, byte)
+    assert_recorded("$label.line", point.line, line)
+    assert_recorded("$label.byte_column", point.byte_column, byte - doc.line_to_byte(line))
+    assert_recorded("$label.char_column", point.char_column, index - start)
+    assert_recorded("$label.utf16_column", point.utf16_column, utf16)
+    assert_recorded("$label.splits_crlf", point.splits_crlf, split)
+}
