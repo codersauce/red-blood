@@ -29,6 +29,39 @@ pub fn record() {
     }
 }
 
+/// The bytes of the commands that contain numbers or choices. The others are fixed texts.
+pub fn output() {
+    use crate::{cursor::{MoveTo, SetCursorStyle::*}, style::*, Command};
+    fn show(name: String, command: impl Command) {
+        let mut bytes = String::new();
+        command.write_ansi(&mut bytes).unwrap();
+        println!(r#"{{"command":"{name}","bytes":"{}"}}"#, hex(bytes.as_bytes()));
+    }
+    for (column, row) in [(0, 0), (9, 98), (1022, 4), (65535, 65534)] {
+        show(format!("move_to {column} {row}"), MoveTo(column, row));
+    }
+    let shapes = [
+        DefaultUserShape, BlinkingBlock, SteadyBlock, BlinkingUnderScore, SteadyUnderScore, BlinkingBar, SteadyBar,
+    ];
+    for (number, shape) in shapes.into_iter().enumerate() {
+        show(format!("set_cursor_style {number}"), shape);
+    }
+    for disabled in [false, true] {
+        Colored::set_ansi_color_disabled(disabled);
+        for (name, color) in [("reset", Color::Reset), ("rgb", Color::Rgb { r: 0, g: 9, b: 255 })] {
+            show(format!("set_foreground_color {name} {disabled}"), SetForegroundColor(color));
+            show(format!("set_background_color {name} {disabled}"), SetBackgroundColor(color));
+        }
+    }
+    let attributes = [
+        Attribute::Reset, Attribute::Bold, Attribute::NormalIntensity, Attribute::Italic, Attribute::NoItalic,
+        Attribute::Underlined, Attribute::NoUnderline,
+    ];
+    for (number, attribute) in attributes.into_iter().enumerate() {
+        show(format!("set_attribute {number}"), SetAttribute(attribute));
+    }
+}
+
 fn single_inputs() -> Vec<Vec<u8>> {
     let mut all: Vec<Vec<u8>> = KNOWN.iter().flat_map(|known| (1..=known.len()).map(|end| known[..end].to_vec())).collect();
     for byte in 0..=255u8 {
