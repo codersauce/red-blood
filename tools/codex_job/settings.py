@@ -11,6 +11,8 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")  # not "ultra", which starts
 SESSIONS = {"astra": 4, "ada": 2}  # at once. The jail allows 8 jobs, counting Git and other tools.
 TRIES = 2  # per model and run, before the decision goes back to Claude
 
+BLOOD_PACKAGES = "third_party/blood-packages"  # what BLOOD_PKG_CACHE points to, because there's no network
+
 CHECK_MINUTES = 20
 WAIT_SECONDS = 20  # before trying again when the jail is full or can't be reached
 PATIENCE = 15  # how many times to try again

@@ -5,7 +5,7 @@ import signal
 import subprocess
 
 from .common import Stop, git, snapshot
-from .settings import CHECK_MINUTES, JOBS, LONG_FILE
+from .settings import BLOOD_PACKAGES, CHECK_MINUTES, JOBS, LONG_FILE
 
 
 def starting_commit(task):
@@ -91,7 +91,8 @@ def package_of(file, tree):
 
 def run_sandboxed(script, folder, log):
     """Run a shell script in Codex's local sandbox: no network, and no writing outside the folder."""
-    script = f'export PATH="$HOME/.blood/bin:$PATH"\n{script}'
+    script = ('export PATH="$HOME/.blood/bin:$PATH"\n'
+              f'export BLOOD_PKG_CACHE="$(git rev-parse --show-toplevel)/{BLOOD_PACKAGES}"\n{script}')
     with log.open("wb") as out:
         process = subprocess.Popen(
             ["codex", "sandbox", "-P", ":workspace", "--", "sh", "-c", script],

@@ -167,7 +167,7 @@ def run_session(task, sent, tree, problem, number, stem):
     for sessions_left in (1, 0):
         jail.open_folder(task.name, sent)
         try:
-            session = jail.ask(task.model, task.effort, prompt, stem)
+            session = jail.ask(task.model, task.effort, prompt, jail.folder_of(task.name), stem)
         except jail.ConnectionLost as lost:
             if not sessions_left:
                 raise Stop(3, f"The connection dropped twice during the session: {lost}") from None

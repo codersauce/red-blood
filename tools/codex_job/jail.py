@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .common import Stop, git, say, snapshot
-from .settings import JAIL, JOBS, MODELS, PATIENCE, ROOT, RUST_SOURCES, SESSIONS, WAIT_SECONDS
+from .settings import BLOOD_PACKAGES, JAIL, JOBS, MODELS, PATIENCE, ROOT, RUST_SOURCES, SESSIONS, WAIT_SECONDS
 
 REPO = "red-port.git"
 SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
@@ -155,9 +155,11 @@ def remove_folder(name):
 # --- Codex sessions ---------------------------------------------------------------------------
 
 
-def ask(model, effort, prompt, stem):
+def ask(model, effort, prompt, folder, stem):
     """Run one Codex session. Its events and errors go to files that start with `stem`."""
-    command = f"codex exec -m {MODELS[model]} --effort {effort} --json -"
+    packages = tool("git", "-C", folder, "rev-parse", "--show-toplevel").strip() + f"/{BLOOD_PACKAGES}"
+    command = shlex.join(["codex", "exec", "-m", MODELS[model], "--effort", effort, "--json",
+                          "-c", f'shell_environment_policy.set.BLOOD_PKG_CACHE="{packages}"', "-"])
     events, errors = Path(f"{stem}-events.jsonl"), Path(f"{stem}-errors.log")
     for _ in range(PATIENCE):
         with session_slot(model), events.open("wb") as out, errors.open("wb") as err:
