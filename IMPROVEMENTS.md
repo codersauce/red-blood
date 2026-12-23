@@ -195,6 +195,22 @@ They come from six reviews of Rust red on 2026-12-23. Paths are relative to `src
 - **Keep:** What happens with oversized answers and with older versions of Codex. A stop while a turn starts. A lost program gets reported once. `codex/payload_goldens.rs` has the exact messages.
 - **Order:** It first gets ported as it is. The rewrite follows once the recordings pass, because this code depends on the order of messages more than any other.
 
+## vimlet
+
+You approved these two after the pilot. They came from `IDEAS.md`.
+
+### 30. Sentence motions read only the text around the cursor
+
+- **Today:** `(`, `)`, `is` and `as` split the whole text into sentences on every key (`sentence_units` in vimlet's `src/motion/objects.rs:280`, called at 360 and 386). In a 2 MB file, that takes about 17 ms in the port.
+- **In the port:** The splitting begins at a blank line before the cursor, where it starts anew anyway, and stops once enough sentences are found.
+- **Keep:** Every answer. A few places look like a fresh start but aren't: a blank line in the middle of several, one inside a span the cursor can't enter, and one after a line that begins with a lone `\r`.
+
+### 31. Pasted lines always end with a line break
+
+- **Today:** `paste` (`src/engine/put.rs:113`, `src/engine/edits.rs:222`) expects a register of whole lines to end with a line break, but a host can fill one without it. Then lines run together, or the last character gets lost.
+- **In the port:** Pasting adds the missing line break, in one place. The register keeps what the host put in. The idea was to add it there, but that would have changed recorded answers, and red compares the register with its own text before each paste (`src/editor/file_vim.rs:268`).
+- **Keep:** An empty register, and pasting over a block of text by columns when the register holds a block.
+
 ## Small ones
 
 These get fixed along the way, and aren't counted in the estimates.

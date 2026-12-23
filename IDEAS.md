@@ -4,24 +4,6 @@ Simpler designs that came up while porting, for the port, red or vimlet. **None 
 
 Bugs go in `BUGS.md`. Line numbers are those of the commits pinned in `PLAN.md`.
 
-## Sentence motions read only the text around the cursor
-
-- **Where:** vimlet and the port
-- **Today:** `(`, `)`, `is` and `as` split the whole text into sentences on every key, even to move by one (`sentence_units` in vimlet's `src/motion/objects.rs:280`, called at 360 and 386).
-- **Simpler:** start at the last blank line before the cursor, where the splitting begins anew anyway, and stop once enough sentences are found.
-- **Saves:** time. `)` near the top of red's own `editor.rs` (2 MB) takes 24 ms, and `}` 0.001 ms.
-- **Could break:** going back over blank lines and large counts. The recordings of both motions cover them.
-- **Effort:** small, one private function. No signature changes.
-
-## A register of whole lines always ends with a line break
-
-- **Where:** vimlet and the port
-- **Today:** `normalized_register` (vimlet's `src/engine/mod.rs:981`) adds the line break, but only for vimlet's own yanks and deletes. `Register::from_text` (`src/registers.rs:15`), which red uses, doesn't. So two pastes repair the text themselves (`src/engine/put.rs:80`) or assume the line break is there (`put.rs:113`, `edits.rs:222`).
-- **Simpler:** `from_text` adds it for whole lines. The other places can rely on it.
-- **Saves:** the special cases, and it fixes the paste that loses a character (`BUGS.md`).
-- **Could break:** before a paste, red compares its own register with vimlet's text (`src/editor/file_vim.rs:268`). They'd differ by the line break, so red would set the register again each time. That only costs a copy.
-- **Effort:** small.
-
 ## One rule for where a line ends
 
 - **Where:** vimlet and the port

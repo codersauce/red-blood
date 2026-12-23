@@ -242,7 +242,7 @@ The rules:
 - **The recordings still decide.** They have to pass unchanged. If one contains a problem listed below, I ask you before I change it. Each improvement also has a check of its own, listed at the end of this plan.
 - **Faster means measured.** Where an improvement is meant to save time, it's timed against Rust red.
 - **There's a way back.** If an improvement fails its checks twice, that part gets translated as it is in Rust.
-- **vimlet gets none.** It's the pilot, which should show how well plain translation works. The first improvements come in steps 3a and 3b. After 3b you get a comparison, and I wait for your OK.
+- **vimlet got none in the pilot,** which was meant to show how well plain translation works. You approved two small ones afterwards (30 and 31). The others start in steps 3a and 3b. After 3b you get a comparison, and I wait for your OK.
 
 ### Shared pieces
 
@@ -297,6 +297,13 @@ The rules:
 | 27 | One record of the running turn | Five places hold it, and the agent pane reads it back from JSON. | 3,230 → 2,650 | 10 |
 | 28 | Only what changed gets saved and laid out | While an agent works, red writes the whole session to disk every five seconds, even if nothing changed. For each new piece of its answer, it lays out the whole conversation. | Same | 3d, 7, 10 |
 | 29 | Codex's request chains become plain code | Eleven states and their errors are spread over several functions. On a thread of its own, each chain is one function that waits. | 1,750 → 1,050 | 10, once its recordings pass |
+
+### vimlet
+
+| | What changes | Why | Rust lines: now → after | Phase |
+|---|---|---|---|---|
+| 30 | Sentence motions read only the text around the cursor | They split the whole file into sentences on every key. | Same | Before 2 |
+| 31 | Pasted lines always end with a line break | Text gets lost when a copied line has none. | Same | Before 2 |
 
 ### Problems in Rust red that the port fixes
 
@@ -650,6 +657,7 @@ Nothing is ported yet, so this lists what we already know. Each phase adds what 
 - Husk, Helix mode, Mermaid, Windows and Intel Macs, as listed under "Scope and versions"
 - A crash in a background task ends the whole program. In Rust red, the file picker's two threads survive one and show an error. The journal makes up for it.
 - The 12 problems listed under "Design improvements" are gone.
+- A line copied without a line break of its own is pasted completely, on a line of its own (improvement 31).
 - Old session folders get deleted (proposal 5).
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - Downloads need `curl`.
@@ -1059,3 +1067,5 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 | 27 | `red/agent/agent_backend/`: `turn` | - | `red/agent/agent_backend/`: `ledger`; `red/editor/agent/`: `manager`, `payloads`, `pane_host` | The pane and the agent plugin get the same events in the same order. |
 | 28 | - | - | `red/editor/agent/`: `annotations`, `manager`; `red/`: `startup` | Without a change, nothing gets written. A conversation looks the same piece by piece as when it's laid out from scratch. |
 | 29 | - | - | `red/providers/codex/`: `models`, `sessions`, `history` | As for number 25, plus a stop and an error at every step. |
+| 30 | - | - | `vimlet/motion/`: `objects` | 300 random texts give the same answers as in Rust. Reading further than three paragraphs from the cursor ends the test. |
+| 31 | - | - | `vimlet/engine/`: `put`; `vimlet/engine/edits/`: `resolve` | 186 pastes, with and without the line break, give the same text and cursor as in Neovim. |

@@ -56,6 +56,7 @@ fn main() -> std::io::Result<()> {
         ("motions.jsonl", lines(views.iter().map(|(text, opaque)| motion_answers(text, opaque)))),
         ("operators.jsonl", lines(views.iter().map(|(text, opaque)| operator_answers(text, opaque)))),
         ("objects.jsonl", lines(views.iter().map(|(text, opaque)| object_answers(text, opaque)))),
+        ("sentences.jsonl", lines((0..300).map(sentence_answers))),
         ("blocks.jsonl", lines(views.iter().map(|(text, opaque)| block_answers(text, opaque)))),
         ("registers.jsonl", lines((0..60).map(register_answers))),
         ("parser.jsonl", lines((0..400).map(parser_answers))),
@@ -154,6 +155,40 @@ fn grapheme_answers(number: u64) -> Value {
     assert_eq!(next, per_position(&characters, |p| chunks.next_grapheme(p)));
     assert_eq!(previous, per_position(&characters, |p| chunks.prev_grapheme(p)));
     json!({ "text": text, "next": next, "previous": previous })
+}
+
+/// Random texts full of sentence ends, blank lines and every kind of line break, some with spans the cursor can't enter.
+fn sentence_answers(number: u64) -> Value {
+    const PIECES: [&str; 24] = [
+        "One", "two", "é世", "x", " ", " ", "  ", "\t", ". ", ".", "! ", "?", "?\" ", ".) ", ".]\n", "\n", "\n", "\n\n",
+        "\n\n\n", "\n \n", "\r\n", "\r\n\r\n", "\r", "\n\r",
+    ];
+    let mut random = Random(number * 15485863 + 5);
+    let text: String = (0..4 + random.below(16)).map(|_| *random.pick(&PIECES)).collect();
+    let text = text.as_str();
+    let ends = positions(text, &[]);
+    let mut opaque = Vec::new();
+    if number % 4 == 0 && ends.len() > 4 {
+        let first = random.below(ends.len() as u64 - 3) as usize;
+        let last = (first + 1 + random.below(6) as usize).min(ends.len() - 1);
+        opaque.push(TextRange::new(ends[first], ends[last]));
+    }
+    let at = positions(text, &opaque);
+    let mut answers = serde_json::Map::new();
+    for count in [1, 2, 5] {
+        for backward in [false, true] {
+            let motion = Motion::Sentence { backward };
+            let answer = per_position(&at, |p| resolver(&text, &opaque, p).resolve(motion, count).map(target));
+            answers.insert(format!("{} {count}", words(&motion)), answer);
+        }
+        for scope in [TextObjectScope::Inner, TextObjectScope::Around] {
+            let answer = per_position(&at, |p| {
+                resolver(&text, &opaque, p).text_object(scope, TextObjectKind::Sentence, count).map(range)
+            });
+            answers.insert(format!("{} {count}", words(&scope)), answer);
+        }
+    }
+    json!({ "text": text, "opaque": spans(&opaque), "at": at, "answers": answers })
 }
 
 fn resolver<'a>(text: &'a &'a str, opaque: &'a [TextRange], cursor: usize) -> MotionResolver<'a> {
