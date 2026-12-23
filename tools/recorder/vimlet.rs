@@ -2,7 +2,7 @@
 //! every key. `setup` copies this file into vimlet's examples, because it uses the host from there.
 //!
 //!     tools/recorder/record-vimlet                                          makes the recordings
-//!     tools/limited -- target/release/examples/record speed 200 < cases.jsonl    times all keys
+//!     tools/recorder/time-vimlet                                            times all keys
 //!
 //! It ends itself when it has allocated too much or one sequence takes too long, because a random sequence once
 //! used up the whole computer's memory.
@@ -63,6 +63,7 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "speed") {
         return speed(&cases, args[1].parse().unwrap());
     }
+    assert!(!cfg!(speed), "this build has no memory limit, so it only times known sequences");
     limits::watch_time();
     for case in cases {
         limits::next_sequence();

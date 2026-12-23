@@ -8,7 +8,9 @@ use std::time::Duration;
 const MOST_BYTES: usize = 512 << 20;
 const MOST_SECONDS: u64 = 5;
 
-#[global_allocator]
+// Counting makes vimlet about 10% slower, so the build for timing goes without.
+#[cfg_attr(not(speed), global_allocator)]
+#[cfg_attr(speed, allow(dead_code))]
 static LIMITED: Limited = Limited;
 static USED: AtomicUsize = AtomicUsize::new(0);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
