@@ -6,7 +6,7 @@ For a session that starts fresh. Last updated 2026-12-23, evening. Update it at 
 
 - **Phase 3a** (text, windows, config, UI, brackets, file types): the code is finished and merged, with no `todo.port` left. Open: fixes from its reviews, below.
 - **Phase 3b** (open, move, search): signatures are merged, and workers are filling them in. It's finished when all **339 recordings** that only open, move and search pass, of 1,118 in total. After 3b, stop with the comparison that `PLAN.md` describes.
-- **Backup:** `main` is about 90 commits ahead of the private GitHub repo, whose last commit is `1ef43d6`. **Don't run `tools/push`, and don't change the remote or the login,** until the user says how the backup continues. Commit to `main` locally.
+- **Backup:** `tools/push` after merges. Since 2026-12-23 it pushes `main` over HTTPS with GitHub's command-line login, which the user approved because 1Password refuses the SSH key while they're away. The remote, the Git config and the SSH settings stay as they are.
 
 ## Merged for 3b
 
