@@ -34,12 +34,18 @@ priv struct TrackedLine {
     priv exists: bool
     priv start_char: u64
     priv end_char: u64
+    priv content_chars: u64
     priv start_byte: u64
     priv end_byte: u64
 }
 
 pub fn Window.fit_height(mut window: Window, height: u64) {
-    todo.port<()>("src/window.rs:1476 fit_height")
+    let new_row = std.num.min(window.cy, height.saturating_sub(1))
+    if window.cy != new_row {
+        window.vtop = window.cursor_line() - new_row
+        window.cy = new_row
+        window.skipcol = 0
+    }
 }
 
 /// Improvement 1. Capture the given document's revision and line bounds before
@@ -51,7 +57,18 @@ pub fn WindowManager.track_views(
     tab_stops: () -> red.text.tab_stops.TabStops,
     height: Window -> u64
 ) -> Option<TrackedViews> {
-    todo.port("src/window.rs:1554 track_views")
+    if scope == .Siblings && manager.window_count() == 1 { return .None }
+    let windows: Vec<TrackedWindow> = []
+    for window in manager.windows() {
+        if !scope.includes(window, buffer.id()) { continue }
+        let cursor = tracked_line(buffer, window.cursor_line())
+        let top = if window.cy == 0 { cursor } else { tracked_line(buffer, window.vtop) }
+        windows.push(TrackedWindow { id: window.id, height: height(window), cursor, top })
+    }
+    if windows.is_empty() { return .None }
+    .Some(TrackedViews {
+        buffer_id: buffer.id(), revision: buffer.revision(), scope, tabs: tab_stops(), windows
+    })
 }
 
 /// Improvement 1. Consume the tracker after the batch, including undo or reload.
@@ -83,8 +100,20 @@ priv fn adjust_tracked_views(
     views: TrackedViews,
     edits: Option<red.text.buffer.Edits>
 ) needs { std.sys.Clock } {
-    todo.port<()>("improvement 1 adjust_tracked_views")
-    adjust_tracked_views(mut manager, buffer, views, edits)
+    let anchors: Vec<red.text.undo.AppliedTextEdit> = []
+    if edits is .Some(history) {
+        let pending = history
+        while pending.next() is .Some(edit) { observe(mut anchors, edit) }
+    }
+
+    for tracked in views.windows {
+        let .Some(index) = manager.window_index(tracked.id) else { continue }
+        if manager.windows[index].buffer_id != views.buffer_id { continue }
+        match edits {
+            .Some(history) => follow_edits(mut manager.windows[index], views, tracked, buffer, history, anchors),
+            .None => resync_view(mut manager.windows[index], views, buffer, tracked.height),
+        }
+    }
 }
 
 /// Improvement 1 replaces src/window.rs:1432 observe. Append one scalar edit
@@ -94,8 +123,15 @@ priv fn observe(
     mut anchors: Vec<red.text.undo.AppliedTextEdit>,
     edit: red.text.buffer.RecentEdit
 ) needs { std.sys.Clock } {
-    todo.port<()>("src/window.rs:1432 observe")
-    observe(mut anchors, edit)
+    let start_char = edit.start.char_index
+    let end_char = edit.old_end.char_index
+    let new_char_len = edit.new_end.char_index - start_char
+    let single = end_char - start_char == 1 && new_char_len == 1
+    if edit.removed.is_empty() || edit.inserted.is_empty() || single {
+        anchors.push(red.text.undo.AppliedTextEdit { start_char, end_char, new_char_len })
+    } else {
+        anchors.append_move(red.editing.anchor_edits(start_char, edit.removed, edit.inserted))
+    }
 }
 
 /// Improvement 1. If edits_since reports a gap, resolve the current cursor
@@ -107,7 +143,25 @@ priv fn resync_view(
     buffer: red.text.buffer.Buffer,
     height: u64
 ) {
-    todo.port<()>("improvement 1 resync_view")
+    let inserting = window.active && views.scope == .All(true)
+    let row = std.num.min(window.cursor_line(), last_row(buffer, inserting))
+    let text = buffer.get(row) ?? ""
+    let line = red.text.unicode_utils.trim_line_ending(text)
+    let last = last_grapheme(line, inserting)
+    if window.cursor_goal == .LineEnd {
+        window.cx = last
+    } else {
+        window.cx = std.num.min(window.cx, last)
+        window.cursor_goal = .DisplayCol(red.text.unicode_utils.grapheme_to_column_with_tabs(
+            line, window.cx, views.tabs
+        ))
+    }
+
+    window.vtop = std.num.min(window.vtop, row)
+    window.cy = row - window.vtop
+    // The old wrap offset may hide the cursor or fall inside a tab.
+    window.skipcol = 0
+    window.fit_height(height)
 }
 
 /// Improvement 1. Recover only a touched line's original bytes. Map surviving
@@ -118,7 +172,53 @@ priv fn original_line(
     buffer: red.text.buffer.Buffer,
     edits: red.text.buffer.Edits
 ) -> str {
-    todo.port("improvement 1 original_line")
+    let text: str = ""
+    recover_bytes(mut text, line.start_byte, line.end_byte, buffer, edits)
+    text
+}
+
+// Each split consumes a history entry, so depth is bounded by MAX_RECENT_CHANGES.
+// The requested prefix may end inside a scalar. Round down in whichever image
+// still holds that last byte, without rounding any of the edit boundaries.
+priv fn recover_bytes(
+    mut text: str,
+    from_byte: u64,
+    to_byte: u64,
+    buffer: red.text.buffer.Buffer,
+    edits: red.text.buffer.Edits
+) {
+    let start = from_byte
+    let end = to_byte
+    let remaining = edits
+    loop {
+        // next lends the removed bytes from its iterator. Borrow a copy so
+        // the suffix is free to travel down the left branch of a split.
+        let image = remaining
+        let .Some(edit) = image.next() else { break }
+        let _ = remaining.next()
+        let left = edit.start.byte
+        let right = edit.old_end.byte
+        if end <= left { continue }
+        if start < left {
+            recover_bytes(mut text, start, left, buffer, remaining)
+            start = left
+        }
+        if start < right {
+            let stop = std.num.min(end, right)
+            let limit = edit.removed.floor_char_boundary(stop - left)
+            text.push(edit.removed[start - left..limit])
+            if stop == end { return }
+            start = right
+        }
+        start = start - right + edit.new_end.byte
+        end = end - right + edit.new_end.byte
+        continue
+    }
+    if start == end { return }
+    let current = buffer.contents_snapshot()
+    let limit = current.char_to_byte(current.byte_to_char(end))
+    let chunks = current.byte_slice(start, limit).chunks()
+    while chunks.next() is .Some(chunk) { text.push(chunk) }
 }
 
 /// Shift an unaffected line by offset alone. Typing in one window should
@@ -128,7 +228,15 @@ priv fn shifted_line(
     edits: [red.text.undo.AppliedTextEdit],
     buffer: red.text.buffer.Buffer
 ) -> Option<u64> {
-    todo.port("src/window.rs:1452 shifted_line")
+    if !line.exists { return .None }
+    let start = line.start_char
+    let end = line.end_char
+    for edit in edits {
+        if edit.end_char >= start && edit.start_char <= end { return .None }
+        start = edit.transform(start, .Right)
+        end = edit.transform(end, .Right)
+    }
+    .Some(buffer.contents_snapshot().char_to_line(start))
 }
 
 priv fn follow_edits(
@@ -139,5 +247,202 @@ priv fn follow_edits(
     edits: red.text.buffer.Edits,
     anchors: [red.text.undo.AppliedTextEdit]
 ) {
-    todo.port<()>("src/window.rs:1485 follow_edits")
+    let row = follow_cursor(mut window, views, tracked.cursor, buffer, edits, anchors)
+    let top = follow_top(mut window, views, tracked.top, buffer, edits, anchors)
+    window.vtop = std.num.min(top, row)
+    window.cy = row - window.vtop
+    window.fit_height(tracked.height)
+}
+
+priv fn follow_cursor(
+    mut window: Window,
+    views: TrackedViews,
+    original: TrackedLine,
+    buffer: red.text.buffer.Buffer,
+    edits: red.text.buffer.Edits,
+    anchors: [red.text.undo.AppliedTextEdit]
+) -> u64 {
+    let inserting = window.active && views.scope == .All(true)
+    let last = last_row(buffer, inserting)
+    if shifted_line(original, anchors, buffer) is .Some(row) && row <= last { return row }
+
+    let pos = map_cursor(original, window.cx, buffer, edits, anchors)
+    let row = std.num.min(pos.line, last)
+    let current = buffer.contents_snapshot().line(row)
+    if current.len_bytes() == current.len_chars() {
+        let len = buffer.line_char_len_without_ending(row)
+        let end = if inserting { len } else { len.saturating_sub(1) }
+        window.cx = if window.cursor_goal == .LineEnd { end } else { std.num.min(pos.character, end) }
+        if window.cursor_goal != .LineEnd && !same_line(original, row, buffer, edits) {
+            window.cursor_goal = .DisplayCol(ascii_column(buffer, row, window.cx, views.tabs))
+        }
+        return row
+    }
+    if window.cursor_goal == .LineEnd {
+        let text = buffer.get(row) ?? ""
+        window.cx = last_grapheme(red.text.unicode_utils.trim_line_ending(text), inserting)
+        return row
+    }
+
+    let text = mapped_prefix(buffer, row, pos.character)
+    let line = red.text.unicode_utils.trim_line_ending(text)
+    let mapped = red.text.unicode_utils.char_to_grapheme(line, pos.character)
+    window.cx = std.num.min(mapped, last_grapheme(line, inserting))
+    if !same_line(original, row, buffer, edits) {
+        window.cursor_goal = .DisplayCol(red.text.unicode_utils.grapheme_to_column_with_tabs(
+            line, window.cx, views.tabs
+        ))
+    }
+    row
+}
+
+priv fn map_cursor(
+    original: TrackedLine,
+    cx: u64,
+    buffer: red.text.buffer.Buffer,
+    edits: red.text.buffer.Edits,
+    anchors: [red.text.undo.AppliedTextEdit]
+) -> red.text.undo.TextPosition {
+    // Equal scalar and byte counts prove ASCII. With the ending excluded,
+    // each scalar is a grapheme, even for tabs and control characters.
+    if original.end_byte - original.start_byte == original.end_char - original.start_char {
+        let at = original.start_char + std.num.min(cx, original.content_chars)
+        return buffer.char_idx_to_position(offset(at, anchors))
+    }
+    map_view(original, buffer, edits, anchors, cx) { _ => cx }
+}
+
+// ASCII chunks cannot split a cluster in the body of a line. Carry the
+// display column across chunks so tab expansion uses the real tab stops.
+priv fn ascii_column(
+    buffer: red.text.buffer.Buffer,
+    row: u64,
+    cx: u64,
+    tabs: red.text.tab_stops.TabStops
+) -> u64 {
+    let chunks = buffer.contents_snapshot().line(row).slice(0, cx).chunks()
+    let column: u64 = 0
+    while chunks.next() is .Some(chunk) {
+        column += red.text.unicode_utils.display_width_with_tabs_from_column(chunk, column, tabs)
+    }
+    column
+}
+
+priv fn follow_top(
+    mut window: Window,
+    views: TrackedViews,
+    original: TrackedLine,
+    buffer: red.text.buffer.Buffer,
+    edits: red.text.buffer.Edits,
+    anchors: [red.text.undo.AppliedTextEdit]
+) -> u64 {
+    if window.skipcol == 0 {
+        return buffer.contents_snapshot().char_to_line(offset(original.start_char, anchors))
+    }
+    if shifted_line(original, anchors, buffer) is .Some(top) { return top }
+
+    let skipcol = window.skipcol
+    let pos = map_view(original, buffer, edits, anchors, skipcol) { line =>
+        red.text.unicode_utils.column_to_grapheme_with_tabs(line, skipcol, views.tabs)
+    }
+    let text = mapped_prefix(buffer, pos.line, pos.character)
+    let line = red.text.unicode_utils.trim_line_ending(text)
+    window.skipcol = red.text.unicode_utils.grapheme_to_column_with_tabs(
+        line, red.text.unicode_utils.char_to_grapheme(line, pos.character), views.tabs
+    )
+    pos.line
+}
+
+priv fn tracked_line(buffer: red.text.buffer.Buffer, row: u64) -> TrackedLine {
+    let text = buffer.contents_snapshot()
+    let line = std.num.min(row, buffer.len())
+    TrackedLine {
+        exists: line == row,
+        start_char: text.line_to_char(line),
+        end_char: text.line_to_char(line + 1),
+        content_chars: buffer.line_char_len_without_ending(line),
+        start_byte: text.line_to_byte(line),
+        end_byte: text.line_to_byte(line + 1)
+    }
+}
+
+priv fn last_row(buffer: red.text.buffer.Buffer, inserting: bool) -> u64 {
+    if inserting { buffer.len() } else { buffer.last_navigable_line() }
+}
+
+priv fn last_grapheme(line: str, inserting: bool) -> u64 {
+    let len = red.text.unicode_utils.grapheme_len(line)
+    if inserting { len } else { len.saturating_sub(1) }
+}
+
+priv fn offset(start: u64, edits: [red.text.undo.AppliedTextEdit]) -> u64 {
+    let index = start
+    for edit in edits { index = edit.transform(index, .Right) }
+    index
+}
+
+// A prefix's final cluster may still grow or change width. Keep a cluster
+// beyond the requested one, doubling for combining marks or zero-width text.
+priv fn map_view(
+    original: TrackedLine,
+    buffer: red.text.buffer.Buffer,
+    edits: red.text.buffer.Edits,
+    anchors: [red.text.undo.AppliedTextEdit],
+    estimate: u64,
+    column: view str -> u64
+) -> red.text.undo.TextPosition {
+    let size = original.end_byte - original.start_byte
+    let limit = std.num.min(size, estimate.saturating_add(2))
+    loop {
+        let prefix = TrackedLine { end_byte: original.start_byte + limit, ..original }
+        let text = original_line(prefix, buffer, edits)
+        let line = red.text.unicode_utils.trim_line_ending(text)
+        let index = column(line)
+        if limit == size || index < last_grapheme(line, false) {
+            let at = original.start_char + red.text.unicode_utils.grapheme_to_char(line, index)
+            return buffer.char_idx_to_position(offset(at, anchors))
+        }
+        limit = std.num.min(size, limit * 2)
+        continue
+    }
+}
+
+// The mapped scalar can lie inside a cluster. Include the rest of that
+// cluster before measuring columns or clamping a normal-mode cursor.
+priv fn mapped_prefix(buffer: red.text.buffer.Buffer, row: u64, character: u64) -> str {
+    let size = buffer.line_char_len_without_ending(row)
+    let limit = std.num.min(size, character.saturating_add(2))
+    loop {
+        let text = buffer.line_prefix_contents(row, limit)
+        if limit == size { return text }
+        let index = red.text.unicode_utils.char_to_grapheme(text, character)
+        if index < red.text.unicode_utils.grapheme_len(text) { return text }
+        limit = std.num.min(size, limit * 2)
+        continue
+    }
+}
+
+// Compare full lines, including endings, only when their byte lengths agree.
+// A boundary edit can move a line intact even when shifted_line rejects it.
+priv fn same_line(
+    original: TrackedLine,
+    row: u64,
+    buffer: red.text.buffer.Buffer,
+    edits: red.text.buffer.Edits
+) -> bool {
+    if !original.exists { return false }
+    let size = original.end_byte - original.start_byte
+    let current = buffer.contents_snapshot()
+    let line = current.line(row)
+    if size != line.len_bytes() { return false }
+    let start = original.start_byte
+    let pending = edits
+    while pending.next() is .Some(edit) {
+        if edit.old_end.byte <= start {
+            start = start - edit.old_end.byte + edit.new_end.byte
+        } else if edit.start.byte < start + size {
+            return line.eq_str(original_line(original, buffer, edits))
+        }
+    }
+    start == current.line_to_byte(row) || line.eq_str(original_line(original, buffer, edits))
 }
