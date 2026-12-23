@@ -1,6 +1,7 @@
 //! Prints what the Rust libraries answer, for the fixtures of the packages that replace them. `record-crates` runs it.
 
 mod jsonc;
+mod lua;
 mod skim;
 mod unicode;
 mod wrap;
@@ -10,6 +11,7 @@ fn main() {
         Some("skim") => skim::record(),
         Some("skim-history") => skim::show_history(),
         Some("skim-speed") => skim::show_speed(),
+        Some("lua") => lua::record(),
         Some("wrap") => wrap::record(),
         Some("jsonc") => jsonc::record(),
         Some("break-classes") => unicode::break_classes(),
