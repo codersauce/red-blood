@@ -25,7 +25,7 @@ LONG_FILE = 500  # lines. The result mentions longer files, so somebody decides 
 # The only code outside this project that workers can read.
 RUST_SOURCES = {"red": Path.home() / "code/red", "vimlet": Path.home() / "code/vimlet"}
 
-# Workers never change these. Fixtures come from running Rust red or Neovim, not from a model.
-LOCKED_ANYWHERE = {"fixtures"}
+# Workers never change these. Fixtures come from running Rust red or Neovim, and vendor holds unchanged C libraries.
+LOCKED_ANYWHERE = {"fixtures", "vendor"}
 LOCKED_AT_TOP = {"tasks", "tools", ".claude", ".git", ".jobs",
                  "PLAN.md", "IMPROVEMENTS.md", "PORTING.md", "RESEARCH.md"}

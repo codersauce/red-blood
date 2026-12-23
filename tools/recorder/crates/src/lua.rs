@@ -326,3 +326,140 @@ fn environment(lua: &Lua) -> Table {
     environment.set("ask", coroutine.get::<Value>("yield").unwrap()).unwrap();
     environment
 }
+
+/// A script, and the modules it can load. A module that starts with `!` can't be read, and the rest is the error.
+fn importing_scripts() -> Vec<(&'static str, &'static str, Vec<(&'static str, &'static str)>)> {
+    vec![
+        ("a module", "local m = require('m'); return m.name, m", vec![("m", "return {name = 'm'}")]),
+        ("a module in a folder", "return require('a.b_2')", vec![("a.b_2", "return 'nested'")]),
+        ("a module loads modules", "return require('a')", vec![("a", "return require('b') .. 'a'"), ("b", "return require('c') .. 'b'"), ("c", "return 'c'")]),
+        ("loaded once", "local a, b = require('m'), require('m'); a.n = 1; return b.n, a == b, count", vec![("m", "count = (count or 0) + 1; return {}")]),
+        ("the same globals", "x = 1; require('m'); return x, y", vec![("m", "y = x + 1; x = 5; return true")]),
+        ("red is there already", "return require('red') == red, #require('red').array()", vec![]),
+        ("a module returns false", "local a = require('m'); return a, require('m'), n", vec![("m", "n = (n or 0) + 1; return false")]),
+        ("a module returns several values", "return require('m')", vec![("m", "return 1, 2, 3")]),
+        ("a module returns nothing", "return require('m')", vec![("m", "local x = 1")]),
+        ("a module returns nil", "return require('m')", vec![("m", "return nil")]),
+        ("a module gets no arguments", "return require('m')", vec![("m", "return select('#', ...)")]),
+        ("missing", "return require('m')", vec![("m", "!missing embedded module git/m.lua")]),
+        ("missing in a module", "return require('a')", vec![("a", "\nreturn require('b')"), ("b", "!missing embedded module git/b.lua")]),
+        ("cycle", "return require('a')", vec![("a", "return require('b')"), ("b", "return require('a')")]),
+        ("a module loads itself", "return require('a')", vec![("a", "return require('a')")]),
+        ("syntax error", "return require('m')", vec![("m", "return 1 +")]),
+        ("error", "return require('m')", vec![("m", "local x\n\nreturn x.y")]),
+        ("error in a function of a module", "local m = require('m')\nm.f()", vec![("m", "local m = {}\nfunction m.f()\n  error('late')\nend\nreturn m")]),
+        ("binary code", "return require('m')", vec![("m", "\x1bLua")]),
+        ("a name that's a number", "return require(5)", vec![("5", "return 'five'")]),
+        ("a name that's a table", "return require({})", vec![]),
+        ("without a name", "return require()", vec![]),
+        ("a name that isn't UTF-8", "return require('\\xff')", vec![]),
+        ("closed", "closing.closed = true; return require('m')", vec![("m", "return 1")]),
+        ("closed, but loaded before", "local a = require('m'); closing.closed = true; return a, require('m')", vec![("m", "return 1")]),
+        ("endless loop in a module", "return require('m')", vec![("m", "while true do end")]),
+        ("the limit counts all modules", "for i = 1, 700000 do end; require('a'); require('b')", vec![("a", "for i = 1, 700000 do end; return 1"), ("b", "for i = 1, 700000 do end; return 1")]),
+        ("too much memory in a module", "return require('m')", vec![("m", "return string.rep('x', 100000000)")]),
+        ("encode a function, as red reports it", "return red.json.encode({a = {1, print or error}})", vec![]),
+        ("encode a cycle, as red reports it", "local t = {}; t[1] = t; return red.json.encode(t)", vec![]),
+    ]
+}
+
+/// `require` in red's src/plugin/lua/source.rs, while a plugin gets loaded. `closing` is what red calls the gate.
+pub fn record_modules() {
+    for (name, script, modules) in importing_scripts() {
+        let (lua, spent) = limited_state();
+        let environment = environment(&lua);
+        let red: Table = environment.get("red").unwrap();
+        let encode = lua.create_function(|lua, value: Value| {
+            decode(lua, value, &mut Vec::new())
+                .map(|value| value.to_string())
+                .map_err(|message| mlua::Error::external(anyhow::anyhow!(message)))
+        });
+        red.get::<Table>("json").unwrap().set("encode", encode.unwrap()).unwrap();
+        let sources = modules.iter().map(|(name, source)| (name.to_string(), source.to_string())).collect();
+        install_require(&lua, &environment, &red, sources);
+        let results = run(&lua, &spent, &environment, script, &[]);
+        let modules = modules.iter().map(|(name, source)| (name.to_string(), json!(source)));
+        println!(
+            r#"{{"name":{},"script":{},"modules":{},"results":{}}}"#,
+            quote(name), quote(script), Json::Object(modules.collect()), list(results),
+        );
+    }
+}
+
+fn install_require(lua: &Lua, environment: &Table, red: &Table, sources: std::collections::BTreeMap<String, String>) {
+    let cache = lua.create_table().unwrap();
+    cache.set("red", red.clone()).unwrap();
+    let gate = lua.create_table().unwrap();
+    let (closed, module_environment) = (gate.clone(), environment.clone());
+    let loading = std::sync::Mutex::new(std::collections::HashSet::new());
+    let require = lua.create_function(move |lua, name: String| {
+        let previous: Value = cache.raw_get(name.as_str())?;
+        if !previous.is_nil() {
+            return Ok(previous);
+        }
+        if closed.get::<bool>("closed")? {
+            return Err(mlua::Error::runtime(format!("require {name:?} at module load time")));
+        }
+        {
+            let mut stack = loading.lock().unwrap();
+            if stack.len() >= 32 || !stack.insert(name.clone()) {
+                return Err(mlua::Error::runtime(format!("cyclic or too deep import of {name:?}")));
+            }
+        }
+        let loaded = (|| {
+            let source = &sources[&name];
+            if let Some(message) = source.strip_prefix('!') {
+                return Err(mlua::Error::external(anyhow::anyhow!(message.to_string())));
+            }
+            let chunk = lua.load(source).set_name(format!("@git/{name}.lua")).set_mode(ChunkMode::Text);
+            let result: Value = chunk.set_environment(module_environment.clone()).eval()?;
+            if result.is_nil() {
+                return Err(mlua::Error::runtime(format!("module {name:?} must return a value")));
+            }
+            cache.raw_set(name.as_str(), result.clone())?;
+            Ok(result)
+        })();
+        loading.lock().unwrap().remove(&name);
+        loaded
+    });
+    environment.set("require", require.unwrap()).unwrap();
+    environment.set("closing", gate).unwrap();
+}
+
+/// How long mlua needs for one turn, and for a value of 2,000 lines as a plugin draws them, each way.
+pub fn show_speed() {
+    let (lua, spent) = limited_state();
+    let environment = environment(&lua);
+    let load = |script: &str| lua.load(script).set_environment(environment.clone()).into_function().unwrap();
+
+    let thread = lua.create_thread(load("while true do ask({name = 'row', line = 1}) end")).unwrap();
+    show_time("a turn with a small record", 100_000, || {
+        spent.store(0, Ordering::Relaxed);
+        let value: Value = thread.resume(1).unwrap();
+        decode(&lua, value, &mut Vec::new()).unwrap();
+    });
+    let lines = "local t = {}; for i = 1, 2000 do t[i] = {text = 'line ' .. i, style = 'comment', column = i} end; return t";
+    spent.store(0, Ordering::Relaxed);
+    let value: Value = load(lines).call(()).unwrap();
+    show_time("2,000 lines from Lua", 200, || {
+        decode(&lua, value.clone(), &mut Vec::new()).unwrap();
+    });
+    let data = decode(&lua, value.clone(), &mut Vec::new()).unwrap();
+    show_time("2,000 lines to Lua", 200, || {
+        lua.to_value(&data).unwrap();
+    });
+    show_time("2,000 lines to JSON", 200, || {
+        spent.store(0, Ordering::Relaxed);
+        load("return red.json.encode(...)").call::<Value>(value.clone()).unwrap();
+    });
+}
+
+/// The best of ten rounds.
+fn show_time(name: &str, times: u32, mut work: impl FnMut()) {
+    let best = (0..10).map(|_| {
+        let began = std::time::Instant::now();
+        (0..times).for_each(|_| work());
+        began.elapsed() / times
+    });
+    println!("{name}: {:?}", best.min().unwrap());
+}

@@ -10,7 +10,7 @@ red runs its plugins with C Lua 5.5 through mlua. Declare our replacement, `pkg/
 
 **What there is**
 
-- `third_party/lua`: the C code, exactly as red builds it (with `LUA_USE_MACOSX` or `LUA_USE_LINUX`, and `-O2`). It stays unchanged. If the package file can't reach it there, say what you need.
+- `pkg/lua/vendor`: the C code, exactly as red builds it (with `LUA_USE_MACOSX` or `LUA_USE_LINUX`, and `-O2`). It stays unchanged. If the package file can't reach it there, say what you need.
 - `probes/luaprobe`: a small test that worked. A script asks for something by yielding, and a Lua error comes back as a result. One round trip took 0.05 to 0.1 µs.
 - `pkg/lua/fixtures`: 110 scripts, recorded with mlua under red's limits. The README explains the format.
 - red's own host: `rust/red/src/plugin/lua/` (`mod.rs`, `value.rs`, `command.rs`, `source.rs`, `sdk.lua`). It gets ported much later, on top of this package.

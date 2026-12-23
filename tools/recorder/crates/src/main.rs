@@ -13,6 +13,8 @@ fn main() {
         Some("skim-history") => skim::show_history(),
         Some("skim-speed") => skim::show_speed(),
         Some("lua-slow-pattern") => lua::show_slow_pattern(),
+        Some("lua-speed") => lua::show_speed(),
+        Some("lua-modules") => lua::record_modules(),
         Some("syntax-trees") => syntax::record_trees(),
         Some("syntax-queries") => syntax::record_queries(),
         Some("lua") => lua::record(),
