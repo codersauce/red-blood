@@ -1,0 +1,176 @@
+// Replay src/matchit.rs at every cursor recorded by tools/recorder/red_parts/syntax.rs.
+namespace red.syntax.matchit
+
+@derive(std.Json)
+priv struct RecordedConfig {
+    priv enabled: bool
+    priv pairs: Vec<Vec<str>>
+    priv languages: Map<str, red.config.MatchitLanguageConfig>
+}
+
+// Keep position coverage separate from the number of returned motions.
+// Each non-null motion adds a target, end, kind and range comparison.
+@derive(Copy, Default)
+priv struct PairCounts {
+    priv positions: u64
+    priv motions: u64
+}
+
+test "matching motions and brackets agree with every Rust recording" {
+    provide { std.sys.Host } {
+        let compared = check_pairs("pairs", 36, true)?
+        assert compared.positions == 2208
+        assert compared.motions == 5617
+    }
+}
+
+test "matching motions and brackets agree with every randomized Rust recording" {
+    provide { std.sys.Host } {
+        let compared = check_pairs("random_pairs", 200, false)?
+        assert compared.positions == 8804
+        assert compared.motions == 13_409
+    }
+}
+
+priv fn check_pairs(
+    name: str,
+    count: u64,
+    configured: bool
+) -> PairCounts needs { std.sys.Fs, std.r#test.Asserts } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, NotFound
+} {
+    let lines = red.syntax.recordings.lines(name, count)?
+    let ids = red.text.buffer.BufferIds.new()
+    let compared = PairCounts.default()
+    for i in 0..lines.len() {
+        let row = std.json.Value.parse(lines[i])?
+        let config = if configured {
+            recorded_config(row.get_view("config").get()?)?
+        } else {
+            red.config.MatchitConfig.default()
+        }
+        let label = "$name line ${i + 1}"
+        check_pair_text(label, ids, row, config, mut compared)?
+    }
+    compared
+}
+
+priv fn recorded_config(value: view std.json.Value) -> red.config.MatchitConfig fails { std.json.Bad } {
+    let saved = std.json.decode<RecordedConfig>(value.encode())?
+    let config = red.config.MatchitConfig { enabled: saved.enabled, pairs: [] }
+    for pair in saved.pairs {
+        assert pair.len() == 2
+        config.pairs.push([pair[0].clone(), pair[1].clone()])
+    }
+    saved.languages.for_each { id, language => config.languages.insert(id.clone(), language.clone()) }
+    config
+}
+
+priv fn check_pair_text(
+    label: str,
+    ids: red.text.buffer.BufferIds,
+    row: std.json.Value,
+    config: red.config.MatchitConfig,
+    mut compared: PairCounts
+) needs { std.sys.Fs, std.r#test.Asserts } fails { NotFound } {
+    let contents = red.syntax.recordings.text(row, "text")?
+    let id = red.syntax.recordings.text(row, "language")?
+    let language: Option<view str> = if id.is_empty() { .None } else { .Some(id) }
+    // An empty unnamed buffer gains a newline. Motion calls still see the original text.
+    let doc = rope.Rope.from_str(contents)
+    let text = doc.slice(0, doc.len_chars())
+    let buffer = red.text.buffer.Buffer.new(ids, move .None, contents.to_owned())
+    let cache: Option<BracketMatchCache> = .None
+    let answers = row.get_view("answers").get()?
+    for i in 0..answers.len() {
+        let answer = answers.at_view(i).get()?
+        let at = answer.at_view(0).get()?
+        let line = at.at_view(0).get()?.as_u64().get()?
+        let column = at.at_view(1).get()?.as_u64().get()?
+        let cursor = red.text.undo.TextPosition.new(line, column)
+        let path = "$label position [$line,$column]"
+        red.syntax.recordings.assert_answer("$path coordinates", at.len(), 2)
+        red.syntax.recordings.assert_answer("$path fields", answer.len(), 6)
+        compared.motions += check_motions(path, answer, text, cursor, language, config)?
+        let around = select_around(text, cursor, language, config)
+        let delimiter = BracketMatchCache.is_configured_delimiter(buffer, cursor, config)
+        let partner = BracketMatchCache.matching_position(mut cache, buffer, cursor, config, language)
+        check_span("$path select_around", answer.at_view(3).get()?, around)
+        let configured = answer.at_view(4).get()?.as_bool().get()?
+        red.syntax.recordings.assert_answer("$path is_configured_delimiter", delimiter, configured)
+        check_position("$path matching_position", answer.at_view(5).get()?, partner)
+        compared.positions += 1
+    }
+}
+
+priv fn check_motions(
+    label: str,
+    answer: std.json.Value,
+    text: rope.Slice,
+    cursor: red.text.undo.TextPosition,
+    language: Option<view str>,
+    config: red.config.MatchitConfig
+) -> u64 needs { std.r#test.Asserts } fails { NotFound } {
+    let compared: u64 = 0
+    let motions = answer.at_view(1).get()?
+    let groups = answer.at_view(2).get()?
+    let directions = [MatchDirection.Forward, MatchDirection.Backward]
+    red.syntax.recordings.assert_answer("$label find_motion directions", motions.len(), directions.len())
+    red.syntax.recordings.assert_answer("$label find_unmatched_group directions", groups.len(), directions.len())
+    for i in 0..directions.len() {
+        let direction = directions[i]
+        let motion = find_motion(text, cursor, language, config, direction)
+        let path = "$label find_motion $direction"
+        check_motion(path, motions.at_view(i).get()?, cursor, motion)?
+        if motion.is_some() { compared += 1 }
+    }
+    for i in 0..directions.len() {
+        let direction = directions[i]
+        let group = find_unmatched_group(text, cursor, language, config, direction)
+        let path = "$label find_unmatched_group $direction"
+        check_motion(path, groups.at_view(i).get()?, cursor, group)?
+        if group.is_some() { compared += 1 }
+    }
+    compared
+}
+
+priv fn check_motion(
+    label: str,
+    expected: view std.json.Value,
+    cursor: red.text.undo.TextPosition,
+    actual: Option<MatchMotion>
+) needs { std.r#test.Asserts } fails { NotFound } {
+    red.syntax.recordings.assert_answer("$label present", actual.is_some(), !expected.is_null())
+    if actual is .Some(motion) {
+        red.syntax.recordings.assert_answer("$label fields", expected.len(), 4)
+        check_position("$label target", expected.at_view(0).get()?, .Some(motion.target))
+        check_position("$label target_end", expected.at_view(1).get()?, .Some(motion.target_end))
+        let kind = match motion.kind { .Charwise => "Charwise", .Linewise => "Linewise" }
+        red.syntax.recordings.assert_answer("$label kind", kind, expected.at_view(2).get()?.as_str().get()?)
+        check_span("$label range_from", expected.at_view(3).get()?, .Some(motion.range_from(cursor)))
+    }
+}
+
+priv fn check_position(
+    label: str,
+    expected: view std.json.Value,
+    actual: Option<red.text.undo.TextPosition>
+) needs { std.r#test.Asserts } {
+    let found = if actual is .Some(p) { "[${p.line},${p.character}]" } else { "null" }
+    red.syntax.recordings.assert_answer(label, found, expected.encode())
+}
+
+priv fn check_span(
+    label: str,
+    expected: view std.json.Value,
+    actual: Option<red.text.undo.TextRange>
+) needs { std.r#test.Asserts } {
+    let found = if actual is .Some(span) {
+        let start = span.start
+        let end = span.end
+        "[[${start.line},${start.character}],[${end.line},${end.character}]]"
+    } else {
+        "null"
+    }
+    red.syntax.recordings.assert_answer(label, found, expected.encode())
+}
