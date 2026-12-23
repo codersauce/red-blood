@@ -11,7 +11,7 @@ red talks to the terminal through crossterm 0.27, in a modified copy: `rust/red/
 **Parts**
 
 - **Events:** all of crossterm's event types that Unix can produce, in `src/event.rs`, including the ones that red adds, such as `TerminalAppearance`. Modifiers and key states are sets of flags. red also sends events between two of its processes as JSON. That comes much later, but the types must allow it.
-- **Key parser:** `src/event/sys/unix/parse.rs`. A function from bytes to an event, "more bytes needed" or "not an event". The replies that crossterm keeps to itself (cursor position, keyboard flags, device attributes) are results too.
+- **Key parser:** `src/event/sys/unix/parse.rs`. A function from bytes to an event, "more bytes needed" or "not an event". red only reads keys in raw mode, so a line feed is always Ctrl+J. Numbers need care: for a mouse report at position 0, the Rust wraps around to 65535, but in Blood an overflow ends the program. No input may ever do that. The replies that crossterm keeps to itself (cursor position, keyboard flags, device attributes) are results too.
 - **Input buffer:** `Parser` in `src/event/source/unix.rs`, with its two waiting times and the rules for a lone Escape. Whoever calls it passes the current time, so that tests don't have to wait. One private function per rule.
 - **Reading:** `src/event/source/unix/mio.rs` and `src/event/read.rs`. Wait for input, a changed window size or a wake-up from another thread, with a timeout. In red, `poll` and `read` are global. Ours can be a value that the editor owns.
 - **Terminal state:** raw mode, window size, and whether the keyboard supports Kitty's protocol, with crossterm's limits on waiting for the answer.
