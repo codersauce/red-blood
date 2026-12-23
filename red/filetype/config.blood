@@ -71,11 +71,11 @@ pub service Callback {
 /// Reject callback rules when the host has no compiler.
 pub layer Callback.Disabled: Callback {
     fn compile(source: str) fails { Error } {
-        todo.port("lib.rs:164 Detector::new")
+        fail Error { message: "no filetype callback compiler registered" }
     }
 
     fn call(source: str, input: CallbackInput) -> Option<str> {
-        todo.port("config.rs:232 callback")
+        .None
     }
 }
 
@@ -102,49 +102,231 @@ priv struct Compiled {
     priv ignore: Option<regex.Pike> = .None
 }
 
+// IDs from settings, modelines and callbacks all use the same restricted alphabet.
+priv const ID_BYTES: u64 = 128
+priv const MAX_MODELINES: u64 = 100
+// Bounds on the text and groups exposed to a user rule.
+priv const PREFIX_BYTES: u64 = 16 * 1024
+priv const PREFIX_LINES: u64 = 100
+priv const CALLBACK_GROUPS: u64 = 16
+
 priv fn valid_id(value: str) -> bool {
-    todo.port("config.rs:99 valid_id")
+    if value.is_empty() || value.len() > ID_BYTES { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '.' | '_' | '-' | '+') { return false }
+    }
+    true
 }
 
 priv fn compile_options(options: Options) -> Compiled needs { Callback } fails { Error } {
-    let ordered: Vec<u64> = todo.port("config.rs:108 Compiled::new")
-    for index in ordered {
-        if options.rules[index].callback is .Some(source) { Callback.compile(source)? }
+    if options.modelines > MAX_MODELINES {
+        fail Error { message: "filetypes.modelines must be between 0 and 100" }
     }
-    todo.port("config.rs:139 Compiled::new")
+    let ordered: Vec<u64> = []
+    for i in 0..options.rules.len() { ordered.push(i) }
+    ordered.sort_by { a, b =>
+        let order = options.rules[b].priority.cmp(options.rules[a].priority)
+        if order == .Equal { a.cmp(b) } else { order }
+    }
+
+    let rules: Vec<CompiledRule> = []
+    for i in ordered { rules.push(compile_rule(options.rules[i])?) }
+    let config = Compiled { modelines: options.modelines, preferences: options.preferences.clone(), rules }
+    if preference_name(config, "ft_ignore_pat") is .Some(expr) {
+        config.ignore = .Some(compile_expression(expr)?)
+    }
+    config
+}
+
+priv fn compile_expression(expression: str) -> regex.Pike fails { Error } {
+    regex.pike_unicode(expression) catch {
+        regex.Refused { from, why, .. } => {
+            fail Error { message: "invalid regex $expression at byte $from: $why" }
+        },
+    }
+}
+
+priv fn compile_rule(rule: Rule) -> CompiledRule needs { Callback } fails { Error } {
+    if !valid_id(rule.filetype) {
+        fail Error { message: "invalid filetype ${std.json.encode(rule.filetype)}" }
+    }
+    let pattern = compile_expression("\\A(?:${rule.pattern})\\z")?
+    let contents: Option<regex.Pike> = if rule.contents is .Some(expr) {
+        .Some(compile_expression(expr)?)
+    } else { .None }
+    if rule.callback is .Some(source) { Callback.compile(source)? }
+    let stage: Stage = if rule.fallback_only { .Fallback }
+        else if rule.priority < 0 { .Late } else { .Early }
+    CompiledRule {
+        pattern,
+        path: rule.pattern.contains("/"),
+        contents,
+        callback: rule.callback.clone(),
+        filetype: rule.filetype.clone(),
+        stage,
+    }
 }
 
 priv fn flag(config: Compiled, key: str) -> bool {
-    todo.port("config.rs:149 flag")
+    let .Some(pref) = config.preferences.get_view(key) else { return false }
+    match pref {
+        .Flag(value) => value,
+        .Number(value) => value != 0,
+        .Name(value) => !value.is_empty(),
+    }
 }
 
 priv fn preference_name(config: Compiled, key: str) -> Option<view str> from { config } {
-    todo.port("config.rs:158 name")
+    let .Some(pref) = config.preferences.get_view(key) else { return .None }
+    name_value(pref)
+}
+
+priv fn name_value(pref: Preference) -> Option<view str> from { pref } {
+    match pref {
+        .Name(value) => .Some(value),
+        .Flag(_) | .Number(_) => .None,
+    }
 }
 
 priv fn depth(config: Compiled) -> u64 {
-    todo.port("config.rs:165 depth")
+    if config.preferences.get_view("haredoc_search_depth") is .Some(pref) && pref is .Number(n) {
+        return std.num.clamp(n, 0, HARE_DEPTH.to_i64()).to_u64()
+    }
+    1
+}
+
+priv fn user_matches(pattern: regex.Pike, value: str) -> bool {
+    let scratch = pattern.work()
+    regex.find_first_bytes(pattern, mut scratch, value, 0).is_some()
 }
 
 priv fn ignore_custom(config: Compiled, path: str) -> bool {
-    todo.port("config.rs:172 ignore_custom")
+    config.ignore is .Some(pattern) && user_matches(pattern, path)
 }
 
 priv fn ignored(ctx: Context, mut work: Work) -> bool {
-    todo.port("config.rs:176 ignored")
+    if ctx.detector.config.ignore.is_some() {
+        return ignore_custom(ctx.detector.config, ctx.path.absolute)
+    }
+    is_match(mut work, r"\.(?:Z|gz|bz2|zip|tgz)$", ctx.path.absolute)
 }
 
 priv fn rule(ctx: Context, mut work: Work, stage: Stage) -> Option<Detection> needs { Callback } {
-    let matched: view CompiledRule = todo.port("config.rs:183 rule")
-    if matched.callback is .Some(source) {
-        let input: CallbackInput = todo.port("config.rs:226 CallbackInput")
+    let sample: Option<str> = .None
+    for entry in ctx.detector.config.rules {
+        if entry.stage != stage { continue }
+        let scratch = entry.pattern.work()
+        let .Some(name) = rule_name(entry, mut scratch, ctx.path) else { continue }
+        if entry.contents is .Some(pattern) {
+            if ctx.doc.input == .Name { continue }
+            let text = rule_prefix(ctx.doc, mut work.pending, mut sample)
+            if !user_matches(pattern, text) { continue }
+        }
+        let .Some(source) = entry.callback else {
+            return .Some(Detection.new(entry.filetype, .Configured))
+        }
+        if ctx.doc.input == .Foreground { work.pending = true }
+        if !(ctx.doc.input is .Local | .Background) { continue }
+        let .Some(groups) = regex.captures_bytes(entry.pattern, mut scratch, name, 0) else {
+            continue
+        }
+        let captured = callback_captures(groups, name)
+        let input = CallbackInput {
+            path: ctx.path.absolute,
+            prefix: rule_prefix(ctx.doc, mut work.pending, mut sample),
+            filetype: entry.filetype,
+            captures: captured.view_of(),
+        }
         if Callback.call(source, input) is .Some(id) && valid_id(id) {
             return .Some(Detection.new(id, .Configured))
         }
     }
-    todo.port("config.rs:236 rule")
+    .None
+}
+
+priv fn rule_name(
+    rule: CompiledRule,
+    mut scratch: regex.PikeWork,
+    path: FileName
+) -> Option<view str> from { path } {
+    let key = if rule.path { path.name } else { path.tail }
+    if regex.find_first_bytes(rule.pattern, mut scratch, key, 0).is_some() { return .Some(key) }
+    if rule.path && path.name != path.absolute
+        && regex.find_first_bytes(rule.pattern, mut scratch, path.absolute, 0).is_some() {
+        return .Some(path.absolute)
+    }
+    .None
+}
+
+priv fn callback_captures(groups: regex.Captures, name: view str) -> Vec<view str> from { name } {
+    let captured: Vec<view str> = []
+    for i in 1..std.num.min(groups.len(), CALLBACK_GROUPS + 1) {
+        let part: view str = if groups.get(i) is .Some(span) { name[span.lo..span.hi] } else { "" }
+        captured.push(part)
+    }
+    captured
+}
+
+// A stage reads the prefix at most once, and only after a name match.
+priv fn rule_prefix(
+    doc: Document,
+    mut pending: bool,
+    mut sample: Option<str>
+) -> view str from { sample } {
+    if sample.is_none() { sample = .Some(prefix(doc, mut pending)) }
+    let .Some(text) = sample else {
+        assert false
+        return ""
+    }
+    text
 }
 
 priv fn prefix(doc: Document, mut pending: bool) -> str {
-    todo.port("config.rs:241 prefix")
+    let text = ""
+    let cursor = lines(doc, PREFIX_LINES)
+    for i in 0..cursor.limit {
+        let .Some(item) = next_line(mut cursor, mut pending) else { break }
+        if i > 0 { text.push("\n") }
+        let value = item.as_str()
+        let end = value.floor_char_boundary(PREFIX_BYTES - text.len())
+        text.push(value[..end])
+        if text.len() == PREFIX_BYTES || end != value.len() { break }
+    }
+    text
+}
+
+test "rule compilation keeps priority ties and rejects invalid settings" {
+    let env = Environment { cwd: "/example" }
+    let options = Options {
+        rules: [
+            Rule { pattern: "a", filetype: "low", priority: std.i32.MIN },
+            Rule { pattern: "a", filetype: "weak", priority: std.i32.MAX, fallback_only: true },
+            Rule { pattern: "a", filetype: "first", priority: std.i32.MAX },
+            Rule { pattern: "a", filetype: "second", priority: std.i32.MAX },
+        ]
+    }
+    let detector = Detector.new(options, env.clone())?
+    let work = Work.new()
+    assert detector.detect(mut work, .Some("a"), "") == Detection.new("first", .Configured)
+    options.modelines = 101
+    assert (try Detector.new(options, env.clone())).is_err()
+    options.modelines = 0
+    options.rules[0].filetype = "a/b"
+    assert (try Detector.new(options, env.clone())).is_err()
+    options.rules[0].filetype = "low"
+    options.rules[0].contents = .Some("[")
+    assert (try Detector.new(options, env.clone())).is_err()
+    options.rules[0].contents = .None
+    options.rules[0].callback = .Some("yes")
+    assert (try Detector.new(options, move env)).is_err()
+}
+
+test "rule prefix counts separators and ends before a split scalar" {
+    let head = "a".repeat(16382)
+    let text = "$head\r\né"
+    let doc = document(.String(text), .Complete)
+    let pending = false
+    assert prefix(doc, mut pending) == "$head\n"
+    assert !pending
 }
