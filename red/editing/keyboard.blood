@@ -33,7 +33,8 @@ priv struct DiagnosticTerminal {
 /// Recognizes the macOS and Windows word-backspace shortcuts on either platform.
 /// Terminal protocols and remote sessions can report either modifier.
 pub fn is_word_backspace(key: tty.KeyEvent) -> bool {
-    todo.port("src/keyboard.rs:41 is_word_backspace")
+    key.code == .Backspace
+        && key.modifiers.intersects(tty.KeyModifiers.ALT.union(tty.KeyModifiers.CONTROL))
 }
 
 /// Negotiate before starting the event loop; capability queries share its reader.
@@ -43,8 +44,21 @@ pub fn KeyboardProtocol.start(
     mut reader: tty.Reader,
     preference: KeyboardPreference
 ) -> KeyboardProtocol needs { tty.InputServices, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    todo.port<()>("src/keyboard.rs:50 start")
-    KeyboardProtocol.start(mut reader, preference)?
+    let protocol = select_protocol(mut reader, preference)
+    errdefer { let _ = try write_stop(protocol) }
+    let reset: tty.KeyboardReset = match protocol {
+        .Kitty => {
+            std.sys.Stdio.write_out("\x1b[>1u")?
+            .Kitty
+        },
+        .XtermRequested => {
+            std.sys.Stdio.write_out("\x1b[>4;2m")?
+            .Xterm
+        },
+        .Legacy | .NativeWindows => .None,
+    }
+    reader.set_keyboard_reset(reset)?
+    protocol
 }
 
 /// Restore only the mode this owner enabled. Repeated cleanup is harmless.
@@ -53,12 +67,20 @@ pub fn KeyboardProtocol.stop(
     mut protocol: KeyboardProtocol,
     mut reader: tty.Reader
 ) needs { std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
-    todo.port<()>("src/keyboard.rs:83 stop")
-    KeyboardProtocol.stop(mut protocol, mut reader)?
+    if protocol is .Legacy { return }
+    reader.set_keyboard_reset(.None)?
+    let active = protocol
+    protocol = .Legacy
+    write_stop(active)?
 }
 
 pub fn KeyboardProtocol.description(protocol: KeyboardProtocol) -> str {
-    todo.port("src/keyboard.rs:94 description")
+    match protocol {
+        .Legacy => "legacy",
+        .NativeWindows => "native Windows console",
+        .Kitty => "Kitty disambiguation",
+        .XtermRequested => "xterm modifyOtherKeys requested (support unconfirmed)",
+    }
 }
 
 /// Inspect decoded keys in an isolated, explicitly invoked diagnostic session.
@@ -66,15 +88,138 @@ pub fn KeyboardProtocol.description(protocol: KeyboardProtocol) -> str {
 pub fn inspect_keys(
     preference: KeyboardPreference,
     count: Option<u64>
-) needs { tty.InputServices, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
-    todo.port<()>("src/keyboard.rs:159 inspect_keys")
-    inspect_keys(preference, count)?
+) needs { tty.InputServices, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        fail std.sys.io(.Invalid, "key inspection requires a terminal")
+    }
+    let reader = tty.Reader.open()?
+    defer { let _ = try tty.Reader.close(move reader) }
+    reader.register_cleanup()?
+    let guard = DiagnosticTerminal {
+        protocol: .Legacy, restore_raw_mode: !reader.is_raw_mode_enabled()
+    }
+    defer {
+        let stopped = try guard.protocol.stop(mut reader)
+        let restored = try {
+            if guard.restore_raw_mode { reader.disable_raw_mode()? }
+        }
+        if stopped.is_ok() && restored.is_ok() { let _ = try reader.clear_cleanup() }
+    }
+    reader.enable_raw_mode()?
+    guard.protocol = KeyboardProtocol.start(mut reader, preference)?
+    read_diagnostic_keys(mut reader, guard.protocol, count)?
 }
 
 pub fn modal_key(key: tty.KeyEvent) -> Option<vimlet.Key> {
-    todo.port("src/keyboard.rs:216 modal_key")
+    .Some(match key.code {
+        .Char(c) if key.modifiers.contains(tty.KeyModifiers.CONTROL) => {
+            if c >= 128 { return .Some(.Ctrl(c)) }
+            .Ctrl(std.text.Char(std.text.ascii_lower(c.to_u8()).to_u32()))
+        },
+        .Char(_) if key.modifiers.contains(tty.KeyModifiers.ALT) => return .None,
+        .Char('\n') | .Enter => .Enter,
+        .Char(c) => .Char(c),
+        .Esc => .Escape,
+        .Backspace => .Backspace,
+        .Delete => .Delete,
+        .Left => .Left,
+        .Right => .Right,
+        .Up => .Up,
+        .Down => .Down,
+        .Home => .Home,
+        .End => .End,
+        .Tab => .Tab,
+        _ => return .None,
+    })
 }
 
 pub fn prompt_key(event: tty.Event) -> Option<vimlet.Key> {
-    todo.port("src/keyboard.rs:239 prompt_key")
+    match event {
+        .Paste(text) => .Some(.Text(red.text.unicode_utils.first_prompt_line(text))),
+        .Key(key) if key.kind != .Release => {
+            if key.code is .BackTab { .Some(.Named("BackTab")) } else { modal_key(key) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn select_protocol(
+    mut reader: tty.Reader,
+    preference: KeyboardPreference
+) -> KeyboardProtocol needs { tty.InputServices, std.sys.Env } {
+    if std.os.target() is .Windows { return .NativeWindows }
+    match preference {
+        .Legacy => .Legacy,
+        .Kitty => .Kitty,
+        .Xterm => .XtermRequested,
+        .Auto => {
+            let term = std.sys.Env.var("TERM") ?? ""
+            if term.is_empty() || term == "dumb" { return .Legacy }
+            if reader.supports_keyboard_enhancement() ?? false { return .Kitty }
+            if xterm_candidate(term) { .XtermRequested } else { .Legacy }
+        },
+    }
+}
+
+priv fn write_stop(protocol: KeyboardProtocol) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match protocol {
+        .Kitty => std.sys.Stdio.write_out("\x1b[<1u")?,
+        // An omitted value restores the configured initial value.
+        .XtermRequested => std.sys.Stdio.write_out("\x1b[>4m")?,
+        .Legacy | .NativeWindows => (),
+    }
+}
+
+priv fn xterm_candidate(term: str) -> bool {
+    for prefix in ["xterm", "screen", "tmux", "rxvt"] {
+        if term == prefix || term.starts_with("$prefix-") { return true }
+    }
+    false
+}
+
+priv fn read_diagnostic_keys(
+    mut reader: tty.Reader,
+    protocol: KeyboardProtocol,
+    count: Option<u64>
+) needs { tty.InputServices, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Keyboard protocol: ${protocol.description()}\r\n")?
+    std.sys.Stdio.write_out("Press Enter, Backspace, or their modified shortcuts; Esc/Ctrl+C exits. Text is not recorded.\r\n")?
+    let seen: u64 = 0
+    while seen < (count ?? std.u64.MAX) {
+        let .Key(key) = reader.read()? else { continue }
+        std.sys.Stdio.write_out("${describe_key(key)}\r\n")?
+        seen += 1
+        if key.kind == .Release { continue }
+        if key.code is .Esc { break }
+        if key.code is .Char('c' | 'C') && key.modifiers.contains(tty.KeyModifiers.CONTROL) { break }
+    }
+}
+
+priv fn describe_key(key: tty.KeyEvent) -> str {
+    let code = match key.code {
+        .Enter => "Enter",
+        .Backspace => "Backspace",
+        .Char('\r') => "CR",
+        .Char('\n') => "LF",
+        .Char('j' | 'J') if key.modifiers.contains(tty.KeyModifiers.CONTROL) => "Ctrl+J",
+        .Esc => "Escape",
+        _ => "other key (hidden)",
+    }
+    let modifiers = describe_modifiers(key.modifiers)
+    let kind = match key.kind { .Press => "Press", .Repeat => "Repeat", .Release => "Release" }
+    "code=$code modifiers=KeyModifiers($modifiers) kind=$kind"
+}
+
+// Match the bitflags Debug order used by crossterm.
+priv fn describe_modifiers(keys: tty.KeyModifiers) -> str {
+    if keys.is_empty() { return "0x0" }
+    let flags = [
+        (tty.KeyModifiers.SHIFT, "SHIFT"),
+        (tty.KeyModifiers.CONTROL, "CONTROL"),
+        (tty.KeyModifiers.ALT, "ALT"),
+        (tty.KeyModifiers.SUPER, "SUPER"),
+        (tty.KeyModifiers.HYPER, "HYPER"),
+        (tty.KeyModifiers.META, "META"),
+    ]
+    std.text.join([flag.1.clone() for flag in flags if keys.contains(flag.0)], " | ")
 }
