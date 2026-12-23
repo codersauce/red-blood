@@ -1,4 +1,4 @@
-// Durable single-file publication from improvement 4. Callers own their path
+// Durable single-file publication from src/file_io.rs (improvement 4). Callers own their path
 // checks, conflict detection, generation rotation and rollback journals.
 namespace red.system.save
 
@@ -104,6 +104,233 @@ pub fn write_observed(
     before_publish: std.os.Fd -> Result<(), Error>,
     checkpoint: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("improvement 4 write_observed")
-    write(path, contents, options)?
+    if options.max_bytes is .Some(limit) && contents.len() > limit {
+        fail Error { path: path.clone(), step: .Validate, cause: .TooLarge { size: contents.len(), limit } }
+    }
+    let leaf = destination_leaf(path, parent.is_some())?
+    with_parent(parent, path, { dir =>
+        publish_in(dir, path, leaf, contents, options, { fd => before_publish(fd) }, { step => checkpoint(step) })?
+    })?
+}
+
+priv fn with_parent(
+    parent: Option<view std.os.Fd>,
+    path: std.path.OsPath,
+    publish: std.os.Fd -> () fails E
+) needs { std.sys.Fs } fails { Error, E } {
+    if parent is .Some(dir) {
+        publish(dir)?
+    } else {
+        let dir = open_parent(path)?
+        defer std.sys.Fs.close_quiet(move dir)
+        publish(dir)?
+    }
+}
+
+priv fn destination_leaf(
+    path: std.path.OsPath,
+    pinned: bool
+) -> [u8] from { path } fails { Error } {
+    if path.has_nul() || path.ends_with_bytes(b"/") {
+        fail errno_error(path, .Validate, std.os.EINVAL)
+    }
+    let leaf = if pinned { path.view_of() } else { path.file_name() ?? path.view_of() }
+    std.os.validate_single_leaf_bytes_in(false, leaf) catch {
+        std.os.Errno { code } => fail errno_error(path, .Validate, code)
+    }
+    leaf
+}
+
+priv fn parent_path(path: std.path.OsPath) -> std.path.OsPath {
+    if path.parent() is .Some(bytes) && bytes.len() > 0 { return std.path.OsPath.from_bytes(bytes) }
+    std.path.OsPath.from_str(".")
+}
+
+priv fn open_parent(
+    path: std.path.OsPath
+) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.open_os(parent_path(path), .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, .OpenDirectory, kind)
+    }
+}
+
+priv fn require_directory(
+    dir: std.os.Fd,
+    path: std.path.OsPath
+) needs { std.sys.Fs } fails { Error } {
+    if std.sys.Fs.native_fd(dir).is_none() || !std.sys.Fs.allow_native_child_mutations(dir) {
+        fail io_error(path, .OpenDirectory, .Denied)
+    }
+    let metadata = std.sys.Fs.stat_fd(dir) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, .OpenDirectory, kind)
+    }
+    if metadata.kind != .Dir { fail io_error(path, .OpenDirectory, .NotDir) }
+}
+
+priv fn publish_in(
+    parent: std.os.Fd,
+    path: std.path.OsPath,
+    leaf: [u8],
+    contents: [u8],
+    options: Options,
+    before_publish: std.os.Fd -> Result<(), Error>,
+    checkpoint: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    require_directory(parent, path)?
+    checkpoint(.OpenDirectory)
+    let dir = std.os.DirFd.from_raw(parent.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+
+    let (file, name) = create_temporary(parent, path, leaf, options.permissions)?
+    let identity = {
+        errdefer std.sys.Fs.close_quiet(move file)
+        let metadata = temporary_metadata(file, path, .CreateTemporary)?
+        let .Some(id) = metadata.file_id() else { fail errno_error(path, .CreateTemporary, std.os.EIO) }
+        id
+    }
+    let published = false
+    defer {
+        if !published && same_temporary(dir, name, identity) {
+            let _ = try dir.unlink_at_bytes(name, 0)
+        }
+    }
+    checkpoint(.CreateTemporary)
+    let staged = stage(move file, path, contents, options.permissions, checkpoint)?
+
+    if before_publish(parent) is .Err(error) {
+        fail Error { path: path.clone(), step: .BeforePublish, cause: error.cause.clone() }
+    }
+    checkpoint(.BeforePublish)
+    let current = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => fail errno_error(path, .Rename, code)
+    }
+    if std.sys.stat_meta(current) != staged { fail errno_error(path, .Rename, std.os.EIO) }
+    publish_name(dir, name, leaf, options.replace) catch {
+        std.os.Errno { code } => fail errno_error(path, .Rename, code)
+    }
+    published = true
+    checkpoint(.Rename)
+    sync_all(parent, path, .SyncDirectory)?
+    checkpoint(.SyncDirectory)
+}
+
+// Bound retries on a filesystem full of stale names. Never reclaim a collision.
+priv const TEMPORARY_ATTEMPTS: u64 = 128
+
+priv fn create_temporary(
+    dir: std.os.Fd,
+    path: std.path.OsPath,
+    leaf: [u8],
+    permissions: Permissions
+) -> (std.os.Fd, str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let mode: u32 = match permissions { .Create(bits) => bits, .Exact(_) => 0o600 }
+    let (pid, seed) = std.sys.Fs.temp_seed(".red-save-")
+    // Even on a case-insensitive volume, staging must never create the live entry.
+    let prefix = if leaf[0] == '.' { "_red-save-" } else { ".red-save-" }
+    for attempt in 0..TEMPORARY_ATTEMPTS {
+        let name = "$prefix$pid-${seed.wrapping_add(attempt)}"
+        match move (try red.system.file_io.open_at(.Some(dir), name, .CreateNew(mode))) {
+            .Ok(file) => return (move file, move name),
+            .Err(error) => if error.code != std.os.EEXIST {
+                fail errno_error(path, .CreateTemporary, error.code)
+            },
+        }
+    }
+    fail errno_error(path, .CreateTemporary, std.os.EEXIST)
+}
+
+priv fn temporary_metadata(
+    file: std.os.Fd,
+    path: std.path.OsPath,
+    step: Step
+) -> std.sys.Stat needs { std.os.Libc } fails { Error } {
+    let metadata = file.fstat() catch {
+        std.os.Errno { code } => fail errno_error(path, step, code)
+    }
+    std.sys.stat_meta(metadata)
+}
+
+priv fn same_temporary(
+    dir: std.os.DirFd,
+    name: str,
+    identity: std.sys.FileId
+) -> bool needs { std.os.Libc } {
+    let result = try dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)
+    result is .Ok(metadata) && std.sys.stat_meta(metadata).file_id() == .Some(identity)
+}
+
+priv fn stage(
+    move file: std.os.Fd,
+    path: std.path.OsPath,
+    contents: [u8],
+    permissions: Permissions,
+    checkpoint: Step -> ()
+) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let metadata = {
+        errdefer std.sys.Fs.close_quiet(move file)
+        let offset: u64 = 0
+        while offset < contents.len() {
+            let count = file.pwrite(contents[offset..], offset) catch {
+                std.os.Errno { code } => fail errno_error(path, .Write, code)
+            }
+            if count == 0 { fail errno_error(path, .Write, std.os.EIO) }
+            offset += count
+            checkpoint(.Write)
+        }
+        if contents.len() == 0 { checkpoint(.Write) }
+        if permissions is .Exact(mode) {
+            std.sys.set_file_mode(file, mode) catch {
+                std.sys.IoError { kind, .. } => fail io_error(path, .SetPermissions, kind)
+            }
+        }
+        checkpoint(.SetPermissions)
+        sync_all(file, path, .SyncFile)?
+        let synced = temporary_metadata(file, path, .SyncFile)?
+        if synced.len != contents.len() { fail errno_error(path, .SyncFile, std.os.EIO) }
+        checkpoint(.SyncFile)
+        synced
+    }
+    std.sys.Fs.close(move file) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, .CloseFile, kind)
+    }
+    checkpoint(.CloseFile)
+    metadata
+}
+
+// Match Rust's sync_all. Blood's Stable mode permits a weaker fsync fallback
+// on Apple filesystems that refuse F_FULLFSYNC.
+priv fn sync_all(
+    file: std.os.Fd,
+    path: std.path.OsPath,
+    step: Step
+) needs { std.os.Libc } fails { Error } {
+    let raw = file.borrow().raw_fd()
+    loop {
+        let result = if std.os.target() is .MacOs {
+            try std.os.Libc.fcntl(raw, std.os.F_FULLFSYNC, 0)
+        } else {
+            try std.os.Libc.fsync(raw)
+        }
+        let .Err(error) = result else { return }
+        if error.code != std.os.EINTR { fail errno_error(path, step, error.code) }
+        continue
+    }
+}
+
+priv fn publish_name(
+    dir: std.os.DirFd,
+    name: str,
+    leaf: [u8],
+    replace: bool
+) needs { std.os.Libc, red.system.file_io.RenameSys } fails { std.os.Errno } {
+    if replace { dir.rename_at_bytes(name, dir, leaf)? }
+    else { red.system.file_io.rename_exclusive(dir.raw_fd(), name, dir.raw_fd(), leaf)? }
+}
+
+priv fn errno_error(path: std.path.OsPath, step: Step, code: i32) -> Error {
+    Error { path: path.clone(), step, cause: .Io(std.sys.io_of(code, path.to_str_lossy())) }
+}
+
+priv fn io_error(path: std.path.OsPath, step: Step, kind: std.sys.IoKind) -> Error {
+    Error { path: path.clone(), step, cause: .Io(std.sys.io(kind, path.to_str_lossy())) }
 }

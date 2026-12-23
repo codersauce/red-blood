@@ -1,4 +1,4 @@
-// Ordered save worker from improvement 4. The entry point forks Worker.run
+// Ordered save worker for src/config.rs and src/preferences.rs (improvement 4). The entry point forks Worker.run
 // inside a task scope, finishes the saver, joins the task and closes the worker.
 namespace red.system.save
 
@@ -57,6 +57,7 @@ pub linear struct Saver<C> {
     priv replies: std.sync.Channel<Completion>
     priv submitted: u64
     priv completed: u64
+    priv outstanding: Set<u64>
     priv errors: std.BTreeMap<u64, Error>
 }
 
@@ -69,8 +70,15 @@ pub struct Worker<C> {
 
 /// Improvement 4. Connect the editor and one scoped worker with FIFO queues.
 pub fn Saver.new<C: Change + std.Portable>() -> (Saver<C>, Worker<C>) {
-    todo.port<()>("improvement 4 Saver.new")
-    Saver.new<C>()
+    let requests = std.sync.Channel.unbounded<Request<C>>()
+    let replies = std.sync.Channel.unbounded<Completion>()
+    let sender = requests.sink()
+    let responder = replies.sink()
+    let saver = Saver<C> {
+        requests: move sender, replies: move replies, submitted: 0, completed: 0,
+        outstanding: [], errors: std.BTreeMap.new()
+    }
+    (move saver, Worker<C> { requests: move requests, replies: move responder })
 }
 
 /// Improvement 4. Transfer an owned job and return its ticket only after enqueueing.
@@ -78,7 +86,13 @@ pub fn Saver.submit<C: Change + std.Portable>(
     mut saver: Saver<C>,
     move job: Job<C>
 ) -> Ticket fails { std.sync.ChannelClosed } {
-    fail todo.port<std.sync.ChannelClosed>("improvement 4 Saver.submit")
+    // Two windows must never acknowledge each other's tickets.
+    let ticket = Ticket { number: std.sync.next_unique_id() }
+    let request = Request<C> { ticket, job: move job }
+    if saver.requests.send(move request).is_err() { fail std.sync.ChannelClosed {} }
+    saver.submitted = ticket.number
+    saver.outstanding.insert(ticket.number)
+    ticket
 }
 
 /// Improvement 4. Wait through this ticket and report its result to the caller.
@@ -88,23 +102,42 @@ pub fn Saver.wait<C: Change + std.Portable>(
     mut saver: Saver<C>,
     ticket: Ticket
 ) fails { Error, std.sync.ChannelClosed } {
-    todo.port<()>("improvement 4 Saver.wait")
-    Saver.wait<C>(mut saver, ticket)?
+    if !saver.outstanding.contains(ticket.number) {
+        fail Error { path: std.path.OsPath.new(), step: .Validate, cause: .Rejected("unknown or acknowledged ticket") }
+    }
+    receive_through(mut saver, ticket.number)?
+    saver.outstanding.remove(ticket.number)
+    if saver.errors.remove(ticket.number) is .Some(error) { fail error }
 }
 
 /// Improvement 4. Wait through the last submission and take every outstanding failure in order.
 pub fn Saver.wait_all<C: Change + std.Portable>(
     mut saver: Saver<C>
 ) -> Vec<Failure> fails { std.sync.ChannelClosed } {
-    fail todo.port<std.sync.ChannelClosed>("improvement 4 Saver.wait_all")
+    let last = saver.submitted
+    receive_through(mut saver, last)?
+    saver.outstanding.clear()
+    let failures: Vec<Failure> = []
+    while saver.errors.pop_first() is .Some(entry) {
+        let (number, error) = move entry
+        failures.push(Failure { ticket: Ticket { number }, error: move error })
+    }
+    failures
 }
 
 /// Improvement 4. Close submissions, wait_all and release both endpoints before quitting.
 pub fn Saver.finish<C: Change + std.Portable>(
     move saver: Saver<C>
 ) -> Vec<Failure> fails { std.sync.ChannelClosed } {
-    todo.port<()>("improvement 4 Saver.finish")
-    Saver.finish(move saver)?
+    saver.requests.close()
+    let result = try saver.wait_all()
+    let Saver { requests, replies, .. } = move saver
+    std.sync.Sink.release(move requests)
+    std.sync.Channel.release(move replies)
+    match move result {
+        .Ok(failures) => move failures,
+        .Err(error) => fail error,
+    }
 }
 
 /// Improvement 4. Drain requests in order, reply once even on error, then close replies.
@@ -114,13 +147,39 @@ pub fn Saver.finish<C: Change + std.Portable>(
 pub fn Worker.run<C: Change + std.Portable>(
     worker: Worker<C>
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } {
-    todo.port<()>("improvement 4 Worker.run")
-    Worker.run<C>(worker)
+    defer worker.replies.close()
+    defer worker.requests.close()
+    while (try worker.requests.recv()) is .Ok(request) {
+        let result = try run_job(request.job)
+        let reply = Completion { ticket: request.ticket, error: result.err() }
+        if worker.replies.send(move reply).is_err() { return }
+    }
 }
 
 /// Improvement 4. Release both worker endpoints after joining the task.
 pub fn Worker.close<C: Change + std.Portable>(move worker: Worker<C>) {
     let Worker { requests, replies } = move worker
+    replies.close()
     std.sync.Channel.release(move requests)
     std.sync.Sink.release(move replies)
+}
+
+priv fn receive_through<C: Change + std.Portable>(
+    mut saver: Saver<C>,
+    number: u64
+) fails { std.sync.ChannelClosed } {
+    while saver.completed < number {
+        let reply = saver.replies.recv()?
+        saver.completed = reply.ticket.number
+        if move reply.error is .Some(error) { saver.errors.insert(saver.completed, move error) }
+    }
+}
+
+priv fn run_job<C: Change + std.Portable>(
+    job: Job<C>
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    match job {
+        .Write { path, contents, options } => write(path, contents, options)?,
+        .Update { path, settings, change } => update_settings(path, settings, change)?,
+    }
 }

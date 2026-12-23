@@ -1,0 +1,273 @@
+// Settings read/modify/write from src/config.rs and src/preferences.rs.
+// Improvement 4 keeps the parent pinned and the sibling locked through publication.
+namespace red.system.save
+
+priv struct Record {
+    priv contents: Option<Vec<u8>>
+    priv metadata: Option<std.sys.Stat>
+}
+
+// Preferences may be shared by two live windows. Allow a short save to finish,
+// but never let a busy lock hold the whole worker indefinitely.
+priv const LOCK_RETRIES: u64 = 100
+priv const LOCK_DELAY_MS: i32 = 10
+
+priv fn update_settings<C: Change>(
+    path: std.path.OsPath,
+    settings: Settings,
+    change: C
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let _ = destination_leaf(path, false)?
+    let target = resolve_settings(path, settings)?
+    let leaf = std.path.OsPath.from_bytes(destination_leaf(target, false)?)
+    ensure_parent(target)?
+    let dir = open_parent(target)?
+    defer std.sys.Fs.close_quiet(move dir)
+    require_directory(dir, path)?
+
+    let name = lock_name(leaf)
+    let lock = open_lock(dir, name) catch {
+        std.os.Errno { code } => fail errno_error(path, .Lock, code)
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let identity = regular_metadata(lock, path, .Lock)?
+    acquire_lock(lock, path, settings)?
+    defer { let _ = try std.sys.Fs.lock(lock, .Unlock) }
+
+    let record = read_record(dir, leaf, path)?
+    let updated = merge_record(path, record, settings, change)?
+    if settings == .Config && unchanged(record, updated) { return }
+    let options = record_options(settings, record)
+    write_checked(.Some(dir), leaf, updated, options, { pinned =>
+        try verify_record(pinned, path, target, leaf, settings, record, identity)
+    }) catch {
+        Error { step, cause, .. } => fail Error { path: path.clone(), step, cause }
+    }
+}
+
+priv fn resolve_settings(
+    path: std.path.OsPath,
+    settings: Settings
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    if settings == .Preferences { return path.clone() }
+    let entry = std.sys.Fs.stat_os(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return path.clone() }
+            fail io_error(path, .Resolve, kind)
+        }
+    }
+    // Fs.resolve accepts missing suffixes. A dangling link must never become
+    // a request to create its missing target.
+    let target = std.sys.Fs.stat_follow_os(path) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, .Resolve, kind)
+    }
+    if target.kind != .File { fail io_error(path, .Resolve, .Invalid) }
+    if entry.kind == .File && !path.is_valid_utf8() { return path.clone() }
+    let text = path.to_str() catch {
+        std.Malformed { .. } => fail io_error(path, .Resolve, .Invalid)
+    }
+    let resolved = std.sys.Fs.resolve(text) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, .Resolve, kind)
+    }
+    std.path.OsPath.from_str(resolved)
+}
+
+priv fn ensure_parent(path: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    // Fs.make_dir_all takes UTF-8. Collect only missing prefixes and
+    // create them from the nearest existing ancestor down.
+    let parent = parent_path(path)
+    let missing: Vec<std.path.OsPath> = []
+    loop {
+        let exists = std.sys.Fs.exists_os(parent) catch {
+            std.sys.IoError { kind, .. } => fail io_error(path, .OpenDirectory, kind)
+        }
+        if exists { break }
+        let above = parent_path(parent)
+        if above == parent { fail io_error(path, .OpenDirectory, .NotFound) }
+        missing.push(move parent)
+        parent = move above
+        continue
+    }
+    while (try missing.pop()).ok() is .Some(prefix) {
+        std.sys.Fs.create_dir_os(prefix) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .Exists { fail io_error(path, .OpenDirectory, kind) }
+            }
+        }
+    }
+}
+
+priv fn lock_name(leaf: std.path.OsPath) -> std.bytes.Bytes {
+    let name = std.bytes.Bytes.new()
+    name.push_byte('.')
+    name.push_bytes(leaf.view_of())
+    name.push_str(".red-lock")
+    name
+}
+
+// Simultaneous O_CREAT opens on macOS can return ENOENT to one window.
+// Reopen under the same pin, with the same no-follow policy.
+priv fn open_lock(
+    dir: std.os.Fd,
+    name: [u8]
+) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    red.system.file_io.open_at(.Some(dir), name, .Claim) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => red.system.file_io.open_at(.Some(dir), name, .Claim)?,
+        _ => ?
+    }
+}
+
+priv fn acquire_lock(
+    lock: std.os.Fd,
+    path: std.path.OsPath,
+    settings: Settings
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let retries = if settings == .Config { 0u64 } else { LOCK_RETRIES }
+    for attempt in 0..=retries {
+        let .Err(error) = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking) else { return }
+        if error.kind != .WouldBlock || attempt == retries { fail io_error(path, .Lock, error.kind) }
+        // Poll ignores negative descriptors and yields the worker until timeout.
+        let status = std.os.term_poll(-1, 0, LOCK_DELAY_MS)
+        if status < 0 && status != -std.os.EINTR { fail errno_error(path, .Lock, -status) }
+    }
+}
+
+priv fn regular_metadata(
+    file: std.os.Fd,
+    path: std.path.OsPath,
+    step: Step
+) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let metadata = std.sys.Fs.stat_fd(file) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, step, kind)
+    }
+    if metadata.kind != .File { fail io_error(path, step, .Invalid) }
+    metadata
+}
+
+priv fn read_record(
+    dir: std.os.Fd,
+    leaf: std.path.OsPath,
+    path: std.path.OsPath
+) -> Record needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = red.system.file_io.open_at(.Some(dir), leaf.view_of(), .Read) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return Record { contents: .None, metadata: .None } }
+            fail errno_error(path, .Read, code)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let metadata = regular_metadata(file, path, .Read)?
+    let bytes = red.system.file_io.read_bounded_bytes(file, metadata.len, metadata.len) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, .Read, kind)
+    }
+    if bytes.is_none() { fail changed(path) }
+    Record { contents: move bytes, metadata: .Some(metadata) }
+}
+
+priv fn merge_record<C: Change>(
+    path: std.path.OsPath,
+    record: Record,
+    settings: Settings,
+    change: C
+) -> Vec<u8> fails { Error } {
+    // Config reads Rust text. Preferences leave decoding and recovery to the change.
+    if settings == .Config && record.contents is .Some(bytes) && !std.bytes.is_valid_utf8(bytes) {
+        fail io_error(path, .Read, .Invalid)
+    }
+    let updated = change.apply(record.contents) catch {
+        MergeError { message } => fail Error { path: path.clone(), step: .Merge, cause: .Rejected(message) }
+    }
+    if settings == .Config && !std.bytes.is_valid_utf8(updated) { fail io_error(path, .Merge, .Invalid) }
+    if settings == .Config && record.contents is .Some(old) && uniform_crlf(old) {
+        return preserve_crlf(updated)
+    }
+    updated
+}
+
+priv fn uniform_crlf(bytes: [u8]) -> bool {
+    let found = false
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' { continue }
+        if i == 0 || bytes[i - 1] != '\r' { return false }
+        found = true
+    }
+    found
+}
+
+// Encoders may retain CRLF in unchanged parts of a document.
+priv fn preserve_crlf(bytes: [u8]) -> Vec<u8> {
+    let result = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' && (i == 0 || bytes[i - 1] != '\r') { result.push('\r') }
+        result.push(bytes[i])
+    }
+    result
+}
+
+priv fn unchanged(record: Record, updated: Vec<u8>) -> bool {
+    match record.contents {
+        .Some(old) => old == updated,
+        .None => updated.is_empty(),
+    }
+}
+
+priv fn record_options(settings: Settings, record: Record) -> Options {
+    let permissions: Permissions = if settings == .Preferences {
+        .Exact(0o600)
+    } else if record.metadata is .Some(metadata) {
+        .Exact(metadata.mode.to_u32() & 0o7777)
+    } else {
+        .Create(0o600)
+    }
+    Options { permissions, replace: record.metadata.is_some() }
+}
+
+// Red's lock serializes cooperating writers. Other editors can replace the
+// record, redirect a link, or even rename the directory during the merge.
+priv fn verify_record(
+    dir: std.os.Fd,
+    path: std.path.OsPath,
+    target: std.path.OsPath,
+    leaf: std.path.OsPath,
+    settings: Settings,
+    record: Record,
+    lock: std.sys.Stat
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let parent = std.os.DirFd.from_raw(dir.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move parent) }
+    if record.metadata is .Some(expected) {
+        check_writable(parent, path, leaf, expected)?
+        let current = read_record(dir, leaf, path)?
+        if current.metadata != record.metadata || current.contents != record.contents { fail changed(path) }
+    }
+    if resolve_settings(path, settings)? != target { fail changed(path) }
+    let directory = std.sys.Fs.stat_follow_os(parent_path(target)) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, .Validate, kind)
+    }
+    let pinned = std.sys.Fs.stat_fd(dir) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, .Validate, kind)
+    }
+    if pinned.file_id().is_none() || pinned.file_id() != directory.file_id() { fail changed(path) }
+    let entry = parent.fstatat_bytes(lock_name(leaf), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => fail errno_error(path, .Validate, code)
+    }
+    if lock.file_id().is_none() || lock.file_id() != std.sys.stat_meta(entry).file_id() { fail changed(path) }
+}
+
+priv fn check_writable(
+    dir: std.os.DirFd,
+    path: std.path.OsPath,
+    leaf: std.path.OsPath,
+    expected: std.sys.Stat
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let flags = std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let file = dir.open_at_bytes(leaf.view_of(), flags, 0) catch {
+        std.os.Errno { code } => fail errno_error(path, .Validate, code)
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    if regular_metadata(file, path, .Validate)? != expected { fail changed(path) }
+}
+
+priv fn changed(path: std.path.OsPath) -> Error {
+    Error { path: path.clone(), step: .Validate, cause: .Rejected("changed during the update, try again") }
+}
