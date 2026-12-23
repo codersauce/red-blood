@@ -117,6 +117,10 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/ui/action_bar.rs:947,979` | In a window of eight by five cells, a menu has no room for its actions and shows an empty box, but Enter still runs the selected one, even if that's "Delete". The port does the same, which was tested. |
+| `src/ui/action_bar.rs:562,871` | An action bar one cell wide can write into the cell next to it: with an empty label, which still gets a separator, and with the Arabic ligature `لا`, which counts as one cell but gets drawn on two. |
+| `src/editor/rendering.rs:1767` | After `j`, a wrapped line that the cursor leaves may stay highlighted on its second row. |
+| `src/editor/rendering.rs:3265` | A theme whose cursor line has no background gets no highlighting of matching brackets. |
 | `src/matchit.rs:161` | A pair of two equal characters, such as `["\|", "\|"]`, never gets a partner. |
 | `src/undo.rs:515,675` | If two edits get joined after a jump back to an older branch, the check of a restored session rejects the undo tree. A macro would have to do it, and I found no way to get there. |
 | `src/clipboard.rs:320` | "text kept in Red's register" appears twice for a detached copy of more than 1 MB. |

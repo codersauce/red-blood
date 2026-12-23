@@ -66,6 +66,33 @@ const FILES: [&str; 44] = [
     "[statusline]\nleft = ['mode', 'nope']\nright = []\n[statusline.icons]\nstyle = 'nope'\n",
 ];
 
+/// Values that a conversion to JSON would change, lists in place of tables, and bindings left over from a
+/// table with a mistake in it. The key of normal mode says which kind of binding to write down.
+const LEFTOVERS: [(&str, &[&str], &str); 22] = [
+    ("[keys.normal.j]\nSaveAs = nan\n", &[], "j"),
+    ("[keys.normal.j]\nSaveAs = inf\n", &[], "j"),
+    ("[keys.normal.j]\nSaveAs = 1979-05-27\n", &[], "j"),
+    ("", &["keys.normal.j.SaveAs=inf"], "j"),
+    ("[[filetypes.rules]]\nfiletype = inf\npattern = '*'\n", &[], ""),
+    ("[[filetypes.rules]]\nfiletype = 'x'\npattern = nan\n", &[], ""),
+    ("[filetypes.preferences]\ncpp = 1979-05-27\n", &[], ""),
+    ("[lsp.servers.mine]\ncommand = 'mine'\ndocuments = [{ language_id = inf, extensions = ['x'] }]\n", &[], ""),
+    ("theme = inf\n", &[], ""),
+    ("[plugin_config.a]\nx = nan\ny = 1979-05-27\n", &[], ""),
+    ("[keys.normal]\nQ = { SaveAs = 'Undo', b = 0 }\n", &[], "Q"),
+    ("[keys.normal]\nQ = { SaveAs = 'Undo' }\n", &[], "Q"),
+    ("[keys.normal]\nQ = { SaveAs = 'Undo', b = 'Undo' }\n", &[], "Q"),
+    ("[keys.normal]\nQ = { EnterMode = 'Insert', b = 0 }\n", &[], "Q"),
+    ("[keys.normal]\nQ = { a = 'Undo', b = 0 }\n", &[], "Q"),
+    ("[keys.normal]\nQ = { MoveTo = [1, 2], b = 0, c = 'Undo' }\n", &[], "Q"),
+    ("search = [false]\n", &[], ""),
+    ("search = [false, true]\n", &[], ""),
+    ("search = ['x']\n", &[], ""),
+    ("plugin_permissions.x = [['git']]\n", &[], ""),
+    ("plugin_permissions.x = [true]\n", &[], ""),
+    ("statusline = [['mode']]\n", &[], ""),
+];
+
 /// What `-c` can say, right and wrong.
 const OVERRIDES: [&[&str]; 40] = [
     &["theme=onedark"], &["theme='onedark'"], &["theme = \"one dark\""], &["wrap=false"], &["wrap=no"], &["wrap"], &[""],
@@ -95,6 +122,10 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     write("default.json", format!("{}\n", serde_json::to_string_pretty(&default)?))?;
     write("files.jsonl", lines(FILES.iter().map(|file| answer(&default, file, &[]))))?;
     write("overrides.jsonl", lines(OVERRIDES.iter().map(|flags| answer(&default, "wrap = true\n", flags))))?;
+    write("leftovers.jsonl", lines(LEFTOVERS.iter().map(|(file, flags, _)| answer(&default, file, flags))))?;
+    write("binding_kinds.jsonl", lines(LEFTOVERS.iter().filter(|(_, flags, key)| !key.is_empty() && flags.is_empty()).map(
+        |(file, _, key)| json!({"file": file, "key": key, "kind": binding_kind(file, key)}),
+    )))?;
     write("settings.jsonl", lines(single_settings(&default)))?;
     write("actions.jsonl", lines(ACTIONS.iter().map(|text| {
         let action = serde_json::from_str::<Action>(text);
@@ -113,6 +144,19 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
         std::fs::write(".rust/own-config.json", format!("{}\n", answer(&default, &text, &[])))?;
     }
     Ok(())
+}
+
+/// A single action and a group of keys can look the same as JSON.
+fn binding_kind(file: &str, key: &str) -> &'static str {
+    let config = Config::load_user_toml(file, Path::new("config.toml"), &[]).unwrap().config;
+    match config.keys.normal.get(key) {
+        None => "none",
+        Some(KeyAction::None) => "None",
+        Some(KeyAction::Single(_)) => "Single",
+        Some(KeyAction::Multiple(_)) => "Multiple",
+        Some(KeyAction::Nested(_)) => "Nested",
+        Some(KeyAction::Repeating(..)) => "Repeating",
+    }
 }
 
 /// Every setting that red's own config or a type names, with a value of every type and with a typing mistake.
