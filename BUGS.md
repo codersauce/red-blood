@@ -139,6 +139,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** suspected, from the code.
 - **The port** refuses such a move and leaves the file where it is. Found by Astra in the job `trash`.
 
+### trash 5.2.6: a failed move leaves an empty file behind
+
+- **Where:** `move_items_no_replace` in `src/freedesktop.rs:560` and `restore_all` in line 391, on Linux only. Both reserve the name with an empty file or folder, then rename over it, and don't remove it when the rename fails.
+- **What happens:** when red can't undo a deletion, an empty file with the old name can stay in its place, and the next try says that the name is taken. The file itself is still in the trash.
+- **Status:** suspected, from the code. Found by Astra in the job `trash-rename`.
+- **The port** removes the reserved name again.
+
 ### trash 5.2.6: a name with `=` comes back shortened
 
 - **Where:** `list` in `src/freedesktop.rs:136`, on Linux only. It splits the line at every `=` and takes the second part.
