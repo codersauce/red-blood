@@ -1,15 +1,19 @@
 //! Prints what the Rust libraries answer, for the fixtures of the packages that replace them. `record-crates` runs it.
 
+mod filetype;
 mod jsonc;
 mod lua;
 mod minisign;
 mod skim;
-mod unicode;
 mod syntax;
+mod unicode;
 mod wrap;
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("filetypes") => filetype::record(),
+        Some("interpreters") => filetype::record_interpreters(),
+        Some("filetype-speed") => filetype::show_speed(),
         Some("skim") => skim::record(),
         Some("skim-history") => skim::show_history(),
         Some("skim-speed") => skim::show_speed(),
