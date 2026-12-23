@@ -374,10 +374,22 @@ Three more dependencies don't need a library of their own. Workspace search gets
 | 10. Agents | Codex, Claude Code, inline assist | 30,850 | 77 + 10 | 550 |
 | 11. Release | A version for users | 6,175 | 20 + 2 | 100 |
 
-That's about 640 porting jobs. There are no dates here, because nothing has been measured yet. After the pilot I'll add a forecast of time and tokens, in two parts:
+That's about 640 porting jobs, 623 of them after the pilot.
 
-- **Codex:** the time, tokens and tries of every job, from `codex-job log`.
-- **Claude:** what I use myself, for recordings, task files, reviews, merges and my subagents, from the script in step 8 of the groundwork. The forecast keeps what grows with the number of jobs apart from what doesn't, such as building the recorder. This part isn't small: the planning took about 1.7 million output tokens, 0.76 million of them in subagents.
+### Forecast
+
+From the pilot, measured on 2026-12-23. The low number assumes that every job goes as it did in vimlet. The high one doubles it, because vimlet was the easiest part to check: it has no screen, files or other programs, and Neovim could judge it. Neither number is a promise, and I update both after step 3b.
+
+| Phases 2 to 11 | Based on | Time | Output tokens | Input tokens |
+|---|---|---|---|---|
+| Codex: 623 porting jobs | Astra took 116 s and 9,300 output tokens per job, Ada 105 s and 6,700 | 20 to 40 h | 5.6 to 11 million | 1.0 to 1.9 billion |
+| Codex: signatures | 386 s for vimlet's 6,688 lines | 3 to 7 h | 0.6 to 1.2 million | 0.2 to 0.4 billion |
+| Codex: about 3,180 tests | 277 s for 45 tests and their host | 5 to 11 h | 1.7 to 3.4 million | 0.3 to 0.6 billion |
+| Claude: tasks, reviews, fixes, merges | 71 minutes, 125,000 output and 26 million input tokens for the pilot's 17 jobs | 43 to 87 h | 4.6 to 9.2 million | 1.0 to 1.9 billion |
+
+- **Codex** counts the time of each job. Up to six run at once, so it isn't what we wait for. About 95% of its input tokens came from the cache.
+- **Claude is the slow part.** Almost all of its input comes from the cache too. New recordings aren't in the table: the recorder for phases 1 and 3 took 0.2 million output tokens, and most later phases need new kinds of recordings.
+- **Your limits.** I can't see how much your two accounts allow per day or week, so I can't turn this into dates.
 
 ### 0. Groundwork
 
@@ -435,6 +447,29 @@ Numbers after a Blood file say where it starts in the Rust file. vimlet's `guide
 - **Speed:** replaying all cases takes at most 20% longer than in Rust vimlet.
 - **Then** I compare both models, update the table in the `port-red` skill, add the forecast here, for Codex and for Claude, and wait for your OK.
 - **If we stop here,** Blood has a tested Vim engine that any program can use.
+
+**Result (2026-12-23).** Finished, with every check passed:
+
+- All 407 cases match Neovim and Rust vimlet. So do the 325 random ones and the 45 translated tests, also in a release build and with Blood's memory guards. The 46th Rust test is only about its Ropey adapter, which the port doesn't have.
+- 6,000 new random sequences with 113,619 keys gave the same steps, text, state and registers as Rust. They aren't committed.
+- To test the tests, I broke the port in eight ways. They noticed seven, and the eighth had no effect.
+- **Speed:** 420 to 451 ns per key, and Rust 452 to 505, measured in turns. The Mac was busy, so both were slower than the 216 ns from the groundwork. In a 2 MB file, all ten motions we timed were faster than in Rust.
+- **Differences that remain:** none known. The bugs of Rust vimlet that we found are in `BUGS.md`, and the port keeps them.
+
+**The models.** Five jobs ran on both, with the same task and check:
+
+| | Astra | Ada |
+|---|---|---|
+| Correct at the first try | 5 of 5 | 5 of 5 |
+| Time per job | 120 s | 101 s |
+| Output tokens per job | 9,400 | 6,100 |
+| Input tokens per job | 1.5 million | 0.9 million |
+
+- **Quality was the same.** In the review, Ada's version was a little simpler twice (registers, text objects), and Astra's fitted our style better once (parser). Both noticed the same bugs in vimlet.
+- **Astra also managed the engine**, seven jobs whose check could only compile them. The recorded cases found no mistake in them later.
+- **Ada used 35% fewer output tokens.** Whether that makes it cheaper depends on what the two cost you.
+- **Three attempts count as failed in the log**, two of Astra's and one of Ada's. All three were my mistakes: a test that wrote a value in the wrong format, and one that called code from another task.
+- **The split stays as planned:** Astra by default, Ada for work where a mistake is expensive. vimlet had none of that, such as crash safety or memory shared with C, so the pilot says nothing about it.
 
 ### 2. Libraries
 
