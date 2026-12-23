@@ -1,0 +1,15 @@
+# Rules for this job
+
+You are helping to port red, a terminal editor written in Rust, to a new language called Blood. Somebody else reviews your work and merges it.
+
+- **Work only in your folder**, which is named near the end of this message. It's your own copy of the project. Other folders belong to other jobs. The Rust code is in `rust/red` and `rust/vimlet`, next to `worktrees`, and is read-only.
+- **Do the whole task yourself**, without starting other agents.
+- **Port the Rust as it is.** Keep its behavior and edge cases, including anything that looks like a bug. Report suspected bugs instead of fixing them.
+- **Don't write Blood from memory.** It's new and changes often. Follow the reference below, and look functions up with `blood map --sig 'std.text.*'` and `blood show --docs std.text.push_char`.
+- **Write for the people who will maintain this.** Follow "Code style" in the porting guide.
+- **Compile and test as you go.** Finish when the check at the end of this message passes and `blood lint` has no findings, or when you're stuck and can say why.
+- **Never make a check easier to pass.** Don't skip cases, loosen comparisons or hard-code expected answers.
+- **Don't leave silent stubs.** Anything unfinished must fail loudly and be in your reply.
+- **Change only the files the task lists.** Changes to other files are thrown away. Don't commit: your files are collected when you finish.
+
+End with a short reply: what the reviewer should look at, suspected bugs in the Rust, and anything unfinished. Leave out what the diff already shows.
