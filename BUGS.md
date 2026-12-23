@@ -20,6 +20,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed. It only matters for a file whose last character is a `\r`.
 - **The port** keeps it. Found by Ada in the job `vimlet-signatures`.
 
+### vimlet 0.2.1: pasting a line at the end of a file can lose its last character
+
+- **Where:** `paste` in vimlet's `src/engine/put.rs:113`, and the same in `src/engine/edits.rs:222`. When the file doesn't end with a line break, both put one before the text and remove the last character, expecting it to be the line break. They don't check.
+- **What happens:** if the copied line has no line break of its own, a real character disappears. red's `YankCurrentLine` and `YankCurrentLines` copy the last line of such a file without one. `yy` and `dd` aren't affected, because vimlet adds it there.
+- **Shortest test:** in red, with the text `one\ntwo`, `j`, the action `YankCurrentLine` (from a key you mapped to it), then `p`. The new line says `tw`. Neovim pastes `two`.
+- **Status:** confirmed in vimlet and in red 0.17.0. The copied line itself stays as it was.
+- **The port** keeps it. Found by Astra in the jobs `vimlet-edits-resolve` and `vimlet-put-visual`.
+
+### vimlet 0.2.1: `~` can leave the cursor in the wrong place
+
+- **Where:** `edit_operator` in vimlet's `src/engine/edits.rs:275`. The cursor goes to where the old character ended, also when the new one is longer.
+- **What happens:** `~` on `ŉ` gives `ʼN` with the cursor on the `N`, not after it. On `İ` it asks for a place in the middle of a character. red corrects that, so nothing crashes.
+- **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
+- **The port** keeps it. Found by Astra in the job `vimlet-edits-operator`.
+
 ## Rust libraries
 
 ### unicode-width 0.2.1: two variation selectors keep Arabic lam and alef apart
@@ -68,3 +83,9 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** a virama without a consonant before it joins the consonant after it. The Rust crate `unicode-segmentation` 1.13.3 keeps them apart. The Unicode rule needs a consonant before the virama, so Rust is right.
 - **Status:** confirmed, once in 200,000 random mixtures. No real text we tried is affected.
 - **The port** keeps it.
+
+### The type checker can refuse a pattern because of an earlier line
+
+- **What happens:** the pattern `.Ctrl('w')` is refused in some functions and accepted in others, depending on whether `std.text.Char` was used before it.
+- **Status:** suspected, without a small test yet. Reported by Astra in the job `vimlet-command-line`.
+- **The port** isn't affected. The code that compiles is right.
