@@ -15,8 +15,10 @@ pub fn Editor.add_test_buffer(
     mut editor: Editor,
     move buffer: red.text.buffer.Buffer
 ) -> u64 needs { red.filetype.Callback } {
-    todo.port<()>("src/editor.rs:29571 add_test_buffer")
-    Editor.add_test_buffer(mut editor, move buffer)
+    let index = buffer_count(editor.documents)
+    push_buffer(mut editor.documents, move buffer)
+    select_buffer(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, index)
+    index
 }
 
 /// Plugin text is a queued draw command. Its queue joins the screen in phase 7.
@@ -28,8 +30,12 @@ priv fn buffer_text(mut screen: Screen, value: std.json.Value) {
 priv fn buffer_uri(
     documents: Documents
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    todo.port<()>("src/editor.rs:5995 buffer_uri")
-    buffer_uri(documents)?
+    let .Some(file) = current_buffer(documents).file else { return .None }
+    let path = red.system.utils.normalized_file_path(file) catch {
+        red.system.utils.PathError { message } => fail Error { message: move message },
+        std.sys.IoError { kind, .. } => fail Error { message: "IO error: ${document_io_message(kind)}" },
+    }
+    .Some(document_uri(path.to_str_lossy()))
 }
 
 priv fn current_buffer(documents: Documents) -> view red.text.buffer.Buffer from { documents } {
@@ -74,8 +80,9 @@ priv fn select_buffer_for_edit(
     mut screen: Screen,
     index: u64
 ) needs { red.filetype.Callback } {
-    todo.port<()>("src/editor.rs:29593 select_buffer_for_edit")
-    select_buffer_for_edit(mut documents, settings, mut syntax, mut screen, index)
+    remember_window_positions(mut documents, screen)
+    set_active_index_without_history(mut documents, index)
+    show_buffer_in_window(documents, settings, mut syntax, mut screen)
 }
 
 priv fn delete_current_buffer(
@@ -84,31 +91,162 @@ priv fn delete_current_buffer(
     services: Services,
     mut step: ActionStep
 ) needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:24011 delete_current_buffer")
-    delete_current_buffer(mut editor, force, services, mut step)?
+    if current_buffer(editor.documents).is_dirty() && !force {
+        set_legacy_message(
+            mut editor.notifications, .Some("No write since last change (add ! to override)"),
+            services.now.monotonic
+        )
+        step.damage = .Everything
+        return
+    }
+
+    let removed_id = current_buffer(editor.documents).id()
+    resolve_buffer_issues(mut editor.notifications, removed_id)
+    editor.layout.layout_cache.clear()
+    forget_jumps_for_buffer(mut editor.screen, removed_id)
+    // URI conversion can fail even before the language server is started.
+    let _ = buffer_uri(editor.documents)?
+
+    let last = buffer_count(editor.documents) == 1
+    remove_active_document(mut editor.documents, mut editor.syntax, services.buffer_ids)
+    let vx = gutter_width(editor.documents, editor.screen) + 1
+    if last { editor.screen.prev_highlight_y = .None }
+    replace_window_buffer(current_buffer(editor.documents), mut editor.screen, removed_id, vx)
+    if !last {
+        select_window_buffer(mut editor.documents, editor.screen)
+        editor.screen.prev_highlight_y = .None
+    }
+
+    // Validate the replacement URI before preparing its syntax for the deferred paint.
+    let _ = buffer_uri(editor.documents)?
+    let active = current_buffer(editor.documents)
+    if active.syntax_selection() is .Auto {
+        let _ = automatic_filetype(mut editor.syntax, active)
+    }
+    step.damage = .Everything
 }
 
+// Workspace sessions and their scratchpad exemption arrive with plugins.
 priv fn modified_buffers(documents: Documents) -> Vec<str> {
-    todo.port("src/editor.rs:27198 modified_buffers")
+    [buffer.name().to_owned() for buffer in documents.buffers if buffer_blocks_quit(buffer, false)]
 }
 
 priv fn file_buffer_index(
     documents: Documents,
     path: std.path.OsPath
 ) -> Option<u64> needs { std.sys.Fs } {
-    todo.port<()>("src/editor.rs:8665 file_buffer_index")
-    file_buffer_index(documents, path)
+    for i in 0..documents.buffers.len() {
+        if documents.buffers[i].file is .Some(file)
+            && red.system.utils.same_file_path(std.path.OsPath.from_str(file), path) {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 priv fn named_buffer_index(documents: Documents, name: str) -> u64 fails { Error } {
-    todo.port<()>("src/editor.rs:8675 named_buffer_index")
-    named_buffer_index(documents, name)?
+    if name == "#" {
+        let .Some(index) = alternate_index(documents) else {
+            fail Error { message: "No alternate buffer" }
+        }
+        return index
+    }
+    let number: Option<u64> = try std.num.parse_u64(name)
+    if number is .Some(id) {
+        if numbered_buffer_index(documents, id) is .Some(index) { return index }
+        fail Error { message: "No buffer matching ${quoted_buffer_name(name)}" }
+    }
+
+    // An exact name or basename takes precedence over any number of partial matches.
+    for exact in [true, false] {
+        let found: Option<u64> = .None
+        for i in 0..documents.buffers.len() {
+            let buffer: view red.text.buffer.Buffer = documents.buffers[i]
+            let matches = if exact {
+                buffer.name() == name || buffer_basename_matches(buffer, name)
+            } else {
+                buffer.name().contains(name)
+            }
+            if !matches { continue }
+            if found.is_some() {
+                let quoted = quoted_buffer_name(name)
+                fail Error { message: "Multiple buffers match $quoted; use the buffer number" }
+            }
+            found = .Some(i)
+        }
+        if found is .Some(index) { return index }
+    }
+    fail Error { message: "No buffer matching ${quoted_buffer_name(name)}" }
 }
 
 priv fn open_buffer_name_for_path(
     documents: Documents,
     path: str
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    todo.port<()>("src/editor.rs:15206 open_buffer_name_for_path")
-    open_buffer_name_for_path(documents, path)
+    let expanded = (try expanded_path_string(path)).ok()?
+    let absolute = absolute_buffer_path(expanded)?
+    for buffer in documents.buffers {
+        if absolute_buffer_path(buffer.name()) is .Some(candidate) && candidate == absolute {
+            return .Some(buffer.name().to_owned())
+        }
+    }
+    .None
+}
+
+priv fn remove_active_document(
+    mut documents: Documents,
+    mut syntax: Syntax,
+    ids: red.text.buffer.BufferIds
+) needs { std.sys.Fs } {
+    if buffer_count(documents) == 1 {
+        let empty = red.text.buffer.Buffer.new(ids, move .None, move "")
+        replace_buffers(mut documents, mut syntax, [move empty])
+        return
+    }
+
+    // The successor slides into this slot. At the end, selection clamps to its predecessor.
+    let removed = active_index(documents)
+    let _ = remove_buffer(mut documents, mut syntax, removed)
+    let _ = set_active_index(mut documents, removed)
+}
+
+// A surviving window already has the right stable ID, even if its list index changed.
+priv fn replace_window_buffer(
+    target: red.text.buffer.Buffer,
+    mut screen: Screen,
+    removed: red.text.buffer.BufferId,
+    vx: u64
+) {
+    screen.window_manager.windows_mut { mut windows =>
+        for pane in mut windows {
+            if pane.buffer_id == removed {
+                pane.show_buffer(target.id(), target.pos, target.vtop, vx)
+            }
+        }
+    }
+}
+
+priv fn numbered_buffer_index(documents: Documents, id: u64) -> Option<u64> {
+    documents.buffers.find_index { buffer => buffer.id().as_u64() == id }
+}
+
+priv fn buffer_basename_matches(buffer: red.text.buffer.Buffer, name: str) -> bool {
+    let .Some(path) = buffer.path() else { return false }
+    // Path::file_name skips trailing separators and current-directory components.
+    let end = path.len()
+    while end > 0 {
+        if path.byte(end - 1) == '/' { end -= 1 }
+        else if end >= 2 && path.byte(end - 1) == '.' && path.byte(end - 2) == '/' { end -= 2 }
+        else { break }
+    }
+    let file = std.path.OsPath.from_str(path[..end])
+    file.file_name() is .Some(base) && base.eq(name)
+}
+
+// Unlike file_buffer_index, this comparison never follows physical aliases.
+priv fn absolute_buffer_path(path: str) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let file = std.path.OsPath.from_str(path)
+    if file.is_absolute() { return .Some(file.normalize()) }
+    let cwd = (try std.sys.Fs.resolve(".")).ok()?
+    .Some(std.path.OsPath.from_str(cwd).join_path(file).normalize())
 }
