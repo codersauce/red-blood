@@ -2,6 +2,7 @@
 //! `setup` puts it at `src/recorder/mod.rs`.
 mod config;
 mod editing;
+mod syntax;
 mod text;
 mod ui;
 
@@ -23,6 +24,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     text::run(&root.join("red/text/fixtures"))?;
     editing::run(&root.join("red/editing/fixtures"))?;
     ui::run(&root.join("red/ui/fixtures"))?;
+    syntax::run(&root.join("red/syntax/fixtures"))?;
     config::run(&root.join("red/config/fixtures"))
 }
 
