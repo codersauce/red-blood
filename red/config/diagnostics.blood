@@ -85,6 +85,20 @@ pub struct LoadedConfig {
     priv override_values: Vec<toml.Value>
 }
 
+// The source is externally tagged with a bare path or index.
+@derive(std.Json)
+priv struct DiagnosticFields {
+    priv severity: ConfigDiagnosticSeverity
+    priv code: str
+    priv source: std.json.Value
+    priv span: Option<Span> = .None
+    priv line: Option<u64> = .None
+    priv column: Option<u64> = .None
+    priv path: str
+    priv message: str
+    priv fallback: str
+}
+
 pub fn ConfigDiagnosticSource.to_str(source: ConfigDiagnosticSource) -> str {
     match source {
         .UserFile(path) => path.to_str_lossy(),
@@ -94,21 +108,59 @@ pub fn ConfigDiagnosticSource.to_str(source: ConfigDiagnosticSource) -> str {
 
 /// Formats a compact source-located diagnostic for terminal output.
 pub fn ConfigDiagnostic.format(diagnostic: ConfigDiagnostic) -> str {
-    todo.port("src/config.rs:93 format")
+    let location = diagnostic.source.to_str()
+    if diagnostic.line is .Some(line) && diagnostic.column is .Some(column) {
+        location.push(":$line:$column")
+    }
+    let level = if diagnostic.severity == .Warning { "warning" } else { "error" }
+    location.push(": ${diagnostic.code} $level at ${diagnostic.path}: ${diagnostic.message}")
+    location.push("; fallback: ${diagnostic.fallback}")
+    move location
 }
 
 /// Use the externally tagged source with a bare path or override index.
 pub fn ConfigDiagnostic.to_json(
     diagnostic: ConfigDiagnostic
 ) -> std.json.Value fails { Error } {
-    todo.port<()>("src/config.rs:68 to_json")
-    ConfigDiagnostic.to_json(diagnostic)?
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field("severity", diagnostic.severity)
+    writer.field_str("code", diagnostic.code)
+    writer.key("source")
+    writer.begin_object()
+    match diagnostic.source {
+        .UserFile(path) => {
+            let file = path.to_str() catch {
+                std.Malformed { .. } => fail Error { message: "path contains invalid UTF-8 characters" }
+            }
+            writer.field_str("user_file", file)
+        },
+        .CliOverride(index) => writer.field_u64("cli_override", index),
+    }
+    writer.end_object()
+    writer.field("span", diagnostic.span)
+    writer.field("line", diagnostic.line)
+    writer.field("column", diagnostic.column)
+    writer.field_str("path", diagnostic.path)
+    writer.field_str("message", diagnostic.message)
+    writer.field_str("fallback", diagnostic.fallback)
+    writer.end_object()
+    std.json.Value.parse(writer.finish()) catch {
+        std.json.Bad { expected, .. } => fail Error { message: "expected $expected" }
+    }
 }
 
 /// Use the externally tagged source with a bare path or override index.
 pub fn ConfigDiagnostic.from_json(value: std.json.Value) -> ConfigDiagnostic fails { Error } {
-    todo.port<()>("src/config.rs:68 from_json")
-    ConfigDiagnostic.from_json(value)?
+    let fields = std.json.decode<DiagnosticFields>(value.encode()) catch {
+        std.json.Bad { at, expected, .. } => fail Error { message: "expected $expected at byte $at" }
+    }
+    let source = diagnostic_source(fields.source)?
+    ConfigDiagnostic {
+        severity: fields.severity, code: move fields.code, source, span: fields.span,
+        line: fields.line, column: fields.column, path: move fields.path,
+        message: move fields.message, fallback: move fields.fallback
+    }
 }
 
 /// Returns whether loading required no fallback and produced no diagnostics.
@@ -119,7 +171,24 @@ pub fn LoadedConfig.is_clean(loaded: LoadedConfig) -> bool {
 /// Renders the merged configuration, including the `-c`/`--config` values
 /// that won over the user file and embedded defaults.
 pub fn LoadedConfig.render_effective_toml(loaded: LoadedConfig) -> str {
-    todo.port("src/config.rs:146 render_effective_toml")
+    let rendered = "# effective configuration\n# precedence: embedded defaults < config.toml < -c/--config\n"
+    if loaded.override_fragments.is_empty() {
+        rendered.push("# cli overrides: none\n")
+    } else {
+        rendered.push("# cli overrides (later flags win):\n")
+        for raw in loaded.override_fragments {
+            rendered.push("#   -c ")
+            rendered.push(raw.replace("\n", " "))
+            rendered.push("\n")
+        }
+    }
+    rendered.push("\n")
+    match (try loaded.config.to_toml()) {
+        .Ok(value) => rendered.push(render_settings(value)),
+        .Err(error) => rendered.push("# could not render configuration: ${error.message}\n"),
+    }
+    if !rendered.ends_with("\n") { rendered.push("\n") }
+    move rendered
 }
 
 /// Returns the user configuration file whose contents produced this snapshot.
@@ -129,18 +198,37 @@ pub fn LoadedConfig.source_path(loaded: LoadedConfig) -> view std.path.OsPath fr
 
 /// Returns legacy server definitions explicitly supplied by the user or CLI.
 pub fn LoadedConfig.explicit_language_server_names(loaded: LoadedConfig) -> Set<str> {
-    todo.port("src/config.rs:181 explicit_language_server_names")
+    explicit_names_at_path(loaded, ["lsp", "servers"], true)
 }
 
 /// Returns legacy comment templates explicitly supplied by the user or CLI.
 pub fn LoadedConfig.explicit_comment_language_names(loaded: LoadedConfig) -> Set<str> {
-    todo.port("src/config.rs:265 explicit_comment_language_names")
+    explicit_names_at_path(loaded, ["commenting", "languages"], false)
 }
 
 /// Check only explicitly selected executables. Built-in servers are optional.
 pub fn LoadedConfig.check_server_commands(mut loaded: LoadedConfig) needs { std.sys.Fs } {
-    todo.port<()>("src/config.rs:189 check_server_commands")
-    LoadedConfig.check_server_commands(mut loaded)
+    if !loaded.config.lsp.enabled { return }
+    let paths: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    if loaded.user_values is .Some(user) { explicit_commands(user, mut paths) }
+    for fragment in loaded.cli_overrides() { explicit_commands(fragment, mut paths) }
+    loaded.config.languages.for_each { id, language =>
+        if !loaded.config.package_language_ids.contains(id)
+            && language.lsp is .Some(lsp) && lsp.command.is_some() {
+            let name = if lsp.server is .Some(server) { server.clone() } else { id.clone() }
+            if !paths.contains(name) {
+                paths.insert(move name, ["languages", id.clone(), "lsp", "command"])
+            }
+        }
+    }
+    paths.for_each { name, path =>
+        if loaded.config.lsp.servers.get_view(name) is .Some(server) && missing_executable(server) {
+            let command = server.command.clone()
+            loaded.add_runtime_diagnostic("CFG402", .Warning, path,
+                "cannot find executable `$command` for $name. Check the command and server PATH",
+                "the server cannot start until the executable is available")
+        }
+    }
 }
 
 /// Parsed launch overrides in precedence order. Frontends can distinguish
@@ -158,5 +246,56 @@ pub fn LoadedConfig.add_runtime_diagnostic(
     move message: str,
     move fallback: str
 ) {
-    todo.port("src/config.rs:298 add_runtime_diagnostic")
+    let source = ConfigDiagnosticSource.UserFile(loaded.source_path.clone())
+    loaded.diagnostics.push(diagnostic_for_path(loaded.source_text, move source, code,
+        severity, path, move message, move fallback))
+    if loaded.recovery == .Clean { loaded.recovery = .Partial }
+}
+
+priv fn diagnostic_source(value: std.json.Value) -> ConfigDiagnosticSource fails { Error } {
+    if value.len() == 1 {
+        if value.get_view("user_file") is .Some(.Str(path)) {
+            return .UserFile(std.path.OsPath.from_str(path))
+        }
+        if value.get_view("cli_override") is .Some(number) && number.as_u64() is .Some(index) {
+            return .CliOverride(index)
+        }
+    }
+    fail Error { message: "expected a user_file path or cli_override index" }
+}
+
+priv fn explicit_names_at_path(loaded: LoadedConfig, path: [str], servers: bool) -> Set<str> {
+    let names: Set<str> = Set.new()
+    if loaded.user_values is .Some(user) { collect_explicit_names(mut names, user, path) }
+    for value in loaded.cli_overrides() { collect_explicit_names(mut names, value, path) }
+    if !servers { return move names }
+    let enabled: Set<str> = Set.new()
+    for name in names.items_view() {
+        if loaded.config.lsp.servers.contains(name) { let _ = enabled.insert(name.clone()) }
+    }
+    move enabled
+}
+
+priv fn collect_explicit_names(mut names: Set<str>, value: toml.Value, path: [str]) {
+    if value_at_path(value, path) is .Some(.Table(entries)) {
+        for entry in entries { let _ = names.insert(entry.key.clone()) }
+    }
+}
+
+priv fn explicit_commands(value: toml.Value, mut paths: std.BTreeMap<str, Vec<str>>) {
+    let .Some(.Table(servers)) = value_at_path(value, ["lsp", "servers"]) else { return }
+    for server in servers {
+        if value_at_path(server.value, ["command"]).is_some() {
+            paths.insert(server.key.clone(), ["lsp", "servers", server.key.clone(), "command"])
+        }
+    }
+}
+
+priv fn missing_executable(server: LanguageServerConfig) -> bool needs { std.sys.Fs } {
+    let path = server.env.get_view("PATH")
+    // Without Env the caller can only check an explicit search path or file.
+    if path.is_none() && !server.command.contains("/") { return false }
+    provide { std.sys.Env.Empty } {
+        red.system.utils.find_executable_with_path(server.command, path).is_none()
+    }
 }

@@ -27,7 +27,37 @@ priv fn apply_user_value(
     source: ConfigDiagnosticSource,
     mut recovery: Recovery
 ) {
-    todo.port("src/config.rs:1940 apply_user_value")
+    if !known_schema_path(path, names) {
+        recovery.diagnostics.push(diagnostic_for_path(contents, source.clone(), "CFG101", .Warning,
+            path, "unknown configuration field; it was ignored", "no setting was applied"))
+        return
+    }
+    if path[0] == "keys" {
+        apply_keymap_value(mut config.keys, value, path, names.actions, contents, source,
+            mut recovery.diagnostics)
+        return
+    }
+    // A malformed plugin_config is silently ignored by Rust.
+    if path[0] == "plugin_config" {
+        return decode_setting(mut config, value, path, names) catch {
+            Error { .. } => return
+        }
+    }
+    if !atomic_dynamic_entry(path) && path[0] != "agent" && value is .Table(table) {
+        let child = path.to_vec()
+        for index in sorted_table_entries(table) {
+            child.push(table[index].key.clone())
+            apply_user_value(mut config, table[index].value, child, names, contents, source, mut recovery)
+            child.truncate(path.len())
+        }
+        return
+    }
+    if (try decode_setting(mut config, value, path, names)) is .Err(error) {
+        let fallback = setting_fallback(mut recovery, path)
+        let message = sanitize_deserialize_error(error)
+        recovery.diagnostics.push(diagnostic_for_path(contents, source.clone(), "CFG102", .Error,
+            path, move message, move fallback))
+    }
 }
 
 /// Improvement 10. Decode one merged field or atomic entry. Commit only on
@@ -39,17 +69,188 @@ priv fn decode_setting(
     path: [str],
     names: Names
 ) fails { Error } {
-    todo.port<()>("improvement 10 decode_setting")
-    decode_setting(mut config, value, path, names)?
+    if unavailable_setting(path, value) is .Some(message) { fail Error { message } }
+    if path.len() == 1 {
+        config.read_field(path[0], value, names.actions)?
+        return
+    }
+    if atomic_dynamic_entry(path) {
+        decode_dynamic_entry(mut config, value, path, names.actions)?
+        return
+    }
+    if path[0] == "lsp" {
+        config.lsp.read_field(path[1], value, names.actions)?
+        return
+    }
+
+    let entries: Vec<toml.Entry> = []
+    config.write_fields(mut entries, path[0])?
+    let candidate = toml.Value.Table(move entries)
+    merge_at_path(mut candidate, path, move value.clone())
+    let .Some(merged) = value_at_path(candidate, path[..1]) else {
+        fail Error { message: "missing merged configuration field" }
+    }
+    config.read_field(path[0], merged, names.actions)?
 }
 
 /// Improvement 10. Identify requests for helix, Felix actions, Husk plugins or
 /// the Husk server before generic decoding. Report the specific unavailability
 /// in user diagnostics and strict errors. Leave arbitrary plugin data alone.
 priv fn unavailable_setting(path: [str], value: toml.Value) -> Option<str> {
-    todo.port("improvement 10 unavailable_setting")
+    if path.is_empty() { return .None }
+    if path[0] == "editing_model" && value is .Str("helix") { return .Some(HELIX_UNAVAILABLE) }
+    if path[0] == "plugins" && path.len() == 2 && value is .Str(file) && file.ends_with(".hk") {
+        return .Some(HUSK_UNAVAILABLE)
+    }
+    if path[0] == "lsp" && path.len() == 3 && path[1] == "servers" && path[2] == "husk" {
+        return .Some(HUSK_UNAVAILABLE)
+    }
+    if path[0] == "languages" && path.len() == 2
+        && value_at_path(value, ["lsp", "server"]) is .Some(.Str("husk")) {
+        return .Some(HUSK_UNAVAILABLE)
+    }
+    if (path.len() == 1 && path[0] is "plugins" | "lsp" | "languages")
+        || (path.len() == 2 && path[0] == "lsp" && path[1] == "servers") {
+        if value is .Table(table) {
+            let child = path.to_vec()
+            for entry in table {
+                child.push(entry.key.clone())
+                if unavailable_setting(child, entry.value) is .Some(reason) { return .Some(move reason) }
+                child.truncate(path.len())
+            }
+        }
+    }
+    .None
 }
 
 priv fn sanitize_deserialize_error(error: Error) -> str {
+    if error.message == HELIX_UNAVAILABLE || error.message == HUSK_UNAVAILABLE {
+        return error.message.clone()
+    }
     "value does not match the expected configuration type"
+}
+
+priv fn atomic_dynamic_entry(path: [str]) -> bool {
+    (path.len() == 2 && path[0] is "plugins" | "plugin_permissions" | "languages")
+        || (path.len() == 3 && ((path[0] == "lsp" && path[1] == "servers")
+            || (path[0] == "matchit" && path[1] == "languages")))
+}
+
+priv fn apply_user_layer(
+    mut config: Config,
+    value: toml.Value,
+    names: Names,
+    contents: str,
+    source: ConfigDiagnosticSource,
+    mut recovery: Recovery
+) fails { Error } {
+    let .Table(table) = value else {
+        fail Error { message: "user config must contain a top-level TOML table" }
+    }
+    let order = sorted_table_entries(table)
+    if try_merge_valid_user_config(mut config, value, table, order, names) { return }
+    for index in order {
+        let path = [table[index].key.clone()]
+        apply_user_value(mut config, table[index].value, path, names, contents, source, mut recovery)
+    }
+}
+
+/// Accept ordinary settings together. Capability-bearing sections and dynamic
+/// entries need their own replacement and quarantine rules even on success.
+priv fn try_merge_valid_user_config(
+    mut config: Config,
+    user: toml.Value,
+    table: [toml.Entry],
+    order: [u64],
+    names: Names
+) -> bool {
+    for entry in table {
+        if entry.key is "keys" | "plugins" | "plugin_permissions" | "plugin_config"
+            | "agent" | "languages" | "matchit" { return false }
+    }
+    if value_at_path(user, ["lsp", "servers"]).is_some()
+        || first_unknown_path(user, [], names).is_some() { return false }
+
+    // Reapplying a valid ordinary field during recovery leaves it unchanged.
+    // Defer revide because only a successful bulk merge keeps empty child tables.
+    for index in order {
+        let entry = table[index]
+        if entry.key == "revide" { continue }
+        if (try merge_section(mut config, entry, names)).is_err() { return false }
+    }
+    if value_at_path(user, ["revide"]) is .Some(settings) {
+        return (try decode_setting(mut config, settings, ["revide"], names)).is_ok()
+    }
+    true
+}
+
+priv fn quarantine(mut config: Config, recovery: Recovery) {
+    for plugin in recovery.disabled_plugins.items_view() { let _ = config.plugins.remove(plugin) }
+    for plugin in recovery.disabled_permissions.items_view() {
+        let _ = config.plugin_permissions.remove(plugin)
+    }
+    for server in recovery.disabled_servers.items_view() { let _ = config.lsp.servers.remove(server) }
+    if recovery.disable_agent {
+        config.disable_ai = true
+        config.agent = AgentConfig.default()
+        let _ = config.plugins.remove("agent")
+    }
+    if recovery.disable_lsp {
+        config.lsp.enabled = false
+        config.lsp.servers.clear()
+    }
+}
+
+// A dynamic entry supplied by the user replaces the embedded entry in full.
+priv fn decode_dynamic_entry(
+    mut config: Config,
+    value: toml.Value,
+    path: [str],
+    actions: ActionNames
+) fails { Error } {
+    let key = path[path.len() - 1].clone()
+    match path[0] {
+        "plugins" => config.plugins.insert(move key, decode_scalar<str>(value, "a string")?),
+        "plugin_permissions" => {
+            let permissions = read_record<PluginPermissions>(value, actions, "PluginPermissions")?
+            config.plugin_permissions.insert(move key, move permissions)
+        },
+        "languages" => {
+            let language = read_record<LanguageConfig>(value, actions, "LanguageConfig")?
+            config.languages.insert(move key, move language)
+        },
+        "lsp" => config.lsp.servers.insert(move key, decode_server(value, actions)?),
+        "matchit" => {
+            let language = read_record<MatchitLanguageConfig>(value, actions, "MatchitLanguageConfig")?
+            config.matchit.languages.insert(move key, move language)
+        },
+        _ => assert false,
+    }
+}
+
+priv fn setting_fallback(mut recovery: Recovery, path: [str]) -> str {
+    match path[0] {
+        "plugins" if path.len() == 2 => {
+            let _ = recovery.disabled_plugins.insert(path[1].clone())
+            "disabled the affected plugin"
+        },
+        "plugin_permissions" if path.len() == 2 => {
+            let _ = recovery.disabled_permissions.insert(path[1].clone())
+            "removed the affected plugin permission"
+        },
+        "lsp" if path.len() == 3 && path[1] == "servers" => {
+            let _ = recovery.disabled_servers.insert(path[2].clone())
+            "disabled the affected language server"
+        },
+        "languages" if path.len() == 2 => "ignored the affected language definition",
+        "agent" => {
+            recovery.disable_agent = true
+            "disabled agent support"
+        },
+        "lsp" => {
+            recovery.disable_lsp = true
+            "disabled LSP support"
+        },
+        _ => "kept the previous valid value",
+    }
 }
