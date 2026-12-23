@@ -1,4 +1,5 @@
 model: ada
+effort: xhigh
 write: pkg/cmark/tree.blood
 write: pkg/cmark/items.blood
 write: pkg/cmark/allocations.blood

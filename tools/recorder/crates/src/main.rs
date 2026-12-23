@@ -4,6 +4,7 @@ mod filetype;
 mod jsonc;
 mod lua;
 mod minisign;
+mod search;
 mod skim;
 mod syntax;
 mod unicode;
@@ -14,6 +15,7 @@ fn main() {
         Some("filetypes") => filetype::record(),
         Some("interpreters") => filetype::record_interpreters(),
         Some("filetype-speed") => filetype::show_speed(),
+        Some("search") => search::record(),
         Some("skim") => skim::record(),
         Some("skim-history") => skim::show_history(),
         Some("skim-speed") => skim::show_speed(),
