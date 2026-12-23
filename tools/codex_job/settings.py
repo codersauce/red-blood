@@ -21,4 +21,5 @@ RUST_SOURCES = {"red": Path.home() / "code/red", "vimlet": Path.home() / "code/v
 
 # Workers never change these. Fixtures come from running Rust red or Neovim, not from a model.
 LOCKED_ANYWHERE = {"fixtures"}
-LOCKED_AT_TOP = {"tasks", "tools", ".claude", ".git", ".jobs", "PLAN.md", "PORTING.md", "RESEARCH.md"}
+LOCKED_AT_TOP = {"tasks", "tools", ".claude", ".git", ".jobs",
+                 "PLAN.md", "IMPROVEMENTS.md", "PORTING.md", "RESEARCH.md"}

@@ -4,7 +4,7 @@ You are helping to port red, a terminal editor written in Rust, to a new languag
 
 - **Work only in your folder**, which is named near the end of this message. It's your own copy of the project. Other folders belong to other jobs. The Rust code is in `rust/red` and `rust/vimlet`, next to `worktrees`, and is read-only.
 - **Do the whole task yourself**, without starting other agents.
-- **Port the Rust as it is.** Keep its behavior and edge cases, including anything that looks like a bug. Report suspected bugs instead of fixing them.
+- **Follow the signatures and the improvements your task names.** `IMPROVEMENTS.md` describes them by number. Port everything else as the Rust does it, including its edge cases and anything that looks like a bug. Report other bugs instead of fixing them.
 - **Don't write Blood from memory.** It's new and changes often. Follow the reference below, and look functions up with `blood map --sig 'std.text.*'` and `blood show --docs std.text.push_char`.
 - **Write for the people who will maintain this.** Follow "Code style" in the porting guide.
 - **Compile and test as you go.** Finish when the check at the end of this message passes and `blood lint` has no findings, or when you're stuck and can say why.

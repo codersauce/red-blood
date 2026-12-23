@@ -5,12 +5,13 @@ description: Rules and context for porting the red editor and its vimlet library
 
 # Port red to Blood
 
-red is a terminal editor and vimlet is its Vim engine. Both are written in Rust. The goal is a Blood version that behaves the same way. This is a port, not a redesign.
+red is a terminal editor and vimlet is its Vim engine. Both are written in Rust. The goal is a Blood version that behaves the same way. Its design only changes where `IMPROVEMENTS.md` says so.
 
-Three files at the project root hold the context:
+Four files at the project root hold the context:
 
 - `RESEARCH.md`: measurements, the rules red depends on, what Blood covers and lacks, probe results, and lessons from other AI ports. Read it before planning or starting a new area.
-- `PLAN.md`: the approved plan, with the strategy, the pinned commits, and which Blood files each Rust file becomes. If it doesn't exist yet, write it and get it approved before porting any code.
+- `PLAN.md`: the approved plan, with the strategy, the pinned commits, which Blood files each Rust file becomes, and when to wait for the user's OK.
+- `IMPROVEMENTS.md`: the numbered design improvements, and the behavior each one has to keep.
 - `PORTING.md`: the code style, and how each Rust pattern is written in Blood. Follow it in everything you write. The pilot starts the patterns, from the "Look-alikes" section of `RESEARCH.md`.
 
 ## Sources
@@ -30,13 +31,13 @@ Two habits prevent accidents:
 
 ## How to port
 
-1. **Rust red decides what's correct.** Neovim decides Vim questions inside vimlet. If the Rust behavior looks like a bug, port it as it is and note it, because fixing while translating hides regressions.
+1. **Rust red decides what's correct.** Neovim decides Vim questions inside vimlet. The port fixes the problems listed in `PLAN.md`. If anything else looks like a bug, port it as it is and note it, because fixing while translating hides regressions.
 2. **Build the check first.** Before translating an area, record what Rust red does there as fixtures both versions can run: starting text, config, inputs, and the state after each input.
 3. **Never weaken a check to make it pass.** Changing a fixture, snapshot, tolerance or skip list needs the user's approval and its own commit. Other AI ports shipped bugs behind loosened assertions.
-4. **Translate first, redesign later.** Keep names and the order of operations close to the Rust, so both can be compared, but split big files and functions as `PORTING.md` describes. Depart further only where Blood has no equivalent, such as async, stored closures or shared ownership, and add the pattern you chose to `PORTING.md`.
+4. **Translate, don't improvise.** Keep names and the order of operations close to the Rust, so both can be compared, but split big files and functions as `PORTING.md` describes. Depart further only for a planned improvement, or where Blood has no equivalent, such as async, stored closures or shared ownership. Add the pattern you chose to `PORTING.md`.
 5. **Don't stub to get a build.** Code that isn't ported yet should fail loudly and be listed in `PLAN.md`.
 6. **Turn repeated mistakes into rules.** When the same error shows up twice, add it to `PORTING.md`, or to an automated check if one can catch it.
-7. **Review with fresh eyes.** Give a reviewer the Rust, the Blood and the fixtures, but not the author's reasoning, and ask it to find differences in behavior. No model reviews its own work.
+7. **Review with fresh eyes.** Give a reviewer the Rust, the Blood, the fixtures and the task's improvements, but not the author's reasoning, and ask it to find differences in behavior. No model reviews its own work.
 8. **Keep parallel agents apart.** Give each its own worktree, and don't let them use `git stash` or `git reset`. Agents sharing a folder have overwritten each other's work.
 
 ## Handing work to Codex
@@ -50,7 +51,7 @@ You plan, write the checks, split the work, review and merge. Codex workers in a
 | `astra` | Work a check can prove, which is most of it: translating a module, C bindings, compile errors. |
 | `ada` | Work no check can prove, or where a mistake is expensive: the text buffer, crash safety, memory shared with C. Also anything Astra failed twice, and reviews of Astra's work. |
 
-- **Keep tasks small.** One module or one group of functions, with a check that fails before the work and passes after it.
+- **Keep tasks small.** One module or one group of functions, with a check that fails before the work and passes after it. Name the improvements it includes, or say there are none.
 - **A passing check isn't a review.** Read the diff and the worker's notes before you merge, and send back code that's hard to read. Review Ada's work yourself.
 - **Let Ada go first, then Astra.** When Ada solves a new kind of problem, put the pattern in `PORTING.md` so Astra can do the rest.
 - **Go by results.** Run the first few vimlet tasks on both models. Compare them with `tools/codex-job log`, and update this table when it turns out wrong.
