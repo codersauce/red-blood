@@ -7,20 +7,86 @@ pub fn ImageStage.seal_fingerprints(
     images: ImageRuntime,
     buffer: red.ui.RenderBuffer
 ) {
-    todo.port("src/editor/markdown_images.rs:716 seal_fingerprints")
+    if !stage.frame_open { return }
+    stage.staged.retain { image => image.decoded.is_none() || image.painted > 0 }
+    for image in mut stage.staged {
+        if image.decoded is .Some(id) {
+            let size = graphics_pixel_size(ImageRuntime.decoded(images, id), image.cols, image.total_rows, images.cell)
+            image.pixel_w = size.0
+            image.pixel_h = size.1
+            image.rows = std.num.max(image.painted, 1)
+            image.source = kitty_source_rect(size.0, size.1, image.total_rows, image.first_index, image.rows)
+        }
+        if image.cells.is_none() && image.painted > 0 && image.painted >= image.rows {
+            let rect = staged_rect(image)
+            rect.height = std.num.max(rect.height, 1)
+            image.cells = .Some(hash_region(buffer, rect))
+        }
+    }
 }
 
 /// Queues graphics that no overlay has covered. Returns whether that set changed.
 pub fn ImageRuntime.commit_visible(mut images: ImageRuntime, buffer: red.ui.RenderBuffer) -> bool {
-    todo.port("src/editor/markdown_images.rs:748 commit_visible")
+    if !images.stage.frame_open { return false }
+    let visible: Vec<(u32, u32)> = []
+    let pending: Vec<PendingDraw> = []
+    for index in 0..images.stage.staged.len() {
+        let image: view StagedImage = images.stage.staged[index]
+        let rect = staged_rect(image)
+        let draw = PendingDraw {
+            id: image.id, x: image.x, y: image.y, cols: image.cols, rows: image.rows,
+            signature: image.signature, protocol: image.protocol, staged_index: index,
+            source: image.source, placement_id: 1
+        }
+        if image.protocol == .Kitty {
+            queue_kitty_pieces(mut pending, image, draw, rect, buffer.overlay_rects)
+        } else {
+            if image.cells is .Some(cells) && hash_region(buffer, rect) != cells { continue }
+            if !image_hidden_by_overlays(rect, buffer.overlay_rects) { pending.push(draw) }
+        }
+    }
+    for draw in pending { visible.push((draw.id, draw.placement_id)) }
+    images.stage.pending.append_move(move pending)
+    visible.sort()
+    let changed = visible != images.visible_ids
+    images.visible_ids = move visible
+    changed
 }
 
 pub fn ImageRuntime.graphics_payload(mut images: ImageRuntime, force: bool) -> str {
-    todo.port("src/editor/markdown_images.rs:832 graphics_payload")
+    if !images.stage.frame_open { return "" }
+    images.stage.frame_open = false
+    let pending = std.mem.take(mut images.stage.pending)
+    let out = ""
+    let next: Map<(u32, u32), ImagePlacement> = []
+    // On forced redraw the old IDs must be deleted before any new upload.
+    if force {
+        retire_placements(mut images, next, true, mut out)
+        images.placed.clear()
+    }
+    for draw in pending {
+        let key = (draw.id, draw.placement_id)
+        let placement = ImagePlacement {
+            x: draw.x, y: draw.y, cols: draw.cols, rows: draw.rows, signature: draw.signature,
+            protocol: draw.protocol, source: draw.source, placement_id: draw.placement_id
+        }
+        let unchanged = images.placed.lookup(key) == .Some(placement)
+        emit_image_draw(mut images, draw, unchanged, mut out)
+        next.insert(key, placement)
+    }
+    retire_placements(mut images, next, false, mut out)
+    images.placed = move next
+    images.stage.staged.clear()
+    ImageRuntime.collect_pixels(mut images)
+    out
 }
 
 pub fn ImageRuntime.shutdown_sequence(images: ImageRuntime) -> str {
-    todo.port("src/editor/markdown_images.rs:940 shutdown_sequence")
+    let kitty = TerminalHints.prefer_kitty(images.hints) || images.probe.kitty
+    for placed in images.placed.values_view() {
+        if placed.protocol == .Kitty { kitty = true }
+    }
+    if kitty { wrap_protocol(images.hints.tmux, kitty_delete_all()) } else { "" }
 }
 
 /// Reads and decodes right away, as in Rust, so that a changed picture shows with the next paint.
@@ -28,25 +94,167 @@ pub fn ImageRuntime.ensure_local(
     mut images: ImageRuntime,
     path: str
 ) needs { ImageFiles } {
-    todo.port("src/editor/markdown_images.rs:954 ensure_local")
+    if images.checked.get_cloned(path) == .Some(images.paint_number) { return }
+    images.checked.insert(path.clone(), images.paint_number)
+    images.disk_checks += 1
+    let meta = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let modified: Option<(i64, u32)> = .None
+    let len: u64 = 0
+    if meta is .Ok(stat) {
+        let ns = stat.modified.ns
+        modified = .Some((ns / 1_000_000_000, (ns % 1_000_000_000).to_u32()))
+        len = stat.len
+    }
+    if images.local.get_view(path) is .Some(slot) {
+        if meta.is_ok() && slot.modified == modified && slot.len == len { return }
+        if meta.is_err() && slot.result is .Some(.Err(_)) && slot.len == 0 { return }
+        images.retired = true
+    }
+    let result: Result<PixelId, str> = match meta {
+        .Err(e) if e.kind == .NotFound => .Err("not found"),
+        .Err(_) => .Err("unreadable"),
+        .Ok(stat) if stat.kind != .File => .Err("not a file"),
+        .Ok(_) if len > MAX_IMAGE_BYTES => .Err("too large"),
+        .Ok(_) => load_local_pixels(mut images, path),
+    }
+    images.local.insert(path.clone(), LocalSlot { modified, len, result: .Some(move result) })
+    images.epoch = images.epoch.wrapping_add(1)
+    ImageRuntime.collect_pixels(mut images)
 }
 
 /// Without a host, which only the main loop has, the picture fails with "download unavailable".
 pub fn ImageRuntime.ensure_remote(mut images: ImageRuntime, move url: str, host: Option<view ImageHost>) {
-    todo.port("src/editor/markdown_images.rs:990 ensure_remote")
+    if images.remote.contains(url) || images.inflight.contains(url) { return }
+    let .Some(worker) = host else {
+        images.remote.insert(move url, .Failed("download unavailable"))
+        return
+    }
+    images.next_request += 1
+    if !ImageHost.submit(worker, images.next_request, url.clone()) {
+        images.deferred.insert(move url, true)
+        return
+    }
+    let _ = images.deferred.remove(url)
+    images.inflight.insert(url.clone(), images.next_request)
+    images.remote.insert(move url, .Loading)
 }
 
 pub fn ImageRuntime.pixels_for(
     images: ImageRuntime,
     source: ImageSource
 ) -> (Option<PixelId>, Option<str>) {
-    todo.port("src/editor/markdown_images.rs:1008 pixels_for")
+    match source {
+        .Local(path) => {
+            if images.local.get_view(path) is .Some(slot) {
+                if slot.result is .Some(.Ok(id)) { return (.Some(id), .None) }
+                if slot.result is .Some(.Err(note)) { return (.None, .Some(note.clone())) }
+            }
+            (.None, .Some("unreadable"))
+        }
+        .Remote(url) => {
+            if images.remote.get_view(url) is .Some(slot) {
+                if slot is .Ready(id) { return (.Some(id), .None) }
+                if slot is .Failed(note) { return (.None, .Some(note.clone())) }
+            }
+            (.None, .Some("loading"))
+        }
+    }
 }
 
 pub fn ImageStage.id_for(mut stage: ImageStage, buffer: red.text.buffer.BufferId, line: u64) -> u32 {
-    todo.port("src/editor/markdown_images.rs:1027 id_for")
+    let key = (buffer, line)
+    if stage.ids.lookup(key) is .Some(id) { return id }
+    stage.next_id = std.num.max(stage.next_id.wrapping_add(1), 1)
+    stage.ids.insert(key, stage.next_id)
+    stage.next_id
 }
 
 priv fn remote_slot(mut images: ImageRuntime, move result: Result<DecodedImage, Error>) -> RemoteSlot {
-    todo.port("src/editor/markdown_images.rs:1037 remote_slot")
+    match move result {
+        .Ok(image) => .Ready(store_image_pixels(mut images, move image)),
+        .Err(error) => .Failed(error.message.clone()),
+    }
+}
+
+priv fn load_local_pixels(mut images: ImageRuntime, path: str) -> Result<PixelId, str> needs { ImageFiles } {
+    let bytes = read_local_image(path) catch { e => return .Err(e.message.clone()) }
+    let image = decode_image_bytes(bytes) catch { e => return .Err(e.message.clone()) }
+    image.pixel_hash = .Some(image_pixel_hash(image))
+    .Ok(store_image_pixels(mut images, move image))
+}
+
+priv fn staged_rect(image: StagedImage) -> red.ui.ScreenRect {
+    .{ x: image.x.to_u64(), y: image.y.to_u64(), width: image.cols.to_u64(), height: image.rows.to_u64() }
+}
+
+// Kitty images sit above cells, so a popup has to split the placement.
+priv fn queue_kitty_pieces(
+    mut pending: Vec<PendingDraw>,
+    image: StagedImage,
+    draw: PendingDraw,
+    rect: red.ui.ScreenRect,
+    overlays: [red.ui.ScreenRect]
+) {
+    let pieces = uncovered_cell_rects(rect, overlays)
+    pieces.sort_by { a, b => if a.y == b.y { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
+    let full = pieces.len() == 1 && pieces[0] == rect
+    let w = if image.pixel_w == 0 { std.num.max(image.cols, 1).to_u32() } else { image.pixel_w }
+    let h = if image.pixel_h == 0 { std.num.max(image.rows, 1).to_u32() } else { image.pixel_h }
+    let base = image.source ?? KittySourceRect { x: 0, y: 0, w, h }
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        pending.push(PendingDraw {
+            placement_id: if full { 1 } else { i.to_u32() + 2 },
+            x: placement_cell(piece.x), y: placement_cell(piece.y),
+            cols: placement_cell(piece.width), rows: placement_cell(piece.height),
+            source: source_for_piece(rect, piece, base, h), ..draw
+        })
+    }
+}
+
+priv fn placement_cell(value: u64) -> u16 {
+    std.num.min(value, std.u16.MAX.to_u64()).to_u16()
+}
+
+priv fn emit_image_draw(mut images: ImageRuntime, draw: PendingDraw, unchanged: bool, mut out: str) {
+    let kitty = draw.protocol == .Kitty
+    let upload = kitty && images.transmitted.lookup(draw.id) != .Some(draw.signature)
+    if unchanged && !upload { return }
+    if upload {
+        out.push(encoded_draw(images, draw))
+        images.transmitted.insert(draw.id, draw.signature)
+    }
+    out.push("\x1b[${draw.y.wrapping_add(1)};${draw.x.wrapping_add(1)}H")
+    if kitty {
+        let place = kitty_place(draw.id, draw.placement_id, draw.cols, draw.rows, draw.source)
+        out.push(wrap_protocol(images.hints.tmux, place))
+    } else {
+        out.push(encoded_draw(images, draw))
+    }
+}
+
+priv fn encoded_draw(images: ImageRuntime, draw: PendingDraw) -> str {
+    let staged: view StagedImage = images.stage.staged[draw.staged_index]
+    let payload = if staged.decoded is .Some(id) {
+        StagedImage.encode_pixels(staged, ImageRuntime.decoded(images, id))
+    } else { staged.payload.clone() }
+    if images.hints.tmux { tmux_passthrough(payload) } else { move payload }
+}
+
+// Rust visits a HashMap here. Sort deletes by image and placement ID.
+priv fn retire_placements(
+    mut images: ImageRuntime,
+    next: Map<(u32, u32), ImagePlacement>,
+    force: bool,
+    mut out: str
+) {
+    let keys = images.placed.keys()
+    keys.sort()
+    for key in keys {
+        if next.contains(key) { continue }
+        let assert .Some(placed) = images.placed.lookup(key)
+        if placed.protocol != .Kitty { continue }
+        out.push(wrap_protocol(images.hints.tmux, kitty_delete_placement(key.0, key.1)))
+        if force { let _ = images.transmitted.remove(key.0) }
+    }
 }

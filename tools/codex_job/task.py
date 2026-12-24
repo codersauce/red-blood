@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .common import Stop
-from .settings import EFFORTS, LOCKED_ANYWHERE, LOCKED_AT_TOP, MODELS
+from .settings import EFFORTS, LOCKED_ANYWHERE, LOCKED_AT_TOP, MODELS, ROOT
 
 BLOOD = Path.home() / ".blood"
 BLOOD_REFERENCE = ("SKILL.md", "references/language.md", "references/traps.md", "references/errors.md")
@@ -50,7 +50,9 @@ def read_task(path):
         if key not in ("model", "effort", "kind", "on", "check", "write") or not value:
             raise Stop(2, f"{path.name}: can't read the header line {line!r}")
         if key == "write":
-            task.write.append(value)
+            # A folder needs the slash, or nothing in it counts as allowed.
+            is_folder = not value.endswith("/") and (ROOT / value).is_dir()
+            task.write.append(value + "/" if is_folder else value)
         else:
             setattr(task, key, value)
     if problem := find_problem(task):
