@@ -17,6 +17,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
 - **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
+- In `red/syntax`, one word in the tests that compare trees (`Documents.without_time_limits()`), done
 - Later a few lines in `red/cli.blood`, `red/program.blood`, `red/startup.blood` and `red/session/old_sessions.blood`
 
 The plugin session writes its own test editor for `red plugin test` and `try` in `red/editor/plugins/fixture.blood`. It doesn't wait for this.
@@ -193,7 +194,7 @@ From `IDEAS.md`, none of them built:
 1. **The public repo** `fcoury/red-blood-libs` has one commit, `91547cc`. [Its first run on Linux x86-64](https://github.com/fcoury/red-blood-libs/actions/runs/51500171102) passed. It covers the libraries as of `76b7862`. Later changes to them, and all of `red`, haven't run on x86-64. Every later push needs the user's OK. `tools/linux/workflow.yml` has the newer `actions/checkout@v7` for then.
 2. **13 finished job folders** in `.jobs` can't be cleaned, because workers left extra files in them. They take space but do no harm.
 3. **Two tests can hit the 30-second limit** on a very busy Mac: `resident memory stays bounded over 20000 edits and questions` and `rust indents after edits agree with Rust`. The full checks use `--timeout 120`.
-4. **One test in `red/syntax` failed once** (24 December, 10:15, while a full check was running next to it) and passed in five runs after that. I didn't keep its name. The tests in `programs_tests.blood` that give a child program one second to end are the most likely.
+4. **The test in `red/syntax` that failed once** (24 December, 10:15) ran into the time that red allows for a parse: 1.5 seconds, and 25 ms for an indentation. On a busy Mac that isn't always enough. The parse is then refused, as in Rust red, and tests that only wanted to compare trees failed with it. I don't have the name of the test from that morning, but with the tests slowed down on purpose (`taskpolicy -b`), `sample edits` and `resident memory stays bounded` failed in the second run. Those comparisons run without the limit now, as the recordings do, and the limit keeps its own tests. Commit f2f3e0a.
 5. **`red/editor` isn't fully tested on Linux at the moment.** Its tests take more than the 300 seconds or 8 GB that `tools/linux/check` allows, and the check ended without saying so. The plugin session changes it to run the tests in parts, and to fail if the last line is missing.
 
 ## Killing the editor while someone types
