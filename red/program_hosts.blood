@@ -1,0 +1,114 @@
+// Workers that serve child programs, pickers and the workspace search, from src/main.rs and src/editor.rs.
+// Rust red gives each its own Tokio task. Here one scope owns them all.
+namespace red.program
+
+/// Carries the standard library's wakes to the terminal reader, which has a wake pipe of its own.
+priv struct ReaderWakes {
+    priv wake: std.sys.Waker
+    priv poller: Mutex<Option<std.sys.Poller>>
+    priv stopping: Atomic<bool>
+}
+
+/// Improvement 3. Start the workers, run the editor, then join all of them, also when it fails.
+priv fn run_with_hosts(
+    mut editor: red.editor.Editor,
+    mut services: red.editor.Services,
+    waker: tty.Waker,
+    logger: Option<red.system.logger.Logger>,
+    move store: red.syntax.highlighter.LanguageStore
+) needs {
+    Host, red.editor.ActionServices, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl,
+    red.editor.Workers, red.editor.PreferencesWriter
+} fails { red.editor.Error } {
+    let languages = Mutex.new<Option<red.syntax.highlighter.LanguageStore>>(.Some(move store))
+    defer close_languages(move languages)
+    let wakes = open_reader_wakes()?
+    defer close_reader_wakes(move wakes)
+    let search = red.editor.WorkspaceSearchService.new(red.search.WorkspaceSearch.from_env())
+    defer red.editor.WorkspaceSearchService.close(move search)
+    let requests = std.sync.Channel.unbounded<red.editor.PickerColorsRequest>()
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.unbounded<red.editor.PickerColorsReply>()
+    defer std.sync.Channel.release(move replies)
+    // A reload of the languages has to replace the channels and this number.
+    let colors = red.editor.PickerColors { store_id: std.sync.next_unique_id(), requests, replies }
+
+    let result = scope {
+        let relay = fork { relay_wakes(wakes, waker) }
+        let searching = fork { search.serve(wakes.wake) }
+        let coloring = fork { color_previews(colors, languages, waker) }
+        let (result, ids) = {
+            let lent = services.lend()
+            lent.reader_wake = .Some(wakes.wake)
+            lent.workspace_search = .Some(search)
+            lent.picker_colors = .Some(colors)
+            let ended = try editor.run_with_children(mut lent, waker, logger)
+            (move ended, lent.take_ids())
+        }
+        services.restore_ids(move ids)
+        // The editor closed these already, unless it failed before it could.
+        requests.close()
+        search.shutdown()
+        std.tasks.Task.join_ok(move coloring)
+        std.tasks.Task.join_ok(move searching)
+        wakes.stopping.store(true, .Release)
+        wakes.wake.wake()
+        std.tasks.Task.join_ok(move relay)
+        move result
+    }
+    (move result)?
+}
+
+// A linear store can't be lent to a thread, so the slot hands it over.
+priv fn color_previews(
+    colors: red.editor.PickerColors,
+    slot: Mutex<Option<red.syntax.highlighter.LanguageStore>>,
+    waker: tty.Waker
+) needs { red.syntax.highlighter.Queries, tty.WakeSys, langpack.Runtime } {
+    let assert .Some(store) = slot.with { pending => pending.take() }
+    red.editor.run_picker_colors(colors, store, waker)
+    red.syntax.highlighter.LanguageStore.close(move store)
+}
+
+priv fn close_languages(
+    move slot: Mutex<Option<red.syntax.highlighter.LanguageStore>>
+) needs { langpack.Runtime } {
+    if move Mutex.into_inner(move slot) is .Some(store) { red.syntax.highlighter.LanguageStore.close(move store) }
+}
+
+priv fn open_reader_wakes() -> ReaderWakes needs { std.sys.Poll } fails { red.editor.Error } {
+    let poller = std.sys.Poll.open() catch { error => fail terminal_error(error) }
+    let wake = poller.waker(std.sys.Token { raw: 1 }) catch {
+        error => {
+            std.sys.Poll.close(mut poller) catch { failed => fail terminal_error(failed) }
+            fail terminal_error(error)
+        },
+    }
+    ReaderWakes { wake: move wake, poller: Mutex.new(.Some(move poller)), stopping: Atomic.new(false) }
+}
+
+/// Without the poller, workers can no longer wake the reader. The editor still
+/// looks at their replies on every turn of its size timer.
+priv fn relay_wakes(wakes: ReaderWakes, waker: tty.Waker) needs { std.sys.Poll, tty.WakeSys, std.sys.Stdio } {
+    let assert .Some(source) = wakes.poller.with { pending => pending.take() }
+    let poller = move source
+    let events: Vec<std.sys.PollEvent> = []
+    while !wakes.stopping.load(.Acquire) {
+        if (try std.sys.Poll.wait(mut poller, mut events, .None)).is_err() { break }
+        waker.wake()
+    }
+    close_wake_poller(mut poller)
+}
+
+priv fn close_wake_poller(mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio } {
+    if (try std.sys.Poll.close(mut poller)) is .Err(error) { std.sys.Stdio.eprintln(terminal_error(error).message) }
+}
+
+priv fn close_reader_wakes(move wakes: ReaderWakes) needs { std.sys.Poll, std.sys.Stdio } {
+    let ReaderWakes { wake, poller, .. } = move wakes
+    std.sys.Waker.release(move wake)
+    if move Mutex.into_inner(move poller) is .Some(source) {
+        let unused = move source
+        close_wake_poller(mut unused)
+    }
+}
