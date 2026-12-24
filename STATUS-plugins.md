@@ -48,10 +48,10 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
 | G. Programs | Rust's tests | done | done | done |
-| I. Panels | 96 walks | done | running, in three jobs | next, in seven parts |
-| Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | links, wrapping, code and diffs done, tables and the rest running |
-| J. Workspaces | 48 walks | done | done | all but the drawing, which is running |
-| H. JSON-RPC plugins | messages | done | next | - |
+| I. Panels | 96 walks | done | 118 from Rust done, the walks later | running, four of seven parts |
+| Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | done, all renderings pass |
+| J. Workspaces | 48 walks | done | done | done, all walks pass |
+| H. JSON-RPC plugins | 2,235 requests | done | running | after the tests |
 | K. Tools for authors | - | - | - | - |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.

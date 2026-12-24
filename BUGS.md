@@ -315,6 +315,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/lua/source.rs:62` | A plugin named as just `init.lua`, without a folder, can't load the modules next to it, because the empty folder name counts as "not there". `./init.lua` works. The port does the same. |
 | `src/ui/text_link.rs:58` | In Markdown, a link to `Mailto:` with a capital M counts as a file. The port does the same. |
 | `src/ui/markdown.rs:1122,1186` | In a pane one column wide, a control character right before a wide one, such as `界`, gets lost. The port does the same. |
+| `src/ui/markdown.rs:1447` | A table with only a header, such as `|a` followed by `|-`, isn't shown at all in a pane five columns wide. Reported by a worker, read in the code. The port does the same. |
+| `src/ui/markdown.rs:259` | In a pane one column wide, the bar in front of a quote (`>---`) is wider than the pane. Reported by a worker, read in the code. The port does the same. |
+| `src/plugin/workspace.rs:3050` | Showing a diff in a column too narrow for a wide character such as `界` treats the rest of the line as visible, although nothing is drawn. No effect was found. Reported by a worker, read in the code. The port does the same. |
+| `src/plugin/registry.rs:1716`, `src/editor/rpc_commands.rs:86` | A plugin in another language can answer a command and ask for an edit right after it. If red sees the answer first, it no longer knows which document the command belonged to, so the check that the edit goes to the same document is skipped. Suspected by a worker, not tested. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
