@@ -13,6 +13,7 @@ import shlex
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from .common import Stop, git, say, snapshot
 from .settings import (BLOOD_PACKAGES, JAIL, JOBS, MODELS, PACKAGES_IN_JAIL, PATIENCE, ROOT, RUST_SOURCES,
