@@ -58,7 +58,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 
 - Any change to a recording, a tolerance or a list of skipped cases
 - Anything else you'd notice that an improvement changes
-- Moving the red pin or the Blood version
+- Moving the red pin. The Blood version stays close to Blood's releases: you try each new one on a copy of the port and send a list of what has to change, and then I move it on a branch of its own. It reaches `main` once the jail has that version too.
 - Filing an issue about Blood, because it's posted publicly under your account
 - Creating the public GitHub repo, and every push to it
 - Where the Blood version gets released, how it updates itself, and what happens to the session folders you already have, before phase 11
@@ -69,7 +69,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 |---|---|
 | red | `a9af0d1feee8557da3e30a3a2dbe9032c2eae77c`, which is v0.17.0 plus one change (#563) |
 | vimlet | v0.2.1, `d497793177bdb3f5a42c8de7d81111009598e827`, the version red builds with |
-| Blood | 0.0.20, since the end of phase 2. Phases 0 to 2 were built with 0.0.19. |
+| Blood | 0.0.22, since 2026-12-24. Phases 0 to 2 were built with 0.0.19, and 0.0.20 came after that. |
 | Neovim | 0.12.1, for vimlet's test cases. This Mac has 0.12.2. |
 | C code we keep | Lua 5.5.1, tree-sitter 0.25.10 and red's bundled grammars, at the versions in red's `Cargo.lock` |
 
