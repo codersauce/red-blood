@@ -171,6 +171,29 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: a FIFO in place of a session's PID file hangs red
+
+- **Where:** `src/session_ipc/endpoint.rs:132`. `session_is_active` reads the PID file with `read_to_string`, which waits until somebody writes into a FIFO. Reading the token file has the same problem (`src/headless/mod.rs:334` and `343`).
+- **What happens:** `red --detach=x` and `red --attach=x` never return. Only somebody who may write into `~/.config/red/run` can cause it, so it's no danger from outside.
+- **Shortest test:** `mkfifo ~/.config/red/run/x.pid` next to a socket and a token with that name, then `red --attach=x`.
+- **Status:** confirmed with red's own function. The port refuses anything but a regular file.
+
+### red 0.17.0: an attached terminal makes room for any row number
+
+- **Where:** `src/main.rs:1201` and `1311`: `rows.resize_with(patch.row + 1, …)`. A row of `usize::MAX` overflows, and a merely big one takes all memory.
+- **Status:** found by reading. It takes a broken or hostile owner, which could do worse anyway. The port refuses rows from 4096 on.
+
+### red 0.17.0: changed rows may never reach an attached terminal
+
+- **Where:** `src/headless/mod.rs:198`. The owner redraws in the background, then a piece of a big paste arrives that isn't the last, then a heartbeat. The client's revision goes up without the rows that changed.
+- **Status:** suspected. A test of the port's version is being written.
+
+### red 0.17.0: with tables off, a click in Visual mode can hit another character
+
+- **Where:** `src/editor/mouse.rs:297`. A press ends Visual mode, which hides Markdown's markup again. Red remembers the rows from before the press only if tables are on.
+- **What happens:** the click is looked up in rows that aren't on the screen yet, so the cursor lands beside the character under the mouse.
+- **Status:** found by reading, not tried. The port uses the rows on the screen in all of Markdown.
+
 ### red 0.17.0: after a list was open, arrow keys and Delete do nothing until you leave Insert
 
 - **Where:** `continue_file_vim` in `src/editor/file_vim.rs:171`. The Vim engine types the text in Insert mode. Opening or closing a list, such as suggestions, the file picker or the command palette, is an action that it doesn't know. So red ends the engine's Insert, although the editor stays in Insert mode.

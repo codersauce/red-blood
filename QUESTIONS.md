@@ -1,10 +1,13 @@
 # Questions for the next stop
 
-1. May I list four recordings in `later.tsv`? Two draw Markdown tables, which comes in phase 8. One opens a Husk file, and the port leaves Husk out. The fourth is `damaged_reports`, where Rust red keeps reading from a language server that it says has stopped. `STATUS.md` has the details. The other 23 that waited pass by now.
-2. May I record 51 sessions with pictures again? They show `photo.jpg` or `gray.png`. Rust red's JPEG decoder rounds a little wrongly, and its next version gives exactly the port's pixels. So I'd use that one in the recorder's copy of red, and make `gray.png` an 8-bit picture.
-3. A second push to the public repo, once there's more to fix than the newer checkout action?
+1. A second push to the public repo, once there's more to fix than the newer checkout action?
 
 ## Decided
+
+On 2026-12-24:
+
+- **Four recordings for `later.tsv`:** yes to all. Two drew Markdown tables and pass by now, so they never got in. `comment_templates_follow_the_active_language-6` opens a Husk file, which the port leaves out, and in `damaged_reports` Rust red keeps reading a language server that it says has stopped. Both are listed as "never".
+- **The 51 sessions with `photo.jpg` or `gray.png`** may be recorded again with the corrected JPEG decoder, only in the recorder's copy of red. `gray.png` stays a 16-bit picture, so that something tests those.
 
 On 2026-12-23, during steps 3c and 3d:
 

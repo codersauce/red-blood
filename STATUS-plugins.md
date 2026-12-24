@@ -39,6 +39,7 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
 
 - **`red.buffers.close_scratch` only closes buffers that a plugin opened.** Rust red closes whatever has that number, also your unsaved file. No recording shows the difference. Commit d226ecd.
+- **Timers of plugins wait until a long counted mapping ends.** Rust red runs them in between, about every 50 ms. In the port they'd need the plugin host inside of the editor, which improvement 7 rules out. Macros do run them in between. Nothing gets lost, only later. Commit 8cb3169.
 - **A plugin can't undo an older edit while you're typing.** Rust red deletes the wrong text there, and `u` can't bring it back (`BUGS.md`). The port refuses. No recording shows the difference.
 - **The editor gets a plugin's call as it was read.** Rust red copies most of its 149 calls into a second list of 135 requests. Improvement 20 wants each call described once, so `PluginRequest` now holds the call itself. Plugins notice nothing. Commit 6bc4ea3.
 - **Showing a panel again won't crash the port.** Rust red draws the panel with an endless width there and ends. The port uses the real width. The recording leaves this case out, and the code comes with the panels.
