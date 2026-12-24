@@ -54,7 +54,10 @@ pub fn Editor.set_session_store(
     }
     let pending = Option.Some(move claim)
     host.files.with { files =>
-        if files.claim.is_none() { std.mem.swap(mut files.claim, mut pending) }
+        if files.claim.is_none() {
+            std.mem.swap(mut files.claim, mut pending)
+            files.replaying = replay_marker(first)
+        }
     }
     if move pending is .Some(unused) {
         red.session.EditorClaim.release(move unused) catch { error => fail session_error(error) }
@@ -133,8 +136,11 @@ priv fn persist_session_snapshot(
 
     let assert .Some(manager) = editor.sessions
     let first = manager.first.is_some()
+    let restarted = !first && journal_lost_track(editor)
     let position = if first {
         manager.position
+    } else if restarted {
+        restart_session_journal(mut editor, services)?
     } else {
         sync_session_journal(mut editor, services)?
     }
@@ -151,9 +157,12 @@ priv fn persist_session_snapshot(
             fail error
         },
     }
-    if forced || first {
+    if forced || first || restarted {
         receive_session_writer(mut editor, services, true)?
-        if editor.sessions is .Some(done) && done.saved is .Some(ticket) && ticket.number == number { return }
+        if editor.sessions is .Some(done) && done.saved is .Some(ticket) && ticket.number == number {
+            if restarted { resume_session_journal(mut editor, services) }
+            return
+        }
         fail Error { message: SESSION_SNAPSHOT_WARNING }
     }
 }
@@ -241,6 +250,7 @@ priv fn start_session_after_draw(
     let .Some(first) = manager.first else { return }
     let reason: red.session.Capture = if first is .Replayed { .Replayed } else { .Periodic }
     persist_session_snapshot(mut editor, services, reason)?
+    if reason == .Replayed { end_restored_steps(mut editor, services) }
 }
 
 /// After paint and publication call finish_replay or finish_set_aside with
@@ -274,218 +284,17 @@ priv fn finish_first_snapshot(
 
 /// After terminal cleanup, even on loop error, drain the previous ticket
 /// and force Quit with a fresh timestamp, even if unchanged. Do not rotate
-/// an incomplete startup or cover unacknowledged records. Report failure
-/// without skipping worker shutdown. The host closes the journal after join.
+/// an incomplete startup or cover unacknowledged records. The host closes the
+/// journal after join. As in Rust, a failure is only logged: whoever quits has
+/// saved the work or given it up, and after an error the last good files stay.
 priv fn finish_session_writes(
     mut editor: Editor,
     services: Services
-) needs { SessionStorage } fails { Error } {
+) needs { SessionStorage } {
     let .Some(manager) = editor.sessions else { return }
     if manager.first.is_some() { return }
-    persist_session_snapshot(mut editor, services, .Quit)?
-}
-
-/// Last pane in tree order wins, then the active pane overrides it.
-/// Use the same precedence as remember_window_positions in windows.blood.
-priv fn visible_buffer_positions(screen: Screen) -> Map<red.text.buffer.BufferId, (u64, u64, u64)> {
-    let positions: Map<red.text.buffer.BufferId, (u64, u64, u64)> = []
-    for pane in screen.window_manager.windows() {
-        positions.insert(pane.buffer_id, pane.position_in_buffer())
-    }
-    let active = window(screen)
-    positions.insert(active.buffer_id, active.position_in_buffer())
-    move positions
-}
-
-/// Hidden documents use their remembered position.
-priv fn session_buffer_position(
-    buffer: red.text.buffer.Buffer,
-    positions: Map<red.text.buffer.BufferId, (u64, u64, u64)>
-) -> (u64, u64, u64) {
-    positions.lookup(buffer.id()) ?? (buffer.pos.0, buffer.vtop + buffer.pos.1, buffer.vtop)
-}
-
-/// Copy text, the live tree, saved contents and known disk base. Journal images
-/// keep the live step. Only durable snapshot copies commit at this cursor.
-priv fn snapshot_buffer(
-    buffer: red.text.buffer.Buffer,
-    index: u64,
-    position: (u64, u64, u64)
-) -> red.session.SessionBufferSnapshot {
-    let image = live_buffer_image(buffer, index, position)
-    if buffer.backing_file is .Some(base) {
-        image.disk_contents = match base.contents {
-            .Saved => image.saved_contents.clone(),
-            .Separate(text) => .Some(text.clone()),
-            .Missing => .None,
-        }
-    }
-    move image
-}
-
-// The disk base for a durable image comes from the worker's verified read.
-// Only journal records need a separate copy of the previously known base.
-priv fn live_buffer_image(
-    buffer: red.text.buffer.Buffer,
-    index: u64,
-    position: (u64, u64, u64)
-) -> red.session.SessionBufferSnapshot {
-    let saved = buffer.saved_contents_snapshot().map { move text => text.to_owned() }
-    red.session.SessionBufferSnapshot {
-        index, path: buffer.file.clone(),
-        directory: if buffer.directory is .Some(dir) { .Some(dir.path.clone()) } else { .None },
-        contents: buffer.contents(), saved_contents: move saved,
-        dirty: buffer.is_dirty(), revision: buffer.revision(),
-        cursor_x: position.0, cursor_y: position.1, viewport_top: position.2,
-        undo_history: buffer.undo_history().to_owned()
-    }
-}
-
-/// Keep scalar offset, fallback, path and affinity. Skip missing IDs.
-priv fn snapshot_mark(
-    name: std.text.Char,
-    anchor: EditAnchor,
-    indices: Map<red.text.buffer.BufferId, u64>
-) -> Option<red.session.SessionMark> {
-    let buffer_index = indices.lookup(anchor.buffer_id)?
-    let affinity: red.session.SessionAnchorAffinity = match anchor.affinity {
-        .Left => .Left,
-        .Right => .Right,
-    }
-    .Some(red.session.SessionMark {
-        name, buffer_index, file: anchor.file.clone(), char_index: anchor.char_index,
-        fallback: anchor.fallback, affinity
-    })
-}
-
-/// Keep the absolute scalar offset and derive the legacy grapheme position.
-priv fn snapshot_jump(
-    documents: Documents,
-    jump: red.editing.window.JumpEntry,
-    indices: Map<red.text.buffer.BufferId, u64>
-) -> Option<red.session.SessionJump> {
-    let index = indices.lookup(jump.buffer_id)?
-    // Dense indices differ from live ones only if previews were excluded.
-    let live = if documents.buffers.len() == indices.len() { index } else { buffer_index(documents, jump.buffer_id)? }
-    let buffer = documents.buffers.get_view(live)?
-    let fallback = buffer.char_idx_to_position(jump.char_index)
-    let line = buffer.get(fallback.line) ?? ""
-    let content = red.text.unicode_utils.trim_line_ending(line)
-    .Some(red.session.SessionJump {
-        file: buffer.file.clone(), x: red.text.unicode_utils.char_to_grapheme(content, fallback.character),
-        y: fallback.line, buffer_index: .Some(index), char_index: .Some(jump.char_index)
-    })
-}
-
-/// Keep previous context and clamp indices after filtering. Mirror the
-/// active window into the legacy jumps and jump_index fields.
-priv fn snapshot_window_jumps(
-    documents: Documents,
-    screen: Screen,
-    indices: Map<red.text.buffer.BufferId, u64>,
-    mut snapshot: red.session.SessionSnapshot
-) {
-    for pane in screen.window_manager.windows() {
-        let list = pane.jump_list()
-        let jumps: Vec<red.session.SessionJump> = []
-        for entry in list.entries {
-            if snapshot_jump(documents, entry, indices) is .Some(saved) { jumps.push(move saved) }
-        }
-        let window_index = snapshot.window_jumps.len()
-        let jump_index = std.num.min(list.index, jumps.len())
-        if window_index == screen.window_manager.active_window_id() {
-            snapshot.jumps = jumps.clone()
-            snapshot.jump_index = jump_index
-        }
-        let previous_context = list.previous_context.and_then { move entry =>
-            snapshot_jump(documents, entry, indices)
-        }
-        snapshot.window_jumps.push(red.session.SessionWindowJumps {
-            window_index, jumps, jump_index, previous_context
-        })
-    }
-}
-
-/// Include local, global and special marks and the three Visual modes only.
-priv fn snapshot_marks(
-    marks: Marks,
-    indices: Map<red.text.buffer.BufferId, u64>,
-    mut snapshot: red.session.SessionSnapshot
-) {
-    snapshot_mark_banks(marks, indices, mut snapshot)
-    snapshot_visual_selections(marks, indices, mut snapshot)
-}
-
-priv fn snapshot_mark_banks(
-    marks: Marks,
-    indices: Map<red.text.buffer.BufferId, u64>,
-    mut snapshot: red.session.SessionSnapshot
-) {
-    for bank in marks.local_marks.values_view() {
-        snapshot_mark_bank(bank, indices, mut snapshot.local_marks)
-    }
-    snapshot_mark_bank(marks.global_marks, indices, mut snapshot.global_marks)
-    for bank in marks.special_marks.values_view() {
-        snapshot_mark_bank(bank, indices, mut snapshot.special_marks)
-    }
-}
-
-/// Expose forced and due captures to the Rust timing and failure cases.
-/// Make due independent of the process clock's origin.
-priv fn test_persist_session_snapshot(
-    mut editor: Editor,
-    services: Services,
-    force: bool,
-    due: bool
-) needs { SessionStorage } fails { Error } {
-    if due && editor.sessions.take() is .Some(manager) {
-        manager.force_due = true
-        editor.sessions = .Some(move manager)
-    }
-    persist_session_snapshot(mut editor, services, if force { .Quit } else { .Periodic })?
-}
-
-/// Use the periodic snapshot interval, including failed attempts.
-priv fn test_session_snapshot_is_backing_off(editor: Editor, now: u64) -> bool {
-    let .Some(manager) = editor.sessions else { return false }
-    now.saturating_sub(manager.last_snapshot_at) < manager.snapshot_interval
-}
-
-/// Wait for the outstanding ticket, if any.
-priv fn test_finish_session_snapshot(
-    mut editor: Editor,
-    services: Services
-) needs { SessionStorage } fails { Error } {
-    if red.config.disabled(.Sessions) { return }
-    receive_session_writer(mut editor, services, true)?
-}
-
-priv fn snapshot_mark_bank(
-    bank: Map<u32, EditAnchor>,
-    indices: Map<red.text.buffer.BufferId, u64>,
-    mut saved: Vec<red.session.SessionMark>
-) {
-    bank.for_each { name, anchor =>
-        if snapshot_mark(std.text.Char(name), anchor, indices) is .Some(mark) { saved.push(move mark) }
-    }
-}
-
-priv fn snapshot_visual_selections(
-    marks: Marks,
-    indices: Map<red.text.buffer.BufferId, u64>,
-    mut snapshot: red.session.SessionSnapshot
-) {
-    for id in marks.last_visual_selections.keys_view() {
-        let .Some(buffer_index) = indices.lookup(id) else { continue }
-        let assert .Some(selection) = marks.last_visual_selections.lookup(id)
-        let mode: red.session.SessionVisualMode = match selection.mode {
-            .Visual => .Character,
-            .VisualLine => .Line,
-            .VisualBlock => .Block,
-            _ => continue,
-        }
-        snapshot.last_visual_selections.push(red.session.SessionVisualSelection {
-            buffer_index, mode, anchor_at_start: selection.anchor_at_start
-        })
+    finish_journal_action(mut editor, services)
+    if (try persist_session_snapshot(mut editor, services, .Quit)) is .Err(error) {
+        log_session_error(editor.settings, services.now, "session_snapshot_postponed", error.message)
     }
 }

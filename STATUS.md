@@ -1,11 +1,11 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-23, late evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, after midnight. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## In short
 
-- **Phases 3a and 3b** are finished, reviewed and merged. **3c is under way**, and 3d follows without a stop. Stop when phase 3 is finished, or when a decision is needed.
-- **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It opens, moves, searches, splits and quits. It can't edit yet.
+- **Phases 3a and 3b** are finished, reviewed and merged. **3c and 3d are written and merged,** and what's left of them is under "Open". Stop when phase 3 is finished, or when a decision is needed.
+- **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 
 ## The second session
@@ -22,18 +22,33 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 
 ## Open
 
-1. The questions in `QUESTIONS.md`.
-2. The public repo: `tools/public-copy COMMIT FOLDER` builds the copy. Show the user the file list, and ask before the first push. Then come the checks on Linux x86-64.
-3. **3c, bodies:** the jobs `edit-core`, `edit-vim` (both Ada), `edit-insert`, `edit-repeat`, `edit-save` and `edit-file-watch` run since 2026-12-23. Merge `edit-core` first, because the others call it. Ada reviews `edit-save`. Then remove the nine 3c entries from `later.tsv`, connect `red/onboarding/preferences` to the editor, and switch on `FileWatching` in `red.config.disabled`.
-4. **3d:** the signatures in `red/session` are merged. Their reply, `.jobs/signatures-session/01-reply.md`, has the order of work. Still missing: the editor's side in `red/editor/session`, the tests and the bodies.
+1. **The public repo** `fcoury/red-blood-libs` exists since 2026-12-24, with one commit, `91547cc`. The user pushed it, and their other session watches the first run on Linux x86-64. Fix failures here first, collect them, and ask the user before every later push.
+2. **3c, recordings:** mark the last 38 Helix recordings as left out, then give the 47 recordings of improvement 9 new expected values, each checked against Neovim where it applies. The user approved both. Each gets a commit of its own, and the 47 are listed at the stop.
+3. **3d:** two tests under "Crashes" in `PLAN.md`, comparing the session files with Rust red's, and the cost of the journal while typing.
+4. **Reviews:** OpenAI refused Ada's reviews of saving, capturing and restoring sessions as a security risk. Another Claude model reviewed the change for full disks instead, and the main session reads the rest itself.
+5. **For the syntax session:** `resident memory stays bounded over 20000 edits and questions` and `rust indents after edits agree with Rust` pass, but can hit the 30-second limit when the Mac is very busy.
+
+## Killing the editor while someone types
+
+`tools/crash-red --runs 200 --from SEED --at-once N` starts the port, types random keys, kills it or makes it trap, and resumes. Rust red's replay program says what the text has to be.
+
+**The 3 of 200 runs that seemed to lose their last edits, with 24 editors at once** (seeds 5038, 5040 and 5149): those keys had not reached the journal before the kill, because red hadn't started on them yet. No key that red had finished was lost.
+
+- **How the tool measures it now:** the killed editor is a copy of the port that writes a mark before and after each key. Right before the kill the tool stops the editor, and counts the bytes that still wait in the terminal. The text that comes back has to hold every key with an "after" mark, and may hold none without a "before" mark.
+- **What that shows:** 200 runs with 24 at once, including the same three seeds, passed. In 53 of them, 1,578 typed keys hadn't been started, and 1,506 bytes of them still waited in the terminal. The other 660 runs, with 8 to 32 at once, show the same. One of those lost an edit through a mistake in dot, which is fixed, and one ended late, see below.
+- **What was wrong before:** the old check expected every key typed more than 0.25 seconds before the kill. A Mac that runs 24 editors is slower than that.
+- **What I can't show:** the journals of the three original runs weren't kept. In a repeat of them with the old check, the text that came back was always at least as new as the last screen that red had drawn.
+- **Still open:** seed 20091 once didn't quit within four seconds after `:q!`. It didn't happen again in 24 tries. The tool now prints the exit status.
 
 ## How to check everything
 
 - `blood check`, `blood lint red`, `blood test vimlet`, `blood test red`
-- `tools/play-recordings` has to end with 274 passed, 0 failed, 65 left for later. `red/fixtures/later.tsv` says why for each of the 65.
+- `tools/play-recordings` has to end with 283 passed, 0 failed, 56 left for later. `red/fixtures/later.tsv` says why for each of the 56.
 - `tools/play-recordings --3c` plays what 3c has to pass: 789 recordings, and 0 may fail in the end.
 - Don't run `play-recordings`, `blood build` and `blood test` for the same package at the same time. One of them stops with "superseded".
 - `tools/compare-keys --runs 2000 --from 20000`: 1,992 passed on 2026-12-23. The other eight stop at `0`, `^` or `$` in a partly scrolled line, a known difference.
+- `tools/compare-keys --edit` types random keys that also change the text.
+- `tools/crash-red` kills the editor, see above.
 - `tools/check-linux` for Linux arm64. It skips the tests of packages that still contain `todo.port`, such as `red/editor`, and lists them as not finished.
 
 ## Learned, not written down elsewhere

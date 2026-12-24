@@ -1,0 +1,353 @@
+// Configured startup and recovery from src/main.rs, src/startup.rs and src/session.rs.
+namespace red.startup
+
+priv bundle StartupHost = {
+    std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Null,
+    std.os.Libc, red.editor.RenameHost, red.assets.Data, red.filetype.Callback.Disabled,
+    WorkingDirectory, StartupTerminal
+}
+
+// Startup stops before entering the alternate screen.
+priv layer StartupTerminal: red.editor.Terminal {
+    fn size() -> (u16, u16) { (100, 30) }
+
+    fn enter() -> red.editing.keyboard.KeyboardProtocol fails { red.editor.Error } {
+        fail red.editor.Error { message: "unexpected terminal entry during startup" }
+    }
+
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) fails { red.editor.Error } {
+        fail red.editor.Error { message: "unexpected terminal exit during startup" }
+    }
+
+    fn write(bytes: [u8]) fails { red.editor.Error } {
+        fail red.editor.Error { message: "unexpected terminal output during startup" }
+    }
+}
+
+priv fn startup_home() -> std.r#test.TempDir needs {
+    std.sys.Fs, std.sys.Env.TestControl
+} fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red")?, "startup")?
+    std.sys.Env.Test.set("HOME", dir.path())
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", dir.path())
+    move dir
+}
+
+priv fn start_editor(
+    args: red.cli.Args,
+    session: Option<view red.editor.SessionHost>
+) -> red.editor.Editor needs { ConfiguredStartup } fails { red.editor.Error } {
+    let services = red.editor.Services {
+        session,
+        buffer_ids: red.text.buffer.BufferIds.new(),
+        window_ids: red.editing.window.WindowIds.new(),
+        now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+    let (editor, logger) = prepare_editor(args, services, .None)?
+    close_logger(move logger)
+    move editor
+}
+
+test "session empty config directory starts with one unnamed buffer" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = dir.join("red")?
+        std.sys.Fs.make_dir_all(config)?
+
+        let editor = start_editor(red.cli.Args.default(), .None)?
+        assert editor.buffers().len() == 1
+        let buffer: view red.text.buffer.Buffer = editor.buffers()[0]
+        assert buffer.file.is_none()
+        assert buffer.contents() == "\n"
+        assert !buffer.is_dirty()
+    }
+}
+
+test "session one named file replaces the startup scratch buffer" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("existing.rs")?
+        std.sys.write_text(file, "fn main() {}\n")?
+        let args = red.cli.Args { files: [file.clone()], ..red.cli.Args.default() }
+
+        let editor = start_editor(args, .None)?
+        assert editor.buffers().len() == 1
+        assert editor.current_file_name() == .Some(file)
+        assert editor.buffers()[0].contents() == "fn main() {}\n"
+        assert !editor.buffers()[0].is_dirty()
+    }
+}
+
+test "session startup retains argument order and opens a repeated file only once" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("main.c")?
+        let second = dir.join("existing.rs")?
+        std.sys.write_text(first, "int main(void) { return 0; }\n")?
+        std.sys.write_text(second, "fn main() {}\n")?
+        let args = red.cli.Args {
+            files: [first.clone(), second.clone(), first.clone()], ..red.cli.Args.default()
+        }
+
+        let editor = start_editor(args, .None)?
+        let buffers = editor.buffers()
+        assert buffers.len() == 2
+        assert buffers[0].file == .Some(first)
+        assert buffers[0].contents() == "int main(void) { return 0; }\n"
+        assert buffers[1].file == .Some(second)
+        assert buffers[1].contents() == "fn main() {}\n"
+    }
+}
+
+test "session startup opens a missing file without creating it until save" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("new.rs")?
+        let args = red.cli.Args { files: [file.clone()], ..red.cli.Args.default() }
+
+        let editor = start_editor(args, .None)?
+        assert editor.buffers().len() == 1
+        assert editor.buffers()[0].file == .Some(file.clone())
+        assert editor.buffers()[0].contents() == "\n"
+        assert !editor.buffers()[0].is_dirty()
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+priv fn start_with_session(
+    args: red.cli.Args
+) -> red.editor.Editor needs { ConfiguredStartup } fails { red.editor.Error } {
+    let host = red.editor.SessionHost.new()
+    let result = try start_editor(args, .Some(host))
+    red.editor.SessionHost.close(move host)?
+    (move result)?
+}
+
+priv fn startup_recording(
+    name: str,
+    kind: str,
+    cwd: str
+) -> red.session.SessionSnapshot needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, red.session.Error, NotFound
+} {
+    let rows = std.sys.Fs.read_text("red/session/fixtures/snapshots.jsonl")?.lines()
+    for row in rows {
+        let record = std.json.Cursor.new(row)
+        if record.field("name")?.as_str()? != name { continue }
+        let json = record.field(kind)?.field("latest")?.as_str()?
+        return red.session.decode_snapshot(json.replace("/work", cwd))?
+    }
+    fail NotFound {}
+}
+
+priv fn save_startup_workspace(
+    snapshot: red.session.SessionSnapshot
+) needs { red.editor.SessionStorage, std.sys.Env, std.r#test.Asserts } fails { red.session.Error } {
+    let config = red.config.Config.config_dir()
+    let workspace = red.session.WorkspaceSession.new(config, std.path.OsPath.from_str(snapshot.cwd))
+    defer red.session.WorkspaceSession.release(move workspace)?
+    assert workspace.claim()?
+    workspace.save(snapshot.clone(), { => .None })?
+}
+
+test "session plain startup restores the folder scratchpad and its cursor" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "workspace", dir.path())?
+        save_startup_workspace(saved)?
+
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let editor = start_with_session(red.cli.Args.default())?
+        assert editor.buffers().len() == 1
+        assert editor.buffers()[0].file.is_none()
+        assert editor.buffers()[0].contents() == saved.buffers[0].contents
+        assert editor.buffers()[0].is_dirty() == saved.buffers[0].dirty
+        let assert .Some(window) = editor.windows().active_window()
+        let scratch: view red.session.SessionBufferSnapshot = saved.buffers[0]
+        assert window.position_in_buffer() == (scratch.cursor_x, scratch.cursor_y, scratch.viewport_top)
+    }
+}
+
+test "session named files bypass the saved workspace in the same folder" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "workspace", dir.path())?
+        save_startup_workspace(saved)?
+        let file = dir.join("existing.rs")?
+        std.sys.write_text(file, "fn main() {}\n")?
+
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let args = red.cli.Args { files: [file.clone()], ..red.cli.Args.default() }
+        let editor = start_with_session(args)?
+        assert editor.buffers().len() == 1
+        assert editor.current_file_name() == .Some(file)
+        assert editor.buffers()[0].contents() == "fn main() {}\n"
+    }
+}
+
+priv fn recovery_store() -> red.session.SessionStore needs { std.sys.Env, std.sys.Fs } fails { red.session.Error } {
+    red.session.SessionStore.for_owner(red.config.Config.path("sessions"), "editor-one")?
+}
+
+priv fn resume_args() -> red.cli.Args {
+    red.cli.Args { resume: true, ..red.cli.Args.default() }
+}
+
+test "session --resume restores unsaved text, splits, active window and registers" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("two_files_and_splits", "crash", dir.path())?
+        for buffer in saved.buffers {
+            let assert .Some(file) = buffer.path
+            let assert .Some(base) = buffer.disk_contents
+            std.sys.write_text(file, base)?
+        }
+        let store = recovery_store()?
+        store.write(mut saved)?
+
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        let editor = start_with_session(resume_args())?
+        assert std.sys.Fs.resolve(".")? == saved.cwd
+        assert editor.buffers().len() == saved.buffers.len()
+        let indices: Map<red.text.buffer.BufferId, u64> = []
+        for index in 0..saved.buffers.len() {
+            let buffer: view red.text.buffer.Buffer = editor.buffers()[index]
+            let expected: view red.session.SessionBufferSnapshot = saved.buffers[index]
+            indices.insert(buffer.id(), expected.index)
+            assert buffer.file == expected.path
+            assert buffer.contents() == expected.contents
+            assert buffer.is_dirty() == expected.dirty
+        }
+        assert editor.current_file_name() == saved.buffers[saved.current_buffer_index].path
+        assert editor.windows().window_count() == 3
+        assert editor.windows().snapshot(indices).get()? == saved.window_layout
+        assert editor.windows().active_window_id() == saved.window_layout.active_window_id
+        let assert .Some(unnamed) = editor.register(red.editor.DEFAULT_REGISTER)
+        let assert .Some(recorded) = saved.registers.get_view(red.editor.DEFAULT_REGISTER)
+        assert unnamed == recorded
+    }
+}
+
+test "session --resume reports an empty snapshot directory" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(red.config.Config.path("sessions").to_str_lossy())?
+
+        let assert .Err(error) = try start_with_session(resume_args())
+        assert error.message == "no session snapshots found"
+    }
+}
+
+test "session --resume refuses a live editor's snapshot until it releases the claim" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let store = recovery_store()?
+        store.write(mut saved)?
+
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        {
+            let owner = store.for_editor()?
+            defer red.session.EditorClaim.release(move owner)?
+            let assert .Err(error) = try start_with_session(resume_args())
+            let reason = "this session is already open in another Red window; close that window before resuming it"
+            assert error.message.contains(reason)
+        }
+        let editor = start_with_session(resume_args())?
+        assert editor.buffers()[0].contents() == saved.buffers[0].contents
+    }
+}
+
+test "session --resume releases its claim when the saved working directory is missing" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.join("missing")?)?
+        let store = recovery_store()?
+        store.write(mut saved)?
+
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        let assert .Err(error) = try start_with_session(resume_args())
+        assert error.message == "No such file or directory (os error 2)"
+        std.sys.Fs.make_dir_all(saved.cwd)?
+        let editor = start_with_session(resume_args())?
+        assert std.sys.Fs.resolve(".")? == saved.cwd
+        assert editor.buffers()[0].contents() == saved.buffers[0].contents
+    }
+}
+
+priv fn resume_with_config(
+    home: str,
+    contents: str
+) -> red.editor.Editor needs { ConfiguredStartup, std.r#test.Asserts } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, red.session.Error, red.editor.Error, NotFound
+} {
+    let saved = startup_recording("unnamed_buffer", "crash", home)?
+    let store = recovery_store()?
+    store.write(mut saved)?
+    std.sys.write_text(red.config.Config.path("config.toml").to_str_lossy(), contents)?
+
+    let original = std.sys.Fs.resolve(".")?
+    defer change_directory(original)?
+    let editor = start_with_session(resume_args())?
+    assert editor.buffers().len() == saved.buffers.len()
+    assert editor.buffers()[0].contents() == saved.buffers[0].contents
+    assert editor.buffers()[0].is_dirty() == saved.buffers[0].dirty
+    move editor
+}
+
+priv fn startup_config_warning(editor: red.editor.Editor) -> bool {
+    for notice in editor.notifications().records() {
+        if notice.content.summary == "Config: 1 problem; fallbacks active - :config-diagnostics" {
+            return true
+        }
+    }
+    false
+}
+
+test "session --resume keeps unsaved work with a disabled plugin" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let editor = resume_with_config(dir.path(), r#"disabled_plugins = ["fidget"]"#)?
+        let loaded = load_config(resume_args())?
+        assert loaded.config.disabled_plugins == ["fidget"]
+        assert !loaded.config.plugins.contains("fidget")
+        assert !startup_config_warning(editor)
+    }
+}
+
+test "session --resume falls back to the bundled theme and reports the missing theme" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let editor = resume_with_config(dir.path(), r#"theme = "missing-theme.json""#)?
+        assert editor.theme().name == "red"
+        assert startup_config_warning(editor)
+    }
+}
+
+test "session --resume reports an invalid setting and still restores the buffer" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let editor = resume_with_config(dir.path(), r#"relative_line_numbers = "yes""#)?
+        assert startup_config_warning(editor)
+    }
+}
