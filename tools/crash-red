@@ -7,7 +7,8 @@ Each run types random keys into red in a terminal of its own with an empty home,
 runs cross a snapshot. This red is a copy of the port, built here, that writes a mark before and after each key it
 handles. Then it gets SIGKILL, or the key F12, which traps in this copy. `red --resume`, from the real ./red-blood, has
 to show the text after every key that was marked as done, and nothing of a key that was never started. Rust red says
-what that text is (run `tools/recorder/setup` first). Undoing everything has to lead back to the file as it was opened.
+what that text is (run `tools/recorder/setup` first). The port differs on purpose after Down or Up from a new line, so there its
+own text without a crash counts too, and the last line says how many runs needed that. Undoing everything has to lead back to the file as it was opened.
 
 In one run of six the first --resume is killed as well. The next one may then show the last snapshot instead, but it
 has to say so and keep the journal. In another run of six the first --resume ends with an error instead, because its
@@ -43,21 +44,26 @@ WATCHED = WORK / "red-watched"
 START = "alpha beta\ngamma delta epsilon\n\nzeta\n"
 NOTICE = "red stopped unexpectedly. Run red --resume to get your edits back."
 MARKS = 9  # A copy of the port writes "<" to this file before a key and ">" after it.
-HANDLE = "pub fn Editor.process_editor_event("
-WATCH = """pub fn Editor.process_editor_event(
+HANDLE = "priv fn process_scheduled_event("
+WATCH = """priv fn process_scheduled_event(
     mut editor: Editor,
     event: tty.Event,
     services: Services
-) -> ProcessedEvent needs { ActionServices } fails { Error } {
+) -> ProcessedEvent needs { red.ui.FilterWorkers, ActionServices } fails { Error } {
     let key = event is .Key(_)
     if key { let _ = try std.os.Libc.write(9, "<") }
     if event is .Key(pressed) && pressed.code == .F(12) { assert false }
-    let result = try editor.handle_editor_event(event, services)
+    if event is .Key(pressed) && pressed.code == .F(11) {
+        let file = std.sys.Env.var("RED_TEXT_AT_F11") ?? ""
+        if (try std.sys.write_text(file, editor.buffers()[0].contents())).is_err() { assert false }
+        return ProcessedEvent.default()
+    }
+    let result = try handle_scheduled_event(mut editor, event, services)
     if key { let _ = try std.os.Libc.write(9, ">") }
     (move result)?
 }
 
-priv fn Editor.handle_editor_event("""
+priv fn handle_scheduled_event("""
 SENT = {"Escape": "\x1b[27u", "Enter": "\r", "Tab": "\t", "Backspace": "\x7f", "Left": "\x1b[D", "Down": "\x1b[B", "Up": "\x1b[A",
         "Home": "\x1b[H", "End": "\x1b[F", "write": ":w\r"}
 
@@ -122,7 +128,7 @@ class Window:
             marks = os.open(home / "marks", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
             os.dup2(marks, MARKS)
             os.set_inheritable(MARKS, True)  # dup2 does nothing if the file already has this number.
-            os.environ.update(HOME=str(home), XDG_CONFIG_HOME=f"{home}/.config", TERM="xterm-256color")
+            os.environ.update(RED_TEXT_AT_F11=f"{home}/shown", HOME=str(home), XDG_CONFIG_HOME=f"{home}/.config", TERM="xterm-256color")
             os.execv(binary, ["red", *args])
 
     def read(self, seconds):
@@ -184,7 +190,8 @@ def written(window, path, before=""):
     end = time.time() + 15
     while time.time() < end:
         window.read(0.05)
-        if path.exists() and b"written" in window.seen:
+        # The message can arrive in pieces, because red only sends the cells that changed.
+        if path.exists() and (b"written" in window.seen or time.time() - path.stat().st_mtime > 0.5):
             window.read(0.05)
             return path.read_text()
     raise AssertionError(f"{path.name} was never written")
@@ -256,19 +263,53 @@ def run(seed, keys, texts):
     window.read(0.2)
     text = written(window, home / "resumed")
     aside = list((config / "failed-journals").glob("*"))
+    differs = False  # Whether the port and Rust red already had different texts before the crash.
     if aside:
         assert interrupts, "the journal was set aside without a crash during --resume"
         assert b"Recovered snapshot generation" in window.seen, "nothing says that later edits are missing"
         assert text in texts[:stop + 1], "the snapshot shows a text that never was"
-    else:
-        assert text in texts[done:started + 1], f"lost work: {text!r} instead of {texts[done]!r} to {texts[started]!r}"
+    elif text not in texts[done:started + 1]:
+        differs = left_new_line(keys[:started]) and text in port_texts(seed, keys, done, started)
+        assert differs, f"lost work: {text!r} instead of {texts[done]!r} to {texts[started]!r}"
     window.seen = b""
     undone = written(window, home / "undone", "300u")
     assert undone == START, f"undo ends at {undone!r}"
     window.type(":q!\r")
     status = window.end(None)
     assert status == 0, f"quitting ended with {status}: {window.seen[-300:]!r}"
-    return traps, bool(aside), stop - started, unread
+    return traps, bool(aside), stop - started, unread, differs
+
+
+def left_new_line(keys):
+    """Down or Up right after a new line. Rust red leaves its untouched indentation there, and the port removes it
+    as Neovim does, because the next Escape can crash Rust red (see BUGS.md)."""
+    return any(key in ("o", "O", "Enter") and after in ("Up", "Down") for key, after in zip(keys, keys[1:]))
+
+
+def port_texts(seed, keys, done, started):
+    """The port's own text without a crash, after `done` keys and after each later one."""
+    home = WORK / f"typed-{seed}"
+    _, file = empty_home(home)
+    window = Window(WATCHED, home, str(file))
+    assert window.wait_for(rb"NORMAL"), "red never drew its first screen"
+    window.read(0.3)
+    texts = []
+    for n in range(started + 1):
+        if n:
+            window.type(sent(keys[n - 1]))
+            window.read(0.03)  # An Escape has to arrive before the next key.
+        if n >= done:
+            shown = home / "shown"
+            shown.unlink(missing_ok=True)
+            window.type("\x1b[23~")
+            end = time.time() + 10
+            while not shown.exists():
+                assert time.time() < end and window.read(0.02), "the port never wrote its text"
+            window.read(0.05)
+            texts.append(shown.read_text())
+    window.end()
+    shutil.rmtree(home)
+    return texts
 
 
 def build_changed(binary, changed, old, new):
@@ -284,7 +325,9 @@ def build_changed(binary, changed, old, new):
     text = file.read_text()
     assert text.count(old) == 1, f"{changed} changed, so this test needs a new place for its code"
     file.write_text(text.replace(old, new))
-    subprocess.run(["blood", "build", "red", "-o", str(binary)], cwd=source, check=True, capture_output=True, text=True)
+    packages = os.environ | {"BLOOD_PKG_CACHE": str(ROOT / "third_party/blood-packages")}
+    subprocess.run(["blood", "build", "red", "-o", str(binary)], cwd=source, env=packages, check=True,
+                   capture_output=True, text=True)
 
 
 def main():
@@ -310,7 +353,7 @@ def main():
         except Exception as error:  # Every kind of failure belongs in the report.
             return seed, None, f"{type(error).__name__}: {error}"
 
-    traps = aside = failed = busy = missed = unread = 0
+    traps = aside = failed = busy = missed = unread = known = 0
     with ThreadPoolExecutor(options.at_once) as pool:
         for seed, result, error in pool.map(attempt, runs):
             if error:
@@ -322,10 +365,13 @@ def main():
             busy += result[2] > 0
             missed += result[2]
             unread += result[3]
+            known += result[4]
             if not options.keep:
                 shutil.rmtree(WORK / f"run-{seed}", ignore_errors=True)
     print(f"{options.runs} crashes, {traps} of them traps, {aside} resumed from a snapshot after a crash during --resume, {failed} failed")
     print(f"{busy} kills came before red had started on {missed} of the typed keys. {unread} bytes were still in the terminal.")
+    if known:
+        print(f"{known} runs came back with the port's text, which already differed from Rust red's: Down or Up right after a new line.")
     sys.exit(failed > 0)
 
 

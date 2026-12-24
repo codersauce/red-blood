@@ -8,7 +8,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
 - **In `red/editor`, several jobs at the same time.** Each owns its files and connects them with a few lines in shared ones, mostly in `events/`, `rendering/`, `input/`, `actions/dispatch.blood` and `service_background.blood`:
-  - `red/program.blood`, `run_loop.blood`: starting the child programs
+  - `red/program.blood`, `red/program_hosts.blood` (new), `run_loop.blood`: starting the child programs, pickers and the workspace search. With Ada for review.
   - `theme_browser.blood`
   - merged: pickers, the command palette and the status line's layout, message history and problems in the settings, shell commands, folder listings, Git counts and opening links, diagnostics from Port syntax, macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
 
@@ -24,6 +24,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **Down or Up from a new line removes its untouched indentation,** as Neovim does and as the recording `generated_indent_cleans_up_when_insert_mode_moves_to_another_line` says. With real keys, Rust red leaves the spaces behind. Commit cceace7.
 - **`compare-keys` no longer counts a wheel turn with a very big `scrolloff` as a difference.** Improvement 33 limits the margin to half of the window. The recorder's copy of Rust red had that everywhere except for the wheel. No recording changed. Commit 70caff4.
 - **Two mistakes of Rust red with macros and ranges aren't copied.** It loses `q` and `@` right after `gc` or `gq` over a selection, so `qa` starts Insert mode and types into the text. And after `Vrf` the range `'<,'>` covers one line too many. The port does what Neovim does in both cases (`BUGS.md`). It has done so since the parts were ported, so there is no commit of its own.
+- **When the message history is full, the port still warns that crash recovery isn't being saved,** in the status line. Rust red shows nothing then, and someone could lose work without knowing. Commit 994155e.
+- **`tools/crash-red` also accepts the port's own text after Down or Up from a new line.** The port differs from Rust red there on purpose, see above. Only when those keys were typed, only if the port had exactly that text before the crash, and the last line counts these runs.
 
 ## Questions for you
 
@@ -56,8 +58,9 @@ The first two rows and the recordings of 3c are from phase 4, at the commit name
 | Linux arm64 (5f53cab) | All packages passed, now with `red/editor` and `red/ui` |
 | Recordings of 3a and 3b | 285 of 285 |
 | Recordings of 3c (d91dae1) | 961 of 963, with the new ones of dialogs and the prompt. The other two draw Markdown tables, which comes in phase 8. |
-| Killing the editor while someone types | 200 of 200 runs brought everything back, 67 of them after a trap |
-| The other crash tests in `PLAN.md` | All passed: a record that crashes the replay, one of an unknown kind, one that doesn't fit the text, and old sessions that have to stay |
+| Killing the editor while someone types (phase 4, with the child programs) | 200 of 200 runs brought everything back, 83 of them after a trap, and 8 from the last snapshot because the first `--resume` was killed too |
+| The other crash tests in `PLAN.md` | All passed: a record that crashes the replay, one of an unknown kind, one that doesn't fit the text, and old sessions that have to stay. Two of them also with a settings folder that is a link. |
+| The finished editor in a terminal, `tools/check-editor` | All 6 passed: `:!`, a filter, Ctrl-C, quitting with a program still running, the file picker, and an idle editor that needs no processor time |
 | Session files next to Rust red's | 200 of 200 agree. Rust red runs without plugins there, because with them it scrolls one row further in two runs. |
 | Random editing keys next to Rust red | 600 runs with 88,604 keys: no difference in text, registers or undo. 24 runs stop at something else, listed below. |
 
