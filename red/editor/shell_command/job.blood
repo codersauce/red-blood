@@ -66,14 +66,37 @@ priv struct ShellJob {
     priv filter: Option<ShellFilterTarget>
 }
 
+priv fn new_shell_job(move command: str, move filter: Option<ShellFilterTarget>) -> ShellJob {
+    ShellJob {
+        notification_id: .None, command: move command, output: [], truncated: false,
+        stdout: OutputSanitizer.default(), stderr: OutputSanitizer.default(),
+        cancellation: .None, filter: move filter
+    }
+}
+
 priv fn has_notification(state: ShellCommandState, notification_id: red.config.NotificationId) -> bool {
-    todo.port("src/editor/shell_command.rs:190 has_notification")
+    cancellable_job(state, notification_id).is_some()
+}
+
+priv fn cancellable_job(
+    state: ShellCommandState,
+    notification_id: red.config.NotificationId
+) -> Option<u64> {
+    let found: Option<u64> = .None
+    state.jobs.for_each { key, job =>
+        if job.notification_id == .Some(notification_id) && job.cancellation.is_some() {
+            found = .Some(key)
+        }
+    }
+    found
 }
 
 /// On shutdown seal admissions and stop also the jobs whose Started event
 /// has not arrived. Don't override keep on natural exit.
 priv fn cancel_all(mut state: ShellCommandState, host: ChildHost) {
-    todo.port("src/editor/shell_command.rs:196 cancel_all")
+    host.shutdown()
+    state.jobs.clear()
+    state.more_events = false
 }
 
 priv fn expand_shell_command(
@@ -82,11 +105,34 @@ priv fn expand_shell_command(
     alternate_file: Option<view str>,
     previous: Option<view str>
 ) -> str fails { Error } {
-    fail todo.port<Error>("src/editor/shell_command.rs:205 expand_shell_command")
+    if ex_trim_start(raw).is_empty() { fail Error { message: "usage: !{shell command}" } }
+
+    let expanded = ""
+    let start: u64 = 0
+    for (at, c) in raw.char_indices() {
+        if at < start { continue }
+        if c == '\\' && at + 1 < raw.len() && raw.byte(at + 1) is '%' | '#' | '!' {
+            expanded.push(raw[start..at])
+            expanded.push(raw[at + 1..at + 2])
+            start = at + 2
+        } else if c is '%' | '#' | '!' {
+            expanded.push(raw[start..at])
+            let value: view str = match c {
+                '%' => current_file ?? fail Error { message: "No current file name for %" },
+                '#' => alternate_file ?? fail Error { message: "No alternate file name for #" },
+                _ => previous ?? fail Error { message: "No previous shell command" },
+            }
+            expanded.push(value)
+            start = at + 1
+        }
+    }
+    expanded.push(raw[start..])
+    move expanded
 }
 
 priv fn shell_invocation(shell: Option<std.bytes.Bytes>) -> (std.bytes.Bytes, str) {
-    todo.port("src/editor/shell_command.rs:240 shell_invocation")
+    if shell is .Some(program) && !program.is_empty() { return (program.clone(), "-c") }
+    (std.bytes.Bytes.from_vec(b"/bin/sh"), "-c")
 }
 
 priv fn filter_replacement(
@@ -94,17 +140,71 @@ priv fn filter_replacement(
     line_ending: str,
     followed_by_content: bool
 ) -> str fails { Error } {
-    fail todo.port<Error>("src/editor/shell_command.rs:317 filter_replacement")
+    let text = std.text.from_utf8(output) catch {
+        std.Malformed { .. } => fail Error { message: "shell filter output is not valid UTF-8" },
+    }
+    let replacement = text.replace("\r\n", "\n")
+    if line_ending == "\r\n" { replacement = replacement.replace("\n", "\r\n") }
+    if followed_by_content && !replacement.is_empty() && !replacement.ends_with("\n") {
+        replacement.push(line_ending)
+    }
+    move replacement
 }
 
 priv fn shell_job_content(job: ShellJob, move summary: str) -> red.config.MessageContent {
-    todo.port("src/editor/shell_command.rs:138 content")
+    let details = "$ ${job.command}\n\n"
+    if job.truncated { details.push("[Earlier output truncated by Red]\n") }
+    details.push(std.text.from_utf8_lossy(job.output))
+    red.config.MessageContent.new(move summary).with_details(move details)
 }
 
 priv fn append_output(mut job: ShellJob, stream: red.system.children.Stream, bytes: [u8]) {
-    todo.port("src/editor/shell_command.rs:147 append_output")
+    match stream {
+        .Stdout => job.stdout.append(bytes, mut job.output),
+        .Stderr => job.stderr.append(bytes, mut job.output),
+    }
+    if job.output.len() <= MAX_SHELL_OUTPUT_BYTES { return }
+
+    // Skip continuation bytes at the cut, even when they span multiple characters.
+    let first = job.output.len() - MAX_SHELL_OUTPUT_BYTES
+    while first < job.output.len() && job.output[first] & 0xc0 == 0x80 { first += 1 }
+    job.output.drop_front(first)
+    job.truncated = true
 }
 
 priv fn OutputSanitizer.append(mut sanitizer: OutputSanitizer, input: [u8], mut output: Vec<u8>) {
-    todo.port("src/editor/shell_command.rs:79 append")
+    for byte in input {
+        let skip = sanitizer.previous_carriage_return && byte == '\n'
+        sanitizer.previous_carriage_return = false
+        if skip { continue }
+        match sanitizer.state {
+            .Ground => match byte {
+                0x1b => sanitizer.state = .Escape,
+                '\n' | '\t' => output.push(byte),
+                '\r' => {
+                    output.push('\n')
+                    sanitizer.previous_carriage_return = true
+                },
+                _ => if byte >= 0x20 && byte != 0x7f { output.push(byte) },
+            },
+            .Escape => {
+                sanitizer.state = match byte {
+                    '[' => .ControlSequence,
+                    ']' => .OperatingSystemCommand,
+                    _ => .Ground,
+                }
+            },
+            .ControlSequence => {
+                if byte >= 0x40 && byte <= 0x7e { sanitizer.state = .Ground }
+            },
+            .OperatingSystemCommand => match byte {
+                7 => sanitizer.state = .Ground,
+                0x1b => sanitizer.state = .OperatingSystemCommandEscape,
+                _ => {},
+            },
+            .OperatingSystemCommandEscape => {
+                sanitizer.state = if byte == '\\' { .Ground } else { .OperatingSystemCommand }
+            },
+        }
+    }
 }

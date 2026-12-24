@@ -6,14 +6,53 @@ priv bundle ShellEnvironment = { std.sys.Env }
 priv bundle ShellPump = { red.system.children.Host, std.sys.Env, std.sys.Fs, tty.WakeSys }
 pub bundle ShellWorkers = { ShellPump, std.tasks.Tasks }
 
-/// Improvement 3. Receive requests and fork bounded per-job pumps in this
-/// scope. Create filter temp files off the main loop. Enqueue before waking.
-/// Close on worker failure and join every pump. Only workers wait for credit.
-pub fn run_shell_workers(
-    host: ChildHost,
-    waker: tty.Waker
-) needs { ShellWorkers } {
-    todo.port("improvement 3 run_shell_workers")
+priv fn execute_shell_action(
+    mut editor: Editor,
+    action: red.config.App,
+    services: Services
+) needs { ShellEnvironment, MessageClock } {
+    let now = services.now.monotonic
+    let result = try {
+        match action {
+            .RunShell(command) => start_shell_command(
+                mut editor.shell_commands, editor.git.working_directory, command, services
+            )?,
+            .RunShellFilter { command, start_line, end_line } => start_shell_filter(
+                editor.documents, mut editor.shell_commands, editor.git.working_directory,
+                command, start_line, end_line, services
+            )?,
+            .CancelShellCommand => {
+                let selected = selected_message_notification(editor.notifications)
+                if cancel_selected_shell_command(mut editor.shell_commands, selected, services) {
+                    refresh_message_browser(mut editor, now)
+                }
+            },
+            _ => assert false,
+        }
+    }
+    if result is .Err(error) {
+        set_foreground_message(mut editor.notifications, .Error, .Some(error.message.clone()), now)
+    }
+}
+
+// Range errors take precedence over expansion errors and leave !! intact.
+priv fn shell_ex_action(
+    documents: Documents,
+    marks: Marks,
+    mut state: ShellCommandState,
+    command: str
+) -> red.config.App fails { Error } {
+    if command.starts_with("!") {
+        return .RunShell(parse_shell_command(documents, mut state, command[1..])?)
+    }
+    let end = ex_range_end(command)
+    let lines = resolve_ex_line_range(documents, marks, command[..end], "shell filter")?
+    let tail = ex_trim_start(command[end..])
+    .RunShellFilter {
+        command: parse_shell_command(documents, mut state, tail[1..])?,
+        start_line: lines.start_line,
+        end_line: lines.end_line
+    }
 }
 
 /// Save the expanded command only on success, even if launching later fails.
@@ -22,7 +61,12 @@ priv fn parse_shell_command(
     mut state: ShellCommandState,
     raw: str
 ) -> str fails { Error } {
-    fail todo.port<Error>("src/editor/shell_command.rs:354 parse_shell_command")
+    let previous: Option<view str> = if state.previous is .Some(text) { .Some(text) } else { .None }
+    let alternate: Option<view str> = if alternate_index(documents) is .Some(index)
+        && documents.buffers[index].file is .Some(path) { .Some(path) } else { .None }
+    let command = expand_shell_command(raw, active_file_path(documents), alternate, previous)?
+    state.previous = .Some(command.clone())
+    move command
 }
 
 priv fn start_shell_command(
@@ -31,7 +75,7 @@ priv fn start_shell_command(
     command: str,
     services: Services
 ) needs { ShellEnvironment } fails { Error } {
-    fail todo.port<Error>("src/editor/shell_command.rs:371 start_shell_command")
+    start_shell_job(mut state, directory, command, move .None, services)?
 }
 
 /// Snapshot the inclusive line range and target before submitting any input.
@@ -44,7 +88,21 @@ priv fn start_shell_filter(
     end_line: u64,
     services: Services
 ) needs { ShellEnvironment } fails { Error } {
-    fail todo.port<Error>("src/editor/shell_command.rs:375 start_shell_filter")
+    let buffer = current_buffer(documents)
+    let input = buffer.line_range_contents(start_line, end_line.saturating_add(1))
+    let ending = if buffer.get(0) is .Some(line) && line.ends_with("\r\n") { "\r\n" } else { "\n" }
+    let end = if end_line < buffer.len() {
+        red.text.undo.TextPosition.new(end_line + 1, 0)
+    } else {
+        red.text.undo.TextPosition.new(end_line, line_character_len(documents, end_line))
+    }
+    let target = ShellFilterTarget {
+        buffer_id: buffer.id(), revision: buffer.revision(),
+        range: red.text.undo.TextRange.new(red.text.undo.TextPosition.new(start_line, 0), end),
+        line_ending: move ending, followed_by_content: end_line < buffer.last_navigable_line(),
+        source_ends_with_newline: input.ends_with("\n")
+    }
+    start_shell_job(mut state, directory, command, .Some((move target, std.bytes.of_str(input))), services)?
 }
 
 /// Take cancellation once. The caller refreshes the browser on success.
@@ -53,17 +111,15 @@ priv fn cancel_selected_shell_command(
     selected: Option<red.config.NotificationId>,
     services: Services
 ) -> bool {
-    todo.port("src/editor/shell_command.rs:546 cancel_selected_shell_command")
-}
-
-/// Consume at most SHELL_EVENTS_PER_TICK replies. Open progress on Started.
-/// Finish notifications and edits here. Report damage and retain a wake if
-/// another turn is needed. Never paint or wait.
-priv fn service_shell_commands(
-    mut editor: Editor,
-    services: Services
-) -> bool needs { ActionServices } {
-    todo.port("src/editor/shell_command.rs:613 service_shell_commands")
+    let .Some(host) = services.children else { return false }
+    let .Some(id) = selected else { return false }
+    let .Some(key) = cancellable_job(state, id) else { return false }
+    let assert .Some(job) = state.jobs.remove(key)
+    let child = job.cancellation.take()
+    state.jobs.insert(key, move job)
+    let .Some(running) = child else { return false }
+    cancel_child(host, running)
+    true
 }
 
 /// Reject missing host, closed or full queue without waiting. Use the
@@ -75,7 +131,25 @@ priv fn start_shell_job(
     move filter: Option<(ShellFilterTarget, Vec<u8>)>,
     services: Services
 ) needs { ShellEnvironment } fails { Error } {
-    fail todo.port<Error>("src/editor/shell_command.rs:404 start_shell_job")
+    let .Some(host) = services.children else { fail Error { message: "shell service is unavailable" } }
+    let job_id = state.next_id.saturating_add(1)
+    if state.jobs.len() >= red.system.children.MAX_CHILDREN || state.jobs.contains(job_id) {
+        fail Error { message: "shell command queue is full" }
+    }
+    let spec = shell_spec(directory, command, filter.is_some())
+    let (target, input): (Option<ShellFilterTarget>, Option<Vec<u8>>) = match move filter {
+        .Some((target, bytes)) => (.Some(move target), .Some(move bytes)),
+        .None => (.None, .None),
+    }
+    let request = ShellRequest { job_id, spec: move spec, input: move input }
+    match host.requests.try_send(move request) {
+        .Err(.Full(_)) => fail Error { message: "shell command queue is full" },
+        .Err(.Closed(_)) => fail Error { message: "shell service is closed" },
+        .Ok(_) => {
+            state.next_id = job_id
+            state.jobs.insert(job_id, new_shell_job(command.clone(), move target))
+        },
+    }
 }
 
 /// Improvement 3. shell -c command, Inherit, Own, keep, no end_group or
@@ -87,19 +161,18 @@ priv fn shell_spec(
     command: str,
     filter: bool
 ) -> red.system.children.Spec needs { ShellEnvironment } {
-    todo.port("improvement 3 shell_spec")
-}
-
-/// Improvement 3. Start with a local poller waker. Pump next and feed
-/// stdin on credit, seal at EOF and ignore EPIPE. Spool raw filter stdout
-/// before forwarding display chunks. Report spawn and capture errors even
-/// when no Started arrived. Send Finished last and release abandoned IDs.
-priv fn forward_output(
-    host: ChildHost,
-    move request: ShellRequest,
-    waker: tty.Waker
-) needs { ShellPump } {
-    todo.port("src/editor/shell_command.rs:269 forward_output")
+    let (shell, flag) = shell_invocation(std.sys.Env.var_bytes("SHELL"))
+    let argv: Vec<std.bytes.Bytes> = [
+        move shell, std.bytes.Bytes.from_vec(std.bytes.of_str(flag)),
+        std.bytes.Bytes.from_vec(std.bytes.of_str(command))
+    ]
+    red.system.children.Spec {
+        argv: move argv, cwd: .Some(directory.clone()), keep: true,
+        stdin: if filter { .Pipe { messages: SHELL_EVENT_CAPACITY, bytes: SHELL_EVENT_CAPACITY * SHELL_READ_BYTES } }
+            else { .Null },
+        events: SHELL_EVENT_CAPACITY, event_bytes: SHELL_EVENT_CAPACITY * SHELL_READ_BYTES,
+        stop: .Interrupt(SHELL_CANCEL_GRACE)
+    }
 }
 
 priv fn cancel_child(host: ChildHost, child: red.system.children.Id) {
@@ -115,6 +188,58 @@ priv fn apply_shell_filter(
     target: ShellFilterTarget,
     move output: Vec<u8>,
     services: Services
-) needs { TextEditServices } fails { Error } {
-    fail todo.port<Error>("src/editor/shell_command.rs:563 apply_shell_filter")
+) needs { ActionServices } fails { Error } {
+    let .Some(index) = buffer_index(editor.documents, target.buffer_id) else {
+        fail Error { message: "shell filter target buffer is no longer open" }
+    }
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    if buffer.revision() != target.revision {
+        fail Error { message: "shell filter result is stale; buffer changed while the command was running" }
+    }
+    let replacement = filter_replacement(move output, target.line_ending, target.followed_by_content)?
+    let range = target.range
+    if replacement.is_empty() && !target.followed_by_content
+        && !target.source_ends_with_newline && range.start.line > 0 {
+        let previous = range.start.line - 1
+        range.start = red.text.undo.TextPosition.new(previous, buffer.line_char_len_without_ending(previous))
+    }
+
+    let changed = with_document_edit(mut editor, target.buffer_id, .Siblings) { mut source =>
+        replace_shell_range(mut source, index, range, replacement)
+    }
+    if changed {
+        let _ = flush_edit_batch_changes(mut editor, services)?
+    }
+}
+
+priv fn replace_shell_range(
+    mut editor: Editor,
+    index: u64,
+    range: red.text.undo.TextRange,
+    replacement: str
+) -> bool needs { TextEditServices } {
+    let resume = pause_edit_transaction(mut editor.documents.buffers[index], editor.screen)
+    begin_transaction(mut editor.documents.buffers[index], editor.screen, "shell filter")
+    let _ = replace_range(
+        mut editor.documents.buffers[index], mut editor.marks, mut editor.screen, range, replacement
+    )
+    if index == active_index(editor.documents) {
+        go_to_text_position(mut editor, range.start)
+    } else {
+        place_filter_cursor(mut editor.documents.buffers[index], range.start)
+    }
+    let after = document_cursor_snapshot(editor.documents.buffers[index], editor.screen)
+    let changed = commit_transaction(mut editor.documents.buffers[index], after)
+    resume_insert_transaction(mut editor.documents.buffers[index], editor.screen, editor.input.mode, resume)
+    changed
+}
+
+// A hidden document saves its own cursor in graphemes relative to its viewport.
+priv fn place_filter_cursor(mut buffer: red.text.buffer.Buffer, start: red.text.undo.TextPosition) {
+    let line = std.num.min(start.line, buffer.last_navigable_line())
+    let x = if buffer.line_without_ending(line) is .Some(text) {
+        graphemes_in(text.slice(0, std.num.min(start.character, text.len_chars())), std.u64.MAX)
+    } else { 0u64 }
+    buffer.vtop = std.num.min(line, buffer.vtop)
+    buffer.pos = (x, line - buffer.vtop)
 }
