@@ -1,0 +1,383 @@
+// In-memory crash recovery from PLAN.md. Rust has no journal, so the
+// original buffers, including their full live histories, are the oracle.
+namespace red.editor
+
+// Each round touches at most three documents and inserts only short strings.
+priv const JOURNAL_ROUNDS: u64 = 300
+priv const JOURNAL_DOCUMENTS: u64 = 3
+
+priv fn journal_cursor() -> red.text.undo.CursorSnapshot {
+    red.text.undo.CursorSnapshot.new(1, 0, 0)
+}
+
+priv fn journal_insert(
+    mut buffer: red.text.buffer.Buffer,
+    offset: u64,
+    text: str
+) needs { TransactionServices } {
+    buffer.begin_transaction(move "insert", journal_cursor())
+    let range = red.text.undo.TextRange.insertion(buffer.char_idx_to_position(offset))
+    assert buffer.apply_transactional_replacement(range, text).is_some()
+}
+
+// Reproduce the freezer's two representations of an open transaction.
+// Only the schema-2 copy is committed. The live insertion must still join.
+priv fn journal_base(
+    ids: red.text.buffer.BufferIds
+) -> (Documents, red.session.SessionSnapshot) needs { TransactionServices } {
+    let docs = with_buffers([])
+    let journal = test_action_journal()
+    let indices: Map<red.text.buffer.BufferId, u64> = Map.new()
+    let images: Vec<red.session.SessionBufferSnapshot> = []
+    for i in 0..JOURNAL_DOCUMENTS {
+        let buffer = red.text.buffer.Buffer.embedded(ids, "é\r\n")
+        if i == 0 { journal_insert(mut buffer, 0, "界") }
+        indices.insert(buffer.id(), i)
+        remember_journal_document(mut journal, buffer, journal.next_buffer_id, false)
+        journal.next_buffer_id += 1
+        images.push(journal_image(buffer, i, move .None))
+        docs.buffers.push(move buffer)
+    }
+    journal.changed.clear()
+    docs.journal = .Some(move journal)
+    let binding = session_journal_checkpoint(docs, indices, test_journal_position())
+    binding.generation = binding.position.stream.base_generation
+    for saved in mut binding.buffers {
+        let index = saved.index
+        saved = red.session.JournalBuffer.capture(saved.id, index, images[index].undo_history)
+        let cursor = red.text.undo.CursorSnapshot.new(images[index].cursor_x, images[index].cursor_y, images[index].viewport_top)
+        let _ = images[index].undo_history.commit_transaction(cursor)
+    }
+    let layout = red.editing.window.WindowManagerSnapshot {
+        active_window_id: 0,
+        root: .Window { buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0 }
+    }
+    let base = red.session.SessionSnapshot.editor_view(move ".", 0, move images, 0, move layout, move .None)
+    base.generation = binding.generation
+    base.journal = .Some(move binding)
+    (move docs, move base)
+}
+
+priv fn stage_test_changes(mut docs: Documents, index: u64) {
+    let assert .Some(journal) = docs.journal.take()
+    journal_changes(mut journal, docs.buffers[index], index)
+    docs.journal = .Some(move journal)
+}
+
+priv fn take_test_action(
+    mut docs: Documents,
+    previous: red.session.JournalPosition
+) -> red.session.JournalAction fails { red.session.Error } {
+    let assert .Some(journal) = docs.journal.take()
+    seal_journal_action(mut journal, docs)
+    assert journal.failure.is_none()
+    assert journal_is_current(journal, docs)
+    assert journal.waiting.len() == 1
+    let assert .Some(frame) = journal.waiting.pop_front()
+    journal.changed.clear()
+    docs.journal = .Some(move journal)
+    decode_staged_action(frame, next_journal_position(previous)?)?
+}
+
+priv fn assert_live_journal(docs: Documents, replay: JournalReplay) {
+    let assert .Some(journal) = docs.journal
+    assert journal.next_buffer_id == replay.next_buffer_id
+    assert docs.buffers.len() == replay.documents.len()
+    for buffer in docs.buffers {
+        let assert .Some(saved) = journal.documents.lookup(buffer.id())
+        let assert .Some(doc) = replay.documents.get_view(saved.id)
+        assert doc.buffer.contents() == buffer.contents()
+        assert doc.buffer.saved_contents_snapshot() == buffer.saved_contents_snapshot()
+        assert doc.disk_contents == journal_disk_contents(buffer)
+        assert doc.buffer.file == buffer.file
+        assert doc.buffer.is_dirty() == buffer.is_dirty()
+        assert doc.buffer.revision() == buffer.revision()
+        assert std.json.encode(doc.buffer.undo_history()) == std.json.encode(buffer.undo_history())
+        assert doc.buffer.undo_history().active_insert_end == buffer.undo_history().active_insert_end
+    }
+}
+
+priv fn random_journal_edit(
+    mut buffer: red.text.buffer.Buffer,
+    mut random: std.rand.Rng
+) needs { TransactionServices } {
+    let offset = random.below(buffer.char_len() + 1)
+    let words: Vec<str> = ["\r", "\n", "á", "🙂", "ab"]
+    let word = random.below(words.len())
+    if random.below(2) == 0 {
+        journal_insert(mut buffer, offset, words[word])
+    } else {
+        buffer.begin_transaction(move "replace", journal_cursor())
+        let end = std.num.min(offset + random.below(4), buffer.char_len())
+        let range = red.text.undo.TextRange.new(buffer.char_idx_to_position(offset), buffer.char_idx_to_position(end))
+        let text: view str = if random.below(2) == 0 { "" } else { words[word] }
+        let _ = buffer.apply_transactional_replacement(range, text)
+    }
+    if random.below(2) == 0 { let _ = buffer.commit_transaction(journal_cursor()) }
+}
+
+priv fn random_journal_operation(
+    mut docs: Documents,
+    ids: red.text.buffer.BufferIds,
+    mut random: std.rand.Rng,
+    round: u64
+) needs { TransactionServices } {
+    let index = random.below(docs.buffers.len())
+    let op = random.below(16)
+    if op < 6 {
+        random_journal_edit(mut docs.buffers[index], mut random)
+    } else if op < 12 {
+        let _ = docs.buffers[index].commit_transaction(journal_cursor())
+        match op {
+            6 | 7 | 8 => { let _ = docs.buffers[index].undo() },
+            9 => { let _ = docs.buffers[index].redo() },
+            10 => { let _ = docs.buffers[index].select_previous_branch() },
+            _ => { let _ = docs.buffers[index].select_next_branch() },
+        }
+    } else if op == 12 {
+        docs.buffers[index].file = .Some("relative/../renamed-$round")
+        journal_document_event(mut docs, index, .Rename)
+    } else if op == 13 {
+        let _ = docs.buffers[index].commit_transaction(journal_cursor())
+        docs.buffers[index].file = .Some("saved-$round")
+        docs.buffers[index].mark_saved()
+        journal_document_event(mut docs, index, .Save)
+        docs.buffers[index].begin_transaction(move "resume", journal_cursor())
+    } else if op == 14 {
+        journal_insert(mut docs.buffers[index], 0, "reload")
+        let _ = docs.buffers[index].commit_transaction(journal_cursor())
+        docs.buffers[index].mark_saved()
+        journal_document_event(mut docs, index, .Reload)
+    } else {
+        journal_document_event(mut docs, index, .Close)
+        let assert .Some(_) = docs.buffers.try_remove(index)
+        docs.buffers.push(red.text.buffer.Buffer.embedded(ids, "new"))
+        journal_document_event(mut docs, JOURNAL_DOCUMENTS - 1, .Open)
+        return
+    }
+    stage_test_changes(mut docs, index)
+}
+
+priv fn check_random_journal(seed: u64) needs { TransactionServices } fails { red.session.Error } {
+    let random = std.rand.seeded(seed)
+    let ids = red.text.buffer.BufferIds.new()
+    let (docs, base) = journal_base(ids)
+    let replay = begin_journal_replay(ids, mut base)?
+    assert_live_journal(docs, replay)
+    for round in 0..JOURNAL_ROUNDS {
+        // Ensure every round has a frame, even if undo or redo had no target.
+        let index = random.below(JOURNAL_DOCUMENTS)
+        journal_insert(mut docs.buffers[index], 1, "x")
+        stage_test_changes(mut docs, index)
+        for _ in 0..2u64 { random_journal_operation(mut docs, ids, mut random, round) }
+        let action = take_test_action(mut docs, replay.position)?
+        apply_journal_action(mut replay, ids, move action)?
+        assert_live_journal(docs, replay)
+    }
+    finish_journal_replay(move replay, mut base)?
+    assert base.buffers.len() == docs.buffers.len()
+    for i in 0..base.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = docs.buffers[i]
+        let expected = journal_image(buffer, base.buffers[i].index, journal_disk_contents(buffer))
+        assert std.json.encode(base.buffers[i]) == std.json.encode(expected)
+        assert base.buffers[i].undo_history.active_insert_end == buffer.undo_history().active_insert_end
+    }
+}
+
+test "session random actions restore live buffers after every frame" {
+    let seeds: Vec<u64> = [197, 8401]
+    for seed in seeds {
+        provide { std.sys.Clock.Fixed, ReloadRandom(seed) } { check_random_journal(seed)? }
+    }
+}
+
+test "session a wrong middle record discards all actions and leaves the base untouched" {
+    provide { std.sys.Clock.Fixed, ReloadRandom(41) } {
+        let ids = red.text.buffer.BufferIds.new()
+        let (docs, base) = journal_base(ids)
+        let before = red.session.encode_snapshot(base)?
+        let replay = begin_journal_replay(ids, mut base)?
+        journal_insert(mut docs.buffers[0], 1, "next")
+        stage_test_changes(mut docs, 0)
+        let first = take_test_action(mut docs, replay.position)?
+        apply_journal_action(mut replay, ids, move first)?
+        assert_live_journal(docs, replay)
+
+        for index in 0..JOURNAL_DOCUMENTS {
+            journal_insert(mut docs.buffers[index], 0, "!")
+            stage_test_changes(mut docs, index)
+        }
+        let action = take_test_action(mut docs, replay.position)?
+        let middle = action.records.len() / 2
+        action.records[middle].buffer_id = replay.next_buffer_id
+        assert (try apply_journal_action(mut replay, ids, move action)).is_err()
+        assert replay.documents.is_empty()
+        assert (try finish_journal_replay(move replay, mut base)).is_err()
+        assert red.session.encode_snapshot(base)? == before
+    }
+}
+
+test "session a log gap checkpoints an open insertion and a late commit follows it" {
+    provide { std.sys.Clock.Fixed, ReloadRandom(47) } {
+        let ids = red.text.buffer.BufferIds.new()
+        let (docs, base) = journal_base(ids)
+        let replay = begin_journal_replay(ids, mut base)?
+        for i in 0..=red.text.buffer.MAX_RECENT_CHANGES {
+            journal_insert(mut docs.buffers[0], i + 1, "a")
+        }
+        stage_test_changes(mut docs, 0)
+        let first = take_test_action(mut docs, replay.position)?
+        assert first.records.len() == 1 && first.records[0].event is .Checkpoint(_)
+        apply_journal_action(mut replay, ids, move first)?
+        assert_live_journal(docs, replay)
+
+        journal_insert(mut docs.buffers[0], red.text.buffer.MAX_RECENT_CHANGES + 2, "b")
+        stage_test_changes(mut docs, 0)
+        stage_test_changes(mut docs, 0)
+        assert docs.buffers[0].commit_transaction(journal_cursor())
+        let second = take_test_action(mut docs, replay.position)?
+        assert second.records.len() == 2 && second.records[1].event is .Change(.Commit { .. })
+        apply_journal_action(mut replay, ids, move second)?
+        assert_live_journal(docs, replay)
+    }
+}
+
+test "session close leaves old references sparse and keeps directories ahead of fresh opens" {
+    provide { std.sys.Clock.Fixed, ReloadRandom(51) } {
+        let ids = red.text.buffer.BufferIds.new()
+        let (docs, base) = journal_base(ids)
+        let directory = base.buffers[1].clone()
+        directory.index = base.buffers.len()
+        directory.directory = .Some("folder")
+        base.buffers.push(move directory)
+        let replay = begin_journal_replay(ids, mut base)?
+        let next = replay.next_index
+        docs.workspace_session = true
+        replace_journal_documents(mut docs, move [
+            red.text.buffer.Buffer.readonly_text(ids, move "preview", move "ignored"),
+            red.text.buffer.Buffer.embedded(ids, "")
+        ])
+        assert docs.workspace_session
+        let action = take_test_action(mut docs, replay.position)?
+        let opened = action.records[action.records.len() - 1].buffer_id
+        let position = action.position
+        apply_journal_action(mut replay, ids, move action)?
+        finish_journal_replay(move replay, mut base)?
+        assert base.buffers.len() == 2
+        assert base.buffers[0].index == next - 1 && base.buffers[0].directory.is_some()
+        assert base.buffers[1].index == next && base.buffers[1].contents == docs.buffers[1].contents()
+        let assert .Some(table) = base.journal
+        assert table.buffers.len() == 1 && table.buffers[0].id == opened
+        assert table.buffers[0].index == next && table.position == position
+        assert base.window_layout.root is .Window { buffer_index: 0, .. }
+    }
+}
+
+test "session undo checks overlapping preimages before touching the live tree" {
+    provide { std.sys.Clock.Fixed, ReloadRandom(67) } {
+        let ids = red.text.buffer.BufferIds.new()
+        let buffer = red.text.buffer.Buffer.embedded(ids, "abc")
+        journal_insert(mut buffer, 1, "XY")
+        let range = red.text.undo.TextRange.new(buffer.char_idx_to_position(2), buffer.char_idx_to_position(4))
+        assert buffer.apply_transactional_replacement(range, "Z").is_some()
+        assert buffer.commit_transaction(journal_cursor())
+        let id = buffer.undo_history().latest_transaction().get()?.id.clone()
+        let undo: red.text.buffer.Change = .Replay { direction: .Undo, transaction_id: id.clone() }
+        let revision = buffer.revision()
+        apply_journal_change(mut buffer, undo.clone())?
+        let assert .Some(saved) = buffer.saved_contents_snapshot()
+        assert buffer.contents_snapshot().eq_str(saved)
+        apply_journal_change(mut buffer, move .Replay { direction: .Redo, transaction_id: id })?
+        assert buffer.revision() > revision
+
+        // The last replacement still matches, but the earlier one no longer does.
+        let changed = red.text.undo.TextRange.new(buffer.char_idx_to_position(1), buffer.char_idx_to_position(2))
+        buffer.replace_range_raw(changed, "!")
+        let before = journal_image(buffer, 0, move .None)
+        assert (try apply_journal_change(mut buffer, move undo)).is_err()
+        assert std.json.encode(journal_image(buffer, 0, move .None)) == std.json.encode(before)
+    }
+}
+
+priv fn repeat_test_action(
+    mut docs: Documents,
+    mut replay: JournalReplay,
+    ids: red.text.buffer.BufferIds
+) fails { red.session.Error } {
+    stage_test_changes(mut docs, 0)
+    let action = take_test_action(mut docs, replay.position)?
+    apply_journal_action(mut replay, ids, move action)?
+    assert_live_journal(docs, replay)
+}
+
+test "session joined steps and both sibling redo targets survive replay" {
+    provide { std.sys.Clock.Fixed, ReloadRandom(99) } {
+        let ids = red.text.buffer.BufferIds.new()
+        let (docs, base) = journal_base(ids)
+        let replay = begin_journal_replay(ids, mut base)?
+        assert docs.buffers[0].commit_transaction(journal_cursor())
+        let previous = docs.buffers[0].undo_history().latest_transaction().get()?.id.clone()
+        journal_insert(mut docs.buffers[0], 1, "joined")
+        assert docs.buffers[0].commit_with_previous_user_edit(journal_cursor(), .Some(previous))
+        let first = docs.buffers[0].contents()
+        repeat_test_action(mut docs, mut replay, ids)?
+
+        assert docs.buffers[0].undo().is_some()
+        journal_insert(mut docs.buffers[0], 0, "sibling")
+        assert docs.buffers[0].commit_transaction(journal_cursor())
+        let second = docs.buffers[0].contents()
+        repeat_test_action(mut docs, mut replay, ids)?
+
+        assert docs.buffers[0].undo().is_some()
+        assert docs.buffers[0].select_previous_branch().is_some()
+        assert docs.buffers[0].redo().is_some()
+        assert docs.buffers[0].contents() == first
+        repeat_test_action(mut docs, mut replay, ids)?
+
+        assert docs.buffers[0].undo().is_some()
+        assert docs.buffers[0].select_next_branch().is_some()
+        assert docs.buffers[0].redo().is_some()
+        assert docs.buffers[0].contents() == second
+        repeat_test_action(mut docs, mut replay, ids)?
+    }
+}
+
+test "session rejects a foreign stream, skipped sequence, false summary or stale save" {
+    provide { std.sys.Clock.Fixed, ReloadRandom(102) } {
+        let ids = red.text.buffer.BufferIds.new()
+        let (docs, base) = journal_base(ids)
+        docs.buffers[0].file = .Some("saved")
+        docs.buffers[0].mark_saved()
+        journal_document_event(mut docs, 0, .Save)
+        let action = take_test_action(mut docs, test_journal_position())?
+        let before = red.session.encode_snapshot(base)?
+        for fault in 0..4u64 {
+            let replay = begin_journal_replay(ids, mut base)?
+            let bad = action.clone()
+            match fault {
+                0 => bad.position.stream.low += 1,
+                1 => bad.position.sequence += 1,
+                2 => bad.unsaved_work = !bad.unsaved_work,
+                _ => bad.records[0].event = .Save { path: .None, revision: docs.buffers[0].revision() + 1 },
+            }
+            assert (try apply_journal_action(mut replay, ids, move bad)).is_err()
+            assert (try finish_journal_replay(move replay, mut base)).is_err()
+            assert red.session.encode_snapshot(base)? == before
+        }
+    }
+}
+
+test "session an image with no saved baseline retains its independent dirty mark" {
+    let ids = red.text.buffer.BufferIds.new()
+    let buffer = provide { std.sys.MemFs } {
+        red.text.buffer.Buffer.from_session_snapshot(
+            ids, move .None, move "", move .None, true, 0, red.text.undo.UndoHistory.default()
+        )
+    }
+    buffer.replay_set_dirty(false)
+    let image = journal_document_image(buffer, 0)
+    let doc = replay_document_image(ids, 0, move image)?
+    assert doc.buffer.saved_contents_snapshot() == buffer.saved_contents_snapshot()
+    assert doc.buffer.is_dirty() == buffer.is_dirty()
+    assert doc.buffer.contents() == buffer.contents()
+}
