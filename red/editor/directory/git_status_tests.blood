@@ -1,0 +1,237 @@
+// Plugin Git listings and worktree invalidation from src/editor.rs:41889–42178.
+namespace red.editor
+
+@derive(Copy)
+priv enum GitTest { Commands, Outside, Invalidate, Nested, Retarget }
+
+priv bundle GitTestHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys,
+    red.system.children.Native, std.tasks.PoolTasks
+}
+
+// The repositories and global configuration belong to this test alone.
+priv layer IsolatedGit(home: str): red.system.children.Programs needs { red.system.children.Programs } {
+    fn run(
+        move spec: red.system.children.Spec,
+        input: [u8],
+        deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        let variables: Vec<std.sys.EnvEntryBytes> = [
+            git_test_variable("HOME", home), git_test_variable("GIT_CONFIG_GLOBAL", "/dev/null"),
+            git_test_variable("GIT_CONFIG_NOSYSTEM", "1"), git_test_variable("PATH", "/usr/bin:/bin")
+        ]
+        if spec.env is .Inherit(overrides) {
+            for item in overrides { variables.push(item.clone()) }
+        }
+        spec.env = .Replace(move variables)
+        red.system.children.Programs.run(move spec, input, deliver)?
+    }
+}
+
+priv fn git_test_variable(key: str, value: str) -> std.sys.EnvEntryBytes {
+    std.sys.EnvEntryBytes { key: program_argument(key), value: program_argument(value) }
+}
+
+priv fn git_test_command(
+    root: str,
+    args: [str]
+) needs { GitProgram, std.r#test.Asserts } fails { Error } {
+    let argv: Vec<std.bytes.Bytes> = [program_argument("git"), program_argument("-C"), program_argument(root)]
+    for arg in args { argv.push(program_argument(arg)) }
+    let output = git_status_output(red.system.children.Spec { argv: move argv }, 5_000_000_000)?
+    std.r#test.assert_msg(output.completion.status == .Some(.Code(0)), std.text.from_utf8_lossy(output.stderr))
+}
+
+priv fn git_test_checkout(
+    root: str
+) needs { GitProgram, std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, Error } {
+    git_test_command(root, ["init", "--quiet"])?
+    std.sys.write_text(std.path.join(root, ".gitignore"), "ignored.log\n")?
+    std.sys.write_text(std.path.join(root, "tracked.rs"), "first\n")?
+    git_test_command(root, ["add", ".gitignore", "tracked.rs"])?
+    git_test_command(root, [
+        "-c", "user.name=Red Test", "-c", "user.email=red@example.invalid",
+        "commit", "--quiet", "-m", "initial"
+    ])?
+}
+
+priv fn git_test_has_record(listing: std.json.Value, path: str, status: str) -> bool {
+    let .Some(.List(entries)) = listing.get_view("statuses") else { return false }
+    for entry in entries.view_of() {
+        if !path.is_empty() && git_record_text(entry, "path") != .Some(path.clone()) { continue }
+        if !status.is_empty() && git_record_text(entry, "status") != .Some(status.clone()) { continue }
+        return true
+    }
+    false
+}
+
+test "git_status_output_reports_success_and_spawn_errors" {
+    provide { GitTestHost } { check_git_repository(.Commands)? }
+}
+
+test "git_status_listing_includes_an_empty_index_outside_a_repository" {
+    provide { GitTestHost } { check_git_repository(.Outside)? }
+}
+
+test "git_status_cache_invalidates_worktree_ignored_and_index_changes" {
+    provide { GitTestHost } { check_git_repository(.Invalidate)? }
+}
+
+test "git_status_cache_rejects_oversized_worktrees" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = listing_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        for i in 0..=512 {
+            let number = "$i"
+            let padding = "0".repeat(4 - number.len())
+            std.sys.write_text(root.join("file-$padding$number.rs")?, "x")?
+        }
+        assert git_status_fingerprint(std.path.OsPath.from_str(root.path())).is_none()
+    }
+}
+
+test "git_status_listing_discovers_nested_repositories_and_retains_statuses" {
+    provide { GitTestHost } { check_git_repository(.Nested)? }
+}
+
+test "git_status_listing_follows_retargeted_repository_symlinks" {
+    provide { GitTestHost } { check_git_repository(.Retarget)? }
+}
+
+priv fn check_git_repository(
+    example: GitTest
+) needs { red.system.children.Host, std.sys.Env, std.sys.Fs, std.r#test.Asserts }
+    fails { red.system.children.Error, std.sys.IoError, Error, NotFound, std.json.Bad } {
+    let root = listing_test_directory()?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let home = listing_test_directory()?
+    defer std.r#test.TempDir.close_quiet(move home)
+    let service = red.system.children.Service.open()?
+    defer red.system.children.Service.close(move service)?
+    run_git_example(example, root, home.path(), service)?
+}
+
+priv fn run_git_example(
+    example: GitTest,
+    root: std.r#test.TempDir,
+    home: str,
+    service: red.system.children.Service
+) needs { red.system.children.Host, std.sys.Fs, std.r#test.Asserts }
+    fails { std.sys.IoError, Error, NotFound, std.json.Bad } {
+    let cache = Mutex.new(GitStatusCache.default())
+    defer { let _ = Mutex.into_inner(move cache) }
+    provide { red.system.children.Programs.Alone(service), IsolatedGit(home) } {
+        match example {
+            .Commands => check_git_commands()?,
+            .Outside => check_git_outside(cache)?,
+            .Invalidate => check_git_invalidate(root, cache)?,
+            .Nested => check_git_nested(root, cache)?,
+            .Retarget => check_git_retarget(root, cache)?,
+        }
+    }
+}
+
+priv fn check_git_commands() needs { GitProgram, std.r#test.Asserts } fails { Error } {
+    let command = red.system.children.Spec { argv: [program_argument("git"), program_argument("--version")] }
+    let output = git_status_output(move command, 5_000_000_000)?
+    assert output.completion.status == .Some(.Code(0))
+    let missing = red.system.children.Spec {
+        argv: [program_argument("red-nonexistent-git-test"), program_argument("status")]
+    }
+    assert (try git_status_output(move missing, 5_000_000_000)).is_err()
+}
+
+// Discovery must not climb into the checkout containing the tests.
+priv fn check_git_outside(
+    cache: Mutex<GitStatusCache>
+) needs { GitListing, std.r#test.Asserts } fails { std.sys.IoError, NotFound, std.json.Bad } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/outside")?
+        let listing = git_status_listing("/outside", cache)
+        assert listing.get("root")?.is_null()
+        assert listing.get("statuses")? == std.json.Value.parse("[]")?
+        assert listing.get("status_index")? == std.json.Value.parse("{}")?
+        assert listing.get("error")?.is_null()
+    }
+}
+
+priv fn check_git_invalidate(
+    root: std.r#test.TempDir,
+    cache: Mutex<GitStatusCache>
+) needs { GitListing, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let path = root.path()
+    git_test_checkout(path)?
+    let initial = git_status_listing(path, cache)
+    assert git_status_listing(path, cache) == initial
+
+    std.sys.write_text(root.join("tracked.rs")?, "changed\n")?
+    let changed = git_status_listing(path, cache)
+    assert changed != initial
+    assert git_test_has_record(changed, "tracked.rs", "modified")
+    std.sys.write_text(root.join("untracked.rs")?, "untracked\n")?
+    std.sys.write_text(root.join("ignored.log")?, "ignored\n")?
+    let expanded = git_status_listing(path, cache)
+    assert git_test_has_record(expanded, "untracked.rs", "")
+    assert git_test_has_record(expanded, "ignored.log", "ignored")
+
+    git_test_command(path, ["add", "untracked.rs", "tracked.rs"])?
+    let staged = git_status_listing(path, cache)
+    assert staged != expanded
+    std.sys.Fs.remove(root.join("ignored.log")?)?
+    assert !git_test_has_record(git_status_listing(path, cache), "ignored.log", "")
+}
+
+priv fn check_git_nested(
+    root: std.r#test.TempDir,
+    cache: Mutex<GitStatusCache>
+) needs { GitListing, std.r#test.Asserts } fails { Error, std.sys.IoError, NotFound } {
+    let linked_parent = listing_test_directory()?
+    defer std.r#test.TempDir.close_quiet(move linked_parent)
+    git_test_checkout(root.path())?
+    std.sys.write_text(root.join("tracked.rs")?, "changed\n")?
+    std.sys.write_text(root.join("ignored.log")?, "ignored\n")?
+    let inner = std.path.join(root.path(), "packages/inner")
+    let nested = std.path.join(inner, "src")
+    std.sys.Fs.make_dir_all(nested)?
+    let source = std.path.join(nested, "new.rs")
+    std.sys.write_text(source, "untracked\n")?
+    let listing = git_status_listing(source, cache)
+    assert listing.get("root")? == .Str(normalize_plugin_path(std.sys.Fs.resolve(root.path())?))
+    assert git_test_has_record(listing, "", "modified")
+    assert git_test_has_record(listing, "", "ignored")
+    assert git_test_has_record(listing, "", "untracked")
+
+    let linked = linked_parent.join("linked")?
+    git_test_command(root.path(), ["worktree", "add", "--quiet", "--detach", linked.clone()])?
+    let file = std.path.join(linked, "linked.rs")
+    std.sys.write_text(file, "linked source\n")?
+    let linked_listing = git_status_listing(file, cache)
+    assert linked_listing.get("root")? == .Str(normalize_plugin_path(std.sys.Fs.resolve(linked)?))
+    assert git_test_has_record(linked_listing, "linked.rs", "")
+
+    git_test_command(inner, ["init", "--quiet"])?
+    let nested_listing = git_status_listing(source, cache)
+    assert nested_listing.get("root")? == .Str(normalize_plugin_path(std.sys.Fs.resolve(inner)?))
+    assert git_test_has_record(nested_listing, "src/", "")
+}
+
+priv fn check_git_retarget(
+    root: std.r#test.TempDir,
+    cache: Mutex<GitStatusCache>
+) needs { GitListing, std.r#test.Asserts } fails { Error, std.sys.IoError, NotFound } {
+    let first = root.join("first")?
+    let second = root.join("second")?
+    for repository in [first.clone(), second.clone()] {
+        std.sys.Fs.create_dir(repository)?
+        git_test_command(repository, ["init", "--quiet"])?
+        std.sys.write_text(std.path.join(repository, "untracked.rs"), "source\n")?
+    }
+    let alias = root.join("active")?
+    std.sys.Fs.symlink(first, alias)?
+    let first_listing = git_status_listing(alias, cache)
+    assert first_listing.get("root")? == .Str(std.sys.Fs.resolve(first)?)
+    std.sys.Fs.remove(alias)?
+    std.sys.Fs.symlink(second, alias)?
+    let second_listing = git_status_listing(alias, cache)
+    assert second_listing.get("root")? == .Str(std.sys.Fs.resolve(second)?)
+}

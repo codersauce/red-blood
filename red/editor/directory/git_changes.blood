@@ -1,0 +1,173 @@
+// Asynchronous Git counts for the status line from src/editor/rendering.rs.
+namespace red.editor
+
+// Bound status-line work between input events, as for shell replies.
+priv const GIT_EVENTS_PER_TICK: u64 = 32
+
+/// Improvement 3. Only this ID may publish counts for this root.
+/// Fold complete lines as chunks arrive. Only the status prefix of an
+/// unfinished line matters, even when a path spans several chunks.
+@derive(Show)
+priv struct PendingGitChanges {
+    priv id: red.system.children.Id
+    priv root: std.path.OsPath
+    priv changes: StatuslineGitChanges
+    priv prefix: Vec<u8>
+    priv more_events: bool = false
+}
+
+/// Improvement 3. Start only for GitChanges. Coalesce while pending and
+/// release obsolete IDs on root change or hide. Return visible damage.
+priv fn git_changes_from_status(
+    mut git: StatuslineGitCache,
+    host: ChildHost,
+    load_changes: bool,
+    now: u64
+) -> bool needs { ChildAdmission } {
+    let changed_root = git.changes_root != git.repository_root
+    if changed_root || !load_changes || git.repository_root.is_none() {
+        if std.mem.take(mut git.pending_changes) is .Some(pending) {
+            host.service().release(pending.id)
+        }
+        git.changes_loaded = false
+        git.changes_requested_at = .None
+        git.changes_root = .None
+    }
+    let damage = (changed_root || !load_changes) && git.changes.is_some()
+    if damage { git.changes = .None }
+    if !load_changes || git.pending_changes.is_some() { return damage }
+    let .Some(root) = git.repository_root else { return damage }
+
+    // A frame can discover a new branch before the next service turn. Match
+    // that observation as well as the two-second lifetime of the counts.
+    if git.changes_loaded && git.changes_requested_at is .Some(last) {
+        if last >= (git.refreshed_at ?? 0) && now.saturating_sub(last) < STATUSLINE_GIT_CACHE_TTL {
+            return damage
+        }
+    }
+    git.changes_root = .Some(root.clone())
+    git.changes_requested_at = .Some(now)
+    let .Ok(id) = try host.service().start(git_changes_spec(root), .None) else {
+        git.changes_loaded = true
+        let old = std.mem.take(mut git.changes)
+        return damage || old.is_some()
+    }
+    git.changes_loaded = false
+    git.pending_changes = .Some(PendingGitChanges {
+        id, root: root.clone(), changes: StatuslineGitChanges.default(), prefix: []
+    })
+    damage
+}
+
+/// Improvement 3. git -C raw-root status --porcelain=v1 --untracked-files=normal.
+/// Inherit, Own, Null stdin/stderr, Chunks stdout, Drained, Kill, no deadline.
+priv fn git_changes_spec(root: std.path.OsPath) -> red.system.children.Spec {
+    red.system.children.Spec {
+        argv: [
+            program_argument("git"), program_argument("-C"), std.path.OsPath.into_bytes(root.clone()),
+            program_argument("status"), program_argument("--porcelain=v1"), program_argument("--untracked-files=normal")
+        ],
+        stderr: .Null
+    }
+}
+
+/// Improvement 3. Drain up to GIT_EVENTS_PER_TICK with next. Publish only for the
+/// current ID/root on successful completion. Failure or clean means None.
+priv fn service_git_changes(mut git: StatuslineGitCache, host: ChildHost) -> bool {
+    drain_git_changes(mut git) { id => try host.service().next(id) }
+}
+
+priv fn git_changes_from_porcelain(status: str) -> Option<StatuslineGitChanges> {
+    let changes = StatuslineGitChanges.default()
+    let prefix: Vec<u8> = []
+    count_git_chunk(mut changes, mut prefix, status)
+    finish_git_counts(mut changes, prefix)
+}
+
+priv fn drain_git_changes(
+    mut git: StatuslineGitCache,
+    next: red.system.children.Id -> Result<Option<red.system.children.Event>, red.system.children.Error>
+) -> bool {
+    let .Some(request) = std.mem.take(mut git.pending_changes) else { return false }
+    let pending = move request
+    pending.more_events = false
+    for _ in 0..GIT_EVENTS_PER_TICK {
+        match move next(pending.id) {
+            .Ok(.None) => {
+                git.pending_changes = .Some(move pending)
+                return false
+            },
+            .Ok(.Some(.Output { stream: .Stdout, message })) =>
+                count_git_chunk(mut pending.changes, mut pending.prefix, message.bytes),
+            .Ok(.Some(.Finished(report))) => {
+                let counts: Option<StatuslineGitChanges> = if git_output_complete(report) && report.status == .Some(.Code(0)) {
+                    finish_git_counts(mut pending.changes, pending.prefix)
+                } else { .None }
+                return publish_git_changes(mut git, pending.root, counts)
+            },
+            .Err(_) => return publish_git_changes(mut git, pending.root, .None),
+            .Ok(.Some(_)) => {},
+        }
+    }
+    pending.more_events = true
+    git.pending_changes = .Some(move pending)
+    false
+}
+
+priv fn publish_git_changes(
+    mut git: StatuslineGitCache,
+    root: std.path.OsPath,
+    counts: Option<StatuslineGitChanges>
+) -> bool {
+    if !(git.repository_root is .Some(current) && current == root) { return false }
+    let changed = git.changes != counts
+    git.changes = counts
+    git.changes_loaded = true
+    changed
+}
+
+// Keep a third byte to tell a one-byte line ending in CRLF from a longer line.
+priv fn count_git_chunk(
+    mut changes: StatuslineGitChanges,
+    mut prefix: Vec<u8>,
+    bytes: [u8]
+) {
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let kept = std.num.min(end - start, 3 - prefix.len())
+        prefix.push_bytes(bytes[start..start + kept])
+        if end == bytes.len() { break }
+        if prefix.len() == 2 && prefix[1] == '\r' { prefix.truncate(1) }
+        count_git_line(mut changes, prefix)
+        prefix.clear()
+        start = end + 1
+    }
+}
+
+priv fn finish_git_counts(
+    mut changes: StatuslineGitChanges,
+    prefix: [u8]
+) -> Option<StatuslineGitChanges> {
+    count_git_line(mut changes, prefix)
+    if changes == StatuslineGitChanges.default() { .None } else { .Some(changes) }
+}
+
+priv fn count_git_line(mut changes: StatuslineGitChanges, prefix: [u8]) {
+    if prefix.is_empty() { return }
+    // A single invalid byte expands to the three UTF-8 bytes of U+FFFD.
+    if prefix[0] >= 128 {
+        changes.modified += 1
+        return
+    }
+    if prefix.len() < 2 { return }
+    let index = prefix[0]
+    let worktree = prefix[1]
+    if (index == '?' && worktree == '?') || index == 'A' || worktree == 'A' {
+        changes.added += 1
+    } else if index == 'D' || worktree == 'D' {
+        changes.deleted += 1
+    } else {
+        changes.modified += 1
+    }
+}
