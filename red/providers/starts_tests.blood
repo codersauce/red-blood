@@ -1,0 +1,68 @@
+// Starts a stand-in for an agent program with the real program service. Both providers' starts run here.
+namespace red.providers
+
+priv const PATIENCE_NS: u64 = 20_000_000_000
+
+/// The program got neither ready nor lost.
+@derive(Copy)
+priv struct TooLate {}
+
+@derive(Copy)
+priv enum StartsOf { Codex, Claude }
+
+priv layer StartHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, red.system.children.Native, std.tasks.PoolTasks
+}
+
+priv bundle StartNeeds = {
+    red.system.children.Host, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio,
+    std.r#test.Asserts
+}
+
+priv fn serve_starts(whose: StartsOf, first: u64) needs { StartNeeds } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, red.agent.AgentError, red.system.children.Error, TooLate
+} {
+    let children = red.system.children.Service.open()?
+    defer red.system.children.Service.close(move children)?
+    let decoder = red.system.json_rpc.Decoder.new()
+    defer red.system.json_rpc.Decoder.close(move decoder)
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    let answers = Mutex.new(FileAnswers {})
+    defer { let _ = Mutex.into_inner(move answers) }
+    // Checked after the scope, because its workers would never hear of a failed assert.
+    let problems: Vec<str> = []
+    scope {
+        let programs = fork { try children.serve({ => { let _ = wake.try_send(true) } }) }
+        defer { assert std.tasks.Task.join_ok(move programs) == .Ok([]) }
+        defer children.shutdown()
+        let reader = fork { decoder.serve({ => { let _ = wake.try_send(true) } }) }
+        defer std.tasks.Task.join_ok(move reader)
+        defer decoder.shutdown()
+        replay_starts(whose, children, decoder, answers, wake, first, mut problems)?
+    }
+    for problem in problems { std.sys.Stdio.eprintln(problem) }
+    assert problems.is_empty()
+}
+
+priv fn replay_starts(
+    whose: StartsOf, children: red.system.children.Service, decoder: red.system.json_rpc.Decoder,
+    answers: Mutex<FileAnswers>, wake: std.sync.Channel<bool>, first: u64, mut problems: Vec<str>
+) needs { StartNeeds } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, red.agent.AgentError, TooLate
+} {
+    provide { red.system.json_rpc.MessagePrograms.Live(children, decoder), FilesAtOnce(answers) } {
+        match whose {
+            .Codex => replay_codex_starts(first, wake, mut problems)?,
+            .Claude => replay_claude_starts(first, wake, mut problems)?,
+        }
+    }
+}
+
+/// Notes a difference from the recording.
+priv fn same_part(
+    mut problems: Vec<str>, what: str, expected: std.json.Value, found: std.json.Value
+) {
+    if same_message(expected, found) { return }
+    problems.push("$what\n  red  ${expected.encode()}\n  port ${found.encode()}")
+}

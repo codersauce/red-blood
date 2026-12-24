@@ -19,7 +19,7 @@ Splitting red's big files and functions is expected, as long as the behavior sta
 
 ## How Rust patterns look in Blood
 
-The examples compile with Blood 0.0.20. Add a pattern when it comes up a second time.
+The examples compile with Blood 0.0.22. Add a pattern when it comes up a second time.
 
 **Code that isn't ported yet** calls `todo.port` with its place in the Rust. It ends the program, so nothing pretends to work. The signature is already final:
 
@@ -88,12 +88,18 @@ These compile, but behave differently from the Rust they resemble.
 - **`.clone()` copies everything**, also for a whole text. A Ropey clone is nearly free. Borrow, or pass a view.
 - **`Vec` methods that clone:** `get`, `slice`, `find` and `filter`. Prefer `get_view`, `view_of()[a..b]`, `find_index` and `retain`.
 - **Only a line feed ends a line**, and a `\r` right before it belongs to the ending. Any other `\r` is text (improvement 32). Rust red also breaks lines at VT, FF and other characters, and many places check for `\n` or `\r` themselves. Don't copy those checks: ask `rope` for lines, `at_line_end` in vimlet, or one helper per area.
+- **`trim` only knows ASCII** in Blood, and `trim_view`, `trim_start` and `trim_end` too. Rust's take away all Unicode whitespace. Use `trim_text`, `trim_text_start` and `trim_text_end` from `red.text.unicode_utils`.
+- **`lines()` drops a `\r` at the very end of the text.** Rust keeps it, because no line feed follows. Use `text_lines` from `red.text.unicode_utils`.
+- **The environment of a program:** `.Replace` of `red.system.children` passes on every entry, and a program reads the first of a name. Take the old one out before you add yours. Rust's `.env()` replaces it.
 - **Text positions are bytes.** Slicing `text[a..b]` inside a character ends the program, as in Rust. Rust's `chars()` gives characters, Blood's gives `u32`.
 - **Arguments can change each other:** in `f(p, g(mut p))`, `f` may get `p` after `g` changed it (Blood issue #917). Copy `p` first.
 - **`Map` keeps insertion order** until something is removed, and Rust's `HashMap` has none. Sort where the Rust sorts. Use `std.SecureMap` for keys that come from outside.
 - **Unicode versions:** Blood knows Unicode 18, Rust 17. `is_alphanumeric` differs for 12,833 characters, and Blood's `upper_char` gives one character where Rust gives `SS` for `ß`. Use `unicode.is_alphanumeric`, and `transform_case` from vimlet, or compare every character with Rust.
 - **Printing an enum** with `$x` gives `KeyCode.Esc`, while Rust's `{:?}` gives `Esc`. Where a user or a config sees the text, use `red.text.variant_name`.
 - **Printing an `Option`** with `$x` gives `Some { value: 1 }`. Take it apart first where the text matters.
+- **A tuple of borrowed texts** as a return value, `(view str, view str) from { x }`, could pass `blood check` in Blood 0.0.20 and then fail to build. The small test of that bug passes in 0.0.22, so new code may use one.
+- **`priv` holds between packages.** Since 0.0.22, one package can't read another one's `priv` fields, not even in tests. Within a package it still can. Where the owner has a rule to protect, give it a small function that answers the question (`Buffer.holds_changes`, `UndoHistory.replay_target`). Make the field `pub` only where it's plain data. The compiler names only the first such field of an expression, so check again after each round.
+- **Failing inside a lock:** `Mutex.with` takes closures that can fail. `with_try` is gone since 0.0.22.
 - **Clean-up after a crash:** Blood skips `defer`, while Rust runs `Drop` during a panic.
 - **Program arguments:** `std.os.args()[0]` is the first argument, not the program's name.
 - **Memory shared with C:** a view doesn't keep its buffer alive (Blood issue #717). Keep the buffer in a local until C is done with it.
@@ -121,3 +127,8 @@ These compile, but behave differently from the Rust they resemble.
 - **One build per folder.** A second `blood build` or `blood test` there, or an edit to a `.blood` file, cancels the first one ("superseded").
 - **A method for another file is `pub fn Type.name`.** With `priv` the type seems to have no such method, also in the same package. For the element of a `for x in mut list`, use a plain function instead: `advance(mut x)`.
 - **A `fork` only reads what it captures.** Pass state that both sides change in a `Mutex`, and hand over a linear value in a `Mutex<Option<T>>`.
+- **A method on a type is only visible in other files if both are `pub`.** `priv fn Type.name` and `priv layer Type.Name` stay in their file. Free functions, plain layer names and fields can be `priv` and are still visible in the whole package.
+- **A failed `assert` inside a `scope` with live workers hangs the test.** Collect what you found, leave the scope, and compare then.
+- **`std.sys.Fs.resolve` accepts a path whose end doesn't exist.** Rust's `canonicalize` fails there. Ask `stat_follow_os` first.
+- **`.clone()` on what a function returns as a `view` gives a view again.** Use `.to_owned()` to keep it.
+- **Tests with a clock never start everything at 0.** Let time pass before the step that starts a time limit. Otherwise a limit that starts from an old time looks right.

@@ -8,7 +8,7 @@ red and Blood both change daily, so recheck a number before a decision depends o
 |---|---|
 | red | commit `4a7f9f30e`. The plan pins `a9af0d1fe`, seven commits later: v0.17.0 plus one change. "At the pin" marks numbers from there. |
 | vimlet | 0.2.1 (tag `v0.2.1`), the version red builds with |
-| Blood | 0.0.19 on macOS arm64. The port has moved to 0.0.20 since. |
+| Blood | 0.0.19 on macOS arm64. The port has moved to 0.0.22 since. |
 
 Sections: Short version, Lessons from other AI ports, red today, vimlet, Blood today, Look-alikes, Libraries to create, Rust dependencies, Probe results, Suggested strategy, Decisions, Not checked yet, Where to read more.
 
@@ -189,7 +189,7 @@ These compile, then behave differently from the Rust they resemble. Start the po
 - **Overflow:** Rust release builds wrap silently, and red doesn't change that. Blood traps in release builds too, so a harmless wrap becomes a crash. Use `wrapping_add` or `@overflow(wrap)` where Rust relied on wrapping.
 - **Regex alternatives:** `a|ab` on `ab` matches `a` in Rust. Blood's default search takes the longest match, `ab`. Its ordered search (`regex.pike`) follows Rust's rule.
 - **Cloning text:** cloning a Ropey rope is nearly free because clones share memory. Blood's `.clone()` copies everything.
-- **Argument order:** in `f(p, g(mut p))`, `f` can receive `p` after `g` has changed it. This is a known issue, still there in 0.0.20, so copy `p` first.
+- **Argument order:** in `f(p, g(mut p))`, `f` can receive `p` after `g` has changed it. This is a known issue, still there in 0.0.22, so copy `p` first.
 - **Program arguments:** `std.os.args()[0]` is the first argument. In Rust, the first item is the program name.
 - **Clean-up on a crash:** Rust runs `Drop` during a panic. Blood skips `defer` when it traps.
 - **Maps:** `Map` isn't protected against crafted keys, unlike Rust's `HashMap`. Use `std.SecureMap` for untrusted input. `Map` also keeps insertion order until something is removed, which can hide an ordering bug.

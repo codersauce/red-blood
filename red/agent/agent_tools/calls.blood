@@ -1,0 +1,338 @@
+// One tool call of an agent, read strictly from the name and arguments that the provider sends.
+// From EditorToolCall in src/agent_tools.rs.
+namespace red.agent
+
+/// What the editor does for an agent. Paths are relative to the workspace, or absolute where the policy allows it.
+@derive(Eq)
+pub enum EditorToolCall {
+    /// A provider asks on its own behalf. The model can't call it.
+    ApproveNative { message: str }
+    /// A read for an inline request. The model can't call it here.
+    InlineContext { request: str, call: InlineContextCall }
+    PluginHelp { query: str }
+    PluginCheck { path: str, tests: bool }
+    /// Lists the granted commands, or runs one on a snapshot.
+    PluginCommand { owner: Option<str>, command: Option<str>, args: Option<std.json.Value> }
+    LspStatus { path: str }
+    LspDiagnostics(LspDiagnosticsCall)
+    LspPrepareRename(LspRenameCall)
+    LspPreviewRename { rename: LspRenameCall, new_name: str }
+    /// Changes buffers but saves nothing.
+    LspApplyEdit { plan_id: str }
+    /// Lines count from one.
+    ReadFile { path: str, start_line: u64, line_count: u64 }
+    WriteFile { path: str, expected_revision: u64, content: str }
+    CreateDirectory { path: str }
+    AddAnnotations { path: str, expected_revision: u64, annotations: Vec<EditorAnnotationInput> }
+    DismissAnnotations { annotation_ids: Vec<str> }
+    GetEditorState
+    OpenFile { path: str, position: EditorPosition, target: EditorOpenTarget }
+    SelectText { path: str, range: EditorLspRange, kind: EditorSelectionKind }
+    ApplyEdits { path: str, expected_revision: u64, edits: Vec<EditorTextEdit> }
+    RunEditorAction { action: EditorActionName }
+}
+
+/// Which known diagnostics to read, and whether to ask for new ones first.
+@derive(Eq)
+pub struct LspDiagnosticsCall {
+    pub r#scope: LspDiagnosticScope
+    pub path: Option<str>
+    pub severity: Option<u8>
+    pub source: Option<str>
+    pub code: Option<str>
+    pub range: Option<EditorLspRange>
+    pub offset: u64
+    pub limit: u64
+    pub expected_generation: Option<u64>
+    pub refresh: bool
+    pub wait_ms: u64
+}
+
+@derive(Eq)
+pub struct LspRenameCall {
+    pub path: str
+    pub position: EditorPosition
+    pub expected_revision: u64
+}
+
+/// A call that belongs to a session, and to a turn unless it's for an inline request or a commit message.
+@derive(Eq)
+pub struct EditorToolRequest {
+    pub session: SessionId
+    pub turn: Option<TurnId>
+    pub call: EditorToolCall
+}
+
+/// In the order in which serde lists them when a name is unknown.
+priv const TOOL_CALL_NAMES: [str; 18] = [
+    "plugin_help", "plugin_check", "plugin_command", "lsp_status", "lsp_diagnostics", "lsp_prepare_rename",
+    "lsp_preview_rename", "lsp_apply_edit", "read_file", "write_file", "create_directory", "add_annotations",
+    "dismiss_annotations", "get_editor_state", "open_file", "select_text", "apply_edits", "run_editor_action",
+]
+
+pub fn EditorToolCall.parse(name: str, arguments: std.json.Value) -> EditorToolCall fails { ToolError } {
+    if !arguments.is_object() { fail ToolError { message: "editor tool arguments must be an object" } }
+    if arguments.get_view("tool").is_some() {
+        fail ToolError { message: "editor tool arguments cannot override the tool name" }
+    }
+    read_tool_call(name, arguments) catch {
+        ArgumentError { message } => fail ToolError { message: "invalid $name arguments: $message" }
+    }
+}
+
+/// Whether the call changes text.
+pub fn EditorToolCall.is_edit(call: EditorToolCall) -> bool {
+    call is .WriteFile { .. } | .ApplyEdits { .. } | .LspApplyEdit { .. }
+}
+
+/// A write may wait until the user decides about unsaved changes.
+pub fn EditorToolCall.may_wait_for_user(call: EditorToolCall) -> bool {
+    call is .ApproveNative { .. } | .WriteFile { .. } | .ApplyEdits { .. }
+}
+
+/// The editor answers these later and goes on polling the servers meanwhile.
+pub fn EditorToolCall.is_lsp(call: EditorToolCall) -> bool {
+    call is .LspStatus { .. } | .LspDiagnostics(_) | .LspPrepareRename(_) | .LspPreviewRename { .. } | .LspApplyEdit { .. }
+}
+
+/// Says what's going on while the call runs.
+pub fn EditorToolCall.activity_title(call: EditorToolCall) -> str {
+    match call {
+        .ApproveNative { .. } => "Waiting for approval",
+        .InlineContext { .. } => "Inspecting inline context",
+        .PluginHelp { query } => "Looking up Red plugin API $query",
+        .PluginCheck { path, .. } => "Checking Red plugin $path",
+        .PluginCommand { command: .Some(name), .. } => "Running read-only plugin command $name",
+        .PluginCommand { .. } => "Listing granted plugin commands",
+        .LspStatus { path } => "Inspecting language server for $path",
+        .LspDiagnostics(_) => "Reading language-server diagnostics",
+        .LspPrepareRename(rename) => "Checking rename in ${rename.path}",
+        .LspPreviewRename { rename, .. } => "Previewing rename in ${rename.path}",
+        .LspApplyEdit { .. } => "Applying language-server rename (unsaved)",
+        .ReadFile { path, .. } => "Reading $path",
+        .WriteFile { path, .. } => "Writing $path",
+        .CreateDirectory { path } => "Creating $path/",
+        .AddAnnotations { path, annotations, .. } => "Annotating $path (${annotations.len()} comment(s))",
+        .DismissAnnotations { annotation_ids } => "Dismissing ${annotation_ids.len()} annotation(s)",
+        .GetEditorState => "Inspecting editor state",
+        .OpenFile { path, .. } => "Opening $path",
+        .SelectText { path, .. } => "Selecting text in $path",
+        .ApplyEdits { path, edits, .. } => "Editing $path (${edits.len()} change(s))",
+        .RunEditorAction { action } => "Running editor action ${red.text.variant_name.variant_name(action)}",
+    }
+}
+
+priv fn read_tool_call(name: str, arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    match name {
+        "plugin_help" => .PluginHelp { query: read_only_text(arguments, "query")? },
+        "plugin_check" => read_plugin_check(arguments)?,
+        "plugin_command" => read_plugin_command(arguments)?,
+        "lsp_status" => .LspStatus { path: read_only_text(arguments, "path")? },
+        "lsp_diagnostics" => read_diagnostics_call(arguments)?,
+        "lsp_prepare_rename" => .LspPrepareRename(read_rename(arguments, false)?.0),
+        "lsp_preview_rename" => {
+            let (rename, new_name) = read_rename(arguments, true)?
+            .LspPreviewRename { rename: move rename, new_name: move new_name }
+        },
+        "lsp_apply_edit" => .LspApplyEdit { plan_id: read_only_text(arguments, "plan_id")? },
+        "read_file" => read_file_call(arguments)?,
+        "write_file" => read_write_call(arguments)?,
+        "create_directory" => .CreateDirectory { path: read_only_text(arguments, "path")? },
+        "add_annotations" => read_annotations_call(arguments)?,
+        "dismiss_annotations" => read_dismissal(arguments)?,
+        "get_editor_state" => {
+            read_shape(arguments, tool_shape([], [])) { _, _ => {} }?
+            .GetEditorState
+        },
+        "open_file" => read_open_call(arguments)?,
+        "select_text" => read_selection_call(arguments)?,
+        "apply_edits" => read_edits_call(arguments)?,
+        "run_editor_action" => read_action_call(arguments)?,
+        _ => fail unknown_argument("variant", name, TOOL_CALL_NAMES),
+    }
+}
+
+/// Serde names no struct when the fields belong to a variant, but arguments are always an object.
+priv fn tool_shape(move fields: Vec<str>, move optional: Vec<str>) -> Shape {
+    Shape { name: "EditorToolCall", fields: move fields, optional: move optional }
+}
+
+/// For a tool whose only argument is one text.
+priv fn read_only_text(arguments: std.json.Value, name: str) -> str fails { ArgumentError } {
+    let text = ""
+    read_shape(arguments, tool_shape([name.clone()], [])) { _, field => text = read_text(field)? }?
+    move text
+}
+
+priv fn read_plugin_check(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let path = ""
+    let tests = false
+    read_shape(arguments, tool_shape(["path", "tests"], ["tests"])) { name, field =>
+        if name == "path" { path = read_text(field)? } else { tests = read_flag(field)? }
+    }?
+    .PluginCheck { path: move path, tests }
+}
+
+priv fn read_plugin_command(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let owner: Option<str> = .None
+    let command: Option<str> = .None
+    let args: Option<std.json.Value> = .None
+    let names: Vec<str> = ["owner", "command", "args"]
+    read_shape(arguments, tool_shape(names.clone(), names)) { name, field =>
+        match name {
+            "owner" => owner = read_optional(field, read_text)?,
+            "command" => command = read_optional(field, read_text)?,
+            _ => args = if field.is_null() { .None } else { .Some(field.clone()) },
+        }
+    }?
+    .PluginCommand { owner: move owner, command: move command, args: move args }
+}
+
+priv fn read_diagnostics_call(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let call = LspDiagnosticsCall {
+        r#scope: .File, path: .None, severity: .None, source: .None, code: .None, range: .None, offset: 0,
+        limit: DEFAULT_LSP_DIAGNOSTIC_LIMIT, expected_generation: .None, refresh: false, wait_ms: 0
+    }
+    let optional: Vec<str> = [
+        "path", "severity", "source", "code", "range", "offset", "limit", "expected_generation", "refresh", "wait_ms",
+    ]
+    let fields: Vec<str> = ["scope"]
+    for name in optional { fields.push(name.clone()) }
+    read_shape(arguments, tool_shape(move fields, move optional)) { name, field =>
+        match name {
+            "scope" => call.r#scope = read_scope(field)?,
+            "path" => call.path = read_optional(field, read_text)?,
+            "severity" => call.severity = read_optional(field, read_severity)?,
+            "source" => call.source = read_optional(field, read_text)?,
+            "code" => call.code = read_optional(field, read_text)?,
+            "range" => call.range = read_optional(field, read_lsp_range)?,
+            "offset" => call.offset = read_usize(field)?,
+            "limit" => call.limit = read_usize(field)?,
+            "expected_generation" => call.expected_generation = read_optional(field, read_u64)?,
+            "refresh" => call.refresh = read_flag(field)?,
+            _ => call.wait_ms = read_u64(field)?,
+        }
+    }?
+    .LspDiagnostics(move call)
+}
+
+priv fn read_severity(value: std.json.Value) -> u8 fails { ArgumentError } {
+    read_unsigned(value, 255, "u8")?.to_u8()
+}
+
+/// The new name is empty unless `with_name`.
+priv fn read_rename(arguments: std.json.Value, with_name: bool) -> (LspRenameCall, str) fails { ArgumentError } {
+    let rename = LspRenameCall { path: "", position: EditorPosition { line: 0, character: 0 }, expected_revision: 0 }
+    let new_name = ""
+    let fields: Vec<str> = ["path", "position", "expected_revision"]
+    if with_name { fields.push("new_name") }
+    read_shape(arguments, tool_shape(move fields, [])) { name, field =>
+        match name {
+            "path" => rename.path = read_text(field)?,
+            "position" => rename.position = read_position(field)?,
+            "expected_revision" => rename.expected_revision = read_u64(field)?,
+            _ => new_name = read_text(field)?,
+        }
+    }?
+    (move rename, move new_name)
+}
+
+priv fn read_file_call(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let path = ""
+    let start_line: u64 = 0
+    let line_count: u64 = 0
+    read_shape(arguments, tool_shape(["path", "start_line", "line_count"], [])) { name, field =>
+        match name {
+            "path" => path = read_text(field)?,
+            "start_line" => start_line = read_usize(field)?,
+            _ => line_count = read_usize(field)?,
+        }
+    }?
+    .ReadFile { path: move path, start_line, line_count }
+}
+
+priv fn read_write_call(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let path = ""
+    let expected_revision: u64 = 0
+    let content = ""
+    read_shape(arguments, tool_shape(["path", "expected_revision", "content"], [])) { name, field =>
+        match name {
+            "path" => path = read_text(field)?,
+            "expected_revision" => expected_revision = read_u64(field)?,
+            _ => content = read_text(field)?,
+        }
+    }?
+    .WriteFile { path: move path, expected_revision, content: move content }
+}
+
+priv fn read_annotations_call(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let path = ""
+    let expected_revision: u64 = 0
+    let annotations: Vec<EditorAnnotationInput> = []
+    read_shape(arguments, tool_shape(["path", "expected_revision", "annotations"], [])) { name, field =>
+        match name {
+            "path" => path = read_text(field)?,
+            "expected_revision" => expected_revision = read_u64(field)?,
+            _ => annotations = read_items(field, read_annotation)?,
+        }
+    }?
+    .AddAnnotations { path: move path, expected_revision, annotations: move annotations }
+}
+
+priv fn read_dismissal(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let ids: Vec<str> = []
+    read_shape(arguments, tool_shape(["annotation_ids"], [])) { _, field => ids = read_items(field, read_text)? }?
+    .DismissAnnotations { annotation_ids: move ids }
+}
+
+priv fn read_open_call(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let path = ""
+    let position = EditorPosition { line: 0, character: 0 }
+    let target: EditorOpenTarget = .Current
+    let optional: Vec<str> = ["line", "character", "target"]
+    read_shape(arguments, tool_shape(["path", "line", "character", "target"], move optional)) { name, field =>
+        match name {
+            "path" => path = read_text(field)?,
+            "line" => position.line = read_usize(field)?,
+            "character" => position.character = read_usize(field)?,
+            _ => target = read_open_target(field)?,
+        }
+    }?
+    .OpenFile { path: move path, position, target }
+}
+
+priv fn read_selection_call(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let path = ""
+    let zero = EditorPosition { line: 0, character: 0 }
+    let range = EditorLspRange { start: zero, end: zero }
+    let kind: EditorSelectionKind = .Character
+    read_shape(arguments, tool_shape(["path", "start", "end", "kind"], ["kind"])) { name, field =>
+        match name {
+            "path" => path = read_text(field)?,
+            "start" => range.start = read_position(field)?,
+            "end" => range.end = read_position(field)?,
+            _ => kind = read_selection_kind(field)?,
+        }
+    }?
+    .SelectText { path: move path, range, kind }
+}
+
+priv fn read_edits_call(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let path = ""
+    let expected_revision: u64 = 0
+    let edits: Vec<EditorTextEdit> = []
+    read_shape(arguments, tool_shape(["path", "expected_revision", "edits"], [])) { name, field =>
+        match name {
+            "path" => path = read_text(field)?,
+            "expected_revision" => expected_revision = read_u64(field)?,
+            _ => edits = read_items(field, read_text_edit)?,
+        }
+    }?
+    .ApplyEdits { path: move path, expected_revision, edits: move edits }
+}
+
+priv fn read_action_call(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let action: EditorActionName = .Hover
+    read_shape(arguments, tool_shape(["action"], [])) { _, field => action = read_action(field)? }?
+    .RunEditorAction { action }
+}

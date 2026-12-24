@@ -1,0 +1,274 @@
+// Reads the project for an inline request. Text in the editor counts more than the file on disk, and nothing opens
+// a buffer or changes a file. Blocks, so it belongs on a worker. From src/inline_context.rs.
+namespace red.agent
+
+/// Longer files can't be read.
+pub const MAX_CONTEXT_FILE_BYTES: u64 = 512 * 1024
+/// All open buffers of one request together.
+pub const MAX_CONTEXT_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024
+
+priv const MAX_CONTEXT_TEXT_BYTES: u64 = 32 * 1024
+priv const MAX_CONTEXT_ANSWER_BYTES: u64 = 256 * 1024
+priv const MAX_CONTEXT_FILES: u64 = 1024
+priv const MAX_CONTEXT_MATCHES: u64 = 100
+priv const MAX_CONTEXT_SEARCHED_BYTES: u64 = 16 * 1024 * 1024
+priv const CONTEXT_SEARCH_NS: u64 = 5_000_000_000
+priv const CONTEXT_WALK: red.system.workspace_paths.AgentWalkLimits = red.system.workspace_paths.AgentWalkLimits {
+    entries: 65_536, files: MAX_CONTEXT_FILES, time_ns: 5_000_000_000, skip_unreadable: true
+}
+
+/// The text of an open buffer.
+pub struct VisibleText {
+    pub content: str
+    pub revision: u64
+    pub dirty: bool
+}
+
+pub struct InlineContextSnapshot {
+    pub root: std.path.OsPath
+    /// None stands for an open buffer that's too long. Its file on disk is out of date.
+    pub visible: std.BTreeMap<str, Option<VisibleText>>
+    pub allow_sensitive_paths: bool
+    pub engine: red.search.WorkspaceSearch
+}
+
+/// The current text of a file, from the editor or from disk.
+priv struct ContextText {
+    priv path: str
+    priv content: str
+    /// None for a file on disk.
+    priv revision: Option<u64>
+    priv dirty: bool
+}
+
+pub fn InlineContextSnapshot.execute(
+    snapshot: InlineContextSnapshot, call: InlineContextCall, cancel: std.tasks.CancelSource
+) -> std.json.Value needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Env, red.system.children.Programs } fails { ToolError } {
+    let answer = match call {
+        .ListFiles => {
+            let (files, truncated) = context_files(snapshot, cancel)?
+            let names: Vec<std.json.Value> = [.Str(file.clone()) for file in files.to_vec_cloned()]
+            let listed = std.json.object()
+            listed.push("files", .List(move names.items))
+            listed.push("truncated", .Bool(truncated))
+            listed.finish()
+        },
+        .SearchFiles { query } => search_context(snapshot, query, cancel)?,
+        .ReadFile { path, start_line, line_count } => read_context_lines(snapshot, path, start_line, line_count)?,
+        .ReadGitDiff { path } => context_git_diff(snapshot, path)?,
+    }
+    if answer.encode().len() > MAX_CONTEXT_ANSWER_BYTES {
+        fail ToolError { message: "inline context response is too large; narrow the request" }
+    }
+    move answer
+}
+
+/// The full path of a project file, and the one relative to `root`. Refuses what an agent may not see.
+pub fn resolve_context_path(
+    root: std.path.OsPath, path: str, allow_sensitive_paths: bool
+) -> (std.path.OsPath, str) needs { std.sys.Fs } fails { ToolError } {
+    red.system.workspace_access.validate_workspace_root(root) catch {
+        error => fail ToolError { message: error.message() }
+    }
+    let physical = red.system.workspace_access.physical_workspace_root(std.path.OsPath.from_str(path)).to_str_lossy()
+    let full = red.system.workspace_access.resolve_agent_tool_path_with_policy(root, physical, allow_sensitive_paths) catch {
+        error => fail ToolError { message: error.message() }
+    }
+    let .Some(relative) = path_below(full.to_str_lossy(), root.to_str_lossy()) else {
+        fail ToolError { message: "prefix not found" }
+    }
+    if relative.is_empty() { fail ToolError { message: "expected a project file" } }
+    if !allows_context_path(std.path.OsPath.from_str(relative), allow_sensitive_paths) {
+        fail ToolError { message: "inline context path is restricted" }
+    }
+    (move full, relative.replace("\\", "/"))
+}
+
+/// A folder with a secret name hides everything in it.
+priv fn allows_context_path(relative: std.path.OsPath, allow_sensitive_paths: bool) -> bool {
+    if allow_sensitive_paths { return true }
+    let path = relative.to_str_lossy()
+    for (start, end) in path_names(path) {
+        let name = std.path.OsPath.from_str(path[start..end])
+        if red.system.workspace_access.agent_context_path_is_sensitive(name) { return false }
+    }
+    true
+}
+
+priv fn read_context_text(
+    snapshot: InlineContextSnapshot, path: str
+) -> ContextText needs { std.sys.Fs, std.os.Libc } fails { ToolError } {
+    let (_, relative) = resolve_context_path(snapshot.root, path, snapshot.allow_sensitive_paths)?
+    if snapshot.visible.get_view(relative) is .Some(open) { return open_context_text(relative, open)? }
+    let read = red.system.workspace_access.read_inline_workspace_file(snapshot.root, relative, MAX_CONTEXT_FILE_BYTES) catch {
+        error => fail ToolError { message: error.message() }
+    }
+    disk_context_text(relative, read)?
+}
+
+priv fn open_context_text(path: str, open: Option<VisibleText>) -> ContextText fails { ToolError } {
+    let .Some(text) = open else { fail ToolError { message: "open buffer exceeds the inline context limit" } }
+    if text.content.contains("\0") { fail ToolError { message: "inline context cannot read binary data" } }
+    ContextText { path: path.clone(), content: text.content.clone(), revision: .Some(text.revision), dirty: text.dirty }
+}
+
+priv fn disk_context_text(path: str, read: Option<str>) -> ContextText fails { ToolError } {
+    let .Some(content) = read else {
+        fail ToolError { message: "file is unavailable, binary, or exceeds the 512 KiB limit" }
+    }
+    ContextText { path: path.clone(), content: content.clone(), revision: .None, dirty: false }
+}
+
+/// Files on disk and in the editor. Open files go in even if that pushes out others.
+priv fn context_files(
+    snapshot: InlineContextSnapshot, cancel: std.tasks.CancelSource
+) -> (std.BTreeSet<str>, bool) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { ToolError } {
+    red.system.workspace_access.validate_workspace_root(snapshot.root) catch {
+        error => fail ToolError { message: error.message() }
+    }
+    let listed = try red.system.workspace_paths.list_agent_files(
+        snapshot.engine, snapshot.root, CONTEXT_WALK, cancel,
+        { path => (try path.to_str()).is_ok() && allows_context_path(path, snapshot.allow_sensitive_paths) }
+    )
+    let (paths, truncated) = match move listed {
+        .Ok(files) => move files,
+        .Err(.Cancelled) => fail agent_turn_cancelled(),
+        .Err(.Failed(error)) => fail ToolError { message: error.message.clone() },
+    }
+    let files = std.BTreeSet.new<str>()
+    for path in paths { let _ = files.insert(red.system.workspace_paths.display_path(path)) }
+    for path in snapshot.visible.keys_cloned() {
+        if (try resolve_context_path(snapshot.root, path, false)).is_err() { continue }
+        if files.len() >= MAX_CONTEXT_FILES && !files.contains(path) {
+            truncated = true
+            let _ = files.pop_last()
+        }
+        let _ = files.insert(path.clone())
+    }
+    (move files, truncated)
+}
+
+/// Open files come first.
+priv fn search_context(
+    snapshot: InlineContextSnapshot, query: str, cancel: std.tasks.CancelSource
+) -> std.json.Value needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { ToolError } {
+    let (found, truncated) = context_files(snapshot, cancel)?
+    let files = found.to_vec_cloned()
+    let ordered = [file.clone() for file in files if snapshot.visible.contains(file)]
+    for file in files {
+        if !snapshot.visible.contains(file) { ordered.push(file.clone()) }
+    }
+    let reader = red.system.workspace_access.InlineWorkspaceReader.new(snapshot.root) catch {
+        error => fail ToolError { message: error.message() }
+    }
+    defer red.system.workspace_access.InlineWorkspaceReader.close(move reader)
+    let timer = std.time.Timer.start()
+    let matches: Vec<std.json.Value> = []
+    let searched: u64 = 0
+    let shown: u64 = 0
+    for file in ordered {
+        if cancel.is_cancelled() { fail agent_turn_cancelled() }
+        if timer.elapsed_ns() >= CONTEXT_SEARCH_NS {
+            truncated = true
+            break
+        }
+        let read = try search_context_text(snapshot, reader, file)
+        let .Ok(text) = move read else {
+            truncated = true
+            continue
+        }
+        searched += text.content.len()
+        if searched > MAX_CONTEXT_SEARCHED_BYTES || !push_context_matches(mut matches, mut shown, text, query) {
+            truncated = true
+            break
+        }
+    }
+    let answer = std.json.object()
+    answer.push("matches", .List(move matches.items))
+    answer.push("truncated", .Bool(truncated))
+    answer.finish()
+}
+
+/// Reads from the folder that's already open, which no link can redirect meanwhile.
+priv fn search_context_text(
+    snapshot: InlineContextSnapshot, reader: red.system.workspace_access.InlineWorkspaceReader, file: str
+) -> ContextText needs { std.sys.Fs, std.os.Libc } fails { ToolError } {
+    if snapshot.visible.get_view(file) is .Some(open) { return open_context_text(file, open)? }
+    let read = reader.read(file, MAX_CONTEXT_FILE_BYTES) catch { error => fail ToolError { message: error.message() } }
+    disk_context_text(file, read)?
+}
+
+/// False once the answer is full. `shown` counts its bytes.
+priv fn push_context_matches(
+    mut matches: Vec<std.json.Value>, mut shown: u64, text: ContextText, query: str
+) -> bool {
+    let number: u64 = 0
+    for line in red.text.unicode_utils.text_lines(text.content) {
+        number += 1
+        if !line.contains(query) { continue }
+        let snippet = first_characters(line, MAX_MATCH_CHARACTERS)
+        shown += text.path.len() + snippet.len()
+        if matches.len() == MAX_CONTEXT_MATCHES || shown > MAX_CONTEXT_TEXT_BYTES { return false }
+        let found = std.json.object()
+        found.push("path", .Str(text.path.clone()))
+        found.push("line", std.json.Value.from_u64(number))
+        found.push("text", .Str(move snippet))
+        push_context_source(mut found, text)
+        matches.push(found.finish())
+    }
+    true
+}
+
+priv fn push_context_source(mut answer: std.json.ObjectBuilder, text: ContextText) {
+    answer.push("source", .Str(if text.revision.is_some() { "editor" } else { "disk" }))
+    answer.push("revision", if text.revision is .Some(number) { std.json.Value.from_u64(number) } else { .Null })
+}
+
+priv fn read_context_lines(
+    snapshot: InlineContextSnapshot, path: str, start_line: u64, line_count: u64
+) -> std.json.Value needs { std.sys.Fs, std.os.Libc } fails { ToolError } {
+    let text = read_context_text(snapshot, path)?
+    let lines = lines_with_ends(text.content)
+    let start = std.num.min(start_line.saturating_sub(1), lines.len())
+    let end = start
+    let content: str = ""
+    let is_clipped = false
+    while end < lines.len() && end - start < line_count {
+        let line = lines[end].to_owned()
+        if content.len() + line.len() > MAX_CONTEXT_TEXT_BYTES {
+            // The start of a very long line is better than nothing.
+            if content.is_empty() {
+                content = bounded_prefix(line, MAX_CONTEXT_TEXT_BYTES)
+                end += 1
+                is_clipped = true
+            }
+            break
+        }
+        content.push(line)
+        end += 1
+    }
+    let has_more = end < lines.len()
+    let answer = std.json.object()
+    answer.push("path", .Str(text.path.clone()))
+    push_context_source(mut answer, text)
+    answer.push("unsaved", .Bool(text.dirty))
+    answer.push("start_line", std.json.Value.from_u64(start + 1))
+    answer.push("end_line", std.json.Value.from_u64(end))
+    answer.push("content", .Str(move content))
+    answer.push("truncated", .Bool(is_clipped || has_more))
+    answer.push("line_truncated", .Bool(is_clipped))
+    answer.push("next_line", if has_more { std.json.Value.from_u64(end + 1) } else { .Null })
+    answer.finish()
+}
+
+/// Each line with its line feed.
+priv fn lines_with_ends(text: view str) -> Vec<view str> from { text } {
+    let lines: Vec<view str> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = (text.find_from("\n", start) ?? text.len() - 1) + 1
+        lines.push(move text[start..end])
+        start = end
+    }
+    move lines
+}
