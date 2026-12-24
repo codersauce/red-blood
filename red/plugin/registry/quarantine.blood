@@ -1,0 +1,153 @@
+// Failure isolation and dependency cascades from src/plugin/registry.rs.
+namespace red.plugin
+
+@derive(std.Json)
+priv struct TeardownFailure {
+    priv error: str
+    priv event: str = "plugin_teardown_failed"
+    priv plugin: str
+    priv stage: str = "quarantine"
+}
+
+/// First nonempty line of a possibly multiline diagnostic.
+pub fn quarantine_reason(diagnostic: str) -> str {
+    // str.trim() in Blood only strips ASCII. Rust trims Unicode whitespace.
+    let first = diagnostic.len()
+    let end: u64 = 0
+    for (at, c) in diagnostic.char_indices() {
+        if c == '\n' && end != 0 { break }
+        if std.text.is_whitespace(c) { continue }
+        if end == 0 { first = at }
+        end = at + diagnostic.decode_char(at).len
+    }
+    if end == 0 { "unknown error" } else { diagnostic[first..end].clone() }
+}
+
+priv fn quarantine(
+    mut runtime: Runtime,
+    name: str,
+    path: str,
+    stage: str,
+    diagnostic: Error
+) needs { PluginHost } {
+    quarantine_one(mut runtime, name, path, stage, diagnostic)
+    let unavailable: std.BTreeSet<str> = std.BTreeSet.new()
+    unavailable.insert(name.clone())
+    loop {
+        let dependents = affected_dependents(runtime.registry, unavailable, true)
+        if dependents.is_empty() { break }
+        for (dependent, dependency) in dependents {
+            let location = configured_path(runtime.registry, dependent)
+            quarantine_one(mut runtime, dependent, location, "dependency",
+                Error { message: "required plugin `$dependency` is not active" })
+            unavailable.insert(dependent.clone())
+        }
+    }
+}
+
+/// Finish each wave in configuration order before finding the next one.
+priv fn affected_dependents(
+    registry: PluginRegistry,
+    affected: std.BTreeSet<str>,
+    active_only: bool
+) -> Vec<(str, str)> {
+    let result: Vec<(str, str)> = []
+    for slot in registry.records {
+        let .Some(record) = slot else { continue }
+        if affected.contains(record.name) || (active_only && !active_status(record.status)) { continue }
+        let .Some(metadata) = record.metadata else { continue }
+        for dependency in metadata.dependencies.keys_cloned() {
+            if affected.contains(dependency) {
+                result.push((record.name.clone(), dependency.clone()))
+                break
+            }
+        }
+    }
+    result
+}
+
+priv fn quarantine_one(
+    mut runtime: Runtime,
+    name: str,
+    path: str,
+    stage: str,
+    error: Error
+) needs { PluginHost } {
+    let diagnostic: view str = error.message
+    let assert .Some(slot) = lua_slot(runtime.registry, name)
+    let (pickers, composers) = runtime.plugin_dialogs(name)
+    let record = take_record(mut runtime.registry, slot)
+    remember_quarantined_commands(mut record)
+    index_stopped_commands(mut runtime.registry, slot, record)
+    let repeated = match record.status {
+        .Quarantined { stage: old, diagnostic: previous, .. } => old == stage && previous == diagnostic,
+        _ => false,
+    }
+    let location = plugin_display_path(path)
+    if record.status is .Pending { runtime.registry.pending_plugins -= 1 }
+    record.status = .Quarantined { stage: stage.clone(), path: location.clone(), diagnostic: diagnostic.to_owned() }
+    let rpc = record.rpc.is_some() || record.rpc_activation.is_some()
+    let loaded = record.plugin.is_some()
+    put_record(mut runtime.registry, slot, move record)
+    if rpc { runtime.quarantine_rpc(name, Error { message: diagnostic.to_owned() }) }
+    if loaded {
+        let result = try stop_record(mut runtime, slot)
+        if result is .Err(teardown) {
+            let failure = TeardownFailure { error: teardown.message.clone(), plugin: name.clone() }
+            runtime.host.logger.log_with_level(.Info, std.json.encode(failure))
+        }
+    }
+    runtime.host.logger.log_with_level(.Warn, "Plugin `$name` quarantined during $stage: $diagnostic")
+    if !repeated {
+        runtime.send_request(.PluginQuarantined {
+            plugin: name.clone(), stage: stage.clone(), path: move location,
+            diagnostic: diagnostic.to_owned(), pickers: move pickers, composers: move composers
+        })
+    }
+}
+
+/// Pending commands have global reach unless a registration narrowed it.
+priv fn remember_quarantined_commands(mut record: PluginRecord) {
+    let commands: std.BTreeMap<str, CommandScope> = std.BTreeMap.new()
+    if record.metadata is .Some(metadata) {
+        for event in metadata.activation_events {
+            if event.starts_with("onCommand:") {
+                commands.insert(event["onCommand:".len()..].clone(), .Global)
+            }
+        }
+    }
+    record.registrations.commands.for_each { name, command =>
+        commands.insert(name.clone(), command.metadata.r#scope)
+    }
+    record.quarantined_commands = move commands
+}
+
+/// Discovery precedes initialization, so its notices are queued separately.
+priv fn report_metadata_quarantines(mut runtime: Runtime) needs { PluginHost } {
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        let .Quarantined { stage, path, diagnostic } = record.status else { continue }
+        // Discovery only has file services. Log its failure when the host is available.
+        if stage == "metadata" {
+            runtime.host.logger.log_with_level(.Warn, "Plugin `${record.name}` quarantined during metadata: $diagnostic")
+        }
+        let notice = PluginRequest.PluginQuarantined {
+            plugin: record.name.clone(), stage: stage.clone(), path: path.clone(),
+            diagnostic: diagnostic.clone(), pickers: [], composers: []
+        }
+        runtime.send_request(move notice)
+    }
+}
+
+// A later quarantine supersedes an earlier owner even after recovery.
+// Only the slot index is shared. Scope and diagnostics stay with the owner.
+priv fn index_stopped_commands(mut registry: PluginRegistry, slot: u64, record: PluginRecord) {
+    for name in registry.stopped_commands.keys_cloned() {
+        if registry.stopped_commands.get_view(name) is .Some(previous) && previous == slot {
+            let _ = registry.stopped_commands.remove(name)
+        }
+    }
+    for name in move record.quarantined_commands.keys_cloned() {
+        registry.stopped_commands.insert(move name, slot)
+    }
+}
