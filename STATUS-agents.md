@@ -8,6 +8,8 @@ Checked on it: `blood check`, `blood lint` without new warnings, `blood build re
 
 **Now:** handed over. Next are `red/editor/agent` and `red/editor/inline`, once the panels and dialogs of plugins are on `main`. I tell the adviser before I start them. When `STATUS.md` says that `main` is on Blood 0.0.22, I merge it first.
 
+**Pushing:** the repository is `codersauce/red-port` now, still private. The user allows me to push this branch there and to open PRs, but only once Port core says in `STATUS.md` that its CI works. Before every push, `gitleaks` checks the new commits. Never force a push. Until then I hand over as before.
+
 ## Files I'm changing
 
 Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `STATUS-plugins.md`.
