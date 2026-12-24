@@ -8,6 +8,12 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: Ctrl-O and Ctrl-I stop working after a failed "Go to definition"
+
+- **Where:** `completed_definition` in `src/editor.rs:10045`. A definition request is forgotten when its answer or a timeout arrives, but not when the server answers with an error.
+- **What happens:** press `gd` while the server is still loading, or on something that makes it answer with an error. From then on, `Ctrl-O` and `Ctrl-I` do nothing in any file until red restarts, because red keeps them for after the answer. A later `gd` that works doesn't help. No text is lost.
+- **Fix:** `tools/recorder/red-jumps.patch`, one line: `InboundMessage::Error(error) => error.id`. Confirmed with the recording `a_definition_that_fails`. The port and Neovim don't have the problem.
+
 ### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
 
 - **Where:** `focus_panel` and `restore_panel_focus` in `src/plugin/panel.rs:4055` and `:4071`. They lay out the pane for a terminal of `usize::MAX` columns. Panes on the left and right have a width of their own, but one at the top or bottom gets the full width, and the frame around a message of yours is `"▄".repeat(width)`: `capacity overflow`.
