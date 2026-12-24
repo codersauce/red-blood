@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Records the crash sessions that the unchanged Rust red writes to disk.
+
+    tools/recorder/record-sessions            writes red/session/fixtures/snapshots.jsonl
+    tools/recorder/record-sessions --check    records again, and compares everything but times and random IDs
+
+Each scenario runs in a terminal of its own, with an empty home folder. It ends with a normal quit or, if it says
+`kill`, with SIGKILL after the first snapshot, so an insertion can still be open. A line holds the scenario's name, its
+files, its keys, and the raw text of `latest.json` and `previous.json`. The folder is always called /work in there.
+"""
+import concurrent.futures, fcntl, json, os, pty, select, shutil, signal, struct, sys, tempfile, termios, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RED = ROOT / ".rust/red-plain/target/release/red"
+OUT = ROOT / "red/session/fixtures/snapshots.jsonl"
+ESC, ENTER, REDO = "\x1b", "\r", "\x12"
+TEXT = "".join(f"line {n} of the first file\n" for n in range(1, 40))
+WIDE = "naïve café 日本語 👩‍👩‍👧 e\u0301nd\nzweite Zeile\n\tnach einem Tab\n"
+
+# name, files, keys, how it ends
+SCENARIOS = [
+    ("untouched", {"a.txt": TEXT}, [], "quit"),
+    ("edited_and_saved", {"a.txt": TEXT}, ["dd", "ihello " + ESC, ":w" + ENTER], "quit"),
+    ("edited_not_saved", {"a.txt": TEXT}, ["dd", "3x", "p"], "quit"),
+    ("undo_branches", {"a.txt": TEXT}, ["ione " + ESC, "u", "itwo " + ESC, "u", "u", "ithree " + ESC, "dd", "u"], "quit"),
+    ("undone_with_redo_left", {"a.txt": TEXT}, ["dd", "dd", "dd", "u", "u", REDO], "quit"),
+    ("open_insertion", {"a.txt": TEXT}, ["dd", "ostill typing", " here"], "kill"),
+    ("marks_jumps_registers", {"a.txt": TEXT}, ["ma", "10G", "mB", '"cyy', "20G", '"dyw', "5G", "ihi" + ESC, "yy"], "quit"),
+    ("last_selection", {"a.txt": TEXT}, ["3G", "\x16jjll" + ESC, "vj" + ESC], "quit"),
+    ("two_files_and_splits", {"a.txt": TEXT, "b.txt": WIDE},
+     [":vsplit" + ENTER, ":e b.txt" + ENTER, "dw", ":split" + ENTER, "G"], "quit"),
+    ("unicode", {"a.txt": WIDE}, ["wx", "iü👍🏽" + ESC, "jA ende" + ESC, "u"], "quit"),
+    ("windows_line_endings", {"a.txt": "one\r\ntwo\r\nthree"}, ["jdd", "p"], "quit"),
+    ("unnamed_buffer", {}, ["ino name yet" + ESC], "quit"),
+    ("empty_file", {"a.txt": ""}, ["ix" + ESC, "u"], "quit"),
+]
+
+
+class Terminal:
+    def __init__(self, folder, home, args):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+            os.chdir(folder)
+            keep = {k: v for k, v in os.environ.items() if k in ("PATH", "TMPDIR", "LANG")}
+            os.execve(RED, ["red", *args], {**keep, "HOME": str(home), "TERM": "xterm-256color"})
+
+    def read(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if select.select([self.fd], [], [], 0.05)[0]:
+                try:
+                    if not os.read(self.fd, 1 << 16):
+                        return
+                except OSError:
+                    return
+
+    def type(self, keys):
+        os.write(self.fd, keys.encode())
+        self.read(0.4)
+
+    def finish(self, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.read(0.1)
+            if os.waitpid(self.pid, os.WNOHANG)[0]:
+                return True
+        os.kill(self.pid, signal.SIGKILL)
+        os.waitpid(self.pid, 0)
+        return False
+
+
+def generations(home):
+    return sorted(home.glob(".config/red/**/latest.json"), key=lambda p: ("workspace-sessions" in str(p), str(p)))
+
+
+def record(scenario):
+    name, files, keys, end = scenario
+    with tempfile.TemporaryDirectory(prefix="red-session-") as temporary:
+        base = Path(temporary).resolve()
+        folder, home = base / "work", base / "home"
+        folder.mkdir(), home.mkdir()
+        # Otherwise red would use the Mac's real clipboard: scenarios would paste each other's text, and yours is lost.
+        (home / ".config/red").mkdir(parents=True)
+        (home / ".config/red/config.toml").write_text("[clipboard]\nenabled = false\n")
+        for file, text in files.items():
+            (folder / file).write_text(text, newline="")
+        terminal = Terminal(folder, home, [next(iter(files))] if files else [])
+        terminal.read(1.5)
+        terminal.type(ESC)
+        terminal.type(ESC)
+        for part in keys:
+            terminal.type(part)
+        if end == "kill":
+            terminal.read(6.5)
+            os.kill(terminal.pid, signal.SIGKILL)
+        else:
+            terminal.type(":qa!" + ENTER)
+        if not terminal.finish(8):
+            raise SystemExit(f"{name}: red didn't end")
+        hide = lambda text: text.replace(str(folder), "/work").replace(str(home), "/home")
+        found = {}
+        for latest in generations(home):
+            kind = "workspace" if "workspace-sessions" in str(latest) else "crash"
+            previous = latest.with_name("previous.json")
+            found[kind] = {"latest": hide(latest.read_text()),
+                           "previous": hide(previous.read_text()) if previous.exists() else None}
+        if "crash" not in found:
+            raise SystemExit(f"{name}: no session in {[str(p) for p in home.rglob('*')][:20]}")
+        return {"name": name, "files": files, "keys": keys, "end": end, **found}
+
+
+def comparable(value):
+    """Leaves out times and random IDs, and sorts marks, which Rust red writes in any order."""
+    if isinstance(value, dict):
+        skip = ("saved_at_ms", "saved_at", "timestamp_ms", "id")
+        return {k: sorted(map(comparable, v), key=json.dumps) if k.endswith("_marks") else comparable(v)
+                for k, v in value.items() if k not in skip}
+    return [comparable(v) for v in value] if isinstance(value, list) else value
+
+
+def same(a, b):
+    """Compares the last snapshots only. Whether an earlier one exists, and what it holds, depends on the time."""
+    kinds = ("crash", "workspace")
+    return all((k in a) == (k in b) for k in kinds) and all(
+        {**comparable(json.loads(a[k]["latest"])), "generation": 0}
+        == {**comparable(json.loads(b[k]["latest"])), "generation": 0} for k in kinds if k in a)
+
+
+def main():
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        lines = list(pool.map(record, SCENARIOS))
+    if "--check" in sys.argv:
+        old = [json.loads(line) for line in OUT.read_text().splitlines()]
+        changed = [a["name"] for a, b in zip(lines, old) if not same(a, b)]
+        print(f"{len(lines)} scenarios, {len(changed)} differ {changed}")
+        return bool(changed) or len(lines) != len(old)
+    OUT.parent.mkdir(exist_ok=True)
+    OUT.write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines))
+    print(f"{len(lines)} scenarios in {OUT.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
