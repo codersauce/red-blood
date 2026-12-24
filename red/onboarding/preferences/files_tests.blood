@@ -1,0 +1,320 @@
+// Persistence tests from src/preferences.rs, including ordered saves (improvement 4).
+namespace red.onboarding.preferences
+
+priv fn preferences_directory() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/onboarding/preferences")?, "record")?
+}
+
+// The onboarding package cannot wire Libc. Drive the saver's Change boundary
+// synchronously with a fresh read and a staged publication for each job.
+priv fn publish(
+    move job: Option<red.system.save.Job<Change>>
+) needs { std.r#test.Asserts, std.sys.Fs } fails { std.sys.IoError, red.system.save.MergeError } {
+    let .Some(.Update { path, settings, change }) = move job else {
+        assert false
+        return
+    }
+    assert settings == .Preferences
+    let parent = std.path.parent(path.to_str_lossy()) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let current: Option<Vec<u8>> = try {
+        .Some(read_private_bytes(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => ?,
+    }
+    let updated = red.system.save.Change.apply(change, current)?
+    let staged = std.sys.AtomicFile.create_os(path, 0o600)?
+    if (try staged.write_all(updated)) is .Err(error) {
+        std.sys.AtomicFile.abort(move staged)
+        fail error
+    }
+    std.sys.AtomicFile.commit(move staged)?
+}
+
+test "saving creates preferences file" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        store.record_command("write")
+        publish(store.take_job())?
+        assert std.sys.Fs.read_text_os(path)?.contains("write")
+    }
+}
+
+test "saved command history reloads in order" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        store.record_command("write")
+        publish(store.take_job())?
+        store.record_command("quit")
+        publish(store.take_job())?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.command_history().eq(["write", "quit"])
+    }
+}
+
+test "saved picker history reloads by key" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        store.record_picker_query("find_files", "src")
+        store.record_picker_query("buffers", "main")
+        publish(store.take_job())?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.picker_history("find_files").eq(["src"])
+        assert reloaded.picker_history("buffers").eq(["main"])
+    }
+}
+
+test "removed picker history does not reload or clear other keys" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        store.record_picker_query("picker:802", "legacy agent prompt")
+        store.record_picker_query("find_files", "src")
+        publish(store.take_job())?
+        store.remove_picker_history("picker:802")
+        publish(store.take_job())?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.picker_history("picker:802").is_empty()
+        assert reloaded.picker_history("find_files").eq(["src"])
+    }
+}
+
+test "search history reloads in order" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        store.record_command("write")
+        store.record_search("alpha")
+        store.record_search(" beta ")
+        publish(store.take_job())?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.search_history().eq(["alpha", " beta "])
+        assert reloaded.command_history().eq(["write"])
+    }
+}
+
+test "saving agent transcript creates owner only preferences" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        // Phase 7 owns the setter. Seed its serialized value before an unrelated edit.
+        let transcript = "You: private prompt\nAgent: private response\n"
+        let prefs = Preferences.default()
+        prefs.plugin_storage.insert("agent:transcript", .Str(transcript.clone()))
+        std.sys.write_text(path.to_str()?, std.json.encode(prefs))?
+        let store = PreferencesStore.load(path)
+        store.record_command("write")
+        publish(store.take_job())?
+        assert std.sys.Fs.stat_os(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.read_text_os(path)?.contains("private response")
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.preferences.plugin_storage.get("agent:transcript")? == .Str(transcript)
+    }
+}
+
+test "saving preferences refuses to follow a symlink" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let outside = dir.join("outside.json")?
+        std.sys.write_text(outside, "outside secret")?
+        std.sys.Fs.symlink(outside, path.to_str()?)?
+        let store = PreferencesStore.load(path)
+        assert store.load_error().is_some()
+        // Use a command in place of the phase 7 agent transcript setter.
+        store.record_command("must not write")
+        assert publication_error(store.take_job())?.is_some()
+        assert std.sys.Fs.read_text(outside)? == "outside secret"
+    }
+}
+
+test "two windows append in publication order and keep unrelated edits" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let first = PreferencesStore.load(path)
+        let second = PreferencesStore.load(path)
+        first.record_command("write")
+        first.record_search("alpha")
+        second.record_search("alpha")
+        second.record_search(" beta ")
+        publish(first.take_job())?
+        publish(second.take_job())?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.search_history().eq(["alpha", " beta "])
+        assert reloaded.command_history().eq(["write"])
+    }
+}
+
+test "the history limit applies to the merged result" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let first = PreferencesStore.load(path)
+        let second = PreferencesStore.load(path)
+        for index in 0..100u64 { first.record_search("pattern-$index") }
+        for index in 100..105u64 { second.record_search("pattern-$index") }
+        publish(first.take_job())?
+        publish(second.take_job())?
+        let reloaded = PreferencesStore.load(path)
+        let history = reloaded.search_history()
+        assert history.len() == 100
+        assert history[0] == "pattern-5"
+        assert history[99] == "pattern-104"
+    }
+}
+
+test "a writer stopped before rename leaves the previous history intact" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        store.record_command("write")
+        publish(store.take_job())?
+        let original = std.sys.Fs.read_text_os(path)?
+        assert store.record_command_deferred("quit")
+        assert store.command_history().eq(["write", "quit"])
+        let job = store.take_job()
+        provide { Fs.StopAtRename } {
+            assert publication_error(job.clone())? == .Some(.Other(std.os.ENOSPC))
+        }
+        assert std.sys.Fs.read_text_os(path)? == original
+        publish(move job)?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.command_history().eq(["write", "quit"])
+    }
+}
+
+test "picker filters share a checkout but keep other records independent" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let project = root.join_str("project")
+        let nested = project.join_str("src")
+        let linked = root.join_str("linked")
+        let outside = root.join_str("outside")
+        std.sys.Fs.make_dir_all(project.join_str(".git").to_str()?)?
+        std.sys.Fs.create_dir_os(nested)?
+        std.sys.Fs.create_dir_os(linked)?
+        std.sys.write_text(linked.join_str(".git").to_str()?, "gitdir: ../project/.git/worktrees/linked")?
+        std.sys.Fs.create_dir_os(outside)?
+        let config = root.join_str("config/preferences.json")
+        let first = PreferencesStore.load(config)
+        let second = PreferencesStore.load(config)
+
+        let content = std.json.decode<std.json.Value>(r#"{"ignored":true,"regex":false}"#)?
+        let files = std.json.decode<std.json.Value>(r#"{"hidden":true,"ignored":true}"#)?
+        let nested_content = first.picker_filter_slot(nested, .Content)
+        publish(nested_content.save(mut first, content.clone()))?
+        let project_files = second.picker_filter_slot(project, .Files)
+        publish(project_files.save(mut second, files.clone()))?
+        let reopened = PreferencesStore.load(config)
+        let content_at_root = reopened.picker_filter_slot(project, .Content)
+        assert content_at_root.load(reopened)? == .Some(content)
+        assert reopened.picker_filter_slot(nested, .Files).load(reopened)? == .Some(files.clone())
+
+        let linked_content = second.picker_filter_slot(linked, .Content)
+        assert linked_content.load(second)?.is_none()
+        let follow = std.json.decode<std.json.Value>(r#"{"follow":true}"#)?
+        publish(linked_content.save(mut second, follow.clone()))?
+        assert reopened.picker_filter_slot(outside, .Content).load(reopened)?.is_none()
+        let defaults = std.json.decode<std.json.Value>(
+            r#"{"hidden":false,"ignored":false,"follow":false,"regex":true}"#
+        )?
+        publish(nested_content.save(mut second, defaults.clone()))?
+        assert content_at_root.load(reopened)? == .Some(defaults)
+        assert linked_content.load(second)? == .Some(follow)
+        assert reopened.picker_filter_slot(project, .Files).load(reopened)? == .Some(files)
+    }
+}
+
+// Exercise the actual queue without wiring Libc, as in save/failure_tests.blood.
+test "a closed worker reports the deferred command as unsaved" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        assert store.record_command_deferred("quit")
+        let .Some(job) = store.take_job() else {
+            assert false
+            return
+        }
+        let (saver, worker) = red.system.save.Saver.new<Change>()
+        let queued = try saver.submit(move job)
+        red.system.save.Worker.close(move worker)
+        let finished = try red.system.save.Saver.finish(move saver)
+        assert queued.is_ok() && finished.is_err()
+    }
+}
+
+
+// Workspace boundary assertions from src/editor/agent_trust.rs.
+test "confirmed workspace is remembered without trusting its parent or siblings" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let store = PreferencesStore.load(path)
+        store.trust_native_codex(root)
+        publish(store.take_job())?
+        let saved = PreferencesStore.load(path)
+        assert saved.trusts_native_codex(root)
+        assert !saved.trusts_native_codex(std.path.parent(root)?)
+        assert !saved.trusts_native_codex(std.path.join(root, "other"))
+    }
+}
+
+
+// The first lesson's completion assertion from src/editor.rs.
+test "the first Learn Red lesson records completion" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let id = "essentials.find-your-footing.v1"
+        let store = PreferencesStore.load(path)
+        store.complete_learn_lesson(id)
+        publish(store.take_job())?
+        assert PreferencesStore.load(path).learn_lesson_completed(id)
+    }
+}
+
+
+priv layer Fs.StopAtRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(_source: std.path.OsPath, target: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSPC, target.to_str_lossy())
+    }
+    ..
+}
+
+priv fn publication_error(
+    move job: Option<red.system.save.Job<Change>>
+) -> Option<std.sys.IoKind> needs { std.r#test.Asserts, std.sys.Fs } fails { red.system.save.MergeError } {
+    publish(move job) catch {
+        std.sys.IoError { kind, .. } => return .Some(kind),
+        _ => ?,
+    }
+    .None
+}

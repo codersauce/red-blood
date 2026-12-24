@@ -8,7 +8,7 @@ JAIL = os.environ.get("CODEX_JAIL", "blood")  # the host name for ssh
 
 MODELS = {"astra": "gpt-6.3-astra", "ada": "gpt-ada"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # not "ultra", which starts helper agents
-SESSIONS = {"astra": 4, "ada": 2}  # at once. The jail allows 8 jobs, counting Git and other tools.
+SESSIONS = {"astra": 4, "ada": 2}  # at once. The jail allows 20 jobs, shared with the second session (STATUS.md).
 TRIES = 2  # per model and run, before the decision goes back to Claude
 
 # Blood's packages, because workers and checks have no network. `setup` copies them to the folder that BLOOD_PKG_CACHE

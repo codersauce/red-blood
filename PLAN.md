@@ -308,6 +308,13 @@ The rules:
 | 31 | Pasted lines always end with a line break | Text gets lost when a copied line has none. | Same | Before 2 |
 | 32 | One rule for where a line ends | red also ends lines at a form feed and five other characters, and vimlet doesn't. `dd` can delete two lines. | Same | Before 3a |
 
+### From the comparison after step 3b
+
+| | What changes | Why | Rust lines: now → after | Phase |
+|---|---|---|---|---|
+| 33 | Scroll margins take at most half the window | With larger ones, the view jumps back and forth with every key. | Same | Before 3c |
+| 34 | A search stops at the first match | Each letter finds all matches in the file, but only the next one is needed. | Same | Before 3c |
+
 ### Problems in Rust red that the port fixes
 
 The reviews also found these. `probes/redproblems/run.py` shows the first eight in your installed red 0.17.0. The other four come from reading the code.
@@ -745,7 +752,7 @@ From steps 3a and 3b:
 - A motion that goes nowhere, such as `3k` on the first line, draws the cursor again. Rust red shows the terminal's own cursor until the next key.
 - After `0`, `^` or `$` in a first line that's partly scrolled out, no empty or wrongly cut row appears on top (`BUGS.md`).
 - If the last line is taller than the window and there's a `scrolloff`, `G` moves the view up by the margin at once. Rust red does that at its next full paint.
-- With a `scrolloff` or `sidescrolloff` of half the window or more, Rust red's view jumps back and forth. The port's does too, but not always on the same key.
+- A `scrolloff` or `sidescrolloff` takes at most half the window, as in Vim, and a `sidescroll` ends before the other margin. With larger ones, Rust red's view jumps back and forth. You approved this (improvement 33).
 - A count before a key whose actions contain `Suspend`, such as `3` before Ctrl-Z, suspends once. Rust red stops three times. You approved this.
 - The log file gets opened again for each entry, so after a rotation the port writes to the new file.
 - Colors that get blended can differ by one step of 256 from Rust red on macOS, because Apple's `powf` rounds two values differently. On Linux both agree.
@@ -1157,3 +1164,5 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 | 30 | - | - | `vimlet/motion/`: `objects` | 300 random texts give the same answers as in Rust. Reading further than three paragraphs from the cursor ends the test. |
 | 31 | - | - | `vimlet/engine/`: `put`; `vimlet/engine/edits/`: `resolve` | 186 pastes, with and without the line break, give the same text and cursor as in Neovim. |
 | 32 | - | `red/search/`: `detail` | `pkg/rope/`: `scan`; `vimlet/`: `text`; `vimlet/motion/`: `resolver`; `vimlet/engine/`: `put`; `red/filetype/`: `document` | 417 key sequences in lines with such characters end as in Neovim. |
+| 33 | - | - | `red/editor/geometry/`: `bounds`, `coordinates`; `red/editor/scroll/`: `view` | Random keys with margins up to 99 rows and columns give the same as Rust red with the same change. |
+| 34 | - | - | `red/text/buffer/`: `regex`; `red/editor/search/`: `matches`; `red/editor/rendering/`: `highlights` | On random texts, the search finds the same as the list of all matches. |
