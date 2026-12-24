@@ -46,7 +46,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **How likely:** rare, because it takes single flag letters next to markup.
 - **Status:** confirmed with the release build, by opening and by pasting.
 - **Fix:** once the pieces are used up, take the last one again.
-- **The port** does that. Found by the worker for the tables.
+- **The port** did that until branch `catch-up`, which follows red 77c52609: there each displayed character knows its own part of the source. Found by the worker for the tables.
 
 ### red 0.17.0: a plugin that closes its own buffer can throw away your unsaved file
 
@@ -272,7 +272,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Where:** `parse_rgb` in `src/color.rs:117`. It cuts the text after "#" at fixed places, and `#1éé1` or `#€€` have a letter there that takes several bytes.
 - **Status:** confirmed by calling the function. A typing mistake like that in a theme of your own is unlikely.
-- **The port** reports the color as invalid, with the same "invalid digit" error as for other wrong colors.
+- **The port** reports the color as invalid. So does red 77c52609, for every wrong digit.
 
 ### red 0.17.0: saving a setting could double carriage returns
 
@@ -615,7 +615,7 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `src/event.rs:650`: Caps Lock and Num Lock have the same bit. `src/event/sys/unix/parse.rs`, `parse_csi_keyboard_enhancement_flags`: only the first digit of the terminal's answer is read, so 15 counts as 1. `src/terminal/sys/unix.rs:148`: the question to the terminal is written to `/dev/tty`, which was opened only for reading. That always fails, and stdout gets it instead.
 - **What happens:** nothing in red today. It doesn't look at the lock keys, and only checks whether an answer came.
 - **Status:** confirmed by reading the code and by the recordings. Found by Ada in the jobs `tty-signatures` and `tty-reader`.
-- **The port** keeps the first two, and writes the question to stdout right away.
+- **The port** kept the first two until branch `catch-up`, which follows red 77c52609. It writes the question to stdout right away.
 
 ### crossterm 0.27 on macOS: no input when stdin isn't the terminal
 
@@ -658,14 +658,14 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `crates/red-filetype/src/generated.rs`, the row with `rmpnew`. RPM's files end in `rpmnew`. The table comes from Neovim, so the mistake may be there too.
 - **What happens:** `a.json.rpmnew` gets no file type. `a.json.rpmsave` gets `json`, and so does the misspelled `a.json.rmpnew`.
 - **Status:** confirmed by running Rust. Found by Astra in the job `filetype-tables`.
-- **The port** keeps it.
+- **The port** kept it until branch `catch-up`, which follows red 77c52609.
 
 ### red 0.17.0: XHTML documents without an extension count as HTML
 
 - **Where:** `crates/red-filetype/src/generated.rs`, table `TEXT`, the row for `xhtml`. Its pattern has twice as many backslashes as it should, so it looks for real ones.
 - **What happens:** a file named `page` that starts with the doctype of XHTML 1.0 becomes `html`, from the next row, instead of `xhtml`.
 - **Status:** confirmed by running Rust. Found by Astra in the job `filetype-tables`.
-- **The port** keeps it.
+- **The port** kept it until branch `catch-up`, which follows red 77c52609.
 
 ### pulldown-cmark 0.13.6: the last line of a code block can lose a carriage return
 

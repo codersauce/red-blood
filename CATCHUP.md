@@ -2,7 +2,7 @@
 
 What changed in Rust red from the pin, `a9af0d1f`, to `77c52609b`: 41 commits, and what each means for the port. As of 2026-12-24, with `main` at 9a1c43e2.
 
-Some commits hold several changes, so there's one row per change. "Checked" names where I looked in the port. I read the code and haven't run anything yet, neither the port nor the newer red. Where a row says "right", the recordings of the newer red still have to confirm it.
+Some commits hold several changes, so there's one row per change. "Checked" names where I looked in the port. I read the code for this list before I ran anything. Since then N1 to N9 are done, with recordings from the newer red, see "Done". Where a row says "right", the recordings of the newer red still have to confirm it.
 
 **Owners:** *first* is the first session (`main`), *syntax*, *plugins* and *agents* are the others. An owner is whoever lists the file under "Files I'm changing". *free* means nobody does.
 
@@ -19,6 +19,11 @@ Some commits hold several changes, so there's one row per change. "Checked" name
 | N7 | 5648a32df, second part | A color such as `#+1+2+3` is invalid. The port accepts it, as the pin does, and its message for a wrong digit differs from the new one. | `red/theme/color.blood:215` | free |
 | N8 | 91fea2248, second part | Counting Git changes doesn't take Git's lock (`GIT_OPTIONAL_LOCKS=0`), so it can't get in the way of the user's own `git`. The next count is due two seconds after the last one ended. | `red/editor/directory/git_changes.blood` | free |
 | N9 | ee5bda74f (#575), second part | In a table with a split flag, each displayed character knows its own part of the source. The port doesn't crash there, but gives the leftover half the source of the whole piece. | `red/editor/markdown/tables/parse.blood:286` | free |
+
+### Done
+
+- **N1** in 23121bff. It has to land together with the pin and W8.
+- **N2 to N9** on 2026-12-24, on this branch. `red/fixtures/next/changes.jsonl` has 52 sessions for N2, N3 and N9. N3 can't be reached with keys in the port, because every way to copy a line goes through vimlet. N4 was a real gap: with `ab` saved and `ba` unsaved, an agent could undo the change without asking.
 
 ## Waits
 
@@ -108,7 +113,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | Plugin recordings: calls, panels, the Git and symbols plugins | W6, W9, W10, W12, W15 to W17 |
 | Syntax recordings | Only new ones, for tmux (W3) |
 
-**Smaller patches for the recorder:** the newer red has the fixes of `red-lines.patch` and `vimlet-lines.patch`, and part of `red-panels.patch`. The recorder's patches have to be checked one by one.
+**Smaller patches for the recorder:** `tools/recorder/next.patch` holds them. `vimlet-lines.patch` isn't needed any more. `red-lines.patch` is a lot shorter: the newer red ends a line only at a line feed too, but it still drops a lone `\r` at the end of a file, which the port keeps (improvement 32). `red-panels.patch` waits for the panel rows.
 
 ## Order
 

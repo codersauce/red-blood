@@ -2,11 +2,11 @@
 
 On branch `catch-up` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** nothing yet.
+**Ready to merge:** nothing yet. N1 needs the new pin at the same time, see "Before the merge".
 
-**Now:** the list is done, `CATCHUP.md`. It covers all 41 commits from the pin, `a9af0d1f`, to `77c52609b`. It comes from reading the code. I haven't built, tested or recorded anything yet.
+**Now:** N1 to N9 of `CATCHUP.md` are done. First come the audit's points for the core, on a branch of their own, `audit-core`: B4 (tables in Markdown one row too high) and A3 (`--process-editor-replace`), then the rest that I agreed on with the adviser.
 
-**Next:** the newer red and vimlet as second copies in my own `.rust`, then N1 to N9 of the list, starting with vimlet 0.2.2.
+**Next:** the W rows, as their owners merge, and the new pin.
 
 The pin in `PLAN.md` and the shared recordings stay as they are. They change in one step, together with the first session, and I tell the adviser before that.
 
@@ -15,15 +15,21 @@ The pin in `PLAN.md` and the shared recordings stay as they are. They change in 
 Before each area I read the same list in the other four status files.
 
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
-
-Next, and in nobody's list on 2026-12-24:
-
-- `vimlet/engine/`, `vimlet/motion/` and their tests (N1)
-- `red/editor/rendering/highlights.blood` and `red/editor/selection.blood` (N2)
+- `vimlet/engine/`, `vimlet/motion/`, `pkg/vimlet_host/` (N1)
+- `red/editor/rendering/highlights.blood`, `red/editor/selection.blood`, `red/editor/file_vim/targets.blood`, and the call of `selected_text` in `mouse/operators.blood` and `rendering/statusline/bar.blood` (N2)
 - `red/editing/register.blood` (N3) and `red/text/buffer/disk.blood` (N4)
 - `red/filetype/tables/{extensions_b,text}.blood` (N5)
-- `pkg/tty/flags.blood` and `pkg/tty/parse/replies.blood` (N6)
-- `red/theme/color.blood` (N7), `red/editor/directory/git_changes.blood` (N8) and `red/editor/markdown/tables/parse.blood` (N9)
+- `pkg/tty/flags.blood`, `pkg/tty/parse/replies.blood`, and a line in `red/editor/perf_trace.blood` (N6)
+- `red/theme/color.blood` (N7)
+- `red/editor/directory/{git_changes,git_status}.blood`, and an argument in `red/editor/state/children.blood` (N8)
+- `red/editor/markdown/tables/parse.blood` (N9)
+- `tools/recorder/{setup-next,next.patch,record-vimlet}`. The other files of the recorder only change with the pin.
+
+## Before the merge
+
+- **The pin changes together with N1.** `next.patch` holds everything that changes in `tools/recorder`, and the `next` folders under `fixtures` hold the newer answers. At the change, the patch gets applied, the files in `next` replace the older ones, and `setup-next`, `next.patch` and `vimlet-lines.patch` go. The new `red-lines.patch` is in `next.patch`. `changes_tests.blood` then needs no replacement for `copy_on_select`, if W16 is in.
+- **Until then, one test fails here on purpose:** "random sequences agree with the Rust recordings", only for `random 44`. vimlet 0.2.2 gives the port's answer there.
+- **W8 belongs to N1.** When red indents pasted lines again, it also has to move the cursor. That's in `red/editor/file_vim/apply.blood`, which the plugin session lists.
 
 ## What I need from the others
 
@@ -36,4 +42,11 @@ The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session c
 
 ## Decided on the way
 
-- **vimlet 0.2.2 comes from my own clone of the public repository.** `~/code/vimlet` ends before that version, and I didn't want to change the user's folder. The clone holds the tag `v0.2.2`, the version in the newer red's `Cargo.lock`. It moves into my `.rust` with the setup.
+- **vimlet 0.2.2 comes from my own clone of the public repository.** `~/code/vimlet` ends before that version, and I didn't want to change the user's folder. The clone holds the tag `v0.2.2`, the version in the newer red's `Cargo.lock`. It's in my `.rust`.
+- **The newer red has a whole project root of its own**, `.rust/next/port`, a copy of this project with `next.patch` applied (6dd12f0a). Every recorder works there as usual, and none can overwrite the shared recordings.
+- **`vimlet-lines.patch` is no longer needed, and `red-lines.patch` is a lot shorter.** I first thought that the newer red has all of improvement 32. The recordings showed that it still drops a lone `\r` at the end of a file.
+- **New answers go into a `next` folder next to the shared ones**, as whole files. A test that asks for changed behavior reads that file, so it still checks every row.
+
+## For the user
+
+- **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
