@@ -22,7 +22,9 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 
 ## Open
 
-1. **The public repo** `fcoury/red-blood-libs` exists since 2026-12-24, with one commit, `91547cc`. The user pushed it, and their other session watches the first run on Linux x86-64. Fix failures here first, collect them, and ask the user before every later push.
+1. **The public repo** `fcoury/red-blood-libs` exists since 2026-12-24, with one commit, `91547cc`. **[Its first run on Linux x86-64](https://github.com/fcoury/red-blood-libs/actions/runs/51500171102) passed:** all 260 tests, the memory checks of Lua and `langpack`, `embed_check`, and the 25 scenarios of `tools/check-tty`. Nothing was skipped. Ask the user before every later push, and collect fixes until then.
+   - **What that run doesn't cover:** it's the libraries as of `76b7862`. Later changes to them, and all of `red`, haven't run on x86-64 yet.
+   - **For the next approved push:** GitHub warned that `actions/checkout@v4` uses the outdated Node 20. `tools/linux/workflow.yml` has `v7` now, which hasn't run yet.
 2. **3c, recordings:** mark the last 38 Helix recordings as left out, then give the 47 recordings of improvement 9 new expected values, each checked against Neovim where it applies. The user approved both. Each gets a commit of its own, and the 47 are listed at the stop.
 3. **3d:** two tests under "Crashes" in `PLAN.md`, comparing the session files with Rust red's, and the cost of the journal while typing.
 4. **Reviews:** OpenAI refused Ada's reviews of saving, capturing and restoring sessions as a security risk. Another Claude model reviewed the change for full disks instead, and the main session reads the rest itself.

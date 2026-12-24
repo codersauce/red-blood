@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork, the pilot, phase 2 and steps 3a and 3b are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Step 3c is under way, and 3d follows without a stop. [STATUS.md](STATUS.md) says what's running and what comes next.
+**Status:** approved on 2026-12-23. The groundwork, the pilot, phase 2 and steps 3a and 3b are finished. Steps 3c and 3d are under way. [STATUS.md](STATUS.md) says what's running and what comes next.
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
@@ -515,7 +515,7 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - `red.filetype` takes 7 to 8 µs for a known extension, and Rust 5. When it depends on the text, it's faster: 19 to 25 µs, and Rust 35 to 41.
 - **If we stop here,** each library is useful to other Blood programs.
 
-**Result (2026-12-23).** All 16 libraries and packages are finished, and nothing in them is unfinished code. They pass their recordings on macOS and Linux arm64. Linux x86-64 hasn't been checked.
+**Result (2026-12-23).** All 16 libraries and packages are finished, and nothing in them is unfinished code. They pass their recordings on macOS, Linux arm64 and, since 2026-12-24, Linux x86-64 (commit `76b7862`).
 
 **The jobs.** 34 jobs for the libraries and 3 for the two small ideas:
 
