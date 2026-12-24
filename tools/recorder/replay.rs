@@ -1,4 +1,5 @@
 //! Builds the editor each recording starts with, sends it the same inputs, and records again into `RED_RECORD`.
+//! The theme can also be one for VS Code, which red turns into its own.
 //! `tools/recorder/record-red` compares both files. Part of `tools/recorder`, not of red.
 #[path = "../tests/common/mock_lsp.rs"]
 #[allow(dead_code)]
@@ -51,7 +52,11 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         // Reading a config adds the built-in servers again, also those that the test left out.
         config.lsp.servers.retain(|name, _| servers.contains_key(name));
     }
-    let theme = start.theme.clone().map(serde_json::from_value).transpose()?.unwrap_or_else(Theme::default);
+    let theme = match &start.theme {
+        Some(theme) if theme.get("tokenColors").is_some() => red::theme::recorder::parse(&theme.to_string())?,
+        Some(theme) => serde_json::from_value(theme.clone())?,
+        None => Theme::default(),
+    };
     let (width, height) = (start.size.0.into(), start.size.1.into());
     let mut editor = Editor::test_with_size(Box::new(mock_lsp::MockLsp), width, height, config, theme, buffers)?;
     editor.test_disable_terminal_output();
