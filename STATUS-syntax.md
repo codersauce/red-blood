@@ -76,11 +76,13 @@ Completion, snippets, hover, signature help, rename, code actions, showing diagn
 - A program that red drops or quits while it starts is stopped with everything it started, even if it ended by itself a moment before.
 - If the poller of `serve` fails, only the reports of the programs say so.
 
+**Speed**, in a release build on the busy Mac: 100 MB of output in 0.29 s, a message of 6 MB in 28 ms, and a short message there and back through `cat` in 0.07 ms.
+
 **Can't be stopped:** a program that leaves its group with `setsid` survives, as in Rust red.
 
 ## For the hook-up
 
-**Downloads (`phase-6-downloads`).** There, `curl` and the `git clone` of packages use the service too. It only compiles together with changes to three of your files, so it's a branch of its own, on top of `phase-6-ready`. `tasks/hookup-downloads.patch` has the changes: `run_utility` opens a service for `red plugin`, `Host` in `red/program.blood` gets three more services, and the tests of `red/cli/plugins` use the bundle of the package tests. With the patch, everything compiles, lint is clean and the tests pass.
+**Downloads (`phase-6-downloads`).** There, `curl` and the `git clone` of packages use the service too. It only compiles together with changes to three of your files, so it's a branch of its own, on top of `phase-6-ready`. `tasks/hookup-downloads.patch` has the changes: `run_utility` opens a service for `red plugin`, `Host` in `red/program.blood` gets three more services, and the tests of `red/cli/plugins` use the bundle of the package tests. With the patch, everything compiles, lint is clean and the tests pass. `tools/compare-packs` finds no difference to Rust red either: 31 commands and all 18 packs, over the real network.
 
 **The editor's service**, for the first caller in `red/editor`:
 

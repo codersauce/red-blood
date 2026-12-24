@@ -33,22 +33,66 @@ priv fn prepare_workspace_edit_in(
     if operations.len() > MAX_WORKSPACE_EDIT_OPERATIONS {
         fail .ProtocolError("LSP workspace edit exceeds $MAX_WORKSPACE_EDIT_OPERATIONS operations")
     }
-    if workspace_root is .Some(path) {
-        let root = pin_workspace_root(path)?
-        defer close_workspace_root(move root)
-        fail todo.port<LspError>("src/lsp/workspace_edit.rs:137 prepare_workspace_edit")
+    let root: Option<PinnedWorkspaceRoot> = if workspace_root is .Some(path) {
+        .Some(pin_workspace_root(path)?)
+    } else { .None }
+    errdefer { if move root is .Some(pinned) { close_workspace_root(move pinned) } }
+
+    let state = prepare_open_documents(move open_documents)?
+    ensure_total_budget(state)?
+    let pinned: Option<view PinnedWorkspaceRoot> = if root is .Some(value) { .Some(value) } else { .None }
+    for operation in operations {
+        if operation is .Document(edit) {
+            prepare_document_edit(mut state, pinned, edit, expected_revisions)?
+        } else {
+            prepare_resource_operation(mut state, pinned, operation)?
+        }
+        ensure_total_budget(state)?
     }
-    fail todo.port<LspError>("src/lsp/workspace_edit.rs:137 prepare_workspace_edit")
+
+    let Preparation { documents, resource_operations, snapshots } = move state
+    // Keep path order so commit can locate either rename endpoint by binary search.
+    let originals: Vec<FileSnapshot> = Vec.with_capacity(snapshots.len())
+    while snapshots.pop_first() is .Some((_, snapshot)) { originals.push(move snapshot) }
+    PreparedWorkspaceEdit {
+        documents: prepared_documents(move documents),
+        resource_operations: move resource_operations,
+        snapshots: move originals,
+        root: move root
+    }
 }
 
 /// Canonicalize each URI. Reject duplicate open buffers before processing operations.
 priv fn prepare_open_documents(
     move documents: Vec<OpenWorkspaceDocument>
 ) -> Preparation needs { std.sys.Fs } fails { LspError } {
-    for document in documents {
-        let _uri = file_uri(normalized_path(document.uri)?)?
+    let state = Preparation {
+        documents: std.BTreeMap.new(), snapshots: std.BTreeMap.new(), resource_operations: []
     }
-    fail todo.port<LspError>("src/lsp/workspace_edit.rs:149 prepare_open_documents")
+    for open in move documents {
+        let path = normalized_path(open.uri)?
+        let uri = file_uri(path)?
+        let key = path.to_str_lossy()
+        if state.documents.contains(key) {
+            fail .ProtocolError("LSP workspace edit has duplicate open buffers for $key")
+        }
+        let origin = WorkspaceOrigin { index: open.index, buffer: open.buffer, revision: open.revision }
+        let entry = workspace_document(move uri, move open.contents)
+        entry.document.origin = .Some(origin)
+        entry.document.original_uri = .Some(entry.document.uri.clone())
+        entry.version = open.version
+        entry.dirty = open.dirty
+        state.documents.insert(move key, move entry)
+    }
+    move state
+}
+
+priv fn workspace_document(move uri: str, move contents: rope.Rope) -> VirtualDocument {
+    let entry = deleted_document(move uri)
+    entry.exists = true
+    entry.resource_changed = false
+    entry.document.contents = move contents
+    move entry
 }
 
 /// Check confinement even for open buffers when a root exists. Unopened documents
@@ -61,12 +105,75 @@ priv fn prepare_document_edit(
     expected_revisions: [(str, u64)]
 ) needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
     let path = normalized_path(edit.uri)?
-    if root is .Some(pinned) { ensure_safe_path(pinned.path, path)? }
-    if !state.documents.contains(path.to_str_lossy()) {
-        let pinned = require_workspace_root(root, path)?
-        let _snapshot = secure_snapshot_file(pinned, path)?
+    if root.is_some() { ensure_safe_path(require_workspace_root(root, path)?.path, path)? }
+    let key = path.to_str_lossy()
+    let entry = match move state.documents.remove(key) {
+        .Some(existing) => move existing,
+        .None => {
+            let pinned = require_workspace_root(root, path)?
+            ensure_safe_path(pinned.path, path)?
+            let snapshot = secure_snapshot_file(pinned, path)?
+            let .Some(bytes) = snapshot.contents else {
+                fail .ProtocolError("LSP workspace edit targets missing file $key")
+            }
+            let text = std.text.from_utf8(bytes) catch {
+                std.Malformed { .. } => fail .ProtocolError("LSP workspace edit targets non-UTF-8 file $key")
+            }
+            if !state.snapshots.contains(key) { state.snapshots.insert(key.clone(), move snapshot) }
+            workspace_document(file_uri(path)?, rope.Rope.from_str(text))
+        }
     }
-    fail todo.port<LspError>("src/lsp/workspace_edit.rs:186 prepare_document_edit")
+    if !entry.exists { fail .ProtocolError("LSP workspace edit targets deleted file $key") }
+    check_workspace_revision(entry, key, expected_revisions)?
+    if edit.version.is_some() && edit.version != entry.version {
+        fail .ProtocolError("LSP workspace edit version is stale for $key")
+    }
+
+    prepare_workspace_batch(mut entry.document, edit.edits)?
+    state.documents.insert(move key, move entry)
+}
+
+priv fn check_workspace_revision(
+    entry: VirtualDocument,
+    path: str,
+    expected: [(str, u64)]
+) fails { LspError } {
+    for pair in expected {
+        let .Ok(candidate) = try normalized_file_path(pair.0) else { continue }
+        if candidate != path { continue }
+        if !(entry.document.origin is .Some(origin) && origin.revision == pair.1) {
+            fail .ProtocolError("LSP workspace edit is stale for $path; buffer changed")
+        }
+        return
+    }
+    if entry.document.origin.is_some() && !expected.is_empty() {
+        fail .ProtocolError("LSP workspace edit is missing a revision for open file $path")
+    }
+}
+
+priv fn prepare_workspace_batch(
+    mut document: PreparedWorkspaceDocument,
+    edits: [TextEdit]
+) fails { LspError } {
+    if edits.is_empty() { return }
+    let original = edit_text(document.contents.slice(0, document.contents.len_chars()))
+    let batch = prepare_text_edits(original.as_str(), edits)?
+    let updated = batch.apply()
+    if updated == original.as_str() { return }
+
+    let replacements: Vec<PreparedWorkspaceTextEdit> = Vec.with_capacity(edits.len())
+    batch.scalar_edits { start, end, text =>
+        replacements.push(PreparedWorkspaceTextEdit { start, end, new_text: text.clone() })
+    }
+    document.edit_batches.push(move replacements)
+    // Until the first change, contents itself holds the original rope.
+    let next = rope.Rope.from_str(updated)
+    if !document.text_changed {
+        document.original_contents = std.mem.replace(mut document.contents, move next)
+        document.text_changed = true
+    } else {
+        document.contents = move next
+    }
 }
 
 /// Require an existing destination parent. Overwrite wins over ignore. Refuse
@@ -74,24 +181,174 @@ priv fn prepare_document_edit(
 /// existence before a same-path no-op. Preserve batches and tombstones on rename.
 priv fn prepare_resource_operation(
     mut state: Preparation,
-    root: PinnedWorkspaceRoot,
+    root: Option<view PinnedWorkspaceRoot>,
     operation: WorkspaceEditOperation
 ) needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
-    for path in operation_paths(operation)? {
-        ensure_safe_path(root.path, path)?
-        let _snapshot = secure_snapshot_file(root, path)?
+    // Both rename URIs are decoded before checking for a workspace root.
+    let paths = operation_paths(operation)?
+    if paths.is_empty() { return }
+    let pinned = require_workspace_root(root, paths[0])?
+    for path in paths { ensure_safe_path(pinned.path, path)? }
+    let key = paths[0].to_str_lossy()
+    match operation {
+        .Create { overwrite, ignore_if_exists, .. } => {
+            ensure_parent_directory(paths[0])?
+            if !prepare_destination(mut state, pinned, paths[0], "create", overwrite, ignore_if_exists)? {
+                return
+            }
+            let created = deleted_document(file_uri(paths[0])?)
+            created.exists = true
+            state.documents.insert(move key, move created)
+        }
+        .Rename { overwrite, ignore_if_exists, .. } => {
+            ensure_parent_directory(paths[1])?
+            if !prepare_rename(mut state, pinned, paths[0], paths[1], overwrite, ignore_if_exists)? {
+                return
+            }
+        }
+        .Delete { recursive, ignore_if_not_exists, .. } => {
+            if recursive { fail .ProtocolError("LSP recursive delete is not supported: $key") }
+            if !workspace_target_exists(mut state, pinned, paths[0])? {
+                if ignore_if_not_exists { return }
+                fail .ProtocolError("LSP delete target does not exist: $key")
+            }
+            if state.documents.get_view(key) is .Some(entry) && entry.document.origin.is_some() {
+                let unsaved = if entry.dirty { "unsaved " } else { "" }
+                fail .ProtocolError("LSP delete would remove an ${unsaved}open buffer: $key")
+            }
+            state.documents.insert(move key, deleted_document(file_uri(paths[0])?))
+        }
+        .Document(_) => return,
     }
-    fail todo.port<LspError>("src/lsp/workspace_edit.rs:276 prepare_resource_operation")
+    state.resource_operations.push(operation.clone())
+}
+
+/// Rust evaluates the snapshot read even when the first snapshot wins.
+priv fn snapshot_exists(
+    mut state: Preparation,
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let current = secure_snapshot_file(root, path)?
+    let key = path.to_str_lossy()
+    if state.snapshots.get_view(key) is .Some(first) { return first.contents.is_some() }
+    let exists = current.contents.is_some()
+    state.snapshots.insert(move key, move current)
+    exists
+}
+
+priv fn workspace_target_exists(
+    mut state: Preparation,
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let exists = snapshot_exists(mut state, root, path)?
+    if state.documents.get_view(path.to_str_lossy()) is .Some(entry) { return entry.exists }
+    exists
+}
+
+priv fn prepare_destination(
+    mut state: Preparation,
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath,
+    action: str,
+    overwrite: bool,
+    ignore_if_exists: bool
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let key = path.to_str_lossy()
+    if workspace_target_exists(mut state, root, path)? && !overwrite {
+        if ignore_if_exists { return false }
+        fail .ProtocolError("LSP $action target already exists: $key")
+    }
+    if state.documents.get_view(key) is .Some(entry) && entry.document.origin.is_some() {
+        fail .ProtocolError("LSP $action would overwrite an open buffer: $key")
+    }
+    true
+}
+
+priv fn prepare_rename(
+    mut state: Preparation,
+    root: PinnedWorkspaceRoot,
+    old: std.path.OsPath,
+    new: std.path.OsPath,
+    overwrite: bool,
+    ignore_if_exists: bool
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let key = old.to_str_lossy()
+    let on_disk = snapshot_exists(mut state, root, old)?
+    let source = state.documents.get_view(key)
+    let created = source is .Some(item) && item.document.origin.is_none() && item.resource_changed && item.exists
+    if (!on_disk && !created) || (source is .Some(item) && !item.exists) {
+        fail .ProtocolError("LSP rename source does not exist on disk: $key")
+    }
+    if old == new { return false }
+    if !prepare_destination(mut state, root, new, "rename", overwrite, ignore_if_exists)? {
+        return false
+    }
+
+    let entry = match move state.documents.remove(key) {
+        .Some(existing) => move existing,
+        .None => {
+            let .Some(snapshot) = state.snapshots.get_view(key) else {
+                fail .ProtocolError("LSP rename source does not exist: $key")
+            }
+            let .Some(bytes) = snapshot.contents else {
+                fail .ProtocolError("LSP rename source does not exist: $key")
+            }
+            // Rename accepts arbitrary bytes, even when a direct text edit would fail.
+            workspace_document(file_uri(old)?, rope.Rope.from_str(std.text.from_utf8_lossy(bytes)))
+        }
+    }
+    entry.document.uri = file_uri(new)?
+    entry.resource_changed = true
+    state.documents.insert(new.to_str_lossy(), move entry)
+    state.documents.insert(move key, deleted_document(file_uri(old)?))
+    true
 }
 
 /// Use checked sums for current virtual text and all snapshotted bytes.
 priv fn ensure_total_budget(state: Preparation) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/workspace_edit.rs:1243 ensure_total_budget")
+    let content_bytes: Option<u64> = .Some(0)
+    state.documents.for_each { _, entry =>
+        if content_bytes is .Some(total) {
+            content_bytes = try total.checked_add(entry.document.contents.len_bytes())
+        }
+    }
+    let .Some(documents) = content_bytes else {
+        fail .ProtocolError("LSP workspace edit content size overflowed")
+    }
+    let snapshot_bytes: Option<u64> = .Some(0)
+    state.snapshots.for_each { _, snapshot =>
+        if snapshot_bytes is .Some(total) && snapshot.contents is .Some(bytes) {
+            snapshot_bytes = try total.checked_add(bytes.len())
+        }
+    }
+    let .Some(snapshots) = snapshot_bytes else {
+        fail .ProtocolError("LSP workspace edit snapshot size overflowed")
+    }
+    let total = documents.checked_add(snapshots) catch {
+        std.Overflow { .. } => fail .ProtocolError("LSP workspace edit size overflowed")
+    }
+    if total > MAX_WORKSPACE_EDIT_TOTAL_BYTES {
+        fail .ProtocolError("LSP workspace edit exceeds $MAX_WORKSPACE_EDIT_TOTAL_BYTES total bytes")
+    }
 }
 
 /// Keep existing text changes and resource changes affecting open buffers.
 priv fn prepared_documents(
     move documents: std.BTreeMap<str, VirtualDocument>
 ) -> Vec<PreparedWorkspaceDocument> {
-    todo.port("src/lsp/workspace_edit.rs:475 prepared_documents")
+    let result: Vec<PreparedWorkspaceDocument> = []
+    while documents.pop_first() is .Some((_, entry)) {
+        if !entry.exists { continue }
+        let document = move entry.document
+        if !document.text_changed {
+            if document.origin.is_none() || !entry.resource_changed { continue }
+            // An open buffer that was only renamed still exposes both texts.
+            document.original_contents = document.contents.clone()
+        }
+        result.push(move document)
+    }
+    result.sort_by { a, b => a.uri.cmp(b.uri) }
+    move result
 }

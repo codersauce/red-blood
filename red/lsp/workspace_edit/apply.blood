@@ -1,5 +1,28 @@
 // Ordered resource commit and guarded rollback. From src/lsp/workspace_edit.rs.
+// The journal refers to original bytes by index and pins each publication
+// through its identity check so a racing replacement cannot enter the journal.
 namespace red.lsp
+
+/// One entry per original path. A rename moves the index of the original
+/// bytes. Only a newly published empty file has an identity but no source.
+priv struct ExpectedFile {
+    priv source: Option<u64> = .None
+    priv fingerprint: Option<red.system.file_io.FileFingerprint> = .None
+    priv permissions: Option<u32> = .None
+}
+
+// Only the temporary is closed inside publish_workspace_leaf. Keep a handle
+// to it for the same ownership check used by secure_write_workspace_file.
+priv layer Fs.TrackResource(staged: Mutex<Option<StagedWorkspaceFile>>): std.sys.Fs
+needs { std.sys.Fs, std.os.Libc } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let tracked = try track_workspace_file(staged, fd)
+        std.sys.Fs.close(move fd)?
+        if tracked is .Err(error) { fail error.clone() }
+    }
+    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
+    ..
+}
 
 /// The editor revalidates open origins, versions and all fallible buffer work first.
 /// Verify the logical root and every original snapshot, even for text-only plans.
@@ -20,7 +43,13 @@ namespace red.lsp
 pub fn apply_workspace_resource_operations(
     edit: PreparedWorkspaceEdit
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
-    provide { WorkspaceHost } { apply_workspace_resource_operations_with_hook(edit, { _ => .Ok(()) })? }
+    provide { WorkspaceHost } { apply_workspace_resource_operations_in(edit)? }
+}
+
+priv fn apply_workspace_resource_operations_in(
+    edit: PreparedWorkspaceEdit
+) needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
+    apply_workspace_resource_operations_with_hook(edit, { _ => .Ok(()) })?
 }
 
 /// The hook runs before each per-operation check, including the first.
@@ -33,49 +62,215 @@ priv fn apply_workspace_resource_operations_with_hook(
         fail .ProtocolError("LSP resource operation is missing a workspace root")
     }
     verify_logical_workspace_root(root)?
-    verify_snapshots(root, edit.snapshots)?
+    let expected: Vec<ExpectedFile> = Vec.with_capacity(edit.snapshots.len())
+    for i in 0..edit.snapshots.len() {
+        let snapshot = edit.snapshots[i]
+        expected.push(ExpectedFile {
+            source: if snapshot.contents.is_some() { .Some(i) } else { .None },
+            fingerprint: snapshot.fingerprint,
+            permissions: snapshot.permissions
+        })
+    }
+    verify_snapshots(root, edit.snapshots, expected)?
     if edit.resource_operations.is_empty() { return }
-    let expected: Vec<FileSnapshot> = todo.port("src/lsp/workspace_edit.rs:506 apply_workspace_resource_operations_with_hook")
-    apply_resource_sequence(root, edit, mut expected, before_operation)?
+
+    apply_resource_sequence(root, edit, mut expected, before_operation) catch {
+        error => {
+            let reason = error.message()
+            verify_snapshots(root, edit.snapshots, expected) catch {
+                race => fail .ProtocolError("LSP resource operation failed ($reason) and rollback was refused because a target changed concurrently (${race.message()})")
+            }
+            restore_snapshots(root, edit.snapshots, expected) catch {
+                rollback => fail .ProtocolError("LSP resource operation failed ($reason) and rollback failed (${rollback.message()})")
+            }
+            fail error
+        }
+    }
 }
 
-/// Refresh published changes even on error. Route every failure through guarded restoration.
+/// Refresh published changes even on error. The caller guards every rollback.
 priv fn apply_resource_sequence(
     root: PinnedWorkspaceRoot,
     edit: PreparedWorkspaceEdit,
-    mut expected: Vec<FileSnapshot>,
+    mut expected: Vec<ExpectedFile>,
     before_operation: u64 -> Result<(), LspError>
 ) needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
-    let result: Result<(), LspError> = todo.port("src/lsp/workspace_edit.rs:525 apply_resource_sequence")
-    if result is .Err(error) {
-        verify_snapshots(root, expected)?
-        restore_snapshots(root, edit.snapshots, expected)?
-        fail error.clone()
+    for i in 0..edit.resource_operations.len() {
+        if before_operation(i) is .Err(error) { fail error }
+        let operation = edit.resource_operations[i]
+        let paths = operation_paths(operation)?
+        let targets = [snapshot_index(edit.snapshots, path)? for path in paths]
+        // Preflight follows snapshot order. Refresh follows protocol order.
+        if targets.len() == 2 && targets[0] > targets[1] {
+            verify_operation_snapshots(root, edit.snapshots, expected, [targets[1], targets[0]])?
+        } else {
+            verify_operation_snapshots(root, edit.snapshots, expected, targets)?
+        }
+
+        apply_resource_operation(root, operation, targets, edit.snapshots, mut expected)?
+        verify_operation_snapshots(root, edit.snapshots, expected, targets)?
     }
+    verify_logical_workspace_root(root)?
 }
 
-/// Set published for a successful mutation and for a failed sync after rename.
 priv fn apply_resource_operation(
     root: PinnedWorkspaceRoot,
     operation: WorkspaceEditOperation,
-    expected: [FileSnapshot],
-    mut published: bool
+    targets: [u64],
+    snapshots: [FileSnapshot],
+    mut expected: Vec<ExpectedFile>
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
-    if operation is .Create { uri, overwrite, .. } && !overwrite {
-        secure_create(root, normalized_path(uri)?, mut published)?
-        return
+    if targets.is_empty() { return }
+    let index = targets[0]
+    let path = snapshots[index].path
+    match operation {
+        .Create { overwrite, .. } => publish_empty_file(root, path, overwrite, mut expected[index])?,
+        .Rename { overwrite, .. } => {
+            let destination = targets[1]
+            let new_path = snapshots[destination].path
+            let source = pin_rename_source(root, path, expected[index])?
+            defer close_staged_file(move .Some(move source))
+            secure_rename(root, path, new_path, overwrite)?
+            // POSIX rename succeeds without removing either hard link if
+            // both names already refer to the same inode.
+            let same_file = expected[index].fingerprint == expected[destination].fingerprint
+            let moved = published_file(source, new_path, expected[index].source)?
+            if same_file {
+                expected[index].fingerprint = moved.fingerprint
+            } else {
+                expected[index] = ExpectedFile {}
+            }
+            expected[destination] = move moved
+        }
+        .Delete { .. } => {
+            secure_remove(root, path)?
+            expected[index] = ExpectedFile {}
+        }
+        .Document(_) => (),
     }
-    fail todo.port<LspError>("src/lsp/workspace_edit.rs:551 apply_resource_operation")
+}
+
+/// Capture the staged inode before publication. Looking up the path after a
+/// failed folder sync could mistake somebody else's replacement for our file.
+priv fn publish_empty_file(
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath,
+    overwrite: bool,
+    mut expected: ExpectedFile
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
+    let (parent, leaf) = secure_parent(root, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let permissions: red.system.save.Permissions = if overwrite && expected.permissions is .Some(mode) {
+        .Exact(mode)
+    } else { .Create(CREATED_FILE_MODE) }
+    let fingerprint: Option<red.system.file_io.FileFingerprint> = if overwrite { expected.fingerprint } else { .None }
+    let staged = Mutex.new<Option<StagedWorkspaceFile>>(.None)
+    let result = tracked_empty_file(parent, leaf, path, permissions, fingerprint, staged)
+    let identity = Mutex.into_inner(move staged)
+    defer close_staged_file(move identity)
+    if result is .Err(error) && !error.published() { fail workspace_write_error(error) }
+
+    // Preserve the directory sync error even if checking the staged handle
+    // also fails. The stale journal then prevents unverified restoration.
+    let publication: Result<ExpectedFile, LspError> = if identity is .Some(pin) {
+        try published_file(pin, path, .None)
+    } else { .Err(workspace_conflict(path)) }
+    match move publication {
+        .Ok(file) => expected = move file,
+        .Err(failure) => {
+            if result is .Err(error) { fail workspace_write_error(error) }
+            fail failure
+        }
+    }
+    if result is .Err(error) { fail workspace_write_error(error) }
+}
+
+priv fn tracked_empty_file(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath,
+    path: std.path.OsPath,
+    permissions: red.system.save.Permissions,
+    fingerprint: Option<red.system.file_io.FileFingerprint>,
+    staged: Mutex<Option<StagedWorkspaceFile>>
+) -> Result<(), red.system.save.Error> needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } {
+    provide { Fs.TrackResource(staged) } {
+        try publish_workspace_leaf(parent, leaf, path, b"", permissions, fingerprint)
+    }
+}
+
+priv fn pin_rename_source(
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath,
+    expected: ExpectedFile
+) -> StagedWorkspaceFile needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let (parent, leaf) = secure_parent(root, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let file = red.system.file_io.open_at(.Some(parent), leaf.view_of(), .Read) catch {
+        error => fail workspace_io(path, error)
+    }
+    errdefer std.sys.Fs.close_quiet(move file)
+    let metadata = std.sys.Fs.stat_fd(file) catch { error => fail .IoError(error) }
+    if expected.fingerprint != .Some(red.system.file_io.FileFingerprint.from_metadata(metadata)) {
+        fail workspace_conflict(path)
+    }
+    StagedWorkspaceFile { file: move file, metadata }
+}
+
+/// Rename can change ctime. Take the new fingerprint from the same open file.
+priv fn published_file(
+    pin: StagedWorkspaceFile,
+    path: std.path.OsPath,
+    source: Option<u64>
+) -> ExpectedFile needs { std.sys.Fs } fails { LspError } {
+    let current = std.sys.Fs.stat_fd(pin.file) catch { error => fail .IoError(error) }
+    if current.mode != pin.metadata.mode || current.len != pin.metadata.len
+        || current.modified != pin.metadata.modified {
+        fail workspace_conflict(path)
+    }
+    ExpectedFile {
+        source, fingerprint: .Some(red.system.file_io.FileFingerprint.from_metadata(current)),
+        permissions: .Some(current.mode.to_u32())
+    }
 }
 
 /// Compare bytes and fingerprint. Identical-byte replacements and permission changes are conflicts.
 priv fn verify_snapshots(
     root: PinnedWorkspaceRoot,
-    snapshots: [FileSnapshot]
+    snapshots: [FileSnapshot],
+    expected: [ExpectedFile]
 ) needs { std.sys.Fs, std.os.Libc } fails { LspError } {
-    for snapshot in snapshots {
-        let _current = secure_snapshot_file(root, snapshot.path)?
-        fail todo.port<LspError>("src/lsp/workspace_edit.rs:584 verify_snapshots")
+    for i in 0..snapshots.len() {
+        verify_workspace_file(root, snapshots[i].path, snapshots, expected[i])?
+    }
+}
+
+priv fn verify_workspace_file(
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath,
+    originals: [FileSnapshot],
+    expected: ExpectedFile
+) needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let current = secure_snapshot_file(root, path)?
+    if current.fingerprint != expected.fingerprint { fail workspace_conflict(path) }
+    if expected.source is .Some(index) {
+        if current.contents != originals[index].contents { fail workspace_conflict(path) }
+    } else if current.contents is .Some(bytes) && !bytes.is_empty() {
+        fail workspace_conflict(path)
+    }
+}
+
+priv fn workspace_conflict(path: std.path.OsPath) -> LspError {
+    .ProtocolError("LSP resource target changed during preparation: ${path.to_str_lossy()}")
+}
+
+priv fn snapshot_index(
+    snapshots: [FileSnapshot],
+    path: std.path.OsPath
+) -> u64 fails { LspError } {
+    snapshots.binary_search_by { snapshot =>
+        snapshot.path.view_of().cmp(path.view_of())
+    } catch {
+        NotFound { .. } => fail workspace_conflict(path)
     }
 }
 
@@ -83,30 +278,22 @@ priv fn verify_snapshots(
 priv fn operation_paths(
     operation: WorkspaceEditOperation
 ) -> Vec<std.path.OsPath> fails { LspError } {
-    fail todo.port<LspError>("src/lsp/workspace_edit.rs:603 operation_paths")
-}
-
-/// Inspect only affected targets without cloning their bytes.
-priv fn verify_operation_snapshots(
-    root: PinnedWorkspaceRoot,
-    snapshots: [FileSnapshot],
-    operation: WorkspaceEditOperation
-) needs { std.sys.Fs, std.os.Libc } fails { LspError } {
-    let paths = operation_paths(operation)?
-    for i in 0..snapshots.len() {
-        if paths.contains(snapshots[i].path) { verify_snapshots(root, snapshots[i..i + 1])? }
+    match operation {
+        .Create { uri, .. } | .Delete { uri, .. } => [normalized_path(uri)?],
+        .Rename { old_uri, new_uri, .. } => [normalized_path(old_uri)?, normalized_path(new_uri)?],
+        .Document(_) => [],
     }
 }
 
-/// Refresh both sides of a rename including the now absent source.
-priv fn refresh_operation_snapshots(
+/// Check both rename endpoints against the journal, including an absent source.
+priv fn verify_operation_snapshots(
     root: PinnedWorkspaceRoot,
-    mut snapshots: Vec<FileSnapshot>,
-    operation: WorkspaceEditOperation
+    snapshots: [FileSnapshot],
+    expected: [ExpectedFile],
+    targets: [u64]
 ) needs { std.sys.Fs, std.os.Libc } fails { LspError } {
-    for path in operation_paths(operation)? {
-        let _current = secure_snapshot_file(root, path)?
-        fail todo.port<LspError>("src/lsp/workspace_edit.rs:629 refresh_operation_snapshots")
+    for i in targets {
+        verify_workspace_file(root, snapshots[i].path, snapshots, expected[i])?
     }
 }
 
@@ -114,15 +301,31 @@ priv fn refresh_operation_snapshots(
 priv fn restore_snapshots(
     root: PinnedWorkspaceRoot,
     snapshots: [FileSnapshot],
-    expected: [FileSnapshot]
+    expected: [ExpectedFile]
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
-    for snapshot in snapshots {
-        let fingerprint: Option<red.system.file_io.FileFingerprint> = todo.port("src/lsp/workspace_edit.rs:645 restore_snapshots")
+    for i in 0..snapshots.len() {
+        let snapshot = snapshots[i]
+        let fingerprint = expected[i].fingerprint
         if snapshot.contents is .Some(bytes) {
             let published = false
             atomic_write_with_permissions(root, snapshot.path, bytes, snapshot.permissions, fingerprint, mut published)?
         } else if fingerprint.is_some() {
-            secure_remove(root, snapshot.path)?
+            remove_published_file(root, snapshot.path, fingerprint)?
         }
     }
+}
+
+/// Check the leaf in the same pinned parent used for unlink. As in
+/// secure_remove, unlinkat itself cannot be made conditional on an inode.
+priv fn remove_published_file(
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath,
+    fingerprint: Option<red.system.file_io.FileFingerprint>
+) needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let (parent, leaf) = secure_parent(root, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    if check_workspace_publication(parent, leaf, path, fingerprint) is .Err(error) {
+        fail workspace_write_error(error)
+    }
+    unlink_workspace_leaf(parent, leaf, path)?
 }
