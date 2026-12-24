@@ -254,6 +254,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:17342` | Two backticks don't jump back to the last position, although two apostrophes do. red asks for a letter instead. |
 | `src/editor.rs:19548` | A jump to a mark in a closed file that can't be opened any more puts the mark into the file on the screen. |
 | `src/editor.rs:15469` | A digit of another script, such as `٣`, starts a count and then adds nothing to it. |
+| `src/ui/keyboard_shortcuts.rs:161,344` | The search field of the shortcuts takes at most 4,096 bytes, but checks that before each character. A last accented one can go over by up to three bytes, which does no harm. The port does the same. |
+| `src/workspace_paths.rs:139` | On macOS and Linux, a file named `a\b` appears as `a/b`, a file `b` in a folder `a` that doesn't exist. The port does the same. |
+| `src/ui/file_picker.rs:417` | Ctrl-E in the file picker would also react to releasing the key and switch the hidden files off again. It can't happen today, because red never asks terminals to report releases (`src/keyboard.rs:105`). |
 | `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
 | `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
 | `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. |
