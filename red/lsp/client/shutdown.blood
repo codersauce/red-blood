@@ -36,6 +36,10 @@ priv fn begin_shutdown<C>(
     client.saved.clear()
 }
 
+priv fn exit_grace() -> u64 {
+    if std.os.windows() { WINDOWS_EXIT_GRACE_NS } else { PROCESS_EXIT_GRACE_NS }
+}
+
 /// Failed or stalled exit uses Kill. Normal exit uses Finish with platform grace.
 priv fn advance_shutdown(
     mut client: RealLspClient,
@@ -43,7 +47,7 @@ priv fn advance_shutdown(
     now: u64
 ) -> Option<red.system.children.Stop> {
     let .Closing(stage) = client.state else { return .None }
-    let grace = if std.os.windows() { WINDOWS_EXIT_GRACE_NS } else { PROCESS_EXIT_GRACE_NS }
+    let grace = exit_grace()
     match stage {
         .Stopping => return .None,
         .Response { id, deadline } => {
@@ -74,9 +78,13 @@ priv fn release_client(mut client: RealLspClient) needs { ServerPrograms } {
     if !(client.state is .Failed(_)) { client.state = .Closed }
 }
 
-// A stopped program can still have output ahead of Finished. Discard it
-// without decoding or delivering it, and release in a separate mailbox step.
-priv fn reap_client(mut client: RealLspClient, mut turn: Turn) needs { ServerPrograms } {
+// A stopped program can still have output ahead of Finished. Only the log hears of it.
+// Release in a separate mailbox step.
+priv fn reap_client<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    mut turn: Turn
+) needs { ServerPrograms } {
     let .Some(monitor) = client.monitor else { return }
     if client.finished {
         release_client(mut client)
@@ -85,8 +93,12 @@ priv fn reap_client(mut client: RealLspClient, mut turn: Turn) needs { ServerPro
     }
     match (try ServerPrograms.next(monitor.program)) {
         .Ok(.None) => return,
-        .Ok(.Some(.Other(.Finished(_)))) | .Err(_) => client.finished = true,
-        .Ok(.Some(_)) => (),
+        .Ok(.Some(.Other(event))) => {
+            log_program_event(mut requests, client, event)
+            if event is .Finished(_) { client.finished = true }
+        },
+        .Ok(.Some(.Message(_))) => (),
+        .Err(_) => client.finished = true,
     }
     charge(mut turn)
 }
@@ -104,13 +116,14 @@ priv fn poll_shutdown<C>(
         return
     }
     if stage is .Response { id, deadline } && now >= deadline {
+        log_client(mut requests, client, "shutdown response timed out; sending exit")
         complete_request(mut requests, client.source, id, .Timeout, .None)
         charge(mut turn)
         let _ = advance_shutdown(mut client, .None, now)
         return
     }
     if advance_shutdown(mut client, .None, now) is .Some(how) {
-        stop_client(mut client, how)
+        stop_client(mut client, mut requests, how)
         charge(mut turn)
         return
     }
@@ -178,8 +191,13 @@ priv fn shutdown_event<C>(
     }
 }
 
-priv fn stop_client(mut client: RealLspClient, how: red.system.children.Stop) needs { ServerPrograms } {
+priv fn stop_client<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    how: red.system.children.Stop
+) needs { ServerPrograms } {
     if !client.stopped && !client.finished && client.monitor is .Some(monitor) {
+        if how is .Kill { log_client(mut requests, client, "forcing termination") }
         ServerPrograms.stop(monitor.program, how)
         client.stopped = true
     }
