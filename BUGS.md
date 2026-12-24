@@ -555,6 +555,12 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed by a recording (`indent_guides_javascript_js_without_completion`, step 63). Harmless.
 - **The port** does the same.
 
+### red 0.17.0: an agent's file tools disagree about which files are off limits
+
+- **Ignored files outside a repository:** the walk behind `list_files` and `search_files` only counts `.gitignore` below a `.git`, as Git does. `read_file` counts it everywhere (`agent_context_path_is_ignored`, `src/workspace_access.rs`). So an agent finds a file in the list and then hears that it's "ignored by the workspace".
+- **Folders with a secret name:** for an inline request, everything in a folder such as `secrets/` is off limits. The agent pane only looks at the file's own name, so `list_files` and `search_files` show `secrets/value.c` with its text, without `allow_sensitive_paths`.
+- **Status:** confirmed by `red/agent/fixtures/projects.jsonl`. The port does the same.
+
 ## Rust libraries
 
 ### unicode-width 0.2.1: two variation selectors keep Arabic lam and alef apart
