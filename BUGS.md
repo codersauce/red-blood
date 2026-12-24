@@ -114,7 +114,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** a file with the lines `one bee` and `two`, and the keys `wveUgvd`. red leaves `one two`, Neovim leaves `one ` and `two`.
 - **Status:** confirmed with the release build and with Neovim 0.12.2.
 - **Fix:** keep the mark on the last character of the new text, for example by moving a mark right behind the selection instead, and stepping back one character for `gv`.
-- **The port** does what Neovim does, except in the middle of a line, where both reds select one character too many (`veUgvd`). Found by `tools/compare-keys --edit`.
+- **The port** does what Neovim does, also in the middle of a line, where Rust red selects one character too many (`veUgvd`). Found by `tools/compare-keys --edit`.
 
 ### red 0.17.0: a new line above can leave the first line starting in its middle
 
