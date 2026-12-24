@@ -1,0 +1,155 @@
+// Stream and supervisor events from src/plugin/process.rs. The shared child
+// service frames bytes and drains overflows. The editor owns the ready queue.
+namespace red.plugin
+
+priv fn refresh_events(mut manager: ProcessManager) needs { Mailboxes } {
+    if manager.pending_events.len() == MAX_PENDING_PROCESS_EVENTS { return }
+    let ids = manager.processes.keys_cloned()
+    let start: u64 = 0
+    if manager.last_polled is .Some(last) {
+        start = ids.find_index({ id => id > last }) ?? 0
+    }
+
+    // A busy mailbox may fill the batch. Give its successor first turn next time,
+    // even if the last process exited or was unloaded between polls.
+    for offset in 0..ids.len() {
+        let id = ids[(start + offset) % ids.len()]
+        let assert .Some(process) = manager.processes.remove(id)
+        let child = move process
+        if !drain_process(mut child, id, mut manager.pending_events) {
+            manager.processes.insert(id.clone(), move child)
+        }
+        if manager.pending_events.len() == MAX_PENDING_PROCESS_EVENTS {
+            manager.last_polled = .Some(id.clone())
+            break
+        }
+    }
+}
+
+// Finished consumes the mailbox. Keep the process counted until Exit fits.
+priv fn drain_process(
+    mut process: ManagedProcess,
+    id: str,
+    mut events: Vec<ProcessEvent>
+) -> bool needs { Mailboxes } {
+    while events.len() < MAX_PENDING_PROCESS_EVENTS {
+        if process.pending_exit.take() is .Some(exit) {
+            events.push(move exit)
+            return true
+        }
+        let event = PluginPrograms.next(process.program) catch {
+            error => {
+                PluginPrograms.release(process.program)
+                events.push(process_error(process, id, "failed to query process status: ${program_error(error)}"))
+                process.pending_exit = .Some(process_exit(process, id, .None))
+                continue
+            }
+        }
+        let .Some(next) = event else { break }
+        if next is .Finished(report) {
+            if process_finished_error(process, report) is .Some(message) {
+                events.push(process_error(process, id, move message))
+            }
+            let code: Option<i32> = if report.status is .Some(.Code(n)) { .Some(n.to_i32()) } else { .None }
+            process.pending_exit = .Some(process_exit(process, id, code))
+        } else if process_stream_event(process, id, next) is .Some(output) {
+            events.push(move output)
+        }
+    }
+    false
+}
+
+priv fn process_stream_event(
+    process: ManagedProcess,
+    id: str,
+    event: red.system.children.Event
+) -> Option<ProcessEvent> {
+    match event {
+        .Started | .Written(_) | .Finished(_) => .None,
+        .Output { stream, message } => {
+            // A partial raw capture was interrupted. Closed carries the read error.
+            if process.raw_output && message.boundary == .Partial { return .None }
+            .Some(process_output(process, id, stream, message))
+        }
+        .Closed { error, .. } => {
+            let .Some(reason) = error else { return .None }
+            let detail = match reason {
+                .Io(code) => red.assets.read_error_message(.Other(code)),
+                .Header(text) => text.clone(),
+                .UnexpectedEof => "unexpected end of file",
+                .CutOff => "output cut off"
+            }
+            .Some(process_error(process, id, "failed to read process output: $detail"))
+        }
+        .InputFailed(error) => {
+            // Rejection and early exit leave stderr and status to explain the failure.
+            // Failed launches also fail queued writes, but get one error at Finished.
+            if error is .Cancelled | .Spawn(_) || error == .Io(std.os.EPIPE) { return .None }
+            .Some(process_error(process, id, "failed to write process stdin: ${program_error(error)}"))
+        }
+    }
+}
+
+priv fn process_output(
+    process: ManagedProcess,
+    id: str,
+    stream: red.system.children.Stream,
+    message: red.system.children.Message
+) -> ProcessEvent {
+    if message.boundary == .Limit {
+        let detail = if process.raw_output {
+            "raw process output exceeds $MAX_PROCESS_RAW_OUTPUT_BYTES bytes"
+        } else {
+            "process output line exceeds $MAX_PROCESS_LINE_BYTES bytes"
+        }
+        return process_error(process, id, move detail)
+    }
+    let end = message.bytes.len()
+    if !process.raw_output {
+        while end > 0 && message.bytes[end - 1] is '\n' | '\r' { end -= 1 }
+    }
+    let line = std.text.from_utf8_lossy(message.bytes[..end])
+    let plugin_name = process.plugin_name.clone()
+    let process_id = id.clone()
+    match stream {
+        .Stdout => .Stdout { plugin_name, process_id, line },
+        .Stderr => .Stderr { plugin_name, process_id, line }
+    }
+}
+
+priv fn process_exit(process: ManagedProcess, id: str, code: Option<i32>) -> ProcessEvent {
+    .Exit { plugin_name: process.plugin_name.clone(), process_id: id.clone(), code }
+}
+
+priv fn process_error(process: ManagedProcess, id: str, move message: str) -> ProcessEvent {
+    .Error { plugin_name: process.plugin_name.clone(), process_id: id.clone(), message: move message }
+}
+
+priv fn process_finished_error(
+    process: ManagedProcess,
+    report: red.system.children.Completion
+) -> Option<str> {
+    let .Some(error) = report.error else { return .None }
+    if error is .Cancelled { return .None }
+    if report.cleanup is .NeverStarted || error is .Spawn(_) {
+        return .Some(process_spawn_error(process.plugin_name, process.command, error).message)
+    }
+    .Some("failed to query process status: ${program_error(error)}")
+}
+
+priv fn process_spawn_error(plugin_name: str, command: str, error: red.system.children.Error) -> Error {
+    Error { message: "plugin `$plugin_name` failed to spawn `$command`: ${program_error(error)}" }
+}
+
+priv fn program_error(error: red.system.children.Error) -> str {
+    match error {
+        .Io(code) | .Spawn(code) => red.assets.read_error_message(.Other(code)),
+        .Poll(kind) => red.assets.read_error_message(kind),
+        .Invalid => red.assets.read_error_message(.Invalid),
+        .TimedOut => red.assets.read_error_message(.TimedOut),
+        .Cancelled => "process cancelled",
+        .Rejected => "process rejected",
+        .Full => "process queue full",
+        .Gone => "process unavailable"
+    }
+}
