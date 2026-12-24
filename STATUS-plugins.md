@@ -2,6 +2,8 @@
 
 On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, in the night.
 
+**Ready to merge: 8f8cbd5** (with `main` at edceea2c in it). The full check ran on a9ff8699, on macOS and Linux. The commits after it change only the recordings' reader (from `main`) and the plugins' Git tests, and I ran those tests again on 8f8cbd5. What fails, all of it known: the four plugin tests that wait for `red plugin test`, `edits` (question 1), one session with language servers (the second session's question), and the new Markdown and picture sessions of phase 8.
+
 **Merged into `main`:** 4c886d6. Nothing in `red/plugin` stops at `todo.port` any more. Four tests there fail on purpose until the editor without a screen is ported (`red plugin test` and `try`).
 
 **Now:** plugins run in the port's editor, so far only when recordings are played. The program itself doesn't load any yet. Done are events, commands, and the requests for text, cursor, windows, messages, storage, settings and what's drawn over the text. Of 124 recorded sessions of the whole Rust editor (`tools/recorder/record-editor-plugins`), 88 match in every step. 35 match until the completion list opens, which comes in phase 6, and one waits for question 1. Next: loading plugins at the start, then panels, then `red plugin test` and `try`. 59 more sessions with panels, workspaces and pickers are recorded and wait for their code.
@@ -24,6 +26,8 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - Not yet: pickers of plugins (they wait for `actions/pickers.blood`), `directory/`, `workspace_search.blood`, calls to language servers
 
 ## For the morning
+
+- **363 of Git's file monitors run on this Mac and use 1.9 GB of memory.** Your Git settings switch them on for every repository, and each one keeps running until its folder is deleted. Most belong to repositories and worktrees in `~/code`, a few to temporary folders of Claude sessions. I didn't stop any. `git fsmonitor--daemon stop` in a repository ends its monitor.
 
 - **red 0.17.0 can crash:** dock the conversation with an agent at the bottom, focus its messages, hide it and show it again. Confirmed in the installed version with a small plugin, at the top of `BUGS.md`. Until it's fixed, keep that pane on the side.
 - **red 0.17.0 can throw away an unsaved file:** open a commit message in the Git plugin, close it with `:bd!`, change another file, then run "Cancel Git message". At the top of `BUGS.md`. Rust red closes the unsaved file when a plugin asks for its number, that's confirmed. I haven't tried the whole way through the Git plugin.
