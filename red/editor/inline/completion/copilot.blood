@@ -1,0 +1,419 @@
+// The :Copilot command, requests to Copilot, and what it answers. From src/editor/inline_completion.rs.
+namespace red.editor
+
+/// One round doesn't handle more, so that Copilot can't hold up the keys.
+priv const COPILOT_EVENTS_PER_ROUND: u64 = 32
+
+/// Questions that can wait for a dialog to close.
+priv const MAX_COPILOT_PROMPTS: u64 = 32
+
+priv const COPILOT_SWITCHED_OFF: str = "Copilot is disabled by disable_ai = true"
+
+priv fn execute_copilot_action(
+    mut editor: Editor,
+    action: red.config.Completion,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } {
+    // Only an accepted suggestion changes the text.
+    if !(action is .AcceptInlineCompletion) { step.add_to_history = false }
+    if !(action is .CopilotDismissSignIn) { step.damage = .Everything }
+    match action {
+        .Copilot(command) => handle_copilot_command(mut editor, command, services),
+        .CopilotEnableAndSignIn => enable_and_sign_in_copilot(mut editor, services),
+        .RequestInlineCompletion => request_inline_completion(mut editor, false, services),
+        .AcceptInlineCompletion => accept_inline_completion(mut editor, services),
+        .DismissInlineCompletion => dismiss_inline_completion(mut editor),
+        .CopilotFinishSignIn(command) => copilot_control(mut editor, .FinishSignIn(command.clone()), services),
+        .CopilotCopySignInCode(code) => copy_copilot_sign_in_code(mut editor, code, services),
+        .CopilotRetrySignIn => {
+            editor.copilot.failed = false
+            copilot_control(mut editor, .SignIn, services)
+        },
+        .CopilotDismissSignIn => editor.copilot.signing_in = false,
+        .CopilotRespond { id, result } =>
+            copilot_control(mut editor, .Respond { id: id.clone(), result: result.clone() }, services),
+        _ => { assert false },
+    }
+}
+
+priv fn copilot_message(mut editor: Editor, move message: str, services: Services) {
+    set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+}
+
+priv fn handle_copilot_command(mut editor: Editor, text: str, services: Services) needs { ActionServices } {
+    let .Some(command) = red.lsp.copilot.CopilotCommand.parse(text) else {
+        return copilot_message(mut editor, red.lsp.copilot.CopilotCommand.usage(), services)
+    }
+    match command {
+        .Enable => {
+            if editor.settings.config.disable_ai {
+                return copilot_message(mut editor, COPILOT_SWITCHED_OFF.clone(), services)
+            }
+            let problem = set_copilot_enabled(mut editor, true, services)
+            editor.copilot.failed = false
+            let _ = ensure_copilot(mut editor, services)
+            copilot_message(mut editor, "Copilot enabled; eligible source files may be sent to GitHub", services)
+            report_copilot_save_error(mut editor, true, problem, services)
+        },
+        .Disable => {
+            let problem = set_copilot_enabled(mut editor, false, services)
+            dismiss_inline_completion(mut editor)
+            close_copilot_sign_in(mut editor)
+            stop_copilot(mut editor.copilot)
+            editor.copilot.prompts.clear()
+            editor.copilot.status = "Disabled"
+            copilot_message(mut editor, "Copilot disabled", services)
+            report_copilot_save_error(mut editor, false, problem, services)
+        },
+        .SignIn => {
+            editor.copilot.failed = false
+            if copilot_enabled(editor) { enable_and_sign_in_copilot(mut editor, services) }
+                else { confirm_copilot_sign_in(mut editor, services) }
+        },
+        .Restart => {
+            editor.copilot.failed = false
+            stop_copilot(mut editor.copilot)
+            let _ = ensure_copilot(mut editor, services)
+        },
+        .SignOut => {
+            dismiss_inline_completion(mut editor)
+            close_copilot_sign_in(mut editor)
+            copilot_control(mut editor, .SignOut, services)
+        },
+        .Status => {
+            let status: view str = if !copilot_enabled(editor) { "Disabled" }
+                else if editor.copilot.status.is_empty() { "Not started" }
+                else { editor.copilot.status }
+            copilot_message(mut editor, "Copilot: $status", services)
+        },
+        // The command line makes this one an action of its own.
+        .Complete => copilot_message(mut editor, red.lsp.copilot.CopilotCommand.usage(), services),
+    }
+}
+
+priv fn stop_copilot(mut copilot: Copilot) {
+    if copilot.bridge.take() is .Some(bridge) { copilot.retired.push(move bridge) }
+}
+
+/// False if there's nobody to talk to. The user hears why, unless they have already.
+priv fn ensure_copilot(mut editor: Editor, services: Services) -> bool needs { std.sys.Fs } {
+    if editor.settings.config.disable_ai {
+        copilot_message(mut editor, COPILOT_SWITCHED_OFF.clone(), services)
+        return false
+    }
+    if !copilot_enabled(editor) {
+        let message = "Copilot is disabled; use :Copilot enable to allow source-code transmission"
+        copilot_message(mut editor, move message, services)
+        return false
+    }
+    if editor.copilot.failed { return false }
+    if editor.copilot.bridge.is_none() {
+        let config = red.language.copilot_config(editor.settings.config.copilot)
+        editor.copilot.bridge = .Some(red.lsp.copilot.Bridge.new(
+            move config, red.system.utils.get_workspace_path(), red.system.utils.get_workspace_uri(),
+            editor.copilot.process_id, RED_VERSION
+        ))
+        editor.copilot.status = "Starting"
+    }
+    true
+}
+
+priv fn copilot_control(
+    mut editor: Editor,
+    move control: red.lsp.copilot.Control,
+    services: Services
+) needs { std.sys.Fs } {
+    if !ensure_copilot(mut editor, services) { return }
+    let .Some(bridge) = editor.copilot.bridge.take() else { return }
+    let sent = try bridge.control(move control)
+    editor.copilot.bridge = .Some(move bridge)
+    if sent is .Err(error) { copilot_message(mut editor, error.message.clone(), services) }
+}
+
+/// Returns why the configuration wasn't written. The setting still holds for this session.
+priv fn set_copilot_enabled(mut editor: Editor, enabled: bool, services: Services) -> Option<str> {
+    mark_copilot_setup_hint_seen(mut editor)
+    editor.copilot.enabled_override = .Some(enabled)
+    if !editor.prompt.preferences.store.is_persistent() { return .Some("no persistent user configuration") }
+    persist_dialog_setting(services, editor.settings.config_path, .Copilot(enabled)) catch {
+        error => return .Some(error.message.clone())
+    }
+    editor.settings.config.copilot.enabled = enabled
+    .None
+}
+
+priv fn report_copilot_save_error(mut editor: Editor, enabled: bool, problem: Option<str>, services: Services) {
+    let .Some(error) = problem else {
+        return resolve_issue(mut editor.notifications, .Editor, "copilot-preferences")
+    }
+    let (state, command) = if enabled { ("enabled", "enable") } else { ("disabled", "disable") }
+    let message = "Copilot $state for this session only; couldn't save configuration: $error. Repair configuration permissions, then repeat :Copilot $command."
+    report_issue(mut editor.notifications, "copilot-preferences", message, services.now)
+}
+
+priv fn mark_copilot_setup_hint_seen(mut editor: Editor) {
+    editor.copilot.setup_hint_checked = true
+    editor.prompt.preferences.store.mark_copilot_setup_hint_seen()
+}
+
+/// Asks for text at the cursor, by hand or because typing has paused.
+priv fn request_inline_completion(
+    mut editor: Editor,
+    automatic: bool,
+    services: Services
+) needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } {
+    if !inline_editor_focused(editor) { return }
+    if !automatic {
+        dismiss_inline_completion(mut editor)
+        let _ = drop_completion_menu(mut editor)
+        forget_coordinated_completion(mut editor.copilot)
+    }
+    let .Some(snapshot) = inline_snapshot(mut editor) else { return }
+    if !copilot_file_allowed(mut editor) {
+        if !automatic { copilot_message(mut editor, "Copilot: file excluded, outside workspace, or too large", services) }
+        return
+    }
+    let language = current_language_id(editor.documents, editor.settings, mut editor.syntax) ?? "plaintext"
+    let style = indentation(editor.documents, editor.settings, mut editor.syntax)
+    let (tab_size, insert_spaces) = (style.shift_width, style.expand_tab)
+    if !ensure_copilot(mut editor, services) { return }
+    let buffer = current_buffer(editor.documents)
+    let request = red.lsp.copilot.CompletionRequest {
+        snapshot: snapshot.clone(), language_id: move language, contents: buffer.contents(),
+        position: red.lsp.position_to_lsp(buffer, snapshot.cursor), tab_size, insert_spaces, automatic
+    }
+    editor.copilot.requested = .Some(move snapshot)
+    let assert .Some(bridge) = editor.copilot.bridge.take()
+    bridge.request(move request)
+    editor.copilot.bridge = .Some(move bridge)
+}
+
+priv fn accept_inline_completion(mut editor: Editor, services: Services) needs { ActionServices } {
+    if visible_inline_suggestion(editor).is_none() { return }
+    let .Some(suggestion) = editor.copilot.suggestion.take() else { return }
+    // A list without a match must not survive the new text.
+    if editor.dialogs.current_dialog.is_some() {
+        editor.dialogs.current_dialog = .None
+        editor.completion.snapshot = .None
+    }
+    forget_coordinated_completion(mut editor.copilot)
+    let id = suggestion.snapshot.buffer_id
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        let index = active_index(target.documents)
+        let resume = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+        begin_transaction(mut target.documents.buffers[index], target.screen, "accept Copilot completion")
+        let start = suggestion.snapshot.cursor
+        let text: view str = suggestion.insertion
+        let _ = replace_range(
+            mut target.documents.buffers[index], mut target.marks, mut target.screen,
+            red.text.undo.TextRange.insertion(start), text
+        )
+        move_insert_cursor(mut target, offset_text_position(start, text, text.char_count()))
+        commit_insert(mut target.documents, target.screen, true)
+        resume_insert_transaction(mut target.documents.buffers[index], target.screen, target.input.mode, resume)
+    }
+    copilot_control(mut editor, .Accepted(suggestion.item.clone()), services)
+}
+
+/// Before the ordinary suggestions, whose list a request can replace.
+priv fn service_inline_completion(mut editor: Editor, services: Services) needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } {
+    let now = services.now.monotonic
+    let changed = false
+    if !editor.settings.config.completion.enabled { changed = drop_completion_menu(mut editor) }
+    if refresh_coordinated_completion(mut editor, now) { changed = true }
+    if offer_copilot(mut editor, services) { changed = true }
+    if !copilot_enabled(editor) && editor.copilot.bridge.is_some() {
+        dismiss_inline_completion(mut editor)
+        stop_copilot(mut editor.copilot)
+        editor.copilot.prompts.clear()
+        changed = true
+    }
+    if inline_answer_is_old(editor) {
+        dismiss_inline_completion(mut editor)
+        changed = true
+    }
+    if changed { note_change(mut editor.changes, .Everything) }
+
+    let .Some(scheduled) = editor.copilot.scheduled else { return }
+    if !inline_snapshot_is_current(editor, scheduled.snapshot) { editor.copilot.scheduled = .None }
+    else if now >= scheduled.deadline && !inline_completion_obscured(editor) {
+        editor.copilot.scheduled = .None
+        request_inline_completion(mut editor, true, services)
+    }
+}
+
+priv fn inline_answer_is_old(editor: Editor) -> bool {
+    if editor.copilot.requested is .Some(asked) && !inline_snapshot_is_current(editor, asked) { return true }
+    editor.copilot.suggestion is .Some(suggestion) && !inline_snapshot_is_current(editor, suggestion.snapshot)
+}
+
+/// Once per user: Copilot is installed, but red doesn't use it. True if the message is new.
+priv fn offer_copilot(mut editor: Editor, services: Services) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if editor.copilot.setup_hint_checked || editor.settings.config.disable_ai || editor.settings.config.copilot.enabled
+        || !editor.prompt.preferences.store.is_persistent()
+        || editor.prompt.preferences.store.copilot_setup_hint_seen()
+        || editor.dialogs.current_dialog.is_some() || editor.notifications.last_error.is_some() { return false }
+    if !copilot_file_allowed(mut editor) || !copilot_is_installed(editor) { return false }
+    mark_copilot_setup_hint_seen(mut editor)
+    let message = "GitHub Copilot is available. Run :Copilot signin to enable inline suggestions."
+    copilot_message(mut editor, move message, services)
+    true
+}
+
+priv fn copilot_is_installed(editor: Editor) -> bool needs { std.sys.Env, std.sys.Fs } {
+    red.system.utils.find_executable(editor.settings.config.copilot.command).is_some()
+}
+
+/// Talks to Copilot. In the same round as the language servers, whose budget it shares.
+priv fn serve_copilot(
+    mut editor: Editor,
+    mut turn: red.lsp.Turn,
+    services: Services
+) needs { ActionServices, red.lsp.ServerPrograms } {
+    end_copilot_programs(mut editor.copilot)
+    let busy = false
+    for _ in 0..COPILOT_EVENTS_PER_ROUND {
+        let .Some(event) = poll_copilot(mut editor.copilot, mut turn) else { break }
+        handle_copilot_event(mut editor, move event, services)
+        busy = true
+    }
+    if finish_copilot_round(mut editor, services) { busy = true }
+    // Red's own answers go out in the next round.
+    if busy { turn.again = true }
+}
+
+priv fn end_copilot_programs(mut copilot: Copilot) needs { red.lsp.ServerPrograms } {
+    for old in move std.mem.take(mut copilot.retired) { (move old).stop() }
+}
+
+priv fn poll_copilot(
+    mut copilot: Copilot,
+    mut turn: red.lsp.Turn
+) -> Option<red.lsp.copilot.Event> needs { red.lsp.ServerPrograms, std.sys.Clock } {
+    let bridge = copilot.bridge.take()?
+    let event = bridge.poll(mut turn)
+    copilot.bridge = .Some(move bridge)
+    move event
+}
+
+/// Shows a question that waits, and says that the user sees a suggestion. True if Copilot gets something to do.
+priv fn finish_copilot_round(mut editor: Editor, services: Services) -> bool needs { ActionServices } {
+    let busy = false
+    if editor.dialogs.current_dialog.is_none() && editor.copilot.prompts.pop_front() is .Some(prompt) {
+        ask_for_copilot(mut editor, move prompt, services)
+        busy = true
+    }
+    if tell_copilot_what_is_shown(mut editor, services) { busy = true }
+    busy
+}
+
+priv fn tell_copilot_what_is_shown(mut editor: Editor, services: Services) -> bool needs { std.sys.Fs } {
+    if visible_inline_suggestion(editor).is_none() { return false }
+    let .Some(suggestion) = editor.copilot.suggestion.take() else { return false }
+    let first = !suggestion.shown
+    let item = suggestion.item.clone()
+    suggestion.shown = true
+    editor.copilot.suggestion = .Some(move suggestion)
+    if first { copilot_control(mut editor, .Shown(move item), services) }
+    first
+}
+
+priv fn handle_copilot_event(
+    mut editor: Editor,
+    move event: red.lsp.copilot.Event,
+    services: Services
+) needs { ActionServices } {
+    match move event {
+        .Status(status) => {
+            editor.copilot.status = move status
+            return
+        },
+        .SignInFinished { error } => copilot_sign_in_finished(mut editor, error, services),
+        .Stopped(reason) => {
+            editor.copilot.status = reason.clone()
+            editor.copilot.failed = true
+            stop_copilot(mut editor.copilot)
+            dismiss_inline_completion(mut editor)
+            fail_copilot_sign_in(mut editor, reason, services)
+            copilot_message(mut editor, move reason, services)
+        },
+        .Completion { snapshot, items } => return install_suggestion(mut editor, snapshot, items),
+        .SignIn { user_code, command } if editor.copilot.signing_in =>
+            show_copilot_sign_in(mut editor, move user_code, move command, services),
+        prompt => return keep_copilot_prompt(mut editor, move prompt, services),
+    }
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn keep_copilot_prompt(mut editor: Editor, move prompt: red.lsp.copilot.Event, services: Services) needs { std.sys.Fs } {
+    if editor.copilot.prompts.len() < MAX_COPILOT_PROMPTS {
+        editor.copilot.prompts.push_back(move prompt)
+    } else if prompt is .Message { id, .. } {
+        copilot_control(mut editor, .Respond { id: id.clone(), result: .Null }, services)
+    }
+}
+
+/// The first item that fits the text, and the selected item of the list if there is one.
+priv fn install_suggestion(
+    mut editor: Editor,
+    snapshot: red.lsp.copilot.Snapshot,
+    items: [red.lsp.copilot.CompletionItem]
+) {
+    if !(editor.copilot.requested is .Some(asked) && asked == snapshot) || !inline_snapshot_is_current(editor, snapshot) { return }
+    editor.copilot.requested = .None
+    let buffer = current_buffer(editor.documents)
+    let contents = buffer.contents()
+    let position = red.lsp.position_to_lsp(buffer, snapshot.cursor)
+    for item in items {
+        if snapshot.selected_completion_info is .Some(selected) && !continues_selection(item, selected) { continue }
+        let .Some(insertion) = insertion_for_edit(contents, position, item, false) else { continue }
+        editor.copilot.suggestion = .Some(Suggestion { snapshot: snapshot.clone(), insertion: move insertion, item: item.clone() })
+        return redraw_suggestion(mut editor)
+    }
+}
+
+priv fn continues_selection(
+    item: red.lsp.copilot.CompletionItem,
+    selected: red.lsp.copilot.SelectedCompletionInfo
+) -> bool {
+    item.range is .Some(range) && range == selected.range && item.insert_text.starts_with(selected.text)
+        && item.insert_text.len() > selected.text.len()
+}
+
+/// Which keys belong to the suggestion. All others close it and keep their meaning.
+priv fn handle_inline_completion_event(mut editor: Editor, event: tty.Event) -> Option<red.config.KeyAction> {
+    let wanted = inline_completion_key(editor, event)
+    if wanted is .Some(.RequestInlineCompletion) && inline_editor_focused(editor) && copilot_enabled(editor)
+        && dialog_accepts_passthrough(editor.dialogs) {
+        return .Some(.Single(.Completion(.RequestInlineCompletion)))
+    }
+    // The list comes first if it has something to show, and only then hides the suggestion.
+    if wanted is .Some(.RequestCompletion) || visible_inline_suggestion(editor).is_none() { return .None }
+    if wanted is .Some(.AcceptInlineCompletion) { return .Some(.Single(.Completion(.AcceptInlineCompletion))) }
+    if wanted is .Some(.DismissInlineCompletion) { return .Some(.Single(.Completion(.DismissInlineCompletion))) }
+    if visible_completion_menu(editor.dialogs) { return .None }
+
+    if event is .Key(key) {
+        let bound = suggestion_key(editor, event)
+        if key.code is .Tab && key.modifiers.is_empty() && bound is .Some(.Single(.Edits(.InsertTab))) {
+            return .Some(.Single(.Completion(.AcceptInlineCompletion)))
+        }
+        if key.code is .Esc && bound is .Some(.Single(.App(.EnterMode(.Normal)))) {
+            return .Some(.Multiple([.Completion(.DismissInlineCompletion), .App(.EnterMode(.Normal))]))
+        }
+    }
+    if event is .Key(_) | .Paste(_) || (event is .Mouse(mouse) && mouse.kind is .Down(_)) {
+        dismiss_inline_completion(mut editor)
+    }
+    .None
+}
+
+priv fn suggestion_key(editor: Editor, event: tty.Event) -> Option<view red.config.KeyAction> from { editor } {
+    let name = key_string_for_event(event)?
+    editor.settings.config.keys.insert.get_view(name)
+}
+
+priv fn inline_completion_key(editor: Editor, event: tty.Event) -> Option<red.config.Completion> {
+    if suggestion_key(editor, event) is .Some(.Single(.Completion(action))) { .Some(action.clone()) } else { .None }
+}

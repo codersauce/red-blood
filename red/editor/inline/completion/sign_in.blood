@@ -1,0 +1,174 @@
+// Signing in to Copilot, and the questions that its server asks. From src/editor/inline_completion.rs.
+namespace red.editor
+
+priv const MAX_COPILOT_CHOICE_CHARS: u64 = 120
+priv const COPILOT_PICKER_WIDTH: u64 = 80
+priv const COPILOT_PICKER_ROWS: u64 = 12
+
+/// Asks first, because source code leaves this computer.
+priv fn confirm_copilot_sign_in(mut editor: Editor, services: Services) needs { ActionServices } {
+    if editor.settings.config.disable_ai {
+        return copilot_message(mut editor, COPILOT_SWITCHED_OFF.clone(), services)
+    }
+    if !copilot_is_installed(editor) {
+        let command = editor.settings.config.copilot.command
+        return copilot_message(mut editor, "Copilot language server not found: $command", services)
+    }
+    mark_copilot_setup_hint_seen(mut editor)
+    release_current_dialog_callbacks(mut editor, services)
+    editor.dialogs.current_dialog = .Some(.Confirmation(red.ui.Confirmation.new_actions(
+        copilot_surface(editor), "Enable GitHub Copilot?",
+        "Eligible source files may be sent to GitHub for inline suggestions. Red will remember that Copilot is enabled.",
+        ("Enable and sign in", .Completion(.CopilotEnableAndSignIn)), ("Cancel", .App(.CloseDialog))
+    )))
+}
+
+priv fn copilot_surface(editor: Editor) -> red.ui.SurfaceView {
+    red.ui.SurfaceView { width: editor.vwidth(), height: editor.vheight() }
+}
+
+priv fn enable_and_sign_in_copilot(mut editor: Editor, services: Services) needs { std.sys.Fs } {
+    if editor.settings.config.disable_ai {
+        return copilot_message(mut editor, COPILOT_SWITCHED_OFF.clone(), services)
+    }
+    let problem = set_copilot_enabled(mut editor, true, services)
+    editor.copilot.failed = false
+    if ensure_copilot(mut editor, services) {
+        copilot_message(mut editor, "Contacting GitHub Copilot...", services)
+        copilot_control(mut editor, .SignIn, services)
+    }
+    report_copilot_save_error(mut editor, true, problem, services)
+}
+
+priv fn show_copilot_sign_in(
+    mut editor: Editor,
+    move user_code: str,
+    move command: std.json.Value,
+    services: Services
+) needs { ActionServices } {
+    let copied = write_copilot_sign_in_code(mut editor, user_code, services)
+    release_current_dialog_callbacks(mut editor, services)
+    editor.dialogs.current_dialog = .Some(.CopilotSignIn(red.ui.CopilotSignInDialog.new(
+        copilot_surface(editor), move user_code, move command, copied
+    )))
+    editor.copilot.signing_in = true
+}
+
+/// False unless the code is certainly in the user's clipboard. A terminal doesn't say whether it took the text.
+priv fn write_copilot_sign_in_code(
+    mut editor: Editor,
+    code: str,
+    services: Services
+) -> bool needs { Clipboard, std.sys.Fs } {
+    if !editor.settings.config.clipboard.enabled || !Clipboard.is_available() { return false }
+    let outcome = Clipboard.copy_text(code, mut editor.screen.output.stdout) catch {
+        error => {
+            log_session_error(editor.settings, services.now, "copilot", "failed to copy the device code: ${error.message}")
+            return false
+        }
+    }
+    outcome is .Written
+}
+
+priv fn copy_copilot_sign_in_code(mut editor: Editor, code: str, services: Services) needs { Clipboard, std.sys.Fs } {
+    let copied = write_copilot_sign_in_code(mut editor, code, services)
+    change_copilot_sign_in(mut editor) { mut dialog => dialog.set_copied(code, copied) }
+    let message = if copied { "Copilot device code copied to clipboard" }
+        else { "Unable to copy Copilot device code; it remains visible in the dialog" }
+    copilot_message(mut editor, move message, services)
+}
+
+priv fn copilot_sign_in_finished(mut editor: Editor, error: Option<str>, services: Services) {
+    if error is .Some(reason) {
+        fail_copilot_sign_in(mut editor, reason, services)
+        editor.copilot.status = "Sign-in failed: $reason"
+        return copilot_message(mut editor, "Copilot sign-in failed: $reason", services)
+    }
+    editor.copilot.status = "Signed in"
+    close_copilot_sign_in(mut editor)
+    copilot_message(mut editor, "Copilot signed in", services)
+}
+
+priv fn fail_copilot_sign_in(mut editor: Editor, reason: str, services: Services) {
+    change_copilot_sign_in(mut editor) { mut dialog =>
+        dialog.set_phase(.Failed(reason.clone()), services.now.monotonic)
+    }
+}
+
+/// Also right if another dialog covers it, or if the user has closed it.
+priv fn change_copilot_sign_in(mut editor: Editor, change: (mut red.ui.CopilotSignInDialog) -> ()) {
+    if !editor.copilot.signing_in { return }
+    if editor.notifications.message_browser is .Some(browser) && browser.return_dialog is .Some(.CopilotSignIn(_)) {
+        let assert .Some(below) = editor.notifications.message_browser.take()
+        change_sign_in_dialog(mut below.return_dialog, change)
+        editor.notifications.message_browser = .Some(move below)
+    }
+    change_sign_in_dialog(mut editor.dialogs.current_dialog, change)
+}
+
+priv fn change_sign_in_dialog(mut slot: Option<red.ui.Dialog>, change: (mut red.ui.CopilotSignInDialog) -> ()) {
+    if !(slot is .Some(.CopilotSignIn(_))) { return }
+    let assert .Some(.CopilotSignIn(dialog)) = slot.take()
+    change(mut dialog)
+    slot = .Some(.CopilotSignIn(move dialog))
+}
+
+priv fn close_copilot_sign_in(mut editor: Editor) {
+    if std.mem.replace(mut editor.copilot.signing_in, false) { editor.dialogs.current_dialog = .None }
+}
+
+/// Shows a question that had to wait.
+priv fn ask_for_copilot(
+    mut editor: Editor,
+    move prompt: red.lsp.copilot.Event,
+    services: Services
+) needs { ActionServices } {
+    match move prompt {
+        .SignIn { user_code, command } => show_copilot_sign_in(mut editor, move user_code, move command, services),
+        .Message { id, message, actions } => open_copilot_question(mut editor, id, move message, actions, services),
+        _ => { assert false },
+    }
+    note_change(mut editor.changes, .Everything)
+}
+
+/// The server waits for an answer, so closing the picker is one too.
+priv fn open_copilot_question(
+    mut editor: Editor,
+    id: std.json.Value,
+    move message: str,
+    choices: [std.json.Value],
+    services: Services
+) needs { ActionServices } {
+    let labels: Vec<str> = []
+    let actions: std.BTreeMap<str, red.config.Action> = std.BTreeMap.new()
+    for index in 0..choices.len() {
+        let label = "${index + 1}. ${copilot_choice_title(choices[index])}"
+        labels.push(label.clone())
+        actions.insert(move label, .Completion(.CopilotRespond { id: id.clone(), result: choices[index].clone() }))
+    }
+    let nothing = red.config.Action.Completion(.CopilotRespond { id: id.clone(), result: .Null })
+    labels.push("Dismiss")
+    actions.insert("Dismiss", nothing.clone())
+
+    release_current_dialog_callbacks(mut editor, services)
+    let selection = picker_selection(mut editor.dialogs, move actions, "this choice is no longer available")
+    selection.dismissed = .Some(move nothing)
+    let picker = red.ui.Picker.builder().title("GitHub Copilot").items(move labels).status(move message)
+        .content_sized(COPILOT_PICKER_WIDTH, COPILOT_PICKER_ROWS)
+        .select_action(.Editor(selection.route)).build(editor_picker_view(editor, services))
+    editor.dialogs.picker = .Some(PickerContext { selection: .Some(move selection) })
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+priv fn copilot_choice_title(choice: std.json.Value) -> str {
+    let title: view str = if choice.get_view("title") is .Some(.Str(text)) { text } else { "Continue" }
+    let clean = ""
+    let count: u64 = 0
+    for character in title.chars() {
+        if red.text.unicode_utils.is_control(character) { continue }
+        if count == MAX_COPILOT_CHOICE_CHARS { break }
+        clean.push(std.text.from_scalar(character))
+        count += 1
+    }
+    clean
+}

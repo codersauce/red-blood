@@ -1,0 +1,198 @@
+// Copilot's suggestions behind the cursor: what red asked for, and what it may show. From src/editor/inline_completion.rs.
+namespace red.editor
+
+priv struct Copilot {
+    priv bridge: Option<red.lsp.copilot.Bridge> = .None
+    /// Only the service can stop their programs, which it does next.
+    priv retired: Vec<red.lsp.copilot.Bridge> = []
+    priv process_id: u64 = 0
+    /// What the user said in this session, even if the configuration can't be written.
+    priv enabled_override: Option<bool> = .None
+    priv generation: u64 = 0
+    priv scheduled: Option<ScheduledSuggestion> = .None
+    priv requested: Option<red.lsp.copilot.Snapshot> = .None
+    priv observed_selection: Option<ObservedCompletion> = .None
+    priv selected_completion: Option<CoordinatedCompletion> = .None
+    priv suggestion: Option<Suggestion> = .None
+    priv status: str = ""
+    priv failed: bool = false
+    /// Questions of the server that wait until no other dialog is open.
+    priv prompts: std.VecDeque<red.lsp.copilot.Event> = std.VecDeque.new<red.lsp.copilot.Event>()
+    priv signing_in: bool = false
+    priv setup_hint_checked: bool = false
+}
+
+priv struct ScheduledSuggestion {
+    priv deadline: u64
+    priv snapshot: red.lsp.copilot.Snapshot
+}
+
+priv struct Suggestion {
+    priv snapshot: red.lsp.copilot.Snapshot
+    /// The new text at the cursor.
+    priv insertion: str
+    priv item: red.lsp.copilot.CompletionItem
+    /// Copilot knows that the user has seen it.
+    priv shown: bool = false
+}
+
+/// What the layout needs to draw a suggestion. The editor refreshes it before each frame.
+priv struct Prediction {
+    priv buffer_id: red.text.buffer.BufferId
+    priv revision: u64
+    priv generation: u64
+    priv cursor: red.text.undo.TextPosition
+    priv insertion: str
+}
+
+priv fn copilot_enabled(editor: Editor) -> bool {
+    !editor.settings.config.disable_ai
+        && (editor.copilot.enabled_override ?? editor.settings.config.copilot.enabled)
+}
+
+priv fn copilot_file_allowed(mut editor: Editor) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let buffer = current_buffer(editor.documents)
+    let .Ok(.Some(uri)) = try learn_uri(mut editor.servers, buffer) else { return false }
+    let .Ok(path) = try red.lsp.normalized_file_path(uri) else { return false }
+    let config = red.language.copilot_config(editor.settings.config.copilot)
+    config.allows(red.system.utils.get_workspace_path(), std.path.OsPath.from_str(path), buffer.byte_len())
+}
+
+/// None for a buffer without a file.
+priv fn inline_snapshot(mut editor: Editor) -> Option<red.lsp.copilot.Snapshot> needs { std.sys.Env, std.sys.Fs } {
+    let buffer = current_buffer(editor.documents)
+    let uri = ((try learn_uri(mut editor.servers, buffer)).ok()?)?
+    .Some(red.lsp.copilot.Snapshot {
+        generation: editor.copilot.generation, buffer_id: buffer.id(), revision: buffer.revision(),
+        cursor: cursor_text_position(editor.documents, editor.screen), uri: move uri,
+        selected_completion_info: if editor.copilot.selected_completion is .Some(selected) {
+            .Some(selected.info.clone())
+        } else { .None }
+    })
+}
+
+/// Whether an answer for this place still fits. Copies nothing, because each frame asks.
+priv fn inline_snapshot_is_current(editor: Editor, snapshot: red.lsp.copilot.Snapshot) -> bool {
+    if !is_insert(editor.input.mode) || !copilot_enabled(editor) || !completion_selection_is_observed(editor) {
+        return false
+    }
+    let buffer = current_buffer(editor.documents)
+    if snapshot.generation != editor.copilot.generation || snapshot.buffer_id != buffer.id()
+        || snapshot.revision != buffer.revision()
+        || snapshot.cursor != cursor_text_position(editor.documents, editor.screen) { return false }
+    let .Some(uri) = known_uri(editor.servers, buffer) else { return false }
+    if uri != snapshot.uri { return false }
+    if editor.copilot.selected_completion is .Some(selected) {
+        return snapshot.selected_completion_info is .Some(info) && info == selected.info
+    }
+    snapshot.selected_completion_info.is_none()
+}
+
+priv fn inline_editor_focused(editor: Editor) -> bool {
+    is_insert(editor.input.mode) && !workspace_active(editor) && !has_focused_panel(editor)
+}
+
+/// A list without a match stays open and hides nothing. Only a list that the user can use, or another dialog, comes first.
+priv fn inline_completion_obscured(editor: Editor) -> bool {
+    if editor.dialogs.current_dialog.is_none() { return false }
+    !dialog_accepts_passthrough(editor.dialogs)
+        || (visible_completion_menu(editor.dialogs) && coordinated_completion(editor).is_none())
+}
+
+priv fn visible_inline_suggestion(editor: Editor) -> Option<view Suggestion> from { editor } {
+    let .Some(suggestion) = editor.copilot.suggestion else { return .None }
+    if !inline_editor_focused(editor) || inline_completion_obscured(editor)
+        || !inline_snapshot_is_current(editor, suggestion.snapshot) { return .None }
+    .Some(suggestion)
+}
+
+priv fn dismiss_inline_completion(mut editor: Editor) {
+    editor.copilot.generation += 1
+    editor.copilot.scheduled = .None
+    editor.copilot.requested = .None
+    if editor.copilot.suggestion.take().is_some() { redraw_suggestion(mut editor) }
+    if editor.copilot.bridge.take() is .Some(bridge) {
+        bridge.cancel()
+        editor.copilot.bridge = .Some(move bridge)
+    }
+}
+
+/// The rows below it move.
+priv fn redraw_suggestion(mut editor: Editor) {
+    editor.layout.layout_cache.clear()
+    editor.screen.force_full_redraw = true
+    note_change(mut editor.changes, .Everything)
+}
+
+/// The text has changed, so an older suggestion is wrong. The next one waits until typing pauses.
+priv fn schedule_inline_completion(mut editor: Editor, now: u64) needs { std.sys.Env, std.sys.Fs } {
+    dismiss_inline_completion(mut editor)
+    if !copilot_enabled(editor) || !inline_editor_focused(editor) { return }
+    let .Some(snapshot) = inline_snapshot(mut editor) else { return }
+    let pause = editor.settings.config.copilot.debounce_ms.saturating_mul(1_000_000)
+    editor.copilot.scheduled = .Some(ScheduledSuggestion {
+        deadline: now.saturating_add(pause), snapshot: move snapshot
+    })
+}
+
+/// Called for each change of the text on the screen.
+priv fn inline_text_changed(mut editor: Editor, now: u64) needs { std.sys.Env, std.sys.Fs } {
+    // Only the rest of a suggestion is newer than the change: the user has just accepted its first part from the list.
+    if editor.copilot.suggestion is .Some(rest) && inline_snapshot_is_current(editor, rest.snapshot) { return }
+    schedule_inline_completion(mut editor, now)
+}
+
+/// None while something covers it, because then only an event can change that.
+priv fn copilot_deadline(editor: Editor) -> Option<u64> {
+    if !editor.copilot.retired.is_empty() { return .Some(0) }
+    if editor.dialogs.current_dialog is .Some(.CopilotSignIn(dialog)) { return dialog.next_frame() }
+    let .Some(scheduled) = editor.copilot.scheduled else { return .None }
+    if inline_completion_obscured(editor) { return .None }
+    .Some(scheduled.deadline)
+}
+
+/// Before each use of the layout.
+priv fn refresh_prediction(mut editor: Editor) {
+    let next: Option<Prediction> = if visible_inline_suggestion(editor) is .Some(suggestion) {
+        let snapshot = suggestion.snapshot
+        .Some(Prediction {
+            buffer_id: snapshot.buffer_id, revision: snapshot.revision, generation: snapshot.generation,
+            cursor: snapshot.cursor, insertion: suggestion.insertion.clone()
+        })
+    } else { .None }
+    editor.layout.prediction = move next
+}
+
+/// What an item adds at the cursor. None if it changes other text too, or has control characters.
+priv fn insertion_for_edit(
+    contents: str,
+    cursor: red.lsp.Position,
+    item: red.lsp.copilot.CompletionItem,
+    allow_empty: bool
+) -> Option<str> {
+    let at = lsp_byte_offset(contents, cursor)?
+    let start = at
+    let end = at
+    if item.range is .Some(range) {
+        start = lsp_byte_offset(contents, range.start)?
+        end = lsp_byte_offset(contents, range.end)?
+    }
+    if start > at || at > end { return .None }
+    let before: view str = contents[start..at]
+    let after: view str = contents[at..end]
+    let text: view str = item.insert_text
+    if !text.starts_with(before) || !text[before.len()..].ends_with(after) { return .None }
+    let inserted: view str = text[before.len()..text.len() - after.len()]
+    if inserted.is_empty() && !allow_empty { return .None }
+    for character in inserted.chars() {
+        if red.text.unicode_utils.is_control(character) && !(character is '\n' | '\r' | '\t') { return .None }
+    }
+    let lines = inserted.to_owned().replace("\r\n", "\n")
+    if lines.contains("\r") { return .None }
+    if contents.contains("\r\n") { return .Some(lines.replace("\n", "\r\n")) }
+    .Some(move lines)
+}
+
+priv fn lsp_byte_offset(contents: str, position: red.lsp.Position) -> Option<u64> {
+    (try red.text.text_position.utf16_byte_offset(contents, position.line, position.character)).ok()
+}

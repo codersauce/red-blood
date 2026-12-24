@@ -27,12 +27,15 @@ priv struct StandIn {
     priv sent: Vec<std.json.Value> = []
     /// Red's ID of each request, in the order it sent them.
     priv requests: Vec<std.json.Value> = []
+    /// Copilot's server speaks a slightly different protocol.
+    priv copilot: bool = false
 }
 
 /// What the servers did that the editor hasn't heard of. Red finds a file's servers and writes to them in the background, but Rust does both at once.
 /// So everything gets sent after every step, and what comes back waits until the next round.
 priv struct Arrived {
     priv events: Vec<red.lsp.ServerEvent<ServerTask>> = []
+    priv copilot: Vec<red.lsp.copilot.Event> = []
 }
 
 priv bundle ServerClock = { std.sys.Clock, std.sys.Clock.TestControl }
@@ -40,13 +43,13 @@ priv bundle ServerClock = { std.sys.Clock, std.sys.Clock.TestControl }
 priv layer StandInPrograms(script: Mutex<StandIns>): red.lsp.ServerPrograms {
     fn start(
         move spec: red.system.children.Spec,
-        _protocol: red.system.json_rpc.Options
+        protocol: red.system.json_rpc.Options
     ) -> red.lsp.Program fails { red.system.children.Error } {
         if spec.argv[0].view_of().starts_with(b"/missing/") { fail .Spawn(2) }
         script.with { state =>
             let events = std.VecDeque.new<red.lsp.ProgramEvent>()
             events.push_back(.Other(.Started))
-            state.servers.push(StandIn { events: move events })
+            state.servers.push(StandIn { events: move events, copilot: protocol.ids is .Unsigned })
             red.lsp.Program.Recorded(state.servers.len() - 1)
         }
     }
@@ -110,7 +113,8 @@ priv fn replay_server_input(script: Mutex<StandIns>, input: ReplayInput) -> bool
                     if number > asked.len() { return }
                     message = with_id(message, asked[number - 1])
                 }
-                let decoded = try red.system.json_rpc.decode(red.system.json_rpc.LSP, message.encode())
+                let protocol = if state.servers[line.server].copilot { red.system.json_rpc.COPILOT } else { red.system.json_rpc.LSP }
+                let decoded = try red.system.json_rpc.decode(protocol, message.encode())
                 state.servers[line.server].events.push_back(.Message(move decoded))
             }
         },
@@ -118,6 +122,11 @@ priv fn replay_server_input(script: Mutex<StandIns>, input: ReplayInput) -> bool
             if failure.server >= state.servers.len() { return }
             if failure.reason.starts_with("error: Unknown binary 'rust-analyzer'") {
                 return end_with_message(mut state.servers[failure.server].events, failure.reason)
+            }
+            if state.servers[failure.server].copilot {
+                let code: Option<std.sys.Exit> = if failure.reason.ends_with("exit status: 7") { .Some(.Code(7)) } else { .None }
+                state.servers[failure.server].events.push_back(.Other(.Closed { stream: .Stdout, error: .None, leader: code }))
+                return
             }
             let error: red.system.json_rpc.Error = .InvalidEnvelope { detail: failure.reason.clone(), reply: .None }
             state.servers[failure.server].events.push_back(.Message(.Err(move error)))
@@ -154,12 +163,15 @@ priv fn deliver_server_events(
 ) needs { ReplayServices } fails { Error } {
     // In the order of Editor.service_background.
     service_signature_help(mut editor, services)
+    service_inline_completion(mut editor, services)
     service_scheduled_completion(mut editor, services)
     tick_dialog(mut editor, services.now.monotonic)
     exchange_with_servers(mut editor, script, mut arrived, services)?
     for event in move std.mem.take(mut arrived.events) {
         handle_server_event(mut editor, move event, services)?
     }
+    for event in move std.mem.take(mut arrived.copilot) { handle_copilot_event(mut editor, move event, services) }
+    let _ = finish_copilot_round(mut editor, services)
 }
 
 /// Looks up the servers of new files and sends all that waits. It keeps what comes back.
@@ -185,10 +197,22 @@ priv fn exchange_with_servers(
                     refused = true
                 } else { arrived.events.push(move event) }
             }
+            end_replayed_copilot(mut editor.copilot, script)
+            while poll_copilot(mut editor.copilot, mut turn) is .Some(event) { arrived.copilot.push(move event) }
             if lookups.is_empty() && !turn.again && !refused { return }
         }
         fail Error { message: "the servers and red never stop talking" }
     }
+}
+
+/// Rust red kills the program when it drops the connection.
+priv fn end_replayed_copilot(mut copilot: Copilot, script: Mutex<StandIns>) needs { red.lsp.ServerPrograms } {
+    for index in 0..copilot.retired.len() {
+        if copilot.retired[index].program() is .Some(.Recorded(server)) {
+            script.with { state => state.servers[server].sent.push(.Str("killed")) }
+        }
+    }
+    end_copilot_programs(mut copilot)
 }
 
 /// Rust red looks for the servers within the request, so its step already shows that there are none.
@@ -204,7 +228,7 @@ priv fn sent_to_servers(script: Mutex<StandIns>) -> Vec<str> {
             let sent = std.mem.take(mut state.servers[index].sent)
             sort_diagnostic_requests(mut sent)
             for message in sent {
-                all.push("[$index,${sorted_json(numbered(mut state.servers[index].requests, message))}]")
+                all.push("[$index,${sorted_json(numbered(mut state.servers[index], message))}]")
             }
         }
     }
@@ -232,17 +256,19 @@ priv fn sent_params(message: std.json.Value) -> str {
     if message.get_view("params") is .Some(params) { params.encode() } else { "" }
 }
 
-priv fn numbered(mut requests: Vec<std.json.Value>, message: std.json.Value) -> std.json.Value {
+priv fn numbered(mut server: StandIn, message: std.json.Value) -> std.json.Value {
     let method = sent_method(message)
     let result = message.clone()
     if method != "" && message.get_view("id") is .Some(id) {
-        requests.push(id.to_owned())
-        result = with_id(result, std.json.Value.from_u64(requests.len()))
+        server.requests.push(id.to_owned())
+        result = with_id(result, std.json.Value.from_u64(server.requests.len()))
     }
-    if method == "initialize" { result = with_member(result, "params", .Str("see first_messages.jsonl")) }
+    if method == "initialize" && server.copilot && message.get_view("params") is .Some(params) {
+        result = with_member(result, "params", with_member(params, "processId", .Str("red")))
+    } else if method == "initialize" { result = with_member(result, "params", .Str("see first_messages.jsonl")) }
     if method == "$$/cancelRequest" && message.get_view("params") is .Some(params)
         && params.get_view("id") is .Some(id) {
-        let place = requests.find_index { known => known == id }
+        let place = server.requests.find_index { known => known == id }
         let number: std.json.Value = if place is .Some(at) { std.json.Value.from_u64(at + 1) } else { .Null }
         result = with_member(result, "params", with_id(params, number))
     }
