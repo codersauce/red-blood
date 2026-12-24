@@ -1,0 +1,269 @@
+// Editor-side cases from src/plugin/runtime.rs and crates/red-workspace-search/tests/freshness.rs.
+// The plugin host will supply owner lookup and dispatch the resulting actions in phase 7.
+namespace red.editor
+
+priv bundle WorkspaceTestHost = {
+    std.sys.SystemFs, std.sys.Env.Empty, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks
+}
+
+// Bound worker rendezvous independently of the test runner's deadline.
+priv const WORKSPACE_TEST_TIMEOUT: u64 = 5_000_000_000
+
+priv struct WorkspaceFixture {
+    priv dir: std.r#test.TempDir
+    priv search: WorkspaceSearchService
+    priv poller: std.sys.Poller
+    priv wake: std.sys.Waker
+}
+
+priv fn workspace_fixture() -> WorkspaceFixture
+    needs { std.sys.Fs, std.sys.Env, std.sys.Poll } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/editor")?, "workspace")?
+    errdefer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.write_text(dir.join("notes.txt")?, "one\ntwo\n😀 needle\n")?
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    let wake = poller.waker(std.sys.Token { raw: 1 })?
+    let search = WorkspaceSearchService.new(move red.search.WorkspaceSearch.from_env())
+    WorkspaceFixture { dir, search, poller, wake }
+}
+
+priv fn close_workspace_fixture(move fixture: WorkspaceFixture) needs { std.sys.Fs, std.sys.Poll } {
+    let WorkspaceFixture { dir, search, poller, wake } = move fixture
+    std.r#test.TempDir.close_quiet(move dir)
+    WorkspaceSearchService.close(move search)
+    std.sys.Waker.release(move wake)
+    let poller = move poller
+    let assert .Ok(_) = try std.sys.Poll.close(mut poller)
+}
+
+priv fn search_notes(fixture: WorkspaceFixture, id: i64, preview: bool) {
+    let query = red.search.Query { pattern: "needle", regex: false }
+    fixture.search.start(id, .Ok(std.path.OsPath.from_str(fixture.dir.path())), WorkspaceSearchOptions {
+        query, preview
+    })
+}
+
+// Wait for actual worker wakes. Leave the queue intact to exercise poll after
+// a cancellation or replacement, even when both wakes have coalesced.
+priv fn await_workspace_replies(
+    search: WorkspaceSearchService,
+    mut poller: std.sys.Poller,
+    count: u64
+) needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + WORKSPACE_TEST_TIMEOUT
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        assert now < deadline
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+        if ready != 0 && search.replies.len() >= count { return }
+        continue
+    }
+}
+
+priv fn project_search_owner(id: i64) -> Option<str> {
+    if id == 1 { .Some("project_search") } else { .None }
+}
+
+test "project_search_displays_workspace_results_without_process_permissions" {
+    provide { WorkspaceTestHost } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        scope {
+            let worker = fork { search.serve(wake) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            search_notes(fixture, 1, true)
+            await_workspace_replies(search, mut fixture.poller, 2)?
+            let progress = workspace_search_action(search, move search.poll().get()?, project_search_owner)
+            let assert .Some(.Plugins(.NotifyPlugin(owner, event, data))) = progress
+            assert owner == "project_search" && event == "workspace_search:first_match"
+            assert data.get("request_id")?.as_i64() == .Some(1)
+            let row = data.get("item")?
+            let path = fixture.dir.join("notes.txt")?
+            assert row.get("label")? == .Str("notes.txt")
+            assert row.get("kind")? == .Str("FileMatch")
+            assert row.get("annotation")? == .Str(":3:6")
+            assert row.get("detail")? == .Str("😀 needle")
+            assert row.get("detail_matches")? == std.json.Value.parse("[[2,8]]")?
+            let preview = row.get("preview")?
+            assert preview == row.get("data")?.get("preview")?
+            assert preview.get("path")? == .Str(path.clone())
+            assert preview.get("line")?.as_u64() == .Some(2)
+            assert preview.get("column")?.as_u64() == .Some(5)
+            assert preview.get("matches")? == std.json.Value.parse("[[5,11]]")?
+            let location = row.get("data")?.get("location")?
+            assert location.get("path")? == .Str(move path)
+            assert location.get("line")?.as_u64() == .Some(2)
+            assert location.get("column")?.as_u64() == .Some(5)
+            assert location.get("column_encoding")? == .Str("utf8-byte")
+
+            let final = workspace_search_action(search, move search.poll().get()?, project_search_owner)
+            let assert .Some(.Plugins(.ResolvePluginRequest(id, payload))) = final
+            assert id == 1 && !search.remove(id)
+            assert payload.get("preview_enabled")? == .Bool(true)
+            assert payload.get("total")?.as_u64() == .Some(1)
+            assert payload.get("truncated")? == .Bool(false)
+            assert payload.get("error")? == .Str("")
+            assert payload.get("items")?.len() == 1 && payload.get("items")?.at(0)? == row
+            assert search.poll().is_none()
+        }
+    }
+}
+
+// The runtime cancels the old ID as soon as the next query arrives. A reply
+// already in the editor queue must not resolve the cancelled request.
+test "project_search_native_query_supersedes_an_owned_request" {
+    provide { WorkspaceTestHost } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        scope {
+            let worker = fork { search.serve(wake) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            search_notes(fixture, 1, true)
+            await_workspace_replies(search, mut fixture.poller, 2)?
+            assert search.remove(1)
+            assert search.poll().is_none()
+            assert !search.remove(1)
+        }
+    }
+}
+
+test "replacing the same request number discards old progress and completion" {
+    provide { WorkspaceTestHost } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        scope {
+            let worker = fork { search.serve(wake) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            search_notes(fixture, 1, true)
+            await_workspace_replies(search, mut fixture.poller, 2)?
+            search_notes(fixture, 1, false)
+            await_workspace_replies(search, mut fixture.poller, 4)?
+            let assert .FirstMatch { request_id, item } = search.poll().get()?
+            assert request_id == 1 && item.get("preview")?.is_null()
+            assert item.get("data")?.get("preview")?.get("matches")? == std.json.Value.parse("[[5,11]]")?
+            let assert .Searched { request_id: id, payload } = search.poll().get()?
+            assert id == 1 && search.remove(id)
+            assert payload.get("preview_enabled")? == .Bool(false)
+            assert payload.get("items")?.at(0)? == item
+            assert search.poll().is_none()
+        }
+    }
+}
+
+test "cancellation before the worker starts leaves other searches pending" {
+    provide { WorkspaceTestHost } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        search_notes(fixture, 1, true)
+        search_notes(fixture, 2, true)
+        assert search.remove(1)
+        assert !search.remove(1)
+        scope {
+            let worker = fork { search.serve(wake) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            await_workspace_replies(search, mut fixture.poller, 2)?
+            let assert .FirstMatch { request_id, .. } = search.poll().get()?
+            assert request_id == 2
+            let assert .Searched { request_id: id, .. } = search.poll().get()?
+            assert id == 2 && search.remove(id)
+            assert !search.remove(id) && search.poll().is_none()
+        }
+    }
+}
+
+test "two pending searches resolve separately even when only one has a progress owner" {
+    provide { WorkspaceTestHost } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        search_notes(fixture, 1, true)
+        search_notes(fixture, 2, false)
+        scope {
+            let worker = fork { search.serve(wake) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            await_workspace_replies(search, mut fixture.poller, 4)?
+            let first = workspace_search_action(search, move search.poll().get()?, project_search_owner)
+            assert first is .Some(.Plugins(.NotifyPlugin("project_search", _, _)))
+            let resolved = workspace_search_action(search, move search.poll().get()?, project_search_owner)
+            assert resolved is .Some(.Plugins(.ResolvePluginRequest(1, _)))
+            assert !search.remove(1)
+            assert workspace_search_action(search, move search.poll().get()?, project_search_owner).is_none()
+            let second = workspace_search_action(search, move search.poll().get()?, project_search_owner)
+            assert second is .Some(.Plugins(.ResolvePluginRequest(2, _)))
+            assert !search.remove(2) && search.poll().is_none()
+        }
+    }
+}
+
+// The OS diagnostic is from the "no folder" recording in red/search/fixtures/answers.jsonl.
+// canonicalize fails before traversal, so Rust passes the OS error without a path prefix.
+test "a missing workspace fails before searching and preserves the generation" {
+    provide { WorkspaceTestHost } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        let root = std.path.OsPath.from_str(fixture.dir.join("missing")?)
+        let query = red.search.Query { pattern: "needle", regex: false }
+        search.start(1, .Ok(move root), WorkspaceSearchOptions { query, generation: -1 })
+        scope {
+            let worker = fork { search.serve(wake) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            await_workspace_replies(search, mut fixture.poller, 1)?
+            let assert .Searched { request_id, payload } = search.poll().get()?
+            assert request_id == 1 && search.remove(request_id)
+            assert payload.get("preview_enabled")? == .Bool(false)
+            assert payload.get("generation")?.as_i64() == .Some(-1)
+            assert payload.get("root")? == .Str("")
+            assert payload.get("items")? == std.json.Value.parse("[]")?
+            assert payload.get("total")?.as_u64() == .Some(0)
+            assert payload.get("truncated")? == .Bool(false)
+            assert payload.get("error")? == .Str("No such file or directory (os error 2)")
+            assert search.poll().is_none()
+        }
+    }
+}
+
+// crates/red-workspace-search/tests/freshness.rs bounds the tree to 800 matching lines.
+test "first_row_is_published_once_and_survives_the_limit" {
+    provide { WorkspaceTestHost } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        for n in 0u64..8 { std.sys.write_text(fixture.dir.join("$n")?, "match\n".repeat(100))? }
+        let query = red.search.Query { pattern: "match", regex: true }
+        search.start(1, .Ok(std.path.OsPath.from_str(fixture.dir.path())), WorkspaceSearchOptions { query })
+        scope {
+            let worker = fork { search.serve(wake) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            await_workspace_replies(search, mut fixture.poller, 2)?
+            let assert .FirstMatch { request_id, item } = search.poll().get()?
+            let assert .Searched { request_id: id, payload } = search.poll().get()?
+            assert id == request_id && search.remove(id)
+            assert payload.get("truncated")? == .Bool(true)
+            assert payload.get("total")?.as_u64() == .Some(500)
+            let rows = payload.get("items")?
+            assert rows.len() == 500 && item == rows.at(0)?
+            assert search.poll().is_none()
+        }
+    }
+}
