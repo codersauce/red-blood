@@ -1,0 +1,224 @@
+// Rust red reads its cache before the first frame and waits for it. Here a worker does it, so other things can come first.
+namespace red.editor
+
+priv fn cached_stage(dir: str, text: str = "one\n") -> LateStage needs { ReplayServices, std.sys.Env.TestControl } fails {
+    Error, std.sys.IoError, red.text.buffer.Error
+} {
+    let stage = late_stage(dir)?
+    if text != "one\n" {
+        let path = "$dir/a.zz"
+        std.sys.write_text(path, text)?
+        stage.editor.documents.buffers[0] = red.text.buffer.Buffer.load_or_create(stage.services.buffer_ids, .Some(path))?
+    }
+    stage.editor.enable_report_cache(std.path.OsPath.from_str("$dir/cache"))
+    let work = stage.editor.take_report_work(0, false)
+    assert work.len() == 1 && work[0] is .Load(_)
+    move stage
+}
+
+/// The worker found one problem in the open file, and the text was at this revision.
+priv fn found_problem(stage: LateStage, revision: u64, producer: str = "one") -> ReportAnswer {
+    let assert .Some(uri) = known_uri(stage.editor.servers, stage.editor.documents.buffers[0])
+    .Loaded { problems: [], reports: [KnownReports {
+        uri: uri.to_owned(), producer: producer.clone(), push: [test_problem((0, 0), (0, 3))], pull: [], text: .Some((stage.editor.documents.buffers[0].id(), revision))
+    }] }
+}
+
+priv fn shown_count(stage: LateStage) -> u64 {
+    let uri = known_uri(stage.editor.servers, stage.editor.documents.buffers[0])
+    if document_reports(stage.editor.servers.reports, uri) is .Some(document) { document.merged.len() } else { 0 }
+}
+
+test "older reports don't show if somebody has typed or the server was faster" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = cached_stage(dir.path())?
+            let revision = stage.editor.documents.buffers[0].revision()
+            run(mut stage, .Edits(.InsertString("a ")))?
+            stage.editor.finish_report_work(found_problem(stage, revision), stage.services)
+            assert shown_count(stage) == 0
+
+            let assert .Some(known) = known_uri(stage.editor.servers, stage.editor.documents.buffers[0])
+            let uri = known.to_owned()
+            // The server says that the file is fine.
+            update_reports(mut stage.editor.servers.reports, uri, "one", .Push, [])
+            let current = stage.editor.documents.buffers[0].revision()
+            stage.editor.finish_report_work(found_problem(stage, current), stage.services)
+            assert shown_count(stage) == 0
+            assert !has_provisional_reports(stage.editor.servers.reports)
+        }
+    }
+}
+
+test "red asks for new reports as soon as a server is ready" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            for restored in [false, true] {
+                let script = Mutex.new(StandIns {})
+                defer { let _ = Mutex.into_inner(move script) }
+                let stage = cached_stage(dir.path())?
+                let shown = stage.editor.documents.buffers[0].revision()
+                if restored {
+                    stage.editor.finish_report_work(found_problem(stage, shown), stage.services)
+                    assert shown_count(stage) == 1 && has_provisional_reports(stage.editor.servers.reports)
+                }
+                let _ = open_shown_document(mut stage.editor, 0, stage.services)?
+                let lookups = stage.editor.take_server_lookups()
+                find_servers(mut stage, lookups[0])
+                expect_heard(heard(mut stage, script)?, ["textDocument/didOpen one\n"])
+                deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+                exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+                let asked = script.with { state => state.servers[0].sent.any { message =>
+                    sent_method(message) == "textDocument/diagnostic"
+                } }
+                assert asked == restored
+            }
+        }
+    }
+}
+
+test "older reports belong to the buffer that was open, not to its name" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = cached_stage(dir.path())?
+            let revision = stage.editor.documents.buffers[0].revision()
+            let answer = found_problem(stage, revision)
+            let path = "${dir.path()}/a.zz"
+            // The same file again, with another text.
+            std.sys.write_text(path, "two\n")?
+            stage.editor.documents.buffers[0] = red.text.buffer.Buffer.load_or_create(stage.services.buffer_ids, .Some(path))?
+            assert stage.editor.documents.buffers[0].revision() == revision
+            let _ = learn_uri(mut stage.editor.servers, stage.editor.documents.buffers[0])?
+            stage.editor.finish_report_work(move answer, stage.services)
+            assert shown_count(stage) == 0
+        }
+    }
+}
+
+test "a server can be faster than the worker, or gone before it" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            for fails_first in [false, true] {
+                let script = Mutex.new(StandIns {})
+                defer { let _ = Mutex.into_inner(move script) }
+                let stage = cached_stage(dir.path())?
+                let _ = open_shown_document(mut stage.editor, 0, stage.services)?
+                let lookups = stage.editor.take_server_lookups()
+                find_servers(mut stage, lookups[0])
+                let _ = heard(mut stage, script)?
+                deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+
+                let path = "${dir.path()}/a.zz"
+                let sources = stage.editor.servers.manager.request_sources_for_file(path, "textDocument/diagnostic")
+                assert sources.len() == 1
+                let revision = stage.editor.documents.buffers[0].revision()
+                let answer = found_problem(stage, revision, sources[0].key)
+                if fails_first {
+                    let error = red.lsp.LspError.ProtocolError("gone")
+                    handle_server_event(mut stage.editor, .Message {
+                        source: .Some(sources[0].clone()), method: .None,
+                        message: .ClientFailure { source: sources[0].clone(), error: move error }
+                    }, stage.services)?
+                }
+                stage.editor.finish_report_work(move answer, stage.services)
+                assert shown_count(stage) == if fails_first { 0 } else { 1 }
+                exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+                let asked = script.with { state => state.servers[0].sent.any { message =>
+                    sent_method(message) == "textDocument/diagnostic"
+                } }
+                assert asked == !fails_first
+            }
+        }
+    }
+}
+
+test "text behind the last problem also makes the written reports old" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = cached_stage(dir.path(), "one\n\n")?
+            stage.editor.finish_report_work(found_problem(stage, stage.editor.documents.buffers[0].revision()), stage.services)
+            assert !stage.editor.servers.reports.unsaved
+            run(mut stage, .Motions(.MoveToBottom))?
+            run(mut stage, .Edits(.InsertString("two")))?
+            assert shown_count(stage) == 1
+            assert stage.editor.servers.reports.unsaved
+        }
+    }
+}
+
+test "red writes its reports down after a pause, one version at a time, and again after a failure" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = cached_stage(dir.path())?
+            let second: u64 = 1_000_000_000
+            // What an earlier session said is on the disk already.
+            stage.editor.finish_report_work(found_problem(stage, stage.editor.documents.buffers[0].revision()), stage.services)
+            assert stage.editor.take_report_work(9 * second, false).is_empty()
+
+            update_reports(mut stage.editor.servers.reports, "file:///a.zz", "one", .Push, [test_problem((0, 0), (0, 3))])
+            assert stage.editor.take_report_work(10 * second, false).is_empty()
+            assert next_report_work(stage.editor.servers.cache, .None) == .Some(12 * second)
+            assert next_report_work(stage.editor.servers.cache, .Some(11 * second)) == .Some(11 * second)
+            let work = stage.editor.take_report_work(12 * second, false)
+            assert work.len() == 1 && work[0] is .Save(snapshot) && snapshot.reports.len() == 2
+
+            update_reports(mut stage.editor.servers.reports, "file:///a.zz", "one", .Push, [])
+            assert stage.editor.take_report_work(20 * second, false).is_empty()
+            assert next_report_work(stage.editor.servers.cache, .None) is .None
+            stage.editor.finish_report_work(.Saved(.Err(Error { message: "disk full" })), stage.services)
+            let again = stage.editor.take_report_work(22 * second, false)
+            assert again.len() == 1 && again[0] is .Save(_)
+            stage.editor.finish_report_work(.Saved(.Ok(())), stage.services)
+            assert stage.editor.take_report_work(90 * second, false).is_empty()
+
+            // A write waits until the worker has read the projects of all files.
+            remove_reports(mut stage.editor.servers.reports, "file:///a.zz")
+            stage.editor.servers.cache.wanted = true
+            let loads = stage.editor.take_report_work(100 * second, false)
+            assert loads.len() == 1 && loads[0] is .Load(_)
+            assert stage.editor.take_report_work(110 * second, false).is_empty()
+            stage.editor.finish_report_work(.Loaded { reports: [], problems: [] }, stage.services)
+            assert stage.editor.take_report_work(110 * second, false).len() == 1
+            stage.editor.finish_report_work(.Saved(.Ok(())), stage.services)
+
+            // At the end red doesn't wait.
+            stage.editor.servers.reports.unsaved = true
+            assert stage.editor.take_report_work(111 * second, true).len() == 1
+            assert stage.editor.take_report_work(111 * second, true).is_empty()
+        }
+    }
+}
+
+test "a reload of the languages asks again for what servers reported last time" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = cached_stage(dir.path())?
+            stage.editor.set_language_reload_source(std.path.OsPath.from_str("${dir.path()}/config.toml"), [])
+            let config = "[lsp.servers.one]\ncommand = 'other'\ndocuments = [{ language_id = 'zz', file_extensions = ['zz'] }]\n"
+            std.sys.write_text("${dir.path()}/config.toml", config)?
+            let revision = stage.editor.documents.buffers[0].revision()
+            // The worker still checks what it finds against the old settings.
+            let _ = reload_languages(mut stage.editor, stage.services)?
+            stage.editor.finish_report_work(found_problem(stage, revision), stage.services)
+            assert shown_count(stage) == 0
+            let again = stage.editor.take_report_work(stage.services.now.monotonic, false)
+            assert again.len() == 1 && again[0] is .Load(_)
+            stage.editor.finish_report_work(found_problem(stage, revision), stage.services)
+            assert shown_count(stage) == 1
+        }
+    }
+}

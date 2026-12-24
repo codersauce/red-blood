@@ -11,6 +11,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -32,13 +34,13 @@ crash_red = load("crash-red")
 
 class Editor(crash_red.Window):
     def __init__(self, binary, name, text="b\nc\na\n", settings=""):
-        self.home = WORK / name
+        self.home, self.binary = WORK / name, binary
         config, self.file = crash_red.empty_home(self.home)
         self.config = config / "config.toml"
         self.config.write_text(self.config.read_text() + settings.replace("HOME", str(self.home)))
         self.file.write_text(text)
-        if settings is PLUGINS:
-            add_plugins(config)
+        if settings in PLUGIN_FILES:
+            add_plugins(config, PLUGIN_FILES[settings])
         self.folder = self.home / "folder"
         super().__init__(binary, self.home, str(self.file))
         assert self.wait_for(rb"NORMAL"), "never drew its first screen"
@@ -148,9 +150,9 @@ def choose_theme(editor):
 SERVER = f'''
 [lsp.servers.stand-in]
 command = "python3"
-args = ["{ROOT}/red/lsp/fixtures/stand_in_server.py", "HOME/server.log"]
+args = ["{ROOT}/red/lsp/fixtures/stand_in_server.py", "HOME/server.log", "late"]
 root_markers = ["text"]
-documents = [{{ language_id = "text", filenames = ["text"] }}]
+documents = [{{ language_id = "text", filenames = ["text"], file_extensions = ["zz"] }}]
 '''
 
 
@@ -175,6 +177,77 @@ def language_server(editor):
     assert server not in processes("stand_in_server"), "the server is still running"
 
 
+def watched_files(editor):
+    """The server hears of files that other programs create, change and delete, in any folder of the project."""
+    log = editor.home / "server.log"
+    heard = lambda: log.read_text().split() if log.exists() else []
+    editor.until(lambda: "textDocument/didOpen" in heard(), "the server knows the file")
+    deep = editor.folder / "one/two"
+    for folder in (deep, editor.folder / "target"):
+        folder.mkdir(parents=True)
+    # Nothing says when the system starts to watch, so this file changes until the server hears of it.
+    probe, tries = deep / "probe.zz", 0
+    def probed():
+        nonlocal tries
+        tries += 1
+        if tries % 10 == 1:
+            probe.write_text("x" * tries)
+        return any(word.endswith(":probe.zz") for word in heard())
+    editor.until(probed, "the server hears of the first file")
+
+    for name in ("one/two/new.zz", "near.zz", "one/two/note.md", "target/built.zz"):
+        (editor.folder / name).write_text("text\n")
+    editor.until(lambda: {"created:new.zz", "created:near.zz"} <= set(heard()), "the server hears of new files")
+    # On macOS, Rust red calls a changed file "created" and a deleted one "changed", so only the names count here.
+    mentions = lambda name: sum(word.endswith(f":{name}") for word in heard())
+    before = mentions("new.zz")
+    (deep / "new.zz").write_text("other text\n")
+    editor.until(lambda: mentions("new.zz") > before, "the server hears of a change")
+    before = mentions("new.zz"), mentions("near.zz")
+    for name in ("one/two/new.zz", "near.zz"):
+        (editor.folder / name).unlink()
+    editor.until(lambda: mentions("new.zz") > before[0] and mentions("near.zz") > before[1], "the server hears of deleted files")
+    # The server gets the text of open files anyway.
+    editor.file.write_text("from outside\n")
+    editor.until(lambda: "textDocument/didChange" in heard(), "red loads the open file again")
+    editor.read(1.5)
+    wrong = [word for word in heard() if word.endswith((":note.md", ":built.zz", ":text"))]
+    assert not wrong, f"the server heard of {wrong}"
+
+
+def last_session(editor):
+    """What the server said last time shows again before the server is ready."""
+    log = editor.home / "server.log"
+    sign = "\uf057".encode()
+    editor.type("obad news")
+    editor.until(lambda: sign in editor.seen, "the sign for the problem shows")
+    editor.type("\x1b")
+    editor.command("w")
+    editor.until(lambda: "bad news" in editor.file.read_text(), "the file is saved")
+    editor.read(0.3)
+    editor.command("qa")
+    assert editor.end(None) == 0, "the first editor failed"
+    kept = list((editor.config.parent / "cache/lsp-diagnostics").iterdir())
+    assert len(kept) == 1 and kept[0].stat().st_mode & 0o777 == 0o600, f"kept {kept}"
+    assert kept[0].parent.stat().st_mode & 0o777 == 0o700, "others can read the folder"
+
+    log.unlink()
+    wait = Path(f"{log}.wait")
+    wait.touch()
+    again = crash_red.Window(editor.binary, editor.home, str(editor.file))
+    end = time.time() + 10
+    while sign not in again.seen and time.time() < end:
+        assert again.read(0.02), "the second editor ended early"
+    assert sign in again.seen, "the sign from the last session doesn't show"
+    assert not log.exists() or "initialize" not in log.read_text(), "the server was ready already"
+    wait.unlink()
+    while "textDocument/didOpen" not in (log.read_text() if log.exists() else ""):
+        assert time.time() < end and again.read(0.02), "the server never came"
+    again.read(0.3)
+    again.type("jddx:qa!\r")
+    assert again.end(None) == 0, "the second editor failed"
+
+
 PLUGINS = """[keys.normal]
 "Ctrl-t" = { PluginCommand = "Probe" }
 "Ctrl-y" = { PluginCommand = "Helper" }
@@ -187,7 +260,16 @@ stubborn = "stubborn.lua"
 silent = "silent/red-plugin.toml"
 helper = "helper/red-plugin.toml"
 """
-PLUGIN_FILES = {
+PROGRESS = SERVER.replace('"late"', '"busy"') + '[plugins]\nshow = "show.lua"\n'
+PLUGIN_FILES = {PROGRESS: {"show.lua": """local red = require("red")
+local heard = ""
+red.on("lsp:progress", function(_, p)
+    local words = { p.token, p.kind, p.value.kind, p.title, p.message, p.percentage, p.lsp_client and p.lsp_client.name }
+    for i = 1, 7 do words[i] = tostring(words[i]) end
+    heard = heard .. table.concat(words, " ") .. "\\n"
+    red.storage.set("heard", heard)
+end)
+"""}, PLUGINS: {
     "probe.lua": """local red = require("red")
 red.command { name = "Probe", title = "Probe", run = function() red.ui.message("probe " .. 6 * 7) end }
 red.lifecycle("before_exit", function() red.storage.set("last", "words") end)
@@ -241,11 +323,11 @@ for line in sys.stdin:
         send(id=message["id"], result=None)
         break
 """,
-}
+}}
 
 
-def add_plugins(config):
-    for name, text in PLUGIN_FILES.items():
+def add_plugins(config, files):
+    for name, text in files.items():
         file = config / "plugins" / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text)
@@ -273,6 +355,51 @@ def plugins(editor):
     assert (editor.config.parent / "plugins/helper/goodbye").exists(), "the program didn't hear that red ends"
     saved = json.loads((editor.config.parent / "preferences.json").read_text())
     assert "words" in saved["plugin_storage"].values(), f"what a plugin saved at the end is lost: {saved}"
+
+
+def progress(editor):
+    """A plugin hears what a server is working on."""
+    editor.until(lambda: b"(0%)" in editor.seen, "the progress shows")
+    editor.type("x")
+    editor.read(1)
+    editor.quits()
+    saved = json.loads((editor.config.parent / "preferences.json").read_text())["plugin_storage"]
+    heard = "work begin begin Indexing nil 0.0 stand-in\nwork end end nil done nil stand-in\n"
+    assert heard in saved.values(), f"the plugin heard {saved}"
+
+
+RELOADED = f'''
+[languages.demo]
+extensions = ["zz"]
+[languages.demo.grammar]
+builtin = "rust"
+{SERVER}'''
+
+
+def languages_reload(editor):
+    """Colors in the file and in the picker's preview, and a server, for a language that the config didn't have before."""
+    log = editor.home / "server.log"
+    heard = lambda: log.read_text().split() if log.exists() else []
+    target = editor.folder / "deep/needle.zz"
+    target.parent.mkdir()
+    target.write_text("fn needle() {}\n")
+    def preview():
+        editor.seen = b""
+        editor.type("\x10")
+        editor.read(0.5)
+        editor.type("needle")
+        # The name of the function has a color of its own only if the preview knows the language.
+        editor.read(1)
+        split = re.search(rb"fn( |\x1b\[[0-9;:]*[mH])*\x1b\[[0-9;:]*mneedle", editor.seen) is not None
+        editor.type(crash_red.SENT["Escape"])
+        editor.read(0.3)
+        return split
+    assert not preview(), "the preview has colors before the reload"
+    editor.config.write_text(editor.config.read_text() + RELOADED.replace("HOME", str(editor.home)))
+    editor.command("languages reload")
+    editor.until(lambda: b"reloaded 1 configured language" in editor.seen, "the reload is done")
+    editor.until(lambda: "textDocument/didOpen" in heard(), "the new server knows the file")
+    assert preview(), "the preview has no colors after the reload"
 
 
 def rests(editor):
@@ -360,10 +487,114 @@ def new_notes():
     assert b"RELEASE NOTES" not in start_again(home, file, b"NORMAL"), "the notes open again"
 
 
+def own_folder():
+    """Until the release, the port copies Rust red's settings once, and then leaves that folder alone."""
+    home = WORK / "own_folder"
+    shutil.rmtree(home, ignore_errors=True)
+    rust, own = home / ".config/red", home / ".config/red-blood"
+    for folder in (home / "folder", rust / "themes", rust / "sessions/old", rust / "plugin-data"):
+        folder.mkdir(parents=True)
+    dotfile, file = home / "dotfile.toml", home / "text"
+    dotfile.write_text("[clipboard]\nenabled = false\n" + THEME_KEY)
+    (rust / "config.toml").symlink_to(dotfile)
+    (rust / "preferences.json").write_text('{"last_seen_version":"0.17.0","welcome_completed":true}')
+    (rust / "preferences.json").chmod(0o600)
+    (rust / "themes/mine.json").write_text("{}")
+    file.write_text("one\ntwo\n")
+
+    def everything():
+        return {str(path): (path.lstat().st_mtime_ns, path.read_bytes() if path.is_file() else b"")
+                for path in [dotfile, rust, *rust.rglob("*")]}
+    before = everything()
+
+    window = crash_red.Window(str(BINARY[0]), home, str(file))
+    assert window.wait_for(rb"Copied"), "says nothing about the copied settings"
+    assert (own / "config.toml").read_text() == dotfile.read_text() and not (own / "config.toml").is_symlink()
+    assert (own / "themes/mine.json").exists() and not (own / "sessions/old").exists()
+    # Change a setting and the text, so that everything red keeps gets written.
+    for keys in ("\x14", " ", "\x1b[B\r", "latte", "\r"):
+        window.type(keys)
+        window.read(0.5)
+    end = time.time() + 10
+    while "latte.json" not in (own / "config.toml").read_text():
+        assert time.time() < end, "the theme isn't saved in the new folder"
+        window.read(0.05)
+    for keys in ("\x1b", "\x1b", "ihello", "\x1b", ":wq\r"):
+        window.type(keys)
+        window.read(0.3)
+    assert window.end(None) == 0, "doesn't quit"
+    assert file.read_text().startswith("hello"), "the file isn't saved"
+    assert everything() == before, "something changed in Rust red's folder"
+    assert (own / "sessions").exists() and b"Copied" not in start_again(home, file, b"NORMAL"), "copies the settings again"
+
+    # A cron job has no HOME. It gets the account's home folder, which nothing may write to here.
+    if sandbox := shutil.which("sandbox-exec"):
+        bare = subprocess.run([sandbox, "-p", "(version 1)(allow default)(deny file-write* (subpath \"/Users\"))", BINARY[0],
+                               "--check-config"], env={"PATH": os.environ["PATH"]}, capture_output=True, timeout=20)
+        assert b"trap" not in bare.stderr and bare.returncode < 2, f"ends without HOME: {bare.stderr[-200:]!r}"
+
+
+def no_room_for_recovery():
+    """Red has to open files when it can't save anything for a crash, and say so. It catches up once there's room."""
+    home = WORK / "no_room"
+    warning = rb"[Cc]rash recovery is not"
+
+    def works(window):
+        assert window.wait_for(rb"NORMAL", 60), f"never starts: {window.seen[-300:]!r}"
+        window.read(1)
+        window.type(":messages\r")
+        assert window.wait_for(warning), f"doesn't warn: {window.seen[-300:]!r}"
+        window.type("\x1b")
+        window.read(0.5)
+        for keys in ("ihello", "\x1b", ":w!\r"):
+            window.type(keys)
+            window.read(0.5)
+        end = time.time() + 20
+        while not file.read_text().startswith("hello"):
+            assert time.time() < end and window.read(0.05), f"can't edit and save: {window.seen[-300:]!r}"
+
+    # A folder that nobody may write to.
+    config, file = crash_red.empty_home(home)
+    config.chmod(0o500)
+    try:
+        window = crash_red.Window(str(BINARY[0]), home, str(file))
+        works(window)
+        config.chmod(0o700)
+        end = time.time() + 40
+        while not list(config.glob("sessions/*/latest.json")):
+            assert time.time() < end and window.read(0.1), "never catches up"
+        window.type("oworld\x1b")
+        window.read(1)
+    finally:
+        config.chmod(0o700)
+    window.end()
+    back = crash_red.Window(str(BINARY[0]), home, "--resume")
+    assert back.wait_for(rb"world"), "a crash after that loses the last edit"
+    back.end()
+
+    # More text than a snapshot can hold.
+    config, file = crash_red.empty_home(home)
+    file.write_text("x" * 99 + "\n")
+    with file.open("a") as out:
+        for _ in range(140):
+            out.write(("y" * 99 + "\n") * 10_000)
+    window = crash_red.Window(str(BINARY[0]), home, str(file))
+    works(window)
+    window.type(":qa!\r")
+    assert window.end(None) == 0, "doesn't quit"
+    file.unlink()
+
+
 BINARY = []
-SETTINGS = {choose_theme: THEME_KEY, language_server: SERVER, plugins: PLUGINS}
-CHECKS = [shell_command, filter_lines, cancel_command, quit_with_command, file_picker, choose_theme, language_server, plugins, rests, few_file_handles,
-          first_start, new_notes, failed_start]
+SETTINGS = {
+    choose_theme: THEME_KEY, language_server: SERVER, watched_files: SERVER, last_session: SERVER, plugins: PLUGINS,
+    progress: PROGRESS
+}
+CHECKS = [
+    shell_command, filter_lines, cancel_command, quit_with_command, file_picker, choose_theme, language_server,
+    watched_files, last_session, plugins, progress, languages_reload, rests, few_file_handles,
+    first_start, new_notes, own_folder, no_room_for_recovery, failed_start
+]
 
 
 def main():
@@ -381,12 +612,12 @@ def main():
         name = check.__name__.replace("_", " ")
         editor = None
         try:
-            if check in (few_file_handles, first_start, new_notes, failed_start):
+            if check in (few_file_handles, first_start, new_notes, own_folder, no_room_for_recovery, failed_start):
                 check()
             else:
                 editor = Editor(str(binary), check.__name__, settings=SETTINGS.get(check, ""))
                 check(editor)
-                if check not in (quit_with_command, language_server, plugins):
+                if check not in (quit_with_command, language_server, last_session, plugins, progress):
                     editor.quits()
             print(f"ok      {name}", flush=True)
         except AssertionError as error:

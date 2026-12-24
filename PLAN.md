@@ -225,6 +225,10 @@ Overflow or a bad index ends a Blood program with exit status 101, and none of o
   - **A record doesn't fit.** The same `--resume` opens the snapshot without the journal.
   - **red crashes or hangs.** The next `--resume` opens the snapshot without the journal. It knows because the first one left a marker in the session's folder before it began. That marker only goes away once the screen is drawn and a new snapshot is saved, so it also helps when the restored text crashes the drawing.
   - **The journal is kept either way.** It moves to `failed-journals/` in red's own folder, along with a copy of the snapshot it builds on, because it can't be repeated without that. red never deletes anything there. A message that stays until you close it says which snapshot you see, that later edits are missing, and where the journal is.
+- **If the first snapshot can't be written,** because the disk is full, red's folder can't be written to, or the text is too large, red opens the files all the same and warns, as Rust red does:
+  - It tries again after 5 seconds, then 10, up to every 5 minutes. Text that's too large only gets another attempt once it's shorter. Until one works there is no journal either, because it would have no snapshot to start from.
+  - After `--resume` with edits from the journal, it doesn't try again. The old snapshot and journal stay as they are, and the next `--resume` finds the same edits. Rust red would go on trying, but it has no journal to protect.
+- **If Rust red went on with a session of the port,** `--resume` opens Rust red's snapshot, because it's newer. The port's journal belongs to an older one, so both move to `failed-journals/`, and a message says so. That only works as long as Rust red has saved the session once. From its second save on, the port's snapshot is gone, and the journal can't be repeated any more. It's still kept.
 - **Unsaved work.** Edits in the journal that never reached their file count as unsaved work, even if the last snapshot doesn't have them. Both `--resume`, when it picks a session, and the clean-up go by that.
 - **Old sessions** get deleted in the background after each start, by `red/session/old_sessions` (proposal 5). This protects the ones in use:
   - A running editor holds a lock on its session's folder, whether a terminal is attached or not. The system frees the lock when the editor ends, even by a crash, and even if a language server it started goes on (checked).
@@ -757,6 +761,11 @@ Each phase adds what it finds.
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - Downloads need `curl`.
+- At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).
+- A file type rule with a pattern of more than 4,096 bytes, or with something repeated more than 4,096 times, is refused, and with it all of `[filetypes]` (B18).
+- After `kill -TSTP` from another terminal, the shell also shows "red stopped unexpectedly", though red is only paused. `Ctrl-Z` doesn't (B10). Blood writes the registered text for every signal that stops the program.
+- `:w` of a new file in a folder that you may write to but not list says "Permission denied", because the port syncs the folder too. `:w!` saves it (B20).
+- Where macOS says "Operation not permitted", for example for a locked file, the port says "Permission denied". Blood has one kind of error for both (B21).
 - `require` stops with an error inside a `table.sort` or `string.gsub` function of a plugin. In Rust red it works there.
 - Searching the workspace uses no index. It finds the same.
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
@@ -780,6 +789,12 @@ From steps 3c and 3d:
 - Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
 - If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
 - A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
+- After `G` onto a last line that wraps, plugins get the view's final first line. Rust red tells them the one from before its last scroll.
+- With hidden markup and a very low window, the port and Rust red can remember a different `skipcol` after `}`. The screen is the same.
+- A save that can't create its file names that file. Rust red names a temporary one, or none after `:w!`.
+- A syntax error in `config.toml` has the same line, but its column can differ by a few characters, because the port has another TOML parser.
+- Saving the status line's layout changes only its values in `config.toml`. Rust red writes the table again, without the comments inside it.
+- `:w ~bob/x`, with the home folder of somebody else, only shows a message, as `:e ~bob/x` does. So do `:w new.txt` and `Ctrl-P` after red's starting folder was deleted. Rust red ends there, also with unsaved text, which `red --resume` brings back.
 - After Insert mode, an arrow key and Escape on an indented line that's still empty, the indentation stays. Rust red crashes there (`BUGS.md`, top).
 - After changing a selected word with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the character behind it. At the end of a line that's the line break, and `d` then joins two lines (`BUGS.md`).
 - After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
@@ -799,6 +814,8 @@ From phase 5:
 From phase 6:
 
 - Formatters outside of red, such as Prettier, don't run yet. Red finds the program and then says that they aren't ported. This comes with the language tools in this phase.
+- The problems of the last session show a moment after the first frame, because a worker reads them. If you type before that, they wait for the server. When red quits, the worker writes them while the servers say goodbye. Each version throws away what the other one kept, because they store a server's settings in another form.
+- **Files that other programs change:** one worker watches the projects of all servers, where Rust red has a thread for each. A renamed file is reported as deleted under its old name and created under its new one, where Rust red calls both changed. A file that's deleted and written again within a moment can be called created instead of changed. The same goes for a file on Linux that another program replaces by renaming a new one into its place, unless it's in the folder of an open file or red has reported it as created before. On Linux, starting the watch walks through all folders of a project. red waits for that if you quit in just that time, and Rust red doesn't.
 - A rename or a code action is refused if one of its files was closed, or closed and opened again, since red asked. Rust red puts the edit into whatever text is there now (BUGS.md).
 - When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
 - `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
@@ -806,6 +823,8 @@ From phase 6:
 - Accepting a word that's already complete doesn't tell the server about a change, because nothing changed.
 - When a server changes the text while a snippet or the list of suggestions is open, the port doesn't replace text that it no longer knows the place of. Two edits of an item that start at the same place come out in the right order (`BUGS.md`).
 - A server that broke is gone. Rust red may report a second error of the same server.
+- **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
+- When a detached session ends, its language servers are told. Rust red just kills them.
 
 ## Which Blood files each big Rust file becomes
 
