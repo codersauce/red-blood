@@ -1,0 +1,454 @@
+// Script the owner over Unix pairs. From src/headless/mod.rs and src/session_ipc.rs.
+// Error strings were recorded from the Rust response matches with scripted reads.
+namespace red.detach
+
+priv bundle ClientTest = { std.sys.Host, clipboard.PasteboardSys }
+
+// This message, including the quotes, comes from session_ipc/fixtures/messages.jsonl.
+priv const OWNER_ERROR: str = "No \"é\""
+
+priv fn client_delta() -> red.session.ipc.RenderDelta {
+    red.session.ipc.RenderDelta { revision: 0, lines: [], cursor: (0, 0) }
+}
+
+priv fn client_render(sequence: u64) -> red.session.ipc.ServerMessage {
+    .Render { sequence, delta: client_delta() }
+}
+
+priv fn owner_send(
+    owner: std.os.Fd,
+    message: red.session.ipc.ServerMessage
+) needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    red.session.ipc.write_frame(owner, red.session.ipc.encode_server(message)?)?
+}
+
+priv fn owner_read(
+    mut reader: red.session.ipc.FrameReader,
+    owner: std.os.Fd
+) -> red.session.ipc.ClientMessage needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    let line = red.session.ipc.read_frame_with_timeout(
+        mut reader, owner, red.session.ipc.CLIENT_WRITE_TIMEOUT, "missing client request"
+    )?
+    let .Some(bytes) = line else {
+        fail red.session.ipc.Error { message: "client closed before request" }
+    }
+    red.session.ipc.decode_client(bytes)?
+}
+
+priv fn owner_welcome(
+    owner: std.os.Fd,
+    move render: red.session.ipc.RenderDelta
+) needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    owner_send(owner, .Connected {
+        protocol_version: red.session.ipc.IPC_PROTOCOL_VERSION,
+        render: move render,
+        clipboard: red.system.clipboard.ClipboardConfig.default(),
+    })?
+}
+
+priv fn connected_pair() -> (HeadlessClient, std.os.Fd)
+    needs { red.session.ipc.Transport, std.sys.Unix }
+    fails { std.sys.IoError, Error, red.session.ipc.Error } {
+    let (stream, owner) = std.sys.Unix.pair()?
+    errdefer { let _ = try std.sys.Net.close(move owner) }
+    {
+        errdefer { let _ = try std.sys.Net.close(move stream) }
+        owner_welcome(owner, move client_delta())?
+    }
+    let client = HeadlessClient.connect(move stream, .None)?
+    errdefer { let _ = try HeadlessClient.close(move client) }
+    let reader = red.session.ipc.FrameReader.new()
+    let request = owner_read(mut reader, owner)?
+    if request != (.Connect { protocol_version: 5 }) {
+        fail Error { message: "unexpected initial request: $request" }
+    }
+    (move client, move owner)
+}
+
+priv fn check_connect_error(
+    move stream: std.os.Fd,
+    owner: std.os.Fd,
+    expected: str
+) needs { red.session.ipc.Transport, std.r#test.Asserts } fails { Error, red.session.ipc.Error } {
+    match move (try HeadlessClient.connect(move stream, .None)) {
+        .Ok(client) => {
+            HeadlessClient.close(move client)?
+            assert false
+        },
+        .Err(error) => { assert error.message == expected },
+    }
+    let reader = red.session.ipc.FrameReader.new()
+    assert owner_read(mut reader, owner)? is .Connect { .. }
+    assert red.session.ipc.read_ready(mut reader, owner)? is .Eof
+}
+
+test "rejects_unterminated_frames" {
+    provide { ClientTest } {
+        let (stream, owner) = std.sys.Unix.pair()?
+        defer std.sys.Net.close(move owner)?
+        {
+            errdefer { let _ = try std.sys.Net.close(move stream) }
+            std.sys.Net.send(owner, r#"{"type":"heartbeat"}"#)?
+            std.sys.Net.shutdown_write(owner)?
+        }
+        check_connect_error(move stream, owner, "detach IPC frame ended before newline")?
+    }
+}
+
+test "silent_peers_do_not_hold_client_reads_forever" {
+    provide { ClientTest } {
+        let (stream, owner) = std.sys.Unix.pair()?
+        defer std.sys.Net.close(move owner)?
+        provide { std.sys.Clock.Test, std.sys.Poll.Test } {
+            std.sys.Clock.Test.set_step(std.time.nanos(1_000_000_000))
+            check_connect_error(move stream, owner, "detach IPC connect response timed out")?
+        }
+    }
+}
+
+test "no input, detach or stop response before the deadline" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        std.sys.Net.send(owner, "{")?
+        provide { std.sys.Clock.Test, std.sys.Poll.Test } {
+            std.sys.Clock.Test.set_step(std.time.nanos(1_000_000_000))
+            let input = try client.input(move .Paste("abc"))
+            assert input is .Err(e) && e.message == "detach IPC input response timed out"
+            let detach = try client.detach()
+            assert detach is .Err(e) && e.message == "detach IPC detach response timed out"
+            let stop = try client.stop()
+            assert stop is .Err(e) && e.message == "detach IPC stop response timed out"
+        }
+    }
+}
+
+test "connect checks reply type and version and closes on failure" {
+    provide { ClientTest } {
+        for i in 0..3 {
+            let (stream, owner) = std.sys.Unix.pair()?
+            defer std.sys.Net.close(move owner)?
+            let expected = {
+                errdefer { let _ = try std.sys.Net.close(move stream) }
+                match i {
+                    0 => {
+                        owner_send(owner, .Connected {
+                            protocol_version: 4, render: client_delta(),
+                            clipboard: red.system.clipboard.ClipboardConfig.default(),
+                        })?
+                        "detach owner selected unsupported protocol version 4"
+                    },
+                    1 => {
+                        owner_send(owner, .Stopped)?
+                        "detach owner did not return a connect response"
+                    },
+                    _ => {
+                        owner_send(owner, .Error(OWNER_ERROR.clone()))?
+                        OWNER_ERROR.clone()
+                    },
+                }
+            }
+            check_connect_error(move stream, owner, expected)?
+        }
+    }
+}
+
+test "input and control renders require their own sequence" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        owner_send(owner, client_render(0))?
+        let input = try client.input(move .Paste("abc"))
+        assert input is .Err(e) && e.message == "unexpected detach input response"
+        owner_send(owner, client_render(1))?
+        let control = try client.heartbeat()
+        assert control is .Err(e) && e.message == "unexpected detach input response"
+        owner_send(owner, .Stopped)?
+        let wrong_kind = try client.focus(false)
+        assert wrong_kind is .Err(e) && e.message == "unexpected detach input response"
+    }
+}
+
+test "owner errors in place of each answer" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        for _ in 0..7 { owner_send(owner, .Error(OWNER_ERROR.clone()))? }
+        assert (try client.input(move .Paste("abc"))) is .Err(e) && e.message == OWNER_ERROR
+        assert (try client.resize(40, 10)) is .Err(e) && e.message == OWNER_ERROR
+        assert (try client.focus(false)) is .Err(e) && e.message == OWNER_ERROR
+        assert (try client.heartbeat()) is .Err(e) && e.message == OWNER_ERROR
+        assert (try client.clipboard_result(move "error")) is .Err(e) && e.message == OWNER_ERROR
+
+        let detach = try client.detach()
+        assert detach is .Err(e) && e.message ==
+            r#"unexpected detach response: Some(Error { message: "No \"é\"" })"#
+        let stop = try client.stop()
+        assert stop is .Err(e) && e.message ==
+            r#"unexpected stop response: Some(Error { message: "No \"é\"" })"#
+    }
+}
+
+test "stop and detach require distinct acknowledgments" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        let reader = red.session.ipc.FrameReader.new()
+        {
+            defer HeadlessClient.close(move client)?
+            owner_send(owner, .Stopped)?
+            owner_send(owner, .Detached)?
+            owner_send(owner, .Detached)?
+            owner_send(owner, .Stopped)?
+            let detach = try client.detach()
+            assert detach is .Err(e) && e.message == "unexpected detach response: Some(Stopped)"
+            let stop = try client.stop()
+            assert stop is .Err(e) && e.message == "unexpected stop response: Some(Detached)"
+            client.detach()?
+            client.stop()?
+        }
+        assert owner_read(mut reader, owner)? == .Detach
+        assert owner_read(mut reader, owner)? == .Stop
+        assert owner_read(mut reader, owner)? == .Detach
+        assert owner_read(mut reader, owner)? == .Stop
+        assert red.session.ipc.read_ready(mut reader, owner)? is .Eof
+    }
+}
+
+priv fn client_press(c: u32) -> red.session.ipc.InputEvent {
+    .Key { code: .Character(std.text.Char(c)), modifiers: [] }
+}
+
+// The editor belongs to the owner tests. Here the owner sends the edits and
+// background frame from the Rust duplex test, then checks the reconnect revision.
+test "duplex_stream_tracks_edits_background_frames_and_reconnects" {
+    provide { ClientTest } {
+        let (stream, owner) = std.sys.Unix.pair()?
+        defer std.sys.Net.close(move owner)?
+        let reader = red.session.ipc.FrameReader.new()
+        let initial = red.session.ipc.RenderDelta {
+            lines: [red.session.ipc.LinePatch { row: 0, text: "abc" }], ..client_delta()
+        }
+        {
+            errdefer { let _ = try std.sys.Net.close(move stream) }
+            owner_welcome(owner, move initial)?
+        }
+        let client = HeadlessClient.connect_session(move stream, "token", .None, (40, 10), true)?
+        let revision = {
+            defer HeadlessClient.close(move client)?
+            assert owner_read(mut reader, owner)? == .Connect {
+                protocol_version: 5, reconnect_token: "token", columns: 40, rows: 10
+            }
+            assert client.initial_render.lines[0].text == "abc"
+            assert client.clipboard_config == red.system.clipboard.ClipboardConfig.default()
+
+            owner_send(owner, client_render(1))?
+            let insert = client.input(move client_press('i'))?
+            let edit = red.session.ipc.RenderDelta {
+                revision: 1, cursor: (1, 0), cursor_state: .Some(red.ui.CursorState.visible((1, 0))),
+                lines: [red.session.ipc.LinePatch {
+                    row: 0, text: "λabc",
+                    spans: [red.session.ipc.StyledSpan { text: "λabc", style: red.theme.Style.default() }]
+                }]
+            }
+            owner_send(owner, .Render { sequence: 2, delta: edit.clone() })?
+            let edited = client.input(move client_press(0x3bb))?
+            assert edited == edit
+            assert edited.revision == insert.revision + 1
+            assert edited.cursor == (insert.cursor.0 + 1, insert.cursor.1)
+            assert owner_read(mut reader, owner)? == .Input { sequence: 1, event: client_press('i') }
+            assert owner_read(mut reader, owner)? == .Input { sequence: 2, event: client_press(0x3bb) }
+            check_background_refresh(mut client, owner, mut reader)?
+        }
+        assert red.session.ipc.read_ready(mut reader, owner)? is .Eof
+        check_client_reconnect(revision)?
+    }
+}
+
+priv fn check_background_refresh(
+    mut client: HeadlessClient,
+    owner: std.os.Fd,
+    mut reader: red.session.ipc.FrameReader
+) -> u64 needs { ClientInput, std.r#test.Asserts } fails { Error, red.session.ipc.Error } {
+    let frame = red.session.ipc.RenderDelta {
+        revision: 7, lines: [red.session.ipc.LinePatch { row: 0, text: "λafter abc" }], cursor: (3, 4)
+    }
+    owner_send(owner, .Render { sequence: 0, delta: frame.clone() })?
+    let refreshed = client.heartbeat()?
+    assert refreshed == frame
+    owner_send(owner, .Render {
+        sequence: 0, delta: red.session.ipc.RenderDelta { lines: [], ..frame }
+    })?
+    assert client.heartbeat()?.lines.is_empty()
+    assert owner_read(mut reader, owner)? == .Heartbeat
+    assert owner_read(mut reader, owner)? == .Heartbeat
+    refreshed.revision
+}
+
+priv fn check_client_reconnect(
+    revision: u64
+) needs { red.session.ipc.Transport, std.sys.Unix, std.r#test.Asserts }
+    fails { Error, red.session.ipc.Error, std.sys.IoError } {
+    let (stream, owner) = std.sys.Unix.pair()?
+    defer std.sys.Net.close(move owner)?
+    {
+        errdefer { let _ = try std.sys.Net.close(move stream) }
+        owner_welcome(owner, move red.session.ipc.RenderDelta { revision, ..client_delta() })?
+    }
+    let client = HeadlessClient.connect_session(move stream, "token", .Some(revision), (40, 10), true)?
+    defer HeadlessClient.close(move client)?
+    let reader = red.session.ipc.FrameReader.new()
+    assert owner_read(mut reader, owner)? == .Connect {
+        protocol_version: 5, reconnect_token: "token", last_revision: .Some(revision),
+        columns: 40, rows: 10
+    }
+    assert client.initial_render.revision == revision
+    assert client.initial_render.lines.is_empty()
+}
+
+// Read concurrently because a single paste frame can exceed the socket buffer.
+priv fn paste_owner(
+    owner: std.os.Fd,
+    expected: Vec<red.session.ipc.InputEvent>,
+    copy: bool
+) needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    let reader = red.session.ipc.FrameReader.new()
+    for i in 0..expected.len() {
+        let request = owner_read(mut reader, owner)?
+        let .Input { sequence, event, clipboard } = request else {
+            fail red.session.ipc.Error { message: "expected a paste input" }
+        }
+        if sequence != i + 1 || event != expected[i] || clipboard.is_some() {
+            fail red.session.ipc.Error { message: "wrong paste request at $i" }
+        }
+        if i == 0 && copy {
+            owner_send(owner, .ClipboardWrite { text: "background plugin copy 👻", final_chunk: true })?
+        }
+        owner_send(owner, client_render(i + 1))?
+    }
+}
+
+// src/main.rs:1130-1153 emitted Paste(131072), then PasteChunk(131071, false)
+// and PasteChunk("é", true) for the two payloads below.
+test "paste at 128 KiB and one byte over splits before a partial character" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let full = "x".repeat(131072)
+        let prefix = "x".repeat(131071)
+        let expected: Vec<red.session.ipc.InputEvent> = [
+            .Paste(full.clone()),
+            .PasteChunk { text: prefix.clone(), final_chunk: false },
+            .PasteChunk { text: "é", final_chunk: true },
+        ]
+        scope {
+            let worker = fork { try paste_owner(owner, expected, false) }
+            let first = try send_detached_paste(mut client, move full)
+            let next = try send_detached_paste(mut client, move "${prefix}é")
+            std.tasks.Task.join_ok(move worker)?
+            assert first? == client_delta()
+            assert next? == client_delta()
+        }
+    }
+}
+
+test "invalid viewport closes before connect and resize validates before sending" {
+    provide { ClientTest } {
+        let (stream, peer) = std.sys.Unix.pair()?
+        defer std.sys.Net.close(move peer)?
+        match move (try HeadlessClient.connect_session(move stream, "", .None, (0, 1), false)) {
+            .Ok(client) => {
+                HeadlessClient.close(move client)?
+                assert false
+            },
+            .Err(error) => { assert error.message == "detach terminal size must be non-zero" },
+        }
+        let reader = red.session.ipc.FrameReader.new()
+        assert red.session.ipc.read_ready(mut reader, peer)? is .Eof
+
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let result = try client.resize(4096, 4096)
+        assert result is .Err(e) && e.message == "detach terminal size is too large"
+        assert red.session.ipc.read_ready(mut reader, owner)? is .Pending
+        owner_send(owner, client_render(0))?
+        owner_send(owner, client_render(0))?
+        owner_send(owner, client_render(1))?
+        assert client.resize(40, 10)? == client_delta()
+        assert client.focus(false)? == client_delta()
+        assert client.input(move .Paste("abc"))? == client_delta()
+        assert owner_read(mut reader, owner)? == .Resize { columns: 40, rows: 10 }
+        assert owner_read(mut reader, owner)? == .Focus(false)
+        assert owner_read(mut reader, owner)? == .Input { sequence: 1, event: .Paste("abc") }
+    }
+}
+
+priv fn send_oversized_line(
+    owner: std.os.Fd
+) needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("x".repeat(2 * 1024 * 1024))
+    red.session.ipc.write_frame(owner, bytes)?
+    bytes.truncate(1)
+    red.session.ipc.write_frame(owner, bytes)?
+}
+
+test "rejects_oversized_frames_before_the_delimiter_arrives" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        // One byte beyond Rust's fixed 2 MiB limit, with the writer still open.
+        scope {
+            let worker = fork { try send_oversized_line(owner) }
+            let result = try client.heartbeat()
+            std.tasks.Task.join_ok(move worker)?
+            assert result is .Err(e) && e.message == "detach IPC frame is too large"
+        }
+    }
+}
+
+test "legacy_input_omits_register_clipboard_capabilities" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let reader = red.session.ipc.FrameReader.new()
+        for sequence in 1..=7 {
+            owner_send(owner, client_render(sequence))?
+            assert client.input(move .Paste("abc"))? == client_delta()
+            let line = red.session.ipc.read_ready(mut reader, owner)?
+            let .Line(bytes) = line else {
+                assert false
+                return
+            }
+            assert red.session.ipc.decode_client(bytes)? == .Input { sequence, event: .Paste("abc") }
+            if sequence == 7 {
+                let legacy = r#"{"type":"input","sequence":7,"event":{"kind":"paste","text":"abc"}}"#
+                assert bytes.to_str()? == "$legacy\n"
+            }
+        }
+    }
+}
+
+test "unexpected render after detach includes its sequence and delta" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        let reader = red.session.ipc.FrameReader.new()
+        {
+            defer HeadlessClient.close(move client)?
+            owner_send(owner, client_render(1))?
+            let result = try client.detach()
+            let expected = "unexpected detach response: Some(Render { sequence: 1, delta: RenderDelta { revision: 0, lines: [], cursor: (0, 0), cursor_state: None } })"
+            assert result is .Err(error) && error.message == expected
+        }
+        assert owner_read(mut reader, owner)? == .Detach
+        assert red.session.ipc.read_ready(mut reader, owner)? is .Eof
+    }
+}

@@ -8,6 +8,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: starting a detached session again after a crash deletes its unsaved text
+
+- **Where:** `src/startup.rs:91`. The owner of `--detach=NAME` always keeps its recovery data in `sessions/detached-NAME`. A normal editor gets a new folder each time.
+- **What happens:** the owner of a session dies with unsaved text, by a crash, a kill or a restart of the Mac. Then you type `red --detach=NAME` again, which is what you'd naturally do. red says nothing about the old text and starts over in the same folder. Your first edit moves the old snapshot to `previous.json`, the second one deletes it.
+- **Shortest test:** `red --detach=work a.txt`, type something, wait two seconds, `kill -9` the process in `~/.config/red/run/work.pid`, start it again, and make two edits a few seconds apart. Nothing in `~/.config/red/sessions` has the first text any more.
+- **Status:** confirmed with the release build in an empty home.
+- **Until it's fixed:** after a crash, run `red --resume` before you start the same session again. A plain `red --detach` always uses the name `default`, so it's affected too.
+- **Fix:** if the folder has unsaved work, start in a new one, and say that `red --resume` brings the old text back.
+- **The port** will do that.
+
 ### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
 
 - **Where:** `focus_panel` and `restore_panel_focus` in `src/plugin/panel.rs:4055` and `:4071`. They lay out the pane for a terminal of `usize::MAX` columns. Panes on the left and right have a width of their own, but one at the top or bottom gets the full width, and the frame around a message of yours is `"▄".repeat(width)`: `capacity overflow`.
