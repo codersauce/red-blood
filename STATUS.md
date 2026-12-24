@@ -6,11 +6,17 @@ For a session that starts fresh. Last updated 2026-12-24, at noon. Update it at 
 
 Current at every start of an area. The other sessions read this first, and I read theirs before I start one.
 
-**Phase 8, "Markdown and images".** Markdown rows and following links are merged. One job runs: showing pictures.
+**Phase 8, "Markdown and images".** Finished and merged, with links and pictures. All 146 picture recordings pass. Only the comparison of its speed is missing, for a quiet Mac.
 
-- `red/editor/markdown/`, `red/editor/display_layout/`, `red/editor/scroll/`, and in `red/editor/geometry/` the file `window_layout`
-- **Pictures, a few lines each:** `red/program_hosts.blood`, `service_background.blood`, `run_loop.blood`, `terminal_state.blood`, `state/services.blood`, `rendering/{frame,content}.blood`, `recordings/play.blood`
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
+
+**Phase 11, first parts:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`.
+
+- `red/onboarding/`, later `red/ui/{learn,welcome,whats_new}/` and `red/editor/onboarding/`
+- `red/assets/bundled/release/` (new) with its lines in `bundled.blood` and `files.c`, one field in `red/system/download.blood`
+- `tools/recorder/`: `whats_new.rs` and `red_parts/onboarding.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`
+
+**For everybody: `red/assets/files.c` looks different now,** because `make-embed` changed (5e8a0531). If it conflicts in a merge, take either side and run `pkg/embed/make-embed -o red/assets/files.c bundled` again.
 
 **Phase 9, "Detach".** `--attach` and `--stop` work, also with a session that Rust red keeps. The part that keeps the editor without a terminal is written and connected, but its core is still missing, so `--detach` fails for now. Ada writes the core.
 
@@ -51,6 +57,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **A click in Visual mode finds the text that's on the screen, in all of Markdown.** Rust red does that only for tables. With tables off, it looks at the rows as they will be after Visual mode ends, and can hit another character.
 - **A detached session never waits for a special file.** Rust red hangs if a FIFO is in the place of a session's PID file. The port refuses anything but a regular file there.
 - **A detached session that ended with unsaved text keeps it when you start one with the same name.** The new session uses another folder, and `red --resume` brings the old text back. Rust red deletes it (`BUGS.md`, at the top).
+- **With pictures switched off, a picture's text no longer says "not found" or "unsupported image".** The plan says that nothing gets read from disk then (improvement 19), and without reading, nobody knows. The recorder's copy of Rust red follows the same rule, so five recordings with pictures off changed (68b17153).
 - **Quitting the editor inside an attached session ends without an error.** Rust red's client says `Broken pipe` and ends with status 1, because nobody tells it that the session is over. The port's owner does.
 - **Files given to `--detach` can't be mistaken for options.** Rust red passes them on as they are, so a file named `plugin` would start something else.
 
@@ -72,7 +79,7 @@ They also wait in `QUESTIONS.md`.
 ## In short
 
 - **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** the editor draws Markdown and moves in it, with tables, hidden markup, folded front matter, formulas, task lists and the outline. Links can be followed. All 223 Markdown recordings pass. Pictures are being connected. Mermaid diagrams stay as text for now. **Phase 9, "Detach", is running too:** see above.
-- **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
+- **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It works from any folder, and so does `blood run` inside `red/`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 
 ## Results of phase 3

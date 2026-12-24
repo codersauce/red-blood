@@ -2,7 +2,8 @@
 
 Red’s pickers use `Matcher.score` to rank rows and `Matcher.find` to highlight
 matches. Both look for the pattern’s characters in order. An ASCII capital
-in the pattern makes the whole search case-sensitive. Otherwise only ASCII
+in the pattern makes the whole search case-sensitive, unless you use
+`Matcher.new(true)`. Otherwise only ASCII
 case differences are ignored.
 
 ```blood
