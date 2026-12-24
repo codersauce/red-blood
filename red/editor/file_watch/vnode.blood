@@ -1,0 +1,121 @@
+// Native file notifications from src/editor/file_watch.rs. When macOS cannot
+// start an FSEvents stream, watch the requested paths on a nonblocking kqueue.
+namespace red.editor
+
+priv linear struct VnodeWatches {
+    priv queue: i32 = -1
+    priv entries: Vec<VnodeEntry> = []
+}
+
+priv struct VnodeEntry {
+    priv descriptor: i32
+    priv path: str
+    priv watching_parent: bool
+}
+
+// Darwin sys/fcntl.h and sys/event.h. An event-only descriptor doesn't
+// keep an unlinked file busy. Rename, delete and revoke retire the vnode.
+priv const O_EVTONLY: i32 = 0x8000
+priv const EVFILT_VNODE: i16 = -4
+priv const VNODE_RETIRED: u32 = 0x20 | 0x01 | 0x40
+// Also observe writes, extensions, attribute changes and link count changes.
+priv const VNODE_CHANGES: u32 = VNODE_RETIRED | 0x02 | 0x04 | 0x08 | 0x10
+
+priv fn close_vnode_watches(move watches: VnodeWatches) needs { std.os.Libc } {
+    let VnodeWatches { queue, entries } = move watches
+    std.sys.close_raw(queue)
+    for entry in entries { std.sys.close_raw(entry.descriptor) }
+}
+
+priv fn attach_vnode_watches(
+    mut watches: VnodeWatches,
+    root: str,
+    files: [WatchPath]
+) -> bool needs { std.sys.Fs, std.os.Libc, std.os.KqueueSys } {
+    if !(std.os.target() is .MacOs) { return false }
+    if watches.queue < 0 {
+        watches.queue = open_vnode_queue() ?? -1
+        if watches.queue < 0 { return false }
+    }
+    let complete = true
+    for file in files {
+        if file.root_len != root.len() || !file.lexical.starts_with(root) { continue }
+        let index = watches.entries.len()
+        if watch_vnode(watches.queue, index, file.lexical) is .Some(entry) {
+            watches.entries.push(move entry)
+        } else {
+            complete = false
+        }
+    }
+    complete
+}
+
+priv fn pump_vnode_events(
+    mut watches: VnodeWatches,
+    mut paths: Vec<str>
+) -> bool needs { std.sys.Fs, std.os.Libc, std.os.KqueueSys } fails { std.os.Errno } {
+    let complete = true
+    let timeout = std.os.Timespec { sec: 0, nsec: 0 }
+    // Bound each drain so continuous writes cannot starve a shutdown request.
+    for _ in 0..watches.entries.len() {
+        let event = std.os.Kevent64.zero()
+        let count = std.os.KqueueSys.kevent64_one(
+            watches.queue, std.os.Kevent64.zero(), 0, mut event, 1, 0, .Some(timeout)
+        )?
+        if count == 0 { break }
+        let index = event.udata
+        let parent = watches.entries[index].watching_parent
+        if parent || event.fflags & VNODE_RETIRED != 0 {
+            let next = watch_vnode(watches.queue, index, watches.entries[index].path)
+            if next is .Some(entry) {
+                std.sys.close_raw(watches.entries[index].descriptor)
+                watches.entries[index] = move entry
+                // Another child of the directory changed.
+                if parent && watches.entries[index].watching_parent { continue }
+            } else {
+                // Keep the old descriptor until shutdown. The editor still polls the path.
+                complete = false
+            }
+        }
+        paths.push(watches.entries[index].path.clone())
+    }
+    complete
+}
+
+priv fn open_vnode_queue() -> i32 needs { std.os.Libc, std.os.KqueueSys } fails { std.os.Errno } {
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let queue = std.os.KqueueSys.kqueue()?
+    errdefer std.sys.close_raw(queue)
+    std.sys.close_on_exec(queue)?
+    queue
+}
+
+// A missing file has no vnode yet. Its nearest directory signals when we
+// should try the path again, including after an atomic save or deletion.
+priv fn watch_vnode(
+    queue: i32,
+    index: u64,
+    path: str
+) -> Option<VnodeEntry> needs { std.sys.Fs, std.os.Libc, std.os.KqueueSys } {
+    let flags = O_EVTONLY | std.os.O_CLOEXEC
+    let file = try std.os.Libc.open(path, flags, 0)
+    let descriptor = match file {
+        .Ok(fd) => fd,
+        .Err(error) if error.code == std.os.ENOENT => {
+            let directory = existing_parent(path)?
+            (try std.os.Libc.open(directory, flags | std.os.o_directory(), 0)).ok()?
+        },
+        .Err(_) => return .None,
+    }
+    let change = std.os.Kevent64 {
+        ident: descriptor.to_u64(), filter: EVFILT_VNODE, flags: std.os.EV_ADD | std.os.EV_CLEAR,
+        fflags: VNODE_CHANGES, udata: index
+    }
+    let none = std.os.Kevent64.zero()
+    if (try std.os.KqueueSys.kevent64_one(queue, change, 1, mut none, 0, 0, .None)).is_err() {
+        std.sys.close_raw(descriptor)
+        return .None
+    }
+    .Some(VnodeEntry { descriptor, path: path.clone(), watching_parent: file.is_err() })
+}

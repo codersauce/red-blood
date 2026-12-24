@@ -21,6 +21,8 @@ priv struct WatchPlan {
 priv struct WatchPath {
     priv lexical: str
     priv native: str
+    // The exact parent chosen by existing_parent, even with nested watch roots.
+    priv root_len: u64
 }
 
 /// Improvement 7. Start lazily on the first nonempty submission. Watch
@@ -56,7 +58,7 @@ priv fn file_watch_loop(
             },
         }
         defer watch.Watch.close(move stream)
-        run_watch_stream(worker, mut stream, mut plan) catch {
+        provide { std.os.KqueueSys } { run_watch_stream(worker, mut stream, mut plan)? } catch {
             error => {
                 worker.report(.Unavailable("open-file watcher error: ${error.kind.message()}"))
                 return
@@ -71,7 +73,9 @@ priv fn run_watch_stream(
     worker: FileWatchWorker,
     mut stream: watch.Watch,
     mut plan: WatchPlan
-) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.KqueueSys, tty.WakeSys } fails { std.sys.IoError } {
+    let vnodes = VnodeWatches {}
+    defer close_vnode_watches(move vnodes)
     let roots: Map<u32, str> = []
     let reconcile = true
     while !worker.requests.is_closed() {
@@ -79,11 +83,21 @@ priv fn run_watch_stream(
             for root in roots.values_view() {
                 if !plan.roots.contains(root) { return }
             }
-            attach_watch_roots(worker, mut stream, mut roots, plan.roots)
+            close_vnode_watches(move vnodes)
+            vnodes = VnodeWatches {}
+            attach_watch_roots(worker, mut stream, mut roots, mut vnodes, plan)
             reconcile = false
         }
         if !roots.is_empty() { pump_file_events(worker, mut stream, roots, plan.files)? }
-        let request = if roots.is_empty() {
+        if std.os.target() is .MacOs && !vnodes.entries.is_empty() {
+            let paths: Vec<str> = []
+            let complete = pump_vnode_events(mut vnodes, mut paths) catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "watch files")
+            }
+            if !paths.is_empty() { worker.report(.Changed(move paths)) }
+            if !complete { worker.report(.Error("failed to renew open-file watch")) }
+        }
+        let request = if roots.is_empty() && vnodes.entries.is_empty() {
             (try worker.requests.recv()).ok()
         } else {
             worker.requests.recv_timeout(WATCH_PUMP_INTERVAL).ok()
@@ -114,7 +128,7 @@ priv fn watch_plan(request: FileWatchRequest) -> WatchPlan needs { std.sys.Fs } 
             std.sys.pal_watch_darwin_canonical(root) ?? root.clone()
         } else { root.clone() }
         let suffix: view str = path[root.len()..]
-        plan.files.push(WatchPath { lexical: path.clone(), native: "$directory$suffix" })
+        plan.files.push(WatchPath { lexical: path.clone(), native: "$directory$suffix", root_len: root.len() })
     }
     move plan
 }
@@ -123,14 +137,15 @@ priv fn attach_watch_roots(
     worker: FileWatchWorker,
     mut stream: watch.Watch,
     mut roots: Map<u32, str>,
-    desired: [str]
-) needs { std.sys.Fs, tty.WakeSys } {
-    for root in desired {
+    mut vnodes: VnodeWatches,
+    plan: WatchPlan
+) needs { std.sys.Fs, std.os.Libc, std.os.KqueueSys, tty.WakeSys } {
+    for root in plan.roots {
         if worker.requests.is_closed() { return }
         if roots.values_view().any({ attached => attached == root }) { continue }
         if stream.attach(root) is .Some(id) {
             roots.insert(id, root.clone())
-        } else {
+        } else if !attach_vnode_watches(mut vnodes, root, plan.files) {
             worker.report(.Error("failed to watch $root"))
         }
     }
