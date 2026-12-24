@@ -107,6 +107,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** close the suggestions, then hand Escape to the Vim engine like any other key.
 - **The port** has no suggestions before phase 6, which should do it that way. Found by `tools/compare-sessions`.
 
+### red 0.17.0: `gv` selects one character too many after a change
+
+- **Where:** `capture_last_visual_selection` in `src/editor.rs:26177`. The end of the selection is a mark on its last character. An edit that replaces that character moves the mark behind the new text (`src/undo.rs:157`).
+- **What happens:** select the last word of a line, change it with `U`, `~`, `rx` or `c`, then press `gv`. The selection now has the line break too, so `d` joins the line with the next one.
+- **Shortest test:** a file with the lines `one bee` and `two`, and the keys `wveUgvd`. red leaves `one two`, Neovim leaves `one ` and `two`.
+- **Status:** confirmed with the release build and with Neovim 0.12.2.
+- **Fix:** keep the mark on the last character of the new text, for example by moving a mark right behind the selection instead, and stepping back one character for `gv`.
+- **The port** does what Neovim does, except in the middle of a line, where both reds select one character too many (`veUgvd`). Found by `tools/compare-keys --edit`.
+
 ### red 0.17.0: `dd` can delete two lines at a form feed
 
 - **Where:** red's text buffer uses `ropey` with its default features (`Cargo.toml:122`), which also end a line at VT, FF, NEL, U+2028, U+2029 and a lone `\r`. vimlet's `line_end` (`src/text.rs:101`) only ends one at `\n`.
@@ -500,3 +509,17 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 
 - **Status:** confirmed, also in 0.0.21. The issue is open.
 - **The port** works around it: `red/syntax/syntax_indent/indentation.blood` copies `request.language` first.
+
+### `blood check` accepts borrowed text that the test build refuses
+
+- **Where:** the compiler, error `BorrowedWrite`
+- **What happens:** two expressions with borrowed text pass `blood check`, and building the tests then stops with `BorrowedWrite`.
+- **Status:** seen twice in `red/editor`, not confirmed by a small test yet.
+- **The port** clones the text there.
+
+### Reading a borrowed message through `Option.get()` can go wrong
+
+- **Where:** probably the compiler's ownership rules
+- **What happens:** a notification that was borrowed with `Option.get()` had wrong contents when it was read.
+- **Status:** suspected, not confirmed by a small test yet.
+- **The port** matches on the value with `is .Some(...)` instead.
