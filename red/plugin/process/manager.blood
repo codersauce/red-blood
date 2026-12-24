@@ -1,0 +1,180 @@
+// Permission-checked plugin children from src/plugin/process.rs.
+// Improvement 3 replaces the supervisor, polling interval and pipe threads
+// with child mailboxes. Only the editor dispatches plugin events.
+namespace red.plugin
+
+/// Count admitted jobs by owner, including launches, until Exit is queued.
+pub const MAX_PROCESSES_PER_PLUGIN: u64 = 16
+/// Manager-wide pending limit. Spec.events bounds each separate transport
+/// queue. Stop calling next at this limit so full mailboxes pause reads.
+priv const MAX_PENDING_PROCESS_EVENTS: u64 = 16
+/// Both streams use Lines with Skip. Count LF, discard oversized lines,
+/// strip all trailing CR/LF and decode lossily, including a final partial line.
+priv const MAX_PROCESS_LINE_BYTES: u64 = 256 * 1024
+/// Raw per stream. Deliver once at EOF or report Limit once and drain.
+priv const MAX_PROCESS_RAW_OUTPUT_BYTES: u64 = 2 * 1024 * 1024
+/// One Pipe write followed by close_input. Ignore EPIPE from rejecting hooks.
+priv const MAX_PROCESS_STDIN_BYTES: u64 = 16 * 1024 * 1024
+
+priv const INHERITED_ENVIRONMENT_KEYS: [str; 25] = [
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
+    "LANG", "LC_ALL", "TERM", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "SYSTEMROOT",
+    "SystemRoot", "WINDIR", "COMSPEC", "ComSpec", "PATHEXT", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH",
+]
+
+/// Opaque transport identity. A test layer can issue IDs without spawning.
+@derive(Copy, Eq)
+pub enum PluginProgram {
+    Live(red.system.children.Id)
+    Recorded(u64)
+}
+
+/// Nonblocking operations only. Managers never shut down the shared service.
+pub service PluginPrograms {
+    fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error }
+    fn write(program: PluginProgram, bytes: [u8]) -> u64 fails { red.system.children.Error }
+    fn close_input(program: PluginProgram)
+    fn next(program: PluginProgram) -> Option<red.system.children.Event> fails { red.system.children.Error }
+    fn stop(program: PluginProgram)
+    fn release(program: PluginProgram)
+}
+
+pub bundle Mailboxes = { PluginPrograms }
+pub bundle PluginEnvironment = { std.sys.Env }
+pub bundle ProcessLaunch = { Mailboxes, PluginEnvironment, std.sys.Random }
+
+@derive(Default, Eq, Show)
+pub struct ProcessSpawnOptions {
+    pub command: str
+    pub args: Vec<str> = []
+    pub cwd: Option<std.path.OsPath> = .None
+    pub stdin: Option<str> = .None
+    pub env: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub raw_output: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ProcessEvent {
+    Stdout { plugin_name: str, process_id: str, line: str }
+    Stderr { plugin_name: str, process_id: str, line: str }
+    Exit { plugin_name: str, process_id: str, code: Option<i32> }
+    Error { plugin_name: str, process_id: str, message: str }
+}
+
+priv struct ManagedProcess {
+    priv plugin_name: str
+    priv program: PluginProgram
+    priv command: str
+    priv raw_output: bool
+    /// Finished may owe both an error and an Exit with just one queue slot free.
+    priv pending_exit: Option<ProcessEvent> = .None
+}
+
+/// Keys are plugin-visible UUIDs, never service IDs or PIDs. Defer shutdown
+/// inside the same PluginPrograms layer. Replacement first calls shutdown_plugin.
+pub linear struct ProcessManager {
+    priv permissions: std.BTreeMap<str, red.config.PluginPermissions>
+    priv processes: std.BTreeMap<str, ManagedProcess> = std.BTreeMap.new()
+    priv pending_events: Vec<ProcessEvent> = []
+    /// Resume polling after this ID to avoid starving quieter children.
+    priv last_polled: Option<str> = .None
+}
+
+pub layer PluginPrograms.Live(children: red.system.children.Service): PluginPrograms needs { std.sys.Clock } {
+    fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error } {
+        .Live(children.start(move spec, .None)?)
+    }
+
+    fn write(program: PluginProgram, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        children.write(id, bytes)?
+    }
+
+    fn close_input(program: PluginProgram) {
+        if program is .Live(id) { children.close_input(id) }
+    }
+
+    fn next(program: PluginProgram) -> Option<red.system.children.Event> fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        children.next(id)?
+    }
+
+    fn stop(program: PluginProgram) {
+        if program is .Live(id) { children.stop(id, .Some(.Kill)) }
+    }
+
+    fn release(program: PluginProgram) {
+        if program is .Live(id) { children.release(id) }
+    }
+}
+
+/// Require command, reject unknown fields and use snake_case defaults.
+pub fn ProcessSpawnOptions.from_json(value: std.json.Value) -> ProcessSpawnOptions fails { PluginError } {
+    fail todo.port<PluginError>("src/plugin/process.rs:82 ProcessSpawnOptions")
+}
+
+/// Preserve raw environment bytes. Validate even keys that are absent.
+pub fn inherited_environment(
+    extra_keys: [str]
+) -> Vec<std.sys.EnvEntryBytes> needs { PluginEnvironment } fails { PluginError } {
+    fail todo.port<PluginError>("src/plugin/process.rs:62 inherited_environment")
+}
+
+pub fn ProcessManager.new(move permissions: std.BTreeMap<str, red.config.PluginPermissions>) -> ProcessManager {
+    ProcessManager { permissions: move permissions }
+}
+
+/// Refresh, check the exact command, stdin size and owner count in that order.
+/// Use direct argv, Replace with base keys and approved overrides, Own and
+/// Drained. Admission returns a UUID. Late launch failure yields Error then Exit.
+pub fn ProcessManager.spawn(
+    mut manager: ProcessManager,
+    plugin_name: str,
+    move options: ProcessSpawnOptions
+) -> str needs { ProcessLaunch } fails { PluginError } {
+    fail todo.port<PluginError>("src/plugin/process.rs:175 spawn")
+}
+
+/// Check permission before refreshing. Ignore unknown and foreign IDs.
+/// Stop retains the mailbox so the owner still receives output and Exit.
+pub fn ProcessManager.kill(
+    mut manager: ProcessManager,
+    plugin_name: str,
+    process_id: str
+) needs { Mailboxes } fails { PluginError } {
+    fail todo.port<PluginError>("src/plugin/process.rs:302 kill")
+}
+
+/// Drain up to the manager-wide limit. Poll again after a full batch.
+pub fn ProcessManager.poll_events(mut manager: ProcessManager) -> Vec<ProcessEvent> needs { Mailboxes } {
+    todo.port("src/plugin/process.rs:315 poll_events")
+}
+
+pub fn ProcessManager.active_process_count(manager: ProcessManager, plugin_name: str) -> u64 {
+    todo.port("src/plugin/process.rs:320 active_process_count")
+}
+
+/// Release only this owner's mailboxes, including launches, and purge its
+/// pending events before reusing the plugin name. Release discards late output.
+pub fn ProcessManager.shutdown_plugin(mut manager: ProcessManager, plugin_name: str) needs { Mailboxes } {
+    todo.port("src/plugin/process.rs:327 shutdown_plugin")
+}
+
+/// Release all remaining IDs before the editor joins the shared worker.
+pub fn ProcessManager.shutdown(move manager: ProcessManager) needs { Mailboxes } {
+    let ProcessManager { processes, .. } = move manager
+    while processes.pop_first() is .Some(entry) { PluginPrograms.release(entry.1.program) }
+}
+
+/// Extra inherited keys apply to the plugin's RPC process only.
+pub fn ProcessManager.inherited_environment_keys(manager: ProcessManager, plugin_name: str) -> Vec<str> {
+    todo.port("src/plugin/process.rs:366 inherited_environment_keys")
+}
+
+priv fn is_allowed_environment_key(key: str) -> bool {
+    key is "GIT_PAGER" | "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_TERMINAL_PROMPT"
+        | "GIT_OPTIONAL_LOCKS" | "LC_ALL" | "LANG" | "NO_COLOR" | "RED_PROCESS_EDITOR_CONTENT"
+}
