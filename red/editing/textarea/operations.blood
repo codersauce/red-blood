@@ -1,0 +1,144 @@
+// Host operations and wrapped-row motion from src/editing/textarea/vim.rs.
+namespace red.editing
+
+// Embedded formatting follows Vim's default text width even on wider screens.
+priv const AREA_FORMAT_WIDTH: u64 = 79
+
+priv fn area_apply_operation(
+    mut area: TextArea,
+    operation: vimlet.HostOperation,
+    layout: red.text.text_layout.LayoutOptions,
+    key: Option<vimlet.Key>,
+    operator: bool
+) -> vimlet.HostOutcome needs { AreaEditServices } {
+    if !operation.is_current(area_version(area)) { return .Rejected }
+    match operation.kind {
+        .Move { cursor, selection } => {
+            let preferred = area.state.preferred_column
+            let reference = (area.cursor_byte.value, area.cursor())
+            area_place(mut area, reference, cursor, selection)
+            if key is .Some(.Up) | .Some(.Down) | .Some(.Char('j' | 'k')) {
+                area.state.preferred_column = preferred
+            }
+        },
+        .Edit { replacements, cursor, selection, transaction } => {
+            let destination = cursor
+            let column: Option<u64> = .None
+            if transaction == .BreakInsert {
+                destination = area_insert_target(mut area, key, cursor, layout)
+                if key is .Some(.Up) | .Some(.Down) { column = area.state.preferred_column }
+            }
+            let outcome = area_apply_edits(mut area, replacements, destination, selection, transaction)
+            area.state.preferred_column = column
+            return move outcome
+        },
+        .History { command, count } => {
+            for _ in 0..count {
+                let changed = match command {
+                    .Undo => area.undo(),
+                    .Redo => area.redo(),
+                    .UndoLine => return .Rejected,
+                }
+                if !changed { break }
+            }
+            area.selection = .None
+            area.state.selection_anchor = .None
+        },
+        .Transform { operator: .Format, range, .. } => return area_format(mut area, range, layout),
+        .Resolve { request, count } => return area_resolve(mut area, request, count, layout, operator),
+        _ => return .Rejected,
+    }
+    .Applied { edits: [], changed: area_version(area) != operation.expected }
+}
+
+priv fn area_insert_target(
+    mut area: TextArea,
+    key: Option<vimlet.Key>,
+    cursor: vimlet.ByteOffset,
+    layout: red.text.text_layout.LayoutOptions
+) -> vimlet.ByteOffset {
+    let source = MotionText { rope: area.buffer.contents_snapshot() }
+    let byte = area.cursor_byte.value
+    let value: u64 = match key {
+        .Some(.Left) => source.prev_grapheme(byte),
+        .Some(.Right) => source.next_grapheme(byte),
+        .Some(.Home) => 0,
+        .Some(.End) => source.len_bytes(),
+        .Some(.Up) | .Some(.Down) => return area_row_target(mut area, layout, key is .Some(.Up), 1),
+        _ => return cursor,
+    }
+    vimlet.ByteOffset { value }
+}
+
+priv fn area_format(
+    mut area: TextArea,
+    range: vimlet.ResolvedRange,
+    layout: red.text.text_layout.LayoutOptions
+) -> vimlet.HostOutcome needs { AreaEditServices } {
+    let source = MotionText { rope: area.buffer.contents_snapshot() }
+    let first = range.ranges[0].start.value
+    let last = range.ranges[range.ranges.len() - 1].end.value
+    let start = source.line_start(first)
+    let end = if last > start && source.line_start(last) == last { last } else { source.next_line(last) }
+    let paragraph = source.rope.byte_slice(start, end).to_str()
+    let width = std.num.clamp(layout.width, 1, AREA_FORMAT_WIDTH)
+    let tabs = red.text.tab_stops.TabStops.from_width(layout.tab_width)
+    let formatted = reflow_text(paragraph, width, tabs, plain_line)
+
+    // Place the cursor at the first nonblank on the last formatted line.
+    let stop = formatted.len()
+    while stop > 0 && formatted.byte(stop - 1) is '\n' | '\r' { stop -= 1 }
+    let body: view str = formatted[..stop]
+    let line: u64 = if (try body.rfind("\n")) is .Ok(index) { index + 1 } else { 0 }
+    let cursor = vimlet.ByteOffset { value: start + stop - reflow_trim_start(body[line..]).len() }
+    let edit = vimlet.Replacement { range: vimlet.TextRange.new(start, end), text: move formatted }
+    area_apply_edits(mut area, [edit], cursor, .None, .Atomic)
+}
+
+priv fn area_resolve(
+    mut area: TextArea,
+    request: vimlet.TargetRequest,
+    count: u64,
+    layout: red.text.text_layout.LayoutOptions,
+    operator: bool
+) -> vimlet.HostOutcome {
+    match request {
+        .Geometry(id) if id == ROW_UP || id == ROW_DOWN => {
+            let target = area_row_target(mut area, layout, id == ROW_UP, count)
+            .Target(vimlet.ResolvedRange.character(target.value, target.value))
+        },
+        .Block(selection) => {
+            let source = MotionText { rope: area.buffer.contents_snapshot() }
+            let geometry = vimlet.TerminalGeometry { tabstop: layout.tab_width }
+            let document = area_view(source, geometry, area_version(area), area.cursor_byte, area.selection)
+            .Target(vimlet.MotionResolver.from_view(document).block_range(selection))
+        },
+        .Search { backward, repeat: true } => {
+            let .Some(last) = area.last_search else { return .Rejected }
+            area_search_target(area, last.0, last.1 != backward, count, operator)
+        },
+        _ => .Rejected,
+    }
+}
+
+priv fn area_row_target(
+    mut area: TextArea,
+    options: red.text.text_layout.LayoutOptions,
+    up: bool,
+    count: u64
+) -> vimlet.ByteOffset {
+    let source = MotionText { rope: area.buffer.contents_snapshot() }
+    let contents = source.slice(0, source.len_bytes())
+    let text = contents.as_str()
+    let layout = red.text.text_layout.TextLayout.new(text, options)
+    let .Some(position) = layout.position(area.cursor()) else { return area.cursor_byte }
+    let column = area.state.preferred_column ?? position.column
+    area.state.preferred_column = .Some(column)
+    let row = if up {
+        position.row.saturating_sub(count)
+    } else {
+        std.num.min(position.row.saturating_add(count), layout.rows().len().saturating_sub(1))
+    }
+    let .Some(offset) = layout.nearest_offset_on_row(row, column) else { return area.cursor_byte }
+    vimlet.ByteOffset { value: red.text.unicode_utils.grapheme_to_byte(text, offset) }
+}
