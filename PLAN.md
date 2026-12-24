@@ -118,6 +118,8 @@ The port covers 201,625 lines of red and 6,688 of vimlet. Left out:
 - **A journal record that doesn't fit.** The first `--resume` already has to do the same, without crashing.
 - **Old sessions that have to stay.** One session is open, another is detached and running. Both are saved, and older than the newest 20. The clean-up has to leave them alone, and may only delete them after they've ended. A third one has ended, but has unsaved edits in its journal, so it has to stay as well.
 
+`tools/crash-red` does the killing with random keys, and `tools/check-recovery` runs the three tests, except for the detached session of phase 9. `tools/compare-sessions` types the same random keys into both editors and compares the session files they leave behind. `tools/time-letters` measures typing in a big file while snapshots are written.
+
 **Fixed problems.** `probes/redproblems/run.py` shows eight problems in Rust red (checked). Each phase runs it on the port for the features it has, and none may show up.
 
 **Linux.** Every phase ends with these checks on macOS and on Linux arm64, which runs in a container on this Mac. From the end of phase 2 on, GitHub Actions runs them on Linux x86-64 too. The machines there can change from run to run, so speed only gets compared with Rust red in the same run.
@@ -609,6 +611,7 @@ The command palette, pickers, substitute, macros, multiple cursors, comments, mo
 Highlighting, text objects, indentation, code exploring, and `red plugin install` for language packs.
 
 - **Done when** both versions give the same colors, objects and indentation on sample files for every bundled language, and `red plugin install` adds a language pack from the catalog, from GitHub and from a folder. A long editing run must not leak memory from C.
+- **When the editor starts using it:** pasting several lines into a raw string in Rust code must not change their indentation. The paste in `red/editor` doesn't know about strings yet.
 - **Speed:** the phase 3 limits, now with highlighting on.
 - **If we stop here,** it's an editor for code, without completion.
 
@@ -617,6 +620,7 @@ Highlighting, text objects, indentation, code exploring, and `red plugin install
 The client, completion, snippets, diagnostics, hover, signature help, rename, code actions, workspace edits, format on save, language tools and Copilot.
 
 - **Done when** a scripted server gets the same messages from both versions, a failed workspace edit leaves every file as it was, and rust-analyzer and a TypeScript server work in a real project.
+- **Don't forget:** Saving also removes spaces at the ends of lines without any language server, and that's on by default. Escape with open suggestions has to go through the Vim engine, or a count such as `3i` gets lost, as in Rust red (`BUGS.md`). Then `tools/compare-sessions` can leave both switched on.
 - **Speed:** `interaction_bench.py signature`, which types while a stand-in server answers, and `edit_replay_bench.py --lsp incremental`.
 - **If we stop here,** you can write code in it every day, without plugins.
 
@@ -754,7 +758,6 @@ From steps 3a and 3b:
 - If the last line is taller than the window and there's a `scrolloff`, `G` moves the view up by the margin at once. Rust red does that at its next full paint.
 - A `scrolloff` or `sidescrolloff` takes at most half the window, as in Vim, and a `sidescroll` ends before the other margin. With larger ones, Rust red's view jumps back and forth. You approved this (improvement 33).
 - A count before a key whose actions contain `Suspend`, such as `3` before Ctrl-Z, suspends once. Rust red stops three times. You approved this.
-- The log file gets opened again for each entry, so after a rotation the port writes to the new file.
 - Colors that get blended can differ by one step of 256 from Rust red on macOS, because Apple's `powf` rounds two values differently. On Linux both agree.
 - In very big files, comparing two versions of a text can run out of its time earlier, and then shows one large change instead of several small ones.
 

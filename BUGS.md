@@ -98,6 +98,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: with suggestions open, a count before typed text gets lost
+
+- **Where:** `src/ui/completion.rs:844`. While suggestions are open, Escape closes them and switches to Normal mode directly. The Vim engine, which would repeat the text, never sees the key, and `cancel_pending` throws the count away (`src/editor.rs:18331`).
+- **What happens:** `2o`, `b`, Escape should add two lines with `b`. If the file has a word that starts with `b`, suggestions open, and only one line appears. `3i`, `3a`, `3A` and `3O` behave the same. Without suggestions the count works, so it looks random.
+- **Shortest test:** a file with the line `alpha beta` and the keys `2ob`, Escape.
+- **Status:** confirmed with the release build. Neovim adds two lines, and so do red's own replayed keys, which have no suggestions.
+- **Fix:** close the suggestions, then hand Escape to the Vim engine like any other key.
+- **The port** has no suggestions before phase 6, which should do it that way. Found by `tools/compare-sessions`.
+
 ### red 0.17.0: `dd` can delete two lines at a form feed
 
 - **Where:** red's text buffer uses `ropey` with its default features (`Cargo.toml:122`), which also end a line at VT, FF, NEL, U+2028, U+2029 and a lone `\r`. vimlet's `line_end` (`src/text.rs:101`) only ends one at `\n`.
