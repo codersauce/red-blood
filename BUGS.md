@@ -144,6 +144,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/rendering.rs:3265` | A theme whose cursor line has no background gets no highlighting of matching brackets. |
 | `src/matchit.rs:161` | A pair of two equal characters, such as `["\|", "\|"]`, never gets a partner. |
 | `src/undo.rs:515,675` | If two edits get joined after a jump back to an older branch, the check of a restored session rejects the undo tree. A macro would have to do it, and I found no way to get there. |
+| `src/plugin/package.rs:424` | A plugin's `companion.command` may be a link to a program outside the package. The check follows the link and doesn't look where it leads. Whoever installs a package trusts its program anyway, so little is lost. |
 | `src/clipboard.rs:320` | "text kept in Red's register" appears twice for a detached copy of more than 1 MB. |
 | `src/command.rs:135` | `e` finds the command `edit` as the initials of its one word, so a command that should need its full name doesn't. |
 | `src/editor.rs:16023` | `:p`, `:ps`, `:cd` and `:L` do nothing, and show no message. The command list takes them for the initials of `plugins`, `plugin-status`, `config-diagnostics` and `LspStatus`, but only the full names run. |
