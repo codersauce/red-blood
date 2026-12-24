@@ -1,0 +1,112 @@
+// Rust red reads its cache before the first frame and waits for it. Here a worker does it, so other things can come first.
+namespace red.editor
+
+priv fn cached_stage(dir: str) -> LateStage needs { ReplayServices, std.sys.Env.TestControl } fails {
+    Error, std.sys.IoError, red.text.buffer.Error
+} {
+    let stage = late_stage(dir)?
+    stage.editor.enable_report_cache(std.path.OsPath.from_str("$dir/cache"))
+    let work = stage.editor.take_report_work(0, false)
+    assert work.len() == 1 && work[0] is .Load(_)
+    move stage
+}
+
+/// The worker found one problem in the open file, and the text was at this revision.
+priv fn found_problem(stage: LateStage, revision: u64) -> ReportAnswer {
+    let assert .Some(uri) = known_uri(stage.editor.servers, stage.editor.documents.buffers[0])
+    .Loaded { problems: [], reports: [KnownReports {
+        uri: uri.to_owned(), producer: "one", push: [test_problem((0, 0), (0, 3))], pull: [], revision: .Some(revision)
+    }] }
+}
+
+priv fn shown_count(stage: LateStage) -> u64 {
+    let uri = known_uri(stage.editor.servers, stage.editor.documents.buffers[0])
+    if document_reports(stage.editor.servers.reports, uri) is .Some(document) { document.merged.len() } else { 0 }
+}
+
+test "older reports don't show if somebody has typed or the server was faster" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = cached_stage(dir.path())?
+            let revision = stage.editor.documents.buffers[0].revision()
+            run(mut stage, .Edits(.InsertString("a ")))?
+            stage.editor.finish_report_work(found_problem(stage, revision), stage.services)
+            assert shown_count(stage) == 0
+
+            let assert .Some(known) = known_uri(stage.editor.servers, stage.editor.documents.buffers[0])
+            let uri = known.to_owned()
+            // The server says that the file is fine.
+            update_reports(mut stage.editor.servers.reports, uri, "one", .Push, [])
+            let current = stage.editor.documents.buffers[0].revision()
+            stage.editor.finish_report_work(found_problem(stage, current), stage.services)
+            assert shown_count(stage) == 0
+            assert !has_provisional_reports(stage.editor.servers.reports)
+        }
+    }
+}
+
+test "red asks for new reports as soon as a server is ready" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            for restored in [false, true] {
+                let script = Mutex.new(StandIns {})
+                defer { let _ = Mutex.into_inner(move script) }
+                let stage = cached_stage(dir.path())?
+                let shown = stage.editor.documents.buffers[0].revision()
+                if restored {
+                    stage.editor.finish_report_work(found_problem(stage, shown), stage.services)
+                    assert shown_count(stage) == 1 && has_provisional_reports(stage.editor.servers.reports)
+                }
+                let _ = open_shown_document(mut stage.editor, 0, stage.services)?
+                let lookups = stage.editor.take_server_lookups()
+                find_servers(mut stage, lookups[0])
+                expect_heard(heard(mut stage, script)?, ["textDocument/didOpen one\n"])
+                deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+                exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+                let asked = script.with { state => state.servers[0].sent.any { message =>
+                    sent_method(message) == "textDocument/diagnostic"
+                } }
+                assert asked == restored
+            }
+        }
+    }
+}
+
+test "red writes its reports down after a pause, one version at a time, and again after a failure" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = cached_stage(dir.path())?
+            let second: u64 = 1_000_000_000
+            // What an earlier session said is on the disk already.
+            stage.editor.finish_report_work(found_problem(stage, stage.editor.documents.buffers[0].revision()), stage.services)
+            assert stage.editor.take_report_work(9 * second, false).is_empty()
+
+            update_reports(mut stage.editor.servers.reports, "file:///a.zz", "one", .Push, [test_problem((0, 0), (0, 3))])
+            assert stage.editor.take_report_work(10 * second, false).is_empty()
+            assert next_report_work(stage.editor.servers.cache, .None) == .Some(12 * second)
+            assert next_report_work(stage.editor.servers.cache, .Some(11 * second)) == .Some(11 * second)
+            let work = stage.editor.take_report_work(12 * second, false)
+            assert work.len() == 1 && work[0] is .Save(snapshot) && snapshot.reports.len() == 2
+
+            update_reports(mut stage.editor.servers.reports, "file:///a.zz", "one", .Push, [])
+            assert stage.editor.take_report_work(20 * second, false).is_empty()
+            assert next_report_work(stage.editor.servers.cache, .None) is .None
+            stage.editor.finish_report_work(.Saved(.Err(Error { message: "disk full" })), stage.services)
+            let again = stage.editor.take_report_work(22 * second, false)
+            assert again.len() == 1 && again[0] is .Save(_)
+            stage.editor.finish_report_work(.Saved(.Ok(())), stage.services)
+            assert stage.editor.take_report_work(90 * second, false).is_empty()
+
+            // At the end red doesn't wait.
+            remove_reports(mut stage.editor.servers.reports, "file:///a.zz")
+            assert stage.editor.take_report_work(91 * second, true).len() == 1
+            assert stage.editor.take_report_work(91 * second, true).is_empty()
+        }
+    }
+}
