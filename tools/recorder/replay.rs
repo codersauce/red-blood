@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use red::buffer::{load_startup_buffers, Buffer};
 use red::config::Config;
-use red::editor::recorder::{use_scripted_servers, Recording};
+use red::editor::recorder::{plugins, use_scripted_servers, Recording};
 use red::editor::Editor;
 use red::lsp::{LspClient, LspManager};
 use red::theme::Theme;
@@ -32,7 +32,8 @@ fn main() {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(replay(&text))
         });
-        if !matches!(done.unwrap().join(), Ok(Ok(()))) {
+        let result = done.unwrap().join();
+        if !matches!(result, Ok(Ok(()))) {
             eprintln!("failed: {path}");
             failed = true;
         }
@@ -92,7 +93,8 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, text)?;
     }
-    let buffers = if start.folder.is_some() {
+    let stand_ins = start.folder.is_some() && !plugins::wanted(&recording);
+    let buffers = if stand_ins {
         // Like a user who starts red with these files. The recordings of one process are played one after the other.
         std::env::set_current_dir(folder.path())?;
         let files: Vec<_> = start.buffers.iter().filter_map(|(file, _)| file.clone()).collect();
@@ -111,7 +113,7 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         None => Theme::default(),
     };
     let (width, height) = (start.size.0.into(), start.size.1.into());
-    let lsp: Box<dyn LspClient> = if start.folder.is_some() {
+    let lsp: Box<dyn LspClient> = if stand_ins {
         use_scripted_servers();
         Box::new(LspManager::new(config.lsp.clone()))
     } else {
@@ -120,6 +122,9 @@ async fn replay(text: &str) -> anyhow::Result<()> {
     let mut editor = Editor::test_with_size(lsp, width, height, config, theme, buffers)?;
     editor.test_disable_terminal_output();
     editor.replay_set(&start.state)?;
+    if plugins::wanted(&recording) {
+        return plugins::play(editor, &recording, folder.path()).await;
+    }
     for step in &recording.steps {
         let _ = editor.replay_input(step.input.clone()).await; // The recorder notes errors.
     }

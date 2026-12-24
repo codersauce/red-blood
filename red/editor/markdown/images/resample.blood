@@ -1,7 +1,29 @@
-// Raster fitting and cropping from src/editor/markdown_images.rs. Match image
-// 0.25.10 imageops/sample.rs, including f32 weights and final channel rounding.
-// Use Lanczos3 if either axis shrinks, Catmull-Rom otherwise.
+// Raster fitting and cropping from src/editor/markdown_images.rs. Resizing follows
+// image 0.25.10 imageops/sample.rs, keeping only one intermediate row at a time.
 namespace red.editor
+
+// Fixed-point scale for the internal sinf approximation only.
+priv const LANCZOS_UNIT: u64 = 1 << 60
+
+@derive(Copy)
+priv enum ImageFilter {
+    Lanczos3
+    CatmullRom
+}
+
+// Each destination coordinate uses consecutive source pixels and a slice
+// of the axis's shared weight buffer.
+@derive(Copy)
+priv struct SampleSpan {
+    priv left: u64
+    priv start: u64
+    priv end: u64
+}
+
+priv struct SampleAxis {
+    priv spans: Vec<SampleSpan>
+    priv weights: Vec<f32>
+}
 
 priv fn crop_rgba(
     rgba: [u8],
@@ -9,17 +31,221 @@ priv fn crop_rgba(
     height: u32,
     source: Option<KittySourceRect>
 ) -> (u32, u32, Vec<u8>) {
-    todo.port("src/editor/markdown_images.rs:2389 crop_rgba")
+    let .Some(rect) = source else {
+        return (std.num.max(width, 1), std.num.max(height, 1), rgba.to_vec())
+    }
+    if width == 0 || height == 0 || rect.w == 0 || rect.h == 0 {
+        return (std.num.max(width, 1), std.num.max(height, 1), rgba.to_vec())
+    }
+
+    let x = std.num.min(rect.x, width - 1)
+    let y = std.num.min(rect.y, height - 1)
+    let crop_w = std.num.min(rect.w, width - x)
+    let crop_h = std.num.min(rect.h, height - y)
+    let stride = crop_w.to_u64() * 4
+    let cropped: Vec<u8> = Vec.with_capacity(stride * crop_h.to_u64())
+    for row in y..y + crop_h {
+        let start = (row * width + x).to_u64() * 4
+        let end = start + stride
+        if end <= rgba.len() { cropped.push_bytes(rgba[start..end]) }
+    }
+    (crop_w, crop_h, move cropped)
 }
 
 priv fn fit_inside(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    todo.port("src/editor/markdown_images.rs:2428 fit_inside")
+    if src_w == 0 || src_h == 0 { return (1, 1) }
+    let width = std.num.min(src_w, std.num.max(max_w, 1))
+    let height = std.num.min(src_h, std.num.max(max_h, 1))
+    let by_height = height.to_u64() * src_w.to_u64()
+    let by_width = width.to_u64() * src_h.to_u64()
+    if by_height > by_width {
+        (width, std.num.max((by_width / src_w.to_u64()).to_u32(), 1))
+    } else {
+        (std.num.max((by_height / src_h.to_u64()).to_u32(), 1), height)
+    }
 }
 
 priv fn resample_rgba(image: DecodedImage, width: u32, height: u32) -> Vec<u8> {
-    todo.port("src/editor/markdown_images.rs:2447 resample_rgba")
+    let out_w = std.num.max(width, 1)
+    let out_h = std.num.max(height, 1)
+    if image.width == 0 || image.height == 0 {
+        return Vec.zeroed_u8(out_w.to_u64() * out_h.to_u64() * 4)
+    }
+    if out_w == image.width && out_h == image.height { return image.rgba.clone() }
+    if image.width.to_u64() * image.height.to_u64() > image.rgba.len() / 4 {
+        return nearest_rgba(image, out_w, out_h)
+    }
+
+    // Graphics payloads only shrink. A mixed resize also uses Lanczos on both axes.
+    let filter: ImageFilter = if out_w < image.width || out_h < image.height {
+        .Lanczos3
+    } else {
+        .CatmullRom
+    }
+    let vertical = sample_axis(image.height, out_h, filter)
+    let horizontal = sample_axis(image.width, out_w, filter)
+    let row = Vec.filled(image.width.to_u64(), std.simd.f32x4.splat(0.0))
+    let rgba: Vec<u8> = Vec.with_capacity(out_w.to_u64() * out_h.to_u64() * 4)
+    for span in vertical.spans {
+        let weights = vertical.weights[span.start..span.end]
+        vertical_sample(image.rgba, span.left, weights, mut row)
+        horizontal_sample(row, horizontal, mut rgba)
+    }
+    move rgba
 }
 
 priv fn nearest_rgba(image: DecodedImage, width: u32, height: u32) -> Vec<u8> {
-    todo.port("src/editor/markdown_images.rs:2470 nearest_rgba")
+    let rgba = Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height.to_u64() {
+        let sy = y * image.height.to_u64() / height.to_u64()
+        for x in 0..width.to_u64() {
+            let sx = x * image.width.to_u64() / width.to_u64()
+            let start = (sy * image.width.to_u64() + sx) * 4
+            let dest = (y * width.to_u64() + x) * 4
+            if start + 4 <= image.rgba.len() {
+                rgba.copy_from_slice(dest, image.rgba, start, 4)
+            }
+        }
+    }
+    move rgba
+}
+
+priv fn sample_axis(size: u32, new_size: u32, filter: ImageFilter) -> SampleAxis {
+    let ratio = size.to_f32() / new_size.to_f32()
+    let scale = if ratio < 1.0 { 1.0 } else { ratio }
+    let support: f32 = match filter { .Lanczos3 => 3.0, .CatmullRom => 2.0 }
+    let radius = support * scale
+    let spans: Vec<SampleSpan> = Vec.with_capacity(new_size.to_u64())
+    let weights: Vec<f32> = []
+
+    for out in 0..new_size {
+        let center = (out.to_f32() + 0.5) * ratio
+        // Conversion to unsigned saturates at zero on the left edge.
+        let left = std.num.min((center - radius).floor().to_u64(), size.to_u64() - 1)
+        let right = std.num.clamp((center + radius).ceil().to_u64(), left + 1, size.to_u64())
+        let input = center - 0.5
+        let start = weights.len()
+        let sum: f32 = 0.0
+        for i in left..right {
+            let x = (i.to_f32() - input) / scale
+            let weight = match filter {
+                .Lanczos3 => lanczos3(x),
+                .CatmullRom => catmull_rom(x),
+            }
+            sum += weight
+            weights.push(weight)
+        }
+        let end = weights.len()
+        for i in start..end { weights[i] /= sum }
+        spans.push(SampleSpan { left, start, end })
+    }
+    SampleAxis { spans: move spans, weights: move weights }
+}
+
+priv fn lanczos3(x: f32) -> f32 {
+    if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+}
+
+priv fn sinc(x: f32) -> f32 {
+    if x == 0.0 { return 1.0 }
+    let angle = x.abs() * std.f32.PI
+    lanczos_sine(angle) / angle
+}
+
+// The editor cannot link sinf. std.f32.sin can differ from it by one bit, and
+// so can an f64 sine rounded once. Either changes some recorded pixels. Approximate macOS sinf on Lanczos arguments by
+// folding [0, 3π] to [0, π/4] and rounding once to f32 at the end.
+// With 60 fractional bits, 3π still fits and scaling by 2^60 is exact.
+priv fn lanczos_sine(angle: f32) -> f32 {
+    let pi: u64 = 0x3243_f6a8_885a_308d
+    let scaled = (angle * LANCZOS_UNIT.to_f32()).to_u64()
+    let phase = scaled % pi
+    let x = std.num.min(phase, pi - phase)
+    let value = if x <= pi / 4 {
+        lanczos_sin_reduced(x)
+    } else {
+        lanczos_cos_reduced(pi / 2 - x)
+    }
+    let result = value.to_f32() / LANCZOS_UNIT.to_f32()
+    if scaled / pi == 1 { -result } else { result }
+}
+
+// Remez relative minimax polynomials on [0, π/4] with the leading Taylor term
+// fixed. Coefficients are magnitudes rounded to the same fixed-point scale.
+priv fn lanczos_sin_reduced(x: u64) -> u64 {
+    let square = lanczos_product(x, x)
+    let fifth = 9_606_327_322_188_657 - lanczos_product(square, 224_995_896_605_909)
+    let third = 192_153_445_092_034_042 - lanczos_product(square, fifth)
+    lanczos_product(x, LANCZOS_UNIT - lanczos_product(square, third))
+}
+
+priv fn lanczos_cos_reduced(x: u64) -> u64 {
+    let square = lanczos_product(x, x)
+    let sixth = 1_601_025_389_955_077 - lanczos_product(square, 28_112_339_110_652)
+    let fourth = 48_038_342_634_024_195 - lanczos_product(square, sixth)
+    let second = 576_460_748_780_971_209 - lanczos_product(square, fourth)
+    LANCZOS_UNIT - lanczos_product(square, second)
+}
+
+priv fn lanczos_product(a: u64, b: u64) -> u64 {
+    let product = a.mul_wide(b)
+    (product.hi << 4) | (product.lo >> 60)
+}
+
+// The cubic filter with B = 0 and C = 0.5. Preserve the order of
+// operations, including the final division, for byte-exact rounding.
+priv fn catmull_rom(x: f32) -> f32 {
+    let a = x.abs()
+    let square = a * a
+    let cube = square * a
+    if a < 1.0 {
+        (9.0 * cube - 15.0 * square + 6.0) / 6.0
+    } else if a < 2.0 {
+        (-3.0 * cube + 15.0 * square - 24.0 * a + 12.0) / 6.0
+    } else {
+        0.0
+    }
+}
+
+// Each lane holds one channel. Visit source rows in order with contiguous
+// reads, leaving negative and above-white values intact for the second pass.
+priv fn vertical_sample(
+    source: [u8],
+    top: u64,
+    weights: [f32],
+    mut row: Vec<simd<f32, 4>>
+) {
+    for pixel in mut row { pixel = std.simd.f32x4.splat(0.0) }
+    let offset = top * row.len() * 4
+    for weight in weights {
+        let factor = std.simd.f32x4.splat(weight)
+        for pixel in mut row {
+            let channels = std.simd.f32x4.from_array([
+                source[offset].to_f32(),
+                source[offset + 1].to_f32(),
+                source[offset + 2].to_f32(),
+                source[offset + 3].to_f32(),
+            ])
+            pixel = pixel + channels * factor
+            offset += 4
+        }
+    }
+}
+
+priv fn horizontal_sample(
+    row: [simd<f32, 4>],
+    axis: SampleAxis,
+    mut rgba: Vec<u8>
+) {
+    for span in axis.spans {
+        let pixel = std.simd.f32x4.splat(0.0)
+        let x = span.left
+        for i in span.start..span.end {
+            pixel = pixel + row[x] * std.simd.f32x4.splat(axis.weights[i])
+            x += 1
+        }
+        for channel in pixel.clamp(0.0, 255.0).to_array() {
+            rgba.push(channel.round().to_u8())
+        }
+    }
 }

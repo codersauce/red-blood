@@ -1,0 +1,352 @@
+// Prepared rows from src/editor/markdown_images.rs and markdown_blocks.rs,
+// and bounded cache/walker invariants for improvement 8.
+namespace red.editor
+
+priv struct RowFixture {
+    priv window: MarkdownWindow
+    priv document: MarkdownDocument
+    priv tables: TableLayout
+    priv blocks: BlockLayout
+    priv inline: CachedConcealment
+}
+
+priv fn row_fixture(buffer: red.text.buffer.Buffer, width: u64) -> RowFixture {
+    let features = InlineFeatures { conceal: true, extended_marks: false, math: true }
+    let key = MarkdownRowKey {
+        buffer_id: buffer.id(), revision: buffer.revision(), file: .None, image_base: "",
+        geometry: TableLayoutKey {
+            width, tab_width: red.text.tab_stops.TabStops.new(4, []), wrap: true, ascii: false, model: .Vim
+        },
+        tables: true, reveal: .None, inline_features: features, conceal_reveal: .None,
+        images: .Auto, image_reveal: .None, image_epoch: 0, image_max_rows: 16,
+        block_reveal: .None, block_generation: 0, block_features: 0
+    }
+    RowFixture {
+        window: MarkdownWindow { generation: 1, key: move key, images: .None },
+        document: MarkdownDocument { id: buffer.id(), revision: buffer.revision(), source: "", offsets: [], inline_sources: [], blocks: [] },
+        tables: TableLayout.default(), blocks: BlockLayout.default(),
+        inline: CachedConcealment {
+            features, lines: LineConcealments.default(), alerts: AlertMap.default(), html: HtmlMap.default()
+        }
+    }
+}
+
+priv fn fixture_view(
+    buffer: red.text.buffer.Buffer,
+    fixture: RowFixture,
+    height: u64
+) -> RowViewport from { buffer, fixture } {
+    let viewport = example_view(buffer, fixture.window.key.geometry.width, height)
+    viewport.expanded_markdown = true
+    viewport.config.wrap = fixture.window.key.geometry.wrap
+    viewport.markdown = .Some(MarkdownRows {
+        window: fixture.window, document: fixture.document, tables: .Some(fixture.tables),
+        blocks: .Some(fixture.blocks), inline_source: .Some(fixture.inline)
+    })
+    viewport
+}
+
+priv fn fixture_image(line: u64, count: u16, raw: bool) -> ImageLayout {
+    let images = ImageLayout { rows: std.BTreeMap.new(), spans: [], raw_lines: [] }
+    let rows = image_line_segments(line, count, 10, false, mut images.spans)
+    images.rows.insert(line, move rows)
+    if raw { let _ = images.raw_lines.insert(line) }
+    images
+}
+
+priv fn fixture_block(mut fixture: RowFixture, range: MarkdownRange, names: [str]) {
+    let rows: Vec<LineSegment> = []
+    for i in 0..names.len() {
+        fixture.blocks.views.push(BlockRowView {
+            index: i.to_u16(), rows: names.len().to_u16(), spans: [BlockSpan { text: names[i].clone(), role: .Plain }]
+        })
+        let row = text_segment(range.start, TextMark.default(), TextMark.default(), i + 1 == names.len())
+        row.kind = .Block
+        row.payload = payload_index(fixture.blocks.views.len())
+        row.first_segment = i == 0
+        row.start_col = i
+        row.end_col = i
+        row.row = i
+        rows.push(move row)
+    }
+    fixture.blocks.covered.push(range)
+    fixture.blocks.rows.insert(range.start, move rows)
+}
+
+priv fn fixture_table(mut fixture: RowFixture, line: u64, count: u64) {
+    let table = TableLine { table: row_range(line, line + 1), rows: [] }
+    for i in 0..count {
+        let position = SourcePosition { source: row_range(i, i + 1), column: 0 }
+        fixture.tables.projections.push(ProjectedRow { width: 1, positions: [position], glyphs: [] })
+        let row = text_segment(line, TextMark.default(), TextMark.default(), i + 1 == count)
+        row.kind = .Table
+        row.payload = payload_index(fixture.tables.projections.len())
+        row.first_segment = i == 0
+        row.row = i
+        row.start_col = i
+        row.end_col = i + 1
+        table.rows.push(move row)
+    }
+    fixture.tables.lines.insert(line, move table)
+}
+
+test "display_layout_reserves_image_rows_and_scrolls_inside_them" {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "![alt](pic.png)\nafter\n")
+    let fixture = row_fixture(buffer, 20)
+    fixture.window.images = .Some(fixture_image(0, 4, false))
+    let viewport = fixture_view(buffer, fixture, 10)
+    let cache = RowCache.default()
+    let layout = layout_markdown_rows(viewport, mut cache)
+    assert layout.rows.len() == 5
+    for row in layout.rows[..4] { assert row.line == 0 && row.kind == .Image }
+    assert layout.rows[4].line == 1 && layout.rows[4].row == 4
+    viewport.config.skipcol = 2
+    let scrolled = layout_markdown_rows(viewport, mut cache)
+    assert scrolled.rows.len() == 3
+    assert scrolled.rows[0].start_col == 2 && scrolled.rows[1].line == 0
+    assert scrolled.rows[2].line == 1
+}
+
+test "scrolls_inside_a_tall_block_with_skipcol, in the viewport" {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "anchor\ntail\n")
+    let fixture = row_fixture(buffer, 20)
+    fixture_block(mut fixture, row_range(0, 1), ["r0", "r1", "r2", "r3", "r4"])
+    let viewport = fixture_view(buffer, fixture, 10)
+    viewport.config.skipcol = 2
+    let cache = RowCache.default()
+    let layout = layout_markdown_rows(viewport, mut cache)
+    assert layout.rows.len() == 4 && layout.rows[3].line == 1
+    assert layout.rows[0].start_col == 2
+    let assert .Some(rows) = viewport.markdown
+    let assert .Block(block) = row_payload(layout.rows[0], rows, layout.decorations, 0)
+    assert block.spans[0].text == "r2"
+}
+
+test "reserves_rows_and_collapses_them_when_the_range_is_revealed, in the viewport" {
+    let text = "line-0\nhidden-0\nhidden-1\nhidden-2\nafter\n"
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+    let fixture = row_fixture(buffer, 20)
+    fixture_block(mut fixture, row_range(1, 4), ["ALPHA", "BETA", "GAMMA"])
+    let cache = RowCache.default()
+    let layout = layout_markdown_rows(fixture_view(buffer, fixture, 10), mut cache)
+    assert layout.rows.len() == 5 && layout.rows[0].line == 0 && layout.rows[4].line == 4
+    for row in layout.rows[1..4] { assert row.kind == .Block && row.line == 1 }
+    assert layout.rows[4].source_offset == text.find("after")?
+    fixture.window.generation += 1
+    fixture.blocks = BlockLayout.default()
+    let revealed = layout_markdown_rows(fixture_view(buffer, fixture, 10), mut cache)
+    assert revealed.rows.len() == 5
+    for i in 0..5u64 { assert revealed.rows[i].line == i && revealed.rows[i].kind == .Text }
+}
+
+test "improvement 8 drawing and scrolling choose opposite projections" {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "anchor\ntail")
+    let fixture = row_fixture(buffer, 20)
+    fixture_block(mut fixture, row_range(0, 2), ["r0"])
+    fixture.window.images = .Some(fixture_image(0, 4, true))
+    let viewport = fixture_view(buffer, fixture, 10)
+    let cache = RowCache.default()
+    let assert .Some(draw) = viewport_row(viewport, mut cache, .Draw, 0, .Last)
+    let assert .Some(scroll) = viewport_row(viewport, mut cache, .Scroll, 0, .Last)
+    let assert .Some(cursor) = viewport_row(viewport, mut cache, .Navigate, 0, .Last)
+    assert draw.kind == .Block && scroll.kind == .Image && cursor.kind == .Text
+    assert viewport_row(viewport, mut cache, .Navigate, 1, .Last).is_none()
+}
+
+// At most 96 graphemes, six lines and eight rows per projection. The
+// transition limit also bounds a broken walker that repeats a position.
+priv const RANDOM_ROW_LIMIT: u64 = 160
+
+test "improvement 8 remembered rows, counts and reversible walks" {
+    let random = std.rand.seeded(0x1471)
+    let alphabet: Vec<str> = ["a", " ", "\t", "界", "á", "🙂"]
+    for _ in 0..64u64 {
+        let prose = ""
+        let hidden = Concealment.default()
+        let length = random.below(96) + 1
+        for _ in 0..length {
+            let start = prose.len()
+            prose.push(alphabet[random.below(alphabet.len())])
+            let choice = random.below(8)
+            if choice < 2 { hidden.hidden_bytes.push(row_range(start, prose.len())) }
+            if choice == 2 { hidden.swaps.push(formula_swap(start, prose.len(), "x²")) }
+        }
+        let text = "$prose\nanchor\nhidden\nimage\ntable123\nend"
+        let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+        let fixture = row_fixture(buffer, 1 + random.below(32))
+        fixture.window.key.geometry.wrap = random.below(2) == 0
+        fixture.inline.lines.lines.push(move hidden)
+        fixture.window.images = .Some(fixture_image(3, (1 + random.below(8)).to_u16(), false))
+        let names: Vec<str> = []
+        for i in 0..1 + random.below(8) { names.push("r$i") }
+        fixture_block(mut fixture, row_range(1, 3), names)
+        fixture_table(mut fixture, 4, 1 + random.below(8))
+        check_row_walks(fixture_view(buffer, fixture, RANDOM_ROW_LIMIT))
+    }
+}
+
+priv fn check_row_walks(viewport: RowViewport) {
+    let cache = RowCache.default()
+    let fresh = layout_markdown_rows(viewport, mut cache)
+    let count = cache.rows_laid_out
+    let remembered = layout_markdown_rows(viewport, mut cache)
+    assert remembered.rows == fresh.rows && remembered.decorations == fresh.decorations
+    assert cache.rows_laid_out == count
+    let assert .Some(rows) = viewport.markdown
+    for segment in remembered.rows {
+        let _ = row_payload(segment, rows, remembered.decorations, 0)
+    }
+    let walk = display_walk(viewport)
+    walk.path = .Viewport
+    walk.limit = RANDOM_ROW_LIMIT
+    let down = walk_rows(viewport, mut cache, walk) { row, physical =>
+        assert row_position(row) == row_position(fresh.rows[physical])
+        true
+    }
+    assert down.moved + 1 == fresh.screen_height()
+    check_reverse_rows(viewport, mut cache, walk, down)
+    walk.path = .Cursor
+    let cursor = walk_rows(viewport, mut cache, walk) { _, _ => true }
+    let navigable: u64 = 0
+    for line in 0..viewport.line_count {
+        if viewport_row(viewport, mut cache, .Navigate, line, .Last) is .Some(last) {
+            navigable += last.row + 1
+        }
+    }
+    assert cursor.moved + 1 == navigable
+    check_reverse_rows(viewport, mut cache, walk, cursor)
+    check_cached_seeks(viewport, mut cache)
+    assert cache.retained_bytes <= MAX_ROW_CACHE_BYTES
+}
+
+priv fn check_reverse_rows(viewport: RowViewport, mut cache: RowCache, walk: RowWalk, down: WalkResult) {
+    let reverse = RowWalk { origin: down.position, down: false, limit: down.moved, ..walk }
+    let up = walk_rows(viewport, mut cache, reverse) { _, _ => true }
+    assert up.moved == down.moved
+    assert up.position == walk.origin
+}
+
+test "declaration_line_keeps_the_image_block_the_same_height" {
+    check_image_declaration("![alt](pic.png)", 40, false)
+    check_image_declaration("![swatch](/var/folders/cx/long-temp-name/swatch.png)", 20, true)
+}
+
+priv fn check_image_declaration(line: str, width: u64, long: bool) {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "$line\nafter\n")
+    let fixture = row_fixture(buffer, width)
+    fixture.window.images = .Some(fixture_image(0, 6, false))
+    let cache = RowCache.default()
+    let hidden = layout_markdown_rows(fixture_view(buffer, fixture, 20), mut cache)
+    fixture.window.generation += 1
+    fixture.window.images = .Some(fixture_image(0, 6, true))
+    let viewport = fixture_view(buffer, fixture, 20)
+    let revealed = layout_markdown_rows(viewport, mut cache)
+    assert hidden.rows.len() == revealed.rows.len()
+    let last = hidden.rows.len() - 1
+    assert hidden.rows[last].line == 1 && revealed.rows[last].line == 1
+    assert hidden.rows[last].row == revealed.rows[last].row
+    let count: u64 = 0
+    for row in revealed.rows {
+        if row.line != 0 || row.kind != .Text { break }
+        count += 1
+    }
+    if long { assert count >= 2 } else { assert count == 1 }
+    check_picture_index(viewport, revealed, count)
+
+    check_declaration_skips(buffer, fixture, line, mut cache)
+}
+
+priv fn check_declaration_skips(
+    buffer: red.text.buffer.Buffer,
+    fixture: RowFixture,
+    line: str,
+    mut cache: RowCache
+) {
+    let viewport = fixture_view(buffer, fixture, 20)
+    let assert .Some(images) = fixture.window.images
+    let assert .Some(picture) = images.rows.get_view(0)
+    for skip in 0..8u64 {
+        viewport.config.skipcol = skip
+        let layout = layout_markdown_rows(viewport, mut cache)
+        let all = image_rows_with_declaration(line, 0, picture.view_of(), true, skip, viewport.config)
+        assert layout.rows.len() == all.len() + 1
+        for i in 0..all.len() {
+            assert layout.rows[i].kind == all[i].kind && layout.rows[i].start_col == all[i].start_col
+        }
+    }
+}
+
+test "improvement 8 edits expire distant decorated rows and keep untouched plain rows" {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "before\nplain\n$$x$$y")
+    let fixture = row_fixture(buffer, 20)
+    fixture.inline.lines.lines = [
+        Concealment.default(), Concealment.default(),
+        Concealment { hidden_bytes: [], swaps: [formula_swap(0, 3, "x")] }
+    ]
+    let cache = RowCache.default()
+    let old = layout_markdown_rows(fixture_view(buffer, fixture, 10), mut cache)
+    assert !cache.markdown_pages.is_empty()
+    buffer.insert_str(0, 0, "~~~")
+    let viewport = example_view(buffer, 20, 10)
+    let count = cache.lines_laid_out
+    let _ = viewport_row(viewport, mut cache, .Draw, 1, .Last)
+    assert cache.lines_laid_out == count
+    assert cache.markdown_pages.is_empty()
+    assert old.decorations.len() > 0
+}
+
+test "improvement 8 page eviction leaves painted decorations intact" {
+    // Eleven u64 coordinates and two aligned words for the original tag,
+    // flags and index. The generation must fit in that same footprint.
+    assert std.mem.size_of<LineSegment>() <= 13 * std.mem.size_of<u64>()
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "ay".repeat(200))
+    let fixture = row_fixture(buffer, 1)
+    let hidden = Concealment.default()
+    for i in 0..200u64 { hidden.hidden_bytes.push(row_range(2 * i + 1, 2 * i + 2)) }
+    fixture.inline.lines.lines.push(move hidden)
+    let cache = RowCache.default()
+    let pinned = fixture.clone()
+    let initial = layout_markdown_rows(fixture_view(buffer, pinned, 200), mut cache)
+    for generation in 2..=32u64 {
+        fixture.window.generation = generation
+        let viewport = fixture_view(buffer, fixture, 200)
+        let _ = viewport_row(viewport, mut cache, .Scroll, 0, .Last)
+        assert cache.retained_bytes <= MAX_ROW_CACHE_BYTES
+    }
+    for page in cache.markdown_pages { assert page.generation != initial.markdown_generation }
+    let viewport = fixture_view(buffer, pinned, 200)
+    let assert .Some(rows) = viewport.markdown
+    for segment in initial.rows {
+        let payload = row_payload(segment, rows, initial.decorations, 0)
+        let assert .Text(.Some(data)) = payload
+        assert data.generation == initial.markdown_generation
+    }
+    forget_line_rows(mut cache, buffer.id())
+    assert cache.retained_bytes == 0
+}
+
+priv fn check_picture_index(viewport: RowViewport, layout: DisplayLayout, count: u64) {
+    let assert .Some(rows) = viewport.markdown
+    let payload = row_payload(layout.rows[count], rows, layout.decorations, 0)
+    assert payload is .Image(image) && image.index == count
+}
+
+priv fn check_cached_seeks(viewport: RowViewport, mut cache: RowCache) {
+    let requests: Vec<RowLookup> = [.Before(8), .Top(5), .Index(2), .Last, .Top(400)]
+    for lookup in requests {
+        let cold = RowCache.default()
+        let fresh = cached_markdown_row(viewport, mut cold, .Draw, 0, lookup)
+        let warm = cached_markdown_row(viewport, mut cache, .Draw, 0, lookup)
+        if fresh is .Some(expected) {
+            let assert .Some(actual) = warm
+            assert expected.segment == actual.segment
+            let assert .Some(rows) = viewport.markdown
+            with_resolved_row(actual, rows, 0) { row =>
+                if expected.decoration is .Some(data) {
+                    let assert .Text(.Some(resolved)) = row.payload
+                    assert data.view() == resolved
+                } else { assert actual.decoration.is_none() }
+            }
+        } else { assert warm.is_none() }
+    }
+}

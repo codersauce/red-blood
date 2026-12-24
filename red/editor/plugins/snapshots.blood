@@ -1,0 +1,448 @@
+// Last published views from src/editor.rs and src/plugin/runtime.rs.
+namespace red.editor
+
+@derive(Copy)
+priv struct SnapshotParts {
+    priv viewport: bool
+    priv windows: bool
+    priv editor_info: bool
+}
+
+/// Separate components let a theme-only update leave the older viewport intact.
+priv enum PluginPublication {
+    Viewport(red.plugin.ViewportSnapshot)
+    Windows(Vec<red.plugin.PluginWindow>)
+    EditorInfo(Box<red.plugin.EditorInfo>)
+    Focus { window: red.editing.window.Window, cursor: red.plugin.PluginCursor, byte_column: u64 }
+}
+
+// Limit the copied prefix of a logical line in a wrapped viewport.
+priv const MAX_PLUGIN_VIEWPORT_LINE_CHARS: u64 = 64 * 1024
+priv const ALL_PLUGIN_SNAPSHOTS: SnapshotParts = SnapshotParts {
+    viewport: true, windows: true, editor_info: true
+}
+
+/// Improvement 23. Capture the selected components now, in viewport/windows/info order.
+/// Only consecutive setters can be superseded. A focus patch reads all three parts.
+priv fn refresh_plugin_snapshots(
+    mut editor: Editor,
+    parts: SnapshotParts
+) needs { LanguageLookup } {
+    if !plugins_attached(editor.plugins) { return }
+    while !editor.plugins.notes.is_empty() {
+        let last = editor.plugins.notes.len() - 1
+        let replaced = match editor.plugins.notes[last] {
+            .Snapshot(.Viewport(_)) => parts.viewport,
+            .Snapshot(.Windows(_)) => parts.windows,
+            .Snapshot(.EditorInfo(_)) => parts.editor_info,
+            _ => false,
+        }
+        if !replaced { break }
+        editor.plugins.notes.truncate(last)
+    }
+
+    if parts.viewport {
+        let viewport = plugin_viewport(mut editor)
+        editor.plugins.published.viewport_layout = viewport.layout.is_some()
+        editor.plugins.notes.push(.Snapshot(.Viewport(move viewport)))
+    }
+    if parts.windows {
+        let windows = plugin_windows(editor)
+        editor.plugins.published.window = .None
+        for pane in windows {
+            if pane.active { editor.plugins.published.window = .Some((pane.id, pane.document_id)) }
+        }
+        editor.plugins.notes.push(.Snapshot(.Windows(move windows)))
+    }
+    if parts.editor_info {
+        let info = plugin_editor_info(editor, plugin_string_view(editor.plugins.cwd))
+        editor.plugins.published.active_buffer = info.state.buffers.any { buffer => buffer.active }
+        editor.plugins.notes.push(.Snapshot(.EditorInfo(Box.new(move info))))
+    }
+}
+
+/// Improvement 23. Predict patch success from PublishedFocus. On a miss publish all
+/// components, otherwise patch and replace just the viewport if its geometry changed.
+priv fn note_focused_view(
+    mut editor: Editor,
+    viewport_changed: bool
+) needs { LanguageLookup } {
+    if !plugins_attached(editor.plugins) { return }
+    let active = window(editor.screen)
+    let published = editor.plugins.published
+    if published.window != .Some((active.id.value, active.buffer_id))
+        || !published.active_buffer || !published.viewport_layout {
+        refresh_plugin_snapshots(mut editor, ALL_PLUGIN_SNAPSHOTS)
+        return
+    }
+
+    let cursor = plugin_cursor(editor.documents, active)
+    let byte_column = current_buffer(editor.documents).byte_column(cursor.y, cursor.x)
+    editor.plugins.notes.push(.Snapshot(.Focus { window: active.to_owned(), cursor, byte_column }))
+    if viewport_changed {
+        refresh_plugin_snapshots(mut editor, .{
+            viewport: true, windows: false, editor_info: false
+        })
+    }
+}
+
+/// Improvement 23. Apply the captured setter or verified cursor patch without rereading Editor.
+priv fn store_plugin_snapshot(
+    mut runtime: red.plugin.Runtime,
+    move publication: PluginPublication
+) {
+    match move publication {
+        .Viewport(viewport) => runtime.set_viewport_snapshot(move viewport),
+        .Windows(windows) => runtime.set_windows_snapshot(move windows),
+        .EditorInfo(boxed) => {
+            let saved = move boxed
+            let info = saved.take()
+            runtime.set_editor_snapshot(move info.state, info.theme)
+        },
+        .Focus { window, cursor, byte_column } => {
+            assert runtime.patch_focused_view(window, cursor, byte_column)
+        },
+    }
+}
+
+/// Capture wrapped rows, indentation key and cursor using the active display layout.
+priv fn plugin_viewport(
+    mut editor: Editor
+) -> red.plugin.ViewportSnapshot needs { LanguageLookup } {
+    let manager: view red.editing.window.WindowManager = editor.screen.window_manager
+    let window_id = manager.active_stable_window_id().map { move id => id.value }
+    let .Some(active) = manager.active_window() else {
+        return .{ buffer_index: active_index(editor.documents), window_id, layout: .None, rows: [] }
+    }
+    let index = pane_buffer_index(editor.documents, active)
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let layout = layout_for_window(editor.documents, editor.settings, editor.input.mode,
+        mut editor.syntax, mut editor.layout, active)
+    let indent = indentation(editor.documents, editor.settings, mut editor.syntax)
+    let key = std.text.with_capacity(layout.rows.len() * 8)
+    let rows: Vec<red.plugin.ViewportRow> = Vec.with_capacity(layout.rows.len())
+    for segment in layout.rows {
+        rows.push(plugin_viewport_row(buffer, segment, indent, mut key))
+    }
+
+    let metadata = red.plugin.ViewportLayout {
+        width: active.inner_width(), height: window_content_height(editor.documents, active),
+        content_top: window_content_top(editor.documents, active),
+        content_start: gutter_width_for_window(editor.documents, active) + 1,
+        content_width: window_content_width(editor.documents, active),
+        vtop: active.vtop, vleft: active.vleft, skipcol: active.skipcol, wrap: active.wrap,
+        cursor: plugin_cursor(editor.documents, active), screen_row: active.cy,
+        indentation: plugin_indentation(indent), indentation_key: move key,
+        line_count: buffer.navigable_line_count(), revision: buffer.revision(), file: buffer.file.clone()
+    }
+    red.plugin.ViewportSnapshot {
+        buffer_index: index, window_id: .Some(active.id.value), layout: .Some(move metadata), rows: move rows
+    }
+}
+
+/// Include the UTF-16 LSP character as well as the grapheme column.
+priv fn plugin_cursor(
+    documents: Documents,
+    window: red.editing.window.Window
+) -> red.plugin.PluginCursor {
+    let x = window.cx
+    let y = window.cursor_line()
+    let character = if buffer_index(documents, window.buffer_id) is .Some(index) {
+        plugin_lsp_character(documents.buffers[index], y, x, true)
+    } else { x }
+    red.plugin.PluginCursor { x, y, lsp_character: character }
+}
+
+/// Capture visible windows with stable IDs and workspace breadcrumbs.
+priv fn plugin_windows_in(
+    editor: Editor,
+    cwd: str,
+    home: Option<view str>
+) -> Vec<red.plugin.PluginWindow> {
+    let active = editor.windows().active_stable_window_id()
+    let root = std.path.OsPath.from_str(cwd)
+    let windows: Vec<red.plugin.PluginWindow> = []
+    for pane in editor.windows().windows() {
+        let .Some(index) = buffer_index(editor.documents, pane.buffer_id) else { continue }
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        windows.push(.{
+            id: pane.id.value, active: active == .Some(pane.id), buffer_index: index,
+            document_id: buffer.id(), file: buffer.file.clone(),
+            breadcrumb_components: plugin_breadcrumbs(buffer, root, home),
+            name: buffer.name().to_owned(), revision: buffer.revision(),
+            bounds: .{ x: pane.position.x, y: pane.position.y,
+                width: pane.inner_width(), height: pane.inner_height() },
+            content_top: window_content_top(editor.documents, pane),
+            content_width: window_content_width(editor.documents, pane),
+            content_height: window_content_height(editor.documents, pane),
+            vtop: pane.vtop, vleft: pane.vleft, cursor: plugin_cursor(editor.documents, pane)
+        })
+    }
+    move windows
+}
+
+/// Keep buffer recency, byte columns, alternate marker and resolved theme.
+priv fn plugin_editor_info(editor: Editor, cwd: Option<view str>) -> red.plugin.EditorInfo {
+    let positions = visible_buffer_positions(editor.screen)
+    let documents: view Documents = editor.documents
+    let alternate = alternate_index(documents)
+    let buffers: Vec<red.plugin.BufferInfo> = Vec.with_capacity(documents.buffers.len())
+    for index in plugin_buffer_order(documents) {
+        let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+        let (column, line, _) = session_buffer_position(buffer, positions)
+        buffers.push(.{
+            id: buffer.id(), name: buffer.name().to_owned(), path: buffer.file.clone(),
+            display_path: plugin_display_path(buffer, cwd),
+            dirty: buffer.is_dirty(), conflict: buffer.has_external_file_conflict(),
+            active: index == active_index(documents), alternate: alternate == .Some(index),
+            line, column: buffer.byte_column(line, column)
+        })
+    }
+    let pane = window(editor.screen)
+    let state = red.plugin.EditorSnapshot {
+        buffers: move buffers, size: editor.screen.size,
+        vtop: pane.vtop, vleft: pane.vleft, skipcol: pane.skipcol, wrap: pane.wrap,
+        cx: pane.cx, cy: pane.cy, vx: pane.vx
+    }
+    red.plugin.EditorInfo { state: move state, theme: editor.theme().to_owned() }
+}
+
+/// Improvement 23. Share numeric IDs, bounds and aliases between live reads and
+/// captured layout or restore events. Only events have a cause.
+priv fn plugin_windows_payload(
+    windows: [red.plugin.PluginWindow],
+    cause: Option<view str>
+) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if cause is .Some(name) { fields.push(("cause", .Str(name.to_owned()))) }
+    fields.push(("windows", plugin_list([plugin_window_payload(pane) for pane in windows])))
+    plugin_object(move fields)
+}
+
+/// Improvement 23. Encode captured metadata and rows for a live request.
+priv fn plugin_viewport_layout_payload(viewport: red.plugin.ViewportSnapshot) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("buffer_index", plugin_number(viewport.buffer_index))]
+    if viewport.layout is .Some(layout) {
+        fields.append_move([
+            ("content_start", plugin_number(layout.content_start)),
+            ("content_top", plugin_number(layout.content_top)),
+            ("content_width", plugin_number(layout.content_width)),
+            ("cursor", plugin_cursor_payload(layout.cursor, .Some(layout.screen_row))),
+            ("file", plugin_path_payload(layout.file)),
+            ("height", plugin_number(layout.height)),
+            ("indentation", plugin_indent_payload(layout.indentation)),
+            ("indentation_key", .Str(layout.indentation_key.clone())),
+            ("line_count", plugin_number(layout.line_count)),
+            ("revision", plugin_number(layout.revision))
+        ])
+    }
+    fields.push(("rows", plugin_list([plugin_row_payload(row) for row in viewport.rows])))
+    if viewport.layout is .Some(layout) {
+        fields.push(("skipcol", plugin_number(layout.skipcol)))
+        fields.push(("vleft", plugin_number(layout.vleft)))
+        fields.push(("vtop", plugin_number(layout.vtop)))
+        fields.push(("width", plugin_number(layout.width)))
+    }
+    fields.push(("window_id", plugin_window_id_payload(viewport.window_id)))
+    if viewport.layout is .Some(layout) { fields.push(("wrap", .Bool(layout.wrap))) }
+    plugin_object(move fields)
+}
+
+// Window cursors count CRLF as one cluster. Rust's cursor:moved position
+// excludes the LF only, so a column past the text can still count the CR.
+priv fn plugin_lsp_character(
+    buffer: red.text.buffer.Buffer,
+    y: u64,
+    x: u64,
+    window_snapshot: bool
+) -> u64 {
+    if x == 0 { return 0 }
+    let .Some(line) = buffer.line(y) else { return x }
+    let length = line.len_chars()
+    let end = if !window_snapshot && y < buffer.len() { length - 1 } else { length }
+    if line.len_bytes() == length {
+        let column = std.num.min(x, end)
+        if window_snapshot && column + 1 == length && column > 0
+            && buffer.line_char_len_without_ending(y) < column {
+            return length
+        }
+        return column
+    }
+    let offset = grapheme_mark(line.slice(0, end), x).byte
+    line.char_to_utf16_cu(line.byte_to_char(offset))
+}
+
+priv fn plugin_viewport_row(
+    buffer: red.text.buffer.Buffer,
+    segment: LineSegment,
+    indent: Indentation,
+    mut key: str
+) -> red.plugin.ViewportRow {
+    let text = ""
+    let width: u64 = 0
+    // Phase 8 will supply rendered block text with the segment.
+    assert !(segment.kind is .Block)
+    if segment.first_segment {
+        let line = segment.line
+        if buffer.line_range_byte_len(line, line + 1) > MAX_HIGHLIGHT_SLICE_BYTES {
+            text = buffer.line_prefix_contents(line, MAX_PLUGIN_VIEWPORT_LINE_CHARS)
+        } else if buffer.line_without_ending(line) is .Some(part) {
+            text = part.to_str()
+        }
+        width = leading_whitespace_display_width(text, indent.tab_stops)
+        let blank: u8 = if insert_blank(text) { 1 } else { 0 }
+        key.push("$line:$width:$blank;")
+    }
+    red.plugin.ViewportRow {
+        screen_row: segment.row, line: segment.line, start_col: segment.start_col,
+        end_col: segment.end_col, start_grapheme: segment.start_grapheme,
+        end_grapheme: segment.end_grapheme, first_segment: segment.first_segment,
+        indent_width: width, visual_offset: segment.visual_offset, text: move text
+    }
+}
+
+priv fn plugin_indentation(indent: Indentation) -> red.plugin.ViewportIndentation {
+    let shift_stops: Option<Vec<u64>> = .None
+    if indent.shift_stops.variable_stops() is .Some(stops) { shift_stops = .Some([n for n in stops]) }
+    red.plugin.ViewportIndentation { shift_width: indent.shift_width, tab_width: indent.tab_width, shift_stops }
+}
+
+priv fn plugin_string_view(value: Option<str>) -> Option<view str> from { value } {
+    if value is .Some(text) { return .Some(text) }
+    .None
+}
+
+priv fn plugin_windows(editor: Editor) -> Vec<red.plugin.PluginWindow> {
+    let cwd: view str = plugin_string_view(editor.plugins.cwd) ?? "."
+    plugin_windows_in(editor, cwd, plugin_string_view(editor.plugins.home))
+}
+
+priv fn plugin_breadcrumbs(
+    buffer: red.text.buffer.Buffer,
+    cwd: std.path.OsPath,
+    home: Option<view str>
+) -> Vec<str> {
+    let .Some(file) = buffer.path() else { return [] }
+    let path = std.path.OsPath.from_str(file)
+    let parts = if home is .Some(folder) {
+        let base = std.path.OsPath.from_str(folder)
+        red.system.utils.breadcrumb_path_components(path, cwd, .Some(base))
+    } else {
+        red.system.utils.breadcrumb_path_components(path, cwd, .None)
+    }
+    if parts.is_empty() && buffer.directory.is_some() { parts.push(".") }
+    move parts
+}
+
+priv fn plugin_display_path(
+    buffer: red.text.buffer.Buffer,
+    cwd: Option<view str>
+) -> Option<str> {
+    let path = buffer.path()?
+    let relative = if cwd is .Some(root) {
+        statusline_strip_prefix(path, std.path.OsPath.from_str(root)) ?? path.to_owned()
+    } else { path.to_owned() }
+    if relative.is_empty() { .Some(".") } else { .Some(move relative) }
+}
+
+// Rust's stable sort leaves unvisited buffers in document order.
+priv fn plugin_buffer_order(documents: Documents) -> Vec<u64> {
+    let remaining: Map<red.text.buffer.BufferId, u64> = []
+    for i in 0..documents.buffers.len() { remaining.insert(documents.buffers[i].id(), i) }
+    let order: Vec<u64> = Vec.with_capacity(documents.buffers.len())
+    let recent = recent_buffer_ids(documents)
+    let count = recent.len()
+    while count > 0 {
+        count -= 1
+        if remaining.remove(recent[count]) is .Some(index) { order.push(index) }
+    }
+    for i in 0..documents.buffers.len() {
+        if remaining.contains(documents.buffers[i].id()) { order.push(i) }
+    }
+    move order
+}
+
+priv fn plugin_window_payload(pane: red.plugin.PluginWindow) -> std.json.Value {
+    let bounds = pane.bounds
+    let content = red.ui.ScreenRect {
+        x: bounds.x, y: bounds.y + pane.content_top,
+        width: pane.content_width, height: pane.content_height
+    }
+    let position = pane.cursor.lsp_position()
+    plugin_object([
+        ("active", .Bool(pane.active)), ("bounds", plugin_bounds_payload(bounds)),
+        ("breadcrumb_components", plugin_list([.Str(part.clone()) for part in pane.breadcrumb_components])),
+        ("buffer_index", plugin_number(pane.buffer_index)), ("buffer_path", plugin_path_payload(pane.file)),
+        ("content_bounds", plugin_bounds_payload(content)),
+        ("content_height", plugin_number(pane.content_height)), ("content_top", plugin_number(pane.content_top)),
+        ("content_width", plugin_number(pane.content_width)),
+        ("cursor", plugin_cursor_payload(pane.cursor, .None)),
+        ("document_id", plugin_number(pane.document_id.as_u64())), ("file", plugin_path_payload(pane.file)),
+        ("height", plugin_number(bounds.height)), ("id", plugin_number(pane.id)),
+        ("lsp_position", plugin_object([
+            ("character", plugin_number(position.character)), ("line", plugin_number(position.line))
+        ])),
+        ("name", .Str(pane.name.clone())), ("revision", plugin_number(pane.revision)),
+        ("viewport", plugin_object([("left", plugin_number(pane.vleft)), ("top", plugin_number(pane.vtop))])),
+        ("vleft", plugin_number(pane.vleft)), ("vtop", plugin_number(pane.vtop)),
+        ("width", plugin_number(bounds.width)), ("window_id", plugin_number(pane.id)),
+        ("x", plugin_number(bounds.x)), ("y", plugin_number(bounds.y))
+    ])
+}
+
+priv fn plugin_bounds_payload(bounds: red.ui.ScreenRect) -> std.json.Value {
+    plugin_object([
+        ("height", plugin_number(bounds.height)), ("width", plugin_number(bounds.width)),
+        ("x", plugin_number(bounds.x)), ("y", plugin_number(bounds.y))
+    ])
+}
+
+priv fn plugin_cursor_payload(cursor: red.plugin.PluginCursor, row: Option<u64>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("lsp_character", plugin_number(cursor.lsp_character))]
+    if row is .Some(y) { fields.push(("screen_row", plugin_number(y))) }
+    fields.push(("x", plugin_number(cursor.x)))
+    fields.push(("y", plugin_number(cursor.y)))
+    plugin_object(move fields)
+}
+
+priv fn plugin_indent_payload(indent: red.plugin.ViewportIndentation) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if indent.shift_stops is .Some(stops) {
+        fields.push(("shift_stops", plugin_list([plugin_number(stop) for stop in stops])))
+    }
+    fields.push(("shift_width", plugin_number(indent.shift_width)))
+    fields.push(("tab_width", plugin_number(indent.tab_width)))
+    plugin_object(move fields)
+}
+
+priv fn plugin_row_payload(row: red.plugin.ViewportRow) -> std.json.Value {
+    plugin_object([
+        ("end_col", plugin_number(row.end_col)), ("end_grapheme", plugin_number(row.end_grapheme)),
+        ("first_segment", .Bool(row.first_segment)), ("indent_width", plugin_number(row.indent_width)),
+        ("line", plugin_number(row.line)), ("screen_row", plugin_number(row.screen_row)),
+        ("start_col", plugin_number(row.start_col)), ("start_grapheme", plugin_number(row.start_grapheme)),
+        ("text", .Str(row.text.clone())), ("visual_offset", plugin_number(row.visual_offset))
+    ])
+}
+
+priv fn plugin_number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn plugin_window_id_payload(id: Option<u64>) -> std.json.Value {
+    if id is .Some(n) { plugin_number(n) } else { .Null }
+}
+
+priv fn plugin_path_payload(path: Option<str>) -> std.json.Value {
+    if path is .Some(file) { .Str(file.clone()) } else { .Null }
+}
+
+priv fn plugin_list(move values: Vec<std.json.Value>) -> std.json.Value { .List(move values.items) }
+
+// Transfer the nested values. ObjectBuilder.push would copy all rows again.
+priv fn plugin_object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let object = std.json.object()
+    for (key, value) in move fields {
+        object.keys.push(move key)
+        object.values.push(move value)
+    }
+    object.finish()
+}

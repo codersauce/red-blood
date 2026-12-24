@@ -1,0 +1,202 @@
+// Concealed-text checkpoints and shared eviction for src/editor/display_layout.rs.
+// Improvement 8 keeps decoration capacities out of the ordinary page type.
+namespace red.editor
+
+priv fn cached_concealed(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    purpose: RowUse,
+    line: u64,
+    lookup: RowLookup,
+    hidden: Concealment,
+    version: vimlet.DocumentVersion
+) -> Option<MarkdownRow> {
+    let assert .Some(rows) = viewport.markdown
+    let generation = rows.window.generation
+    let config: view LayoutConfig = viewport.config
+    let left = if purpose == .Draw && !config.wrap { config.vleft } else { 0u64 }
+    let nearest: Option<u64> = .None
+    let ordinal: u64 = 0
+    for i in 0..cache.markdown_pages.len() {
+        let saved: view MarkdownPage = cache.markdown_pages[i]
+        let key: view RowKey = saved.page.key
+        if saved.generation != generation || key.version != version || key.line != line { continue }
+        if key.width != config.content_width || key.left != left || key.wrap != config.wrap { continue }
+        if key.purpose != purpose || key.break_indent != config.break_indent { continue }
+        let first: view LineSegment = saved.page.rows[0]
+        if first.row < ordinal || !usable_checkpoint(first, lookup) { continue }
+        ordinal = first.row
+        nearest = .Some(i)
+    }
+    if nearest is .Some(i) {
+        cache.clock += 1
+        cache.markdown_pages[i].page.touched = cache.clock
+        for row in cache.markdown_pages[i].page.rows {
+            if reached_row(row, config.wrap, lookup) {
+                return select_concealed(viewport, lookup, cache.markdown_pages[i], row)
+            }
+        }
+        let saved = take_markdown_page(mut cache, i)
+        return seek_concealed(viewport, mut cache, lookup, hidden, move saved)
+    }
+
+    cache.lines_laid_out += 1
+    let key = RowKey {
+        version, line, width: config.content_width, left, wrap: config.wrap, purpose,
+        break_indent: config.break_indent.clone()
+    }
+    let indent = if config.wrap {
+        break_indent_width(.Buffer(viewport.buffer), line, config.content_width, config.break_indent)
+    } else { 0u64 }
+    let page = RowPage { key: move key, rows: [], indent }
+    let saved = MarkdownPage { generation, page: move page, decorations: [] }
+    seek_concealed(viewport, mut cache, lookup, hidden, move saved)
+}
+
+priv fn usable_checkpoint(first: LineSegment, lookup: RowLookup) -> bool {
+    first.row == 0 || match lookup {
+        .Last => true,
+        .Index(n) => first.row <= n,
+        .Top(col) | .Cursor(col) => first.start_col <= col,
+        .Before(col) => first.start_col < col,
+    }
+}
+
+priv fn seek_concealed(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    lookup: RowLookup,
+    hidden: Concealment,
+    move saved: MarkdownPage
+) -> Option<MarkdownRow> {
+    let line = saved.page.key.line
+    let text = row_text(.Buffer(viewport.buffer), line)
+    let generation = saved.generation
+    let indent = saved.page.indent
+    let start = TextMark.default()
+    let index: u64 = 0
+    if !saved.page.rows.is_empty() {
+        let last: view LineSegment = saved.page.rows[saved.page.rows.len() - 1]
+        start = row_end(last)
+        index = last.row + 1
+    }
+    loop {
+        if saved.page.rows.len() == MAX_ROW_PAGE_ROWS {
+            let page = RowPage { key: saved.page.key.clone(), rows: [], indent }
+            retain_markdown_page(mut cache, move saved)
+            saved = MarkdownPage { generation, page: move page, decorations: [] }
+        }
+        let (segment, data) = concealed_row(text, line, viewport.config, indent, start, hidden)
+        let row = decorate_row(move segment, move data, mut saved.decorations, generation)
+        row.row = index
+        cache.rows_laid_out += 1
+        saved.page.rows.push(row.clone())
+        if reached_row(row, viewport.config.wrap, lookup) {
+            let selected = select_concealed(viewport, lookup, saved, row)
+            retain_markdown_page(mut cache, move saved)
+            return selected
+        }
+        start = row_end(row)
+        index += 1
+        continue
+    }
+}
+
+priv fn select_concealed(
+    viewport: RowViewport,
+    lookup: RowLookup,
+    saved: MarkdownPage,
+    row: LineSegment
+) -> Option<MarkdownRow> {
+    let segment = select_row(.Buffer(viewport.buffer), viewport.config, lookup, row, saved.page.indent)?
+    let decoration: Option<Box<TextDecoration>> = .None
+    if segment.payload > 0 {
+        assert segment.generation == saved.generation
+        decoration = .Some(Box.new(saved.decorations[segment.payload.to_u64() - 1].clone()))
+        segment.payload = 1
+    }
+    .Some(MarkdownRow { segment: move segment, decoration: move decoration })
+}
+
+priv fn expire_markdown_pages(mut cache: RowCache, version: vimlet.DocumentVersion) {
+    for i in 0..cache.markdown_pages.len() {
+        let old = cache.markdown_pages[i].page.key.version
+        if old.id != version.id { continue }
+        if old != version { forget_markdown_pages(mut cache, version.id) }
+        return
+    }
+}
+
+priv fn forget_markdown_pages(mut cache: RowCache, id: u64) {
+    let index = cache.markdown_pages.len()
+    while index > 0 {
+        index -= 1
+        if cache.markdown_pages[index].page.key.version.id == id {
+            let _ = take_markdown_page(mut cache, index)
+        }
+    }
+    release_empty_cache(mut cache)
+}
+
+priv fn markdown_storage(saved: MarkdownPage) -> u64 {
+    let bytes = page_bytes(saved.page) + saved.decorations.cap() * std.mem.size_of<TextDecoration>()
+    for data in saved.decorations {
+        bytes += data.concealed.cap() * std.mem.size_of<MarkdownRange>()
+        bytes += data.column_changes.cap() * std.mem.size_of<ColumnChange>()
+        bytes += data.replacements.cap() * std.mem.size_of<VisualReplacement>()
+        // Replacement strings are fresh clones. Allow for capacity rounding.
+        for swap in data.replacements { bytes += 2 * swap.text.len() }
+    }
+    bytes
+}
+
+priv fn take_markdown_page(mut cache: RowCache, index: u64) -> MarkdownPage {
+    cache.retained_bytes -= markdown_storage(cache.markdown_pages[index])
+    let assert .Ok(saved) = try cache.markdown_pages.swap_remove(index)
+    saved
+}
+
+priv fn retain_markdown_page(mut cache: RowCache, move saved: MarkdownPage) {
+    let bytes = markdown_storage(saved)
+    if !reserve_row_bytes(mut cache, bytes, true) { return }
+    let capacity = cache.markdown_pages.cap()
+    cache.clock += 1
+    saved.page.touched = cache.clock
+    cache.markdown_pages.push(move saved)
+    cache.retained_bytes += bytes + (cache.markdown_pages.cap() - capacity) * std.mem.size_of<MarkdownPage>()
+}
+
+priv fn reserve_row_bytes(mut cache: RowCache, bytes: u64, markdown: bool) -> bool {
+    let size = if markdown { std.mem.size_of<MarkdownPage>() } else { std.mem.size_of<RowPage>() }
+    if bytes + MIN_PAGE_CAPACITY * size > MAX_ROW_CACHE_BYTES { return false }
+    loop {
+        let capacity = if markdown { cache.markdown_pages.cap() } else { cache.pages.cap() }
+        let count = if markdown { cache.markdown_pages.len() } else { cache.pages.len() }
+        let growth = if count == capacity { std.num.max(capacity, MIN_PAGE_CAPACITY) * size } else { 0u64 }
+        if cache.retained_bytes + bytes + growth <= MAX_ROW_CACHE_BYTES { return true }
+        evict_row_page(mut cache)
+        release_empty_cache(mut cache)
+        continue
+    }
+}
+
+priv fn evict_row_page(mut cache: RowCache) {
+    let oldest: u64 = 0
+    let touched = std.u64.MAX
+    let markdown = false
+    for i in 0..cache.pages.len() {
+        if cache.pages[i].touched < touched {
+            oldest = i
+            touched = cache.pages[i].touched
+        }
+    }
+    for i in 0..cache.markdown_pages.len() {
+        if cache.markdown_pages[i].page.touched < touched {
+            oldest = i
+            touched = cache.markdown_pages[i].page.touched
+            markdown = true
+        }
+    }
+    if markdown { let _ = take_markdown_page(mut cache, oldest) }
+    else if !cache.pages.is_empty() { let _ = take_page(mut cache, oldest) }
+}

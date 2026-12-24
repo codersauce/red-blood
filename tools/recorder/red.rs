@@ -18,6 +18,7 @@ use crate::lsp::client::recorder::scripted;
 
 pub mod completion;
 pub mod graphics;
+pub mod plugins;
 pub mod rpc;
 pub mod viewport;
 
@@ -50,7 +51,7 @@ pub struct Start {
     pub buffers: Vec<(Option<String>, String)>,
     pub state: Value,
     pub screen: Vec<Row>,
-    /// Where red was started, for a recording with stand-in language servers. Red shows the path of a server's folder and
+    /// Where red was started, for a recording with plugins or stand-in language servers. Red shows the path of a file and
     /// shortens it, so it has to be the same in every run. The names of files begin here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
@@ -90,6 +91,8 @@ pub enum Input {
     Lookup(Event),
     /// One round of background work.
     Background,
+    /// The plugins start. Always the first input of a recording with plugins.
+    Plugins,
     /// A stand-in language server writes a message, and a round of background work follows. `to` is the number of the
     /// request it answers, in the order red sent them to this server, from 1. A session can ask for the last one with 0.
     Server {
@@ -100,7 +103,8 @@ pub enum Input {
     },
     /// The connection to a server breaks, and a round of background work follows.
     ServerFails { server: usize, reason: String },
-    /// The servers' clock goes on by this many milliseconds, and a round of background work follows.
+    /// The clock of the servers or of the plugins' timers goes on by this many milliseconds, and a round of background
+    /// work follows.
     Wait(u64),
     /// The test itself changed these parts of the state.
     Set(Value),
@@ -143,6 +147,8 @@ pub(super) struct Recorder {
     files: BTreeMap<String, String>,
     /// The test's own folder, whose name is different in every run.
     root: Option<PathBuf>,
+    /// Where red was started, if that's always the same folder.
+    started: Option<PathBuf>,
     /// The input that a round of background work belongs to.
     asked: Option<Input>,
     /// When the last input was done. The servers' clock stands still until the next one.
@@ -278,11 +284,14 @@ impl Editor {
             .iter()
             .map(|buffer| (buffer.file.clone(), buffer.contents()))
             .collect();
-        self.recorder.root = if self.scripted_manager().is_some() {
-            std::env::current_dir().ok()
-        } else {
-            buffers.iter().find_map(|(file, _)| own_folder(file.as_deref()?))
-        };
+        // plugins::play already knows the folder.
+        if self.recorder.started.is_none() {
+            self.recorder.root = if self.scripted_manager().is_some() {
+                std::env::current_dir().ok()
+            } else {
+                buffers.iter().find_map(|(file, _)| own_folder(file.as_deref()?))
+            };
+        }
         let state = self.recorded_state();
         let files = self.recorded_files();
         if test == "main" && std::env::var_os("RED_REPLAY").is_none()
@@ -304,7 +313,10 @@ impl Editor {
                 buffers,
                 state: state.clone(),
                 screen: Vec::new(),
-                folder: self.scripted_manager().is_some().then(|| std::env::current_dir().ok()).flatten(),
+                folder: match self.scripted_manager() {
+                    Some(_) => std::env::current_dir().ok(),
+                    None => self.recorder.started.clone(),
+                },
                 graphics: Vec::new(),
             },
             steps: Vec::new(),
@@ -341,7 +353,7 @@ impl Editor {
             .collect();
         let registers: BTreeMap<String, &Content> =
             self.registers.iter().map(|(name, content)| (name.to_string(), content)).collect();
-        json!({
+        let mut state = json!({
             "mode": self.mode,
             "size": self.size,
             "windows": windows,
@@ -358,7 +370,13 @@ impl Editor {
             "waiting": self.waiting_command.is_some() || self.waiting_key_action.is_some(),
             "count": self.repeater,
             "screen_cursor": self.render_cursor_position(),
-        })
+        });
+        // Only plugins write here, so the other recordings don't have it.
+        let storage: BTreeMap<_, _> = self.preferences.plugin_storage_snapshot().into_iter().collect();
+        if !storage.is_empty() {
+            state["storage"] = json!(storage);
+        }
+        state
     }
 
     /// Paints the whole screen and returns the rows that differ from the last time.
@@ -484,6 +502,7 @@ impl Editor {
             Input::Event(event) => self.test_execute_event(event).await,
             Input::Lookup(event) => self.test_handle_event_with_runtime(event, &Runtime::new()).map(|_| ()),
             Input::Background => self.test_service_background().await,
+            Input::Plugins => anyhow::bail!("recorder::plugins plays these"),
             Input::Server { server, to, message } => {
                 let to = to.map(|to| if to == 0 { scripted::asked(server) } else { to });
                 let input = Input::Server { server, to, message: message.clone() };
@@ -523,6 +542,7 @@ fn changed_parts(before: &Value, now: &Value) -> Value {
                         let changed = old.iter().zip(new).enumerate().filter(|(_, (old, new))| old != new);
                         json!(changed.map(|(i, (old, new))| (i.to_string(), changed_parts(old, new))).collect::<BTreeMap<_, _>>())
                     }
+                    (Some(old @ Value::Object(_)), new) if name == "storage" => changed_parts(old, new),
                     _ => value.clone(),
                 };
                 (name.clone(), part)

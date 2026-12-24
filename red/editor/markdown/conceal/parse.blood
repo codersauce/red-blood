@@ -9,8 +9,175 @@ priv struct AlertMarker {
     priv depth: u64
 }
 
-priv fn parse_concealment(source: str, offsets: [u64], features: InlineFeatures) -> ConcealedSource {
-    todo.port("src/editor/markdown_conceal.rs:181 parse_concealment")
+priv struct InlineEvents {
+    priv alerts: Vec<(MarkdownRange, AlertKind)> = []
+    priv protected: Vec<MarkdownRange> = []
+    priv inline_html: Vec<MarkdownRange> = []
+    priv swaps: Vec<Vec<(MarkdownRange, str)>> = []
+}
+
+priv fn parse_concealment(
+    source: str,
+    offsets: [u64],
+    features: InlineFeatures
+) -> ConcealedSource {
+    let hidden: Vec<Vec<MarkdownRange>> = [[] for _ in offsets]
+    let rows = hidden.slice_mut(0, offsets.len())
+    let events = collect_inline_events(source, offsets, features, mut rows)
+    let alert_lines = record_alerts(source, offsets, events.alerts, mut rows)
+    let protected = merge_ranges(move events.protected)
+    let html = record_inline_spans(
+        source, offsets, move events.inline_html, protected, mut rows,
+        features.conceal && features.extended_marks
+    )
+    let swaps = move events.swaps
+    keep_literal_html(html, mut rows, mut swaps)
+
+    let lines = if features.conceal {
+        let result: Vec<Concealment> = Vec.with_capacity(offsets.len())
+        for ranges in move hidden { result.push(Concealment.new(move ranges)) }
+        LineConcealments.new(move result)
+    } else {
+        LineConcealments.empty(source)
+    }
+    ConcealedSource {
+        lines: LineConcealments.with_swaps(move lines, move swaps),
+        alerts: AlertMap { lines: move alert_lines },
+        html: move html
+    }
+}
+
+priv fn collect_inline_events(
+    source: str,
+    offsets: [u64],
+    features: InlineFeatures,
+    mut hidden: [Vec<MarkdownRange>]
+) -> InlineEvents {
+    let parser = cmark.Parser.new(source, cmark.Options {
+        tables: true, strikethrough: true, alerts: true, math: features.math
+    })
+    let events = InlineEvents {}
+    let stack: Vec<InlineFrame> = []
+    let code_blocks: u32 = 0
+    while parser.next() is .Some(item) {
+        let range = MarkdownRange { start: item.span.start, end: item.span.end }
+        let opening_code = item.event is .Start(.CodeBlock(_))
+        if opening_code { code_blocks += 1 }
+        let inside_code = code_blocks > 0
+        if opening_code || item.event is .Html(_) | .Code(_) {
+            events.protected.push(range)
+        } else if item.event is .InlineHtml(_) {
+            // Only parser events distinguish live tags from escapes, attributes and links.
+            events.inline_html.push(range)
+            events.protected.push(range)
+        }
+        if item.event is .End(.CodeBlock) { code_blocks = code_blocks.saturating_sub(1) }
+        if inside_code { continue }
+
+        match item.event {
+            .InlineMath(body) | .DisplayMath(body) => {
+                events.protected.push(range)
+                if inline_formula(source, range, body.as_str(source)) is .Some(unicode) {
+                    let line = offsets.partition_point({ start => start <= range.start }) - 1
+                    let base = offsets[line]
+                    if events.swaps.is_empty() { events.swaps = [[] for _ in offsets] }
+                    let local = MarkdownRange { start: range.start - base, end: range.end - base }
+                    events.swaps[line].push((local, move unicode))
+                }
+            }
+            _ => {}
+        }
+        if features.conceal {
+            conceal_inline_event(
+                source, offsets, item.event, range, mut stack, mut events.alerts, mut hidden
+            )
+        }
+    }
+    move events
+}
+
+priv fn conceal_inline_event(
+    source: str,
+    offsets: [u64],
+    event: cmark.Event,
+    range: MarkdownRange,
+    mut stack: Vec<InlineFrame>,
+    mut alerts: Vec<(MarkdownRange, AlertKind)>,
+    mut hidden: [Vec<MarkdownRange>]
+) {
+    match event {
+        .Start(.BlockQuote(.Some(kind))) => alerts.push((range, AlertKind.from_pulldown(kind))),
+        .Start(tag) => {
+            if kind_of_tag(tag) is .Some(kind) {
+                stack.push(InlineFrame { kind, start: range.start, end: range.end, visible: [] })
+            }
+        }
+        .End(tag) => {
+            let .Some(kind) = kind_of_end(tag) else { return }
+            if stack.is_empty() || stack[stack.len() - 1].kind != kind { return }
+            let .Ok(frame) = try stack.pop() else { return }
+            let outer = MarkdownRange {
+                start: std.num.min(frame.start, range.start),
+                end: std.num.max(frame.end, range.end)
+            }
+            let gaps = conceal_complement(outer, frame.visible)
+            if !stack.is_empty() && conceal_visible_extent(frame.visible) is .Some(extent) {
+                let parent = stack.len() - 1
+                stack[parent].visible.push(extent)
+            }
+            for gap in gaps { push_gap(source, offsets, mut hidden, gap) }
+        }
+        .Text(_) | .InlineHtml(_) | .InlineMath(_) | .DisplayMath(_) | .SoftBreak | .HardBreak => {
+            if !stack.is_empty() {
+                let top = stack.len() - 1
+                stack[top].visible.push(range)
+            }
+        }
+        .Code(_) => {
+            let depth = stack.len()
+            let frames = stack.slice_mut(0, depth)
+            conceal_code_span(source, range, mut frames, offsets, mut hidden)
+        }
+        .Html(_) | .Rule | .TaskListMarker(_) => {}
+    }
+}
+
+// The child already emitted every interior gap. Only the outermost visible
+// bytes affect new gaps in the parent. Forwarding that one span keeps deep
+// nesting from copying and sorting the same leaves at every level.
+priv fn conceal_visible_extent(visible: [MarkdownRange]) -> Option<MarkdownRange> {
+    let start = std.u64.MAX
+    let end: u64 = 0
+    for range in visible {
+        if range.start >= range.end { continue }
+        start = std.num.min(start, range.start)
+        end = std.num.max(end, range.end)
+    }
+    if start < end { .Some(MarkdownRange { start, end }) } else { .None }
+}
+
+// Markdown treats text between inline HTML tags as prose. Red keeps
+// balanced code and keyboard spans literal, even with concealment off.
+priv fn keep_literal_html(
+    html: HtmlMap,
+    mut hidden: [Vec<MarkdownRange>],
+    mut swaps: Vec<Vec<(MarkdownRange, str)>>
+) {
+    for index in 0..html.lines.len() {
+        for (kind, ranges) in html.lines[index].effects {
+            if !(kind is .Code | .Kbd) { continue }
+            let gaps = std.mem.take(mut hidden[index])
+            gaps.retain { span => !conceal_ranges_overlap(ranges, span.start, span.end) }
+            hidden[index] = move gaps
+            if index < swaps.len() {
+                let row = std.mem.take(mut swaps[index])
+                row.retain { swap =>
+                    !conceal_ranges_overlap(ranges, swap.0.start, swap.0.end)
+                }
+                swaps[index] = move row
+            }
+        }
+    }
 }
 
 priv fn record_alerts(
@@ -19,21 +186,64 @@ priv fn record_alerts(
     alerts: [(MarkdownRange, AlertKind)],
     mut hidden: [Vec<MarkdownRange>]
 ) -> Vec<AlertLine> {
-    todo.port("src/editor/markdown_conceal.rs:306 record_alerts")
+    let lines = [AlertLine.default() for _ in offsets]
+    for (range, kind) in alerts {
+        let .Some(first) = conceal_line_index_at(offsets, range.start) else { continue }
+        let last = conceal_line_index_at(offsets, range.end.saturating_sub(1)) ?? first
+        let content = line_content_range(source, offsets, first)
+        let text: view str = source[content.start..content.end]
+        let .Some(marker) = alert_marker(text, kind) else { continue }
+        push_gap(source, offsets, mut hidden, MarkdownRange {
+            start: content.start + marker.gt, end: content.end
+        })
+        lines[first].label = .Some(AlertLabel { kind, byte: marker.gt })
+
+        for index in first..=last {
+            let row = line_content_range(source, offsets, index)
+            let markers = quote_markers(source[row.start..row.end])
+            if marker.depth <= markers.len() {
+                lines[index].gutters.push(AlertGutter { byte: markers[marker.depth - 1], kind })
+            }
+        }
+    }
+    move lines
 }
 
 /// Exact GitHub alert marker: case-insensitive kind, nothing else on the line.
 priv fn alert_marker(line: str, kind: AlertKind) -> Option<AlertMarker> {
-    todo.port("src/editor/markdown_conceal.rs:357 alert_marker")
+    let needle = AlertKind.needle(kind)
+    let lower = std.text.ascii_lower_str(line)
+    let .Ok(tag) = try lower.find(needle) else { return .None }
+    for character in line[tag + needle.len()..].chars() {
+        if !std.text.is_whitespace(character) { return .None }
+    }
+    let .Ok(gt) = try line[..tag].rfind(">") else { return .None }
+    for byte in gt + 1..tag {
+        if line.byte(byte) != ' ' { return .None }
+    }
+    let markers = quote_markers(line)
+    let index = markers.find_index({ byte => byte == gt })?
+    .Some(AlertMarker { gt, depth: index + 1 })
 }
 
 /// Byte offsets of blockquote `>` markers at the start of a line.
 priv fn quote_markers(line: str) -> Vec<u64> {
-    todo.port("src/editor/markdown_conceal.rs:375 quote_markers")
+    let index: u64 = 0
+    // A fourth leading space would start indented code.
+    while index < line.len() && index < 3 && line.byte(index) == ' ' { index += 1 }
+    let markers: Vec<u64> = []
+    while index < line.len() && line.byte(index) == '>' {
+        markers.push(index)
+        index += 1
+        if index < line.len() && line.byte(index) == ' ' { index += 1 }
+    }
+    move markers
 }
 
 priv fn conceal_line_index_at(offsets: [u64], byte: u64) -> Option<u64> {
-    todo.port("src/editor/markdown_conceal.rs:397 line_index_at")
+    if offsets.is_empty() { return .None }
+    let next = offsets.partition_point { offset => offset <= byte }
+    .Some(next.saturating_sub(1))
 }
 
 priv fn kind_of_tag(tag: cmark.Tag) -> Option<ConcealKind> {
@@ -65,17 +275,77 @@ priv fn conceal_code_span(
     offsets: [u64],
     mut hidden: [Vec<MarkdownRange>]
 ) {
-    todo.port("src/editor/markdown_conceal.rs:430 conceal_code_span")
+    if range.start > range.end || range.end > source.len()
+        || !source.is_char_boundary(range.start) || !source.is_char_boundary(range.end) {
+        return
+    }
+    let start = range.start
+    let end = range.end
+    while start < range.end && source.byte(start) == '`' { start += 1 }
+    while end > range.start && source.byte(end - 1) == '`' { end -= 1 }
+    let visible = range
+    if start > range.start && end < range.end && start <= end {
+        push_gap(source, offsets, mut hidden, MarkdownRange { start: range.start, end: start })
+        push_gap(source, offsets, mut hidden, MarkdownRange { start: end, end: range.end })
+        visible = MarkdownRange { start, end }
+    }
+    if !stack.is_empty() {
+        let top = stack.len() - 1
+        stack[top].visible.push(visible)
+    }
 }
 
 priv fn conceal_complement(outer: MarkdownRange, visible: [MarkdownRange]) -> Vec<MarkdownRange> {
-    todo.port("src/editor/markdown_conceal.rs:455 complement")
+    let inside = [range for range in visible
+        if range.start < range.end && range.end > outer.start && range.start < outer.end]
+    let sorted = merge_ranges(move inside)
+    let cursor = outer.start
+    let gaps: Vec<MarkdownRange> = []
+    for range in sorted {
+        let start = std.num.max(range.start, outer.start)
+        let end = std.num.min(range.end, outer.end)
+        if cursor < start { gaps.push(MarkdownRange { start: cursor, end: start }) }
+        cursor = std.num.max(cursor, end)
+    }
+    if cursor < outer.end { gaps.push(MarkdownRange { start: cursor, end: outer.end }) }
+    move gaps
 }
 
-priv fn push_gap(source: str, offsets: [u64], mut hidden: [Vec<MarkdownRange>], gap: MarkdownRange) {
-    todo.port("src/editor/markdown_conceal.rs:480 push_gap")
+priv fn push_gap(
+    source: str,
+    offsets: [u64],
+    mut hidden: [Vec<MarkdownRange>],
+    gap: MarkdownRange
+) {
+    if gap.start >= gap.end { return }
+    let .Some(first) = conceal_line_index_at(offsets, gap.start) else { return }
+    let last = conceal_line_index_at(offsets, gap.end - 1) ?? first
+    if last >= hidden.len() { return }
+
+    for index in first..=last {
+        let content = line_content_range(source, offsets, index)
+        let start = std.num.max(gap.start, content.start)
+        let end = std.num.min(gap.end, content.end)
+        if start < end {
+            hidden[index].push(MarkdownRange {
+                start: start - content.start, end: end - content.start
+            })
+        }
+    }
 }
 
 priv fn line_content_range(source: str, offsets: [u64], line: u64) -> MarkdownRange {
-    todo.port("src/editor/markdown_conceal.rs:503 line_content_range")
+    if line >= offsets.len() || offsets[line] >= source.len() {
+        return MarkdownRange { start: source.len(), end: source.len() }
+    }
+    let start = offsets[line]
+    let end = if line + 1 < offsets.len() {
+        std.num.min(offsets[line + 1], source.len())
+    } else {
+        source.len()
+    }
+    if end > start && source.byte(end - 1) == '\n' { end -= 1 }
+    // Rust also strips a lone CR at EOF in this projection.
+    if end > start && source.byte(end - 1) == '\r' { end -= 1 }
+    MarkdownRange { start, end }
 }
