@@ -1,10 +1,12 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10` in `~/code/red-port.agents`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 14:35.
+On branch `phase-10` in `~/code/red-port.agents`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 16:15.
 
-**Ready to merge:** nothing yet.
+**Ready to merge: c228b979.** All of `red/agent` and `red/providers`, parts 1 to 8, on top of 5785006b and still on Blood 0.0.20. It also brings ead55ffe, which the plugin session waits for.
 
-**Now:** everything that works without the editor is written: `red/agent` and `red/providers`, parts 1 to 8. The full suite runs on top of the current `main`, then I hand it over. Next are `red/editor/agent` and `red/editor/inline`. I tell the adviser before I start them.
+Checked on it: `blood check`, `blood lint` without new warnings, `blood build red`, and every test in parts. 3,888 of 3,893 pass. The other five fail on `main` for known reasons: four in `red.plugin` need the test editor that isn't written yet, and one shows the age of an edit (`STATUS-plugins.md`, question 1). 18 tests of `red/editor` ran out of time while the Mac was full, and pass alone.
+
+**Now:** handed over. Next are `red/editor/agent` and `red/editor/inline`, once the panels and dialogs of plugins are on `main`. I tell the adviser before I start them. When `STATUS.md` says that `main` is on Blood 0.0.22, I merge it first.
 
 ## Files I'm changing
 
