@@ -672,7 +672,7 @@ Astra ports about 87% of the lines, because a recording or a test can prove them
 
 How jobs run:
 
-- Up to four Astra and two Ada jobs at a time, on different files, each on its own `job/NAME` branch.
+- Up to four Astra and two Ada jobs at a time, on different files, each on its own `job/NAME` branch. A second session works on phase 5 with six places of its own (`STATUS.md`).
 - **Keep the places filled** while there's independent work that's already approved. I write the next tasks before the running ones end. I don't start a later step or invent work for it.
 - **No waiting loops.** Jobs, long checks and `tools/check-linux` run as background commands that report when they finish. Meanwhile I review, merge and write tasks.
 - **Small things I do myself:** fixes after a review, small modules and leftover bugs, whenever writing the task and checking the result would take longer than the change. Expected values still come from the Rust, and the full checks run. Ada reviews risky code (saving, crash recovery, shared memory, the main loop), also when I wrote it.
