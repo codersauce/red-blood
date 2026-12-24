@@ -296,6 +296,23 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed in vimlet, compared with Neovim.
 - **The port** keeps it. Found by Astra in the job `vimlet-objects`.
 
+### red 0.17.0: a last line without a line break has no syntax colors
+
+- **Where:** `viewport_highlight_spans` in `src/editor.rs:6134`. It takes the number of lines from `Buffer::len`, which counts line breaks, so the last line is missing if nothing ends it.
+- **What happens:** the last line is drawn as plain text. A file with a single line and no line break gets no colors at all.
+- **Shortest test:** a Rust file with `fn one() {}`, a line break and `fn two() {}`. Only the first line has colors.
+- **Status:** confirmed with a recording of Rust red.
+- **The port** keeps it. Found by Ada in the review `syntax-colors-review`.
+
+### red 0.17.0: pasting into a very large file can change the contents of a string
+
+- **Where:** `src/editor.rs:18109` and `line_is_ignored` in `src/syntax_indent.rs:109`. When red indents pasted lines, it leaves the inside of a multiline string alone. In a file over 2 MiB, or when a language's query fails, it can't tell where strings are, and treats their lines like code.
+- **What happens:** the lines of a pasted raw string can lose indentation that belongs to the string.
+- **Shortest test:** copy a function's lines with a raw string in them, and paste them at the start of a Rust file over 2 MiB.
+- **Status:** suspected, read in the code. The recorder can't play files of that size.
+- **Fix:** paste the text unchanged when red can't tell.
+- **The port** keeps it. Found by Ada in the review `syntax-colors-review`.
+
 ### vimlet 0.2.1: pasting a line at the end of a file can lose its last character
 
 - **Where:** `paste` in vimlet's `src/engine/put.rs:113`, and the same in `src/engine/edits.rs:222`. When the file doesn't end with a line break, both put one before the text and remove the last character, expecting it to be the line break. They don't check.
@@ -309,7 +326,7 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `paste` in vimlet's `src/engine/put.rs:113`. The cursor goes to the start of the first pasted line.
 - **What should happen:** in Vim it goes to the first letter.
 - **Shortest test:** the text `  one\ntwo` and `yyp`. The cursor is at 6 in vimlet and at 8 in Neovim. `ddp` and `P` do the same.
-- **Status:** confirmed in vimlet, compared with Neovim. red corrects the cursor itself, so you won't see it there.
+- **Status:** confirmed in vimlet, compared with Neovim. red corrects the cursor itself, except when it also indents the pasted lines: `P` with an unindented line in a Rust function leaves the cursor in column 0.
 - **The port** keeps it. Found while recording pastes for improvement 31.
 
 ### vimlet 0.2.1: `<C-v>P` at the end of a line pastes lines above instead of below
