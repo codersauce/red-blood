@@ -14,7 +14,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | A2 with A7 (a folder of its own for the port, on branch `own-folder`), B6, B7, B8 to B11, the lines for `PLAN.md`, `:update` (phase 11), and W20 before the release |
+| This session | A2 with A7 (a folder of its own for the port, done), B6, B7, B8 to B11, the lines for `PLAN.md`, `:update` (phase 11), and W20 before the release |
 | Port catch-up | B4 and A3 first, as one small PR. Then B12, B13, the completions for PowerShell and Elvish, `:w ~bob/x`, B14, B2, A4, B15, B16, B17 |
 | Port syntax | `:explore` with its keys and clicks (phase 5), B5, A6, and what the audit found in its own areas |
 
@@ -102,6 +102,13 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **During a lesson, changes to your own files still reach the crash journal,** for example from a running shell filter. Only the practice text stays out. Rust red has no journal, so this is about the port's own promise. Commit 15a241f7.
 - **A crash or a quit during a lesson brings back your own windows, not the exercise.** Your windows wait aside meanwhile, and every snapshot saves those. Closing your last file during a lesson opens an empty one, so that recovery always has a file of yours. Commits 10692b7e, 8a018ad8 and 654184c0.
 - **After the guided tour you come back to the same file and zoomed pane.** Rust red remembers the file by its place in the list, so deleting a file during the tour can bring you back to its neighbor. It also forgets the zoom. What you copy in the tour stays in your registers, and the cursors of the windows put aside don't follow a file that changes meanwhile. Both as in Rust red. Commit 10692b7e.
+- **The port has its own folder now, `~/.config/red-blood`,** as decision 2 in `PLAN.md` says. Its first start copies `config.toml`, `preferences.json`, your themes and loose files in `plugins/`, and tells you so. Where the plan was silent, I decided:
+  - Sessions, histories, plugin data, grammars and installed packages stay with Rust red. So the port can't resume a session of the installed red, or the other way around.
+  - A linked `config.toml` becomes a file of its own, so a change in the port doesn't reach your dotfiles.
+  - Tools for language servers go to `~/.local/share/red-blood` in the same way, or below `XDG_DATA_HOME`.
+  - If the copy fails, the port starts with its defaults, says why, and tries again the next time.
+  - Rust red's folder stays the same, down to its timestamps. `tools/check-editor FILE own_folder` checks that with the real program.
+- **Without `HOME`, as in a cron job, the port takes the account's home folder,** as Rust red does. It used to crash (A7 of the audit).
 - **`tools/check-sessions` waits until the text is on the screen before it closes the terminal.** It used to wait a second, which was too short on a full Mac. It also lets the next client try again for up to 5 seconds, because both versions refuse one until they have read that the last one is gone. The rest of the check is the same, and it kept every line of 80 closed terminals. Commit 654184c0.
 
 ## New bugs in your installed red

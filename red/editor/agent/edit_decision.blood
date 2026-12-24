@@ -1,0 +1,309 @@
+// Asks the user before an agent's edit lands in a buffer with unsaved changes. From src/editor/agent_edit_decision.rs.
+//
+// A successful write saves the whole buffer, which would put the user's unfinished work on the disk as well. So a write
+// to a changed buffer waits: apply it and leave the buffer unsaved, apply and save everything, or don't apply it. The
+// answer counts for that conversation and buffer until its next save, so a turn with several edits asks once.
+//
+// The question can come up while the user types. So it waits for a pause, ignores keys for a moment after it opens, and
+// only "keep unsaved" is on Enter.
+namespace red.editor
+
+/// How long the user must have stopped typing before the question may come up.
+priv const TYPING_PAUSE: u64 = 700_000_000
+
+priv const BUFFER_CHANGED: str = "the buffer awaiting approval was closed or renamed"
+priv const APPROVAL_TITLE: str = "Agent approval"
+
+/// An answer only counts for the unsaved text that the user saw.
+@derive(Copy, Eq)
+priv struct EditAnswer {
+    priv buffer_id: red.text.buffer.BufferId
+    priv save_generation: u64
+    priv choice: red.config.AgentUnsavedChoice
+}
+
+/// A write that waits for the user.
+priv struct HeldEdit {
+    priv ticket: red.providers.ToolTicket
+    priv request: red.agent.EditorToolRequest
+    priv path: std.path.OsPath
+    priv buffer_id: red.text.buffer.BufferId
+    /// The path as the question shows it.
+    priv name: str
+    priv shown: bool = false
+}
+
+/// A command that the agent wants to run itself.
+priv struct HeldApproval {
+    priv id: [u8; 16]
+    priv ticket: red.providers.ToolTicket
+    priv request: red.agent.EditorToolRequest
+}
+
+@derive(Default)
+priv struct EditDecisions {
+    /// By conversation and path.
+    priv answers: Map<(str, str), EditAnswer>
+    priv edit: Option<HeldEdit>
+    priv approval: Option<HeldApproval>
+    priv last_input: Option<u64>
+}
+
+priv fn answer_matches(answer: EditAnswer, buffer: red.text.buffer.Buffer) -> bool {
+    answer.buffer_id == buffer.id() && answer.save_generation == buffer.save_generation()
+}
+
+priv fn remembered_choice(
+    decisions: EditDecisions, session: str, path: std.path.OsPath, buffer: red.text.buffer.Buffer
+) -> Option<red.config.AgentUnsavedChoice> {
+    let answer = decisions.answers.lookup((session.clone(), path.to_str_lossy()))?
+    if answer_matches(answer, buffer) { .Some(answer.choice) } else { .None }
+}
+
+/// No other tool call starts while the user has a question to answer.
+priv fn is_waiting_for_user(decisions: EditDecisions) -> bool {
+    decisions.edit.is_some() || decisions.approval.is_some()
+}
+
+/// What to do about the unsaved text in the buffer. A buffer without any gets saved.
+priv fn unsaved_choice(
+    decisions: EditDecisions, session: str, answer: Option<EditAnswer>, path: std.path.OsPath,
+    buffer: red.text.buffer.Buffer
+) -> red.config.AgentUnsavedChoice fails { Error } {
+    if answer is .Some(given) {
+        if !answer_matches(given, buffer) { fail Error { message: BUFFER_CHANGED } }
+        return given.choice
+    }
+    if !buffer.is_dirty() { return .SaveAll }
+    remembered_choice(decisions, session, path, buffer) ?? .KeepUnsaved
+}
+
+/// The buffer in which an agent's write has to wait: it has unsaved changes, the write fits next to them, and there's
+/// no answer yet. A write that fails anyway doesn't wait.
+priv fn write_needing_decision(
+    editor: Editor, request: red.agent.EditorToolRequest
+) -> Option<(std.path.OsPath, red.text.buffer.BufferId)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let (named, revision) = match request.call {
+        .WriteFile { path, expected_revision, .. } => (path.clone(), expected_revision),
+        .ApplyEdits { path, expected_revision, .. } => (path.clone(), expected_revision),
+        _ => return .None,
+    }
+    let .Some(root) = editor.agents.root else { return .None }
+    let allowed = editor.settings.config.agent.allow_sensitive_paths
+    let .Ok(resolved) = try red.system.workspace_access.resolve_agent_tool_path_with_policy(root, named, allowed) else {
+        return .None
+    }
+    let normalized: Option<std.path.OsPath> = try red.system.utils.normalized_file_path(resolved.to_str_lossy())
+    let path = normalized?
+    let index = file_buffer_index(editor.documents, path)?
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    if !buffer.is_dirty() || !agent_revision_matches(buffer, revision) { return .None }
+    let current = buffer.contents()
+    let proposed = match request.call {
+        .WriteFile { content, .. } => content.clone(),
+        .ApplyEdits { edits, .. } => red.agent.apply_text_edits(current, edits) catch {
+            red.agent.ToolError { .. } => return .None,
+        },
+        _ => return .None,
+    }
+    if proposed == current || !buffer.preserves_unsaved_edits(proposed) { return .None }
+    if remembered_choice(editor.agents.decisions, request.session.raw, path, buffer).is_some() { return .None }
+    .Some((path, buffer.id()))
+}
+
+priv fn hold_edit(
+    mut agents: Agents, ticket: red.providers.ToolTicket, move request: red.agent.EditorToolRequest,
+    path: std.path.OsPath, buffer_id: red.text.buffer.BufferId
+) {
+    let name = path.to_str_lossy()
+    if agents.root is .Some(root) { name = statusline_strip_prefix(name, root) ?? name }
+    agents.decisions.edit = .Some(HeldEdit { ticket, request, path: path.clone(), buffer_id, name })
+}
+
+priv fn hold_approval(
+    mut decisions: EditDecisions, id: [u8; 16], ticket: red.providers.ToolTicket,
+    move request: red.agent.EditorToolRequest
+) {
+    decisions.approval = .Some(HeldApproval { id, ticket, request })
+}
+
+/// Asks what's waiting once the user pauses, and lets go of a call that nobody waits for anymore.
+/// True if the screen changed.
+priv fn service_agent_questions(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, now: u64
+) -> bool needs { std.sys.Fs } {
+    if editor.agents.decisions.approval.is_some() { return service_approval(mut editor, mut provider, now) }
+    let was_open = edit_question_is_open(editor)
+    if held_edit_generation(mut editor, mut provider).is_none() { return was_open }
+    let may_open = editor.dialogs.current_dialog.is_none() && user_pauses(editor.agents.decisions, now)
+    let .Some(held) = editor.agents.decisions.edit.take() else { return false }
+    let edit = move held
+    // Something else replaced the question. It comes back when that closes.
+    edit.shown = edit.shown && was_open
+    let opens = may_open && !edit.shown
+    if opens {
+        edit.shown = true
+        editor.dialogs.current_dialog = .Some(.Confirmation(edit_question(red.ui.SurfaceView { width: editor.vwidth(), height: editor.vheight() }, edit.name, now)))
+    }
+    editor.agents.decisions.edit = .Some(move edit)
+    opens
+}
+
+priv fn service_approval(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, now: u64
+) -> bool {
+    let .Some(held) = editor.agents.decisions.approval else { return false }
+    let id = held.id
+    if !provider.is_tool_live(held.ticket, held.request) {
+        answer_approval(mut editor.agents.decisions, mut provider, id, false)
+        if !dialog_is_titled(editor.dialogs, APPROVAL_TITLE) { return false }
+        editor.dialogs.current_dialog = .None
+        return true
+    }
+    if editor.dialogs.current_dialog.is_some() || !user_pauses(editor.agents.decisions, now) { return false }
+    let .ApproveNative { message } = held.request.call else { return false }
+    let dialog = approval_question(red.ui.SurfaceView { width: editor.vwidth(), height: editor.vheight() }, id, message, now)
+    editor.dialogs.current_dialog = .Some(.Confirmation(move dialog))
+    true
+}
+
+/// A "yes" only counts while the agent still waits for it. The ID keeps an old dialog from answering a new question.
+priv fn answer_approval(
+    mut decisions: EditDecisions, mut provider: red.providers.AgentProvider, id: [u8; 16], accept: bool
+) {
+    let .Some(waiting) = decisions.approval else { return }
+    if waiting.id != id { return }
+    let .Some(held) = decisions.approval.take() else { return }
+    let approved = accept && provider.is_tool_live(held.ticket, held.request)
+    provider.answer_tool(held.ticket, .Ok(plugin_object([("approved", .Bool(approved))])))
+}
+
+/// Takes the write that the user has just decided about. None if it can't happen anymore.
+priv fn take_decided_edit(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, choice: red.config.AgentUnsavedChoice
+) -> Option<(HeldEdit, EditAnswer)> needs { std.sys.Fs } {
+    let save_generation = held_edit_generation(mut editor, mut provider)?
+    let held = editor.agents.decisions.edit.take()?
+    let answer = EditAnswer { buffer_id: held.buffer_id, save_generation, choice }
+    .Some((move held, answer))
+}
+
+/// Says what happened, not what was chosen: the buffer can have changed meanwhile, or the saving fails.
+priv fn tell_edit_outcome(
+    mut editor: Editor, path: std.path.OsPath, choice: red.config.AgentUnsavedChoice,
+    result: Result<std.json.Value, str>, now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    let outcome = match result {
+        .Ok(value) => value.clone(),
+        .Err(message) => {
+            set_routine_warning(mut editor.notifications, .Some("Agent edit not applied: $message"), now.monotonic)
+            return
+        },
+    }
+    let error = if outcome.get_view("error") is .Some(.Str(message)) { message.clone() } else { "unknown error" }
+    if json_is_true(outcome, "declined") {
+        set_quiet_message(mut editor.notifications, .Some("Agent edit not applied"), now.monotonic)
+    } else if !json_is_true(outcome, "applied") {
+        set_routine_warning(mut editor.notifications, .Some("Agent edit not applied: $error"), now.monotonic)
+    } else if json_is_true(outcome, "saved") {
+        set_quiet_message(mut editor.notifications, .Some("Agent edit applied and saved"), now.monotonic)
+    } else if choice == .SaveAll {
+        if file_buffer_index(editor.documents, path) is .Some(index) {
+            let id = editor.documents.buffers[index].id()
+            let issue = "Agent edits in ${path.to_str_lossy()} were not saved: $error. Open that buffer and retry :w, use :saveas <file>, or deliberately discard it."
+            report_issue(mut editor.notifications, "save:${id.as_u64()}", issue, now)
+        }
+        set_routine_warning(
+            mut editor.notifications, .Some("Agent edit applied, but saving failed: $error"), now.monotonic
+        )
+    } else {
+        set_quiet_message(mut editor.notifications, .Some("Agent edit applied; buffer left unsaved"), now.monotonic)
+    }
+}
+
+/// Drops the waiting write and tells the agent. With a session, only a write of that session.
+priv fn abandon_edit(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, session: Option<view str>, reason: str
+) {
+    let .Some(waiting) = editor.agents.decisions.edit else { return }
+    if session is .Some(only) && waiting.request.session.raw != only { return }
+    if edit_question_is_open(editor) { editor.dialogs.current_dialog = .None }
+    let .Some(held) = editor.agents.decisions.edit.take() else { return }
+    provider.answer_tool(
+        held.ticket, .Err("edit not applied: $reason before the user decided about unsaved changes")
+    )
+}
+
+priv fn forget_answers(mut decisions: EditDecisions, session: str) {
+    let ended: Vec<(str, str)> = [key.clone() for key in decisions.answers.keys_view() if key.0 == session]
+    for key in ended { let _ = decisions.answers.remove(key) }
+}
+
+/// How often the buffer of the waiting write was saved so far. None if the write can't happen anymore.
+priv fn held_edit_generation(
+    mut editor: Editor, mut provider: red.providers.AgentProvider
+) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(held) = editor.agents.decisions.edit else { return .None }
+    if !provider.is_tool_live(held.ticket, held.request) {
+        abandon_edit(mut editor, mut provider, .None, "the tool call ended")
+        return .None
+    }
+    for buffer in editor.documents.buffers {
+        if buffer.id() == held.buffer_id && buffer.file is .Some(file)
+            && red.system.utils.same_file_path(std.path.OsPath.from_str(file), held.path) {
+            return .Some(buffer.save_generation())
+        }
+    }
+    abandon_edit(mut editor, mut provider, .None, BUFFER_CHANGED)
+    .None
+}
+
+priv fn user_pauses(decisions: EditDecisions, now: u64) -> bool {
+    let .Some(at) = decisions.last_input else { return true }
+    now.saturating_sub(at) >= TYPING_PAUSE
+}
+
+priv fn edit_question_title(name: str) -> str { "Unsaved changes in $name" }
+
+priv fn edit_question_is_open(editor: Editor) -> bool {
+    let .Some(held) = editor.agents.decisions.edit else { return false }
+    dialog_is_titled(editor.dialogs, edit_question_title(held.name))
+}
+
+priv fn dialog_is_titled(dialogs: Dialogs, title: str) -> bool {
+    dialogs.current_dialog is .Some(dialog) && red.ui.Component.shortcut_context(dialog) == title
+}
+
+priv fn edit_question(surface: red.ui.SurfaceView, name: str, now: u64) -> red.ui.Confirmation {
+    red.ui.Confirmation.new_choices(
+        surface, edit_question_title(name),
+        "The agent wants to edit $name, which has changes you haven't saved. Your changes stay in the buffer either way.\n\nRed remembers your answer for this file until you save it.",
+        [
+            red.ui.ConfirmationChoice.new(
+                "Apply, keep unsaved", .Some(std.text.Char('u')), .Agent(.AgentUnsavedEditChoice(.KeepUnsaved))
+            ),
+            red.ui.ConfirmationChoice.new("Apply and save", .None, .Agent(.AgentUnsavedEditChoice(.SaveAll))),
+            red.ui.ConfirmationChoice.new(
+                "Don't apply", .Some(std.text.Char('n')), .Agent(.AgentUnsavedEditChoice(.Decline))
+            ),
+        ],
+        0, 2, now
+    )
+}
+
+priv fn approval_question(surface: red.ui.SurfaceView, id: [u8; 16], message: str, now: u64) -> red.ui.Confirmation {
+    red.ui.Confirmation.new_choices(
+        surface, move APPROVAL_TITLE.clone(), message.clone(),
+        [
+            red.ui.ConfirmationChoice.new(
+                "Decline", .Some(std.text.Char('n')), .Agent(.AgentNativeApproval { id, accept: false })
+            ),
+            red.ui.ConfirmationChoice.new("Allow once", .None, .Agent(.AgentNativeApproval { id, accept: true })),
+        ],
+        0, 0, now
+    )
+}
+
+priv fn json_is_true(value: std.json.Value, name: str) -> bool {
+    value.get_view(name) is .Some(.Bool(true))
+}
