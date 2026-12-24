@@ -2,7 +2,9 @@
 
 On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, in the night.
 
-**Ready to merge:** a05ddaf. Nothing in `red/plugin` stops at `todo.port` any more. Four tests there fail on purpose until the editor without a screen is ported (`red plugin test` and `try`).
+**Merged into `main`:** 4c886d6. Nothing in `red/plugin` stops at `todo.port` any more. Four tests there fail on purpose until the editor without a screen is ported (`red plugin test` and `try`).
+
+**Now:** plugins in the editor. First come 87 recorded sessions of the whole Rust editor with plugins (`tools/recorder/record-editor-plugins`), done. Then the signatures (Ada), then events, commands and the requests for text, cursor, windows, messages and what's drawn over the text.
 
 ## Files I'm changing
 
@@ -13,7 +15,10 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - `red/ui/markdown/` and `red/ui/text_link.blood` (new), agreed with the second session, which builds hover and completion on them. Also their recorder, `tools/recorder/red_parts/rendered.rs`
 - `pkg/unicode` (new: `words.blood`, its tables and recordings), `tools/recorder/crates` and `record-crates`
 - In `red/text/buffer/names.blood` only `lowercase_name`, which is public now
-- Nothing in `red/editor`
+- `red/cli/plugins.blood`: the commands `new`, `check`, `test`, `try` and `api` (agreed with the second session)
+- `tools/recorder/`: new are `editor_plugins.rs`, `record-editor-plugins` and `plugins/`. A few lines each in `red.rs`, `replay.rs`, `record-red`, `setup` and `red.patch`
+- **In `red/editor`** new files in `plugins/`, and `state/plugins.blood`. **A few lines each that connect them,** after the signatures are there: `state/{editor,later}.blood`, `construct.blood`, `events/{changes,finish,runtime,process,batches}.blood`, `documents/{changes,buffers}.blood`, `actions/{dispatch,search}.blood`, `prompt/commands.blood`, `save/write.blood`, `file_watch/conflicts.blood`, `edit_history.blood`, `service_background.blood`, `rendering/{content,gutter,overlays,window_bar,frame}.blood`, `mouse/gestures.blood`, `run_loop.blood`, `recordings/{read,play}.blood`, and `red/program.blood`
+- Not yet: pickers of plugins (they wait for `actions/pickers.blood`), `directory/`, `workspace_search.blood`, calls to language servers
 
 ## For the morning
 
