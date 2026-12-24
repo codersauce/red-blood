@@ -799,7 +799,8 @@ From phase 5:
 From phase 6:
 
 - Formatters outside of red, such as Prettier, don't run yet. Red finds the program and then says that they aren't ported. This comes with the language tools in this phase.
-- A server's edit that brings a command with it gets applied, but its command doesn't run. That comes with code actions.
+- A rename or a code action is refused if one of its files was closed, or closed and opened again, since red asked. Rust red puts the edit into whatever text is there now (BUGS.md).
+- When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
 - `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
 - Arrow keys and Delete keep working in Insert mode after a list was open, such as suggestions or the palette, and so does a count after suggestions. In Rust red, the keys do nothing until you leave Insert, and `2ob` adds only one line (`BUGS.md`). The recorder patches Rust red for that (`red-suggestions.patch`).
 - Accepting a word that's already complete doesn't tell the server about a change, because nothing changed.
