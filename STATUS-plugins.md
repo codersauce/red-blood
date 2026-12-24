@@ -42,7 +42,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | F. File operations | 866 operations | done | done | running |
 | G. Programs | Rust's tests | done | done | running |
 | I. Panels | 96 walks | wait for the prompt field (phase 4) | - | - |
-| Markdown view and links in text | next | - | - | - |
+| Markdown view and links in text | 4,064 links, 2,009 renderings | running | running | - |
 | J. Workspaces | 48 walks | running | - | - |
 | H, K | messages of H | - | - | - |
 
