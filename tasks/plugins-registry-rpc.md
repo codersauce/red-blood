@@ -13,7 +13,7 @@ write: red/plugin/registry/startup.blood
 write: red/plugin/registry/reload.blood
 write: red/plugin/registry/quarantine.blood
 write: red/plugin/registry/activate.blood
-check: ! grep -rn "todo.port" red/plugin/registry && blood check && blood lint red/plugin && blood test red/plugin/registry --timeout 120 && blood build red
+check: ! grep -rn "todo.port" red/plugin/registry && blood check && blood lint red/plugin && blood test red/plugin/registry --timeout 120 && blood build red -o .blood/red-check
 
 # Start, reload and stop plugins that are programs of their own
 

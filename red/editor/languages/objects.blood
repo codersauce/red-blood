@@ -1,0 +1,198 @@
+// Moving to, selecting and swapping what the syntax tree knows: functions, calls, classes, comments and parameters.
+// From syntax_text_object to swap_syntax_objects in src/editor.rs.
+namespace red.editor
+
+priv fn structural_motion_kind(key: std.text.Char) -> Option<red.syntax.textobjects.SyntaxObjectKind> {
+    match key {
+        'm' => .Some(.Call),
+        'f' => .Some(.Function),
+        'c' => .Some(.Class),
+        _ => .None,
+    }
+}
+
+priv fn structural_label(kind: red.syntax.textobjects.SyntaxObjectKind) -> str {
+    match kind {
+        .Call => "function calls",
+        .Function => "functions",
+        .Class => "classes",
+        .Comment => "comments",
+        .Parameter => "parameters",
+    }
+}
+
+/// Asks one question about the cursor. No language means no answer. An error becomes the message.
+priv fn ask_syntax<T>(
+    documents: Documents,
+    screen: Screen,
+    language: Option<str>,
+    mut notifications: Notifications,
+    now: u64,
+    kind: red.syntax.textobjects.SyntaxObjectKind,
+    ask: (red.syntax.ObjectRequest) -> Result<Option<T>, red.syntax.highlighter.Error>
+) -> Option<T> {
+    let .Some(id) = language else { return .None }
+    let request = red.syntax.ObjectRequest {
+        buffer: current_buffer(documents), language_id: id, cursor: cursor_text_position(documents, screen), kind
+    }
+    match ask(request) {
+        .Ok(answer) => answer,
+        .Err(error) => {
+            set_legacy_message(mut notifications, .Some(error.message.clone()), now)
+            .None
+        },
+    }
+}
+
+/// None after a message, or because there is nothing in that direction.
+priv fn syntax_motion_target(
+    mut editor: Editor,
+    kind: red.syntax.textobjects.SyntaxObjectKind,
+    backward: bool,
+    count: u16,
+    now: u64
+) -> Option<red.text.undo.TextPosition> needs { red.filetype.Callback, red.syntax.Trees } {
+    let language = highlight_language_id_for_buffer_index(
+        editor.documents, mut editor.syntax, active_index(editor.documents))
+    ask_syntax(editor.documents, editor.screen, language, mut editor.notifications, now, kind) { request =>
+        try red.syntax.Trees.motion_target(request, backward, count)
+    }
+}
+
+priv fn execute_syntax_motion(
+    mut editor: Editor,
+    action: red.config.TextMotions,
+    now: red.config.NotificationTime,
+    mut step: ActionStep
+) -> ActionOutcome needs { red.filetype.Callback, red.syntax.Trees } {
+    let kind: red.syntax.textobjects.SyntaxObjectKind = match action {
+        .MoveToNextCall | .MoveToPreviousCall => .Call,
+        .MoveToNextFunction | .MoveToPreviousFunction => .Function,
+        _ => .Class,
+    }
+    let backward = action is .MoveToPreviousCall | .MoveToPreviousFunction | .MoveToPreviousClass
+    if syntax_motion_target(mut editor, kind, backward, 1, now.monotonic) is .Some(position) {
+        go_to_text_position(mut editor, position)
+        finish_cursor_motion(mut step, false)
+    } else if editor.notifications.last_error.is_none() {
+        set_navigation_boundary_warning(mut editor.notifications, structural_label(kind), now.monotonic)
+    }
+    .Continue
+}
+
+priv fn go_to_text_position(
+    mut editor: Editor,
+    position: red.text.undo.TextPosition
+) needs { red.filetype.Callback } {
+    let options = action_break_indent(editor.documents, editor.settings, mut editor.syntax)
+    let context = MotionContext {
+        documents: editor.documents, settings: editor.settings, mode: editor.input.mode, break_indent: options,
+        inline_comments: has_inline_comments(editor, current_buffer(editor.documents).id()),
+        expanded_markdown: expanded_markdown_active(editor),
+        tables_or_blocks: markdown_tables_or_blocks_active(editor)
+    }
+    move_to_text_position(context, mut editor.layout.line_rows, mut editor.screen, position)
+}
+
+/// The text between the cursor and a function, call or class, for an operator before `]f` and its relatives.
+priv fn structural_motion_range(
+    mut editor: Editor,
+    key: std.text.Char,
+    backward: bool,
+    count: u64,
+    now: u64
+) -> Option<red.text.undo.TextRange> needs { red.filetype.Callback, red.syntax.Trees } {
+    let kind = structural_motion_kind(key)?
+    let origin = cursor_text_position(editor.documents, editor.screen)
+    let steps = std.num.min(count, std.u16.MAX.to_u64()).to_u16()
+    let .Some(target) = syntax_motion_target(mut editor, kind, backward, steps, now) else {
+        if editor.notifications.last_error.is_none() {
+            set_navigation_boundary_warning(mut editor.notifications, structural_label(kind), now)
+        }
+        return .None
+    }
+    .Some(if backward { red.text.undo.TextRange.new(target, origin) } else { red.text.undo.TextRange.new(origin, target) })
+}
+
+/// What `if`, `ac` and the like select. Whole lines if nothing else is on them.
+priv fn structural_object_range(
+    mut editor: Editor,
+    key: std.text.Char,
+    scope: vimlet.TextObjectScope,
+    now: u64
+) -> Option<(red.text.undo.TextRange, vimlet.Shape)> needs { red.filetype.Callback, red.syntax.Trees } {
+    let kind: red.syntax.textobjects.SyntaxObjectKind = if key == 'k' { .Comment } else { structural_motion_kind(key)? }
+    let language = highlight_language_id_for_buffer_index(
+        editor.documents, mut editor.syntax, active_index(editor.documents))
+    let object = ask_syntax(editor.documents, editor.screen, language, mut editor.notifications, now, kind) { request =>
+        try red.syntax.Trees.select(request, scope)
+    }
+    let .Some(found) = object else {
+        set_legacy_message(mut editor.notifications, .Some("text object not found"), now)
+        return .None
+    }
+    if !found.linewise { return .Some((found.range, .Character)) }
+    .Some((linewise_text_object_range(editor.documents, found.range), .Line))
+}
+
+priv fn execute_syntax_swap(
+    mut editor: Editor,
+    action: red.config.Edits,
+    now: u64,
+    mut step: ActionStep
+) needs { red.filetype.Callback, red.syntax.Trees, TransactionServices } {
+    let kind: red.syntax.textobjects.SyntaxObjectKind =
+        if action is .SwapNextParameter | .SwapPreviousParameter { .Parameter } else { .Function }
+    let backward = action is .SwapPreviousParameter | .SwapPreviousFunction
+    let language = highlight_language_id_for_buffer_index(
+        editor.documents, mut editor.syntax, active_index(editor.documents))
+    let ranges = ask_syntax(editor.documents, editor.screen, language, mut editor.notifications, now, kind) { request =>
+        try red.syntax.Trees.swap_ranges(request, backward)
+    }
+    if ranges is .Some((current, adjacent))
+        && swap_text(mut editor, current, adjacent, structural_label(kind), now) {
+        finish_cursor_motion(mut step, false)
+        step.damage = .Everything
+    } else if editor.notifications.last_error.is_none() {
+        set_routine_warning(mut editor.notifications, .Some("adjacent text object not found"), now)
+    }
+}
+
+/// The cursor goes along with the text it was on. In a read-only document only the cursor moves, as in Rust red.
+priv fn swap_text(
+    mut editor: Editor,
+    current: red.text.undo.TextRange,
+    adjacent: red.text.undo.TextRange,
+    what: str,
+    now: u64
+) -> bool needs { red.filetype.Callback, TransactionServices } {
+    let index = active_index(editor.documents)
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let forward = buffer.position_to_char_idx(current.start) < buffer.position_to_char_idx(adjacent.start)
+    let (left, right) = if forward { (current, adjacent) } else { (adjacent, current) }
+    let (left_text, right_text) = (buffer.text_in_range(left), buffer.text_in_range(right))
+    let destination = if forward {
+        buffer.position_to_char_idx(right.start) + right_text.char_count() - left_text.char_count()
+    } else {
+        buffer.position_to_char_idx(left.start)
+    }
+    let id = buffer.id()
+    let refusal: Option<str> = if buffer.directory.is_some() { .Some("Directory buffers are read-only") }
+        else if buffer.is_read_only() { .Some("Preview is read-only") }
+        else { .None }
+    if refusal.is_some() {
+        let position = buffer.char_idx_to_position(destination)
+        set_legacy_message(mut editor.notifications, move refusal, now)
+        go_to_text_position(mut editor, position)
+        return false
+    }
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        begin_transaction(mut target.documents.buffers[index], target.screen, "swap $what")
+        let _ = replace_range(mut target.documents.buffers[index], mut target.marks, mut target.screen, right, left_text)
+        let _ = replace_range(mut target.documents.buffers[index], mut target.marks, mut target.screen, left, right_text)
+        let position = target.documents.buffers[index].char_idx_to_position(destination)
+        move_after_edit(target.documents, target.settings, mut target.syntax, mut target.layout,
+            mut target.screen, target.input.mode, position, false)
+        commit_transaction(mut target.documents.buffers[index], cursor_snapshot(target.screen))
+    }
+}

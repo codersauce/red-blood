@@ -9,7 +9,7 @@ write: red/plugin/author/cli.blood
 write: red/plugin/author/output.blood
 write: red/plugin/author/skills.blood
 write: red/plugin/author/templates.blood
-check: ! grep -rn "todo.port" red/assets/lua_catalog.blood red/plugin/author/author.blood red/plugin/author/catalog.blood red/plugin/author/cli.blood red/plugin/author/skills.blood red/plugin/author/templates.blood && blood check && blood lint red && blood test red/plugin/author --timeout 120 -k "Plugin api describes" -k "Plugin example prints" -k "Plugin sdk prints" -k "Plugin skill shows" -k "Skill setup" && blood build red
+check: ! grep -rn "todo.port" red/assets/lua_catalog.blood red/plugin/author/author.blood red/plugin/author/catalog.blood red/plugin/author/cli.blood red/plugin/author/skills.blood red/plugin/author/templates.blood && blood check && blood lint red && blood test red/plugin/author --timeout 120 -k "Plugin api describes" -k "Plugin example prints" -k "Plugin sdk prints" -k "Plugin skill shows" -k "Skill setup" && blood build red -o .blood/red-check
 
 # The tools for people who write plugins
 

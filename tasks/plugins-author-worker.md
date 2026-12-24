@@ -10,7 +10,7 @@ write: red/plugin/lua/check_tests.blood
 write: red/plugin/lua/plugin.blood
 write: red/plugin/package/rules.blood
 write: red/plugin/package/
-check: ! grep -rn "todo.port" red/plugin/lua red/plugin/author/worker.blood red/plugin/author/fixture.blood red/plugin/package && blood check && blood lint red/plugin && blood test red/plugin/lua red/plugin/package --timeout 120 && blood test red/plugin/registry --timeout 120 -k "Packaged module changes" -k "Single-file Lua install" && blood build red
+check: ! grep -rn "todo.port" red/plugin/lua red/plugin/author/worker.blood red/plugin/author/fixture.blood red/plugin/package && blood check && blood lint red/plugin && blood test red/plugin/lua red/plugin/package --timeout 120 && blood test red/plugin/registry --timeout 120 -k "Packaged module changes" -k "Single-file Lua install" && blood build red -o .blood/red-check
 
 # Check and run a plugin's draft in a program of its own
 
