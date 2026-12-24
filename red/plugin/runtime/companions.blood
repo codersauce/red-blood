@@ -1,0 +1,92 @@
+// How a plugin's calls to its native helper program get their answers, from src/editor.rs:11672.
+// Improvement 3. Rust red waits for a lock in a task of its own. Here each turn takes what arrived.
+namespace red.plugin
+
+/// The manager starts with the first call, because most plugins have no such program.
+priv linear struct Companions {
+    priv manager: Option<CompanionManager>
+    priv waiting: Vec<(CompanionTicket, RequestId)> = []
+    /// Answers to refused calls. They also wait for the next turn.
+    priv refused: Vec<CompanionAnswer> = []
+}
+
+pub struct CompanionAnswer {
+    pub request_id: RequestId
+    pub payload: std.json.Value
+}
+
+/// Programs keep running when their plugin loads again, as in Rust red. They end with the editor.
+priv fn close_companions(move companions: Companions) needs { Mailboxes } {
+    let Companions { manager, .. } = move companions
+    if move manager is .Some(started) { CompanionManager.shutdown(move started) }
+}
+
+/// Start the call or let it wait for earlier ones of this plugin.
+pub fn Runtime.call_companion(
+    mut runtime: Runtime,
+    owner: str,
+    method: str,
+    move params: std.json.Value,
+    timeout_ms: Option<u64>,
+    request_id: RequestId
+) needs { CompanionCalls, PluginEnvironment } {
+    let manager = match runtime.companions.manager.take() {
+        .Some(started) => move started,
+        .None => CompanionManager.new(red.assets.config_dir()),
+    }
+    let timeout_ns = timeout_ms.map({ move limit => limit.saturating_mul(1_000_000) })
+    let accepted = try manager.call(owner, method, move params, timeout_ns)
+    put_back(mut runtime.companions, move manager)
+    match move accepted {
+        .Ok(ticket) => runtime.companions.waiting.push((ticket, request_id)),
+        .Err(error) => runtime.companions.refused.push(
+            CompanionAnswer { request_id, payload: companion_payload(.Err(error)) }
+        ),
+    }
+}
+
+priv fn put_back(mut companions: Companions, move manager: CompanionManager) needs { Mailboxes } {
+    // Always empty, because it was just taken out. A linear value can't be overwritten unseen.
+    if std.mem.replace(mut companions.manager, .Some(move manager)) is .Some(other) {
+        CompanionManager.shutdown(move other)
+    }
+}
+
+/// The answers since the last turn. A plugin that was unloaded meanwhile no longer knows its request.
+pub fn Runtime.poll_companions(mut runtime: Runtime) -> Vec<CompanionAnswer> needs { CompanionCalls } {
+    let answers = std.mem.take(mut runtime.companions.refused)
+    let .Some(manager) = runtime.companions.manager.take() else { return answers }
+    let completed = manager.poll_events()
+    put_back(mut runtime.companions, move manager)
+    for completion in move completed {
+        let CompanionCompletion { ticket, result, .. } = move completion
+        let assert .Some(at) = runtime.companions.waiting.find_index({ call => call.0 == ticket })
+        let assert .Ok((_, request_id)) = try runtime.companions.waiting.remove(at)
+        answers.push(CompanionAnswer { request_id, payload: companion_payload(move result) })
+    }
+    answers
+}
+
+/// A refused or cancelled call can have an answer before its program sends anything.
+priv fn companion_deadline(companions: Companions, now: u64) -> u64 {
+    let .Some(manager) = companions.manager else { return std.u64.MAX }
+    if manager.has_answers() || !companions.refused.is_empty() { return now }
+    manager.next_deadline() ?? std.u64.MAX
+}
+
+priv fn companion_payload(move result: Result<CompanionCallResult, Error>) -> std.json.Value {
+    let answer = std.json.object()
+    match move result {
+        .Ok(response) => {
+            let CompanionCallResult { result, progress } = move response
+            answer.push("ok", .Bool(true))
+            answer.push("result", result)
+            answer.push("progress", .List(move progress.items))
+        },
+        .Err(error) => {
+            answer.push("ok", .Bool(false))
+            answer.push("error", .Str(error.message))
+        },
+    }
+    answer.finish()
+}
