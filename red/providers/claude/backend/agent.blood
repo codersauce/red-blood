@@ -1,0 +1,183 @@
+// What the editor does with Claude Code: commands in, events and tool calls out. From src/claude/mod.rs:91.
+namespace red.providers
+
+/// Hands a command to Claude, and starts a program first if the command needs one.
+pub fn ClaudeBackend.run(
+    mut backend: ClaudeBackend, move command: red.agent.Command, now: u64
+) needs { ClaudeNeeds, std.sys.Random } fails { red.agent.AgentError } {
+    match command {
+        .Ensure { root } => backend.ensure(root)?,
+        .NewSession { cwd, model } => {
+            let uuid = std.Uuid.v4() catch { _ => fail .Unavailable("Cannot name a new Claude conversation") }
+            backend.open_conversation(cwd, uuid.text(), false, model, now)?
+        },
+        .Restore { cwd, saved } => {
+            if !(backend.continuity(saved) is .Rejoin) || !is_conversation_id(saved.session.raw) {
+                fail .Unavailable("Claude Code cannot resume this conversation")
+            }
+            backend.open_conversation(cwd, saved.session.raw, true, saved.model, now)?
+        },
+        .Prompt { session, turn, .. } => {
+            let index = backend.find_ready(session)?
+            if backend.open[index].turn.is_some() {
+                fail .Unavailable("Claude Code is still finishing the previous turn")
+            }
+            backend.pass_on(index, command, "Claude Code exited before receiving the prompt")?
+            backend.open[index].turn = .Some(turn)
+        },
+        .Stop { session, turn } => {
+            let index = backend.find_ready(session)?
+            if backend.open[index].turn == .Some(turn) {
+                backend.pass_on(index, command, "Claude Code disconnected")?
+            }
+        },
+        .Close { session } => backend.close_conversation(session),
+        .Ask { id, query: .SetModel { session, .. } } => {
+            let index = backend.find_ready(session)?
+            backend.pass_on(index, command, "Claude Code disconnected")?
+            backend.open[index].queries.push(id)
+        },
+        .Ask { id, query } => backend.look_up(id, query, now)?,
+        .InlineStart { .. } | .InlineFollowup { .. } => {
+            fail .Unavailable("Claude Code cannot take inline requests")
+        },
+    }
+}
+
+/// All conversations share one workspace.
+pub fn ClaudeBackend.ensure(
+    mut backend: ClaudeBackend, wanted: std.path.OsPath
+) needs { std.sys.Fs } fails { red.agent.AgentError } {
+    let root = real_folder(wanted)?
+    if backend.root is .Some(active) && active != root {
+        fail .Unavailable("Claude session root differs from the active workspace")
+    }
+    backend.root = .Some(move root)
+}
+
+priv fn real_folder(folder: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } fails { red.agent.AgentError } {
+    let real = std.sys.Fs.resolve(folder.to_str_lossy()) catch {
+        error => fail .Unavailable(red.system.utils.io_message(error.kind))
+    }
+    std.path.OsPath.from_str(real)
+}
+
+pub fn ClaudeBackend.open_conversation(
+    mut backend: ClaudeBackend, cwd: std.path.OsPath, id: str, resume: bool,
+    model: Option<red.agent.ModelSelection>, now: u64
+) needs { ClaudeNeeds } fails { red.agent.AgentError } {
+    let root = real_folder(cwd)?
+    let trusted = backend.launch.is_trusted(root) catch { ClaudeFault { message } => fail .Unavailable(message) }
+    if !trusted { fail .Unavailable("Claude Code has not trusted this workspace. No prompt was sent.") }
+    backend.ensure(root)?
+    if backend.find(session_id(id)).is_some() { fail .Unavailable("Claude conversation is already open") }
+    backend.runs += 1
+    backend.open.push(OpenClaude {
+        conversation: ClaudeConversation.open(backend.launch, root, id, resume, model, backend.runs, now)
+    })
+}
+
+pub fn ClaudeBackend.find_ready(
+    backend: ClaudeBackend, session: red.agent.SessionId
+) -> u64 fails { red.agent.AgentError } {
+    let index = backend.find(session) ?? fail .Unavailable(NOT_CONNECTED.clone())
+    if !backend.open[index].ready { fail .Unavailable(NOT_CONNECTED.clone()) }
+    index
+}
+
+/// `gone` is what the user reads if Claude ended and the editor didn't hear of it yet.
+pub fn ClaudeBackend.pass_on(
+    mut backend: ClaudeBackend, index: u64, command: red.agent.Command, gone: str
+) fails { red.agent.AgentError } {
+    if backend.open[index].conversation.has_ended() { fail .Unavailable(gone.clone()) }
+    let .Some(known) = backend.open[index].conversation.session.take() else { fail .Unavailable(gone.clone()) }
+    let session = move known
+    session.run(command.clone())
+    backend.open[index].conversation.session = .Some(move session)
+}
+
+/// Its transcript stays, so the conversation can be opened again.
+pub fn ClaudeBackend.close_conversation(
+    mut backend: ClaudeBackend, session: red.agent.SessionId
+) needs { ClaudeNeeds } {
+    let .Some(gone) = backend.remove(session, "Claude conversation closed") else { return }
+    if gone.turn is .Some(turn) {
+        backend.pending.push_back(.Turn(red.agent.TurnEvent { session: session.clone(), turn, kind: .StopRequested }))
+    }
+}
+
+/// Forgets a conversation. Whoever waits for another model there hears why that won't happen.
+pub fn ClaudeBackend.remove(
+    mut backend: ClaudeBackend, session: red.agent.SessionId, message: str
+) -> Option<OpenClaude> needs { ClaudeNeeds } {
+    let index = backend.find(session)?
+    let .Some(taken) = backend.open.try_remove(index) else { return .None }
+    let gone = move taken
+    gone.conversation.release()
+    for query in gone.queries {
+        backend.pending.push_back(.Reply { id: query, kind: .SetModel, result: .Err(message.clone()) })
+    }
+    .Some(move gone)
+}
+
+/// Takes what every Claude said and sends what's due. True if there's more to do right away.
+pub fn ClaudeBackend.advance(mut backend: ClaudeBackend, now: u64) -> bool needs { ClaudeNeeds } {
+    let more = false
+    for i in 0..backend.open.len() {
+        if backend.open[i].conversation.advance(backend.launch, now) { more = true }
+    }
+    backend.finish_lookups(now)
+    backend.advance_models(now) || more
+}
+
+/// The next event. The loss of a conversation comes after everything that Claude said there.
+pub fn ClaudeBackend.next_event(mut backend: ClaudeBackend) -> Option<red.agent.Event> needs { ClaudeNeeds } {
+    if backend.pending.pop_front() is .Some(event) { return .Some(move event) }
+    for i in 0..backend.open.len() {
+        if backend.open[i].next_event() is .Some(event) { return .Some(move event) }
+        let problem = backend.open[i].conversation.problem.clone()
+        if problem is .Some(message) { return backend.lose_conversation(i, message) }
+    }
+    .None
+}
+
+/// Remembers what the editor hears.
+pub fn OpenClaude.next_event(mut known: OpenClaude) -> Option<red.agent.Event> {
+    let .Some(taken) = known.conversation.session.take() else { return .None }
+    let session = move taken
+    let event = session.next_event()
+    known.conversation.session = .Some(move session)
+    match event {
+        .Some(.Session(.Created { .. })) | .Some(.Session(.Restored { .. })) => known.ready = true,
+        .Some(.Reply { id, .. }) => known.queries.retain({ query => query != id }),
+        .Some(.Turn(turn)) if turn.kind is .End(_) => known.turn = .None,
+        _ => {},
+    }
+    move event
+}
+
+/// A conversation that never opened isn't lost.
+pub fn ClaudeBackend.lose_conversation(
+    mut backend: ClaudeBackend, index: u64, message: str
+) -> Option<red.agent.Event> needs { ClaudeNeeds } {
+    let reason = message.clone()
+    let session = session_id(backend.open[index].conversation.id)
+    let gone = backend.remove(session, reason)?
+    if gone.ready {
+        return .Some(.Lost(red.agent.Lost { r#scope: .Session(session), message: reason, had_sessions: true }))
+    }
+    .Some(.Session(if gone.conversation.resume {
+        .RestoreFailed { requested: session, message: reason }
+    } else {
+        .CreateFailed { message: reason }
+    }))
+}
+
+/// Ends every Claude at once.
+pub fn ClaudeBackend.shutdown(mut backend: ClaudeBackend) needs { ClaudeNeeds } {
+    for i in 0..backend.open.len() { backend.open[i].conversation.release() }
+    backend.open.clear()
+    backend.forget_questions()
+    backend.pending.clear()
+    backend.root = .None
+}

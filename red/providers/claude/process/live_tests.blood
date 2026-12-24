@@ -1,0 +1,212 @@
+// Starts a stand-in for Claude Code, a shell script with recorded answers. Rust red got the same ones from
+// tools/recorder/red_parts/providers/claude/starts.rs.
+namespace red.providers
+
+// Three parts, so that they run at the same time.
+test "red starts Claude like in the recordings, starts 0 to 8" {
+    provide { StartHost } { serve_starts(.Claude, 0)? }
+}
+
+test "red starts Claude like in the recordings, starts 9 to 17" {
+    provide { StartHost } { serve_starts(.Claude, 9)? }
+}
+
+test "red starts Claude like in the recordings, starts 18 to 25" {
+    provide { StartHost } { serve_starts(.Claude, 18)? }
+}
+
+priv fn replay_claude_starts(
+    first: u64, wake: std.sync.Channel<bool>, mut problems: Vec<str>
+) needs { ClaudeNeeds, std.sys.Random, std.sys.Clock, std.r#test.Asserts } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, red.agent.AgentError, TooLate
+} {
+    let folder = std.r#test.TempDir.with_prefix("red-claude-start")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let work = std.sys.Fs.resolve(folder.path())?
+    make_work_folders(work)?
+    write_claude_settings(work)?
+    let rows = provider_rows("claude_starts", 26, work)?
+    for i in first..std.num.min(first + 9, 26) { check_claude_start(rows[i], work, i, wake, mut problems)? }
+}
+
+/// The user trusts the workspace, and red had a conversation there.
+priv fn write_claude_settings(work: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let settings = std.path.join(work, "claude")
+    let root = std.path.join(work, "w")
+    let project = std.path.join(settings, "projects/${project_key(root)}")
+    std.sys.Fs.make_dir_all(project)?
+    std.sys.write_text(
+        std.path.join(settings, ".claude.json"), "{\"projects\":{\"$root\":{\"hasTrustDialogAccepted\":true}}}"
+    )?
+    let text = ""
+    for line in [
+        "{'type':'user','uuid':'u1','message':{'content':'Question'}",
+        "{'type':'assistant','uuid':'a1','message':{'content':[{'type':'text','text':'Answer'}]}"
+    ] {
+        text.push("$line,'entrypoint':'red','cwd':'$root','sessionId':'$SAVED_CONVERSATION'}\n")
+    }
+    std.sys.write_text(std.path.join(project, "$SAVED_CONVERSATION.jsonl"), text.replace("'", "\""))?
+}
+
+priv const SAVED_CONVERSATION: str = "0123abcd-0000-4000-8000-000000000001"
+
+priv fn claude_stand_in(place: str, work: str) -> ClaudeBackend {
+    ClaudeBackend.new(ClaudeLaunch {
+        command: std.path.join(place, "agent"), settings: .Some(std.path.OsPath.from_str(std.path.join(work, "claude"))),
+        settings_given: true, locks: std.path.OsPath.from_str(std.path.join(work, "locks"))
+    })
+}
+
+priv fn check_claude_start(
+    row: std.json.Value, work: str, number: u64, wake: std.sync.Channel<bool>, mut problems: Vec<str>
+) needs { ClaudeNeeds, std.sys.Random, std.sys.Clock } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, red.agent.AgentError, TooLate
+} {
+    let name = text_at(row, "name").get()?
+    let place = std.path.join(work, "start$number")
+    write_claude_stand_in(row, place)?
+    let backend = claude_stand_in(place, work)
+    defer backend.shutdown()
+    let root = std.path.OsPath.from_str(std.path.join(work, "w"))
+    backend.run(.Ensure { root: root.clone() }, std.sys.Clock.now())?
+    let command = asked_command(row, root)?
+    backend.run(move command, std.sys.Clock.now()) catch {
+        red.agent.AgentError.Unavailable(message) | red.agent.AgentError.Gone(message) => {
+            return problems.push("$name: $message")
+        },
+    }
+    let frames = items_at(row, "frames")?.len()
+    let seen = watch_claude(mut backend, items_at(row, "events")?.len(), frames, place, wake)?
+    let events = json_list(move seen).encode()
+    if flag_at(row, "runs") != .Some(true) {
+        assert_no_start(mut problems, name, place)
+        same_part(mut problems, "$name: events", field(row, "events")?, std.json.Value.parse(events)?)
+        return
+    }
+    let arguments = read_arguments(place)?.encode()
+    // Each new conversation gets another id.
+    let id = new_conversation_id(arguments)?
+    let (told_events, told_arguments) = (events.replace(id, "SESSION"), arguments.replace(id, "SESSION"))
+    same_part(mut problems, "$name: events", field(row, "events")?, std.json.Value.parse(told_events)?)
+    same_part(mut problems, "$name: arguments", field(row, "arguments")?, std.json.Value.parse(told_arguments)?)
+    let tools = red.system.sorted_json(red.agent.tool_definitions()).encode()
+    let told = red.system.sorted_json(json_list(read_frames(place)?)).encode().replace(tools, "\"AGENT TOOLS\"")
+    let named = told.replace(CLAUDE_GREETING_ID, "red-1").replace(CLAUDE_SETTINGS_ID, "red-2")
+    same_part(mut problems, "$name: frames", field(row, "frames")?, std.json.Value.parse(named)?)
+    let given = "${text_at(row, "cwd").get()?}\n${text_at(row, "environment").get()?}"
+    same_part(mut problems, "$name: folder and environment", json_text(given), json_text(read_surroundings(place)?))
+}
+
+priv fn assert_no_start(mut problems: Vec<str>, name: str, place: str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(std.path.join(place, "arguments")) ?? true { problems.push("$name: Claude started") }
+}
+
+priv fn asked_command(
+    row: std.json.Value, root: std.path.OsPath
+) -> red.agent.Command fails { NotFound } {
+    let model: Option<red.agent.ModelSelection> = .None
+    if text_at(row, "model/model") is .Some(name) {
+        model = .Some(red.agent.ModelSelection { model: name, effort: text_at(row, "model/effort") })
+    }
+    let id = red.agent.QueryId { number: 1 }
+    match text_at(row, "ask").get()? {
+        "New" => .NewSession { cwd: root.clone(), model: move model },
+        "Default" => .Ask { id, query: .DefaultModel { cwd: root.clone() } },
+        "Models" => .Ask { id, query: .ListModels },
+        asked => {
+            let known = if asked == "Resume" { SAVED_CONVERSATION } else { "0123abcd-0000-4000-8000-000000000002" }
+            .Restore { cwd: root.clone(), saved: red.agent.SavedSession {
+                backend: .Claude, session: session_id(known), contract: .None, model: move model
+            } }
+        },
+    }
+}
+
+priv fn new_conversation_id(arguments: str) -> str fails { NotFound } {
+    let start = arguments.find("--session-id\",\"") catch { NotFound {} => return "no new conversation" }
+    let id = arguments[start + "--session-id\",\"".len()..]
+    id[..id.find("\"")?].clone()
+}
+
+/// Runs until the editor heard as much as in the recording, and Claude did too.
+priv fn watch_claude(
+    mut backend: ClaudeBackend, events: u64, frames: u64, place: str, wake: std.sync.Channel<bool>
+) -> Vec<std.json.Value> needs { ClaudeNeeds, std.sys.Clock } fails {
+    TooLate, std.sys.IoError, std.json.Bad, std.Malformed
+} {
+    let seen: Vec<std.json.Value> = []
+    let end = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        let more = backend.advance(std.sys.Clock.now())
+        while backend.next_event() is .Some(event) { seen.push(told_event(event)) }
+        if seen.len() >= events && !more {
+            if frames == 0 { return seen }
+            if std.sys.Fs.exists(std.path.join(place, "frames"))? && read_frames(place)?.len() >= frames { return seen }
+        }
+        if more { continue }
+        let now = std.sys.Clock.now()
+        if now >= end { fail TooLate {} }
+        // The stand-in writes its files without a word to red.
+        let until = std.num.min(now + 20_000_000, backend.deadline() ?? end)
+        if until > now { let _ = wake.recv_timeout(until - now) }
+    }
+}
+
+/// Each request of red gets the next recorded answer. Without another one Claude stays silent.
+priv const CLAUDE_STAND_IN: str = r#"#!/bin/sh
+here=$(dirname "$0")
+if [ "$1" = --version ]; then
+    cat "$here/version"
+    exit "$(cat "$here/version-status")"
+fi
+printf '%s\0' "$@" > "$here/arguments"
+{ pwd; echo "CLAUDE_CODE_ENTRYPOINT=$CLAUDE_CODE_ENTRYPOINT"; } > "$here/surroundings"
+n=0
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$here/frames"
+    case "$line" in *'"type":"control_request"'*) ;; *) continue ;; esac
+    [ -f "$here/answer$n" ] && cat "$here/answer$n"
+    [ -f "$here/end$n" ] && exit "$(cat "$here/end$n")"
+    n=$((n + 1))
+done
+"#
+
+priv fn write_claude_stand_in(
+    row: std.json.Value, place: str
+) needs { std.sys.Fs, std.os.Libc } fails { NotFound, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(place)?
+    let program = std.path.join(place, "agent")
+    std.sys.write_text(program, CLAUDE_STAND_IN)?
+    red.system.file_io.set_test_mode(program, 0o700)?
+    let version = field(row, "version")?
+    std.sys.write_text(std.path.join(place, "version"), item_text(version, 0)?)?
+    std.sys.write_text(std.path.join(place, "version-status"), item(version, 1)?.encode())?
+    let ids = [CLAUDE_GREETING_ID, CLAUDE_SETTINGS_ID]
+    let request: u64 = 0
+    let text = ""
+    for answer in items_at(row, "answers")? {
+        if answer.get_view("end") is .Some(status) {
+            std.sys.write_text(std.path.join(place, "end$request"), status.encode())?
+        }
+        if text_at(answer, "text") is .Some(raw) { text.push(raw) }
+        if answer.get_view("say") is .Some(message) { text.push("${message.encode()}\n") }
+        let is_answer = answer.get_view("ok").is_some() || answer.get_view("error").is_some()
+        if is_answer { text.push("${recorded_reply(answer, ids[request]).encode()}\n") }
+        std.sys.write_text(std.path.join(place, "answer$request"), text)?
+        if is_answer {
+            request += 1
+            text = ""
+        }
+    }
+}
+
+priv fn recorded_reply(answer: std.json.Value, id: str) -> std.json.Value {
+    let reply = if answer.get_view("ok") is .Some(value) {
+        json_object([
+            ("subtype", json_text("success")), ("request_id", json_text(id)), ("response", value.to_owned())
+        ])
+    } else {
+        json_object([("subtype", json_text("error")), ("request_id", json_text(id)), ("error", json_text("no"))])
+    }
+    json_object([("type", json_text("control_response")), ("response", move reply)])
+}
