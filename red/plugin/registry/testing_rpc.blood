@@ -1,0 +1,259 @@
+// Scripted children for tests/rpc_connection.rs and tests/rpc_connection/editor.rs.
+// A program index replaces the process marker. Each write is acknowledged,
+// but initialization, commands and exit wait for explicit fixture events.
+namespace red.plugin
+
+priv bundle RpcTestHost = {
+    ModuleTestFiles, lua.Vm, std.sys.Clock.Test, PluginClock.Live, RegistryRandom
+}
+
+priv struct RpcTestProgram {
+    priv spec: red.system.children.Spec
+    priv events: Vec<red.system.children.Event> = [.Started]
+    priv writes: Vec<Vec<u8>> = []
+    priv ticket: u64 = 0
+    priv stopped: bool = false
+    priv released: bool = false
+}
+
+priv linear struct RpcTestScript {
+    priv programs: Mutex<Vec<RpcTestProgram>> = Mutex.new([])
+}
+
+priv layer RpcTestPrograms(script: view RpcTestScript): PluginPrograms {
+    fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error } {
+        script.programs.with { programs =>
+            let id = programs.len()
+            programs.push(RpcTestProgram { spec: move spec })
+            PluginProgram.Recorded(id)
+        }
+    }
+
+    fn write(program: PluginProgram, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let assert .Recorded(id) = program
+        script.programs.with_try { programs =>
+            if programs[id].released || programs[id].stopped { fail red.system.children.Error.Gone }
+            programs[id].writes.push(bytes.to_vec())
+            programs[id].ticket += 1
+            let ticket = programs[id].ticket
+            programs[id].events.push(.Written(ticket))
+            ticket
+        }
+    }
+
+    fn close_input(program: PluginProgram) {
+        // The protocol closes with shutdown and exit.
+        assert false
+    }
+
+    fn next(program: PluginProgram) -> Option<red.system.children.Event>
+        fails { red.system.children.Error } {
+        let assert .Recorded(id) = program
+        script.programs.with_try { programs =>
+            if programs[id].released { fail red.system.children.Error.Gone }
+            (try programs[id].events.remove(0)).ok()
+        }
+    }
+
+    fn stop(program: PluginProgram) {
+        let assert .Recorded(id) = program
+        script.programs.with { programs =>
+            assert !programs[id].released
+            programs[id].stopped = true
+        }
+    }
+
+    fn release(program: PluginProgram) {
+        let assert .Recorded(id) = program
+        script.programs.with { programs =>
+            assert !programs[id].released
+            programs[id].released = true
+        }
+    }
+}
+
+// Defer outside the runtime's scope so interrupted tests exercise fallback release too.
+priv fn rpc_test_release(move script: RpcTestScript) needs { std.r#test.Asserts } {
+    let RpcTestScript { programs } = move script
+    let children = Mutex.into_inner(move programs)
+    for child in children { assert child.released }
+}
+
+priv fn rpc_test_send(script: RpcTestScript, id: u64, text: str) {
+    let event = rpc_test_output(.Stdout, "$text\n", .Complete)
+    script.programs.with { programs => programs[id].events.push(move event) }
+}
+
+priv fn rpc_test_reply(
+    script: RpcTestScript,
+    id: u64,
+    request: std.json.Value,
+    result: str
+) needs { std.r#test.Asserts } {
+    let assert .Ok(key) = try request.get("id")
+    assert key.is_str()
+    rpc_test_send(script, id, "{\"jsonrpc\":\"2.0\",\"id\":${key.encode()},\"result\":$result}")
+}
+
+priv fn rpc_test_receive(
+    script: RpcTestScript,
+    id: u64
+) -> std.json.Value needs { std.r#test.Asserts } {
+    let bytes = script.programs.with { programs => try programs[id].writes.remove(0) }
+    let assert .Ok(line) = move bytes
+    assert !line.is_empty() && line[line.len() - 1] == '\n'
+    let assert .Ok(frame) = try std.json.Value.parse_bytes(line)
+    assert (frame.get("jsonrpc") ?? .Null) == .Str("2.0")
+    move frame
+}
+
+priv fn rpc_test_method(
+    script: RpcTestScript,
+    id: u64,
+    method: str
+) -> std.json.Value needs { std.r#test.Asserts } {
+    let frame = rpc_test_receive(script, id)
+    assert (frame.get("method") ?? .Null) == .Str(method.clone())
+    move frame
+}
+
+priv fn rpc_test_notification(
+    script: RpcTestScript,
+    id: u64,
+    method: str
+) -> std.json.Value needs { std.r#test.Asserts } {
+    let frame = rpc_test_method(script, id, method)
+    assert frame.get_view("id").is_none()
+    let assert .Ok(params) = try frame.get("params")
+    move params
+}
+
+priv fn rpc_test_quiet(script: RpcTestScript, id: u64) needs { std.r#test.Asserts } {
+    assert script.programs.with({ programs => programs[id].writes.is_empty() })
+}
+
+// One turn for receipt and one for any newly queued frames. Never spin on a silent child.
+priv fn rpc_test_poll(mut runtime: Runtime) needs { PluginHost } {
+    for _ in 0..2 {
+        let turn = RpcTurn { remaining: 128 }
+        runtime.poll_rpc_lifecycle(std.sys.Clock.now(), mut turn)
+        runtime.poll_rpc_commands()
+    }
+}
+
+priv fn rpc_test_retire(
+    mut runtime: Runtime,
+    script: RpcTestScript,
+    id: u64
+) needs { PluginHost, std.r#test.Asserts } {
+    rpc_test_poll(mut runtime)
+    let shutdown = rpc_test_method(script, id, "shutdown")
+    rpc_test_reply(script, id, shutdown, "null")
+    rpc_test_poll(mut runtime)
+    assert rpc_test_notification(script, id, "exit").is_null()
+    script.programs.with { programs => programs[id].events.push(rpc_test_finished(.Code(0))) }
+    rpc_test_poll(mut runtime)
+    assert script.programs.with({ programs => programs[id].released })
+}
+
+// tests/rpc_connection/editor.rs:41–58,174–189. The script replaces the test executable.
+priv const RPC_TEST_SLOW: [str; 10] = [
+    "RpcWait", "RpcEdit", "RpcUndo", "RpcLegacy", "RpcPath", "RpcPanel",
+    "RpcPicker", "RpcOversized", "RpcWatch", "RpcUnwatch"
+]
+
+priv fn rpc_test_manifest(commands: [str]) -> str {
+    let names = [command.clone() for command in commands]
+    let args: Vec<str> = ["--editor-fixture"]
+    args.append_cloned(names)
+    let source = package_header("editor-fixture", "Editor Fixture", "0.1.0", "^0.19.0")
+    source.push("""
+        [rpc]
+        command = "rpc-test"
+        args = ${std.json.encode(args)}
+        [activation]
+        commands = ${std.json.encode(names)}
+        """)
+    move source
+}
+
+priv fn rpc_test_add(
+    mut runtime: Runtime,
+    dir: std.r#test.TempDir,
+    owner: str,
+    source: str
+) -> str needs { SourceFiles } fails { std.sys.IoError } {
+    let root = folder(dir, owner)?
+    write_file(root, "red-plugin.toml", source)?
+    let path = root.join_str("red-plugin.toml").to_str_lossy()
+    runtime.add(owner, path)
+    move path
+}
+
+priv fn rpc_test_editor(
+    mut runtime: Runtime,
+    dir: std.r#test.TempDir
+) -> str needs { PluginHost } fails { std.sys.IoError, Error } {
+    let path = rpc_test_add(mut runtime, dir, "slow", rpc_test_manifest(RPC_TEST_SLOW))?
+    let _ = rpc_test_add(mut runtime, dir, "fast", rpc_test_manifest(["RpcRead"]))?
+    runtime.initialize()?
+    move path
+}
+
+priv fn rpc_test_activate(
+    mut runtime: Runtime,
+    script: RpcTestScript,
+    id: u64,
+    commands: [str]
+) needs { PluginHost, std.r#test.Asserts } {
+    rpc_test_poll(mut runtime)
+    let initialize = rpc_test_method(script, id, "initialize")
+    let declarations = [recorded_tag("name", .Str(name.clone())) for name in commands]
+    let result = recorded_object([
+        ("protocol_version", recorded_scalar(1u64)), ("commands", recorded_list(declarations))
+    ])
+    rpc_test_reply(script, id, initialize, result.encode())
+    rpc_test_poll(mut runtime)
+    rpc_test_frame(rpc_test_notification(script, id, "initialized"), "{}")
+}
+
+priv fn rpc_test_start(
+    mut runtime: Runtime,
+    command: str
+) -> RpcCommandToken needs { PluginHost, std.r#test.Asserts } fails { Error } {
+    let document = red.text.buffer.BufferId.from_test_id(1)
+    let assert .Some(token) = runtime.start_rpc_command(command, document)?
+    assert token.is_pending(runtime.registry())
+    assert token.is_current(runtime.registry())
+    move token
+}
+
+priv fn rpc_test_done(
+    mut runtime: Runtime,
+    script: RpcTestScript,
+    id: u64,
+    name: str
+) needs { PluginHost, std.r#test.Asserts } {
+    rpc_test_poll(mut runtime)
+    let request = rpc_test_method(script, id, "command/execute")
+    let assert .Ok(params) = try request.get("params")
+    assert (params.get("name") ?? .Null) == .Str(name.clone())
+    // tests/rpc_connection/editor.rs:947–954
+    rpc_test_reply(script, id, request, "{\"message\":\"$name done\"}")
+    rpc_test_poll(mut runtime)
+    expect_registry_print(mut runtime, "$name done")
+}
+
+priv fn rpc_test_active(
+    mut runtime: Runtime,
+    script: RpcTestScript,
+    name: str
+) needs { PluginHost, std.r#test.Asserts } fails { Error } {
+    let token = rpc_test_start(mut runtime, name)?
+    assert token.awaits_activation(runtime.registry())
+    rpc_test_activate(mut runtime, script, 0, RPC_TEST_SLOW)
+    assert !token.awaits_activation(runtime.registry())
+    rpc_test_done(mut runtime, script, 0, name)
+    assert !token.is_pending(runtime.registry())
+    assert token.is_current(runtime.registry())
+}

@@ -1,0 +1,364 @@
+// Replay tools/recorder/rpc.rs at the reader and result boundaries of src/editor.rs.
+// Recorded prints nested enums, edits, actions and picker items as Rust's told does.
+namespace red.plugin
+
+@derive(Recorded)
+priv struct RpcTestEdits { priv call: Vec<DocumentEdit> }
+
+@derive(Recorded)
+priv struct RpcTestActions { priv call: Vec<TextPanelHeaderAction> }
+
+@derive(Recorded)
+priv struct RpcTestBlocks { priv call: Vec<TextPanelBlock> }
+
+@derive(Recorded)
+priv struct RpcTestItems { priv call: Vec<red.config.PickerItem> }
+
+@derive(Copy)
+priv struct RpcTestCounts {
+    priv lines: u64 = 0
+    priv later: u64 = 0
+    priv results: u64 = 0
+    priv differences: u64 = 0
+}
+
+// Surrogate IDs outside the literals used by the recorder.
+priv const RPC_TEST_CURRENT: u64 = 488
+priv const RPC_TEST_OTHER: u64 = 489
+
+test "Recorded document requests" {
+    provide { std.sys.Host } { rpc_test_replay(["Document"], 728, 244, 42)? }
+}
+
+test "Recorded configuration and storage requests" {
+    provide { std.sys.Host } { rpc_test_replay(["Config", "Storage"], 219, 0, 89)? }
+}
+
+test "Recorded text panel requests" {
+    provide { std.sys.Host } { rpc_test_replay(["TextPanel"], 739, 145, 82)? }
+}
+
+test "Recorded messages, issues and status line requests" {
+    provide { std.sys.Host } { rpc_test_replay(["Message", "Issue", "Statusline"], 397, 0, 171)? }
+}
+
+test "Recorded picker and clipboard requests" {
+    provide { std.sys.Host } { rpc_test_replay(["Picker", "Clipboard"], 151, 0, 60)? }
+}
+
+test "Recorded unknown method" {
+    provide { std.sys.Host } { rpc_test_replay(["Nothing"], 1, 0, 0)? }
+}
+
+priv fn rpc_test_replay(
+    prefixes: [str],
+    lines: u64,
+    later: u64,
+    results: u64
+) needs { std.sys.Fs, std.sys.Stdio, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let counts = RpcTestCounts {}
+    for line in std.sys.Fs.read_text("red/plugin/fixtures/rpc.jsonl")?.lines() {
+        let row = std.json.Value.parse(line)?
+        let name = row.get("method")?.as_str().get()?
+        if !prefixes.any({ prefix => name.starts_with("red/$prefix") }) { continue }
+        counts.lines += 1
+        let params = row.get("params")?
+        let difference = rpc_test_row(name, row, params, mut counts) catch {
+            NotFound { .. } => .Some("missing field or unexpected operation shape"),
+        }
+        if difference is .Some(reason) {
+            if counts.differences < 10 {
+                std.sys.Stdio.eprintln("$name(${rpc_test_excerpt(params)}) — $reason")
+            }
+            counts.differences += 1
+        }
+    }
+    assert counts.lines == lines
+    assert counts.later == later
+    assert counts.results == results
+    assert counts.differences == 0
+}
+
+priv fn rpc_test_excerpt(value: std.json.Value) -> str {
+    let text = value.encode()
+    if text.len() <= 300 { return move text }
+    "${text[..text.floor_char_boundary(300)]}…"
+}
+
+// These diagnostics require editor state after a successful read.
+priv fn rpc_test_later(code: i64, message: str) -> bool {
+    code is -32001 | -32002 | -32003 | -32004
+        || (code == -32005 && message == "RPC plugin connection is not active")
+        || (code == -32602 && (message == "path and document_id refer to different documents"
+            || message == "document_id must be a decimal u64 string"
+            || message.starts_with("red/DocumentCreate unknown syntax ")))
+}
+
+priv fn rpc_test_row(
+    name: str,
+    row: std.json.Value,
+    params: std.json.Value,
+    mut counts: RpcTestCounts
+) -> Option<str> fails { NotFound } {
+    let read = row.get_view("read")
+    let refusal: Option<std.json.Value> = .None
+    if row.get_view("error") is .Some(error) {
+        let code = error.at(0)?.as_i64().get()?
+        let message = error.at(1)?.as_str().get()?
+        if read.is_some() && rpc_test_later(code, message) {
+            counts.later += 1
+        } else { refusal = .Some(error.to_owned()) }
+    }
+
+    let owner = (row.get("owner") ?? .Null).as_str() ?? "tool"
+    let current = red.text.buffer.BufferId.from_test_id(RPC_TEST_CURRENT)
+    let filled = rpc_test_fill(params)?
+    let operation = try {
+        rpc_method(name)?.read_params(owner, filled, .None, current)?
+    } catch {
+        error => {
+            let actual = recorded_list([recorded_scalar(error.code), .Str(error.message)])
+            return rpc_test_difference(refusal ?? .Null, actual)
+        },
+    }
+    if refusal is .Some(error) { return .Some("accepted, expected ${error.encode()}") }
+    let .Some(fields) = read else { fail NotFound {} }
+    let expected = rpc_test_expected(name, rpc_test_fill(fields)?)?
+    let actual = rpc_test_operation(move operation)?
+    let difference = rpc_test_difference(expected, rpc_test_short(actual))
+    if difference.is_some() { return move difference }
+    if row.get_view("result") is .Some(result) {
+        counts.results += 1
+        return rpc_test_result(name, fields, rpc_test_fill(result)?)?
+    }
+    .None
+}
+
+priv fn rpc_test_difference(expected: std.json.Value, actual: std.json.Value) -> Option<str> {
+    if same_host_json(expected, actual) { return .None }
+    .Some("expected ${rpc_test_excerpt(expected)}, got ${rpc_test_excerpt(actual)}")
+}
+
+priv fn rpc_test_fill(value: std.json.Value) -> std.json.Value fails { NotFound } {
+    if value is .Str(r"$current") { return .Str("$RPC_TEST_CURRENT") }
+    if value is .Str(r"$other") { return .Str("$RPC_TEST_OTHER") }
+    if value is .Str(r"$transaction") { return .Str("1") }
+    if value.get_view(r"$repeat") is .Some(parts) {
+        let unit = parts.at(0)?.as_str().get()?
+        let count = parts.at(1)?.as_u64().get()?
+        assert unit.len() <= 2 && count <= 1_048_577
+        return .Str(unit.repeat(count))
+    }
+    if value.get_view(r"$copies") is .Some(parts) {
+        let item = parts.at(0)?
+        let count = parts.at(1)?.as_u64().get()?
+        assert count <= 4097
+        return recorded_list([item.clone() for _ in 0..count])
+    }
+    if value is .Object { keys, values } {
+        let object = std.json.object()
+        for i in 0..keys.len() { object.push(keys.get(i), rpc_test_fill(values.get(i))?) }
+        return object.finish()
+    }
+    if value is .List(items) {
+        return recorded_list([rpc_test_fill(items.get(i))? for i in 0..items.len()])
+    }
+    value.clone()
+}
+
+priv fn rpc_test_short(value: std.json.Value) -> std.json.Value {
+    if value is .Str(text) && text.len() > 2000 {
+        return recorded_tag(r"$bytes", recorded_scalar(text.len()))
+    }
+    if value is .List(items) {
+        if items.len() > 100 { return recorded_tag(r"$items", recorded_scalar(items.len())) }
+        return recorded_list([rpc_test_short(items.get(i)) for i in 0..items.len()])
+    }
+    if value is .Object { keys, values } {
+        let object = std.json.object()
+        for i in 0..keys.len() { object.push(keys.get(i), rpc_test_short(values.get(i))) }
+        return object.finish()
+    }
+    value.clone()
+}
+
+// read is serde's output before validation. Resolve drops message and remedy,
+// and DocumentApply converts the decimal expected_revision (including +1 and 007).
+priv fn rpc_test_expected(
+    name: str,
+    read: std.json.Value
+) -> std.json.Value fails { NotFound } {
+    if name == "red/IssueResolve" { return recorded_tag(name, recorded_tag("key", read.get("key")?)) }
+    if name != "red/DocumentApply" { return recorded_tag(name, read) }
+    let text = read.get("expected_revision")?.as_str().get()?
+    let revision = (try std.num.parse_u64(text)).ok().get()?
+    let .Object { keys, values } = read else { fail NotFound {} }
+    let object = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key == "expected_revision" { object.push(key, recorded_scalar(revision)) }
+        else { object.push(key, values.get(i)) }
+    }
+    recorded_tag(name, object.finish())
+}
+
+priv fn rpc_test_operation(
+    move operation: RpcOperation
+) -> std.json.Value fails { NotFound } {
+    match move operation {
+        .Shared(call) => rpc_test_shared(move call)?,
+        .Document { target, call } => rpc_test_document(target, move call)?,
+        .DocumentCreate { text, syntax } => recorded_tag("red/DocumentCreate",
+            recorded_object([("text", .Str(move text)), ("syntax", recorded_scalar(syntax))])),
+        .DocumentShow { document_id, target } => recorded_tag("red/DocumentShow", recorded_object([
+            ("document_id", .Str(move document_id)), ("target", .Str(red.text.variant_name.variant_name(target)))
+        ])),
+        .DocumentWatch(id) => recorded_tag("red/DocumentWatch", recorded_tag("document_id", .Str(move id))),
+        .DocumentUnwatch(id) => recorded_tag("red/DocumentUnwatch", recorded_tag("document_id", .Str(move id))),
+        .StorageDelete(key) => recorded_tag("red/StorageDelete", recorded_tag("key", .Str(move key))),
+        .ClipboardWrite(text) => recorded_tag("red/ClipboardWrite", recorded_tag("text", .Str(move text))),
+        .MessageShow { message, severity } => recorded_tag("red/MessageShow", recorded_object([
+            ("message", .Str(move message)), ("severity", .Str(red.text.variant_name.variant_name(severity)))
+        ])),
+        .StatuslineSet { text, side } => recorded_tag("red/StatuslineSet", recorded_object([
+            ("text", .Str(move text)), ("side", .Str(if side == .Left { "Left" } else { "Right" }))
+        ])),
+        .StatuslineClear => recorded_tag("red/StatuslineClear", recorded_object([])),
+        .Picker { id, title, items } => recorded_tag("red/PickerOpen", recorded_object([
+            ("id", .Str(move id)), ("title", recorded_scalar(title)),
+            ("items", RpcTestItems { call: move items }.recorded())
+        ])),
+    }
+}
+
+priv fn rpc_test_shared(move call: HostCall) -> std.json.Value fails { NotFound } {
+    match move call {
+        .GetConfig(.None) => recorded_tag("red/ConfigGet", recorded_object([])),
+        .GetStorage(key) => recorded_tag("red/StorageGet", recorded_tag("key", .Str(move key))),
+        .SetStorage { key, value } => recorded_tag("red/StorageSet",
+            recorded_object([("key", .Str(move key)), ("value", move value)])),
+        .PublishIssue { key, message, remedy } => recorded_tag("red/IssuePublish", recorded_object([
+            ("key", .Str(move key)), ("message", .Str(move message)), ("remedy", .Str(move remedy))
+        ])),
+        .ResolveIssue(key) => recorded_tag("red/IssueResolve", recorded_tag("key", .Str(move key))),
+        .FocusPanel(id) => recorded_tag("red/TextPanelFocus", recorded_tag("id", .Str(move id))),
+        .ClosePanel(id) => recorded_tag("red/TextPanelDispose", recorded_tag("id", .Str(move id))),
+        .UpdateTextPanel { id, blocks } => recorded_tag("red/TextPanelSetContent", recorded_object([
+            ("id", .Str(move id)), ("blocks", RpcTestBlocks { call: move blocks }.recorded())
+        ])),
+        .SetTextPanelActions { id, actions } => recorded_tag("red/TextPanelSetActions", recorded_object([
+            ("id", .Str(move id)), ("actions", RpcTestActions { call: move actions }.recorded())
+        ])),
+        .CreateTextPanel { id, config } => {
+            // src/editor.rs:24479 fills the remaining fields from PanelConfig::default.
+            if config.composer.is_some() || config.surface.is_some() || config.border.is_some() {
+                fail NotFound {}
+            }
+            recorded_tag("red/TextPanelCreate", recorded_object([
+                ("id", .Str(move id)), ("side", .Str(red.text.variant_name.variant_name(config.side))),
+                ("width", recorded_scalar(config.width)), ("title", recorded_scalar(config.title)),
+                ("actions", RpcTestActions { call: move config.header_actions }.recorded())
+            ]))
+        },
+        _ => fail NotFound {},
+    }
+}
+
+priv fn rpc_test_document(
+    target: RpcDocumentTarget,
+    move call: HostCall
+) -> std.json.Value fails { NotFound } {
+    let id = recorded_scalar(target.document_id)
+    if !(call is .DocumentSnapshot(_)) && (target.include_document_id || target.include_selection) {
+        fail NotFound {}
+    }
+    match move call {
+        .DocumentSnapshot(path) if !target.allow_inactive => recorded_tag("red/DocumentSnapshot",
+            recorded_object([
+                ("document_id", id), ("path", recorded_scalar(path)),
+                ("include_document_id", .Bool(target.include_document_id)),
+                ("include_selection", .Bool(target.include_selection))
+            ])),
+        .DocumentUndo { path, transaction_id } => recorded_tag("red/DocumentUndo", recorded_object([
+            ("document_id", id), ("path", recorded_scalar(path)),
+            ("allow_inactive", .Bool(target.allow_inactive)), ("transaction_id", .Str(move transaction_id))
+        ])),
+        .DocumentApply { path, expected_revision, label, edits } =>
+            recorded_tag("red/DocumentApply", recorded_object([
+                ("document_id", id), ("path", recorded_scalar(path)),
+                ("allow_inactive", .Bool(target.allow_inactive)),
+                ("expected_revision", recorded_scalar(expected_revision)), ("label", .Str(move label)),
+                ("edits", RpcTestEdits { call: move edits }.recorded())
+            ])),
+        _ => fail NotFound {},
+    }
+}
+
+// The recorder omits the ID for create and substitutes $transaction for
+// each UUID. Use the same transaction ID as the recorder's Undo requests.
+// All successful edits in this recording return revision "1".
+priv fn rpc_test_result(
+    name: str,
+    read: std.json.Value,
+    expected: std.json.Value
+) -> Option<str> fails { NotFound } {
+    let result: RpcResult = match name {
+        "red/ConfigGet" | "red/StorageGet" => .Value(.Null),
+        "red/DocumentApply" => .Transaction { transaction_id: "1", revision: 1 },
+        "red/DocumentSnapshot" => {
+            let other = read.get("path")? == .Str("two.txt")
+                || read.get("document_id")? == .Str(r"$other")
+            let id = if other { RPC_TEST_OTHER } else { RPC_TEST_CURRENT }
+            let selection = read.get("include_selection")?.as_bool().get()?
+            let include = read.get("include_document_id")?.as_bool().get()? || selection
+            .Snapshot {
+                snapshot: DocumentSnapshot {
+                    buffer_index: if other { 1 } else { 0 }, revision: 0,
+                    path: .Some(if other { "two.txt" } else { "one.txt" }),
+                    text: if other { "2\n" } else { "one\ntwo\n" }
+                },
+                document_id: if include { .Some(id) } else { .None },
+                include_selection: selection, selection: .None
+            }
+        },
+        _ => .Null,
+    }
+    let value = try { rpc_method(name)?.encode_result(move result)? } catch {
+        error => return .Some("unexpected result error ${error.code}: ${error.message}"),
+    }
+    rpc_test_difference(expected, value)
+}
+
+test "Result types follow the protocol even when their wire values are null" {
+    // Result shapes from src/editor.rs:24448–25267. A mismatched variant
+    // has no Rust wire diagnostic, only the typed boundary promises failure.
+    for method in RPC_METHODS {
+        let kind: RpcResultKind = match method.name {
+            "red/DocumentCreate" => .DocumentId,
+            "red/DocumentWatch" | "red/DocumentUndo" => .Revision,
+            "red/DocumentSnapshot" => .Snapshot,
+            "red/DocumentApply" => .Transaction,
+            "red/ConfigGet" | "red/StorageGet" => .Value,
+            _ => .Null,
+        }
+        assert method.result == kind
+        let results: Vec<(RpcResultKind, RpcResult)> = [
+            (.Null, .Null), (.Value, .Value(.Null)), (.DocumentId, .DocumentId(7)),
+            (.Revision, .Revision(0)), (.Transaction, .Transaction { transaction_id: "1", revision: 1 }),
+            (.Snapshot, .Snapshot {
+                snapshot: DocumentSnapshot { buffer_index: 0, revision: 0, text: "one\ntwo\n" },
+                document_id: .None, include_selection: false, selection: .None
+            })
+        ]
+        for pair in move results {
+            if pair.0 != kind { assert (try method.encode_result(move pair.1)).is_err() }
+        }
+    }
+    // src/editor.rs:24974,25032,25264 serialize u64s as decimal strings.
+    assert rpc_method("red/DocumentCreate")?.encode_result(move .DocumentId(7))?
+        == recorded_tag("document_id", .Str("7"))
+    for name in ["red/DocumentWatch", "red/DocumentUndo"] {
+        assert rpc_method(name)?.encode_result(move .Revision(0))? == recorded_tag("revision", .Str("0"))
+    }
+}
