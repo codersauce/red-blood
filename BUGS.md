@@ -320,6 +320,12 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/markdown.rs:259` | In a pane one column wide, the bar in front of a quote (`>---`) is wider than the pane. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/workspace.rs:3050` | Showing a diff in a column too narrow for a wide character such as `界` treats the rest of the line as visible, although nothing is drawn. No effect was found. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/registry.rs:1716`, `src/editor/rpc_commands.rs:86` | A plugin in another language can answer a command and ask for an edit right after it. If red sees the answer first, it no longer knows which document the command belonged to, so the check that the edit goes to the same document is skipped. Suspected by a worker, not tested. |
+| `src/plugin/panel.rs:3508` | If plugins create their panels in another order than before, their saved stacking gets mixed up: `A, B, C` comes back as `A, C, B`. The port does the same. |
+| `src/plugin/panel.rs:3565,2597` | When red restores a conversation whose cursor is below the first visible row, its first focus can move the cursor there. The port does the same. |
+| `src/plugin/panel.rs:1213,1262` | A picker replaces the code colors of the conversation behind it. After closing it, code there has wrong or no colors until the next change. The port keeps them. |
+| `src/plugin/panel.rs:2318` | While an answer streams in, a real `▌` at its end can't be selected or copied. The port does the same. |
+| `src/plugin/panel.rs:1946` | In a picker, an empty message from an agent with the ID `session-browser:group:` leaves a search range past the end. Nothing in red makes one. The port does the same. |
+| `src/plugin/panel.rs:6345,6423,7681` | In panels one column wide or one row high, a search prefix, the line under the title or the text of the prompt is drawn into the neighboring window. The port does the same for the first two. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 

@@ -32,6 +32,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - **`red.color.is_light("#€€")` won't end the port.** Rust red cuts such a text in the middle of a character and ends. The port answers as for any text that isn't a color.
 - **Clicks in a conversation will hit what's drawn.** Improvement 24 asks for that. Rust red counts differently when a row of shortcuts, the session picker or a preview is on the screen. Where a recording shows the old place, I'll fix the recorder's copy of red, as the patch for the scroll margins does, and list it here.
+- **Code keeps its colors when a picker closes.** Rust red forgets them for the conversation behind the picker, because it swaps the text but not the colors. Improvement 24 asks for one view that's swapped as a whole, which fixes it.
 
 ## Questions for you
 
