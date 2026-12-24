@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::lsp::client::recorder::scripted;
 
+pub mod completion;
 pub mod graphics;
 pub mod plugins;
 pub mod rpc;
@@ -96,7 +97,7 @@ pub enum Input {
     /// The plugins start. Always the first input of a recording with plugins.
     Plugins,
     /// A stand-in language server writes a message, and a round of background work follows. `to` is the number of the
-    /// request it answers, in the order red sent them to this server, from 1.
+    /// request it answers, in the order red sent them to this server, from 1. A session can ask for the last one with 0.
     Server {
         server: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -506,6 +507,8 @@ impl Editor {
             Input::Background => self.test_service_background().await,
             Input::Plugins | Input::Answers(_) => anyhow::bail!("recorder::plugins plays these"),
             Input::Server { server, to, message } => {
+                let to = to.map(|to| if to == 0 { scripted::asked(server) } else { to });
+                let input = Input::Server { server, to, message: message.clone() };
                 scripted::say(server, message, to).await;
                 self.background_after(input).await
             }

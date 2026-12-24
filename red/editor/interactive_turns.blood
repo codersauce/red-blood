@@ -1,0 +1,84 @@
+// Interactive turns from src/editor.rs. Start the download worker only
+// when a paint has queued its first remote picture.
+namespace red.editor
+
+priv fn interactive_turns(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    mut services: Services,
+    mut trace: Trace,
+    mut frame: Frame,
+    mut painter: Painter,
+    mut pending: std.VecDeque<tty.Event>,
+    mut last_size_check: u64
+) needs { PluginLoop } fails { Error } {
+    if !run_turns(mut editor, mut runtime, mut services, mut trace, mut frame, mut painter, mut pending, mut last_size_check, false)? { return }
+    let assert .Some(host) = services.images
+    let assert .Some(children) = services.children
+    let assert .Some(wake) = services.reader_wake
+    scope {
+        let worker = fork { serve_pictures(host, children, wake) }
+        defer std.tasks.Task.join_ok(move worker)
+        defer host.shutdown()
+        let _ = run_turns(mut editor, mut runtime, mut services, mut trace, mut frame, mut painter, mut pending, mut last_size_check, true)?
+    }
+}
+
+priv fn run_turns(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    mut services: Services,
+    mut trace: Trace,
+    mut frame: Frame,
+    mut painter: Painter,
+    mut pending: std.VecDeque<tty.Event>,
+    mut last_size_check: u64,
+    downloading: bool
+) -> bool needs { PluginLoop } fails { Error } {
+    loop {
+        if editor.screen.output.suspend_requested {
+            let rest = std.mem.take(mut editor.screen.output.after_suspend)
+            suspend_interactive(mut editor, mut runtime, mut services, mut trace)?
+            last_size_check = services.now.monotonic
+            let quit = try execute_key_actions(mut editor, rest, services)
+            settle_plugin_input(mut editor, mut runtime, services)?
+            if (move quit)? { return false }
+            continue
+        }
+        if editor.input.macro_playback.is_some() {
+            if replay_macro_turn(
+                mut editor, mut runtime, mut pending, mut services, mut frame, mut painter, mut trace
+            )? {
+                return false
+            }
+            continue
+        }
+        let more = receive_filetypes(mut editor.syntax, mut services)?
+        if receive_file_watch(mut editor) { more = true }
+        services.now = InputSource.now()
+        if services.now.monotonic.saturating_sub(last_size_check) >= TERMINAL_SIZE_RECONCILE_INTERVAL {
+            last_size_check = services.now.monotonic
+            let _ = reconcile_observed_terminal_size(mut editor, mut runtime, Terminal.size()?, services, mut trace)?
+        }
+        present_turn(mut editor, mut runtime, services, mut frame, mut painter, mut trace)?
+        if take_deferred_quit(mut editor) && persist_workspace_on_quit(mut editor, services) { return false }
+        submit_filetypes(editor.documents, mut editor.syntax)?
+        if editor.take_file_watch_request() is .Some(request) {
+            Workers.submit_file_watch(move request)
+        }
+        submit_preferences(mut editor)
+
+        if !downloading && services.images is .Some(images) && images.jobs.len() > 0 { return true }
+        if !more && pending.is_empty() {
+            let deadline = std.num.min(
+                next_deadline(editor, services.now, last_size_check), plugin_deadline(editor, runtime, services.now.monotonic)
+            )
+            let wait = deadline.saturating_sub(InputSource.now().monotonic)
+            let .Some(event) = InputSource.read(wait)? else { continue }
+            pending.push_back(move event)
+        }
+        if drain_input(mut editor, mut runtime, mut pending, mut services, mut trace)? { return false }
+        continue
+    }
+}
+
