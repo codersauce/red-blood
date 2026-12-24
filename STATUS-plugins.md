@@ -9,7 +9,7 @@ On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
 - `red/plugin/`, except `package/` and `catalog.blood`, which are finished
-- `tools/recorder/red_plugin/` (new), and its lines in `setup`, `copy-lsp` and `red_parts/mod.rs`
+- `tools/recorder/red_parts/plugins.rs` and `plugins/` (new), their lines in `red_parts/mod.rs`, and the plugin host's lines in `red.patch`
 - Nothing in `red/editor`
 
 ## Decided overnight
