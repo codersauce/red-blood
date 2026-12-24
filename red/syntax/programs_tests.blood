@@ -1,0 +1,129 @@
+// Test worker for the short programs in src/formatter.rs and src/explore/index.rs.
+// Like red/system/children/stand_in_tests.blood, check the service and the OS after shutdown.
+namespace red.syntax.program_tests
+
+pub bundle Live = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys,
+    red.system.children.Native, std.tasks.PoolTasks
+}
+
+pub bundle Worker = {
+    red.system.children.Worker, std.sys.Env, std.sys.Fs, std.r#test.Asserts
+}
+
+// Cancellation must finish before the formatter deadline or the stand-in alarm.
+priv const TEST_TIMEOUT_NS: u64 = 10_000_000_000
+// A reparented child can take a moment to disappear after closing its pipes.
+priv const REAP_TIMEOUT_NS: u64 = 1_000_000_000
+
+@derive(Copy)
+pub enum Scenario { LateOutput, Cancel }
+
+pub struct Program {
+    priv words: Vec<str>
+    priv pids: str
+    priv deadline: u64
+}
+
+// Replace only argv. The caller still selects the pipes, group, deadline and end policy.
+pub layer StandIn(
+    service: red.system.children.Service,
+    program: Program
+): red.system.children.Programs needs { red.system.children.Host } {
+    fn run(
+        move spec: red.system.children.Spec,
+        input: [u8],
+        deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        spec.argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(word)) for word in program.words]
+        service.run(move spec, input, deliver)?
+    }
+}
+
+@inline
+pub fn with_service(
+    body: (red.system.children.Service, str) -> () fails E
+) needs { Worker } fails { E, red.system.children.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/syntax")?, "program")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let pids = dir.join("pids")?
+    let before = std.sys.Fs.list("/dev/fd")?.len()
+    {
+        let service = red.system.children.Service.open()?
+        defer {
+            assert service.counts().programs == 0
+            assert service.counts().descriptors == 0
+            assert service.counts().slots == 0
+            red.system.children.Service.close(move service)?
+        }
+        scope {
+            let worker = fork { try service.serve({ => () }) }
+            defer { assert std.tasks.Task.join_ok(move worker) == .Ok([]) }
+            defer service.shutdown()
+            body(service, pids)?
+        }
+    }
+    assert std.sys.Fs.list("/dev/fd")?.len() == before
+}
+
+pub fn Program.new(
+    pids: str,
+    scenario: Scenario
+) -> Program needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let script = std.sys.Fs.resolve("red/system/children/fixtures/stand_in.py")?
+    let words: Vec<str> = match scenario {
+        // The shell exits immediately. Only its child can supply the reply.
+        .LateOutput => [
+            "/bin/sh", "-c", r#"echo "me $$" >> "$1"; python3 "$2" "$1" wait=200 'text=HELLO\n' &"#,
+            "stand-in", pids.clone(), move script
+        ]
+        .Cancel => ["python3", move script, pids.clone(), "child", "sleep"]
+    }
+    Program { words: move words, pids: pids.clone(), deadline: std.sys.Clock.now() + TEST_TIMEOUT_NS }
+}
+
+pub fn Program.wait_for_pair(
+    program: Program
+) needs { Worker } fails { std.sys.IoError, std.Malformed } {
+    while program.processes()?.len() < 2 {
+        std.r#test.assert_msg(std.sys.Clock.now() < program.deadline, "the program and its child never started")
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+}
+
+// Check before shutdown, which would otherwise stop a leaked job itself.
+pub fn Program.assert_stopped(
+    program: Program
+) needs { Worker } fails { std.sys.IoError, std.Malformed } {
+    let pids = program.processes()?
+    assert pids.len() == 2
+    assert std.sys.Clock.now() < program.deadline
+    let until = std.sys.Clock.now() + REAP_TIMEOUT_NS
+    for pid in pids {
+        while std.sys.ProcSys.kill(pid, 0) == 0 {
+            // Some Linux containers leave an orphan as a zombie.
+            let stat: Option<str> = try std.sys.Fs.read_text("/proc/$pid/stat")
+            if stat is .Some(text) && text.contains(") Z ") { break }
+            if std.sys.Clock.now() >= until {
+                let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+                std.r#test.fail_msg("stand-in process $pid still running")
+            }
+            let _ = try std.tasks.sleep(std.time.millis(5))
+        }
+    }
+}
+
+priv fn Program.processes(
+    program: Program
+) -> Vec<i32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pids: Vec<i32> = []
+    if !std.sys.Fs.exists(program.pids)? { return pids }
+    let text = std.sys.Fs.read_text(program.pids)?
+    if !text.ends_with("\n") { return pids }
+    for line in text.lines_views() {
+        let pair = line.split_once(" ") ?? continue
+        let pid = std.num.parse_i32(pair.after) ?? continue
+        if pid > 0 { pids.push(pid) }
+    }
+    pids
+}
