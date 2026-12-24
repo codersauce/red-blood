@@ -778,7 +778,7 @@ From steps 3c and 3d:
 From phase 5:
 
 - After an edit in code with syntax errors, a few colors or indents can differ, because tree-sitter repairs such code differently when it reuses an old tree. Rust red has the same two answers, depending on what was edited before (`STATUS-syntax.md`).
-- With two windows of one buffer that are far apart, code that starts above a window can have other colors than in Rust red. There, both windows share one parsed part of the text and push each other out of it, so the colors depend on how often red happened to draw. The port parses once for each window, with at least as much text above it.
+- How much code above a window gets parsed for its colors can differ, and with it the colors of code that starts further up. In Rust red it depends on how often it happened to draw: two windows of one buffer push each other's part of the text out, and `3` before Ctrl-O draws each jump. The port parses once for what it finally shows. In 600 random runs over colored code, 4 showed this.
 - While you type inside a comment or a string, code with a syntax error elsewhere on the screen can change its colors. Rust red keeps the old ones until something makes it parse again.
 - If a language's color query fails, the text is shown without colors, and a message says why. In Rust red, the error ends the editor's current action.
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
