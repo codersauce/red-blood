@@ -1,0 +1,327 @@
+// Deadlines, write acknowledgements and child supervision from src/plugin/rpc.rs.
+// Children owns the pipes and reap timeout. Finished delivers the final status
+// after stderr, so disconnected waiters can all receive the same diagnostics.
+namespace red.plugin
+
+// ExitStatus displays the platform's signal name alongside the number.
+priv const RPC_MAC_SIGNALS: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT",
+    "SIGFPE", "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM",
+    "SIGURG", "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO",
+    "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGINFO", "SIGUSR1", "SIGUSR2"
+]
+
+priv const RPC_LINUX_SIGNALS: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS",
+    "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM",
+    "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG",
+    "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"
+]
+
+@derive(Copy)
+priv enum RpcClosing {
+    Shutdown(u64)
+    Exit { deadline: u64, grace_ns: u64 }
+    Grace(u64)
+    ProtocolError(u64)
+    Stopping
+}
+
+/// Earliest request, final write or shutdown grace deadline.
+pub fn RpcConnection.deadline(connection: RpcConnection) -> Option<u64> {
+    let first: Option<u64> = match connection.closing {
+        .Some(.Stopping) => return .None,
+        .Some(.ProtocolError(deadline)) => return .Some(deadline),
+        .Some(.Grace(deadline)) | .Some(.Exit { deadline, .. }) => .Some(deadline),
+        .Some(.Shutdown(_)) | .None => .None,
+    }
+    let _ = connection.waiting.matching { _, entry =>
+        if entry.deadline is .At(time) { first = .Some(std.num.min(time, first ?? time)) }
+        false
+    }
+    first
+}
+
+/// Request shutdown, then send exit after success. Start grace only after
+/// Written covers exit. Kill and reap on expiry. Closed reports forced exit.
+pub fn RpcConnection.shutdown(
+    mut connection: RpcConnection,
+    timeout_ns: u64,
+    grace_ns: u64,
+    now: u64
+) fails { Error } {
+    if connection.closing.is_some() {
+        fail Error { message: "RPC connection is not accepting `shutdown` requests" }
+    }
+    let key = connection.begin_request("shutdown", move .Null, timeout_ns, now)?
+    connection.shutdown_key = .Some(move key)
+    connection.closing = .Some(.Shutdown(grace_ns))
+}
+
+priv fn rpc_tick(mut connection: RpcConnection, now: u64) {
+    let first = connection.deadline() ?? return
+    if now < first {
+        connection.retry_final = true
+        return
+    }
+    if connection.closing is .Some(.ProtocolError(_)) { return rpc_stop(mut connection) }
+    // A delayed tick can cover several timers. Report the first one to
+    // expire, independent of the order of the string IDs in Waiting.
+    for key in connection.waiting.expired(first) {
+        let .Some(entry) = connection.waiting.get_view(key) else { continue }
+        let ms = entry.origin.timeout_ns / 1_000_000
+        let reason = "RPC request `${entry.origin.method}` timed out after $ms ms"
+        return rpc_fail(mut connection, move reason)
+    }
+    if connection.closing is .Some(.Exit { .. }) {
+        let ms = RPC_WRITE_TIMEOUT_NS / 1_000_000
+        return rpc_fail(mut connection, "RPC write timed out after $ms ms")
+    }
+    if connection.closing is .Some(.Grace(_)) {
+        connection.forced = true
+        rpc_stop(mut connection)
+    }
+}
+
+priv fn rpc_settle(
+    mut connection: RpcConnection,
+    move key: str,
+    move answer: red.system.json_rpc.Outcome<red.system.json_rpc.RpcErrorObject>,
+    now: u64
+) {
+    let generation = connection.generation
+    let .Some(done) = connection.waiting.finish(move key, generation, move answer) else { return }
+    let reply: RpcOutcome = match move done.outcome {
+        .Answer(value) => .Result(move value),
+        .Error(error) => .Error(move error),
+        .LostServer | .Timeout | .Cancelled => return,
+    }
+    if connection.shutdown_key is .Some(id) && id == done.id {
+        if reply is .Error(error) { return rpc_fail(mut connection, rpc_error_text(error)) }
+        let .Some(.Shutdown(grace_ns)) = connection.closing else { return }
+        connection.phase = .ShuttingDown
+        connection.closing = .Some(.Exit { deadline: now.saturating_add(RPC_WRITE_TIMEOUT_NS), grace_ns })
+        rpc_final(mut connection, rpc_call("exit", move .Null, move .None))
+        return
+    }
+    connection.effects.push(.Response { key: move done.id, outcome: move reply })
+}
+
+priv fn rpc_damage(
+    mut connection: RpcConnection,
+    move problem: red.system.json_rpc.Error,
+    now: u64
+) {
+    let reason = rpc_wire_error(problem)
+    let reply = match move problem {
+        .InvalidJson { reply: .Some(value), .. } | .InvalidEnvelope { reply: .Some(value), .. } => move value,
+        _ => return rpc_fail(mut connection, move reason),
+    }
+    connection.phase = .Closing
+    connection.reason = .Some(move reason)
+    connection.closing = .Some(.ProtocolError(now.saturating_add(RPC_WRITE_TIMEOUT_NS)))
+    rpc_final(mut connection, reply)
+}
+
+priv fn rpc_final(mut connection: RpcConnection, frame: std.json.Value) {
+    let bytes = rpc_encode(frame) catch {
+        Error { message } => return rpc_fail(mut connection, move message),
+    }
+    connection.final_frame = .Some(move bytes)
+    connection.final_ticket = .None
+    connection.retry_final = true
+}
+
+// Only the last frame needs a copy to retry a full mailbox. Retry at most
+// once per tick or write acknowledgement, even if the caller drains effects.
+priv fn rpc_next_final(mut connection: RpcConnection) -> Option<RpcEffect> {
+    if !connection.retry_final || connection.queued_frames >= MAX_OUTSTANDING_REQUESTS { return .None }
+    let .Some(frame) = connection.final_frame else { return .None }
+    if frame.len() > MAX_QUEUED_BYTES - connection.outgoing_bytes { return .None }
+    connection.retry_final = false
+    connection.submitting_final = true
+    connection.submitting_bytes = frame.len()
+    connection.outgoing_bytes += frame.len()
+    connection.queued_frames += 1
+    .Some(.Write(frame.clone()))
+}
+
+priv fn rpc_submitted(
+    mut connection: RpcConnection,
+    result: Result<u64, red.system.children.Error>
+) {
+    let bytes = connection.submitting_bytes
+    if bytes == 0 { return }
+    connection.submitting_bytes = 0
+    let last = connection.submitting_final
+    connection.submitting_final = false
+    if result is .Ok(ticket) {
+        connection.writes.push((ticket, bytes))
+        if last {
+            connection.final_frame = .None
+            connection.final_ticket = .Some(ticket)
+        }
+        return
+    }
+    connection.queued_frames -= 1
+    connection.outgoing_bytes -= bytes
+    if last && result is .Err(.Full) { return }
+    if last { return rpc_fail(mut connection, "RPC writer stopped") }
+    let detail = if result is .Err(.Full) { "no available capacity" } else { "channel closed" }
+    rpc_fail(mut connection, "RPC writer queue rejected a frame: $detail")
+}
+
+priv fn rpc_written(mut connection: RpcConnection, ticket: u64, now: u64) {
+    let count = connection.writes.len()
+    let released: u64 = 0
+    connection.writes.retain { write =>
+        if write.0 <= ticket { released += write.1 }
+        write.0 > ticket
+    }
+    connection.outgoing_bytes -= released
+    connection.queued_frames -= count - connection.writes.len()
+    connection.retry_final = true
+    if !(connection.final_ticket is .Some(last) && ticket >= last) { return }
+    connection.final_ticket = .None
+    if connection.closing is .Some(.Exit { grace_ns, .. }) {
+        connection.closing = .Some(.Grace(now.saturating_add(grace_ns)))
+    } else if connection.closing is .Some(.ProtocolError(_)) {
+        rpc_stop(mut connection)
+    }
+}
+
+priv fn rpc_child_event(
+    mut connection: RpcConnection,
+    move event: red.system.children.Event,
+    now: u64
+) {
+    match move event {
+        .Started => {},
+        .Output { stream: .Stderr, message } => {
+            // Tail evicts bytes before decoding, even part of a UTF-8 character.
+            let bytes = message.bytes.view_of()
+            let start = bytes.len().saturating_sub(red.system.children.MAX_DIAGNOSTIC_BYTES)
+            let text = std.text.from_utf8_lossy(bytes[start..])
+            connection.diagnostics = helper_trim(text).to_owned()
+        },
+        .Output { stream: .Stdout, message } => {
+            if connection.phase != .Closing { rpc_read_frame(mut connection, message, now) }
+        },
+        .Written(ticket) => rpc_written(mut connection, ticket, now),
+        // A failed launch also rejects every queued write. Finished carries
+        // the original spawn error, which takes precedence over those writes.
+        .InputFailed(.Spawn(_)) => {},
+        .InputFailed(error) => {
+            let reason = if error == .TimedOut {
+                "RPC frame write timed out after ${RPC_WRITE_TIMEOUT_NS / 1_000_000} ms"
+            } else { "failed to write RPC frame: ${program_error(error)}" }
+            rpc_fail(mut connection, move reason)
+        },
+        .Closed { stream: .Stdout, error, leader } => {
+            if connection.phase == .Closing { return }
+            if error is .Some(problem) { return rpc_fail(mut connection, rpc_read_error(problem)) }
+            if leader.is_none() && connection.phase != .ShuttingDown {
+                rpc_fail(mut connection, "RPC plugin closed stdout")
+            }
+        },
+        .Closed { stream: .Stderr, .. } => {},
+        .Finished(report) => rpc_finished(mut connection, report),
+    }
+}
+
+priv fn rpc_read_error(problem: red.system.children.ReadError) -> str {
+    match problem {
+        .Io(code) => program_error(.Io(code)),
+        .Header(detail) => detail.clone(),
+        .UnexpectedEof => "RPC frame ended before a newline",
+        .CutOff => "RPC plugin output cut off",
+    }
+}
+
+priv fn rpc_failure(mut connection: RpcConnection, move message: str) -> Error {
+    rpc_fail(mut connection, message.clone())
+    Error { message }
+}
+
+priv fn rpc_fail(mut connection: RpcConnection, move message: str) {
+    if connection.phase == .Closed || connection.closing is .Some(.Stopping) { return }
+    if connection.reason.is_none() { connection.reason = .Some(move message) }
+    rpc_stop(mut connection)
+}
+
+priv fn rpc_stop(mut connection: RpcConnection) {
+    connection.phase = .Closing
+    connection.closing = .Some(.Stopping)
+    connection.final_frame = .None
+    connection.effects.retain { effect => effect is .Response { .. } }
+    connection.effects.push(.Stop)
+}
+
+priv fn rpc_finished(mut connection: RpcConnection, report: red.system.children.Completion) {
+    if connection.reason.is_none() && !connection.forced {
+        connection.reason = rpc_exit_reason(report, connection.phase == .ShuttingDown)
+    }
+    connection.phase = .Closed
+    connection.effects.retain { effect => effect is .Response { .. } }
+    connection.incoming.clear()
+    connection.replies = std.BTreeMap.new()
+    connection.incoming_bytes = 0
+    connection.writes.clear()
+    connection.queued_frames = 0
+    connection.submitting_bytes = 0
+    connection.outgoing_bytes = 0
+    connection.final_frame = .None
+    connection.final_ticket = .None
+    connection.closing = .None
+
+    let reason = std.mem.take(mut connection.reason)
+    let diagnostics = std.mem.take(mut connection.diagnostics)
+    let failed = reason.is_some()
+    let message = format_close_message(reason ?? "RPC connection closed", diagnostics)
+    rpc_disconnect(mut connection, message)
+    let result: Result<RpcShutdown, Error> = if failed {
+        .Err(Error { message })
+    } else {
+        .Ok(RpcShutdown { forced: connection.forced, diagnostics })
+    }
+    connection.effects.push(.Closed(move result))
+}
+
+priv fn rpc_disconnect(mut connection: RpcConnection, message: str) {
+    let generation = connection.generation
+    let shutdown = std.mem.take(mut connection.shutdown_key)
+    let pending = connection.waiting.matching { _, _ => true }
+    for key in move pending {
+        let lost: red.system.json_rpc.Outcome<()> = .LostServer
+        let .Some(done) = connection.waiting.finish(move key, generation, move lost) else { continue }
+        // shutdown has no public waiter. Its sole completion is Closed.
+        if shutdown is .Some(id) && id == done.id { continue }
+        connection.effects.push(.Response { key: move done.id, outcome: .Disconnected(message.clone()) })
+    }
+}
+
+priv fn rpc_exit_reason(report: red.system.children.Completion, expected: bool) -> Option<str> {
+    if report.error is .Some(error) {
+        let detail = program_error(error)
+        if report.cleanup is .NeverStarted { return .Some("failed to start RPC plugin: $detail") }
+        return .Some("failed to wait for RPC plugin: $detail")
+    }
+    let .Some(status) = report.status else { return .Some("failed to wait for RPC plugin") }
+    if expected && status is .Code(0) { return .None }
+    let description = match status {
+        .Code(code) => "exit status: $code",
+        .Signal(number) => {
+            if number == 0 || number >= RPC_MAC_SIGNALS.len() { "signal: $number" }
+            else {
+                let name = if std.os.macos() { RPC_MAC_SIGNALS[number] } else { RPC_LINUX_SIGNALS[number] }
+                "signal: $number ($name)"
+            }
+        },
+        .Unknown => "unknown exit status",
+    }
+    .Some("RPC plugin exited with $description")
+}
+
+priv fn format_close_message(reason: str, diagnostics: str) -> str {
+    if diagnostics.is_empty() { reason.clone() } else { "$reason: $diagnostics" }
+}
