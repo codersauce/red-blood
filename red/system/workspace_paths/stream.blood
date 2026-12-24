@@ -1,0 +1,137 @@
+// Parallel picker batches from src/workspace_paths.rs.
+// The scoped producer returns the first error separately from the bounded batch queue.
+namespace red.system.workspace_paths
+
+// Bound the backlog for a slow picker and latency for a sparse directory.
+priv const QUEUED_BATCHES: u64 = 8
+priv const BATCH_SIZE: u64 = 512
+priv const BATCH_INTERVAL_NS: u64 = 25_000_000
+
+priv struct DiscoveryBatch {
+    priv entries: Vec<WorkspacePath> = []
+    priv last_sent: std.time.Timer
+}
+
+/// Publishes all eligible files in bounded batches without waiting for a final sort.
+///
+/// Uses the same policy as tree discovery, but never applies its path-count cap.
+/// Ordering is intentionally unspecified. Consumers rank by path rather than arrival
+/// order. Returning false from publish, or cancelling the source, stops the walk.
+/// The caller runs this on a worker. Joining walkers must never block the UI.
+pub fn stream_workspace_files(
+    engine: red.search.WorkspaceSearch,
+    root: std.path.OsPath,
+    visibility: red.search.PathVisibility,
+    cancel: std.tasks.CancelSource,
+    publish: (move Vec<WorkspacePath>) -> bool
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    if cancel.is_cancelled() { return false }
+    let batches = std.sync.Channel.new<Vec<WorkspacePath>>(QUEUED_BATCHES)
+    defer std.sync.Channel.release(move batches)
+    let error = scope {
+        let producer = fork { produce_batches(engine, root, visibility, cancel, batches) }
+        while (try batches.recv()).ok() is .Some(batch) {
+            if cancel.is_cancelled() { break }
+            if !publish(move batch) {
+                cancel.cancel()
+                break
+            }
+        }
+        // Wake blocked senders before joining, even when publication stopped early.
+        batches.close()
+        std.tasks.Task.join_ok(move producer)
+    }
+    if error is .Some(reason) { fail reason }
+    !cancel.is_cancelled()
+}
+
+priv fn produce_batches(
+    engine: red.search.WorkspaceSearch,
+    root: std.path.OsPath,
+    visibility: red.search.PathVisibility,
+    cancel: std.tasks.CancelSource,
+    batches: std.sync.Channel<Vec<WorkspacePath>>
+) -> Option<Error> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    defer batches.close()
+    let walker = red.search.Walker.open_paths(engine, root, visibility, cancel) catch {
+        error => {
+            cancel.cancel()
+            return .Some(Error { message: red.search.file_error(root, error) })
+        }
+    }
+    defer red.search.Walker.close(move walker)
+    let error = Mutex.new<Option<Error>>(.None)
+    let slots = red.search.worker_slots()
+    std.tasks.par_for(slots) { _ => stream_worker(walker, cancel, batches, error) }
+    Mutex.into_inner(move error)
+}
+
+priv fn stream_worker(
+    walker: red.search.Walker,
+    cancel: std.tasks.CancelSource,
+    batches: std.sync.Channel<Vec<WorkspacePath>>,
+    error: Mutex<Option<Error>>
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let batch = DiscoveryBatch { last_sent: std.time.Timer.start() }
+    loop {
+        let wait: Option<u64> = if batch.entries.is_empty() {
+            .None
+        } else {
+            .Some(BATCH_INTERVAL_NS.saturating_sub(batch.last_sent.elapsed_ns()))
+        }
+        let directory = walker.next_directory(wait) catch {
+            std.sync.RecvTimeoutError.Closed => break,
+            std.sync.RecvTimeoutError.Timeout => {
+                flush_batch(mut batch, cancel, batches)
+                continue
+            },
+        }
+        if !cancel.is_cancelled() {
+            stream_directory(walker, move directory, cancel, batches, mut batch) catch {
+                reason => {
+                    error.with { first =>
+                        if first.is_none() { first = .Some(reason.clone()) }
+                    }
+                    cancel.cancel()
+                }
+            }
+        }
+        let stopped = cancel.is_cancelled()
+        walker.finish_directory(stopped)
+        if stopped { return }
+        continue
+    }
+    flush_batch(mut batch, cancel, batches)
+}
+
+priv fn stream_directory(
+    walker: red.search.Walker,
+    move directory: red.search.Directory,
+    cancel: std.tasks.CancelSource,
+    batches: std.sync.Channel<Vec<WorkspacePath>>,
+    mut batch: DiscoveryBatch
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    let reader = open_directory(walker, move directory)?
+    defer close_directory(move reader)
+    while next_entry(mut reader, walker, cancel)? is .Some(entry) {
+        if entry.descend {
+            walker.submit(reader.directory.child(move entry.relative))
+        } else if !entry.directory {
+            batch.entries.push(workspace_path(entry))
+        }
+        if batch.entries.len() >= BATCH_SIZE || batch.last_sent.elapsed_ns() >= BATCH_INTERVAL_NS {
+            flush_batch(mut batch, cancel, batches)
+        }
+    }
+}
+
+priv fn flush_batch(
+    mut batch: DiscoveryBatch,
+    cancel: std.tasks.CancelSource,
+    batches: std.sync.Channel<Vec<WorkspacePath>>
+) needs { std.sys.Clock } {
+    if !batch.entries.is_empty() && !cancel.is_cancelled() {
+        if batches.send(std.mem.take(mut batch.entries)).is_err() { cancel.cancel() }
+    }
+    batch.last_sent = std.time.Timer.start()
+}

@@ -1,0 +1,275 @@
+// Bounded fuzzy tree projections from src/workspace_paths.rs.
+// Search the packed index by reference and materialize only matches and their ancestors.
+namespace red.system.workspace_paths
+
+// Keep filesystem breadth outside the Husk instruction budget.
+priv const MAX_TREE_SEARCH_MATCHES: u64 = 48
+priv const FILENAME_MATCH_BONUS: i64 = 120
+priv const EXACT_NAME_BONUS: i64 = 800
+priv const PREFIX_NAME_BONUS: i64 = 240
+
+@derive(Eq, std.Json)
+priv struct SearchChildren {
+    priv path: str
+    priv entries: Vec<WorkspacePath>
+    priv truncated: bool = false
+}
+
+@derive(Eq, std.Json)
+priv struct SearchMatch {
+    priv path: str
+    // Half-open character offsets in the filename.
+    priv ranges: Vec<Vec<u64>>
+}
+
+@derive(Eq, std.Json)
+pub struct WorkspacePathSearch {
+    priv query: str
+    priv directories_only: bool
+    priv children: Vec<SearchChildren> = []
+    priv expanded: Vec<str> = ["."]
+    priv matches: Vec<SearchMatch> = []
+    priv total: u64 = 0
+    priv truncated: bool = false
+    priv error: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct Ranked {
+    priv entry: IndexedPath
+    priv score: i64
+}
+
+priv struct Branch {
+    priv path: str
+    priv children: Vec<ScoredChild> = []
+}
+
+priv struct ScoredChild {
+    priv entry: WorkspacePath
+    priv lowercase: str
+    priv score: i64
+}
+
+pub fn TreePaths.search(
+    paths: TreePaths,
+    query: str,
+    directories_only: bool
+) -> WorkspacePathSearch needs { std.sys.Fs, std.os.Libc } {
+    let response = WorkspacePathSearch { query: query.clone(), directories_only }
+    let tokens = query_words(query)
+    if tokens.is_empty() { return response }
+    let index = path_index(paths) catch {
+        Error { message } => {
+            response.error = .Some(move message)
+            return response
+        }
+    }
+    defer Shared.release(move index)
+    index.with { data => project_matches(data, tokens, mut response) }
+    response
+}
+
+priv fn project_matches(
+    index: WorkspacePathIndex,
+    tokens: Vec<str>,
+    mut response: WorkspacePathSearch
+) {
+    let matcher = skim.Matcher.new()
+    let ranked: Vec<Ranked> = []
+    for entry in index.entries {
+        if response.directories_only && !entry.directory { continue }
+        let path = indexed_path(index, entry)
+        let name = indexed_name(index, entry)
+        if search_score(mut matcher, path, name, tokens) is .Some(score) {
+            ranked.push(Ranked { entry, score })
+        }
+    }
+    ranked.sort_by { left, right =>
+        let a = indexed_path(index, left.entry)
+        let b = indexed_path(index, right.entry)
+        if left.score != right.score { right.score.cmp(left.score) }
+        else if a.len() != b.len() { a.len().cmp(b.len()) }
+        else { a.cmp(b) }
+    }
+    response.total = ranked.len()
+    response.truncated = index.truncated || ranked.len() > MAX_TREE_SEARCH_MATCHES
+    ranked.truncate(MAX_TREE_SEARCH_MATCHES)
+
+    let branches: Vec<Branch> = []
+    for hit in ranked {
+        let path = indexed_path(index, hit.entry).to_owned()
+        let name = indexed_name(index, hit.entry)
+        response.matches.push(SearchMatch {
+            path: "./$path", ranges: filename_match_ranges(mut matcher, name, tokens),
+        })
+        add_ancestors(mut branches, mut response.expanded, path, hit)
+    }
+    branches.sort_by { a, b => a.path.cmp(b.path) }
+    for branch in move branches {
+        response.children.push(search_children(move branch))
+    }
+}
+
+priv fn search_score(
+    mut matcher: skim.Matcher,
+    path: str,
+    name: str,
+    tokens: Vec<str>
+) -> Option<i64> {
+    let score: i64 = 0
+    for token in tokens {
+        let path_score = matcher.score(path, token)?
+        score = score.saturating_add(path_score)
+        if matcher.score(name, token) is .Some(name_score) {
+            score = score.saturating_add(name_score).saturating_add(FILENAME_MATCH_BONUS)
+            if name.eq_ignore_ascii_case(token) {
+                score = score.saturating_add(EXACT_NAME_BONUS)
+            } else if lowercase(name).starts_with(lowercase(token)) {
+                score = score.saturating_add(PREFIX_NAME_BONUS)
+            }
+        }
+    }
+    .Some(score)
+}
+
+priv fn filename_match_ranges(
+    mut matcher: skim.Matcher,
+    name: str,
+    tokens: Vec<str>
+) -> Vec<Vec<u64>> {
+    let indices: Vec<u64> = []
+    for token in tokens {
+        if matcher.find(name, token) is .Some(found) {
+            indices.append_move(move found.positions)
+        }
+    }
+    indices.sort()
+    let ranges: Vec<Vec<u64>> = []
+    for index in indices {
+        if !ranges.is_empty() {
+            let last = ranges.len() - 1
+            if index < ranges[last][1] { continue }
+            if index == ranges[last][1] {
+                ranges[last][1] += 1
+                continue
+            }
+        }
+        ranges.push([index, index + 1])
+    }
+    ranges
+}
+
+priv fn add_ancestors(
+    mut branches: Vec<Branch>,
+    mut expanded: Vec<str>,
+    relative: str,
+    hit: Ranked
+) {
+    let parts = relative.split("/")
+    let parent = "."
+    for i in 0..parts.len() {
+        let name = parts[i]
+        let path = "$parent/$name"
+        let ancestor = i + 1 < parts.len()
+        let branch = branches.find_index({ item => item.path == parent }) ?? {
+            branches.push(Branch { path: parent.clone() })
+            branches.len() - 1
+        }
+        // Highest score arrives first, including for a shared ancestor.
+        let children = branches[branch].children.view_of()
+        if !children.any({ child => child.entry.path == path }) {
+            let entry = WorkspacePath {
+                name: name.clone(), path: path.clone(),
+                kind: if ancestor || hit.entry.directory { "directory" } else { "file" },
+            }
+            branches[branch].children.push(ScoredChild {
+                entry, score: hit.score, lowercase: lowercase(name),
+            })
+        }
+        if ancestor && !expanded.contains(path) { expanded.push(path.clone()) }
+        parent = move path
+    }
+}
+
+priv fn search_children(move branch: Branch) -> SearchChildren {
+    let Branch { path, children } = move branch
+    children.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) }
+        else if a.entry.kind != b.entry.kind { a.entry.kind.cmp(b.entry.kind) }
+        else { a.lowercase.cmp(b.lowercase) }
+    }
+    let entries: Vec<WorkspacePath> = []
+    for child in move children { entries.push(move child.entry) }
+    SearchChildren { path, entries }
+}
+
+// Rust splits on Unicode White_Space. Blood's split_whitespace is ASCII only.
+priv fn query_words(query: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let word = ""
+    for scalar in query.chars() {
+        let c = std.text.Char(scalar)
+        if std.text.is_whitespace(c) {
+            if !word.is_empty() { tokens.push(std.mem.take(mut word)) }
+        } else {
+            word.push_char(c)
+        }
+    }
+    if !word.is_empty() { tokens.push(move word) }
+    tokens
+}
+
+// Rust's full lowercase expands dotted I and leaves Unicode 18 additions uncased.
+priv fn lowercase(text: str) -> str {
+    let result = std.text.with_capacity(text.len())
+    for (at, scalar) in text.char_indices() {
+        let c = std.text.Char(scalar)
+        if c == 0x0130 {
+            result.push("i̇")
+        } else if c == 0x03a3 && final_sigma(text, at) {
+            result.push("ς")
+        } else if c is 0x0277 | 0x027c | 0xa7dd | 0xa7e2 | 0xab4b | 0xab4c | 0xab6c | 0xab6d
+            || (c >= 0x1df40 && c <= 0x1df7f) {
+            result.push_char(c)
+        } else {
+            result.push_char(std.text.lower_char(c))
+        }
+    }
+    result
+}
+
+// Rust alloc/str.rs map_uppercase_sigma checks the nearest non-ignorable
+// character on each side. Only a preceding cased character licenses final sigma.
+priv fn final_sigma(text: str, at: u64) -> bool {
+    let before = at
+    let preceded = false
+    while before > 0 {
+        before = text.char_start_before(before)
+        let c = text.decode_char(before).c
+        if case_ignorable(c) { continue }
+        preceded = cased(c)
+        break
+    }
+    if !preceded { return false }
+    for c in text[at + "Σ".len()..].chars() {
+        if !case_ignorable(c) { return !cased(c) }
+    }
+    true
+}
+
+// Differences between regex.ucd's Unicode 16 properties and Rust 17's
+// core/unicode/unicode_data.rs (Lowercase, Uppercase, Lt and Case_Ignorable).
+priv fn cased(c: u32) -> bool {
+    if c == 0x0295 { return false }
+    c is 0xa7ce | 0xa7cf | 0xa7d2 | 0xa7d4 | 0xa7f1
+        || (c >= 0x16ea0 && c <= 0x16eb8) || (c >= 0x16ebb && c <= 0x16ed3)
+        || regex.ucd.in_script("Cased", c)
+}
+
+priv fn case_ignorable(c: u32) -> bool {
+    c is 0xa7f1 | 0x10ec5 | 0x10efa | 0x10efb | 0x11b60 | 0x11b66 | 0x11dd9
+        | 0x16ff2 | 0x16ff3 | 0x1e6e3 | 0x1e6e6 | 0x1e6ee | 0x1e6ef | 0x1e6f5 | 0x1e6ff
+        || (c >= 0x1acf && c <= 0x1add) || (c >= 0x1ae0 && c <= 0x1aeb)
+        || (c >= 0x11b62 && c <= 0x11b64) || regex.ucd.in_script("Case_Ignorable", c)
+}

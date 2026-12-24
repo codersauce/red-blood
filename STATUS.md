@@ -39,11 +39,11 @@ They also wait in `QUESTIONS.md`.
 | Tests on macOS | red 1,814, vimlet 19, tty 20, langpack 5, grammars 1, all passed, 1 skipped |
 | Linux arm64 | All packages passed except two tests on a busy Mac: one archive test ran past its 30 seconds and is split now, and in one a missing language server was reported as "Broken pipe". Port syntax looks into that one. `red/editor` doesn't run there yet, because it still has unported parts. |
 | Recordings of 3a and 3b | 283 of 283 |
-| Recordings of 3c | 727 of 751. The other 24 need later areas, except one, see below. |
-| Killing the editor while someone types | 200 of 200 runs brought everything back, 80 of them after a trap |
-| The other crash tests in `PLAN.md` | RECOVERY |
-| Session files next to Rust red's | SESSIONS |
-| Random editing keys next to Rust red | KEYS |
+| Recordings of 3c | 727 of 751. The other 24 need later areas, except one, see below. They're listed by name under "The 24 recordings that don't pass yet". |
+| Killing the editor while someone types | 200 of 200 runs brought everything back, 67 of them after a trap |
+| The other crash tests in `PLAN.md` | All passed: a record that crashes the replay, one of an unknown kind, one that doesn't fit the text, and old sessions that have to stay |
+| Session files next to Rust red's | 200 of 200 agree. Rust red runs without plugins there, because with them it scrolls one row further in two runs. |
+| Random editing keys next to Rust red | 600 runs with 88,604 keys: no difference in text, registers or undo. 24 runs stop at something else, listed below. |
 
 ### The changed recordings
 
@@ -91,11 +91,34 @@ In turns on the same Mac, Rust red measured before and after the port. Rust red 
 
 **One thing was slow and is fixed:** in very big files, the snapshot every five seconds stopped the editor for up to 437 ms.
 
+### The 24 recordings that don't pass yet
+
+23 wait for a later area:
+
+- **Syntax trees, phase 5 (16):** `comment_text_object_can_be_deleted`, `language_indentation_follows_variable_tab_stops_in_both_directions-4`, `rust_bracketed_paste_reindents_following_lines_without_range_formatting`, `rust_linewise_paste_reindents_multiline_clipboard_without_range_formatting`, `rust_paste_preserves_multiline_raw_string_contents`, `rust_paste_rebases_existing_clipboard_indentation`, `rust_paste_reindents_when_lsp_is_disabled`, `rust_syntax_indentation_enter_splits_empty_pair`, `rust_syntax_indentation_open_above_after_compound_closers`, `rust_syntax_indentation_open_above_closer`, `rust_syntax_indentation_open_lines_closer_and_undo`, `rust_whole_file_paste_dedents_code_without_changing_raw_string_contents`, `structural_comment_objects_synthesize_rust_inner_capture`, `structural_function_objects_support_change_and_case_operators`, `structural_operator_motions_accept_prefix_and_motion_counts` and `-2`. Port syntax's branch already passes 11 of them.
+- **Comments, phase 4 (4):** `enter_continues_documentation_comment_leaders`, `insert_mode_wraps_line_comments_and_undoes_the_session_atomically`, `open_line_commands_continue_comment_leaders` and `-2`
+- **Macros, phase 4 (1):** `counted_macro_playback_runs_the_register_repeatedly`
+- **Markdown tables, phase 8 (2):** two tests of `editor.markdown_tables` in `lib.jsonl`
+
+The 24th, `generated_indent_cleans_up_when_insert_mode_moves_to_another_line`, is the one under "The changed recordings" where the port should do what Neovim does. That's part of phase 4.
+
 ### Known view and cursor differences
 
 `tools/compare-keys --edit` still counts all of these. None of them changes the text, a register or the undo tree. They get fixed at the start of phase 4.
 
-KNOWN
+The seeds are those of `tools/compare-keys --edit`, with the shortest known keys.
+
+| What | Seeds | Keys | Rust red | Port | Cause |
+|---|---|---|---|---|---|
+| Cursor after `gv` | 70146, 70167, 70272, 70341, 70459, 70469, 70531, 70544 | `v U g v` on the last word of a line | also selects the line break | selects the word | On purpose, as in Neovim (`BUGS.md`) |
+| `skipcol` after `O` or Enter | 70216, 70253 | `o Escape 312a) Escape O`, window 30 by 9, `scrolloff` 99 | the first line starts in its middle | it starts at its beginning | On purpose (`BUGS.md`) |
+| `skipcol` after `0`, `^` or `$` | 70274, 70342, 70381, 70586 | `0` in a partly scrolled line | keeps the offset | goes back to the start | Known since 3b, see `PLAN.md` |
+| Sideways scrolling | 70482 | step 114, `v` | `vleft` 9 | 8 | Not known yet. It follows a `gv`, so probably the same as above. |
+| First line | 70195 | `Ctrl-w s`, then `12u` | `vtop` 3 | 2 | Not known yet |
+
+The other eight aren't differences of this kind. In 70035, 70206, 70244 and 70545, Rust red ends with an error at dot after joining (`BUGS.md`, top) and the port goes on. In 70039, 70083, 70327 and 70572, a text object needs a syntax tree, which comes in phase 5.
+
+Four more that were on this list are fixed: 70023, 70517, and those after `Ctrl-d` followed by a change of mode (`f85c438`).
 
 ### Reviews
 

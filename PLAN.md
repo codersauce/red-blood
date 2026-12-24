@@ -774,6 +774,7 @@ From steps 3c and 3d:
 - After changing a selected word with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the character behind it. At the end of a line that's the line break, and `d` then joins two lines (`BUGS.md`).
 - After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
 - A few view and cursor differences after random editing keys are listed in `STATUS.md`. They get fixed at the start of phase 4.
+- Completion needs `pkg/skim` to ignore case even if the query has capitals. `pkg/skim` can't do that yet, so phase 6 adds it.
 
 From phase 5:
 

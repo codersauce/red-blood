@@ -1,0 +1,338 @@
+// Ctrl-N occurrences and selection order from src/editing/multi_selection.rs.
+// Two grapheme cursors carry the state of Rust's boundary closures.
+namespace red.editing
+
+/// Half-open range in document-wide Unicode scalar coordinates.
+@derive(Copy, Eq, Show)
+pub struct CharRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Search settings for a cursor or literal seed.
+@derive(Copy)
+pub struct SelectionOptions {
+    pub ignorecase: bool = false
+    pub smartcase: bool = false
+}
+
+/// Ordered occurrences and selected ranges for one Ctrl-N session.
+pub struct SelectionSet {
+    priv candidates: Vec<CharRange>
+    // Sorted candidate indices preserve identity even when two cursors coincide.
+    priv selected: Vec<u64>
+    priv active_candidate: u64
+    priv direction: TraversalDirection
+}
+
+/// Borrow the selection order while iterating over the selected ranges.
+@derive(Copy)
+pub struct SelectionRanges {
+    priv set: view SelectionSet
+    priv index: u64 = 0
+}
+
+@derive(Copy)
+priv enum TraversalDirection {
+    Forward
+    Backward
+}
+
+@derive(Copy, Default)
+priv struct Boundary {
+    priv byte: u64
+    priv scalar: u64
+    priv previous_keyword: bool
+}
+
+pub fn CharRange.new(start: u64, end: u64) -> CharRange {
+    CharRange { start, end }
+}
+
+pub fn CharRange.text_range(
+    range: CharRange,
+    buffer: red.text.buffer.Buffer
+) -> red.text.undo.TextRange {
+    red.text.undo.TextRange.new(
+        buffer.char_idx_to_position(range.start),
+        buffer.char_idx_to_position(range.end)
+    )
+}
+
+pub fn CharRange.is_empty(range: CharRange) -> bool {
+    range.start == range.end
+}
+
+/// Creates a selection set from explicit ranges and activates `active`.
+pub fn SelectionSet.from_ranges(move ranges: Vec<CharRange>, active: u64) -> Option<SelectionSet> {
+    if ranges.is_empty() { return .None }
+    let index = std.num.min(active, ranges.len() - 1)
+    let start = ranges[index].start
+    // Stable sorting retains the relative position of equal starts.
+    let tie: u64 = 0
+    for range in ranges[..index] {
+        if range.start == start { tie += 1 }
+    }
+    ranges.sort_by { a, b => a.start.cmp(b.start) }
+    let first = ranges.view_of().partition_point { range => range.start < start }
+    let selected = [i for i in 0..ranges.len()]
+    .Some(SelectionSet {
+        candidates: move ranges, selected, active_candidate: first + tie, direction: .Forward
+    })
+}
+
+/// Selects the exact keyword run or single punctuation/whitespace grapheme under `cursor`.
+pub fn SelectionSet.from_cursor(
+    buffer: red.text.buffer.Buffer,
+    cursor: red.text.undo.TextPosition,
+    options: SelectionOptions
+) -> Option<SelectionSet> {
+    let range = SelectionSet.range_at_cursor(buffer, cursor)?
+    from_seed_range(buffer, range, options, true)
+}
+
+/// Creates a selection set from an explicit literal range.
+pub fn SelectionSet.from_literal_range(
+    buffer: red.text.buffer.Buffer,
+    range: CharRange,
+    options: SelectionOptions
+) -> Option<SelectionSet> {
+    from_seed_range(buffer, range, options, false)
+}
+
+/// Returns the keyword run or single punctuation/whitespace grapheme under `cursor`.
+pub fn SelectionSet.range_at_cursor(
+    buffer: red.text.buffer.Buffer,
+    cursor: red.text.undo.TextPosition
+) -> Option<CharRange> {
+    let index = buffer.position_to_char_idx(cursor)
+    let position = buffer.char_idx_to_position(index)
+    let text = buffer.line_text(position.line)?
+    let line = text.as_str()
+    let scalar = index - position.character
+    let byte: u64 = 0
+    while byte < line.len() {
+        let start = byte
+        byte = line.next_grapheme(byte)
+        if keyword_grapheme(line, start) {
+            while keyword_grapheme(line, byte) { byte = line.next_grapheme(byte) }
+        }
+        let run: view str = line[start..byte]
+        let end = scalar + run.char_count()
+        if index < end { return .Some(CharRange.new(scalar, end)) }
+        scalar = end
+    }
+    .None
+}
+
+/// Adds the next occurrence, wrapping at the end of the document.
+pub fn SelectionSet.select_next(mut set: SelectionSet) {
+    select_in_direction(mut set, .Forward)
+}
+
+/// Adds the previous occurrence, wrapping at the start of the document.
+pub fn SelectionSet.select_previous(mut set: SelectionSet) {
+    select_in_direction(mut set, .Backward)
+}
+
+/// Drops the active occurrence and selects the next one in the current direction.
+pub fn SelectionSet.skip_active(mut set: SelectionSet) {
+    let index = set.active_index()
+    let assert .Ok(_) = try set.selected.remove_copy(index)
+    let direction = set.direction
+    select_in_direction(mut set, direction)
+}
+
+/// Removes the active selection and activates its previous selected neighbor.
+/// False ends the session. The caller must discard the last selection with it.
+pub fn SelectionSet.remove_active(mut set: SelectionSet) -> bool {
+    let index = set.active_index()
+    if set.selected.len() == 1 { return false }
+    let assert .Ok(_) = try set.selected.remove_copy(index)
+    set.active_candidate = set.selected[index.saturating_sub(1)]
+    true
+}
+
+pub fn SelectionSet.ranges(set: view SelectionSet) -> SelectionRanges from { set } {
+    SelectionRanges { set }
+}
+
+impl std.Iter<CharRange> for SelectionRanges {
+    fn next(mut ranges: SelectionRanges) -> Option<CharRange> {
+        let id = ranges.set.selected.get_cloned(ranges.index)?
+        ranges.index += 1
+        .Some(ranges.set.candidates[id])
+    }
+}
+
+pub fn SelectionSet.selected_ranges(set: SelectionSet) -> Vec<CharRange> {
+    [range for range in set.ranges()]
+}
+
+pub fn SelectionSet.active_range(set: SelectionSet) -> CharRange {
+    set.candidates[set.active_candidate]
+}
+
+pub fn SelectionSet.active_index(set: SelectionSet) -> u64 {
+    // The active occurrence is always selected.
+    let assert .Ok(index) = try set.selected.binary_search(set.active_candidate)
+    index
+}
+
+pub fn SelectionSet.active_selection(set: SelectionSet) -> (u64, u64) {
+    (set.active_index() + 1, set.selected.len())
+}
+
+pub fn SelectionSet.replace_ranges(
+    mut set: SelectionSet,
+    move ranges: Vec<CharRange>,
+    active: u64
+) {
+    assert !ranges.is_empty()
+    set.selected.clear()
+    for i in 0..ranges.len() { set.selected.push(i) }
+    set.active_candidate = std.num.min(active, ranges.len() - 1)
+    set.candidates = move ranges
+}
+
+/// Adds a range in document order or activates an existing selection.
+pub fn SelectionSet.add_or_activate(mut set: SelectionSet, range: CharRange) {
+    for id in set.selected {
+        if set.candidates[id] == range {
+            set.active_candidate = id
+            return
+        }
+    }
+    let ranges = set.selected_ranges()
+    ranges.push(range)
+    let direction = set.direction
+    let assert .Some(updated) = SelectionSet.from_ranges(move ranges, set.selected.len())
+    set = move updated
+    set.direction = direction
+}
+
+pub fn SelectionSet.text_ranges(
+    set: SelectionSet,
+    buffer: red.text.buffer.Buffer
+) -> Vec<red.text.undo.TextRange> {
+    [range.text_range(buffer) for range in set.ranges()]
+}
+
+priv fn select_in_direction(mut set: SelectionSet, direction: TraversalDirection) {
+    set.direction = direction
+    let current = set.active_candidate
+    let count = set.candidates.len()
+    let next = match direction {
+        .Forward => (current + 1) % count,
+        .Backward => if current == 0 { count - 1 } else { current - 1 },
+    }
+    set.active_candidate = next
+    let index = set.selected.view_of().partition_point { id => id < next }
+    if index == set.selected.len() || set.selected[index] != next {
+        let assert .Ok(_) = try set.selected.insert_copy(index, next)
+    }
+}
+
+priv fn from_seed_range(
+    buffer: red.text.buffer.Buffer,
+    range: CharRange,
+    options: SelectionOptions,
+    whole_keyword: bool
+) -> Option<SelectionSet> {
+    let rope = buffer.contents_snapshot()
+    if range.start >= range.end || range.end > rope.len_chars() { return .None }
+    let contents = buffer.contents()
+    let needle: view str = contents[rope.char_to_byte(range.start)..rope.char_to_byte(range.end)]
+    let insensitive = options.ignorecase && !(options.smartcase && selection_has_uppercase(needle))
+    let pattern = selection_pattern(needle, insensitive)?
+    let keyword = whole_keyword && selection_is_keyword(needle)
+
+    let candidates = selection_candidates(contents, pattern, keyword)
+    // A literal seed wins over an earlier overlapping match, even inside a cluster.
+    if !candidates.contains(range) {
+        candidates.retain { other => other.end <= range.start || other.start >= range.end }
+        candidates.push(range)
+        candidates.sort_by { a, b => a.start.cmp(b.start) }
+    }
+    let active_candidate = candidates.find_index({ other => other == range })?
+    .Some(SelectionSet {
+        candidates, selected: [active_candidate], active_candidate, direction: .Forward
+    })
+}
+
+// Match the editor search's smartcase policy. Rust's Unicode 17 adds these
+// capitals to the regex package's Unicode 16 Uppercase property.
+priv fn selection_has_uppercase(needle: str) -> bool {
+    for c in needle.chars() {
+        if c < 128 {
+            if std.text.is_ascii_upper(c.to_u8()) { return true }
+        } else if c is 0xa7ce | 0xa7d2 | 0xa7d4 || (c >= 0x16ea0 && c <= 0x16eb8)
+            || regex.ucd.in_script("Uppercase", c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn selection_pattern(needle: str, insensitive: bool) -> Option<regex.Pike> {
+    let query = if insensitive { "(?i)" } else { "" }
+    for c in needle.chars() {
+        if c is '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' {
+            query.push("\\")
+        }
+        query.push_char(c)
+    }
+    let parsed = regex.parse_runtime(query) catch { regex.Refused { .. } => return .None }
+    (try regex.pike_from_parsed(parsed)).ok()
+}
+
+priv fn selection_is_keyword(needle: str) -> bool {
+    let byte: u64 = 0
+    while byte < needle.len() {
+        if !keyword_grapheme(needle, byte) { return false }
+        byte = needle.next_grapheme(byte)
+    }
+    true
+}
+
+priv fn keyword_grapheme(text: str, byte: u64) -> bool {
+    byte < text.len() && red.text.unicode_utils.is_keyword_char(text.decode_char(byte).c)
+}
+
+priv fn selection_candidates(text: str, pattern: regex.Pike, keyword: bool) -> Vec<CharRange> {
+    // Starts and ends advance independently. Unicode folds can change byte length.
+    let start = Boundary.default()
+    let end = Boundary.default()
+    let work = pattern.work()
+    let candidates: Vec<CharRange> = []
+    let offset: u64 = 0
+    while regex.find_first_bytes(pattern, mut work, text, offset) is .Some(found) {
+        start.advance(text, found.lo, keyword)
+        if start.byte != found.lo {
+            offset = start.byte
+            continue
+        }
+        offset = found.hi
+        if start.previous_keyword { continue }
+
+        end.advance(text, found.hi, keyword)
+        if end.byte != found.hi {
+            // A rejected partial grapheme may overlap a valid later match.
+            offset = text.next_grapheme(start.byte)
+            continue
+        }
+        if keyword && keyword_grapheme(text, end.byte) { continue }
+        candidates.push(CharRange.new(start.scalar, end.scalar))
+    }
+    candidates
+}
+
+priv fn Boundary.advance(mut boundary: Boundary, text: str, position: u64, keyword: bool) {
+    while boundary.byte < position {
+        let next = text.next_grapheme(boundary.byte)
+        let cluster: view str = text[boundary.byte..next]
+        boundary.scalar += cluster.char_count()
+        boundary.previous_keyword = keyword && keyword_grapheme(text, boundary.byte)
+        boundary.byte = next
+    }
+}
