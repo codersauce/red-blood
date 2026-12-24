@@ -1,0 +1,340 @@
+// Temporary-file and cache tests from src/ui/picker.rs.
+namespace red.ui
+
+priv fn preview_test_directory() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "picker-preview")?
+}
+
+test "complete_location_preview_rejects_an_incomplete_trailing_utf8_sequence" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("invalid-utf8.txt")?
+        let bytes = std.bytes.of_str("x".repeat(MAX_UNFOCUSED_PREVIEW_BYTES - 1))
+        bytes.push(0xc3)
+        std.sys.Fs.write(path, bytes)?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let invalid = try {
+            let _ = read_location_preview(path, true, .None, 0, 8, .None, cancel)?
+            false
+        } catch {
+            PreviewReadError.InvalidUtf8(_, _) => true,
+            _ => ?,
+        }
+        assert invalid
+    }
+}
+
+// Recorded with picker.rs:3584–3797 and the error formatter at line 2829.
+test "location previews show Rust diagnostics for directories, missing paths and invalid UTF-8" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let folder = dir.path()
+        let _ = preview_test_location(mut picker, folder, .None, 0, 8)
+        assert preview_test_entry(picker, 8).text ==
+            "Unable to preview $folder: location preview target is not a regular file: $folder"
+
+        let invalid = "a\0b"
+        let _ = preview_test_location(mut picker, invalid, .None, 0, 8)
+        assert preview_test_entry(picker, 8).text ==
+            "Unable to preview $invalid: file name contained an unexpected NUL byte"
+
+        let path = dir.join("missing")?
+        let _ = preview_test_location(mut picker, path, .None, 0, 8)
+        assert preview_test_entry(picker, 8).text ==
+            "Unable to preview $path: No such file or directory (os error 2)"
+
+        std.sys.Fs.write(path, b"A\xe2\x80A")?
+        let _ = preview_test_location(mut picker, path, .None, 0, 8)
+        assert preview_test_entry(picker, 8).text ==
+            "Unable to preview $path: invalid utf-8 sequence of 2 bytes from index 1"
+        std.sys.Fs.write(path, b"A\xc3")?
+        let _ = preview_test_location(mut picker, path, .None, 0, 8)
+        assert preview_test_entry(picker, 8).text ==
+            "Unable to preview $path: incomplete utf-8 byte sequence from index 1"
+    }
+}
+
+test "location_preview_rejects_fifos_without_blocking_and_keeps_regular_symlinks" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let fifo = std.path.join(root, "blocked.fifo")
+        let fifo_link = dir.join("blocked-link.fifo")?
+        let regular = std.path.join(root, "regular.txt")
+        let regular_link = dir.join("regular-link.txt")?
+        let cmd = std.sys.command("mkfifo")
+        cmd.args = ["-m", "600", fifo.clone()]
+        cmd.timeout_ns = 5_000_000_000
+        assert std.sys.run_bytes(cmd, 4096)?.status == .Code(0)
+        std.sys.Fs.symlink(fifo, fifo_link)?
+        std.sys.write_text(regular, "regular preview\n")?
+        std.sys.Fs.symlink(regular, regular_link)?
+
+        let picker = preview_test_picker()
+        for path in [move fifo, move fifo_link] {
+            let _ = preview_test_location(mut picker, path, .Some(0), 0, 8)
+            assert preview_test_entry(picker, 8).text ==
+                "Unable to preview $path: location preview target is not a regular file: $path"
+        }
+        let _ = preview_test_location(mut picker, regular_link, .Some(0), 0, 8)
+        assert preview_test_entry(picker, 8).text == "regular preview\n"
+    }
+}
+
+test "location_preview_reuses_cache_and_invalidates_changed_files" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let path = dir.join("cache.txt")?
+        std.sys.write_text(path, "first preview")?
+        let _ = preview_test_location(mut picker, path, .None, 0, 8)
+        assert preview_test_location(mut picker, path, .None, 0, 8)
+
+        std.sys.write_text(path, "updated preview text")?
+        assert !preview_test_location(mut picker, path, .None, 0, 8)
+        assert preview_test_entry(picker, 8).text == "updated preview text"
+    }
+}
+
+test "location_preview_keeps_recent_files_and_evicts_the_oldest" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let paths: Vec<str> = []
+        for index in 0..=LOCATION_PREVIEW_CACHE_CAPACITY {
+            let path = dir.join("preview-$index.txt")?
+            std.sys.write_text(path, "preview $index\nsecond line")?
+            paths.push(move path)
+        }
+        let _ = preview_test_location(mut picker, paths[0], .None, 0, 8)
+        let expected: Vec<u64> = [0, "preview 0\n".len()]
+        assert preview_test_entry(picker, 8).line_starts == expected
+        for i in 1..LOCATION_PREVIEW_CACHE_CAPACITY {
+            let _ = preview_test_location(mut picker, paths[i], .None, 0, 8)
+        }
+        assert preview_test_location(mut picker, paths[0], .None, 0, 8)
+        for i in 1..paths.len() {
+            let _ = preview_test_location(mut picker, paths[i], .None, 0, 8)
+        }
+        assert !preview_test_location(mut picker, paths[0], .None, 0, 8)
+    }
+}
+
+priv fn preview_line_number(line: u64, width: u64) -> str {
+    let number = "$line"
+    let zeros: view str = "00000"
+    let prefix: view str = zeros[..width.saturating_sub(number.len())]
+    "$prefix$number"
+}
+
+test "moderately_large_location_previews_only_read_visible_rows" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let path = dir.join("visible.rs")?
+        let contents = ""
+        let value = "x".repeat(32)
+        for i in 0..1024 {
+            let label = preview_line_number(i, 4)
+            contents.push("let value_$label = \"$value\";\n")
+        }
+        assert contents.len() > MAX_COMPLETE_LOCATION_PREVIEW_BYTES
+        assert contents.len() < MAX_UNFOCUSED_PREVIEW_BYTES
+        std.sys.write_text(path, contents)?
+        let _ = preview_test_location(mut picker, path, .None, 0, 8)
+        let preview = preview_test_entry(picker, 8)
+        assert !preview.complete
+        assert preview.text.lines().len() == 8
+        assert preview.text.starts_with("let value_0000")
+    }
+}
+
+test "focused_location_preview_keeps_large_utf8_files_bounded" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let path = dir.join("prefix.txt")?
+        let contents = "top line\n"
+        let padding = MAX_UNFOCUSED_PREVIEW_BYTES - contents.len() - 1
+        contents.push("x".repeat(padding))
+        contents.push("é\nfocused tail\n")
+        std.sys.write_text(path, contents)?
+
+        let _ = preview_test_location(mut picker, path, .None, 0, 8)
+        let prefix = preview_test_entry(picker, 8)
+        assert !prefix.complete
+        assert prefix.text.len() < MAX_UNFOCUSED_PREVIEW_BYTES
+        assert prefix.text.starts_with("top line\n")
+
+        let _ = preview_test_location(mut picker, path, .Some(2), 0, 8)
+        let focused = preview_test_entry(picker, 8)
+        assert !focused.complete
+        assert focused.text.len() <= MAX_UNFOCUSED_PREVIEW_BYTES
+        assert std.bytes.is_valid_utf8(focused.text)
+        assert focused.text.contains("focused tail")
+    }
+}
+
+test "scrolling_an_unfocused_location_preview_keeps_large_files_bounded" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let path = dir.join("scroll.txt")?
+        let contents = "x".repeat(MAX_UNFOCUSED_PREVIEW_BYTES)
+        contents.push("\nscrolled tail\n")
+        std.sys.write_text(path, contents)?
+
+        let _ = preview_test_location(mut picker, path, .None, 0, 8)
+        assert !preview_test_entry(picker, 8).complete
+        let _ = preview_test_location(mut picker, path, .None, 1, 8)
+        let scrolled = preview_test_entry(picker, 8)
+        assert !scrolled.complete
+        assert scrolled.text.len() <= MAX_UNFOCUSED_PREVIEW_BYTES
+        assert scrolled.text.contains("scrolled tail")
+        assert scrolled.first_line == 0
+    }
+}
+
+test "focused_location_preview_preserves_absolute_lines_scroll_and_cache_window" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let path = dir.join("window.txt")?
+        let contents = "é".repeat(MAX_UNFOCUSED_PREVIEW_BYTES / 2)
+        contents.push("\n")
+        for line in 1..=64 { contents.push("line $line\n") }
+        std.sys.write_text(path, contents)?
+
+        let _ = preview_test_location(mut picker, path, .Some(40), 0, 8)
+        let focused = preview_test_entry(picker, 8)
+        assert focused.first_line == 36
+        assert focused.text.lines()[0] == "line 36"
+        assert focused.text.lines().contains("line 40")
+        assert preview_test_location(mut picker, path, .Some(40), 0, 8)
+
+        assert !preview_test_location(mut picker, path, .Some(40), 8, 8)
+        let scrolled = preview_test_entry(picker, 8)
+        assert scrolled.first_line == 44
+        assert scrolled.text.lines()[0] == "line 44"
+
+        let _ = preview_test_location(mut picker, path, .Some(64), -8, 8)
+        let near_end = preview_test_entry(picker, 8)
+        assert near_end.first_line == 49
+        assert near_end.text.lines()[0] == "line 49"
+        assert near_end.text.len() <= MAX_UNFOCUSED_PREVIEW_BYTES
+
+        let _ = preview_test_location(mut picker, path, .Some(0), 0, 8)
+        let prefix = preview_test_entry(picker, 8)
+        assert std.bytes.is_valid_utf8(prefix.text)
+        assert prefix.text.len() <= MAX_UNFOCUSED_PREVIEW_BYTES
+    }
+}
+
+// Rust's two scan fixtures use 1 KiB lines and at most 10 MiB total.
+priv fn preview_scan_fixture(count: u64, digits: u64) -> str {
+    assert count <= 10 * 1024 && digits <= 5
+    let contents = std.text.with_capacity(count * 1024)
+    for i in 0..count {
+        let number = preview_line_number(i, digits)
+        let label = "line $number "
+        contents.push(label)
+        contents.push("x".repeat(1024 - label.len() - 1))
+        contents.push("\n")
+    }
+    move contents
+}
+
+test "scrolling_a_large_location_preview_reuses_bounded_source_offsets" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let path = dir.join("offset-cache.txt")?
+        let focus: u64 = 7 * 1024
+        std.sys.write_text(path, preview_scan_fixture(10 * 1024, 5))?
+        let windows: [(i64, u64); 3] = [(0, focus - 4), (1024, focus + 1020), (2048, focus + 2044)]
+        for window in windows {
+            let _ = preview_test_location(mut picker, path, .Some(focus), window.0, 8)
+            let preview = preview_test_entry(picker, 8)
+            assert preview.first_line == window.1
+            assert preview.source_offset == preview.first_line * 1024
+        }
+        let later = preview_test_entry(picker, 8)
+        assert later.text.starts_with("line 09212 ")
+        assert !later.text.contains("location preview scan exceeds")
+        assert preview_test_location(mut picker, path, .Some(focus), 0, 8)
+    }
+}
+
+test "location_preview_bounds_huge_lines_and_extreme_line_indexes" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let path = dir.join("huge-line.txt")?
+        std.sys.write_text(path, "x".repeat(MAX_LOCATION_PREVIEW_SCAN_BYTES + 1))?
+        let focuses: [u64; 2] = [0, std.u64.MAX]
+        for focus in focuses {
+            let _ = preview_test_location(mut picker, path, .Some(focus), 0, 8)
+            let preview = preview_test_entry(picker, 8)
+            assert preview.text.contains("location preview scan exceeds")
+            assert preview.text.contains("8388608 bytes")
+        }
+    }
+}
+
+test "location_preview_retries_a_bounded_near_eof_window_with_a_fresh_scan_budget" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let picker = preview_test_picker()
+        let path = dir.join("near-eof.txt")?
+        let count: u64 = 5 * 1024
+        let contents = preview_scan_fixture(count, 4)
+        assert contents.len() == 5 * 1024 * 1024
+        std.sys.write_text(path, contents)?
+
+        let _ = preview_test_location(mut picker, path, .Some(count - 1), 0, 8)
+        let preview = preview_test_entry(picker, 8)
+        assert preview.first_line == count - 8
+        assert preview.text.starts_with("line 5112 ")
+        assert preview.text.lines().any({ line => line.starts_with("line 5119 ") })
+        assert !preview.text.contains("location preview scan exceeds")
+        assert preview.text.len() <= MAX_UNFOCUSED_PREVIEW_BYTES
+    }
+}
+
+// The final contents come from location_preview_reuses_cache_and_invalidates_changed_files.
+// Improvement 12 allows a slow worker to deliver an earlier window last.
+test "a superseded read cannot replace the newer preview after a resize" {
+    provide { std.sys.Host } {
+        let dir = preview_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("resize.txt")?
+        let picker = preview_test_picker()
+        picker.preview = .Some(.Location { path: path.clone(), line: .None, column: .None, matches: [] })
+        let rect = ScreenRect { x: 0, y: 0, width: 60, height: 8 }
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+
+        std.sys.write_text(path, "first preview")?
+        let first = prepare_preview_pane(mut picker, rect).get()?
+        let pending = first.read(cancel)
+        std.sys.write_text(path, "updated preview text")?
+        let next = prepare_preview_pane(mut picker, ScreenRect { width: 40, ..rect }).get()?
+        let _ = picker.apply_preview(next.read(cancel))
+        let _ = picker.apply_preview(move pending)
+        assert preview_test_entry(picker, 8).text == "updated preview text"
+    }
+}
