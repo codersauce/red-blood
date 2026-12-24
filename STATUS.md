@@ -12,6 +12,13 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **A few lines each** in `state/{later,editor,screen,settings}.blood`, `rendering/`, `actions/{dispatch,scrolling,motions}.blood`, `input/keymap_hints.blood`, `prompt/ex_commands.blood`, `service_background.blood`, `run_loop.blood`, `terminal_state.blood` and `mouse/`
 - `tools/recorder/`: `record-markdown` and `graphics.rs` (new), and their lines in `red.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/` (new)
 
+**Phase 9, "Detach", since 10:25 on 2026-12-24.** Ada declares the types and signatures first, and nothing gets connected yet.
+
+- `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/` (new), `red/editor/detached/` (new)
+- Later a few lines in `red/cli.blood`, `red/program.blood`, `red/startup.blood`, `red/editor/run_loop.blood` and `red/session/old_sessions.blood`
+
+The plugin session writes its own test editor for `red plugin test` and `try` in `red/editor/plugins/fixture.blood`. It doesn't wait for this.
+
 Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
 
 ## Decided overnight
