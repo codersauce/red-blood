@@ -1,0 +1,196 @@
+// Ordinary quit and saved views from src/editor/workspace_session.rs. Exercise
+// the in-memory handoff independently of the workspace lock and recovery store.
+namespace red.editor
+
+// src/plugin/runtime.rs, session_restore_loads_matching_snapshot_and_saves_only_clean_buffers.
+priv const LEGACY_WORKSPACE: str = """
+    {
+        "version": 2, "cwd": "/tmp/project", "saved_at": 1,
+        "buffers": [
+            {"index":0, "path":"src/main.rs", "dirty":false, "cursor":{"x":0,"y":0}, "viewport_top":0},
+            {"index":1, "path":"scratch.rs", "dirty":true, "cursor":{"x":0,"y":0}, "viewport_top":0}
+        ],
+        "current_buffer_index": 0,
+        "window_layout": {
+            "active_window_id":0,
+            "root":{"kind":"window","buffer_index":0,"vtop":0,"vleft":0,"cx":0,"cy":0,"vx":0}
+        },
+        "panels": {
+            "panels":[{"id":"agent-conversation","kind":"text","visible":true,"z_index":0,"side":"right"}],
+            "focused":"agent-conversation"
+        }
+    }
+    """
+
+test "session quit preserves the scratchpad split and its undo history" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let first = red.text.buffer.Buffer.new(services.buffer_ids, .None, "first scratch\n")
+        let source = workspace_test_editor(services, [move first])?
+        source.documents.workspace_session = true
+        let _ = source.execute(.Windows(.SplitVerticalNewBuffer), services)?
+        let _ = source.execute(.App(.EnterMode(.Insert)), services)?
+        let _ = source.execute(.Edits(.InsertCharAtCursorPos(std.text.Char('a'))), services)?
+        let _ = source.execute(.App(.EnterMode(.Normal)), services)?
+        assert current_buffer(source.documents).is_dirty()
+        assert workspace_modified_buffers(source.documents).is_empty()
+
+        let folder = std.path.OsPath.from_str("/work")
+        let saved = workspace_snapshot(source, folder, services.now).get()?
+        let ids: Map<u64, red.text.buffer.BufferId> = []
+        for buffer in saved.buffers {
+            ids.insert(buffer.index, source.documents.buffers[buffer.index].id())
+        }
+        let windows = red.editing.window.WindowManager.from_snapshot(
+            services.window_ids, saved.window_layout, (100, 30), ids
+        ).get()?
+        assert windows.window_count() == 2
+        assert saved.buffers[0].contents == "first scratch\n"
+        let active = workspace_test_buffer(services, saved.buffers[saved.current_buffer_index])
+        assert active.contents() == "a\n"
+        let _ = active.undo().get()?
+        assert active.is_blank()
+    }
+}
+
+test "session secondary editor contributes a nonblank scratchpad" {
+    // secondary_editor_can_add_scratchpads_without_replacing_saved_view
+    provide { InputTestHost } {
+        let services = input_services()
+        let scratch = red.text.buffer.Buffer.new(services.buffer_ids, .None, "secondary scratch\n")
+        let secondary = workspace_test_editor(services, [move scratch])?
+        secondary.documents.workspace_session = true
+        assert has_workspace_scratchpad(secondary)
+        let folder = std.path.OsPath.from_str("/work")
+        let saved = workspace_snapshot(secondary, folder, services.now).get()?
+        assert saved.buffers[0].contents == "secondary scratch\n"
+    }
+}
+
+test "session quit is blocked by a dirty named file alongside a scratchpad" {
+    // forced_quit_reopens_disk_text_and_keeps_scratchpad
+    provide { InputTestHost } {
+        let services = input_services()
+        let named = red.text.buffer.Buffer.new(services.buffer_ids, .Some("named.txt"), "on disk\n")
+        named.insert_str(0, 0, "X")
+        let scratch = red.text.buffer.Buffer.new(services.buffer_ids, .None, "keep me\n")
+        let source = workspace_test_editor(services, [move named, move scratch])?
+        source.documents.workspace_session = true
+        assert !workspace_modified_buffers(source.documents).is_empty()
+        let folder = std.path.OsPath.from_str("/work")
+        let saved = workspace_snapshot(source, folder, services.now).get()?
+        assert saved.buffers[1].contents == "keep me\n"
+    }
+}
+
+test "session quit is blocked by a dirty unnamed document without a workspace" {
+    // src/editor.rs, command_feedback_renders_after_prompt_closes
+    provide { InputTestHost } {
+        let services = input_services()
+        let scratch = red.text.buffer.Buffer.new(services.buffer_ids, .None, "")
+        scratch.insert_str(0, 0, "X")
+        let documents = with_buffers([move scratch])
+        assert workspace_modified_buffers(documents) == ["[No Name]"]
+    }
+}
+
+test "session unnamed buffer matches the Rust workspace generation" {
+    provide { SaveTestHost } {
+        let recordings = std.sys.Fs.read_text("red/session/fixtures/snapshots.jsonl")?
+        let rows = recordings.lines()
+        let index = rows.find_index { line => line.contains("\"unnamed_buffer\"") }.get()?
+        let record = std.json.Cursor.new(rows[index])
+        let crash = red.session.decode_snapshot(record.field("crash")?.field("latest")?.as_str()?)?
+        let expected = red.session.decode_snapshot(record.field("workspace")?.field("latest")?.as_str()?)?
+        let services = save_test_services()
+        let buffer = workspace_test_buffer(services, crash.buffers[0])
+        let ids: Map<u64, red.text.buffer.BufferId> = []
+        ids.insert(crash.buffers[0].index, buffer.id())
+        let editor = workspace_test_editor(services, [move buffer])?
+        editor.screen.window_manager = red.editing.window.WindowManager.from_snapshot(
+            services.window_ids, crash.window_layout, (100, 30), ids
+        ).get()?
+        let folder = std.path.OsPath.from_str(crash.cwd)
+        let saved = workspace_snapshot(editor, folder, services.now).get()?
+        assert saved.cwd == expected.cwd
+        assert saved.current_buffer_index == expected.current_buffer_index
+        assert saved.window_layout == expected.window_layout
+        assert std.json.encode(saved.buffers) == std.json.encode(expected.buffers)
+        assert saved.special_marks == expected.special_marks
+        assert saved.window_jumps == expected.window_jumps
+        assert saved.journal.is_some() == expected.journal.is_some()
+    }
+}
+
+test "session legacy plugin view keeps clean files and panels" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let config = std.path.OsPath.from_str("/red")
+        let folder = std.path.OsPath.from_str("/tmp/project")
+        std.sys.Fs.make_dir_all("/red")?
+        let preferences = "{\"plugin_storage\":{\"session_restore:latest:/tmp/project\":$LEGACY_WORKSPACE}}"
+        std.sys.write_text("/red/preferences.json", preferences)?
+        let saved = legacy_workspace_snapshot(config, folder, services.now).get()?
+        assert saved.buffers.len() == 1
+        assert saved.buffers[0].path == .Some("src/main.rs")
+        let original = std.json.Cursor.new(LEGACY_WORKSPACE)
+        assert saved.current_buffer_index == original.field("current_buffer_index")?.as_u64()?
+        let layout = original.field("window_layout")?.decode<red.editing.window.WindowManagerSnapshot>()?
+        assert saved.window_layout == layout
+        assert saved.panels == .Some(original.field("panels")?.decode<std.json.Value>()?)
+    }
+}
+
+test "session legacy storage reads unscoped latest until a workspace value exists" {
+    // src/editor.rs, session_restore_storage_reads_legacy_value_until_workspace_value_exists
+    provide { std.sys.MemFs } {
+        let config = std.path.OsPath.from_str("/red")
+        let folder = std.path.OsPath.from_str("/workspace")
+        std.sys.Fs.make_dir_all("/red")?
+        let unscoped = r#""session_restore:latest":{"cwd":"/legacy"}"#
+        let scoped = r#""session_restore:latest:/workspace":{"cwd":"/workspace"}"#
+        std.sys.write_text("/red/preferences.json", "{\"plugin_storage\":{$unscoped}}")?
+        let legacy = std.json.Value.parse(legacy_workspace_value(config, folder).get()?)?
+        assert legacy == std.json.Value.parse(r#"{"cwd":"/legacy"}"#)?
+        std.sys.write_text("/red/preferences.json", "{\"plugin_storage\":{$unscoped,$scoped}}")?
+        let saved = std.json.Value.parse(legacy_workspace_value(config, folder).get()?)?
+        assert saved == std.json.Value.parse(r#"{"cwd":"/workspace"}"#)?
+    }
+}
+
+test "session legacy plugin file is imported only when preferences lack the key" {
+    // src/preferences.rs, load_imports_legacy_session_and_project_search_storage
+    // and load_keeps_existing_plugin_storage_over_legacy_values.
+    provide { std.sys.MemFs } {
+        let config = std.path.OsPath.from_str("/red")
+        let folder = std.path.OsPath.from_str("/repo")
+        std.sys.Fs.make_dir_all("/red/state/plugins")?
+        std.sys.write_text("/red/state/plugins/session_restore.json", r#"{"latest":{"version":1,"cwd":"/repo"}}"#)?
+        let imported = std.json.Value.parse(legacy_workspace_value(config, folder).get()?)?
+        assert imported.get("cwd")? == .Str("/repo")
+        std.sys.write_text("/red/state/plugins/session_restore.json", r#"{"latest":{"cwd":"/legacy"}}"#)?
+        let prefs = r#"{"plugin_storage":{"session_restore:latest":{"cwd":"/current"}}}"#
+        std.sys.write_text("/red/preferences.json", prefs)?
+        let current = std.json.Value.parse(legacy_workspace_value(config, folder).get()?)?
+        assert current.get("cwd")? == .Str("/current")
+    }
+}
+
+priv fn workspace_test_editor(
+    services: Services,
+    move buffers: Vec<red.text.buffer.Buffer>
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    Editor.test_with_size(
+        services, 100, 30, move red.config.Config.default(), move red.theme.Theme.default(), move buffers
+    )?
+}
+
+priv fn workspace_test_buffer(
+    services: Services,
+    saved: red.session.SessionBufferSnapshot
+) -> red.text.buffer.Buffer needs { std.sys.Fs } {
+    red.text.buffer.Buffer.from_session_snapshot(
+        services.buffer_ids, saved.path.clone(), saved.contents.clone(), saved.saved_contents.clone(),
+        saved.dirty, saved.revision, saved.undo_history.clone()
+    )
+}

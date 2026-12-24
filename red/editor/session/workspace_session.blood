@@ -2,6 +2,38 @@
 // workspace.blood is reserved for manifests. The host owns workspace.lock.
 namespace red.editor
 
+// The plugin used both snake_case and camelCase names. Decode the complete
+// summary before filtering dirty files, as EditorStateSnapshot does in src/plugin/host.rs.
+@derive(std.Json)
+priv struct LegacyWorkspace {
+    priv version: u32
+    priv cwd: str
+    @std.Json(alias: "savedAt")
+    priv saved_at: u64
+    priv buffers: Vec<LegacyBuffer>
+    @std.Json(alias: "currentBufferIndex")
+    priv current_buffer_index: u64
+    @std.Json(alias: "windowLayout")
+    priv window_layout: red.editing.window.WindowManagerSnapshot
+    priv panels: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct LegacyBuffer {
+    priv index: u64
+    priv path: str
+    priv dirty: bool
+    priv cursor: LegacyCursor
+    @std.Json(alias: "viewportTop")
+    priv viewport_top: u64
+}
+
+@derive(Copy, std.Json)
+priv struct LegacyCursor {
+    priv x: u64
+    priv y: u64
+}
+
 /// Enable normal quit persistence and apply a workspace's saved view to
 /// its reconstructed buffers. Crash recovery is configured separately.
 /// Install the handle even without ownership. For a nonempty saved view
@@ -13,8 +45,36 @@ pub fn Editor.set_workspace_session(
     move workspace: red.session.WorkspaceSession,
     snapshot: Option<view red.session.SessionSnapshot>
 ) needs { red.filetype.Callback } {
-    todo.port<()>("src/editor/workspace_session.rs:15 set_workspace_session")
-    Editor.set_workspace_session(mut editor, services, move workspace, snapshot)
+    let host = workspace_host(services)
+    // A linear slot must be consumed even when empty. The host is new, so
+    // exactly one transfer is possible and its previous value must be None.
+    loop (pending: Option<red.session.WorkspaceSession> = .Some(move workspace)) {
+        let .Some(handle) = move pending else { break }
+        let incoming = Option.Some(move handle)
+        host.files.with { files => install_workspace(mut files, mut incoming) }
+        continue(move incoming)
+    }
+    editor.documents.workspace_session = true
+
+    let .Some(saved) = snapshot else { return }
+    if saved.buffers.is_empty() { return }
+    let _ = restore_session_layout(mut editor.documents, mut editor.screen, services.window_ids, saved)
+    let assert .Some(manager) = editor.sessions.take()
+    restore_session_extensions(mut manager, saved)
+    editor.sessions = .Some(move manager)
+    finish_restored_view(mut editor)
+}
+
+priv fn install_workspace(
+    mut files: SessionFiles,
+    mut incoming: Option<red.session.WorkspaceSession>
+) requires files.workspace.is_none() {
+    std.mem.swap(mut files.workspace, mut incoming)
+}
+
+priv fn workspace_host(services: Services) -> view SessionHost from { services } {
+    let assert .Some(host) = services.session
+    host
 }
 
 /// A dirty ordinary scratchpad can quit only with a workspace handle.
@@ -22,9 +82,9 @@ priv fn is_workspace_scratchpad(documents: Documents, buffer: red.text.buffer.Bu
     documents.workspace_session && buffer.is_unnamed() && is_workspace_document(documents, buffer)
 }
 
-/// Exclude plugin scratch surfaces and the tutorial practice buffer.
+// The practice ID belongs to Saves and is checked where the editor is available.
 priv fn is_workspace_document(documents: Documents, buffer: red.text.buffer.Buffer) -> bool {
-    todo.port("src/editor/workspace_session.rs:33 is_workspace_document")
+    !is_scratch_document(documents, buffer.id())
 }
 
 /// Both app_quit and deferred quit must use the same scratchpad exemption.
@@ -43,9 +103,53 @@ priv fn persist_workspace_on_quit(
     mut editor: Editor,
     services: Services
 ) -> bool needs { SessionStorage } {
-    if red.config.disabled(.Sessions) || services.session.is_none() { return true }
-    todo.port<()>("src/editor/workspace_session.rs:41 persist_workspace_on_quit")
-    persist_workspace_on_quit(mut editor, services)
+    if red.config.disabled(.Sessions) { return true }
+    let .Some(host) = services.session else { return true }
+    if editor.documents.journal.is_some() {
+        if (try sync_session_journal(mut editor, services)) is .Err(error) {
+            set_routine_error(mut editor.notifications, .Some(error.message), services.now.monotonic)
+            return false
+        }
+    }
+
+    let result = try save_installed_workspace(host, editor, services.now)
+    if result is .Err(error) {
+        let message = "Could not save workspace session: ${session_error(error).message}"
+        set_routine_error(mut editor.notifications, .Some(move message), services.now.monotonic)
+        return false
+    }
+    true
+}
+
+// Keep the editor borrow read-only while the host lends its linear files.
+priv fn save_installed_workspace(
+    host: SessionHost,
+    editor: Editor,
+    now: red.config.NotificationTime
+) needs { SessionStorage } fails { red.session.Error } {
+    let result = host.files.with { files => try save_workspace(editor, files.workspace, now) }
+    (move result)?
+}
+
+priv fn save_workspace(
+    editor: Editor,
+    installed: Option<red.session.WorkspaceSession>,
+    now: red.config.NotificationTime
+) needs { SessionStorage } fails { red.session.Error } {
+    let .Some(session) = installed else { return }
+    if !session.owns_workspace() && !has_workspace_scratchpad(editor) { return }
+    let workspace = session.workspace()
+    let .Some(snapshot) = workspace_snapshot(editor, workspace, now) else { return }
+    let assert .Some(manager) = editor.sessions
+    session.save(move snapshot) { legacy_workspace_snapshot(manager.config_dir, workspace, now) }?
+}
+
+priv fn has_workspace_scratchpad(editor: Editor) -> bool {
+    editor.documents.buffers.any { buffer =>
+        editor.saves.practice_buffer_id != .Some(buffer.id())
+            && is_workspace_scratchpad(editor.documents, buffer)
+            && (buffer.is_dirty() || !buffer.is_blank())
+    }
 }
 
 /// Keep original indices, layout and opaque fields. Skip an empty view.
@@ -57,7 +161,88 @@ priv fn workspace_snapshot(
     workspace: std.path.OsPath,
     now: red.config.NotificationTime
 ) -> Option<red.session.SessionSnapshot> {
-    todo.port("src/editor/workspace_session.rs:56 workspace_snapshot")
+    let indices: Map<red.text.buffer.BufferId, u64> = []
+    let positions = workspace_positions(editor.screen)
+    let buffers: Vec<red.session.SessionBufferSnapshot> = []
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        // The layout retains the original indices, including excluded leaves.
+        indices.insert(buffer.id(), index)
+        if editor.saves.practice_buffer_id == .Some(buffer.id()) { continue }
+        if !is_workspace_document(editor.documents, buffer) { continue }
+        buffers.push(workspace_buffer(buffer, index, session_buffer_position(buffer, positions)))
+    }
+    if buffers.is_empty() { return .None }
+    let assert .Some(layout) = editor.screen.window_manager.snapshot(indices)
+    let snapshot = red.session.SessionSnapshot.editor_view(
+        workspace.to_str_lossy(), workspace_time(now), move buffers,
+        active_index(editor.documents), move layout, .None
+    )
+    if editor.sessions is .Some(manager) {
+        copy_workspace_extensions(mut snapshot, manager.extensions)
+    }
+    .Some(move snapshot)
+}
+
+// Last pane in tree order wins, except the active view always has priority.
+priv fn workspace_positions(screen: Screen) -> Map<red.text.buffer.BufferId, (u64, u64, u64)> {
+    let positions: Map<red.text.buffer.BufferId, (u64, u64, u64)> = []
+    for pane in screen.window_manager.windows() {
+        positions.insert(pane.buffer_id, pane.position_in_buffer())
+    }
+    if screen.window_manager.active_window() is .Some(active) {
+        positions.insert(active.buffer_id, active.position_in_buffer())
+    }
+    move positions
+}
+
+priv fn workspace_time(now: red.config.NotificationTime) -> u64 {
+    std.num.max(now.wall.ns, 0).to_u64() / 1_000_000
+}
+
+priv fn workspace_buffer(
+    buffer: red.text.buffer.Buffer,
+    index: u64,
+    position: (u64, u64, u64)
+) -> red.session.SessionBufferSnapshot {
+    let (cursor_x, cursor_y, viewport_top) = position
+    let dirty = buffer.is_dirty()
+    let discard_edits = buffer.file.is_some() && dirty
+    let undo_history = if discard_edits {
+        red.text.undo.UndoHistory.default()
+    } else {
+        let history = buffer.undo_history().to_owned()
+        let cursor = red.text.undo.CursorSnapshot.new(cursor_x, cursor_y, viewport_top)
+        let _ = history.commit_transaction(cursor)
+        move history
+    }
+    let contents = if buffer.is_unnamed() || (!discard_edits && undo_history.node_count() > 1) {
+        buffer.contents()
+    } else { "" }
+    let saved_contents: Option<str> =
+        if buffer.is_unnamed() && buffer.saved_contents_snapshot() is .Some(text) {
+            .Some(text.to_owned())
+        } else { .None }
+    let directory: Option<str> =
+        if buffer.directory is .Some(directory) { .Some(directory.path.clone()) } else { .None }
+    red.session.SessionBufferSnapshot {
+        index, path: buffer.file.clone(), directory, contents, saved_contents, dirty,
+        revision: buffer.revision(), cursor_x, cursor_y, viewport_top, undo_history
+    }
+}
+
+priv fn copy_workspace_extensions(
+    mut snapshot: red.session.SessionSnapshot,
+    extensions: SessionExtensions
+) {
+    snapshot.panels = extensions.panels.clone()
+    snapshot.agent_transcript = extensions.agent_transcript.clone()
+    snapshot.agent_conversation = extensions.agent_conversation.clone()
+    snapshot.legacy_agent_workspace = extensions.legacy_agent_workspace.clone()
+    snapshot.agent_session_resumable = extensions.agent_session_resumable
+    snapshot.inline_history = extensions.inline_history.clone()
+    snapshot.plugin_extensions = extensions.plugin_extensions.clone()
+    snapshot.legacy_extensions = extensions.legacy_extensions.clone()
 }
 
 /// Read session_restore/latest scoped to the workspace, falling back to
@@ -69,6 +254,48 @@ priv fn legacy_workspace_snapshot(
     workspace: std.path.OsPath,
     now: red.config.NotificationTime
 ) -> Option<red.session.SessionSnapshot> needs { std.sys.Fs } {
-    todo.port<()>("src/editor/workspace_session.rs:131 legacy_workspace_snapshot")
-    legacy_workspace_snapshot(config_dir, workspace, now)
+    let value = legacy_workspace_value(config_dir, workspace)?
+    let saved = (try std.json.decode<LegacyWorkspace>(value)).ok()?
+    if !(saved.version is 1 | 2) || !workspace.eq_bytes(saved.cwd) { return .None }
+
+    let buffers: Vec<red.session.SessionBufferSnapshot> = []
+    for buffer in move saved.buffers {
+        if buffer.dirty { continue }
+        buffers.push(.{
+            index: buffer.index, path: .Some(move buffer.path), contents: "",
+            dirty: false, revision: 0, cursor_x: buffer.cursor.x, cursor_y: buffer.cursor.y,
+            viewport_top: buffer.viewport_top, undo_history: red.text.undo.UndoHistory.default()
+        })
+    }
+    .Some(red.session.SessionSnapshot.editor_view(
+        move saved.cwd, workspace_time(now), move buffers, saved.current_buffer_index,
+        move saved.window_layout, move saved.panels
+    ))
+}
+
+// Explicit file launches can add scratchpads before any bare launch has
+// migrated the plugin's view. A present but invalid scoped value still wins.
+priv fn legacy_workspace_value(
+    config_dir: std.path.OsPath,
+    workspace: std.path.OsPath
+) -> Option<str> needs { std.sys.Fs } {
+    if workspace_json(config_dir.join_str("preferences.json")) is .Some(preferences)
+        && preferences.get_view("plugin_storage") is .Some(storage) {
+        let key = "session_restore:latest"
+        if storage.get_view("$key:${workspace.to_str_lossy()}") is .Some(value) {
+            return .Some(value.encode())
+        }
+        if storage.get_view(key) is .Some(value) { return .Some(value.encode()) }
+    }
+    // PreferencesStore.load in src/preferences.rs also imports pre-preferences storage.
+    let legacy = workspace_json(config_dir.join_str("state/plugins/session_restore.json"))?
+    .Some(legacy.get_view("latest")?.encode())
+}
+
+priv fn workspace_json(path: std.path.OsPath) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let file = (try red.system.private_storage.open_regular(path, "session preferences")).ok()?
+    defer std.sys.Fs.close_quiet(move file)
+    let contents = std.bytes.Bytes.new()
+    while (try std.sys.Fs.read_some(file, mut contents)).ok()? > 0 {}
+    (try std.json.Value.parse_bytes(contents)).ok()
 }
