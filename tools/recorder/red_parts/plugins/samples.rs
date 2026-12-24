@@ -126,7 +126,7 @@ fn good(call: &str, name: &str, kind: &str) -> Vec<Value> {
             return vec![json!({"key": "k", "name": "n", "text": "a\nb", "line": 1, "syntax": "rust", "side": "left"}), json!({"key": "k", "text": ""})]
         }
         ("OpenScratchBuffer", "commands") => return vec![json!({"submit": "S", "cancel": "C", "syntax": "gitcommit"})],
-        ("RestoreEditorState", "snapshot") => return vec![editor_state(), older_editor_state()],
+        ("RestoreEditorState", "snapshot") => return editor_states(),
         ("ResolveThemeStyle", "style") => return vec![spec],
         ("ListRuntimeAssets", "kind") => return vec![json!("themes"), json!("theme"), json!("plugins"), json!("plugin")],
         ("SearchWorkspaceContent", "options") => {
@@ -240,6 +240,34 @@ fn editor_state() -> Value {
         "panels": {"panels": [{"id": "p", "kind": "text", "visible": true, "z_index": 1, "side": "left", "vertical_size": 20, "horizontal_size": null,
             "selected_row_id": "r", "row_scroll": 1, "text": {"follow_tail": true, "scroll_anchor": 1, "cursor": 2, "focus": "composer",
             "composer": {"text": "draft", "cursor": 3}}}], "focused": "p"}})
+}
+
+/// Two good states, then other ways to write the windows. Red accepts most of them.
+fn editor_states() -> Vec<Value> {
+    let window = json!({"kind": "window", "buffer_index": 0, "vtop": 1, "vleft": 0, "cx": 2, "cy": 3, "vx": 4});
+    let in_order = json!(["window", 0, 1, 0, 0, true, 2, 3, null, 9, 4]);
+    let by_number = json!({"kind": 0, "buffer_index": 0, "vtop": 1, "vleft": 0, "cx": 2, "cy": 3, "vx": 4});
+    let roots = [
+        json!({"kind": "horizontal", "ratio": 0.25, "top": window, "bottom": {"kind": "vertical", "ratio": 1, "left": window, "right": window}}),
+        json!({"kind": "horizontal", "ratio": 0.25, "top": window}),
+        json!({"kind": "horizontal", "ratio": 0.25, "top": by_number, "bottom": in_order}),
+        json!(["horizontal", 0.5, in_order, window]),
+        json!(["vertical", 0.5, window]),
+        json!({"kind": "window", "buffer_index": 0, "bufferIndex": 1, "vtop": 1, "vleft": 0, "cx": 2, "cy": 3, "vx": 4}),
+        json!({"kind": "vertical", "ratio": 0.5, "left": window, "right": {"kind": 3}}),
+        json!({"kind": "tab"}),
+        by_number,
+    ];
+    let mut states = vec![editor_state(), older_editor_state()];
+    for root in roots {
+        let mut state = editor_state();
+        state["window_layout"]["root"] = root;
+        states.push(state);
+    }
+    let mut twice = editor_state();
+    twice["savedAt"] = json!(6);
+    states.push(twice);
+    states
 }
 
 /// The names that red wrote before 0.4, without panels.

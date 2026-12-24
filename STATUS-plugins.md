@@ -36,7 +36,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 | Area | Recorded | Signatures | Tests | Code |
 |---|---|---|---|---|
-| A. Host calls | 16,782 calls | done | done | running |
+| A. Host calls | 17,630 calls | done | done | dialogs, surfaces and panels running, the rest done |
 | B. The Lua host | with D | done | running | tasks written |
 | C. Sources, metadata | Rust's tests | done | done | running |
 | D. Registry | 120 walks | done | running | task written |
