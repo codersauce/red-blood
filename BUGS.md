@@ -325,7 +325,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/panel.rs:1213,1262` | A picker replaces the code colors of the conversation behind it. After closing it, code there has wrong or no colors until the next change. The port keeps them. |
 | `src/plugin/panel.rs:2318` | While an answer streams in, a real `▌` at its end can't be selected or copied. The port does the same. |
 | `src/plugin/panel.rs:1946` | In a picker, an empty message from an agent with the ID `session-browser:group:` leaves a search range past the end. Nothing in red makes one. The port does the same. |
-| `src/plugin/panel.rs:6345,6423,7681` | In panels one column wide or one row high, a search prefix, the line under the title or the text of the prompt is drawn into the neighboring window. The port does the same for the first two. |
+| `src/plugin/panel.rs:6345,6423,7681` | In panels one column wide or one row high, a search prefix, the line under the title or the text of the prompt is drawn into the neighboring window. The port only does the first. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 

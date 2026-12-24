@@ -2,11 +2,11 @@ model: astra
 effort: high
 kind: tests
 write: red/plugin/bundled/
-check: blood check && blood lint red/plugin
+check: blood check && blood lint red/plugin && ! blood test red/plugin/bundled --timeout 120 2>&1 | grep refused\ red
 
 # Translate the tests of red's bundled plugins
 
-Red comes with 13 Lua plugins, which run unchanged in the port. They're in `red/assets/bundled/plugins`. The host that runs them is declared in `red/plugin/runtime/` and `red/plugin/lua/`, but its bodies still call `todo.port`. Write the tests that show that the plugins work on it. They compile now and fail when they run. No improvement is included here.
+Red comes with 13 Lua plugins, which run unchanged in the port. They're in `red/assets/bundled/plugins`. The host that runs them is in `red/plugin/runtime/` and `red/plugin/lua/`. It's written and passes its own tests, but no bundled plugin has run on it yet. Write the tests that show that they work. Most should pass right away. If one fails, find out whether the test or the host is wrong. Never bend a test to the host: leave it failing, and describe the difference in your reply with the Rust line and the shortest input. Tests that need `red/plugin/registry/` stop at `todo.port`, since another job writes it now. No improvement is included here.
 
 **Translate** the tests of single bundled plugins in `rust/red/src/plugin/runtime.rs` and `rust/red/src/plugin/git_refresh_tests.rs`: buffer picker, cool search, indent guides, inlay hints, fidget, project search, barbecue, git and git signs, session restore, neotree, the theme browser, and the symbols and references of language servers. One file for each plugin in `red/plugin/bundled/`, such as `neotree_tests.blood`, and shared helpers in `bundled/testing.blood`. Load the plugins from the bundled assets, not from a copy.
 
