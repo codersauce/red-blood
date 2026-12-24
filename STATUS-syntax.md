@@ -2,15 +2,11 @@
 
 On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-24, morning.
 
-**Ready to merge: 9b3c3d1** (branch `phase-6`, on top of `main` at d8a9b8f): the part that installs language servers.
-
-- **Checked:** `blood check`, lint, all 2,057 tests on macOS, all packages on Linux, `tools/play-recordings` with 283 of 283. Two tests of indentation reached the 30 seconds while the Mac was busy. They're split now, and the longest part takes 15 s at a load of 14. The installer's tests failed on Linux at first, because one recorded name depends on the kind of computer. After the fix, `red/language` passes there with 45 of 45. The merge with `main` was checked with check, lint and the tests of `red/language`, `red/system` and `red/syntax`.
-- **The slow test "edits of several files agree with recordings":** two thirds of its time were its own setup, which synced every small file to disk. Without that and in twelve parts instead of six, each part takes 3 to 4 s. The port's share was about 20 ms for each recording, mostly because it syncs every file it saves, like Rust red. All 659 recordings are still played, with the same limit.
-- **No difference from Rust red** except the ones under "Decided overnight".
+**Ready to merge: 5f4221d** (branch `phase-6`): a small fix in `red/lsp`. When a language server isn't installed, the message could say "Broken pipe" instead of the real reason, if the start failed before red's first write. A test now forces that order, and it failed before the fix. All tests of `red/lsp` pass on macOS (274) and Linux (272). The live test for a missing program then passed 20 more times on macOS and 25 times on Linux.
 
 **Next:** the colors in the window and indentation by syntax, on the branch `phase-5-colors`. All 42 recorded color runs pass, and 11 of the 24 open recordings of 3c.
 
-Merged into `main` already: language servers and Copilot (849051f), the program service with the JSON-RPC connection (a215104), and downloads (1d0350a).
+Merged into `main` already: the part that installs language servers (9b3c3d1), language servers and Copilot (849051f), the program service with the JSON-RPC connection (a215104), and downloads (1d0350a).
 
 ## Files I'm changing
 
@@ -18,6 +14,8 @@ Before each area I read the same list at the top of the first session's `STATUS.
 
 - `red/lsp/`, `red/language/`, `red/syntax/`, `red/system/children/`, `tools/recorder/red_lsp/`, `tools/real-servers`
 - For the colors in the window: `red/editor/rendering/frame.blood` and `content.blood`, a new `red/editor/rendering/colors.blood`, `red/editor/state/services.blood`, `themes.blood`, `languages/`, `edit/indent.blood`, the `.Syntax` command in `prompt/ex_commands.blood`, one arm in `actions/dispatch.blood`, `recordings/play.blood` and `suite.blood`, `red/config/later.blood`, `red/program.blood` and `red/startup.blood`. Tests in `red/editor` get one more service.
+
+`red/ui/markdown/` and `red/ui/text_link.blood` belong to the third session, on `phase-7`. Hover and completion will use them later.
 
 ## Decided overnight
 

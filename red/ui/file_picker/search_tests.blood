@@ -1,0 +1,193 @@
+// Controlled snapshots from src/ui/file_picker/search.rs.
+namespace red.ui
+
+priv fn request_test_query(workers: PickerWorkers, id: u64, term: str) -> u64 {
+    let generation = Shared.with_mutex(workers.inbox) { inbox =>
+        let assert .Some(slot) = inbox.sessions.index_of_opt(id)
+        let boxes = inbox.sessions.values_view_mut()
+        file_search_request(mut boxes[slot].search, term)
+    }
+    workers.wake.wake()
+    generation
+}
+
+priv fn take_test_result(workers: PickerWorkers, id: u64) -> Option<SearchResult> {
+    Shared.with_mutex(workers.inbox) { inbox =>
+        let assert .Some(slot) = inbox.sessions.index_of_opt(id)
+        let boxes = inbox.sessions.values_view_mut()
+        file_search_take_result(mut boxes[slot].search)
+    }
+}
+
+priv fn result_paths(result: SearchResult, base: Option<view PickerItems>) -> Vec<str> {
+    [result_path(result, base, index).to_owned() for index in result.order]
+}
+
+// Rust's test oracle scores every row anew, even after refinement.
+priv fn full_ranking(paths: Vec<str>, raw: str) -> Vec<str> {
+    let matcher = skim.Matcher.new()
+    let query = file_picker_parse(raw).path
+    let rows = prepare_file_picker_items(paths.clone())
+    let expected: Vec<(i64, str)> = []
+    for row in rows {
+        let score = if query.is_empty() { Option.Some(0i64) } else { file_match_score(mut matcher, row, query) }
+        if score is .Some(value) { expected.push((value, row.id.clone())) }
+    }
+    expected.sort_by { a, b => file_compare_keys(a.0, a.1, b.0, b.1, query.is_empty()) }
+    [pair.1.clone() for pair in expected]
+}
+
+test "partial_results_include_new_files_without_losing_existing_matches" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let workers: view PickerWorkers = rig.workers
+        let session = workers.attach()
+        defer workers.detach(move session)
+        let id = session.id()
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move lease)
+        let scan = lease.scan
+        let search = file_search_new(lease)
+        append_scan(mut cache, scan, prepare_file_picker_items(["z/kafka.py", "other.py"]))
+        let generation = request_test_query(workers, id, "kafka")
+        run_search(mut search, workers, id, file_scan_snapshot(cache, scan), .None, 0)
+        let assert .Some(first) = take_test_result(workers, id)
+        assert first.generation == generation && first.discovered == 2 && !first.done
+        assert result_paths(first, .None) == ["z/kafka.py"]
+        let base = indexed_scan(cache, scan).data.items.clone()
+        Shared.with_mutex(workers.inbox) { inbox =>
+            inbox.sessions.with_value_mut(0) { box => box.search.request.installed = .Some(first.items.next) }
+        }
+        append_scan(mut cache, scan, prepare_file_picker_items(["a/kafka.py"]))
+        finish_scan(mut cache, workers, scan, .None)
+        run_search(mut search, workers, id, file_scan_snapshot(cache, scan), .None, SEARCH_PUBLISH_INTERVAL_NS)
+        let assert .Some(next) = take_test_result(workers, id)
+        assert next.generation == generation && next.discovered == 3 && next.done
+        assert next.items.base == .Some(first.items.next)
+        assert result_paths(next, .Some(base)) == ["a/kafka.py", "z/kafka.py"]
+        assert file_search_selection(next, .Some(base), "z/kafka.py") == .Some(1)
+        assert file_search_selection(next, .Some(base), "other.py").is_none()
+    }
+}
+
+test "asynchronous_matching_preserves_rankings_for_refinement_backspace_and_line_suffixes" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let workers: view PickerWorkers = rig.workers
+        let session = workers.attach()
+        defer workers.detach(move session)
+        let id = session.id()
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move lease)
+        let scan = lease.scan
+        let search = file_search_new(lease)
+        let files: Vec<str> = [
+            "kafka/mod.rs", "src/kafka.py", "a/kafka.py", "z/kafka.py", "é space.py", "src/main.py"
+        ]
+        append_scan(mut cache, scan, prepare_file_picker_items(files.clone()))
+        finish_scan(mut cache, workers, scan, .None)
+        for query in ["", "k", "ka", "kafka", "kafka:42", "ka", "", "src", "é"] {
+            let generation = request_test_query(workers, id, query)
+            run_search(mut search, workers, id, file_scan_snapshot(cache, scan), .None, 0)
+            let assert .Some(answer) = take_test_result(workers, id)
+            assert answer.generation == generation && answer.discovered == files.len()
+            assert result_paths(answer, .None) == full_ranking(files, query)
+        }
+    }
+}
+
+test "rapid_query_changes_publish_only_the_current_generation" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let workers: view PickerWorkers = rig.workers
+        let session = workers.attach()
+        defer workers.detach(move session)
+        let id = session.id()
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move lease)
+        let scan = lease.scan
+        let search = file_search_new(lease)
+        append_scan(mut cache, scan, prepare_file_picker_items(["alpha.py", "beta.py"]))
+        finish_scan(mut cache, workers, scan, .None)
+        let live = file_scan_snapshot(cache, scan)
+        let _ = request_test_query(workers, id, "alpha")
+        let assert .Some(request) = search_request(workers, id)
+        let pass = SearchPass { workers, session_id: id, request, query: request.query, current: live }
+        // Interleave keystrokes between scoring blocks without a timing race.
+        let _ = score_block(pass, [], 0, 0, 1)
+        let _ = request_test_query(workers, id, "missing")
+        let generation = request_test_query(workers, id, "beta")
+        assert search_stale(pass)
+        assert rank_files(pass, search, false).is_none()
+        run_search(mut search, workers, id, live, .None, 0)
+        let assert .Some(answer) = take_test_result(workers, id)
+        assert answer.generation == generation && answer.discovered == 2
+        assert result_paths(answer, .None) == ["beta.py"]
+        assert !publish_search(workers, id, request, move answer)
+    }
+}
+
+test "refresh shows the previous list even if the replacement fails" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let workers: view PickerWorkers = rig.workers
+        let session = workers.attach()
+        defer workers.detach(move session)
+        let id = session.id()
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move lease)
+        let scan = lease.scan
+        let search = file_search_new(lease)
+        append_scan(mut cache, scan, prepare_file_picker_items(["a.py"]))
+        finish_scan(mut cache, workers, scan, .None)
+        let refresh = file_picker_acquire(mut cache, rig.root, FilePickerVisibility.default(), true, 0)
+        defer release_test_scan(mut cache, move refresh)
+        append_scan(mut cache, refresh.scan, prepare_file_picker_items(["b.py"]))
+        run_search(mut search, workers, id, file_scan_snapshot(cache, refresh.scan),
+            .Some(file_scan_snapshot(cache, scan)), 0)
+        let assert .Some(partial) = take_test_result(workers, id)
+        assert partial.refreshing && !partial.done
+        assert result_paths(partial, .None) == ["a.py"]
+        finish_scan(mut cache, workers, refresh.scan, .Some("File discovery cancelled"))
+        run_search(mut search, workers, id, file_scan_snapshot(cache, refresh.scan),
+            .Some(file_scan_snapshot(cache, scan)), SEARCH_PUBLISH_INTERVAL_NS)
+        let assert .Some(done) = take_test_result(workers, id)
+        assert !done.refreshing && done.done && done.error.is_some()
+        assert result_paths(done, .None) == ["a.py"]
+    }
+}
+
+// Compare the parallel path against search.rs's full-ranking oracle.
+// Bound the input independently of any production tuning constants.
+test "parallel refinement of a reversed batch agrees with full scoring" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let session = rig.workers.attach()
+        defer rig.workers.detach(move session)
+        let id = session.id()
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move lease)
+        let search = file_search_new(lease)
+        let paths: Vec<str> = []
+        for i in 0..1024 { paths.push("src/$i/kafka.py") }
+        let reversed = paths.clone()
+        reversed.reverse()
+        append_scan(mut cache, lease.scan, prepare_file_picker_items(move reversed))
+        for query in ["k", "ka"] {
+            let _ = request_test_query(rig.workers, id, query)
+            run_search(mut search, rig.workers, id, file_scan_snapshot(cache, lease.scan), .None, 0)
+            let assert .Some(result) = take_test_result(rig.workers, id)
+            assert result_paths(result, .None) == full_ranking(paths, query)
+        }
+    }
+}
