@@ -1,0 +1,168 @@
+// What plugins ask of the agent. From src/editor.rs:10103 and src/editor/agent_pane_host.rs.
+namespace red.editor
+
+/// `call` is one of the agent's calls. Its answer comes as a callback, mostly in a later turn.
+priv fn apply_agent_request(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, call: red.plugin.HostCall,
+    reply: red.plugin.Reply, services: Services
+) needs { red.providers.ProviderNeeds } fails { Error } {
+    let now = services.now.monotonic
+    if reply is .Result(id) {
+        answer_agent_request(mut editor, mut provider, call, id, now)
+        return
+    }
+    let kind = provider.kind
+    match call {
+        .AgentNewSession(cwd) => open_agent_session(mut editor, mut provider, cwd, .New, now),
+        .AgentResumeSession { cwd, session_id } =>
+            open_agent_session(mut editor, mut provider, cwd, .Resume(session_id.clone()), now),
+        .AgentSwitchSession { cwd, session_id, resume } =>
+            open_agent_session(mut editor, mut provider, cwd, .Switch { session: session_id.clone(), resume }, now),
+        .AgentPrompt { session_id, text } => {
+            let payload = agent_context_payload(editor)
+            let context = red.agent.EditorContext {
+                uri: if payload.get_view("uri") is .Some(.Str(uri)) { uri.clone() } else { "red-buffer://active" },
+                text: payload_text(payload, "text")
+            }
+            let prompt = QueuedPrompt { session: session_id.clone(), text: text.clone(), context: .Some(move context) }
+            send_agent_prompt(mut editor, mut provider, move prompt, now)?
+        },
+        .AgentPromptWithContext { session_id, text, uri, context } => {
+            let known = red.agent.EditorContext { uri: uri.clone(), text: context.clone() }
+            let prompt = QueuedPrompt { session: session_id.clone(), text: text.clone(), context: .Some(move known) }
+            send_agent_prompt(mut editor, mut provider, move prompt, now)?
+        },
+        .AgentSubmit { text, transcript } => if !submit_to_pane(mut editor.agents.pane, text, transcript) {
+            set_notification_message(
+                mut editor.notifications, .Warning, .Some("Agent follow-up queue is full"), now
+            )
+        },
+        .AgentStop => stop_pane(mut editor.agents.pane),
+        .AgentSendQueued(transcript) => send_pane_queue(mut editor.agents.pane, transcript),
+        .AgentDiscardQueued => discard_pane_queue(mut editor.agents.pane),
+        .AgentReset(start) => {
+            reset_pane(mut editor.agents.pane)
+            if start { start_pane(mut editor.agents.pane) }
+        },
+        .AgentPrepare => prepare_pane(mut editor.agents.pane),
+        .AgentResolveInterruption { choice, transcript } => if interruption_choice(choice) is .Some(known) {
+            resolve_interruption(mut editor.agents.pane, kind, known, transcript)
+        },
+        .AgentCancel(session) => stop_agent_turn(mut editor, mut provider, session, now),
+        .AgentCloseSession(session) => close_agent_session(mut editor, mut provider, session, now),
+        .AgentArchiveSession(session) => archive_agent_session(mut editor, mut provider, session, now),
+        .AgentForgetSession(session) => forget_agent_session(mut editor, mut provider, session, now),
+        // Agents refuse what they may not do by themselves, so nothing waits for this.
+        .AgentPermissionResponse { .. } => (),
+        _ => (),
+    }
+}
+
+/// The calls that a plugin gets an answer to.
+priv fn answer_agent_request(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, call: red.plugin.HostCall,
+    id: red.plugin.RequestId, now: u64
+) needs { red.providers.ProviderNeeds } {
+    let here = red.system.utils.get_workspace_path()
+    match call {
+        .GetAgentContext => {
+            let context = agent_context_payload(editor)
+            queue_agent_answer(mut editor, id, move context)
+        },
+        .AgentReadDefaultModel => ask_agent(mut editor, mut provider, id, here, .DefaultModel { cwd: here.clone() }, now),
+        .AgentListModels => ask_agent(mut editor, mut provider, id, here, .ListModels, now),
+        .AgentSetModel { session_id, selection } => {
+            let wanted = red.agent.ModelSelection { model: selection.model.clone(), effort: selection.effort.clone() }
+            set_agent_model(mut editor, mut provider, id, session_id, wanted, now)
+        },
+        .AgentListSessions(request) => {
+            let wanted = red.agent.SessionQuery {
+                cwd: request.cwd.clone(), query: request.query.clone(),
+                r#scope: match request.r#scope { .Red => .Red, .Workspace => .Workspace, .All => .All },
+                exclude_session_id: request.exclude_session_id.clone(), search_contents: request.search_contents
+            }
+            ask_agent(mut editor, mut provider, id, request.cwd, .ListSessions(move wanted), now)
+        },
+        .AgentReadSessionPreview(request) => {
+            let session = red.agent.SessionId { raw: request.session_id.clone() }
+            let query = red.agent.Query.PreviewSession { cwd: request.cwd.clone(), session: move session }
+            ask_agent(mut editor, mut provider, id, request.cwd, move query, now)
+        },
+        .GenerateCommitMessage { cwd, branch, staged_diff, recent_commits } => {
+            let prompt = commit_message_prompt(branch, staged_diff, recent_commits) catch {
+                Error { message } => {
+                    queue_agent_answer(mut editor, id, agent_failure_payload(.CommitMessage, message))
+                    return
+                },
+            }
+            ask_agent(mut editor, mut provider, id, here, .CommitMessage { cwd: cwd.clone(), prompt: move prompt }, now)
+        },
+        _ => (),
+    }
+}
+
+/// Asks about the workspace first, if that's needed. Then `continue_agent_start` goes on.
+priv fn open_agent_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, cwd: std.path.OsPath, move start: AgentStart,
+    now: u64
+) needs { red.providers.ProviderNeeds } {
+    match try ask_about_workspace(mut editor, provider.contract(), cwd, start.clone(), now) {
+        .Ok(verdict) => continue_agent_start(mut editor, mut provider, verdict, now),
+        // Without random numbers, the question can't be told from another one.
+        .Err(_) => refuse_agent_start(mut editor, start, "red could not ask about this workspace"),
+    }
+}
+
+priv fn continue_agent_start(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, verdict: StartVerdict, now: u64
+) needs { red.providers.ProviderNeeds } {
+    match verdict {
+        .Asked => (),
+        .Refused { start, message } => refuse_agent_start(mut editor, start, message),
+        .Allowed { cwd, start } => match start {
+            .New => start_agent_session(mut editor, mut provider, cwd, now),
+            .Resume(session) => resume_agent_session(mut editor, mut provider, cwd, session, now),
+            .Switch { session, resume } => switch_agent_session(mut editor, mut provider, cwd, session, resume, now),
+        },
+    }
+}
+
+priv fn refuse_agent_start(mut editor: Editor, start: AgentStart, message: str) {
+    match start {
+        .New => notify_agent(mut editor, "agent:error", plugin_object([("message", .Str(message.clone()))])),
+        .Resume(session) | .Switch { session, .. } => fail_agent_restore(mut editor, session, message),
+    }
+}
+
+/// Tells plugins about the pane and hands on what it wants. That joins the requests of the plugins, behind those that
+/// are waiting already.
+priv fn drain_agent_pane(
+    mut editor: Editor, mut runtime: red.plugin.Runtime, kind: red.agent.BackendKind
+) needs { std.sys.Fs } {
+    if publish_pane(mut editor.agents.pane, kind) is .Some(state) {
+        queue_plugin_callback(mut editor.plugins, .Notify { owner: .None, topic: "agent:pane_state", payload: state })
+    }
+    for call in move pane_calls(mut editor.agents.pane) {
+        runtime.send_request(.Call { owner: "", call, reply: .None })
+    }
+}
+
+priv fn pane_calls(mut pane: AgentPane) -> Vec<red.plugin.HostCall> needs { std.sys.Fs } {
+    let calls: Vec<red.plugin.HostCall> = []
+    for effect in std.mem.take(mut pane.effects) {
+        match effect {
+            .StartSession => calls.push(.AgentNewSession(red.system.utils.get_workspace_path())),
+            .ResumeSession { session, cwd } => calls.push(.AgentResumeSession {
+                cwd: std.path.OsPath.from_str(cwd), session_id: session.clone()
+            }),
+            .Dispatch { session, text } => calls.push(.AgentPrompt { session_id: session.clone(), text: text.clone() }),
+            .Interrupt(session) => calls.push(.AgentCancel(session.clone())),
+            .CloseSession(session) => calls.push(.AgentCloseSession(session.clone())),
+            .ForgetSession(session) => {
+                calls.push(.AgentCloseSession(session.clone()))
+                calls.push(.AgentForgetSession(session.clone()))
+            },
+        }
+    }
+    calls
+}

@@ -1,0 +1,222 @@
+// Applies the text that an agent writes, in the buffer of the file. From src/editor.rs and src/editor/agent_changes.rs.
+//
+// The user keeps their place: the buffer is only selected for the edit, without a trace in the list of recent buffers,
+// and `run_agent_tool` goes back afterwards. The changed lines are one undo step, marked as the agent's.
+namespace red.editor
+
+/// A call that the agent waits for, and what the user decided about unsaved changes, if they were asked.
+priv struct AgentCall {
+    priv ticket: red.providers.ToolTicket
+    priv request: red.agent.EditorToolRequest
+    priv answer: Option<EditAnswer> = .None
+}
+
+/// How the write reached the disk. `error` and `message` go to the agent.
+priv struct AgentSave {
+    priv saved: bool = false
+    priv message: Option<str> = .None
+    priv error: Option<str> = .None
+}
+
+/// A refusal comes back as an answer with `ok: false`, so that the agent can react to it. A failure means that nothing
+/// has changed.
+priv fn apply_agent_contents(
+    mut editor: Editor, provider: red.providers.AgentProvider, call: AgentCall, path: std.path.OsPath,
+    expected_revision: u64, move contents: str, services: Services
+) -> std.json.Value needs { ActionServices } fails { Error } {
+    let index = select_agent_buffer(mut editor, path, expected_revision, services)?
+    if contents.contains("\0") { fail Error { message: "agent file contents cannot contain NUL bytes" } }
+    if agent_write_refusal(mut editor, index, path, contents) is .Some(refusal) { return refusal }
+    let session = call.request.session.raw
+    let choice = unsaved_choice(editor.agents.decisions, session, call.answer, path, editor.documents.buffers[index])?
+    if choice == .Decline {
+        remember_edit_answer(mut editor, provider, call, index, path)
+        let refusal = "The user chose not to apply agent edits to ${red.text.debug_string(path.to_str_lossy())} while it has unsaved changes. Do not retry; describe the change you wanted to make instead"
+        return refused_write(editor.documents.buffers[index], path, refusal, true)
+    }
+    let .Some(root) = editor.agents.root else { fail Error { message: "no agent workspace is active" } }
+    let root = root.clone()
+    let created = !file_exists(path)
+    if !provider.is_tool_live(call.ticket, call.request) { fail Error { message: "the tool call ended before the edit" } }
+    let turn = if provider.turn(call.request.session) is .Some(running) { running.id.text() } else { "unattributed" }
+    let origin = red.text.undo.EditOrigin.Agent { session_id: session.clone(), turn_id: move turn }
+    let (edit, transaction) = commit_agent_edit(mut editor, index, path, move contents, created, move origin)
+
+    let unnotified: Option<str> = .None
+    let _ = flush_change_notification(mut editor, services) catch {
+        Error { message } => {
+            unnotified = .Some("change notification failed: $message")
+            .AlreadyPublished
+        },
+    }
+    let live = provider.is_tool_live(call.ticket, call.request)
+    let result = if !live {
+        AgentSave { error: .Some("the tool call ended before the save") }
+    } else if choice == .KeepUnsaved {
+        AgentSave {
+            message: .Some("Applied; left unsaved at the user's request because the buffer also holds the user's unsaved changes")
+        }
+    } else {
+        save_agent_buffer(mut editor, index, root, path, services)
+    }
+    remember_edit_answer(mut editor, provider, call, index, path)
+    let changed = transaction.is_some() || (created && result.saved)
+    if changed {
+        let change = record_agent_edit(mut editor, index, path, created, result.saved, edit, services.now.monotonic)
+        report_agent_changes(mut editor.plugins, provider, call.request.session, [change])
+    }
+    settle_agent_view(mut editor)
+    let ok = live && (choice == .KeepUnsaved || result.saved) && unnotified.is_none()
+    plugin_object([
+        ("applied", .Bool(true)), ("changed", .Bool(changed)), ("created", .Bool(created && changed)),
+        ("error", optional_text(if result.error.is_some() { result.error.clone() } else { unnotified })),
+        ("message", optional_text(result.message)), ("ok", .Bool(ok)), ("path", .Str(path.to_str_lossy())),
+        ("revision", plugin_number(editor.documents.buffers[index].revision())), ("saved", .Bool(result.saved)),
+    ])
+}
+
+/// Opens the file if needed and selects it for one edit. Fails if the agent has read another text.
+priv fn select_agent_buffer(
+    mut editor: Editor, path: std.path.OsPath, expected_revision: u64, services: Services
+) -> u64 needs { ActionServices } fails { Error } {
+    let (index, _, _) = load_or_reuse_file_buffer(mut editor.documents, services.buffer_ids, path.to_str_lossy())?
+    if index != active_index(editor.documents) {
+        select_buffer_without_history(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, index)
+        request_diagnostics(mut editor, index, services)?
+    }
+    let revision = editor.documents.buffers[index].revision()
+    if !agent_revision_matches(editor.documents.buffers[index], expected_revision) {
+        fail Error { message: "stale editor revision: expected $expected_revision, current $revision" }
+    }
+    index
+}
+
+/// Why the text must not land in this buffer: it would replace the user's unsaved changes, or those of another program.
+priv fn agent_write_refusal(
+    mut editor: Editor, index: u64, path: std.path.OsPath, contents: str
+) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    if buffer.is_dirty() && !buffer.preserves_unsaved_edits(contents) {
+        let refusal = "Refusing to overwrite unsaved editor changes in ${red.text.debug_string(path.to_str_lossy())}; ask the user to save or discard them before retrying"
+        return .Some(refused_write(buffer, path, refusal, false))
+    }
+    let .Err(red.text.buffer.Error { message }) = try buffer.ensure_backing_file_unchanged(path) else { return .None }
+    let .Ok(change) = try buffer.detect_external_file_change() else { return .None }
+    let refusal = refused_write(buffer, path, "$message; reread the file before retrying", false)
+    editor.documents.buffers[index].set_external_file_change(change)
+    .Some(move refusal)
+}
+
+priv fn refused_write(
+    buffer: red.text.buffer.Buffer, path: std.path.OsPath, error: str, declined: bool
+) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("applied", .Bool(false))]
+    if declined { fields.push(("declined", .Bool(true))) }
+    fields.append_move([
+        ("error", .Str(error.clone())), ("ok", .Bool(false)), ("path", .Str(path.to_str_lossy())),
+        ("revision", plugin_number(buffer.revision())), ("saved", .Bool(false)),
+    ])
+    plugin_object(move fields)
+}
+
+/// One undo step with only the changed lines. Its number is None if the text was the same already.
+priv fn commit_agent_edit(
+    mut editor: Editor, index: u64, path: std.path.OsPath, move contents: str, created: bool,
+    move origin: red.text.undo.EditOrigin
+) -> (AgentEdit, Option<str>) needs { ActionServices } {
+    let before = editor.documents.buffers[index].contents()
+    // Undoing must bring back the line break that an empty buffer has. The receipt compares with an empty file, which
+    // never had one.
+    let placeholder = created && before == "\n" && !editor.documents.buffers[index].is_dirty()
+    let edit = agent_edit(move before, move contents)
+    let id = editor.documents.buffers[index].id()
+    let label = "agent edit ${path.to_str_lossy()}"
+    let transaction = with_document_edit(mut editor, id, .Siblings) { mut target =>
+        begin_transaction_with_origin(
+            mut target.documents.buffers[index], target.screen, label.clone(), origin.clone()
+        )
+        replace_with_line_hunks(
+            mut target.documents.buffers[index], mut target.marks, mut target.screen, edit.hunks
+        )
+        commit_transaction_id(mut target.documents.buffers[index], target.screen)
+    }
+    if placeholder { edit = agent_edit("", edit.after.clone()) }
+    (move edit, move transaction)
+}
+
+/// Writes the file without following links out of the workspace, and tells everyone who waits for a save.
+priv fn save_agent_buffer(
+    mut editor: Editor, index: u64, root: std.path.OsPath, path: std.path.OsPath, services: Services
+) -> AgentSave needs { ActionServices } {
+    let text = editor.documents.buffers[index].contents()
+    editor.documents.buffers[index].ensure_backing_file_unchanged(path) catch {
+        red.text.buffer.Error { message } => return AgentSave { error: .Some(move message) },
+    }
+    red.lsp.secure_write_workspace_file(root, path, std.bytes.of_str(text)) catch {
+        error => return AgentSave { error: .Some(error.message()) },
+    }
+    editor.documents.buffers[index].mark_saved()
+    let message = editor.documents.buffers[index].file_message(path.to_str_lossy(), "written")
+    let id = editor.documents.buffers[index].id()
+    committed_write(
+        mut editor.documents, mut editor.saves, mut editor.servers, mut editor.notifications, id, services.now
+    )
+    notify_server_saved(mut editor, index, services.now.monotonic)
+    note_plugin_saved(mut editor.plugins, editor.documents, index)
+    AgentSave { saved: true, message: .Some(move message) }
+}
+
+/// Shows the edit in the preview. Its receipt goes to the agent pane.
+priv fn record_agent_edit(
+    mut editor: Editor, index: u64, path: std.path.OsPath, created: bool, saved: bool, edit: AgentEdit, now: u64
+) -> FileChange {
+    let root = if editor.agents.root is .Some(root) { root.clone() } else { std.path.OsPath.from_str("") }
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let change = file_change(root, path, created, saved, edit, buffer)
+    let name = path.to_str_lossy()
+    let label = red.agent.plain_label(statusline_strip_prefix(name, root) ?? name, 512)
+    let lines: Vec<red.editing.HunkRange> = []
+    for hunk in edit.hunks {
+        if lines.len() == MAX_FOLLOWED_LINES { break }
+        lines.push(hunk.new_lines)
+    }
+    let target = FollowTarget {
+        id: buffer.id(), revision: buffer.revision(), name: move label, created, saved, lines: move lines,
+        anchor: change.lines[0], added: change.added, removed: change.removed
+    }
+    follow_edit(mut editor.agents.follow, move target, now, editor.settings.config.agent.reduced_motion)
+    change
+}
+
+/// Only for display. The write counts even if nobody shows it, and outside a turn there's nothing to show it in.
+priv fn report_agent_changes(
+    mut plugins: Plugins, provider: red.providers.AgentProvider, session: red.agent.SessionId, changes: [FileChange]
+) {
+    let .Some(turn) = provider.turn(session) else { return }
+    let receipts: Vec<std.json.Value> = [change_receipt(change) for change in changes]
+    let payload = plugin_object([
+        ("changes", plugin_list(move receipts)), ("session_id", .Str(session.raw.clone())),
+        ("turn_id", .Str(turn.id.text())),
+    ])
+    note_plugin_event(mut plugins, "agent:changes", .Some("agent")) {
+        .Notify { owner: .Some("agent"), topic: "agent:changes", payload: payload.clone() }
+    }
+}
+
+/// Keeps the user's answer for the next edits, as long as the agent waits and the buffer hasn't been saved since.
+priv fn remember_edit_answer(
+    mut editor: Editor, provider: red.providers.AgentProvider, call: AgentCall, index: u64, path: std.path.OsPath
+) {
+    let .Some(answer) = call.answer else { return }
+    if !provider.is_tool_live(call.ticket, call.request) { return }
+    if !answer_matches(answer, editor.documents.buffers[index]) { return }
+    editor.agents.decisions.answers.insert((call.request.session.raw.clone(), path.to_str_lossy()), answer)
+}
+
+priv fn file_exists(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)).is_ok()
+}
+
+priv fn optional_text(text: Option<str>) -> std.json.Value {
+    if text is .Some(words) { .Str(words.clone()) } else { .Null }
+}

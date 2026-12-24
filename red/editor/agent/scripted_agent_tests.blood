@@ -1,0 +1,191 @@
+// An agent that only exists in a test. The calls go through the real provider for Codex, whose program is a script.
+namespace red.editor
+
+pub struct AgentScript {
+    /// What the program still has to say, next event first.
+    words: std.VecDeque<red.system.json_rpc.ProgramEvent> = std.VecDeque.new()
+    /// What red wrote to it.
+    heard: Vec<std.json.Value> = []
+    calls: u64 = 0
+}
+
+priv layer ScriptedAgent(script: Mutex<AgentScript>): red.system.json_rpc.MessagePrograms {
+    fn start(
+        move _spec: red.system.children.Spec, _protocol: red.system.json_rpc.Options
+    ) -> red.system.json_rpc.Program fails { red.system.children.Error } { .Recorded(1) }
+
+    fn write(_program: red.system.json_rpc.Program, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        script.with { state =>
+            if (try std.json.Value.parse_bytes(bytes)) is .Ok(frame) { state.heard.push(frame) }
+        }
+        1
+    }
+
+    fn next(
+        _program: red.system.json_rpc.Program
+    ) -> Option<red.system.json_rpc.ProgramEvent> fails { red.system.children.Error } {
+        script.with { state => state.words.pop_front() }
+    }
+
+    fn stop(_program: red.system.json_rpc.Program, _how: red.system.children.Stop) {}
+    fn release(_program: red.system.json_rpc.Program) {}
+}
+
+pub bundle AgentDeskNeeds = { SaveTestHost, red.providers.ProviderNeeds, std.r#test.Asserts }
+
+/// The user's editor, and an agent in the middle of a turn.
+pub struct AgentDesk {
+    editor: Editor
+    provider: red.providers.AgentProvider
+    services: Services
+    path: str
+}
+
+/// With `document.rs` open, which the user has just changed.
+pub fn AgentDesk.open(script: Mutex<AgentScript>, root: str) -> AgentDesk needs { AgentDeskNeeds } fails {
+    Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    std.sys.write_text(std.path.join(root, "document.rs"), "one\ntwo\n")?
+    let desk = AgentDesk.with_file(script, root, "document.rs")?
+    desk.types("human ")
+    desk
+}
+
+pub fn AgentDesk.with_file(
+    script: Mutex<AgentScript>, root: str, file: str
+) -> AgentDesk needs { AgentDeskNeeds } fails { Error, red.agent.AgentError, red.text.buffer.Error } {
+    let services = save_test_services()
+    let path = std.path.join(root, file)
+    let buffer = red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(path))?
+    let editor = save_test_editor(services, [move buffer])?
+    editor.agents.root = .Some(std.path.OsPath.from_str(root))
+    AgentDesk { editor, provider: working_agent(script, root)?, services: move services, path }
+}
+
+/// Codex with a conversation, whose first turn is running.
+priv fn working_agent(
+    script: Mutex<AgentScript>, root: str
+) -> red.providers.AgentProvider needs { AgentDeskNeeds } fails { red.agent.AgentError } {
+    let config = red.config.AgentConfig { command: .Some("/bin/sh") }
+    let provider = red.providers.AgentProvider.from_config(config, "0", std.path.OsPath.from_str(root).join_str("locks"))
+    provider.run(.NewSession { cwd: std.path.OsPath.from_str(root), model: .None }, 0)?
+    script.with { state => state.words.push_back(.Other(.Started)) }
+    agent_says(script, "{'id':'red-initialize','result':{}}")
+    agent_says(script, "{'id':'red-account','result':{'account':{}}}")
+    while provider.advance(0) {}
+    agent_says(script, "{'id':'red-1','result':{'config':{'mcp_servers':{}}}}")
+    agent_says(script, "{'id':'red-2','result':{'requirements':null}}")
+    agent_says(script, "{'id':'red-3','result':{'thread':{'id':'t'}}}")
+    while provider.advance(0) {}
+    provider.run(.Prompt {
+        session: agent_test_session(), turn: agent_test_turn(),
+        prompt: red.agent.Prompt { text: "edit", context: .None, recap: .None }
+    }, 0)?
+    while provider.advance(0) {}
+    agent_says(script, "{'id':'red-4','result':{'turn':{'id':'u'}}}")
+    while provider.advance(0) {}
+    while provider.next_event().is_some() {}
+    provider
+}
+
+priv fn agent_test_session() -> red.agent.SessionId { red.agent.SessionId { raw: "t" } }
+
+priv fn agent_test_turn() -> red.agent.TurnId { red.agent.TurnId { uuid: std.Uuid.nil() } }
+
+/// In JSON, with single quotes.
+priv fn agent_says(script: Mutex<AgentScript>, words: str) {
+    let assert .Ok(envelope) = try std.json.Value.parse(words.replace("'", "\""))
+    script.with { state =>
+        state.words.push_back(.Message(.Ok(.Some(.Answer { id: .Null, envelope: envelope.clone() }))))
+    }
+}
+
+/// The agent calls a tool. Returns the call's ID.
+pub fn AgentDesk.calls(
+    mut desk: AgentDesk, script: Mutex<AgentScript>, tool: str, arguments: str
+) -> str needs { AgentDeskNeeds } {
+    let number = script.with { state =>
+        state.calls += 1
+        state.calls
+    }
+    let id = "c$number"
+    let params = "{'threadId':'t','turnId':'u','callId':'$id','tool':'$tool','arguments':$arguments}"
+    agent_says(script, "{'id':'$id','method':'item/tool/call','params':$params}")
+    while desk.provider.advance(desk.services.now.monotonic) {}
+    id
+}
+
+/// The agent replaces the start of a line in the document.
+pub fn AgentDesk.edits(
+    mut desk: AgentDesk, script: Mutex<AgentScript>, line: u64, width: u64, text: str
+) -> str needs { AgentDeskNeeds } {
+    let revision = current_buffer(desk.editor.documents).revision()
+    let range = "'start':{'line':$line,'character':0},'end':{'line':$line,'character':$width}"
+    desk.calls(script, "apply_edits",
+        "{'path':'document.rs','expected_revision':$revision,'edits':[{$range,'new_text':'$text'}]}")
+}
+
+/// One turn of the main loop, as far as the agent's calls need it.
+pub fn AgentDesk.turn(mut desk: AgentDesk) needs { AgentDeskNeeds } {
+    service_agent_tools(mut desk.editor, mut desk.provider, desk.services)
+    while desk.provider.advance(desk.services.now.monotonic) {}
+}
+
+pub fn AgentDesk.decides(
+    mut desk: AgentDesk, choice: red.config.AgentUnsavedChoice
+) needs { AgentDeskNeeds } {
+    // The dialog closes before its action runs.
+    desk.editor.dialogs.current_dialog = .None
+    decide_agent_edit(mut desk.editor, mut desk.provider, choice, desk.services)
+    while desk.provider.advance(desk.services.now.monotonic) {}
+}
+
+/// What the agent heard about a call. None as long as it waits.
+priv fn agent_heard(script: Mutex<AgentScript>, id: str) -> Option<std.json.Value> {
+    let frame = script.with { state =>
+        let found: Option<std.json.Value> = .None
+        for frame in state.heard {
+            if frame.get_view("id") is .Some(.Str(known)) && known == id { found = .Some(frame.clone()) }
+        }
+        found
+    }?
+    let items = frame.get_view("result")?.get_view("contentItems")?
+    let text = items.at_view(0)?.get_view("text")?.as_str()?
+    if (try std.json.Value.parse(text)) is .Ok(value) { .Some(value.clone()) } else { .Some(.Str(text)) }
+}
+
+priv fn heard_flag(answer: Option<std.json.Value>, name: str) -> Option<bool> {
+    let .Some(value) = answer else { return .None }
+    if value.get_view(name) is .Some(.Bool(flag)) { .Some(flag) } else { .None }
+}
+
+priv fn heard_error(script: Mutex<AgentScript>, id: str) -> str {
+    let .Some(answer) = agent_heard(script, id) else { return "" }
+    if answer.get_view("error") is .Some(.Str(message)) { message.clone() } else { answer.encode() }
+}
+
+/// The user types at the start of the document.
+pub fn AgentDesk.types(mut desk: AgentDesk, text: str) {
+    let index = active_index(desk.editor.documents)
+    desk.editor.documents.buffers[index].insert_str(0, 0, text)
+    desk.editor.documents.buffers[index].refresh_dirty()
+}
+
+/// The document is saved, but not by the agent.
+pub fn AgentDesk.saves(mut desk: AgentDesk) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index = active_index(desk.editor.documents)
+    std.sys.write_text(desk.path, desk.editor.documents.buffers[index].contents())?
+    desk.editor.documents.buffers[index].mark_saved()
+}
+
+pub fn AgentDesk.text(desk: AgentDesk) -> str { current_buffer(desk.editor.documents).contents() }
+
+pub fn AgentDesk.on_disk(desk: AgentDesk) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(desk.path)
+    text ?? "unreadable"
+}
+
+pub fn AgentDesk.question(desk: AgentDesk) -> str {
+    let .Some(dialog) = desk.editor.dialogs.current_dialog else { return "" }
+    red.ui.Component.shortcut_context(dialog)
+}

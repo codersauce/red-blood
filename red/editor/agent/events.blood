@@ -1,0 +1,122 @@
+// What the editor does with the events of its agent. From src/editor/agent_events.rs.
+namespace red.editor
+
+/// More wait for the next turn, so that keys don't wait for a chatty agent.
+priv const AGENT_EVENTS_PER_TURN: u64 = 64
+
+priv fn service_agent_events(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, now: u64
+) needs { red.providers.ProviderNeeds } fails { Error } {
+    for _ in 0..AGENT_EVENTS_PER_TURN {
+        let .Some(event) = provider.next_event() else { return }
+        handle_agent_event(mut editor, mut provider, event, now)?
+    }
+}
+
+priv fn handle_agent_event(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, event: red.agent.Event, now: u64
+) needs { red.providers.ProviderNeeds } fails { Error } {
+    match event {
+        .Reply { id, kind, result } => answer_agent_query(mut editor, id, agent_reply_payload(kind, result)),
+        .Inline(_) => todo.port("src/editor/agent_events.rs:83"),
+        .Session(told) => hear_agent_session(mut editor, mut provider, told, now),
+        .Turn(told) => hear_agent_turn(mut editor, mut provider, told, now)?,
+        .Lost(lost) => lose_agent(mut editor, mut provider, lost, now),
+    }
+}
+
+priv fn hear_agent_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, event: red.agent.SessionEvent, now: u64
+) needs { red.providers.ProviderNeeds } {
+    match event {
+        .ModelChanged { session, model } => change_conversation(mut editor.agents, session.raw) { mut conversation =>
+            conversation.model_info = .Some(model.clone())
+        },
+        .Created { session } => {
+            editor.agents.next_model = .None
+            begin_conversation(mut editor.agents, provider, session.raw, agent_root(editor.agents))
+        },
+        .Restored { session, history } => {
+            restore_heard_session(mut editor, mut provider, session, history, now)
+            return
+        },
+        // It's not about the turn that runs now.
+        .Failed { session, .. } => if provider.turn(session).is_some() { return },
+        .CreateFailed { .. } | .RestoreFailed { .. } | .ModelRerouted { .. } => (),
+    }
+    if session_event_payload(event) is .Some((topic, payload)) { notify_agent(mut editor, topic, payload.clone()) }
+}
+
+priv fn agent_root(agents: Agents) -> std.path.OsPath { agents.root.clone() ?? std.path.OsPath.from_str("") }
+
+priv fn restore_heard_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, session: red.agent.SessionId,
+    history: red.agent.RestoredHistory, now: u64
+) needs { red.providers.ProviderNeeds } {
+    if editor.agents.forgotten.remove(session.raw) {
+        // The user has closed it meanwhile.
+        if provider.is_running() { provider.run(.Close { session: session.clone() }, now) catch { _ => () } }
+        return
+    }
+    reconcile_conversation(mut editor.agents, provider, session.raw, agent_root(editor.agents), history)
+    check_delivery(mut editor.agents.pane, session.raw, .Some(history))
+    let .Some(conversation) = editor.agents.conversation else { return }
+    let payload = conversation_payload(conversation)
+    notify_agent(mut editor, "agent:session_restored", move payload)
+}
+
+priv fn hear_agent_turn(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, event: red.agent.TurnEvent, now: u64
+) needs { red.providers.ProviderNeeds } fails { Error } {
+    let session = event.session.raw
+    let turn = event.turn.text()
+    let (busy, running) = if provider.turn(event.session) is .Some(current) {
+        if current.id != event.turn { return }
+        (true, current.phase == .Running)
+    } else {
+        (false, false)
+    }
+    match event.kind {
+        .Accepted => return,
+        // The loss comes next, or in a later turn of the editor. Until then the session is busy, and its queued prompts
+        // stay where they are.
+        .End(.Failed(failure)) if failure.cause == .BackendLost => {
+            if failure.delivery == .Unconfirmed && provider.kind == .Claude {
+                check_on_resume(mut editor.agents.pane, session, turn)
+            }
+            return
+        },
+        // A stopped turn is over for the user, even if the agent still talks.
+        .Delta(_) | .MessageDone(_) | .Activity(_) => if !running { return },
+        .StopRequested | .StopFailed(_) | .End(_) => (),
+    }
+    if event.kind is .Delta(text) {
+        change_conversation(mut editor.agents, session) { mut conversation => conversation.append_agent_delta(turn, text) }
+    }
+    if event.kind is .MessageDone(text) { complete_agent_message(mut editor.agents, session, turn, text) }
+
+    let .Some((topic, payload)) = turn_event_payload(event) else { return }
+    let told = payload.clone()
+    let ended = event.kind is .End(_)
+    if event.kind is .End(.Completed(_) | .Stopped) && provider.ended_turn() is .Some(known) {
+        let elapsed = now.saturating_sub(known.started_at) / 1_000_000
+        told = with_field(told, "elapsed_ms", plugin_number(elapsed))
+    }
+    // A closed conversation has no turn anymore, although its stop is still reported.
+    if ended || (busy && event.kind is .StopRequested) { told = with_field(told, "turn_id", .Str(turn.clone())) }
+    let next: Option<QueuedPrompt> = .None
+    if ended { next = take_queued_prompt(mut editor.agents, session) }
+    notify_agent(mut editor, topic, move told)
+    if move next is .Some(prompt) { send_agent_prompt(mut editor, mut provider, move prompt, now)? }
+}
+
+/// The payload with one more field, or another value for it.
+priv fn with_field(payload: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [(name.clone(), value.clone())]
+    if payload is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { fields.push((keys.get(i).clone(), values.get(i).clone())) }
+        }
+    }
+    red.system.sorted_json(plugin_object(move fields))
+}
