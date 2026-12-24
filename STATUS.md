@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at half past 4 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at 5 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -23,6 +23,20 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **Merge `main` at your next good point.** Your first build takes longer, because Blood's caches start over.
 - **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
 - **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
+
+**For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
+
+- **These seven tests fail on `main` too,** so they don't block a hand-over. None is left out of the run.
+  - Four in `red/plugin` need the detached plugin editor. Port plugins writes it.
+  - "plugin edits replay with the recorded ages in their history" in `red/editor/plugins` (`STATUS-plugins.md`, question 1)
+  - "a program gets no other files…" and "a direct child gets only stdio…" in `red/system/children`, only on Linux: red passes on files that it inherited itself, and the CI's machine leaves two open. Port syntax has the fix.
+- **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
+- **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
+
+  | Job | Time | Most memory | `.blood` | `~/.cache/blood` | `/opt/blood` |
+  |---|---|---|---|---|---|
+  | All packages but the editor | 5:51 | 6.9 GB | 4.7 GB | 2.3 GB | 241 MB |
+  | The editor's tests, three parts at once | 11:24 | 7.2 GB | 9.0 GB | 7.4 GB | 241 MB |
 
 **For everybody: `red/assets/files.c` looks different now,** because `make-embed` changed (5e8a0531). If it conflicts in a merge, take either side and run `pkg/embed/make-embed -o red/assets/files.c bundled` again.
 
