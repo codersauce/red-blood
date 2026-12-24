@@ -344,6 +344,11 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/panel.rs:2913` | In a conversation, `w` on `a` with `b c` on the next line skips the `b`, because line ends don't separate words there. The port does the same. |
 | `src/plugin/panel.rs:5547` | The search in a panel with rows can have its own prefix. With one that's wider than a cell, such as `>>`, the cursor stands too far left. The port does the same. |
 | `src/plugin/panel.rs:5713` | A click into the session picker's search counts cells as characters. After a wide character such as `界` the cursor lands too far right. The port does the same. |
+| `src/plugin/panel.rs:5007,5587,5776,5877` | In a conversation with a row of shortcuts, a session picker or a preview, clicks, drags and the cursor count rows in another way than drawing, so they land on a different row. The port uses what's drawn (improvement 24), and so does the recorder's copy of red. |
+| `src/plugin/panel.rs:5948` | After dragging a selection at the end of a conversation, the view still follows new messages and moves the text away. The port stays where you dragged, and so does the recorder's copy of red. |
+| `src/plugin/registry.rs:875` | A plugin that loads at the start and needs one that loads on demand is stopped with "dependency cycle prevents activation", although there's no cycle. Read in the code. The port does the same. |
+| `src/plugin/author/cli.rs:316` | In the results of `red plugin check`, the path of a file can keep the tab from the start of a traceback line. Reported by a worker, read in the code. The port does the same. |
+| `src/plugin/rpc.rs:892` | A JSON-RPC plugin may call a method whose name is only spaces, while red refuses to send one itself (line 487). The port does the same. |
 | `src/editor.rs:9837`, `src/plugin/registry.rs:1716`, `src/plugin/rpc_commands.rs:86` | A JSON-RPC plugin starts a command in file A, and you switch to file B, which has the same revision number. If the plugin's edit without a target and the command's result arrive together, B can get the edit. Read in the code, not tried. The port keeps the order. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
