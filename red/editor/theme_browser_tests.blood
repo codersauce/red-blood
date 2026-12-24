@@ -1,0 +1,302 @@
+// Theme recordings and unit cases from src/editor/theme_browser.rs and src/config.rs.
+namespace red.editor
+
+test "theme browser dialog recordings" {
+    provide { RecordingHost } { check_picker_recordings("dialogs", "themes_", [], 14, 387)? }
+}
+
+test "terminal appearance and theme action recordings" {
+    provide { RecordingHost } {
+        // The two editor.test cases that observe plugin notifications need phase 7.
+        let names: Vec<str> = [
+            "editor.theme_browser.tests.detached_theme_browser_forgets_appearance_when_the_attachment_ends",
+            "editor.theme_browser.tests.theme_browser_keeps_working_theme_and_preferences_on_failure",
+        ]
+        check_picker_recordings("lib", "", move names, 2, 6)?
+        check_picker_recordings("editing", "theme", [], 1, 1)?
+    }
+}
+
+test "update_theme_config_replaces_existing_theme_line" {
+    let contents = "# sample\n# theme = \"old-commented.json\"\ntheme = \"mocha.json\"\n\n[keys.normal]\n\"t\" = { PluginCommand = \"ThemeBrowser\" }\n"
+    let updated = update_appearance_config(contents, .Some("kanso-zen.json"), .None, .None, .None)?
+    assert updated == contents.replace("mocha.json", "kanso-zen.json")
+}
+
+test "update_theme_config_appends_theme_when_missing" {
+    let updated = update_appearance_config("[keys.normal]\n", .Some("kanso-pearl.json"), .None, .None, .None)?
+    assert updated == "theme = \"kanso-pearl.json\"\n[keys.normal]\n"
+}
+
+// The recordings stop at editor inputs. These Rust tests also inspect the
+// active config, the worker's output, and the appearance after detachment.
+@derive(Copy)
+priv enum ThemeCase {
+    SetTheme
+    Switching
+    LatestReport
+    FailedSave
+    Filter
+    Disconnect
+}
+
+priv bundle ThemeTestHost = { SaveTestHost, std.tasks.PoolTasks }
+
+test "plugin_theme_choice_updates_the_active_config_and_preserves_its_comments" {
+    provide { ThemeTestHost, MacroTerminal(false) } { check_theme_case("latte.json", .SetTheme)? }
+}
+
+test "theme_browser_keeps_default_fixed_until_the_checkbox_is_enabled" {
+    provide { ThemeTestHost, MacroTerminal(false) } { check_theme_case("latte.json", .Switching)? }
+}
+
+test "theme_browser_resolves_latest_report_after_preview_save_or_cancel" {
+    provide { ThemeTestHost, MacroTerminal(false) } { check_theme_case("andromeda.json", .LatestReport)? }
+}
+
+test "theme_browser_keeps_working_theme_and_preferences_on_failure" {
+    provide { ThemeTestHost, MacroTerminal(false) } { check_theme_case("red.json", .FailedSave)? }
+}
+
+test "theme_browser_tab_and_filter_preserve_query_and_allow_either_appearance" {
+    provide { ThemeTestHost, MacroTerminal(false) } { check_theme_case("red.json", .Filter)? }
+}
+
+test "detached_theme_browser_forgets_appearance_when_the_attachment_ends" {
+    provide { ThemeTestHost, MacroTerminal(false) } { check_theme_case("red.json", .Disconnect)? }
+}
+
+// src/editor.rs:50041 also checks the plugin requests, which need phase 7.
+test "replacing the theme browser restores the original theme" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "hello")
+        let editor = Editor.test_with_size(
+            services, 80, 24, red.config.Config.default(), red.theme.Theme.default(), [move buffer]
+        )?
+        let original = editor.theme().name.clone()
+        let _ = editor.execute(.Pickers(.ThemeBrowser(.Open(.None))), services)?
+        let _ = editor.execute(.Pickers(.ThemeBrowser(.Preview(.Some("lackluster.json")))), services)?
+        assert editor.theme().name == "lackluster"
+        let _ = editor.execute(.Pickers(.OpenPicker(.Some("Replacement"), ["Item"], .None)), services)?
+        assert editor.theme().name == original
+    }
+}
+
+test "theme_classification_uses_canvas_color_and_ignores_declared_type" {
+    provide { SaveTestHost } {
+        let bundled = red.assets.Bundled.open()?
+        let theme = red.theme.load(mut bundled, "kanagawa-lotus.json", red.assets.Roots.from_env())?
+        assert theme.mode() == .Light
+        theme.style.bg = .Some(.Rgba { r: 255, g: 255, b: 255, a: 125 })
+        let (_, background) = resolve_cell_colors(theme.style, theme.style)
+        assert (theme.mode() == .Light) == background.is_light()
+    }
+}
+
+priv fn check_theme_case(
+    fixed: str,
+    example: ThemeCase
+) needs { ThemeTestHost, Terminal, InputSource, std.r#test.Asserts } fails {
+    Error, std.sys.IoError, std.Malformed, red.theme.Error, std.sync.ChannelClosed
+} {
+    let directory = save_test_directory()?
+    defer std.r#test.TempDir.close_quiet(move directory)
+    let path = directory.join("config.toml")?
+    let services = save_test_services()
+    let config = red.config.Config.default()
+    config.theme = fixed.clone()
+    let bundled = red.assets.Bundled.open()?
+    let theme = red.theme.load(mut bundled, fixed, red.assets.Roots.from_env())?
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "test")
+    let editor = Editor.test_with_size(services, 120, 32, move config, move theme, [move buffer])?
+    editor.set_language_reload_source(std.path.OsPath.from_str(path), [])
+    std.sys.write_text(path, "theme = \"$fixed\" # keep\nwrap = false\n")?
+
+    let (saver, worker) = red.system.save.Saver.new<DialogSetting>()
+    defer red.system.save.Worker.close(move worker)
+    scope {
+        let queue = Mutex.new(move saver)
+        let task = fork { worker.run() }
+        defer std.tasks.Task.join_ok(move task)
+        defer {
+            services.layout_writer = .None
+            assert red.system.save.Saver.finish(Mutex.into_inner(move queue))?.is_empty()
+        }
+        services.layout_writer = .Some(queue)
+        match example {
+            .SetTheme => check_theme_command(mut editor, mut services, path)?,
+            .Switching => check_theme_checkbox(mut editor, mut services, path)?,
+            .LatestReport => check_preview_reports(mut editor, mut services, path)?,
+            .FailedSave => check_failed_theme_save(mut editor, mut services, directory.path())?,
+            .Filter => check_theme_filter(mut editor, services)?,
+            .Disconnect => check_theme_disconnect(mut editor, services)?,
+        }
+    }
+}
+
+priv fn check_theme_command(
+    mut editor: Editor,
+    mut services: Services,
+    path: str
+) needs { ThemeTestHost, Terminal, InputSource, std.r#test.Asserts } fails { Error, std.sys.IoError, std.Malformed } {
+    let original = "\"theme\" = \"latte.json\" # user choice\n"
+    std.sys.write_text(path, original)?
+    editor.screen.output.terminal_active = true
+    let _ = editor.execute(.Pickers(.SetTheme("red.json")), services)?
+    complete_test_theme_save(mut editor, mut services)?
+    assert std.sys.Fs.read_text(path)? == original.replace("latte.json", "red.json")
+    assert editor.themes.committed_theme == "red.json"
+
+    let malformed = "[unfinished"
+    std.sys.write_text(path, malformed)?
+    let _ = editor.execute(.Pickers(.SetTheme("latte.json")), services)?
+    complete_test_theme_save(mut editor, mut services)?
+    assert std.sys.Fs.read_text(path)? == malformed
+    assert editor.themes.committed_theme == "red.json"
+}
+
+priv fn check_theme_checkbox(
+    mut editor: Editor,
+    mut services: Services,
+    path: str
+) needs { ThemeTestHost, Terminal, InputSource, std.r#test.Asserts } fails { Error, std.sys.IoError, std.Malformed } {
+    let target = std.path.join(std.path.parent(path) ?? ".", "managed-config.toml")
+    std.sys.Fs.rename(path, target)?
+    std.sys.Fs.symlink(target, path)?
+    let original = std.sys.Fs.read_text(path)?
+    let _ = editor.process_editor_event(.TerminalAppearance(.Dark), services)?
+    assert editor.themes.committed_theme == "latte.json"
+    handle_theme_browser_action(mut editor, .Open(.None), services)?
+    let settings = tty.KeyEvent.new(.Char(std.text.Char('t')), tty.KeyModifiers.CONTROL)
+    let _ = editor.process_editor_event(.Key(settings), services)?
+    let _ = editor.process_editor_event(input_key(.Down), services)?
+    assert editor.settings.config.appearance.mode == .Fixed
+    assert std.sys.Fs.read_text(path)? == original
+    let pair = proposed_theme_pair(editor.settings, editor.themes)
+    assert pair.light_theme == .Some("latte.json")
+    assert pair.dark_theme == .Some("red.json")
+
+    editor.screen.output.terminal_active = true
+    let toggle = input_key(.Char(std.text.Char(' ')))
+    let _ = editor.process_editor_event(toggle, services)?
+    complete_test_theme_save(mut editor, mut services)?
+    assert editor.settings.config.appearance.mode == .Terminal
+    assert editor.themes.committed_theme == "red.json"
+    assert std.sys.Fs.read_text(path)?.contains("theme = \"latte.json\" # keep")
+    let _ = editor.process_editor_event(toggle, services)?
+    complete_test_theme_save(mut editor, mut services)?
+    assert editor.settings.config.appearance.mode == .Fixed
+    let saved = std.sys.Fs.read_text(path)?
+    assert saved.contains("theme = \"red.json\" # keep")
+    assert saved.contains("light_theme = \"latte.json\"")
+    assert saved.contains("wrap = false")
+    assert std.sys.Fs.stat(path)?.kind is .Symlink
+}
+
+priv fn check_preview_reports(
+    mut editor: Editor,
+    mut services: Services,
+    path: str
+) needs { ThemeTestHost, Terminal, InputSource, std.r#test.Asserts } fails { Error, std.sys.IoError, std.Malformed, red.theme.Error } {
+    handle_theme_browser_action(mut editor, .ToggleAutomatic, services)?
+    let _ = editor.process_editor_event(.TerminalAppearance(.Dark), services)?
+    // Phase 7 supplies the plugin-owned handle and checks its release.
+    handle_theme_browser_action(mut editor, .Open(.None), services)?
+    assert editor.themes.theme_preview_base.is_none()
+    handle_theme_browser_action(mut editor, .Preview(.Some("red.json")), services)?
+    let _ = editor.process_editor_event(.TerminalAppearance(.Light), services)?
+    let red_theme = load_theme(mut editor.themes, "red.json")?
+    assert editor.themes.theme.name == red_theme.name
+    assert editor.themes.committed_theme == "andromeda.json"
+    editor.screen.output.terminal_active = true
+    handle_theme_browser_action(mut editor, .Save {
+        name: "red.json", slot: .Some(.Dark), return_to_settings: false
+    }, services)?
+    complete_test_theme_save(mut editor, mut services)?
+    assert editor.themes.committed_theme == "red-light.json"
+    let saved = std.sys.Fs.read_text(path)?
+    assert saved.contains("light_theme = \"red-light.json\"")
+    assert saved.contains("dark_theme = \"red.json\"")
+
+    handle_theme_browser_action(mut editor, .Open(.None), services)?
+    handle_theme_browser_action(mut editor, .Preview(.Some("latte.json")), services)?
+    let _ = editor.process_editor_event(.TerminalAppearance(.Dark), services)?
+    let _ = editor.process_editor_event(input_key(.Esc), services)?
+    assert editor.themes.committed_theme == "red.json"
+    assert std.sys.Fs.read_text(path)? == saved
+}
+
+priv fn check_failed_theme_save(
+    mut editor: Editor,
+    mut services: Services,
+    directory: str
+) needs { ThemeTestHost, Terminal, InputSource, std.r#test.Asserts } fails { Error } {
+    editor.settings.config.appearance = .{
+        mode: .Terminal, light_theme: .Some("missing.json"), dark_theme: .Some("red.json")
+    }
+    for _ in 0..2 { let _ = editor.process_editor_event(.TerminalAppearance(.Light), services)? }
+    assert editor.themes.committed_theme == "red.json"
+    assert editor.notifications.notifications.records().len() == 1
+    let config = editor.settings.config.appearance.clone()
+    editor.set_language_reload_source(std.path.OsPath.from_str(directory), [])
+    handle_theme_browser_action(mut editor, .Open(.None), services)?
+    handle_theme_browser_action(mut editor, .Preview(.Some("latte.json")), services)?
+    editor.screen.output.terminal_active = true
+    handle_theme_browser_action(mut editor, .Save {
+        name: "latte.json", slot: .Some(.Light), return_to_settings: false
+    }, services)?
+    complete_test_theme_save(mut editor, mut services)?
+    assert editor.settings.config.appearance == config
+    assert editor.themes.committed_theme == "red.json"
+    assert editor.themes.theme.mode() == .Dark
+    assert editor.dialogs.current_dialog.is_some()
+}
+
+priv fn check_theme_filter(
+    mut editor: Editor,
+    services: Services
+) needs { ActionServices, std.r#test.Asserts } fails { Error } {
+    handle_theme_browser_action(mut editor, .ToggleAutomatic, services)?
+    let _ = editor.process_editor_event(.TerminalAppearance(.Dark), services)?
+    handle_theme_browser_action(mut editor, .Open(.None), services)?
+    let _ = editor.process_editor_event(.Paste("Latte"), services)?
+    assert editor.themes.theme_preview_base.is_none()
+    let _ = editor.process_editor_event(input_key(.Tab), services)?
+    assert editor.themes.theme.mode() == .Light
+    let _ = editor.process_editor_event(.Key(tty.KeyEvent.new(.BackTab, tty.KeyModifiers.SHIFT)), services)?
+    assert editor.themes.theme.mode() == .Dark
+    let show_all = tty.KeyEvent.new(.Char(std.text.Char('r')), tty.KeyModifiers.CONTROL)
+    let _ = editor.process_editor_event(.Key(show_all), services)?
+    assert editor.themes.theme.mode() == .Light
+    let _ = editor.process_editor_event(input_key(.Enter), services)?
+    assert editor.settings.config.appearance.dark_theme == .Some("latte.json")
+    assert editor.settings.config.theme == "red.json"
+    assert editor.themes.committed_theme == "latte.json"
+    assert editor.dialogs.current_dialog.is_none()
+}
+
+priv fn check_theme_disconnect(
+    mut editor: Editor,
+    services: Services
+) needs { ActionServices, std.r#test.Asserts } fails { Error } {
+    toggle_theme_switching(mut editor, services)?
+    let _ = editor.process_editor_event(.TerminalAppearance(.Light), services)?
+    assert editor.themes.committed_theme == "red-light.json"
+    editor.client_disconnected()
+    assert editor.themes.terminal_appearance.is_none()
+    assert editor.themes.committed_theme == "red-light.json"
+    let _ = editor.process_editor_event(.TerminalAppearance(.Dark), services)?
+    assert editor.themes.committed_theme == "red.json"
+}
+
+priv fn complete_test_theme_save(
+    mut editor: Editor,
+    mut services: Services
+) needs { ThemeTestHost, Terminal, InputSource } fails { Error } {
+    let trace = new_trace(move red.system.logger.Logger.disabled())
+    defer close_trace(move trace)
+    let frame = Frame.new(services.now)
+    let painter = Painter.new(120, 32)
+    await_theme_save(mut editor, mut services, mut frame, mut painter, mut trace)?
+}
