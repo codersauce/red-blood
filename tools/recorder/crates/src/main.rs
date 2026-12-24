@@ -38,6 +38,8 @@ fn main() {
         Some("line-breaks") => unicode::line_breaks(),
         Some("identifiers") => unicode::identifiers(),
         Some("alphanumeric") => unicode::alphanumeric(),
+        Some("word-kinds") => unicode::word_kinds(),
+        Some("word-ends") => unicode::word_ends(),
         Some("old-widths") => unicode::old_widths(),
         other => panic!("unknown library {other:?}"),
     }

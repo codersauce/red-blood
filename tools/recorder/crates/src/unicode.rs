@@ -2,6 +2,7 @@
 
 use crate::{list, quote, Random};
 use unicode_linebreak::{break_property, linebreaks, BreakOpportunity};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
 pub fn break_classes() {
@@ -67,4 +68,43 @@ pub fn line_breaks() {
         });
         println!(r#"{{"text":{},"breaks":{}}}"#, quote(&text), list(breaks));
     }
+}
+
+/// Texts with a place for one character. How words end around it tells all kinds of characters apart.
+const PLACES: [(&str, &str); 16] = [
+    ("", ""), ("a", ""), ("", "a"), ("a", "a"), ("1", "1"), ("א", "א"), ("ア", "ア"), ("_", "_"), (" ", " "), ("\r", "\n"), ("🇦", "🇧"),
+    ("👩\u{200d}", ""), ("a'", ""), ("א\"", ""), ("1,", ""), ("", "\u{301}a"),
+];
+
+/// One digit for each of `PLACES`: 1 if a word ends right before the character, 2 right after it, 3 both.
+pub fn word_kinds() {
+    stretches(0..=0x10ffff, |code| {
+        let Some(c) = char::from_u32(code) else { return "-".into() };
+        let digit = |(before, after): &(&str, &str)| {
+            let ends = word_ends_of(&format!("{before}{c}{after}"));
+            let place = before.len();
+            let starts = place == 0 || ends.contains(&place);
+            (u8::from(starts) + 2 * u8::from(ends.contains(&(place + c.len_utf8())))).to_string()
+        };
+        PLACES.iter().map(digit).collect()
+    });
+}
+
+/// Texts of random characters of every kind, and where their words end, in bytes.
+pub fn word_ends() {
+    const PIECES: [&str; 68] = [
+        "a", "B", "é", "ß", "0", "9", "_", "'", "\"", ":", ",", ".", ";", " ", "  ", "\t", "\r", "\n", "\r\n", "\u{b}", "\u{85}", "\u{2028}", "\u{a0}", "\u{202f}",
+        "\u{2009}", "\u{3000}", "-", "+", "(", "}", "=", "/", "·", "’", "‘", "․", "״", "׳", "א", "ש", "ア", "ー", "ｶ", "゛", "あ", "世", "界", "한", "ᄀ", "ก", "ำ", "က", "\u{301}",
+        "\u{200d}", "\u{200b}", "\u{ad}", "\u{feff}", "🇦", "🇧", "👩", "🏽", "❤\u{fe0f}", "٣", "५", "ⓜ", "Ⓜ", "ℹ", "ʰ",
+    ];
+    let mut random = Random(29);
+    for _ in 0..6000 {
+        let count = 1 + random.below(12);
+        let text = random.text(&PIECES, count);
+        println!(r#"{{"text":{},"ends":{}}}"#, quote(&text), list(word_ends_of(&text).iter().map(usize::to_string)));
+    }
+}
+
+fn word_ends_of(text: &str) -> Vec<usize> {
+    text.split_word_bound_indices().map(|(start, word)| start + word.len()).collect()
 }
