@@ -50,7 +50,7 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 - Don't run `play-recordings`, `blood build` and `blood test` for the same package at the same time. One of them stops with "superseded".
 - `tools/compare-keys --runs 2000 --from 20000`: 1,992 passed on 2026-12-23. The other eight stop at `0`, `^` or `$` in a partly scrolled line, a known difference.
 - `tools/compare-keys --edit` types random keys that also change the text.
-- `tools/crash-red` kills the editor, see above.
+- `tools/crash-red` kills the editor, see above. `tools/check-recovery` runs the other three tests under "Crashes" in `PLAN.md`, except for the detached session of phase 9.
 - `tools/check-linux` for Linux arm64. It skips the tests of packages that still contain `todo.port`, such as `red/editor`, and lists them as not finished.
 
 ## Learned, not written down elsewhere
