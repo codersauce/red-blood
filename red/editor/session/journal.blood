@@ -28,6 +28,7 @@ priv enum JournalFailure {
 }
 
 /// Shorter than the time between two typed keys, but long enough for hundreds of a macro's edits.
+/// By the real clock, since a macro can run for seconds within one turn of the main loop.
 priv const PATH_CHECK_INTERVAL: u64 = 100_000_000
 
 priv struct ActionJournal {
@@ -42,6 +43,8 @@ priv struct ActionJournal {
     priv retry_at: Option<u64>
     /// When a record last checked the path of the session's folder.
     priv path_checked_at: Option<u64> = .None
+    /// Records came after that check, so another one is due soon.
+    priv path_unchecked: bool = false
     /// Include directory slots for snapshot invalidation only.
     priv changed: Set<red.text.buffer.BufferId>
     priv order_changed: bool
@@ -200,7 +203,7 @@ priv fn finish_journal_action(mut editor: Editor, services: Services) needs { Se
     let .Some(journal) = editor.documents.journal.take() else { return }
     seal_journal_action(mut journal, editor.documents)
     if journal.failure != .Some(.Staging) &&
-        (!journal.waiting.is_empty() || journal.failure.is_some()) &&
+        (!journal.waiting.is_empty() || journal.failure.is_some() || path_check_due(journal)) &&
         services.now.monotonic >= (journal.retry_at ?? 0) {
         if (try publish_journal(mut journal, mut editor.sessions, services, false)) is .Err(error) {
             journal.warning = .Some(move error.message)
@@ -227,8 +230,7 @@ priv fn seal_journal_action(mut journal: ActionJournal, documents: Documents) {
 /// Repair first, and never consume a frame on behalf of maintenance.
 priv fn flush_journal(
     mut journal: ActionJournal,
-    mut files: SessionFiles,
-    now: u64
+    mut files: SessionFiles
 ) -> red.session.JournalPosition needs { SessionStorage } fails { red.session.Error } {
     if journal.failure == .Some(.Staging) { fail .Journal("incomplete journal action") }
     let .Some(writer) = files.journal.take() else { fail .Journal("journal is not open") }
@@ -249,11 +251,14 @@ priv fn flush_journal(
     while journal.waiting.front() is .Some(frame) {
         let next = next_journal_position(position)?
         journal.failure = .Some(.Append)
-        if journal.path_checked_at is .Some(checked) && now >= checked && now - checked < PATH_CHECK_INTERVAL {
-            position = writer.append_more(claim, frame.action, frame.unsaved_work)?
+        let now = std.sys.Clock.now()
+        if journal.path_checked_at is .Some(checked) && now.saturating_sub(checked) < PATH_CHECK_INTERVAL {
+            position = writer.append_more(claim, frame.action, frame.unsaved_work, { _ => () })?
+            journal.path_unchecked = true
         } else {
             position = writer.append(claim, frame.action, frame.unsaved_work, { _ => () })?
             journal.path_checked_at = .Some(now)
+            journal.path_unchecked = false
         }
         if position != next {
             block_journal(mut journal, "invalid append acknowledgment")
@@ -262,7 +267,17 @@ priv fn flush_journal(
         retire_journal_frame(mut journal)
         journal.failure = .None
     }
+    if path_check_due(journal) {
+        journal.failure = .Some(.Maintenance)
+        writer.verify_path(claim)?
+        journal.failure = .None
+        journal.path_unchecked = false
+    }
     position
+}
+
+priv fn path_check_due(journal: ActionJournal) -> bool needs { std.sys.Clock } {
+    journal.path_unchecked && std.sys.Clock.now().saturating_sub(journal.path_checked_at ?? 0) >= PATH_CHECK_INTERVAL
 }
 
 priv fn accept_journal_retry(
@@ -324,12 +339,11 @@ priv fn publish_journal(
     services: Services,
     sync: bool
 ) -> red.session.JournalPosition needs { SessionStorage } fails { Error } {
-    let now = services.now.monotonic
     let position = try {
         let .Some(host) = services.session else { fail red.session.Error.Journal("missing session host") }
         host.files.with({ files =>
             let maintenance = journal.failure == .Some(.Maintenance)
-            let end = flush_journal(mut journal, mut files, now)?
+            let end = flush_journal(mut journal, mut files)?
             if sync || maintenance {
                 journal.failure = .Some(.Maintenance)
                 sync_journal_end(files, end)?
