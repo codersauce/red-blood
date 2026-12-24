@@ -15,6 +15,8 @@ priv linear struct SessionFiles {
     priv journal: Option<red.session.JournalWriter>
     /// The marker to take back if the start fails.
     priv replaying: Option<red.session.ReplayMarker> = .None
+    /// The folder couldn't be made at the start, for example on a full disk. The first snapshot tries again.
+    priv unclaimed: Option<red.session.SessionStore> = .None
 }
 
 /// The worker borrows only the queues. The mutex lends the linear files to
@@ -52,6 +54,11 @@ priv struct SessionManager {
     priv config_dir: std.path.OsPath
     priv sessions_root: std.path.OsPath
     priv first: Option<FirstSnapshot>
+    /// The first snapshot failed, and red goes on without crash recovery. It tries again once all texts together are
+    /// shorter than this.
+    priv late: Option<u64> = .None
+    /// The last attempt failed because of the text, not because of the disk.
+    priv text_refused: bool = false
     priv position: red.session.JournalPosition
     priv force_due: bool = false
     priv active_window: Option<red.editing.window.WindowId> = .None
@@ -113,6 +120,15 @@ pub fn SessionHost.writer(
     (move result)?
 }
 
+/// Without a claim, the first snapshot starts the worker later.
+pub fn SessionHost.start_writer(host: SessionHost) needs { std.sys.Fs } fails { Error } {
+    if host.files.with({ files => files.claim.is_none() && files.unclaimed.is_some() }) { return }
+    let writer = host.writer()?
+    if host.requests.try_send(.Start(move writer)).is_err() {
+        fail Error { message: "session writer stopped before startup" }
+    }
+}
+
 /// After joining, release the queues, sync and close the journal, then release
 /// workspace and editor claims. Attempt all releases and report every failure.
 /// On startup failure consume only occupied slots. Never remove recovery files.
@@ -120,11 +136,12 @@ pub fn SessionHost.close(move host: SessionHost) needs { std.sys.Fs, std.os.Libc
     let SessionHost { files, requests, replies } = move host
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move replies)
-    let SessionFiles { journal, workspace, claim, replaying } = Mutex.into_inner(move files)
+    let SessionFiles { journal, workspace, claim, replaying, .. } = Mutex.into_inner(move files)
     let failures: Vec<str> = []
     if move journal is .Some(writer) {
         if claim is .Some(owner) {
-            if (try writer.sync(owner, { _ => () })) is .Err(error) {
+            // The editor has warned about a journal that a failed write stopped, for as long as it stayed so.
+            if writer.is_ready() && (try writer.sync(owner, { _ => () })) is .Err(error) {
                 failures.push(move session_error(error).message)
             }
         } else {
@@ -137,7 +154,7 @@ pub fn SessionHost.close(move host: SessionHost) needs { std.sys.Fs, std.os.Libc
     }
     if move claim is .Some(owner) {
         if replaying is .Some(marker) {
-            collect_session_error(mut failures, try red.session.abandon_replay(owner, marker, { _ => () }))
+            collect_session_error(mut failures, try red.session.abandon_replay_again(owner, marker))
         }
         collect_session_error(mut failures, try red.session.EditorClaim.release(move owner))
     }
@@ -174,14 +191,13 @@ priv fn session_writer_target(
     claim.writer() catch { error => fail session_error(error) }
 }
 
-priv fn open_session_journal(
+/// The first snapshot is saved, so the marker of a replay or a fallback has done its work.
+priv fn finish_marked_start(
     mut files: SessionFiles,
     first: FirstSnapshot,
-    checkpoint: red.session.JournalCheckpoint
+    generation: u64
 ) needs { SessionStorage } fails { red.session.Error } {
-    if files.journal.is_some() { fail .Journal("journal already open") }
     let assert .Some(claim) = files.claim
-    let generation = checkpoint.generation
     match first {
         .Initial => {},
         .Replayed { marker, end } => {
@@ -190,15 +206,16 @@ priv fn open_session_journal(
         },
         .Archived { marker, .. } => red.session.finish_set_aside(claim, marker, generation, { _ => () })?,
     }
-    let writer = red.session.JournalWriter.open(claim, checkpoint, { _ => () })?
-    install_journal_writer(mut files, move writer)?
 }
 
-/// An error that comes from the restored text would come back every time. So
-/// the marker stays, and the next --resume opens the snapshot without the journal.
-priv fn judge_failed_start(services: Services, error: red.session.Error) {
-    if error.may_pass() { return }
-    if services.session is .Some(host) { host.files.with { files => files.replaying = .None } }
+priv fn open_session_journal(
+    mut files: SessionFiles,
+    checkpoint: red.session.JournalCheckpoint
+) needs { SessionStorage } fails { red.session.Error } {
+    if files.journal.is_some() { fail .Journal("journal already open") }
+    let assert .Some(claim) = files.claim
+    let writer = red.session.JournalWriter.open(claim, checkpoint, { _ => () })?
+    install_journal_writer(mut files, move writer)?
 }
 
 priv fn trim_session_journal(
@@ -259,7 +276,11 @@ priv fn session_capture_due(
     now: u64
 ) -> bool needs { red.syntax.highlighter.Queries } {
     let .Some(manager) = editor.sessions.take() else { return false }
-    let forced = manager.first.is_some() || reason != .Periodic
+    if !may_start_late(manager, editor.documents) {
+        editor.sessions = .Some(move manager)
+        return false
+    }
+    let forced = (manager.first.is_some() && manager.late.is_none()) || reason != .Periodic
     let due = forced || manager.force_due || now.saturating_sub(manager.last_snapshot_at) >= manager.snapshot_interval
     let attempt = due && manager.in_flight.is_none()
     if attempt {
@@ -271,6 +292,17 @@ priv fn session_capture_due(
     let current = session_is_saved(manager, editor.documents)
     editor.sessions = .Some(move manager)
     attempt && (forced || !current)
+}
+
+priv fn may_start_late(manager: SessionManager, documents: Documents) -> bool {
+    let .Some(limit) = manager.late else { return true }
+    text_size(documents) < limit
+}
+
+priv fn text_size(documents: Documents) -> u64 {
+    let size: u64 = 0
+    for buffer in documents.buffers { size += buffer.byte_len() }
+    size
 }
 
 // A blocked journal needs another attempt, even if nothing else changed.

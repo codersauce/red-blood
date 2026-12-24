@@ -2,18 +2,22 @@
 
 On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** nothing right now.
+**Ready to merge:** `phase-7-packages`, PR #8, once its run in the CI is done. One test is expected to fail there, because of `native_install` (question 1).
 
 **Merged into `main`:** all of `phase-7` (PR #2, 5ead1e21): panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
-**Now:** `phase-7-packages`, two parts that go to `main` together, as soon as PRs #3, #5, #6 and #7 are there. The first session pushes them together. Then I merge `main`, push and open the PR.
+**In PR #8,** on top of `main` at 2c940442:
 
 - **The screens of the package manager and of the language tools.** Ada's seven findings are fixed. 46 of the 47 recorded sessions match Rust red in every step. The last one is question 1 below.
 - **What plugins ask of language servers:** symbols, references, inlay hints, and the four plain actions such as hover. All 24 recorded sessions match, with 939 steps. Ada's seven findings are fixed.
 - **`:plugin-status` works now.** Its screen was there, but the command still said that it isn't ported, and long paths in it wrapped in other places. Eight new sessions, 1,176 steps.
 - **A gap from before is closed:** after `o` or `O`, plugins only heard of the text. Now they also hear of the mode and the cursor, as in Rust red.
 
-**Next:** what's left of phase 7: the old sessions that packages brought along, and the last places that still say "not ported yet".
+**Next, on `phase-7-rest`:**
+
+- **B28 of the audit: plugins get their data back after a crash,** and packages take over fields of old sessions. Written and tested. Two calls are missing, in `red/editor/session/revisions.blood` and `red/startup.blood`. I add them on top of the first session's next push, and Ada reviews them.
+- **The check for improvement 22 is done:** four scenes, each from a plugin in Lua and from a program, lead to the same screens in Rust red and in the port.
+- Port catch-up has B27, B1, B24, B32 and the plugin half of B23, and takes `Later.Plugins` away.
 
 ## Files I'm changing
 
@@ -21,6 +25,7 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 
 - **New in `red/editor`:** `plugin_manager/`, `package_actions/`, `pack_tools/`
 - **A few lines each in `red/editor`:** `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices,host_tests}.blood`, `plugin_recordings/`, `recordings/suite.blood`
+- **On `phase-7-rest`:** `plugins/session_data.blood` (new), `state/sessions.blood`, `red/onboarding/preferences/storage.blood`, then a line each in `session/revisions.blood` and `red/startup.blood`
 - **Elsewhere:** `red/plugin/`, and `red/system/private_storage.blood`, where a lock is opened inside its folder now
 - **For calls to language servers:** new `plugins/{server_requests,server_answers}.blood` and `red/plugin/calls/language.blood`, and a few lines in `language_servers/{documents,requests}.blood`, `lookups/state.blood`, `plugins/{requests,background}.blood`, `recordings/{servers,suite,play}.blood`, `file_vim/{apply,commands}.blood` and `events/finish.blood`
 
@@ -29,7 +34,6 @@ The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `
 ## For the other sessions
 
 - **Second:** `setup_language_server` in `pack_tools/setup.blood` is what your hint can call. The package screens call your `reload_languages`.
-- **Second:** `Later.WorkspaceIndex` in `red/config/later.blood` has no use any more.
 - **Fourth:** `state/pickers.blood` and `plugins/{dialogs,requests}.blood` are yours for the composer.
 
 ## For the morning

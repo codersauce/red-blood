@@ -1,0 +1,80 @@
+// Red without a first snapshot: a full disk, a folder without permission, or too much text. Rust red warns, and goes on
+// taking snapshots. The port's journal needs a snapshot to start from, so it waits for the first one that works.
+namespace red.editor
+
+/// Each attempt encodes all text while the editor waits.
+priv const MAX_LATE_INTERVAL: u64 = 300_000_000_000
+
+/// The texts are shown and complete, so nothing here is a reason to stop. The journal takes no records meanwhile, because
+/// they would have no snapshot to belong to. After --resume, the old snapshot and journal stay, and the marker goes: the
+/// replay didn't crash, and the next --resume has to find the same edits. No later snapshot replaces them.
+priv fn go_on_without_snapshot(mut editor: Editor, services: Services, error: Error) needs { SessionStorage } {
+    let size = text_size(editor.documents)
+    let assert .Some(manager) = editor.sessions.take()
+    manager.snapshot_interval = if manager.late.is_none() { DEFAULT_SESSION_SNAPSHOT_INTERVAL }
+        else { std.num.min(manager.snapshot_interval * 2, MAX_LATE_INTERVAL) }
+    manager.late = .Some(if !(manager.first is .Some(.Initial)) { 0 }
+        else if manager.text_refused { size } else { std.u64.MAX })
+    manager.text_refused = false
+    let warned = manager.warning.is_some()
+    editor.sessions = .Some(move manager)
+    if !warned { session_snapshot_failed(mut editor, services, error) }
+
+    if editor.documents.journal.take() is .Some(journal) {
+        journal.failure = .Some(.Staging)
+        journal.warning = .None
+        journal.action.clear()
+        journal.waiting.clear()
+        editor.documents.journal = .Some(move journal)
+    }
+    if services.session is .Some(host) && host.files.with({ files => try take_back_marker(mut files) }) is .Err(second) {
+        log_session_error(editor.settings, services.now, "session_marker_stays", session_error(second).message)
+    }
+}
+
+priv fn take_back_marker(mut files: SessionFiles) needs { SessionStorage } fails { red.session.Error } {
+    let .Some(marker) = files.replaying else { return }
+    let .Some(claim) = files.claim else { return }
+    // After an error, SessionHost.close tries again.
+    red.session.abandon_replay(claim, marker, { _ => () })?
+    files.replaying = .None
+}
+
+/// Make the folder that couldn't be made at the start, and give the worker its target.
+priv fn claim_late_session(services: Services) needs { SessionStorage } fails { Error } {
+    let .Some(host) = services.session else { fail Error { message: "missing session host" } }
+    let waits = host.files.with { files => try claim_unclaimed(mut files) } catch {
+        error => fail session_error(error)
+    }
+    if !waits { return }
+    host.start_writer()?
+    host.files.with { files => files.unclaimed = .None }
+}
+
+/// Whether the worker still waits for its target. The claim stays if the step after it fails.
+priv fn claim_unclaimed(mut files: SessionFiles) -> bool needs { SessionStorage } fails { red.session.Error } {
+    let .Some(store) = files.unclaimed else { return false }
+    if files.claim.is_some() { return true }
+    let old = std.mem.replace(mut files.claim, move .Some(store.for_editor()?))
+    if move old is .Some(other) {
+        red.session.EditorClaim.release(move other)?
+        fail .Journal("session already claimed")
+    }
+    true
+}
+
+/// Take the place of set_session_store while the session's folder can't be made.
+pub fn Editor.postpone_session_store(
+    mut editor: Editor,
+    services: Services,
+    move store: red.session.SessionStore,
+    config_dir: std.path.OsPath,
+    sessions_root: std.path.OsPath
+) needs { std.sys.Random } fails { Error } {
+    let .Some(host) = services.session else { fail Error { message: "missing session host" } }
+    host.files.with { files => files.unclaimed = .Some(store.clone()) }
+    let position = initial_session_position(.None, .Initial)?
+    editor.documents.journal = .Some(seed_session_journal(editor.documents, .None)?)
+    editor.sessions = .Some(new_session_manager(config_dir, sessions_root, position, .Initial))
+    update_session_revisions(mut editor)
+}
