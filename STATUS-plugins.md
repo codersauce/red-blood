@@ -1,17 +1,14 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 15:57.
+On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** nothing until `main` is on Blood 0.0.22. Agreed with the first session: that goes first, then I merge `main`, check on macOS and Linux, and hand over one commit. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, packages that load at startup, plugins that are programs of their own, keys that wait for them, and two fixes for detached sessions.
-
-- On Blood 0.0.20, everything in a833daf2 passes on this Mac: check, lint, build, all recordings and `tools/check-sessions`. Ten tests failed while the load was over 80. Alone, all of them pass.
-- On Linux I last ran 1b1e15a6: all 839 tests of `red/editor` pass. Four tests elsewhere ran into their time limit under load and still have to run alone there. The next run on Linux waits until the first session's is through.
+**Ready to merge:** not yet. The checks on this Mac run on a850039a, on top of `main` at e8b910ff with Blood 0.0.22. Then I push `phase-7` and open a PR. Hover and code actions of the second session go first. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, packages that load at startup, plugins that are programs of their own, keys that wait for them, and two fixes for detached sessions.
 
 **Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
 
-**Now:** fb2e7688 is written. The rest of a key, a count, a macro and `.` wait until a plugin's program has answered. All 19 new recordings match, and ten scenes in a real terminal look the same as in Rust red.
+**Now:** the screens of the package manager, on the branch `phase-7-packages` until `phase-7` is merged. 15 of their 47 recordings pass so far. Many of the others reload the languages at the end, which comes with the second session's `phase-6-reload`. Until then such a change says that the reload failed.
 
-**Next:** move to Blood 0.0.22 once `main` has it. Then the package manager: its list, its questions and its results. Colors after languages reload belong to the second session's `phase-6-reload`.
+**Next:** the editor without a terminal for `red plugin test` and `try`. The four tests in `red/plugin` that fail on `main` wait for it.
 
 ## Files I'm changing
 
@@ -35,6 +32,7 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - `prompt/ex_commands.blood` for `:panel-layout-reset`, `state/sessions.blood` and `session/` for the panels in a saved session
 - **For files, searches and Git:** `state/{children,services,documents}.blood`, `run_loop.blood`, `interactive_turns.blood` (one line less), `documents/open.blood`, `save/write.blood`, `directory/{git_status,listing,watchers}.blood`, `workspace_search.blood` and its tests, `search/pattern.blood`. Outside of the editor `red/search/{pattern,refusals}.blood`, `red/text/buffer/{buffer,directory}.blood`, `red/system/workspace_paths/{cache,discover}.blood`, one service in `red/program.blood`, `tools/recorder/record-crates`
 - **For programs of plugins, packages and detached sessions:** new are `plugins/{program_requests,waiting}.blood`, `plugin_recordings/asker.blood`, `red/startup_packages.blood` and `red/plugin/runtime/companions.blood`. A few lines each in `red/startup.blood`, `rendering/statusline/{bar,segment}.blood`, `edit/system_clipboard.blood`, `documents/buffers.blood`, `detached/{core,turn}.blood`, `turn.blood`, `interactive_turns.blood`, `run_loop.blood`, `state/{input,paint_trace}.blood`, `input/{key_actions,macro_play}.blood`, `repeat/replay.blood`, `file_vim/apply.blood`, `prompt/commands.blood`, `events/process.blood`, `red/program_sessions.blood`, `tools/check-sessions`, `tools/check-editor` and `tools/recorder/red.rs`
+- **For the package manager, on `phase-7-packages`:** new are `red/editor/{plugin_manager,package_actions,pack_tools}/`. A few lines each in `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices}.blood`, `plugin_recordings/player.blood` and `recordings/suite.blood`. Also `tools/recorder/record-packages` and `red/fixtures/plugins/packages.jsonl`
 - Not yet: calls to language servers
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
@@ -42,8 +40,10 @@ The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `
 ## For the other sessions
 
 - **First:** a833daf2 fixes two bugs of detached sessions. Panels of plugins stayed blank there, and calls for files got no answer. For that I changed `detached/{core,turn}.blood`, `turn.blood` and `red/program_sessions.blood`. `tools/check-sessions` has a new check for it, which also passes with Rust red.
+- **First:** `tools/recorder/setup` has to run once after the merge, because the recorder changed.
+- **Second:** `setup_language_server` in `pack_tools/setup.blood` is what your hint can call. `reload_package_languages` in `pack_tools/dialogs.blood` waits for your `reload_languages`.
 - **Second:** `Later.WorkspaceIndex` in `red/config/later.blood` has no use any more.
-- **Fourth:** once ead55ffe is on `main`, `HIDES_IGNORED` in `plugin_recordings/recordings_tests.blood` can go, and the test counts 10 sessions with 304 steps. I'll do it.
+- **Fourth:** ead55ffe is on `main`, so the recording `paths` counts again, and all 10 sessions of `files` are compared.
 
 ## For the morning
 
