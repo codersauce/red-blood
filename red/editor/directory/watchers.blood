@@ -8,6 +8,9 @@ priv const MIN_WATCH_INTERVAL_MS: u64 = 100
 // Stop recursive traversal before sorting by lossy relative path.
 priv const MAX_WATCH_ENTRIES: u64 = 50_000
 
+// Keep one chunk of names per directory, as in the workspace walker.
+priv const DIRECTORY_CHUNK_BYTES: u64 = 32 * 1024
+
 priv struct DirectoryWatcher {
     priv path: str
     priv snapshot: std.json.Value
@@ -22,14 +25,18 @@ priv fn watch_directory(
     watch_id: i32,
     move path: str,
     recursive: bool,
-    interval_ms: u64
+    interval_ms: u64 = 250
 ) needs { WatchRegistration } {
-    todo.port("src/editor.rs:11790 watch_directory")
+    let snapshot = directory_watch_snapshot(path, recursive)
+    let interval = std.num.max(interval_ms, MIN_WATCH_INTERVAL_MS).saturating_mul(1_000_000)
+    watchers.insert(watch_id, DirectoryWatcher {
+        path: move path, snapshot, last_checked: std.sys.Clock.now(), recursive, interval
+    })
 }
 
 /// The caller invalidates tree paths even if this ID is absent.
 priv fn unwatch_directory(mut watchers: Map<i32, DirectoryWatcher>, watch_id: i32) {
-    todo.port("src/editor.rs:11804 unwatch_directory")
+    let _ = watchers.remove(watch_id)
 }
 
 /// Service background checks each due watch once and advances last_checked
@@ -38,13 +45,46 @@ priv fn poll_directory_watchers(
     mut watchers: Map<i32, DirectoryWatcher>,
     now: u64
 ) -> Vec<(i32, std.json.Value)> needs { DirectoryScan, RawDirectoryScan } {
-    todo.port("src/editor.rs:15433 poll_directory_watchers")
+    let changes: Vec<(i32, std.json.Value)> = []
+    for i in 0..watchers.len() {
+        let id = watchers.keys_view()[i]
+        let watcher = watchers.values_view_mut()
+        if now.saturating_sub(watcher[i].last_checked) < watcher[i].interval { continue }
+        watcher[i].last_checked = now
+        let next = directory_watch_snapshot(watcher[i].path, watcher[i].recursive)
+        if next == watcher[i].snapshot { continue }
+        watcher[i].snapshot = move next
+        let payload = if watcher[i].recursive {
+            watcher[i].snapshot.clone()
+        } else {
+            directory_listing(watcher[i].path)
+        }
+        changes.push((id, move payload))
+    }
+    changes
+}
+
+// Phase 7 supplies the registry callback. Notify outside the map traversal,
+// since a handler can replace or remove a watch.
+priv fn service_directory_watchers(
+    mut watchers: Map<i32, DirectoryWatcher>,
+    now: u64,
+    notify: (str, move std.json.Value) -> () fails E
+) needs { DirectoryScan, RawDirectoryScan } fails E {
+    let changes = poll_directory_watchers(mut watchers, now)
+    for change in move changes {
+        notify("filesystem:changed:${change.0}", move change.1)?
+    }
 }
 
 /// Improvement 7. The loop waits until the earliest saturating deadline,
 /// or u64.MAX when there are no watches.
 priv fn directory_watch_deadline(watchers: Map<i32, DirectoryWatcher>) -> u64 {
-    todo.port("improvement 7 directory_watch_deadline")
+    let deadline = std.u64.MAX
+    for watcher in watchers.values_view() {
+        deadline = std.num.min(deadline, watcher.last_checked.saturating_add(watcher.interval))
+    }
+    deadline
 }
 
 /// On Unix the flat signature follows the root, .gitignore and .ignore.
@@ -53,14 +93,37 @@ priv fn directory_watch_snapshot(
     path: str,
     recursive: bool
 ) -> std.json.Value needs { DirectoryScan, RawDirectoryScan } {
-    todo.port("src/editor.rs:30152 directory_watch_snapshot")
+    if recursive { return directory_snapshot(path, true) }
+    let root = std.path.OsPath.from_str(path)
+    let snapshot = std.json.object()
+    snapshot.push("path", .Str(path.clone()))
+    snapshot.push("directory", directory_signature(root))
+    snapshot.push("gitignore", directory_signature(root.join_str(".gitignore")))
+    snapshot.push("ignore", directory_signature(root.join_str(".ignore")))
+    snapshot.finish()
 }
 
 /// Count and XOR DefaultHasher hashes of raw entry names. Test-only on Unix.
 priv fn directory_entry_fingerprint(
     path: std.path.OsPath
 ) -> Option<(u64, u64)> needs { RawDirectoryScan } {
-    todo.port("src/editor.rs:30181 directory_entry_fingerprint")
+    let dir = std.os.DirFd.open_dir_bytes(path.view_of()) ?? return .None
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let fingerprint: u64 = 0
+    let bytes = std.bytes.Bytes.new()
+    while (cursor.next(dir, mut buffer, DIRECTORY_CHUNK_BYTES) ?? .None) is .Some(entry) {
+        let name = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        // Rust hashes a Unix OsString as a length-prefixed slice of bytes.
+        bytes.clear()
+        bytes.push_u64_le(name.len())
+        bytes.push_bytes(name)
+        fingerprint ^= std.crypto.siphash13(0, 0, bytes)
+        count += 1
+    }
+    .Some((count, fingerprint))
 }
 
 /// Recursive traversal uses non-following metadata and raw paths, skips
@@ -69,5 +132,63 @@ priv fn directory_snapshot(
     path: str,
     recursive: bool
 ) -> std.json.Value needs { DirectoryScan, RawDirectoryScan } {
-    todo.port("src/editor.rs:30198 directory_snapshot")
+    if !recursive { return directory_listing(path) }
+    let root = std.path.OsPath.from_str(path)
+    let pending: Vec<std.path.OsPath> = [std.path.OsPath.new()]
+    let entries: Vec<(str, std.sys.Stat)> = []
+    while entries.len() < MAX_WATCH_ENTRIES {
+        let .Ok(relative) = try pending.pop() else { break }
+        snapshot_directory_entries(root, relative, mut entries, mut pending)
+    }
+    entries.sort_by { left, right => left.0.cmp(right.0) }
+    let rows: Vec<std.json.Value> = []
+    for entry in move entries {
+        let row = std.json.object()
+        row.push("path", .Str(move entry.0))
+        row.push("directory", .Bool(entry.1.kind == .Dir))
+        row.push("length", std.json.Value.from_u64(entry.1.len))
+        row.push("modified", directory_modified(entry.1))
+        rows.push(row.finish())
+    }
+    let snapshot = std.json.object()
+    snapshot.push("path", .Str(path.clone()))
+    snapshot.push("entries", .List(move rows.items))
+    snapshot.push("recursive", .Bool(true))
+    snapshot.finish()
+}
+
+priv fn directory_signature(path: std.path.OsPath) -> std.json.Value needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(path) ?? return .Null
+    let values: Vec<std.json.Value> = [
+        .Bool(info.kind == .Dir), std.json.Value.from_u64(info.len), directory_modified(info)
+    ]
+    .List(move values.items)
+}
+
+priv fn directory_modified(info: std.sys.Stat) -> std.json.Value {
+    if info.modified.ns < 0 { return .Null }
+    let ns = info.modified.ns.to_u64()
+    let time: Vec<std.json.Value> = [std.json.Value.from_u64(ns / 1_000_000_000), std.json.Value.from_u64(ns % 1_000_000_000)]
+    .List(move time.items)
+}
+
+priv fn snapshot_directory_entries(
+    root: std.path.OsPath,
+    relative: std.path.OsPath,
+    mut entries: Vec<(str, std.sys.Stat)>,
+    mut pending: Vec<std.path.OsPath>
+) needs { RawDirectoryScan } {
+    let path = root.join_path(relative)
+    let dir = std.os.DirFd.open_dir_bytes(path.view_of()) ?? return
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    while entries.len() < MAX_WATCH_ENTRIES {
+        let .Some(entry) = cursor.next(dir, mut buffer, DIRECTORY_CHUNK_BYTES) ?? .None else { break }
+        let name = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let metadata = std.sys.Fs.stat_os(path.join(name)) ?? continue
+        let child = relative.join(name)
+        entries.push((child.to_str_lossy(), metadata))
+        if metadata.kind == .Dir { pending.push(move child) }
+    }
 }
