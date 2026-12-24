@@ -35,9 +35,26 @@ pub bundle Fixtures = { std.sys.SystemFs, red.syntax.highlighter.Queries }
 
 pub const MAX_BYTES: u64 = red.syntax.document.MAX_BYTES
 
+// Bound keyword checks while typing the first word on a line.
+priv const MAX_KEYWORD_BYTES: u64 = 32
+
 /// Avoid reparsing ordinary text while allowing keyword closers such as `end`.
 pub fn is_reindent_candidate(inserted: u32, line: str) -> bool {
-    todo.port("src/syntax_indent.rs:80 is_reindent_candidate")
+    if inserted is '}' | ')' | ']' | '>' { return true }
+    if inserted > 127 || !std.text.is_ascii_alpha(inserted.to_u8()) { return false }
+
+    let length: u64 = 0
+    let trailing = false
+    for c in line.chars() {
+        if std.text.is_whitespace(c) {
+            if length > 0 { trailing = true }
+            continue
+        }
+        if trailing || c > 127 || !std.text.is_ascii_alpha(c.to_u8()) { return false }
+        length += 1
+        if length > MAX_KEYWORD_BYTES { return false }
+    }
+    length > 0
 }
 
 pub fn indent(
@@ -56,10 +73,15 @@ pub fn line_is_ignored(
     language: str,
     line: u64
 ) -> bool needs { red.syntax.highlighter.Queries } {
-    todo.port("src/syntax_indent.rs:109 line_is_ignored")
+    let .Some(target) = target_line(buffer, line) else { return false }
+    let .Some(found) = events(store, mut documents, buffer, language, target.end) ?? .None else {
+        return false
+    }
+    ignored_at(found, target.start)
 }
 
 /// Only split an empty, syntactically recognized pair. Never split string text.
+/// The cursor is a UTF-8 byte offset in the current buffer.
 pub fn split_pair(
     store: red.syntax.highlighter.LanguageStore,
     mut documents: red.syntax.document.Documents,
@@ -67,7 +89,21 @@ pub fn split_pair(
     language: str,
     cursor: u64
 ) -> bool needs { red.syntax.highlighter.Queries } {
-    todo.port("src/syntax_indent.rs:252 split_pair")
+    let result = events(store, mut documents, buffer, language, buffer.byte_len()) ?? .None
+    let .Some(found) = move result else { return false }
+    let significant = significant_events(move found)
+    let before: Option<u64> = .None
+    let after: Option<u64> = .None
+    for i in 0..significant.len() {
+        if significant[i].bytes.end <= cursor { before = .Some(i) }
+        if after.is_none() && significant[i].bytes.start >= cursor { after = .Some(i) }
+    }
+    let .Some(left) = before else { return false }
+    let .Some(right) = after else { return false }
+    let opener: view Event = significant[left]
+    let closer: view Event = significant[right]
+    opener.kind == .Begin && closer.kind == .End && opener.key == closer.key
+        && horizontal_space(buffer.contents_snapshot(), opener.bytes.end, closer.bytes.start)
 }
 
 /// Runs portable indentation fixtures against the same provider used by the editor.
@@ -75,7 +111,11 @@ pub fn check_fixtures(
     path: std.path.OsPath,
     store: red.syntax.highlighter.LanguageStore
 ) -> u64 needs { Fixtures } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/syntax_indent.rs:514 check_fixtures")
+    let source = std.sys.Fs.read_text_os(path) catch {
+        std.sys.IoError { kind, .. } => fail indent_error(red.assets.read_error_message(kind))
+        std.Malformed { .. } => fail indent_error("stream did not contain valid UTF-8")
+    }
+    check_fixture_text(source, store)?
 }
 
 priv fn try_indent(
@@ -83,12 +123,177 @@ priv fn try_indent(
     mut documents: red.syntax.document.Documents,
     request: IndentRequest
 ) -> red.text.indent.IndentDecision needs { red.syntax.highlighter.Queries } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/syntax_indent.rs:146 try_indent")
+    let .Some(target) = target_line(request.buffer, request.line) else { return .Keep }
+    // Blood 0.0.20 reports view_escapes for request.language alongside mut documents.
+    let language = request.language.to_owned()
+    let .Some(found) = events(store, mut documents, request.buffer, language, target.end)? else {
+        return .Keep
+    }
+    if ignored_at(found, target.start) { return .Keep }
+    let significant = significant_events(move found)
+    if significant.is_empty() { return .Keep }
+
+    let target_event = significant.find_index { event =>
+        event.bytes.start == target.start && event.kind is .End | .Branch | .Zero
+    }
+    if request.reason == .Typed && target_event.is_none() { return .Keep }
+    if target_event is .Some(i) && significant[i].kind == .Zero { return .Columns(0) }
+
+    let stack: Vec<u64> = []
+    let _ = stack_before(mut stack, significant, target.start)
+    if target_event is .Some(i) {
+        let .Some(open) = matching_opener(stack, significant, significant[i].key) else { return .Keep }
+        let line = significant[stack[open]].line
+        return .Columns(columns(request.buffer, line, request.tab_width))
+    }
+    let target_depth = depth(stack, significant)
+    relative_indent(request, significant, target_depth, mut stack)
 }
 
 priv fn check_fixture_text(
     source: str,
     store: red.syntax.highlighter.LanguageStore
 ) -> u64 needs { red.syntax.highlighter.Queries } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/syntax_indent.rs:521 check_fixture_text")
+    let fixtures = std.json.decode<Vec<Fixture>>(source) ?? fail indent_error("invalid indentation fixtures")
+    for fixture in fixtures {
+        if store.registry().indentation_language(fixture.language).is_none() {
+            fail indent_error("${fixture.name}: no indentation queries loaded for ${fixture.language}")
+        }
+    }
+
+    let ids = red.text.buffer.BufferIds.new()
+    let documents = red.syntax.document.Documents.new(0)
+    defer red.syntax.document.Documents.close(move documents)
+    for fixture in fixtures {
+        let decision = fixture_indent(store, mut documents, ids, fixture)?
+        if decision != .Columns(fixture.expected) {
+            let actual = match decision { .Keep => "Keep", .Columns(n) => "Columns($n)" }
+            fail indent_error("${fixture.name}: expected ${fixture.expected} columns, got $actual")
+        }
+    }
+    fixtures.len()
+}
+
+priv fn fixture_indent(
+    store: red.syntax.highlighter.LanguageStore,
+    mut documents: red.syntax.document.Documents,
+    ids: red.text.buffer.BufferIds,
+    fixture: Fixture
+) -> red.text.indent.IndentDecision needs { red.syntax.highlighter.Queries } fails { red.syntax.highlighter.Error } {
+    let buffer = red.text.buffer.Buffer.embedded(ids, fixture.source)
+    let width = red.text.tab_stops.TabStops.from_width(fixture.width)
+    let line = fixture.line
+    let decision = indent(store, mut documents, IndentRequest {
+        buffer, language: fixture.language, line, shift_stops: width, tab_width: width, reason: .NewLine
+    })
+    if decision == .Keep {
+        decision = red.text.indent.indent_for_line(
+            .Some(fixture.language), buffer.contents_snapshot(), line, width, width
+        )
+    }
+    if decision != .Keep { return decision }
+    if line > buffer.len() { fail indent_error("${fixture.name}: target line is out of range") }
+    .Columns(columns(buffer, line, width))
+}
+
+/// The query includes the target's LF. Rust splits on LF alone, so the
+/// offset on a whitespace-only CRLF line also points at the LF.
+priv fn target_line(
+    buffer: red.text.buffer.Buffer,
+    line: u64
+) -> Option<red.syntax.document.ByteRange> {
+    if buffer.byte_len() > MAX_BYTES || line > buffer.len() { return .None }
+    let text = buffer.contents_snapshot()
+    let start = text.line_to_byte(line)
+    let part = text.line(line)
+    let end = start + part.len_bytes()
+    if line < buffer.len() { end -= 1 }
+    let chunks = part.chunks()
+    while chunks.next() is .Some(chunk) {
+        for (byte, c) in chunk.char_indices() {
+            if !std.text.is_whitespace(c) {
+                return .Some(red.syntax.document.ByteRange { start: start + byte, end })
+            }
+        }
+        start += chunk.len()
+    }
+    .Some(red.syntax.document.ByteRange { start: end, end })
+}
+
+priv fn ignored_at(events: [Event], first: u64) -> bool {
+    for event in events {
+        if event.kind == .Ignore && event.bytes.start < first && first < event.bytes.end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stack_before(mut stack: Vec<u64>, events: [Event], first: u64) -> u64 {
+    stack.clear()
+    for i in 0..events.len() {
+        if events[i].bytes.start >= first { return i }
+        apply_event(mut stack, events, i)
+    }
+    events.len()
+}
+
+priv fn relative_indent(
+    request: IndentRequest,
+    events: [Event],
+    target_depth: u64,
+    mut stack: Vec<u64>
+) -> red.text.indent.IndentDecision {
+    let previous = request.line
+    while previous > 0 {
+        previous -= 1
+        let assert .Some(line) = target_line(request.buffer, previous)
+        if line.start == line.end { continue }
+
+        if continuation_indent(request, events, previous) is .Some(column) { return .Columns(column) }
+        let first = stack_before(mut stack, events, line.start)
+        if first < events.len() && events[first].bytes.start == line.start {
+            let event: view Event = events[first]
+            if event.kind == .Branch {
+                if matching_opener(stack, events, event.key) is .Some(index) { stack.truncate(index) }
+            } else if event.kind == .End {
+                apply_leading_closer_group(mut stack, events, first, request.buffer.contents_snapshot())
+            }
+        }
+        let delta = target_depth.to_i64() - depth(stack, events).to_i64()
+        let column = columns(request.buffer, previous, request.tab_width)
+        return .Columns(request.shift_stops.shift_indent(column, delta))
+    }
+    .Columns(0)
+}
+
+priv fn continuation_indent(
+    request: IndentRequest,
+    events: [Event],
+    previous: u64
+) -> Option<u64> {
+    let continued: Set<u64> = Set.new()
+    for event in events {
+        if event.kind == .Continuation { let _ = continued.insert(event.line) }
+    }
+    let anchor = previous
+    while anchor > 0 && continued.contains(anchor - 1) { anchor -= 1 }
+    let continuing = continued.contains(previous)
+    if anchor == previous && !continuing { return .None }
+    let column = columns(request.buffer, anchor, request.tab_width)
+    .Some(request.shift_stops.shift_indent(column, if continuing { 1 } else { 0 }))
+}
+
+priv fn columns(
+    buffer: red.text.buffer.Buffer,
+    line: u64,
+    tab_width: red.text.tab_stops.TabStops
+) -> u64 {
+    let part = buffer.contents_snapshot().line(line)
+    let column: u64 = 0
+    for c in part.chars() {
+        if !red.text.indent.is_indentation(c) { break }
+        column = if c == '\t' { tab_width.next(column) } else { column.saturating_add(1) }
+    }
+    column
 }

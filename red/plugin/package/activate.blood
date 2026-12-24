@@ -15,7 +15,10 @@ priv fn activate(
 needs { Activation }
 fails { red.system.publication.Error } {
     defer discard_installation(move prepared)
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1036 activate")
+    if trust_native_grammars { let _ = capture_digests(mut prepared)? }
+    let claim = claim_grammars(prepared)?
+    defer release_grammars(move claim)
+    mutate(manager, { tx => try publish_package(mut tx, manager, prepared, expected, trust_native_grammars) })?
 }
 
 priv fn mutate<T>(
@@ -25,4 +28,98 @@ priv fn mutate<T>(
 needs { red.assets.plugin_manifest.Publishing }
 fails { red.system.publication.Error } {
     red.system.publication.transaction(manager.packages_dir(), apply)?
+}
+
+priv fn claim_grammars(
+    prepared: PreparedInstallation
+) -> Option<red.system.publication.Claim> needs { Activation } fails { red.system.publication.Error } {
+    if prepared.local_root.is_none() || prepared.grammars.is_empty() { return .None }
+    let .Some(parent) = prepared.grammars[0].destination.parent() else {
+        fail manifest_error("grammar artifact has no parent")
+    }
+    let directory = std.path.OsPath.from_bytes(parent)
+    .Some(red.system.publication.Claim.acquire(directory)?)
+}
+
+priv fn release_grammars(move claim: Option<red.system.publication.Claim>) needs { Activation } {
+    if move claim is .Some(held) { red.system.publication.Claim.release(move held) }
+}
+
+priv fn publish_package(
+    mut tx: red.system.publication.Publication,
+    manager: PluginPackageManager,
+    prepared: PreparedInstallation,
+    expected: Option<PluginInstallRecord>,
+    trust: bool
+) -> InstalledPlugin needs { Activation } fails { red.system.publication.Error } {
+    let id: view red.assets.plugin_contract.PluginId = prepared.manifest.plugin.id
+    let destination = manager.packages_dir().join_str(id.as_str())
+    let previous = package_record(manager, id)?
+    check_previous_installation(previous, expected, destination)?
+    let stage: view std.path.OsPath = prepared.stage.path
+    let root = publish_grammars(mut tx, manager, prepared, destination)?
+    let enabled = if previous is .Some(old) { old.enabled } else { true }
+    let next = if previous is .Some(old) { old.installed_at_ms.saturating_add(1) } else { 0 }
+    let record = PluginInstallRecord {
+        schema_version: 1, id: id.to_owned(), version: prepared.manifest.plugin.version.clone(),
+        enabled, source: prepared.source.clone(), package_root: move root,
+        installed_at_ms: std.num.max(now_ms(), next)
+    }
+    stage_record(stage, record)?
+    tx.replace_directory(stage, destination)?
+    let (plugin, current) = require_package(manager, id)?
+    if current != prepared.manifest { fail manifest_error("plugin manifest changed during installation") }
+    if trust {
+        let assert .Some(digests) = prepared.digests
+        approve_exact(manager, plugin, current, digests)?
+    }
+    move plugin
+}
+
+// The record travels with the bundle. Use the same exclusive, synced temporary
+// and Fs rename as other staged files. Live record edits use private_storage.
+priv fn stage_record(
+    stage: std.path.OsPath,
+    record: PluginInstallRecord
+) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    let json = encode_record(record)?
+    let artifact = write_staged_artifact(stage.join_str(INSTALL_RECORD_FILE), json, false)?
+    publish_staged_artifact(move artifact)?
+    std.sys.Fs.sync_dir_os(stage) catch { error => fail package_io(error) }
+}
+
+priv fn check_previous_installation(
+    previous: Option<PluginInstallRecord>,
+    expected: Option<PluginInstallRecord>,
+    destination: std.path.OsPath
+) needs { Activation } fails { red.system.publication.Error } {
+    if expected is .Some(old) {
+        let .Some(current) = previous else { fail manifest_error("plugin removed during update") }
+        let comparable = old.clone()
+        comparable.enabled = current.enabled
+        if comparable != current { fail manifest_error("plugin installation changed during update") }
+    }
+    if previous.is_none() && regular_package_directory(destination)? {
+        let listing = package_listing(destination)?
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+            fail manifest_error("refusing to replace unmanaged plugin directory ${destination.to_str_lossy()}")
+        }
+    }
+}
+
+priv fn publish_grammars(
+    mut tx: red.system.publication.Publication,
+    manager: PluginPackageManager,
+    prepared: PreparedInstallation,
+    destination: std.path.OsPath
+) -> std.path.OsPath needs { Activation } fails { red.system.publication.Error } {
+    let root = prepared.local_root.clone() ?? prepared.stage.path.clone()
+    if prepared.local_root.is_some() {
+        validate_local_destination(manager, root, prepared.manifest.plugin.id)?
+    }
+    for artifact in prepared.grammars {
+        if prepared.local_root.is_some() { tx.install_artifact(artifact.file.clone(), artifact.destination)? }
+        else { publish_staged_artifact(artifact.clone())? }
+    }
+    if prepared.local_root.is_some() { move root } else { destination.clone() }
 }

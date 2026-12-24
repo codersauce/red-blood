@@ -1,0 +1,483 @@
+// Diagnostics from src/plugin/package.rs and src/config.rs. Serde visits
+// fields in document order. The JSON decoder can lose both that order and
+// the path, so retrace the failed decode before looking up its source span.
+namespace red.plugin
+
+@derive(Copy)
+priv enum ManifestMark {
+    Key
+    Value
+    Element(u64)
+}
+
+priv struct ManifestProblem {
+    priv message: str
+    priv mark: ManifestMark = .Value
+}
+
+@derive(Copy, Show)
+priv enum ManifestType {
+    PluginPackageManifest, PluginManifestSection, PluginActivation, PluginMigration
+    PluginCompanionManifest, PluginRpcManifest, PluginExecutableArtifact
+    LanguageConfig, LanguageGrammarConfig, LanguageGrammarArtifact
+    LanguageLspConfig, LanguageFormatterConfig
+    Keymaps, StringMap, PathMap, Artifacts, Languages, Targets
+    Text, Path, Profile, Id, Version, Requirement, Strings, Paths
+    Schema, Width, SignedWidth, Stops, Boolean, Setting
+}
+
+priv fn manifest_syntax_error(source: str, error: toml.Error) -> red.system.publication.Error {
+    let start = source.floor_char_boundary(error.offset)
+    if error.msg is "duplicate key" | "table is defined more than once" {
+        if manifest_duplicate(source, start, error.msg) is .Some((at, message)) {
+            return manifest_frame(source, toml.Span { start: at, end: at }, message)
+        }
+    }
+    let message = match error.msg {
+        "expected a value" => "invalid string\nexpected `\"`, `'`",
+        "control character in a string" | "unterminated string" => {
+            let line = manifest_line_start(source[..start])
+            let assignment = try toml.split_assignment_with(source[line..start], .V1_0)
+            if assignment is .Ok((_, value)) && value.trim_start_view().starts_with("'") {
+                "invalid literal string"
+            } else { "invalid basic string" }
+        },
+        "expected a newline after the statement" => "expected newline, `#`",
+        "expected '=' after a key" => "expected `.`, `=`",
+        "expected ']' to close the table header" => "invalid table header\nexpected `.`, `]`",
+        "unterminated array" | "expected ',' or ']' in an array" => "invalid array\nexpected `]`",
+        _ => error.msg.clone(),
+    }
+    manifest_frame(source, toml.Span { start, end: start }, message)
+}
+
+// Blood points to the last dotted segment. Rust points to the start of
+// the statement and names the enclosing header, even for a dotted key.
+priv fn manifest_duplicate(source: str, offset: u64, reason: str) -> Option<(u64, str)> {
+    let start = manifest_line_start(source[..offset])
+    let end = source.find_from("\n", offset) ?? source.len()
+    let line: view str = source[start..end]
+    let first = end - line.trim_start_view().len()
+    if reason == "table is defined more than once" {
+        let header = (try toml.parse_cst_bytes_with(line.trim_end_view(), .V1_0)).ok()?
+        let keys = header.sections[1].header_keys.view_of()
+        let last = keys.len() - 1
+        let table = manifest_table_name(keys[..last])
+        return .Some((first, "invalid table header\nduplicate key `${keys[last].name}` in $table"))
+    }
+
+    let (raw, _) = (try toml.split_assignment_with(source[offset..end], .V1_0)).ok()?
+    let .Some(.Table(entries)) = (try toml.parse_with("$raw = 0", .V1_0)).ok() else { return .None }
+    let key: view str = entries[0].key
+    let statement = try toml.split_assignment_with(line, .V1_0)
+    if statement is .Ok((name, _)) && start + name.len() > offset {
+        // The duplicate prevents parsing the document, but its prefix is valid.
+        let prefix = (try toml.parse_cst_bytes_with(source[..start], .V1_0)).ok()?
+        let table = manifest_table_name(prefix.sections[prefix.sections.len() - 1].header_keys)
+        return .Some((first, "duplicate key `$key` in $table"))
+    }
+    // The inline table parser reports its start, just inside the opening brace.
+    let open = manifest_inline_open(source[start..offset])?
+    .Some((start + open + 1, "duplicate key `$key`"))
+}
+
+// A brace in an earlier string or a closed child table is not the owner.
+priv fn manifest_inline_open(line: str) -> Option<u64> {
+    let open: Vec<u64> = []
+    let quote: Option<u32> = .None
+    let escaped = false
+    for (at, c) in line.char_indices() {
+        if escaped {
+            escaped = false
+        } else if quote is .Some(delimiter) {
+            if c == delimiter { quote = .None }
+            else if delimiter == '"' && c == '\\' { escaped = true }
+        } else if c is '"' | '\'' {
+            quote = .Some(c)
+        } else if c == '{' {
+            open.push(at)
+        } else if c == '}' && !open.is_empty() {
+            open.truncate(open.len() - 1)
+        }
+    }
+    (try open.pop()).ok()
+}
+
+priv fn manifest_table_name(keys: [toml.KeySegment]) -> str {
+    if keys.is_empty() { return "document root" }
+    let names = [key.name.clone() for key in keys]
+    "table `${std.text.join(names, ".")}`"
+}
+
+priv fn manifest_line_start(prefix: str) -> u64 {
+    if (try prefix.rfind("\n")) is .Ok(pos) { pos + 1 } else { 0 }
+}
+
+priv fn manifest_frame(
+    source: str,
+    span: toml.Span,
+    message: str
+) -> red.system.publication.Error {
+    // At EOF Rust locates the last byte, then advances the column.
+    let at = if span.start == source.len() && source.ends_with("\n") { span.start - 1 }
+        else { span.start }
+    let prefix: view str = source[..at]
+    let start = manifest_line_start(prefix)
+    let end = source.find_from("\n", at) ?? source.len()
+    let line = prefix.count("\n") + 1
+    let column = source[start..span.start].char_count() + 1
+    let width = source[at..std.num.min(span.end, end)].char_count()
+    let margin = " ".repeat("$line".len())
+    let spaces = " ".repeat(column - 1)
+    let carets = "^".repeat(std.num.max(width, 1))
+    let text = "TOML parse error at line $line, column $column\n"
+    text.push("$margin |\n$line | ${source[start..end]}\n$margin | $spaces$carets\n$message\n")
+    manifest_error(move text)
+}
+
+priv fn manifest_decode_error(
+    source: str,
+    doc: toml.Value,
+    reason: str
+) -> red.system.publication.Error {
+    let path: Vec<str> = []
+    let result = try visit_manifest(doc, .PluginPackageManifest, mut path)
+    let problem = result.err() ?? ManifestProblem { message: reason.clone() }
+    let cst = toml.parse_cst_bytes_with(source, .V1_0) catch {
+        error => return manifest_syntax_error(source, error)
+    }
+    let span = manifest_span(source, cst, path, problem.mark)
+    manifest_frame(source, span, problem.message)
+}
+
+// Leave the failing path on the stack. A missing field belongs to the
+// enclosing table, so check for it only after visiting all present fields.
+priv fn visit_manifest(
+    value: toml.Value,
+    kind: ManifestType,
+    mut path: Vec<str>
+) fails { ManifestProblem } {
+    let fields = manifest_fields(kind)
+    let member = manifest_map_member(kind)
+    if fields.is_empty() && member.is_none() { return manifest_leaf(value, kind)? }
+    let .Table(entries) = value else {
+        let expected = if member.is_some() { "a map" }
+            else { "struct ${red.text.variant_name.variant_name(kind)}" }
+        fail manifest_mismatch(value, expected)
+    }
+
+    let depth = path.len()
+    for entry in entries {
+        let child = if member.is_some() { member } else { manifest_field_type(fields, entry.key) }
+        if child.is_none() && kind is .LanguageConfig { continue }
+        path.push(entry.key.clone())
+        let .Some(field) = child else { fail manifest_unknown(entry.key, fields) }
+        visit_manifest(entry.value, field, mut path)?
+        path.truncate(depth)
+    }
+    if kind is .LanguageConfig { manifest_flattened(entries, fields)? }
+    for name in manifest_required(kind) {
+        if !entries.any({ entry => entry.key == name }) {
+            fail ManifestProblem { message: "missing field `$name`" }
+        }
+    }
+}
+
+priv fn manifest_map_member(kind: ManifestType) -> Option<ManifestType> {
+    match kind {
+        .Keymaps => .Some(.StringMap),
+        .StringMap => .Some(.Text),
+        .PathMap => .Some(.Path),
+        .Artifacts => .Some(.PluginExecutableArtifact),
+        .Languages => .Some(.LanguageConfig),
+        .Targets => .Some(.LanguageGrammarArtifact),
+        _ => .None,
+    }
+}
+
+priv fn manifest_field_type(fields: [(str, ManifestType)], name: str) -> Option<ManifestType> {
+    for (key, kind) in fields {
+        if key == name { return .Some(kind) }
+    }
+    .None
+}
+
+priv fn manifest_unknown(key: str, fields: [(str, ManifestType)]) -> ManifestProblem {
+    let names = ["`${field.0}`" for field in fields]
+    let expected = if names.len() <= 2 { std.text.join(names, " or ") }
+        else { "one of ${std.text.join(names, ", ")}" }
+    ManifestProblem { message: "unknown field `$key`, expected $expected", mark: .Key }
+}
+
+priv fn manifest_required(kind: ManifestType) -> Vec<str> {
+    match kind {
+        .PluginPackageManifest => ["plugin"],
+        .PluginManifestSection => ["id", "name", "version", "red_api"],
+        .PluginExecutableArtifact => ["url", "sha256"],
+        .LanguageFormatterConfig => ["name", "command"],
+        _ => [],
+    }
+}
+
+// Serde's expected names follow declaration order, including defaulted fields.
+priv fn manifest_fields(kind: ManifestType) -> Vec<(str, ManifestType)> {
+    match kind {
+        .PluginPackageManifest => [
+            ("schema_version", .Schema), ("plugin", .PluginManifestSection),
+            ("activation", .PluginActivation), ("keymaps", .Keymaps),
+            ("companion", .PluginCompanionManifest), ("rpc", .PluginRpcManifest),
+            ("languages", .Languages), ("migration", .PluginMigration)
+        ],
+        .PluginManifestSection => [
+            ("semantic_profile", .Profile), ("id", .Id), ("name", .Text),
+            ("version", .Version), ("red_api", .Requirement), ("husk_manifest", .Path),
+            ("entry", .Path), ("description", .Text), ("repository", .Text), ("license", .Text)
+        ],
+        .PluginActivation => [("events", .Strings), ("commands", .Strings)],
+        .PluginMigration => [("legacy_session_fields", .StringMap)],
+        .PluginCompanionManifest => [
+            ("command", .Path), ("commands", .PathMap), ("artifacts", .Artifacts)
+        ],
+        .PluginRpcManifest => [
+            ("command", .Text), ("commands", .StringMap), ("artifacts", .Artifacts), ("args", .Strings)
+        ],
+        .PluginExecutableArtifact => [("url", .Text), ("sha256", .Text)],
+        _ => manifest_language_fields(kind),
+    }
+}
+
+priv fn manifest_language_fields(kind: ManifestType) -> Vec<(str, ManifestType)> {
+    match kind {
+        .LanguageConfig => [
+            ("extensions", .Strings), ("filenames", .Strings), ("shebangs", .Strings),
+            ("aliases", .Strings), ("comment", .Text), ("text_width", .Width),
+            ("indent_width", .Width), ("grammar", .LanguageGrammarConfig),
+            ("lsp", .LanguageLspConfig), ("formatter", .LanguageFormatterConfig)
+        ],
+        .LanguageGrammarConfig => [
+            ("builtin", .Text), ("path", .Path), ("symbol", .Text), ("highlights", .Paths),
+            ("textobjects", .Paths), ("indents", .Paths), ("injections", .Path),
+            ("trusted", .Boolean), ("targets", .Targets)
+        ],
+        .LanguageGrammarArtifact => [("path", .Path), ("url", .Text), ("sha256", .Text)],
+        .LanguageLspConfig => [
+            ("server", .Text), ("command", .Text), ("args", .Strings), ("root_markers", .Strings),
+            ("env", .StringMap), ("initialization_options", .Setting), ("settings", .Setting),
+            ("workspace_name", .Text)
+        ],
+        .LanguageFormatterConfig => [
+            ("name", .Text), ("command", .Text), ("args", .Strings),
+            ("root_markers", .Strings), ("env", .StringMap)
+        ],
+        _ => [],
+    }
+}
+
+// Serde buffers unclaimed fields until the flattened indentation record is
+// read. Errors here have lost the individual key and value spans.
+priv fn manifest_flattened(
+    entries: [toml.Entry],
+    fields: [(str, ManifestType)]
+) fails { ManifestProblem } {
+    let unknown: Option<str> = .None
+    for entry in entries {
+        let kind: ManifestType = match entry.key {
+            "tabstop" | "shiftwidth" => .Width,
+            "softtabstop" => .SignedWidth,
+            "vartabstop" | "varsofttabstop" => .Stops,
+            "expandtab" | "smarttab" | "shiftround" | "copyindent" | "preserveindent" => .Boolean,
+            _ => {
+                if unknown.is_none() && manifest_field_type(fields, entry.key).is_none() {
+                    unknown = .Some(entry.key.clone())
+                }
+                continue
+            },
+        }
+        manifest_leaf(entry.value, kind) catch {
+            problem => fail ManifestProblem { message: problem.message }
+        }
+        let _ = manifest_language(.Table([entry.clone()])) catch {
+            error => fail ManifestProblem { message: error.message }
+        }
+    }
+    if unknown is .Some(key) { fail ManifestProblem { message: "unknown field `$key`" } }
+}
+
+priv fn manifest_leaf(value: toml.Value, kind: ManifestType) fails { ManifestProblem } {
+    match kind {
+        .Setting => {},
+        .Strings | .Paths | .Stops => {
+            let .Array(items) = value else { fail manifest_mismatch(value, "a sequence") }
+            let element: ManifestType = match kind {
+                .Paths => .Path,
+                .Stops => .Width,
+                _ => .Text,
+            }
+            for i in 0..items.len() {
+                manifest_leaf(items[i], element) catch {
+                    problem => fail ManifestProblem { message: problem.message, mark: .Element(i) }
+                }
+            }
+        },
+        .Boolean => {
+            if !(value is .Bool(_)) { fail manifest_mismatch(value, "a boolean") }
+        },
+        .Schema | .Width | .SignedWidth => {
+            let expected = match kind { .Schema => "u32", .Width => "usize", _ => "i64" }
+            let .Int(number) = value else { fail manifest_mismatch(value, expected) }
+            if (!(kind is .SignedWidth) && number < 0) || (kind is .Schema && number > std.u32.MAX.to_i64()) {
+                fail ManifestProblem { message: "invalid value: integer `$number`, expected $expected" }
+            }
+        },
+        _ => manifest_string_value(value, kind)?,
+    }
+}
+
+priv fn manifest_string_value(value: toml.Value, kind: ManifestType) fails { ManifestProblem } {
+    let .Str(text) = value else {
+        let expected = match kind {
+            .Path => "path string",
+            .Version => "semver version",
+            .Requirement => "semver version requirement",
+            _ => "a string",
+        }
+        fail manifest_mismatch(value, expected)
+    }
+    match kind {
+        .Profile if !(text is "legacyJavaScript" | "native") => fail ManifestProblem {
+            message: "unknown variant `$text`, expected `legacyJavaScript` or `native`"
+        },
+        .Id => {
+            let _ = red.assets.plugin_contract.PluginId.parse(text) catch {
+                error => fail ManifestProblem { message: error.message }
+            }
+        },
+        .Version => {
+            let _ = semver.Version.parse(text) catch {
+                error => fail manifest_version_problem(text, error)
+            }
+        },
+        .Requirement => {
+            let _ = semver.VersionReq.parse(text) catch {
+                error => fail manifest_version_problem(text, error)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn manifest_version_problem(text: str, error: semver.Error) -> ManifestProblem {
+    let place = match error.position {
+        .Major | .Minor | .Patch => "${error.position} version number",
+        .Pre => "pre-release identifier",
+        .Build => "build metadata",
+        .Op | .Req => "version requirement",
+    }
+    let message = match error.kind {
+        .UnexpectedEnd => "unexpected end of input while parsing $place",
+        .UnexpectedChar if error.at < text.len() => {
+            let char = std.text.from_scalar(text.decode_char(error.at).c)
+            if error.position is .Pre | .Build || (error.position is .Patch && error.at > 0
+                && std.text.is_ascii_digit(text.byte(error.at - 1))) {
+                "unexpected character '$char' after $place"
+            } else { "unexpected character '$char' while parsing $place" }
+        },
+        .Empty => "empty string, expected a semver version",
+        .LeadingZero => "invalid leading zero in $place",
+        .Overflow => "value of $place exceeds u64::MAX",
+        .EmptySegment => "empty identifier segment in $place",
+        .IllegalCharacter => "unexpected character in $place",
+        .ExpectedComma => "expected comma after $place",
+        .WildcardNotAlone => {
+            let wildcard = std.text.from_scalar(text.decode_char(error.at).c)
+            "wildcard req ($wildcard) must be the only comparator in the version req"
+        },
+        .UnexpectedAfterWildcard => "unexpected character after wildcard in version req",
+        .ExcessiveComparators => "excessive number of version comparators",
+        .UnexpectedChar => "unexpected end of input while parsing $place",
+    }
+    ManifestProblem { message }
+}
+
+priv fn manifest_mismatch(value: toml.Value, expected: str) -> ManifestProblem {
+    let found = match value {
+        .Str(text) => "string ${red.text.debug_string(text)}",
+        .Int(n) => "integer `$n`",
+        .Bool(flag) => "boolean `$flag`",
+        .Float(n) => {
+            let number = if n.is_nan() { "NaN" }
+                else if n.is_finite() { std.json.encode(n) }
+                else if n < 0.0 { "-inf" } else { "inf" }
+            "floating point `$number`"
+        },
+        .Array(_) => "sequence",
+        .Table(_) | .DateTime { .. } => "map",
+    }
+    ManifestProblem { message: "invalid type: $found, expected $expected" }
+}
+
+priv fn manifest_span(
+    source: str,
+    cst: toml.CstDoc,
+    path: [str],
+    mark: ManifestMark
+) -> toml.Span {
+    let root = toml.Span { start: 0, end: source.len() }
+    if path.is_empty() { return root }
+    for section in cst.sections {
+        let keys = section.header_keys.view_of()
+        if !manifest_keys_match(keys, path) { continue }
+        if keys.len() >= path.len() {
+            if mark is .Key { return keys[path.len() - 1].span }
+            if keys.len() == path.len() {
+                let last = keys[keys.len() - 1].span.end
+                let end = source.find_from("]", last) ?? last
+                let brackets: u64 = if section.kind is .ArrayTable { 2 } else { 1 }
+                return toml.Span { start: section.header_indent_span.end, end: end + brackets }
+            }
+            continue
+        }
+        for item in section.items {
+            let .Entry(entry) = item else { continue }
+            let span = manifest_entry_span(entry.keys, entry.value, entry.value_span,
+                path[keys.len()..], mark)
+            if span is .Some(found) { return found }
+        }
+    }
+    // An implicit table created only by a dotted key has no header of its own.
+    root
+}
+
+// One entry may supply several path segments. Only an inline table
+// continues the path inside the right-hand side of the assignment.
+priv fn manifest_entry_span(
+    keys: [toml.KeySegment],
+    value: toml.CstValue,
+    span: toml.Span,
+    path: [str],
+    mark: ManifestMark
+) -> Option<toml.Span> {
+    if !manifest_keys_match(keys, path) { return .None }
+    if keys.len() >= path.len() {
+        if mark is .Key { return .Some(keys[path.len() - 1].span) }
+        if keys.len() > path.len() { return .None }
+        if mark is .Element(index) && value is .Array(array) && index < array.items.len() {
+            return .Some(array.items[index].value_span)
+        }
+        return .Some(span)
+    }
+    let .InlineTable(table) = value else { return .None }
+    for entry in table.entries {
+        let child = manifest_entry_span(entry.keys, entry.value, entry.value_span,
+            path[keys.len()..], mark)
+        if child.is_some() { return child }
+    }
+    .None
+}
+
+priv fn manifest_keys_match(keys: [toml.KeySegment], path: [str]) -> bool {
+    for i in 0..std.num.min(keys.len(), path.len()) {
+        if keys[i].name != path[i] { return false }
+    }
+    true
+}

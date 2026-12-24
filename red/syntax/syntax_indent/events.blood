@@ -21,6 +21,13 @@ priv struct Event {
     priv key: str
 }
 
+// Nearby captures usually share a rope leaf, even after an edit.
+@derive(Copy)
+priv struct KeySource {
+    priv text: view rope.Rope
+    priv chunk: rope.Chunk
+}
+
 // Together with the 25 ms parse budget this bounds synchronous indentation.
 priv const QUERY_MICROS: u64 = 15_000
 priv const MAX_EVENTS: u64 = 100_000
@@ -32,15 +39,190 @@ priv fn events(
     language_id: str,
     end: u64
 ) -> Option<Vec<Event>> needs { red.syntax.highlighter.Queries } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/syntax_indent.rs:279 events")
+    if buffer.byte_len() > MAX_BYTES { return .None }
+    let .Some(query) = store.query(language_id, .Indentation)? else { return .None }
+    defer langpack.Query.close(move query)
+    let timeout_micros = documents.time_limit(.Some(QUERY_MICROS))
+    let .Some(tree) = documents.ensure(store, buffer, language_id, .Indentation)? else { return .None }
+
+    let source = red.syntax.document.Source.from_buffer(buffer)
+    let cursor = langpack.QueryCursor.new()
+    let options = langpack.QueryOptions {
+        bytes: .Some((0, end.saturating_add(1).to_u32())),
+        timeout_micros
+    }
+    let result: Vec<Event> = []
+    let text = buffer.contents_snapshot()
+    let keys = KeySource { text, chunk: text.chunk_at_byte(0) }
+    let status = query.metadata { names, patterns =>
+        let kinds = [event_kind(name) for name in names]
+        let match_id: Option<u64> = .None
+        for i in 0..names.len() {
+            if names[i] == "indent.match" { match_id = .Some(i) }
+        }
+        cursor.matches(query, tree.root_node(), source, options) { found =>
+            let pattern: view langpack.Pattern = patterns[found.pattern_index]
+            let group = match_group(found, match_id, pattern, mut keys)
+            collect_events(mut result, found, kinds, group, mut keys)
+        }
+    }
+    if result.len() > MAX_EVENTS { fail indent_error("too many indentation captures") }
+    if status.cancelled || status.exceeded {
+        fail indent_error("indentation query budget exceeded")
+    }
+
+    sort_events(mut result)
+    .Some(move result)
+}
+
+priv fn event_kind(name: str) -> Option<Kind> {
+    match name {
+        "indent.begin" => .Some(.Begin)
+        "indent.end" => .Some(.End)
+        "indent.branch" => .Some(.Branch)
+        "indent.ignore" => .Some(.Ignore)
+        "indent.zero" => .Some(.Zero)
+        "indent.continuation" => .Some(.Continuation)
+        _ => .None
+    }
+}
+
+// Many grammars already report events in byte order. Equal ranges
+// keep the query's capture order, which chooses the first leading event.
+priv fn sort_events(mut events: Vec<Event>) {
+    for i in 1..events.len() {
+        if event_order(events[i - 1], events[i]) == .Greater {
+            events.sort_by(event_order)
+            return
+        }
+    }
+}
+
+priv fn event_order(a: Event, b: Event) -> Ordering {
+    if a.bytes.start == b.bytes.start { a.bytes.end.cmp(b.bytes.end) }
+    else { a.bytes.start.cmp(b.bytes.start) }
+}
+
+priv fn collect_events(
+    mut result: Vec<Event>,
+    found: langpack.QueryMatch,
+    kinds: [Option<Kind>],
+    group: Option<str>,
+    mut keys: KeySource
+) -> bool needs { langpack.Runtime } {
+    for i in 0..found.capture_count() {
+        let capture = found.capture(i)
+        let .Some(kind) = kinds[capture.index] else { continue }
+        let extent = capture.node.range()
+        // Missing nodes inserted by error recovery have zero width.
+        if extent.start_byte == extent.end_byte && capture.node.info().missing { continue }
+        let bytes = event_bytes(extent)
+        let key = event_key(mut keys, bytes, kind, group)
+        result.push(Event { kind, bytes, line: extent.start_position.row.to_u64(), key })
+        if result.len() > MAX_EVENTS { return false }
+    }
+    true
+}
+
+priv fn event_bytes(extent: langpack.Range) -> red.syntax.document.ByteRange {
+    red.syntax.document.ByteRange {
+        start: extent.start_byte.to_u64(), end: extent.end_byte.to_u64()
+    }
+}
+
+/// A captured match key takes precedence over the pattern's property.
+priv fn match_group(
+    found: langpack.QueryMatch,
+    match_id: Option<u64>,
+    pattern: langpack.Pattern,
+    mut keys: KeySource
+) -> Option<str> {
+    if match_id is .Some(id) {
+        for i in 0..found.capture_count() {
+            let capture = found.capture(i)
+            if capture.index == id {
+                let bytes = event_bytes(capture.node.range())
+                return .Some(key_text(mut keys, bytes))
+            }
+        }
+    }
+    for property in pattern.settings {
+        if property.key == "indent.match" { return property.value.clone() }
+    }
+    .None
+}
+
+priv fn event_key(
+    mut keys: KeySource,
+    bytes: red.syntax.document.ByteRange,
+    kind: Kind,
+    group: Option<str>
+) -> str {
+    if kind is .Ignore | .Zero | .Continuation { return "" }
+    if group is .Some(key) { return key.clone() }
+    let text = key_text(mut keys, bytes)
+    if kind == .Begin {
+        if text == "{" { return "}" }
+        if text == "(" { return ")" }
+        if text == "[" { return "]" }
+    }
+    text
+}
+
+/// Delimiters usually fit in one chunk. Avoid counting scalars up to both
+/// ends of every token just to read the bytes of its key.
+priv fn key_text(mut keys: KeySource, bytes: red.syntax.document.ByteRange) -> str {
+    if bytes.start < keys.chunk.byte || bytes.start >= keys.chunk.byte + keys.chunk.text.len() {
+        keys.chunk = keys.text.chunk_at_byte(bytes.start)
+    }
+    let chunk = keys.chunk
+    if bytes.end <= chunk.byte + chunk.text.len() {
+        return chunk.text[bytes.start - chunk.byte..bytes.end - chunk.byte].clone()
+    }
+    keys.text.byte_slice(bytes.start, bytes.end).to_str()
 }
 
 priv fn significant_events(move events: Vec<Event>) -> Vec<Event> {
-    todo.port("src/syntax_indent.rs:427 significant_events")
+    // Collect the union first. At a shared start the shorter, ignored
+    // event may precede the Ignore capture that contains it.
+    let ignored: Vec<red.syntax.document.ByteRange> = []
+    for event in events {
+        if event.kind != .Ignore { continue }
+        if !ignored.is_empty() {
+            let last = ignored.len() - 1
+            if event.bytes.start <= ignored[last].end {
+                ignored[last].end = std.num.max(ignored[last].end, event.bytes.end)
+                continue
+            }
+        }
+        ignored.push(event.bytes)
+    }
+
+    let index: u64 = 0
+    events.retain { event =>
+        if event.kind == .Ignore { return false }
+        while index < ignored.len() && ignored[index].start <= event.bytes.start { index += 1 }
+        index == 0 || event.bytes.end > ignored[index - 1].end
+    }
+    events.dedup_by { a, b => a.kind == b.kind && a.bytes == b.bytes && a.key == b.key }
+    move events
 }
 
 priv fn apply_event(mut stack: Vec<u64>, events: [Event], index: u64) {
-    todo.port("src/syntax_indent.rs:453 apply_event")
+    let event: view Event = events[index]
+    if event.kind == .Begin { stack.push(index) }
+    else if event.kind == .End {
+        if matching_opener(stack, events, event.key) is .Some(at) { stack.truncate(at) }
+    }
+}
+
+priv fn matching_opener(stack: [u64], events: [Event], key: str) -> Option<u64> {
+    let index = stack.len()
+    while index > 0 {
+        index -= 1
+        if events[stack[index]].key == key { return .Some(index) }
+    }
+    .None
 }
 
 /// Applies adjacent leading closers that unwind one visual indentation level.
@@ -52,16 +234,43 @@ priv fn apply_leading_closer_group(
     mut stack: Vec<u64>,
     events: [Event],
     start: u64,
-    end: u64,
-    source: red.syntax.document.Source
+    source: rope.Rope
 ) {
-    todo.port("src/syntax_indent.rs:470 apply_leading_closer_group")
+    let first: view Event = events[start]
+    let .Some(at) = matching_opener(stack, events, first.key) else { return }
+    let opener_line = events[stack[at]].line
+    stack.truncate(at)
+    let previous_end = first.bytes.end
+    for i in start + 1..events.len() {
+        let event: view Event = events[i]
+        if event.kind != .End || event.line != first.line || event.bytes.start < previous_end {
+            break
+        }
+        if !horizontal_space(source, previous_end, event.bytes.start) { break }
+        let .Some(index) = matching_opener(stack, events, event.key) else { break }
+        if events[stack[index]].line != opener_line { break }
+        previous_end = event.bytes.end
+        stack.truncate(index)
+    }
+}
+
+priv fn horizontal_space(source: rope.Rope, start: u64, end: u64) -> bool {
+    if start == end { return true }
+    for c in source.byte_slice(start, end).chars() {
+        if !red.text.indent.is_indentation(c) { return false }
+    }
+    true
 }
 
 priv fn depth(stack: [u64], events: [Event]) -> u64 {
-    todo.port("src/syntax_indent.rs:505 depth")
+    // The stack is in source order, so all openers on a line are adjacent.
+    let levels: u64 = 0
+    for i in 0..stack.len() {
+        if i == 0 || events[stack[i]].line != events[stack[i - 1]].line { levels += 1 }
+    }
+    levels
 }
 
-priv fn columns(line: str, tab_width: red.text.tab_stops.TabStops) -> u64 {
-    todo.port("src/syntax_indent.rs:509 columns")
+priv fn indent_error(move message: str) -> red.syntax.highlighter.Error {
+    red.syntax.highlighter.Error { details: message.clone(), message }
 }

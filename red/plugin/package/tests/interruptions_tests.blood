@@ -1,0 +1,116 @@
+// Failures at every step of an activation, and several at once. Not in Rust's tests:
+// a mistake here loses somebody's installed plugin.
+namespace red.plugin
+
+/// Fails one rename and counts them all. Every published step is a rename.
+priv layer Fs.FailRename(failing: u64, seen: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(source: std.path.OsPath, target: std.path.OsPath) fails { std.sys.IoError } {
+        let number = seen.fetch_add(1, .Relaxed) + 1
+        if number == failing { fail std.sys.io_of(std.os.ENOSPC, target.to_str_lossy()) }
+        std.sys.Fs.rename_os(source, target)?
+    }
+    ..
+}
+
+priv fn fails_at(
+    step: u64,
+    seen: Atomic<u64>,
+    manager: PluginPackageManager,
+    release: Release
+) -> bool needs { Installation } {
+    provide { Fs.FailRename(step, seen) } { install_release(manager, release, true).is_err() }
+}
+
+priv fn installed_version(
+    manager: PluginPackageManager,
+    id: red.assets.plugin_contract.PluginId
+) -> str needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    if manager.installed(id)? is .Some(plugin) { plugin.version.to_str() } else { "none" }
+}
+
+test "A failure at any step of an update leaves one version that works" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let _ = install_release(manager, release("1.0.0", "first grammar")?, true)?
+        let id = plugin_id("build-languages")?
+        let update = release("2.0.0", "second grammar")?
+        let steps: u64 = 0
+        loop {
+            steps += 1
+            assert steps < 20
+            let before = installed_version(manager, id)?
+            let failed = fails_at(steps, Atomic.new(0), manager, update)
+            let version = installed_version(manager, id)?
+            assert names_in(manager.packages_dir())? == ["build-languages"]
+            if !failed {
+                assert version == "2.0.0"
+                break
+            }
+            assert version == before
+            let contents = if version == "1.0.0" { "first grammar" } else { "second grammar" }
+            let grammar = "build-languages/grammars/buildspec.so"
+            assert read_file(manager.packages_dir(), grammar)? == contents
+        }
+        // At least the record, the old folder and the new one.
+        assert steps > 3
+        let grammar = manager.packages_dir().join_str("build-languages/grammars/buildspec.so")
+        assert red.lsp.grammar.GrammarTrustStore.new(manager.config_dir).is_approved(grammar)?
+    }
+}
+
+test "A failure at any step of a first installation leaves nothing behind" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let first = release("1.0.0", "first grammar")?
+        for step in 1u64..20 {
+            let failed = fails_at(step, Atomic.new(0), manager, first)
+            if !failed {
+                assert step > 2
+                assert manager.list()?.len() == 1
+                return
+            }
+            assert names_in(manager.packages_dir())?.is_empty()
+        }
+        assert false
+    }
+}
+
+priv fn install_together(
+    ready: std.sync.Latch,
+    manager: PluginPackageManager,
+    checkout: std.path.OsPath
+) -> bool needs { Installation } {
+    ready.count_down()
+    let _ = ready.wait_timeout(std.time.seconds(10))
+    (try manager.install_path(checkout)).is_ok()
+}
+
+test "Installations and an update at the same time never mix" {
+    provide { PackageFiles, std.tasks.PoolTasks } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let one = folder(root, "one")?
+        let two = folder(root, "two")?
+        write_package(one, "test", "1.0.0", "")?
+        write_package(two, "test", "2.0.0", "")?
+        for _ in 0u64..10 {
+            let ready = std.sync.Latch.new(3)
+            let answers = all {
+                install_together(ready, manager, one), install_together(ready, manager, two),
+                install_together(ready, manager, one)
+            }
+            // A writer that finds the folder claimed gives up instead of waiting.
+            assert answers.0 || answers.1 || answers.2
+            let plugins = manager.list()?
+            assert plugins.len() == 1
+            let expected = if plugins[0].version.to_str() == "1.0.0" { one } else { two }
+            assert plugins[0].package_root == expected
+            assert names_in(manager.packages_dir())? == ["test"]
+        }
+    }
+}

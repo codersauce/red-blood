@@ -11,7 +11,9 @@ priv fn validate_script_package(
     manifest: PluginPackageManifest,
     package_root: std.path.OsPath
 ) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1570 validate_script_package")
+    if manifest.script_entry(package_root).is_none() { return }
+    if !manifest.uses_lua() { fail manifest_error(UNSUPPORTED_HUSK.clone()) }
+    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1570 validate_script_package (Lua)")
 }
 
 priv fn default_manifest_schema() -> u32 {
@@ -21,11 +23,34 @@ priv fn default_manifest_schema() -> u32 {
 priv fn validate_keymaps(
     keymaps: std.BTreeMap<str, std.BTreeMap<str, str>>
 ) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1612 validate_keymaps")
+    keymaps.for_each { mode, bindings =>
+        if !std.slice.any(SUPPORTED_MODES, { item => item == mode }) {
+            fail manifest_error("plugin keymap uses unsupported mode `$mode`")
+        }
+        let sequences: Vec<(str, Vec<str>)> = []
+        bindings.for_each { sequence, command =>
+            if catalog_blank(command) {
+                fail manifest_error("plugin keymap command for `$sequence` in mode `$mode` is empty")
+            }
+            let keys = package_keys(sequence)
+            if keys.is_empty() { fail manifest_error("plugin keymap sequence in mode `$mode` is empty") }
+            for pair in sequences {
+                let existing: view str = pair.0
+                let common = std.num.min(keys.len(), pair.1.len())
+                if !keys[..common].eq(pair.1[..common]) { continue }
+                if keys.len() == pair.1.len() {
+                    fail manifest_error("plugin keymap sequences `$existing` and `$sequence` normalize to the same keys in mode `$mode`")
+                }
+                fail manifest_error("plugin keymap prefix conflict in mode `$mode`: `$existing` and `$sequence` cannot both be declared")
+            }
+            sequences.push((sequence.clone(), move keys))
+        }
+    }
 }
 
 priv fn is_bare_command_name(command: str) -> bool {
-    todo.port("src/plugin/package.rs:1656 is_bare_command_name")
+    !command.is_empty() && command != "." && command != ".."
+        && !command.contains("/") && !command.contains("\\")
 }
 
 priv fn validate_rpc_command(
@@ -33,7 +58,10 @@ priv fn validate_rpc_command(
     command: str,
     observe: std.path.OsPath -> ()
 ) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1664 validate_rpc_command")
+    if catalog_blank(command) { fail manifest_error("RPC command is empty") }
+    if !is_bare_command_name(command) {
+        validate_package_file(package_root, std.path.OsPath.from_str(command), observe)?
+    }
 }
 
 priv fn validate_rpc_executables(
@@ -42,11 +70,21 @@ priv fn validate_rpc_executables(
     rpc: PluginRpcManifest,
     observe: std.path.OsPath -> ()
 ) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1676 validate_rpc_executables")
+    if rpc.commands.is_empty() && rpc.artifacts.is_empty() {
+        if rpc.command.is_none() { fail manifest_error("RPC process must declare a command or release artifact") }
+    } else if !host_api_requirement_requires_at_least(red_api, RPC_ARTIFACT_API_VERSION)? {
+        fail manifest_error("target-specific RPC executables require red_api = \"^$RPC_ARTIFACT_API_VERSION\" or later")
+    }
+    if rpc.command is .Some(command) { validate_rpc_command(package_root, command, observe)? }
+    rpc.commands.for_each { target, command =>
+        if catalog_blank(target) { fail manifest_error("RPC command target is empty") }
+        validate_rpc_command(package_root, command, observe)?
+    }
+    rpc.artifacts.for_each { target, artifact => validate_executable_artifact("RPC", target, artifact)? }
 }
 
 priv fn resolve_rpc_command(package_root: std.path.OsPath, command: str) -> std.path.OsPath {
-    todo.port("src/plugin/package.rs:1705 resolve_rpc_command")
+    if is_bare_command_name(command) { std.path.OsPath.from_str(command) } else { package_root.join_str(command) }
 }
 
 priv fn validate_executable_artifact(
@@ -54,7 +92,11 @@ priv fn validate_executable_artifact(
     target: str,
     artifact: PluginExecutableArtifact
 ) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1713 validate_executable_artifact")
+    if catalog_blank(target) { fail manifest_error("$kind target is empty") }
+    validate_artifact_url(artifact.url, kind)?
+    if !red.system.download.valid_sha256(artifact.sha256) {
+        fail manifest_error("$kind artifact for `$target` has an invalid SHA-256 digest")
+    }
 }
 
 priv fn validate_package_file(
@@ -62,16 +104,74 @@ priv fn validate_package_file(
     relative: std.path.OsPath,
     observe: std.path.OsPath -> ()
 ) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1727 validate_package_file")
+    check_declared_file(package_root, relative, observe)?
+    let path = package_root.join_path(relative)
+    if !package_contains(package_real_path(package_root)?, package_real_path(path)?) {
+        fail manifest_error("plugin package file escapes its package: ${path.to_str_lossy()}")
+    }
+}
+
+/// Scripts and companions may be links to a build outside the package.
+priv fn check_declared_file(
+    package_root: std.path.OsPath,
+    relative: std.path.OsPath,
+    observe: std.path.OsPath -> ()
+) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    red.assets.plugin_contract.validate_relative_path(relative, "plugin") catch {
+        error => fail manifest_error(error.message)
+    }
+    let path = package_root.join_path(relative)
+    observe(path)
+    if !package_file(path) { fail manifest_error("plugin package file does not exist: ${path.to_str_lossy()}") }
 }
 
 priv fn grammar_filename(id: str) -> str {
-    todo.port("src/plugin/package.rs:1750 grammar_filename")
+    let extension = if std.os.windows() { "dll" } else if std.os.macos() { "dylib" } else { "so" }
+    "$id.$extension"
 }
 
 priv fn artifact_directory(
     root: std.path.OsPath,
     components: [str]
 ) -> std.path.OsPath needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1761 artifact_directory")
+    let directory = root.clone()
+    for part in components {
+        directory = directory.join_str(part)
+        let _ = red.system.publication.ensure_directory(directory)?
+    }
+    move directory
+}
+
+priv fn validate_artifact_url(url: str, kind: str) fails { red.system.publication.Error } {
+    red.assets.plugin_contract.validate_release_url(url, kind) catch { error => fail manifest_error(error.message) }
+}
+
+// Blood's split_whitespace only splits ASCII.
+priv fn package_keys(sequence: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let key = ""
+    for c in sequence.chars() {
+        if !std.text.is_whitespace(c) { key.push_char(c) }
+        else if !key.is_empty() { keys.push(std.mem.take(mut key)) }
+    }
+    if !key.is_empty() { keys.push(move key) }
+    move keys
+}
+
+priv fn package_file(path: std.path.OsPath) -> bool needs { red.assets.plugin_manifest.Files } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(stat) && stat.kind == .File
+}
+
+priv fn package_real_path(
+    path: std.path.OsPath
+) -> std.path.OsPath needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    let name = package_path_text(path)?
+    let _ = std.sys.Fs.stat_follow_os(path) catch { error => fail package_io(error) }
+    let real = std.sys.Fs.resolve(name) catch { error => fail package_io(error) }
+    std.path.OsPath.from_str(real)
+}
+
+// Both paths are canonical. Compare at a component boundary.
+priv fn package_contains(root: std.path.OsPath, path: std.path.OsPath) -> bool {
+    root == path || root.eq_bytes(b"/") || path.starts_with_bytes("${root.to_str_lossy()}/")
 }

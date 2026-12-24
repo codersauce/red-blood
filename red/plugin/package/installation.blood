@@ -4,7 +4,8 @@ namespace red.plugin
 /// Preparation can download even for a local checkout. Activation can
 /// publish and timestamp a record but has no process authority.
 pub bundle Preparation = { red.assets.plugin_manifest.Files, red.system.download.Worker }
-pub bundle Activation = { red.assets.plugin_manifest.Publishing, std.sys.Clock }
+pub bundle Approving = { red.assets.plugin_manifest.Publishing, red.lsp.grammar.Approvals }
+pub bundle Activation = { Approving, std.sys.Clock }
 pub bundle Installation = { Activation, red.system.download.Worker }
 
 /// Own the isolated directory from creation, including failures in preparation.
@@ -63,7 +64,11 @@ pub fn PackageReview.title(review: PackageReview) -> str {
 }
 
 pub fn PackageReview.source(review: PackageReview) -> str {
-    todo.port("src/plugin/package.rs:715 source")
+    match review.prepared.source {
+        .Path(path) => path.to_str_lossy(),
+        .GitHub { repository, requested_version } => "$repository@${requested_version ?? "HEAD"}",
+        .Catalog { catalog_url, .. } => catalog_url.clone(),
+    }
 }
 
 pub fn PackageReview.is_update(review: PackageReview) -> bool {
@@ -75,16 +80,24 @@ pub fn PackageReview.is_update(review: PackageReview) -> bool {
 /// In order: no grammar or skip, explicit approve, earlier refusal,
 /// exact official URL or unchanged update, otherwise ask. Never trust tier.
 pub fn PackageReview.approval(review: PackageReview, options: ApprovalOptions) -> Approval {
-    todo.port("src/plugin/package.rs:738 approval")
+    if review.grammar_count == 0 || options.skip { return .Skip }
+    if options.approve { return .Grant }
+    if review.preserve_unapproved { return .Skip }
+    if review.prepared.source is .Catalog { catalog_url, .. } && catalog_url == DEFAULT_PLUGIN_CATALOG_URL {
+        return .Grant
+    }
+    if review.is_update() && !review.changed { .Grant } else { .Ask }
 }
 
 /// Languages whose grammar runs native code.
 pub fn PackageReview.grammar_languages(review: PackageReview) -> Vec<str> {
-    todo.port("src/plugin/package.rs:757 grammar_languages")
+    if review.prepared.digests is .Some(digests) { digests.keys_cloned() } else { [] }
 }
 
 pub fn PackageReview.approval_notice(review: PackageReview) -> str {
-    todo.port("src/plugin/package.rs:765 approval_notice")
+    let suffix = if review.grammar_count == 1 { "" } else { "s" }
+    let changed = if review.changed { "updated " } else { "" }
+    "Approve ${review.grammar_count} ${changed}grammar$suffix. Native code runs inside Red."
 }
 
 /// Creates a manager rooted at Red's platform configuration directory.
@@ -162,7 +175,12 @@ priv fn capture_digests(
 ) -> view std.BTreeMap<str, str> from { prepared }
 needs { red.assets.plugin_manifest.Files }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:660 capture_digests")
+    if prepared.digests.is_none() {
+        let hashes = installation_digests(prepared)?
+        prepared.digests = .Some(move hashes)
+    }
+    let assert .Some(digests) = prepared.digests
+    digests
 }
 
 priv fn package_record(
@@ -171,14 +189,17 @@ priv fn package_record(
 ) -> Option<PluginInstallRecord>
 needs { red.assets.plugin_manifest.Files }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:794 record")
+    let directory = manager.packages_dir().join_str(id.as_str())
+    if !regular_package_directory(directory)? { return .None }
+    read_record(directory)?
 }
 
 priv fn require_record(
     manager: PluginPackageManager,
     id: red.assets.plugin_contract.PluginId
 ) -> PluginInstallRecord needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:806 require_record")
+    let .Some(record) = package_record(manager, id)? else { fail manifest_error("plugin `$id` is not installed") }
+    move record
 }
 
 /// Worker only. May wait for curl.
@@ -188,12 +209,61 @@ priv fn prepare_path(
 ) -> PreparedInstallation
 needs { Preparation }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:826 prepare_path")
+    let real = package_real_path(source) catch {
+        error => fail manifest_error("failed to resolve plugin path ${source.to_str_lossy()}: ${error.message}")
+    }
+    let (root, manifest) = local_manifest(real)?
+    let stage = staging_dir(manager)?
+    errdefer discard_stage(.Some(move stage))
+    validate_local_destination(manager, root, manifest.plugin.id)?
+    validate_script_package(manifest, root)?
+    let grammars = prepare_language_artifacts(manager, manifest, root)?
+    PreparedInstallation {
+        local_root: .Some(move root), manifest: move manifest, stage: move stage,
+        source: .Path(move real), grammars: move grammars, digests: .None
+    }
 }
 
 /// Remove temporary grammar files and the staging directory, never the local checkout.
 priv fn discard_installation(move prepared: PreparedInstallation) needs { red.assets.plugin_manifest.Files } {
-    let PreparedInstallation { stage, .. } = move prepared
+    let PreparedInstallation { stage, grammars, .. } = move prepared
     defer discard_stage(.Some(move stage))
-    todo.port("src/plugin/package.rs:648 PreparedInstallation drop")
+    discard_artifacts(grammars)
+}
+
+priv fn regular_package_directory(
+    path: std.path.OsPath
+) -> bool needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    match (try std.sys.Fs.stat_os(path)) {
+        .Ok(stat) if stat.kind == .Dir => true,
+        .Ok(_) => fail manifest_error("plugin installation must be a regular directory"),
+        .Err(error) if error.kind == .NotFound => false,
+        .Err(error) => fail package_io(error),
+    }
+}
+
+priv fn installation_digests(
+    prepared: PreparedInstallation
+) -> std.BTreeMap<str, str> needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    let root = prepared.local_root.clone() ?? prepared.stage.path.clone()
+    let paths = package_grammar_paths(prepared.manifest, root)
+    let digests: std.BTreeMap<str, str> = std.BTreeMap.new()
+    paths.for_each { id, path =>
+        let file = path.clone()
+        for artifact in prepared.grammars {
+            if artifact.destination == path {
+                file = artifact.file.clone()
+                break
+            }
+        }
+        let digest = grammar_path_digest(file)?
+        let assert .Some(language) = prepared.manifest.languages.get_view(id)
+        if language.grammar is .Some(grammar) && grammar.path.is_none()
+            && grammar.targets.get_view(host_target()) is .Some(target) && target.sha256 is .Some(expected)
+            && !digest.eq_ignore_ascii_case(expected) {
+            fail manifest_error("grammar checksum mismatch for `$id`")
+        }
+        digests.insert(id.clone(), move digest)
+    }
+    move digests
 }

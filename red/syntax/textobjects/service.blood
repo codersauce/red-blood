@@ -54,6 +54,7 @@ priv struct DocumentCaptures {
     priv searched: Map<SyntaxObjectKind, Vec<red.syntax.document.ByteRange>>
 }
 
+/// Index only the structural object requested by an edit.
 /// Holds at most document.MAX_DOCUMENTS sets of value ranges, never nodes.
 /// Invalidate on close and replace on reload. The service never edits a buffer.
 pub struct SyntaxTextObjectService {
@@ -68,7 +69,13 @@ priv const INITIAL_STRUCTURAL_QUERY_WINDOW_BYTES: u64 = 32 * 1024
 priv const STRUCTURAL_QUERY_MICROS: u64 = 150_000
 
 pub fn SyntaxObjectKind.for_text_object_key(key: u32) -> Option<SyntaxObjectKind> {
-    todo.port("src/textobjects.rs:50 for_text_object_key")
+    match key {
+        'm' => .Some(.Call)
+        'f' => .Some(.Function)
+        'c' => .Some(.Class)
+        'k' => .Some(.Comment)
+        _ => .None
+    }
 }
 
 pub fn SyntaxTextObjectService.new() -> SyntaxTextObjectService {
@@ -96,7 +103,16 @@ pub fn SyntaxTextObjectService.select(
     kind: SyntaxObjectKind,
     scope: vimlet.TextObjectScope
 ) -> Option<ResolvedTextObject> needs { Structural } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/textobjects.rs:165 select")
+    let result = document(mut service, store, mut documents, buffer, language_id, kind, cursor, .Selection)?
+    let captures = result?.captures.get_view(kind)?.view_of()
+    let outer: Option<view Capture> = if scope == .Inner {
+        best_capture(captures, cursor, .Around, false, .None)
+    } else { .None }
+    let selected = best_capture(captures, cursor, scope, true, outer)?
+    .Some(ResolvedTextObject {
+        range: selected.range,
+        linewise: scope == .Around && kind is .Function | .Class
+    })
 }
 
 pub fn SyntaxTextObjectService.motion_target(
@@ -110,7 +126,9 @@ pub fn SyntaxTextObjectService.motion_target(
     backward: bool,
     count: u16
 ) -> Option<red.text.undo.TextPosition> needs { Structural } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/textobjects.rs:220 motion_target")
+    let goal = SearchGoal.Motion { backward, count }
+    let result = document(mut service, store, mut documents, buffer, language_id, kind, cursor, goal)?
+    motion_position(result?.captures.get_view(kind)?.view_of(), cursor, backward, count)
 }
 
 pub fn SyntaxTextObjectService.swap_ranges(
@@ -123,7 +141,9 @@ pub fn SyntaxTextObjectService.swap_ranges(
     kind: SyntaxObjectKind,
     backward: bool
 ) -> Option<(red.text.undo.TextRange, red.text.undo.TextRange)> needs { Structural } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/textobjects.rs:264 swap_ranges")
+    let goal = SearchGoal.Swap(backward)
+    let result = document(mut service, store, mut documents, buffer, language_id, kind, cursor, goal)?
+    siblings(result?.captures.get_view(kind)?.view_of(), cursor, kind, backward)
 }
 
 priv fn document(
@@ -136,17 +156,104 @@ priv fn document(
     position: red.text.undo.TextPosition,
     goal: SearchGoal
 ) -> Option<view DocumentCaptures> from { service } needs { Structural } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/textobjects.rs:411 document")
+    let id = buffer.id()
+    if store.registry().textobject_language(language_id).is_none() {
+        service.invalidate(id)
+        return .None
+    }
+    let limit = documents.time_limit(.Some(STRUCTURAL_QUERY_MICROS))
+    let .Some(tree) = documents.ensure(store, buffer, language_id, .Structural)? else { return .None }
+    let current = service.documents.get_view(id) is .Some(previous)
+        && can_reuse(previous, buffer, language_id)
+    if !current {
+        if service.documents.len() >= red.syntax.document.MAX_DOCUMENTS { service.documents.clear() }
+        service.documents.insert(id, DocumentCaptures {
+            revision: buffer.revision(), language_id: language_id.clone(),
+            captures: Map.new(), searched: Map.new()
+        })
+    }
+
+    if move store.query(language_id, .Structural(kind))? is .Some(query) {
+        defer langpack.Query.close(move query)
+        let _ = service.documents.modify(id) { cache =>
+            cache.revision = buffer.revision()
+            search_windows(mut cache, buffer, tree, query, kind, position, goal, limit)?
+        }?
+    }
+    service.documents.get_view(id)
 }
 
-priv fn collect_captures(
-    mut captures: DocumentCaptures,
+/// Even edits outside the searched windows can change an enclosing node.
+/// Only a continuous journal of identical replacements preserves all ranges.
+priv fn can_reuse(
+    cache: DocumentCaptures,
+    buffer: red.text.buffer.Buffer,
+    language_id: str
+) -> bool {
+    if cache.language_id != language_id { return false }
+    if cache.revision == buffer.revision() { return true }
+    let .Some(edits) = buffer.edits_since(cache.revision) else { return false }
+    let revision = cache.revision
+    while edits.next() is .Some(edit) {
+        if edit.revision != revision + 1 || edit.removed != edit.inserted { return false }
+        revision = edit.revision
+    }
+    revision == buffer.revision()
+}
+
+priv fn search_windows(
+    mut cache: DocumentCaptures,
     buffer: red.text.buffer.Buffer,
     tree: langpack.Tree,
     query: langpack.Query,
     kind: SyntaxObjectKind,
-    search: red.syntax.document.ByteRange,
-    started: u64
+    position: red.text.undo.TextPosition,
+    goal: SearchGoal,
+    limit: Option<u64>
 ) needs { Structural } fails { red.syntax.highlighter.Error } {
-    fail todo.port<red.syntax.highlighter.Error>("src/textobjects.rs:493 collect_captures")
+    let length = buffer.byte_len()
+    // Small buffers always use one full query, regardless of cursor position.
+    let byte: u64 = if length <= MAX_FULL_STRUCTURAL_QUERY_BYTES { 0 }
+        else { std.num.min(buffer.position_to_byte_idx(position), length) }
+    let deadline = limit.map { move micros => std.sys.Clock.now() + micros * 1_000 }
+    let window = INITIAL_STRUCTURAL_QUERY_WINDOW_BYTES
+    loop {
+        let search = search_range(goal, byte, length, window)
+        if !covered(cache, kind, search) {
+            collect_captures(mut cache, buffer, tree, query, kind, search, deadline)?
+        }
+        if search.start == 0 && search.end == length { return }
+        if satisfied(goal, cache, kind, position) { return }
+        if goal is .Motion { backward, .. } {
+            if backward && search.start == 0 { return }
+            if !backward && search.end == length { return }
+        }
+        let _ = remaining_micros(deadline)?
+        window = std.num.min(window * 2, length)
+    }
+}
+
+priv fn covered(
+    cache: DocumentCaptures,
+    kind: SyntaxObjectKind,
+    search: red.syntax.document.ByteRange
+) -> bool {
+    let .Some(ranges) = cache.searched.get_view(kind) else { return false }
+    for range in ranges.view_of() {
+        if range.start <= search.start && search.end <= range.end { return true }
+    }
+    false
+}
+
+priv fn remaining_micros(
+    deadline: Option<u64>
+) -> Option<u64> needs { std.sys.Clock } fails { red.syntax.highlighter.Error } {
+    let .Some(end) = deadline else { return .None }
+    let now = std.sys.Clock.now()
+    if now > end { fail structural_error("structural query exceeded its time budget") }
+    .Some((end - now) / 1_000)
+}
+
+priv fn structural_error(move message: str) -> red.syntax.highlighter.Error {
+    red.syntax.highlighter.Error { details: message.clone(), message }
 }

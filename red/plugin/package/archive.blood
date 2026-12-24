@@ -1,8 +1,7 @@
 // Bounded tar.gz extraction and catalog manifest verification, from src/plugin/package.rs.
 namespace red.plugin
 
-/// Disable tar root skipping so an empty normalized path is rejected.
-/// Feed bounded gzip steps to tar.Reader. Count every Entry, including directories,
+/// Count every entry, including directories,
 /// before checking its path, reserved record, duplicates and type. Only regular
 /// file sizes count toward the unpacked limit. Check before creating files or
 /// allocating payloads, create exclusively, verify the copy, sync and mask mode.
@@ -10,20 +9,67 @@ priv fn extract_catalog_archive(
     bytes: [u8],
     destination: std.path.OsPath
 ) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1959 extract_catalog_archive")
+    let _ = red.system.publication.ensure_directory(destination)?
+    let input = PackageArchive {
+        decoder: std.compress.gzip.Decoder.with_options(.{ max_out: std.u64.MAX })
+    }
+    let paths: std.BTreeSet<std.path.OsPath> = std.BTreeSet.new()
+    let total: u64 = 0
+    while archive_header(mut input, bytes)? is .Some(header) {
+        if paths.len() >= MAX_PACKAGE_ARCHIVE_FILES {
+            fail manifest_error("catalog package archive exceeds the $MAX_PACKAGE_ARCHIVE_FILES file safety limit")
+        }
+        let relative = safe_archive_path(header.path)?
+        if relative.eq_bytes(INSTALL_RECORD_FILE) {
+            fail manifest_error("catalog package archive contains Red's reserved install record")
+        }
+        if !paths.insert(relative.clone()) {
+            fail manifest_error("catalog package archive repeats ${relative.to_str_lossy()}")
+        }
+        if header.kind == '5' {
+            archive_directories(destination, relative)?
+            skip_archive_bytes(mut input, bytes, header.size)?
+        } else {
+            if header.kind != '0' && header.kind != 0 {
+                fail manifest_error("catalog package archive contains unsupported entry ${relative.to_str_lossy()}")
+            }
+            total = total.saturating_add(header.size)
+            if total > MAX_PACKAGE_UNPACKED_BYTES {
+                fail manifest_error("catalog package archive exceeds the $MAX_PACKAGE_UNPACKED_BYTES byte unpacked safety limit")
+            }
+            extract_archive_file(mut input, bytes, destination, relative, header)?
+        }
+        skip_archive_bytes(mut input, bytes, archive_padding(header.size))?
+    }
+    let name = red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE
+    if !package_file(destination.join_str(name)) { fail manifest_error("catalog package archive has no root $name") }
 }
 
 priv fn safe_archive_path(
     path: std.path.OsPath
 ) -> std.path.OsPath fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:2036 safe_archive_path")
+    if path.is_absolute() { fail unsafe_archive_path(path) }
+    let safe = std.bytes.Bytes.new()
+    let raw = path.view_of()
+    let start: u64 = 0
+    for end in 0..=raw.len() {
+        if end < raw.len() && raw[end] != '/' { continue }
+        let part = raw[start..end]
+        start = end + 1
+        if part.is_empty() || part.eq(b".") { continue }
+        if part.eq(b"..") || std.slice.any(part, { b => b == 0 }) { fail unsafe_archive_path(path) }
+        if !safe.is_empty() { safe.push_byte('/') }
+        safe.push_bytes(part)
+    }
+    if safe.is_empty() { fail manifest_error("catalog package archive contains an empty path") }
+    std.path.OsPath.from_owned_bytes(move safe)
 }
 
 priv fn ensure_external_pack(
     url: str,
     id: red.assets.plugin_contract.PluginId
 ) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:2055 ensure_external_pack")
+    if is_legacy_python_pack(url, id) { fail manifest_error("Python is built into Red. No language pack is needed.") }
 }
 
 /// Check identity and API, exclude executable declarations, compare languages,
@@ -34,5 +80,102 @@ priv fn validate_catalog_manifest(
     manifest: PluginPackageManifest,
     package_root: std.path.OsPath
 ) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:2063 validate_catalog_manifest")
+    let plugin: view PluginManifestSection = manifest.plugin
+    if plugin.id != package.id { fail manifest_error("catalog package id does not match its manifest") }
+    if plugin.name != package.name { fail manifest_error("catalog package name does not match its manifest") }
+    if plugin.version != package.version { fail manifest_error("catalog package version does not match its manifest") }
+    if plugin.red_api != package.red_api {
+        fail manifest_error("catalog package Red API requirement does not match its manifest")
+    }
+    if plugin.husk_manifest.is_some() || plugin.entry.is_some() || manifest.companion.is_some()
+        || manifest.rpc.is_some() || !manifest.activation.events.is_empty()
+        || !manifest.activation.commands.is_empty() || !manifest.keymaps.is_empty() {
+        fail manifest_error("catalog language packs cannot contain executable plugins, activation events, or keymaps")
+    }
+    let languages: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in package.languages { let _ = languages.insert(id.clone()) }
+    if languages.len() != manifest.languages.len() || !package.languages.all({ id => manifest.languages.contains(id) }) {
+        fail manifest_error("catalog language list does not match its manifest")
+    }
+    let actual = catalog_grammar_digests(manifest, package_root)?
+    if !same_grammar_digests(actual, artifact.grammars) {
+        fail manifest_error("catalog grammar digests do not match the package manifest")
+    }
+}
+
+priv fn catalog_grammar_digests(
+    manifest: PluginPackageManifest,
+    root: std.path.OsPath
+) -> std.BTreeMap<str, str> needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    let hashes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    manifest.languages.for_each { id, language =>
+        if language.grammar is .Some(grammar) {
+            grammar.targets.for_each { _, target =>
+                if target.url.is_some() {
+                    fail manifest_error("catalog package grammars must be bundled instead of downloaded indirectly")
+                }
+            }
+            if manifest.grammar_path(root, id, language) is .Some(path) {
+                let digest = grammar_path_digest(path) catch {
+                    error => fail manifest_error("failed to inspect catalog grammar ${path.to_str_lossy()}: ${error.message}")
+                }
+                hashes.insert(id.clone(), move digest)
+            }
+        }
+    }
+    move hashes
+}
+
+priv fn same_grammar_digests(actual: std.BTreeMap<str, str>, expected: std.BTreeMap<str, str>) -> bool {
+    if actual.len() != expected.len() { return false }
+    let same = true
+    actual.for_each { id, digest =>
+        if !(expected.get_view(id) is .Some(hash) && digest.eq_ignore_ascii_case(hash)) { same = false }
+    }
+    same
+}
+
+priv fn unsafe_archive_path(path: std.path.OsPath) -> red.system.publication.Error {
+    manifest_error("catalog package archive contains unsafe path ${path.to_str_lossy()}")
+}
+
+// Check each existing parent without following links, including implicit directories.
+priv fn archive_directories(
+    root: std.path.OsPath,
+    relative: std.path.OsPath
+) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    let raw = relative.view_of()
+    for end in 1..=raw.len() {
+        if end == raw.len() || raw[end] == '/' {
+            let _ = red.system.publication.ensure_directory(root.join(raw[..end]))?
+        }
+    }
+}
+
+priv fn extract_archive_file(
+    mut input: PackageArchive,
+    bytes: [u8],
+    root: std.path.OsPath,
+    relative: std.path.OsPath,
+    header: PackageHeader
+) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    if relative.parent() is .Some(parent) { archive_directories(root, std.path.OsPath.from_bytes(parent))? }
+    let path = root.join_path(relative)
+    let file = std.sys.Fs.open_os(path, .CreateNew) catch {
+        error => fail manifest_error("failed to create catalog package file ${path.to_str_lossy()}: ${red.assets.read_error_message(error.kind)}")
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let remaining = header.size
+    while remaining > 0 {
+        let count = std.num.min(remaining, ARCHIVE_CHUNK)
+        let data = archive_read(mut input, bytes, count)?
+        if data.len() != count { fail manifest_error("catalog package entry ${relative.to_str_lossy()} has an invalid size") }
+        std.sys.Fs.write_all(file, data) catch { error => fail package_io(error) }
+        remaining -= count
+    }
+    std.sys.Fs.sync(file, .Stable) catch { error => fail package_io(error) }
+    if !std.os.windows() {
+        let mode = archive_octal(header.mode)? & 0o777
+        std.sys.set_file_mode(file, mode.to_u32()) catch { error => fail package_io(error) }
+    }
 }

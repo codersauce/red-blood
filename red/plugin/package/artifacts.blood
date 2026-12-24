@@ -1,6 +1,9 @@
 // Executable and grammar artifacts and installed record inspection, from src/plugin/package.rs.
 namespace red.plugin
 
+// Match tempfile’s collision retry bound. Never reuse an existing path.
+priv const PACKAGE_TEMP_ATTEMPTS: u64 = 1 << 31
+
 priv struct StagedArtifact {
     priv file: std.path.OsPath
     priv destination: std.path.OsPath
@@ -14,7 +17,13 @@ priv fn install_companion_artifact(
 )
 needs { Preparation }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1458 install_companion_artifact")
+    let .Some(companion) = manifest.companion else { return }
+    let target = host_target()
+    if companion.command.is_some() || companion.commands.contains(target) { return }
+    let .Some(artifact) = companion.artifacts.get_view(target) else {
+        fail manifest_error("plugin has no native companion for `$target`")
+    }
+    install_executable_artifact(artifact, package_root, companion_binary_name(), "companion")?
 }
 
 /// Worker only. May wait for curl.
@@ -25,7 +34,13 @@ priv fn install_rpc_artifact(
 )
 needs { Preparation }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1477 install_rpc_artifact")
+    let .Some(rpc) = manifest.rpc else { return }
+    let target = host_target()
+    if rpc.command.is_some() || rpc.commands.contains(target) { return }
+    let .Some(artifact) = rpc.artifacts.get_view(target) else {
+        fail manifest_error("plugin has no JSON-RPC executable for `$target`")
+    }
+    install_executable_artifact(artifact, package_root, rpc_binary_name(), "RPC")?
 }
 
 /// Worker only. May wait for curl.
@@ -34,27 +49,63 @@ priv fn prepare_language_artifacts(
     manifest: PluginPackageManifest,
     package_root: std.path.OsPath
 ) -> Vec<StagedArtifact> needs { Preparation } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1495 prepare_language_artifacts")
+    let prepared: Vec<StagedArtifact> = []
+    errdefer discard_artifacts(prepared)
+    let target = host_target()
+    for id in manifest.languages.keys_cloned() {
+        let assert .Some(language) = manifest.languages.get_view(id)
+        let .Some(grammar) = language.grammar else { continue }
+        let .Some(artifact) = grammar.targets.get_view(target) else { continue }
+        let .Some(url) = artifact.url else { continue }
+        let bytes = download_artifact(url, red.lsp.grammar.MAX_NATIVE_GRAMMAR_BYTES, "grammar for `$id`", "native grammar")?
+        verify_checksum(bytes, artifact.sha256 ?? "", "grammar checksum mismatch for `$id`")?
+        let directory = artifact_directory(package_root, [".red", "grammars", target.clone()])?
+        prepared.push(write_staged_artifact(directory.join_str(grammar_filename(id)), bytes, false)?)
+    }
+    move prepared
 }
 
 priv fn staging_dir(
     manager: PluginPackageManager
 ) -> StagingDirectory needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1539 staging_dir")
+    let packages = manager.packages_dir()
+    let folder = package_path_text(packages)?
+    std.sys.Fs.make_dir_all(folder) catch { error => fail package_io(error) }
+    let parent = package_real_path(packages)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(".red-stage-")
+    for attempt in 0..PACKAGE_TEMP_ATTEMPTS {
+        let path = parent.join_str(".red-stage-$pid-$nonce-$attempt")
+        match (try std.sys.Fs.create_dir_mode_os(path, 0o700)) {
+            .Ok(_) => return StagingDirectory { path: move path },
+            .Err(error) if error.kind == .Exists => continue,
+            .Err(error) => fail manifest_error("create staging directory in ${packages.to_str_lossy()}: ${red.assets.read_error_message(error.kind)}"),
+        }
+    }
+    fail manifest_error("create staging directory in ${packages.to_str_lossy()}")
 }
 
 /// Defer immediately. Transfer ownership to PreparedInstallation on success.
 priv fn discard_stage(move stage: Option<StagingDirectory>) needs { red.assets.plugin_manifest.Files } {
     let .Some(directory) = move stage else { return }
-    let StagingDirectory { .. } = move directory
-    todo.port("src/plugin/package.rs:1539 staging_dir drop")
+    let StagingDirectory { path } = move directory
+    if (try package_real_path(path)) is .Ok(real) && real == path {
+        let _ = (try std.sys.Fs.remove_tree(path.to_str_lossy())).is_ok()
+    }
 }
 
 priv fn package_grammar_paths(
     manifest: PluginPackageManifest,
     package_root: std.path.OsPath
 ) -> std.BTreeMap<str, std.path.OsPath> {
-    todo.port("src/plugin/package.rs:1549 package_grammar_paths")
+    let paths: std.BTreeMap<str, std.path.OsPath> = std.BTreeMap.new()
+    manifest.languages.for_each { id, language =>
+        if language.grammar is .Some(grammar) && grammar.builtin.is_none() {
+            if manifest.grammar_path(package_root, id, language) is .Some(path) {
+                paths.insert(id.clone(), path.clone())
+            }
+        }
+    }
+    move paths
 }
 
 priv fn write_staged_artifact(
@@ -62,7 +113,28 @@ priv fn write_staged_artifact(
     bytes: [u8],
     executable: bool
 ) -> StagedArtifact needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1776 write")
+    let .Some(parent) = destination.parent() else { fail manifest_error("artifact path has no parent") }
+    let directory = std.path.OsPath.from_bytes(parent)
+    let (pid, nonce) = std.sys.Fs.temp_seed(".red-artifact-")
+    for attempt in 0..PACKAGE_TEMP_ATTEMPTS {
+        let path = directory.join_str(".red-artifact-$pid-$nonce-$attempt")
+        let file = std.sys.Fs.open_mode_os(path, .CreateNew, 0o600) catch {
+            error => {
+                if error.kind == .Exists { continue }
+                fail package_io(error)
+            },
+        }
+        errdefer remove_artifact(path)
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, bytes) catch { error => fail package_io(error) }
+        if !std.os.windows() {
+            let mode: u32 = if executable { 0o755 } else { 0o600 }
+            std.sys.set_file_mode(file, mode) catch { error => fail package_io(error) }
+        }
+        std.sys.Fs.sync(file, .Stable) catch { error => fail package_io(error) }
+        return StagedArtifact { destination: move destination, file: move path }
+    }
+    fail manifest_error("cannot create temporary artifact")
 }
 
 priv fn publish_staged_artifact(
@@ -70,7 +142,10 @@ priv fn publish_staged_artifact(
 )
 needs { red.assets.plugin_manifest.Files }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1794 publish")
+    errdefer remove_artifact(artifact.file)
+    std.sys.Fs.rename_os(artifact.file, artifact.destination) catch {
+        error => fail manifest_error("publish artifact ${artifact.destination.to_str_lossy()}: ${red.assets.read_error_message(error.kind)}")
+    }
 }
 
 /// Retire the official pack's grammar before checking for files that the
@@ -79,7 +154,20 @@ priv fn legacy_python_manifest(
     root: std.path.OsPath,
     config_dir: std.path.OsPath
 ) -> PluginPackageManifest needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1804 legacy_python_manifest")
+    let path = root.join_str(red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE)
+    let manifest = parse_manifest(path)?
+    if manifest.languages.get_cloned("python") is .Some(old) {
+        let python = red.config.LanguageConfig {}
+        if old.formatter.is_some() && old.grammar is .Some(grammar) && grammar.path is .Some(relative) {
+            let valid = try validate_package_file(root, std.path.OsPath.from_str(relative), { _ => () })
+            if valid.is_ok() && (grammar_is_approved(config_dir, root.join_str(relative)) ?? false) {
+                python.formatter = old.formatter.clone()
+            }
+        }
+        manifest.languages.insert("python", move python)
+    }
+    manifest.validate(root)?
+    move manifest
 }
 
 priv fn installed_from_record(
@@ -88,7 +176,17 @@ priv fn installed_from_record(
 ) -> (InstalledPlugin, PluginPackageManifest)
 needs { red.assets.plugin_manifest.Files }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1825 installed_from_record")
+    let manifest = record_manifest(record, config_dir)?
+    if manifest.plugin.id != record.id { fail manifest_error("install record id does not match plugin manifest") }
+    let plugin = InstalledPlugin {
+        id: record.id.clone(), name: manifest.plugin.name.clone(), version: manifest.plugin.version.clone(),
+        enabled: record.enabled, compatible: host_api_requirement_is_supported(manifest.plugin.red_api)?,
+        has_companion: manifest.companion.is_some(), has_husk: husk_entry(manifest, record.package_root).is_some(),
+        has_lua: manifest.uses_lua(), has_rpc: manifest.rpc.is_some(), has_languages: !manifest.languages.is_empty(),
+        has_native_grammars: !package_grammar_paths(manifest, record.package_root).is_empty(),
+        languages: manifest.languages.keys_cloned(), source: record.source.clone(), package_root: record.package_root.clone()
+    }
+    (move plugin, move manifest)
 }
 
 /// Worker only. May wait for curl.
@@ -100,7 +198,9 @@ priv fn install_executable_artifact(
 )
 needs { Preparation }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1877 install_executable_artifact")
+    let bytes = download_executable_artifact(artifact, kind)?
+    let path = artifact_directory(package_root, [".red", "bin"])?.join_str(filename)
+    publish_staged_artifact(write_staged_artifact(move path, bytes, true)?)?
 }
 
 /// Worker only. May wait for curl.
@@ -110,7 +210,13 @@ priv fn download_artifact(
     kind: str,
     limit_label: str
 ) -> Vec<u8> needs { red.system.download.Worker } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1888 download_artifact")
+    let request = red.system.download.Request { url: url.clone() }
+    red.system.download.bytes(request, maximum, "$limit_label exceeds the $maximum byte safety limit") catch {
+        red.system.download.Error.Request(_) => fail manifest_error("failed to download $kind from $url"),
+        red.system.download.Error.Status { .. } => fail manifest_error("$kind download failed for $url"),
+        red.system.download.Error.Body(message) | red.system.download.Error.Limit(message)
+        | red.system.download.Error.Delivery(message) => fail manifest_error(message),
+    }
 }
 
 priv fn verify_checksum(
@@ -118,7 +224,8 @@ priv fn verify_checksum(
     expected: str,
     message: str
 ) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1907 verify_checksum")
+    let actual = red.system.publication.hex_digest(bytes)
+    if !actual.eq_ignore_ascii_case(expected) { fail manifest_error("$message: expected $expected, got $actual") }
 }
 
 /// Worker only. May wait for curl.
@@ -126,19 +233,56 @@ priv fn download_executable_artifact(
     artifact: PluginExecutableArtifact,
     kind: str
 ) -> Vec<u8> needs { red.system.download.Worker } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1916 download_executable_artifact")
+    let bytes = download_artifact(artifact.url, MAX_EXECUTABLE_ARTIFACT_BYTES, kind, "plugin executable")?
+    verify_checksum(bytes, artifact.sha256, "$kind checksum mismatch")?
+    move bytes
 }
 
 /// Worker only. May wait for curl.
 priv fn download_catalog_artifact(
     artifact: red.assets.plugin_contract.CatalogArtifact
 ) -> Vec<u8> needs { red.system.download.Worker } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1935 download_catalog_artifact")
+    if artifact.size > MAX_PACKAGE_ARCHIVE_BYTES {
+        fail manifest_error("catalog package archive exceeds the $MAX_PACKAGE_ARCHIVE_BYTES byte safety limit")
+    }
+    download_artifact(artifact.url, artifact.size, "catalog package", "catalog package archive")?
 }
 
 priv fn verify_catalog_artifact_bytes(
     artifact: red.assets.plugin_contract.CatalogArtifact,
     bytes: [u8]
 ) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1949 verify_catalog_artifact_bytes")
+    if bytes.len() != artifact.size {
+        fail manifest_error("catalog package size mismatch: expected ${artifact.size}, got ${bytes.len()}")
+    }
+    verify_checksum(bytes, artifact.sha256, "catalog package checksum mismatch")?
+}
+
+priv fn record_manifest(
+    record: PluginInstallRecord,
+    config_dir: std.path.OsPath
+) -> PluginPackageManifest needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    if source_is_legacy_python_pack(record.source, record.id) {
+        return legacy_python_manifest(record.package_root, config_dir)?
+    }
+    if record.source is .Path(path) && path != record.package_root {
+        if !(path.parent() is .Some(parent) && record.package_root.eq_bytes(parent)) {
+            fail manifest_error("inconsistent local package root")
+        }
+        let (_, manifest) = local_manifest(path)?
+        return move manifest
+    }
+    PluginPackageManifest.load(record.package_root)?
+}
+
+priv fn package_io(error: std.sys.IoError) -> red.system.publication.Error {
+    manifest_error(red.assets.read_error_message(error.kind))
+}
+
+priv fn discard_artifacts(files: Vec<StagedArtifact>) needs { red.assets.plugin_manifest.Files } {
+    for artifact in files { remove_artifact(artifact.file) }
+}
+
+priv fn remove_artifact(path: std.path.OsPath) needs { red.assets.plugin_manifest.Files } {
+    let _ = (try std.sys.Fs.remove_os(path)).is_ok()
 }
