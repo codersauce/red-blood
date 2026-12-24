@@ -16,6 +16,8 @@ pub struct CodexProcess {
     /// A frame that had no room in the pipe.
     priv unsent: Option<Vec<u8>> = .None
     /// Codex doesn't read anymore. Its end, which says more, usually follows at once.
+    /// red wants to end, once Codex got everything that the editor asked for.
+    priv finishing: bool = false
     priv unread_since: Option<u64> = .None
     priv stderr: Vec<u8> = []
 }
@@ -43,11 +45,11 @@ priv const FRAME_TOO_LARGE: str = "Codex app-server frame exceeds the limit"
 priv const STOPPED_IN_FRAME: str = "Codex app-server stopped in the middle of a frame"
 
 pub fn CodexProcess.start(
-    launch: CodexLaunch, executable: std.path.OsPath, root: std.path.OsPath, now: u64
+    launch: CodexLaunch, executable: std.path.OsPath, root: std.path.OsPath, run: u64, now: u64
 ) -> CodexProcess needs { red.system.json_rpc.MessagePrograms } fails { red.system.children.Error } {
     let program = red.system.json_rpc.MessagePrograms.start(launch.spec(executable, root), CODEX_MESSAGES)?
     CodexProcess {
-        worker: CodexWorker.new(launch.policy.clone(), now), program, executable: executable.clone(),
+        worker: CodexWorker.new(launch.policy.clone(), run, now), program, executable: executable.clone(),
         args: launch.args.clone(), version: launch.version.clone()
     }
 }
@@ -64,6 +66,7 @@ pub fn CodexProcess.advance(mut process: CodexProcess, now: u64) -> bool needs {
         if process.has_ended() { return false }
         let next = red.system.json_rpc.MessagePrograms.next(process.program) catch { error => {
             process.worker.log("Codex app-server can't be read: $error")
+            process.worker.let_go()
             process.stage = .Ended(.Some("Codex app-server output channel stopped"))
             return false
         } }
@@ -84,7 +87,7 @@ pub fn CodexProcess.advance(mut process: CodexProcess, now: u64) -> bool needs {
 pub fn CodexProcess.deadline(process: CodexProcess) -> Option<u64> {
     let first: Option<u64> = match process.stage {
         .Greeting { deadline } | .Account { deadline } => .Some(deadline),
-        .Ready => process.worker.deadline(),
+        .Ready => if process.commands.is_empty() { process.worker.deadline() } else { .Some(0) },
         _ => return .None,
     }
     if process.unread_since is .Some(since) {
@@ -101,10 +104,11 @@ pub fn CodexProcess.outcome(process: CodexProcess) -> Option<Option<str>> {
     if process.stage is .Ended(problem) { .Some(problem.clone()) } else { .None }
 }
 
-/// Lets Codex end by itself, within two seconds. What the editor already asked for still gets sent.
+/// Lets Codex end by itself, within two seconds. What the editor already asked for still gets sent, also when Codex
+/// is just starting.
 pub fn CodexProcess.finish(mut process: CodexProcess, now: u64) needs { CodexNeeds } {
+    process.finishing = true
     process.settle(now)
-    if !process.is_over() { process.close_input(.None, now) }
 }
 
 /// Kills Codex if it still runs, and forgets what it said.
@@ -147,14 +151,17 @@ pub fn CodexProcess.settle(mut process: CodexProcess, now: u64) needs { CodexNee
     if process.unread_since is .Some(since) && now >= since + UNREAD_GRACE_NS {
         process.fail_with(red.system.utils.io_message(.BrokenPipe), now)
     }
+    if process.finishing && process.stage is .Ready && process.unsent.is_none() { process.close_input(.None, now) }
 }
 
-pub fn CodexProcess.send_frames(mut process: CodexProcess, now: u64) needs { red.system.json_rpc.MessagePrograms } {
+pub fn CodexProcess.send_frames(mut process: CodexProcess, now: u64) needs { CodexNeeds } {
     while process.is_talking() && process.unread_since.is_none() {
         let frame = if process.unsent.take() is .Some(bytes) { move bytes } else {
             let .Some(message) = process.worker.next_frame() else { return }
             red.system.json_rpc.encode_frame(CODEX_MESSAGES, message) catch {
-                _ => return process.fail_with(FRAME_TOO_LARGE, now)
+                red.system.json_rpc.Error.TooLarge { .. } => return process.fail_with(FRAME_TOO_LARGE, now),
+                // red builds its frames itself, so they can always be written.
+                _ => return process.fail_with("Cannot write a Codex app-server frame", now),
             }
         }
         let _ = red.system.json_rpc.MessagePrograms.write(process.program, frame) catch {
