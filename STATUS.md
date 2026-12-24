@@ -1,21 +1,23 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, in the night. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at noon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
 Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
 
-**Phase 8, "Markdown and images", since the morning of 2026-12-24.** Phase 4 is merged, so everything else in `red/editor` is free. The parsers are done, the views and `state/{markdown,images}.blood` are being written. The files with "a few lines each" come last, in about one step.
+**Phase 8, "Markdown and images".** The Markdown rows are merged. Two jobs run: following links, and showing pictures.
 
-- `red/editor/markdown/` (new), `red/editor/display_layout/`, `red/editor/scroll/`, and in `red/editor/geometry/` the files `window_layout` and `coordinates`
-- **A few lines each** in `state/{later,editor,screen,settings}.blood`, `rendering/`, `actions/{dispatch,scrolling,motions}.blood`, `input/keymap_hints.blood`, `prompt/ex_commands.blood`, `service_background.blood`, `run_loop.blood`, `terminal_state.blood` and `mouse/`
-- `tools/recorder/`: `record-markdown` and `graphics.rs` (new), and their lines in `red.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/` (new)
+- `red/editor/markdown/`, `red/editor/display_layout/`, `red/editor/scroll/`, and in `red/editor/geometry/` the file `window_layout`
+- **Links, a few lines each:** `panes/layout.blood`, `windows.blood`, `documents/buffers.blood`, `actions/dispatch.blood`
+- **Pictures, a few lines each:** `red/program_hosts.blood`, `service_background.blood`, `run_loop.blood`, `terminal_state.blood`, `state/services.blood`, `rendering/{frame,content}.blood`, `recordings/play.blood`
+- `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
-**Phase 9, "Detach", since 10:25 on 2026-12-24.** Ada declares the types and signatures first, and nothing gets connected yet.
+**Phase 9, "Detach".** The protocol and the files of a session are merged. Three jobs run: what an attached terminal draws, the client, and the editor without a terminal.
 
-- `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/` (new), `red/editor/detached/` (new)
-- Later a few lines in `red/cli.blood`, `red/program.blood`, `red/startup.blood`, `red/editor/run_loop.blood` and `red/session/old_sessions.blood`
+- `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
+- **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
+- Later a few lines in `red/cli.blood`, `red/program.blood`, `red/startup.blood` and `red/session/old_sessions.blood`
 
 The plugin session writes its own test editor for `red plugin test` and `try` in `red/editor/plugins/fixture.blood`. It doesn't wait for this.
 
@@ -41,10 +43,13 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **If the threads behind the pickers have stopped, an open picker closes with a message.** Rust red has nothing like it, because its pickers can't lose their threads. Commit c02e40b.
 - **A Markdown file is copied once per change, but not parsed only once** (improvement 19). The five parts that read it need different options, and those decide what counts as a table or struck text. One shared parse would need special cases inside `cmark`. So each part parses on its own, once per change, and only if its feature is on. If typing in a big file turns out slower than in Rust red, I look at this again.
 - **15 new Markdown recordings were replaced within half an hour.** The recorder had written blank screens for them, because its folder was gone. No other recording changed. Commit edceea2c.
-- **Pictures are decoded by Blood's `image` package, as planned, but a few pixels differ from Rust red.** For 8-bit PNG and GIF they're the same. For JPEG the port is right: red's version of its decoder is off by up to 4 of 255, and the version after it gives exactly the port's pixels. For 16-bit PNG the port is off by at most 1. Nobody can see any of that, but the recordings do: 51 sessions show the two pictures. They stay in and count as differences until you've looked at it. Shrinking isn't affected, because the port gets Rust's own filters for that.
-
+- **Pictures have Rust red's exact pixels,** without any tolerance. You had allowed a difference of 1 for 16-bit PNG, but the port can round them as Rust does, so `gray.png` stays as it is and its recordings didn't change. Commit 869deb8c. For JPEG red's version of its decoder is off by up to 4 of 255, so the recorder's copy uses the version after it, as you approved. 25 recordings changed, all with `photo.jpg`. Commit 1ed1ea3.
 - **A Markdown table with a flag that markup splits doesn't end the port.** Rust red crashes there (`BUGS.md`, at the top). The port shows the leftover half of the flag. Commit a50eddfc.
 - **Pictures are limited by the memory their own format needs, as in Rust red.** The first version counted four bytes for every pixel and refused photos above 8 megapixels. Rust red shows them up to 11. No recording covered that, so I asked Rust's `image` directly. Commit 4dc41f89.
+
+- **`later.tsv` has two new rows, both "never",** as you approved: the Husk file and `damaged_reports`. The two with Markdown tables pass, so they never got in. Three that waited for Markdown pass too and are off the list. Commits 2b155f8 and 5078a66.
+- **A click in Visual mode finds the text that's on the screen, in all of Markdown.** Rust red does that only for tables. With tables off, it looks at the rows as they will be after Visual mode ends, and can hit another character.
+- **A detached session never waits for a special file.** Rust red hangs if a FIFO is in the place of a session's PID file. The port refuses anything but a regular file there.
 
 ## New bugs in your installed red
 
@@ -62,7 +67,7 @@ They also wait in `QUESTIONS.md`.
 
 ## In short
 
-- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** everything that reads Markdown and pictures is ported and merged. Downloads, links and the views are being written. After that it gets connected to the editor.
+- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** the editor draws Markdown and moves in it, with tables, hidden markup, folded front matter, formulas, task lists and the outline. Links and pictures are being connected. Mermaid diagrams stay as text for now. **Phase 9, "Detach", is running too:** see above.
 - **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 
@@ -189,6 +194,7 @@ From `IDEAS.md`, none of them built:
 2. **13 finished job folders** in `.jobs` can't be cleaned, because workers left extra files in them. They take space but do no harm.
 3. **Two tests can hit the 30-second limit** on a very busy Mac: `resident memory stays bounded over 20000 edits and questions` and `rust indents after edits agree with Rust`. The full checks use `--timeout 120`.
 4. **One test in `red/syntax` failed once** (24 December, 10:15, while a full check was running next to it) and passed in five runs after that. I didn't keep its name. The tests in `programs_tests.blood` that give a child program one second to end are the most likely.
+5. **`red/editor` isn't fully tested on Linux at the moment.** Its tests take more than the 300 seconds or 8 GB that `tools/linux/check` allows, and the check ended without saying so. The plugin session changes it to run the tests in parts, and to fail if the last line is missing.
 
 ## Killing the editor while someone types
 

@@ -156,6 +156,29 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: a FIFO in place of a session's PID file hangs red
+
+- **Where:** `src/session_ipc/endpoint.rs:132`. `session_is_active` reads the PID file with `read_to_string`, which waits until somebody writes into a FIFO. Reading the token file has the same problem (`src/headless/mod.rs:334` and `343`).
+- **What happens:** `red --detach=x` and `red --attach=x` never return. Only somebody who may write into `~/.config/red/run` can cause it, so it's no danger from outside.
+- **Shortest test:** `mkfifo ~/.config/red/run/x.pid` next to a socket and a token with that name, then `red --attach=x`.
+- **Status:** confirmed with red's own function. The port refuses anything but a regular file.
+
+### red 0.17.0: an attached terminal makes room for any row number
+
+- **Where:** `src/main.rs:1201` and `1311`: `rows.resize_with(patch.row + 1, …)`. A row of `usize::MAX` overflows, and a merely big one takes all memory.
+- **Status:** found by reading. It takes a broken or hostile owner, which could do worse anyway. The port refuses rows from 4096 on.
+
+### red 0.17.0: changed rows may never reach an attached terminal
+
+- **Where:** `src/headless/mod.rs:198`. The owner redraws in the background, then a piece of a big paste arrives that isn't the last, then a heartbeat. The client's revision goes up without the rows that changed.
+- **Status:** suspected. A test of the port's version is being written.
+
+### red 0.17.0: with tables off, a click in Visual mode can hit another character
+
+- **Where:** `src/editor/mouse.rs:297`. A press ends Visual mode, which hides Markdown's markup again. Red remembers the rows from before the press only if tables are on.
+- **What happens:** the click is looked up in rows that aren't on the screen yet, so the cursor lands beside the character under the mouse.
+- **Status:** found by reading, not tried. The port uses the rows on the screen in all of Markdown.
+
 ### red 0.17.0: with suggestions open, a count before typed text gets lost
 
 - **Where:** `src/ui/completion.rs:844`. While suggestions are open, Escape closes them and switches to Normal mode directly. The Vim engine, which would repeat the text, never sees the key, and `cancel_pending` throws the count away (`src/editor.rs:18331`).
