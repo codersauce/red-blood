@@ -1,0 +1,354 @@
+// What language servers offer to do at the cursor. From src/editor.rs:13318, 13362 and 20342.
+namespace red.editor
+
+priv const CODE_ACTION_PICKER_ID: i32 = 9104
+priv const STALE_CODE_ACTIONS: str = "code-action response is stale; buffer changed"
+
+/// The open picker waits for its servers. They all have to answer before it shows anything.
+/// The requests themselves are in the manager's table (improvement 16).
+priv struct CodeActionWait {
+    priv number: u64
+    priv document: PendingLspEdit
+    /// How the texts were when red asked.
+    priv revisions: Vec<OpenRevision>
+    priv position: red.lsp.Position
+    priv answers: Vec<CodeActionAnswer> = []
+    /// red still looks for the servers of the file.
+    priv unsent: bool = false
+}
+
+/// A file that closes and opens again is another buffer, and starts to count its changes anew.
+priv struct OpenRevision {
+    priv uri: str
+    priv buffer: red.text.buffer.BufferId
+    priv revision: u64
+}
+
+priv struct CodeActionAnswer {
+    priv source: red.lsp.LspRequestSource
+    priv value: std.json.Value
+}
+
+priv fn request_code_actions(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    let buffer = current_buffer(editor.documents)
+    let .Some(uri) = learn_uri(mut editor.servers, buffer)? else { return }
+    let wait = CodeActionWait {
+        number: next_lookup(mut editor.lookups),
+        document: PendingLspEdit { buffer_id: buffer.id(), revision: buffer.revision(), uri: uri.clone() },
+        revisions: open_revisions(editor.documents, mut editor.servers), position: cursor_lsp_position(editor)
+    }
+    release_current_dialog_callbacks(mut editor, services)
+    show_loading_code_actions(mut editor, services)
+    editor.servers.code_actions = .Some(move wait)
+    ask_for_code_actions(mut editor, uri, services.now.monotonic) catch {
+        error => {
+            close_code_actions(mut editor)
+            fail server_error(error)
+        },
+    }
+}
+
+priv fn show_loading_code_actions(mut editor: Editor, services: Services) {
+    let picker = red.ui.Picker.builder().title("Code actions").id(CODE_ACTION_PICKER_ID).status("Loading actions...")
+        .busy(true).build(editor_picker_view(editor, services))
+    picker.set_empty_message(.Some("Loading code actions…"))
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+/// Every server gets to see its own problems at the cursor.
+priv fn ask_for_code_actions(
+    mut editor: Editor,
+    uri: str,
+    now: u64
+) needs { std.sys.Clock } fails { red.lsp.LspError } {
+    let .Some(wait) = editor.servers.code_actions else { return }
+    let (number, at) = (wait.number, wait.position)
+    if buffer_index(editor.documents, wait.document.buffer_id) is .Some(index) {
+        open_server_document(mut editor.servers, editor.documents.buffers[index], uri)?
+    }
+    let file = server_file(uri)
+    let problems: Vec<(str, Vec<red.lsp.Diagnostic>)> = []
+    for source in editor.servers.manager.request_sources_for_file(file, "textDocument/codeAction") {
+        problems.push((source.key.clone(), producer_reports_at(editor.servers.reports, uri, source.key, at)))
+    }
+    let range = red.lsp.Range { start: at, end: at }
+    let sent = editor.servers.manager.code_actions(file, range, problems, task_owner(.CodeActions(number)))?
+    if !sent.is_empty() { return }
+    if editor.servers.manager.is_discovering(file) {
+        if editor.servers.code_actions.take() is .Some(asked) {
+            let later = move asked
+            later.unsent = true
+            editor.servers.code_actions = .Some(move later)
+        }
+        return
+    }
+    close_code_actions(mut editor)
+    if editor.notifications.last_error.is_none() {
+        set_legacy_message(mut editor.notifications, .Some("no language server is available for this file"), now)
+    }
+}
+
+/// red knows the servers of the file now. Rust red waits for that before it goes on.
+priv fn resume_code_actions(mut editor: Editor, file: str, now: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(wait) = editor.servers.code_actions else { return }
+    if !wait.unsent || !code_action_picker_is_open(editor) { return }
+    let uri = wait.document.uri.clone()
+    if server_file(uri) != file || editor.servers.manager.is_discovering(file) { return }
+    note_change(mut editor.changes, .Everything)
+    // The file can have another name by now, or be closed.
+    if !server_edit_is_current(mut editor, wait.document) {
+        close_code_actions(mut editor)
+        set_legacy_message(mut editor.notifications, .Some(STALE_CODE_ACTIONS), now)
+        return
+    }
+    if editor.servers.code_actions.take() is .Some(asked) {
+        let again = move asked
+        again.unsent = false
+        editor.servers.code_actions = .Some(move again)
+    }
+    ask_for_code_actions(mut editor, uri, now) catch {
+        error => {
+            close_code_actions(mut editor)
+            report_server_failure(mut editor.notifications, error, now)
+        },
+    }
+}
+
+/// red couldn't look for the servers of the file, and has already said why. The next request tries again.
+priv fn give_up_code_actions(mut editor: Editor, file: str) {
+    let .Some(wait) = editor.servers.code_actions else { return }
+    if !wait.unsent || server_file(wait.document.uri) != file || !code_action_picker_is_open(editor) { return }
+    close_code_actions(mut editor)
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn touches_position(range: red.lsp.Range, at: red.lsp.Position) -> bool {
+    let place = (at.line, at.character)
+    (range.start.line, range.start.character) <= place && place <= (range.end.line, range.end.character)
+}
+
+priv fn code_action_picker_is_open(editor: Editor) -> bool {
+    editor.dialogs.current_dialog is .Some(.Picker(picker)) && picker.picker_id() == .Some(CODE_ACTION_PICKER_ID)
+}
+
+priv fn close_code_actions(mut editor: Editor) {
+    editor.servers.code_actions = .None
+    editor.dialogs.current_dialog = .None
+}
+
+/// Failures are told right away. The other servers can still offer something.
+priv fn code_actions_answered(
+    mut editor: Editor,
+    number: u64,
+    source: red.lsp.LspRequestSource,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    services: Services
+) -> Option<red.config.Action> needs { ActionServices } {
+    let wait = editor.servers.code_actions.take()?
+    let wait = move wait
+    if wait.number == number && outcome is .Answer(value) {
+        wait.answers.push(CodeActionAnswer { source: source.clone(), value: value.clone() })
+    }
+    let others = editor.servers.manager.matching { _, task => task is .CodeActions(other) && other == number }
+    if wait.number != number || !others.is_empty() {
+        editor.servers.code_actions = .Some(move wait)
+        return .None
+    }
+    if !code_action_picker_is_open(editor) { return .None }
+    .Some(offer_code_actions(mut editor, move wait, services))
+}
+
+priv fn offer_code_actions(
+    mut editor: Editor,
+    move wait: CodeActionWait,
+    services: Services
+) -> red.config.Action needs { ActionServices } {
+    let now = services.now.monotonic
+    if !server_edit_is_current(mut editor, wait.document) {
+        set_legacy_message(mut editor.notifications, .Some(STALE_CODE_ACTIONS), now)
+        return .App(.CloseDialog)
+    }
+    let items: Vec<red.config.PickerItem> = []
+    let actions: std.BTreeMap<str, red.config.Action> = std.BTreeMap.new()
+    let index: u64 = 0
+    let open = open_revisions(editor.documents, mut editor.servers)
+    for answer in wait.answers {
+        match answer.value {
+            .Null => {},
+            .List(values) => for at in 0..values.len() {
+                let id = "$index"
+                index += 1
+                let offered = try offered_code_action(editor.servers, wait, open, answer.source, id, values[at])
+                match move offered {
+                    .Ok(.Some((item, action))) => {
+                        items.push(move item)
+                        actions.insert(move id, move action)
+                    },
+                    .Ok(.None) => {},
+                    .Err(error) => set_legacy_message(mut editor.notifications, .Some(error.message.clone()), now),
+                }
+            },
+            _ => set_legacy_message(mut editor.notifications, .Some("invalid LSP code-action response"), now),
+        }
+    }
+    if items.is_empty() {
+        if editor.notifications.last_error.is_none() {
+            set_legacy_message(mut editor.notifications, .Some("no applicable LSP code actions"), now)
+        }
+        return .App(.CloseDialog)
+    }
+    let selection = picker_selection(mut editor.dialogs, move actions, "code action is no longer available")
+    let picker = red.ui.Picker.builder().title("Code actions").id(CODE_ACTION_PICKER_ID).structured_items(move items)
+        .item_layout(.LabelFirst).select_action(.Editor(selection.route)).build(editor_picker_view(editor, services))
+    editor.dialogs.picker = .Some(PickerContext { selection: .Some(move selection) })
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+    .App(.ShowDialog)
+}
+
+/// None for one that's disabled, or that has nothing to show or to do.
+priv fn offered_code_action(
+    servers: LanguageServers,
+    wait: CodeActionWait,
+    open: [OpenRevision],
+    source: red.lsp.LspRequestSource,
+    id: str,
+    value: std.json.Value
+) -> Option<(red.config.PickerItem, red.config.Action)> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if value.get_view("disabled").is_some() { return .None }
+    let title = value.get_view("title")?.as_str()?
+    let operations: Vec<red.lsp.WorkspaceEditOperation> = []
+    if value.get_view("edit") is .Some(edit) {
+        operations = red.lsp.workspace_edit_operations(edit) catch {
+            error => fail Error { message: "invalid LSP code-action edit: ${error.message()}" }
+        }
+    }
+    // The command is either part of the action, or the action itself.
+    let command: Option<red.lsp.Command> = .None
+    if value.get_view("command") is .Some(given) {
+        let whole: view std.json.Value = if given.is_object() { given } else { value }
+        command = .Some(red.lsp.decode_command(whole) catch {
+            error => fail Error { message: "invalid LSP code-action command: ${error.message()}" }
+        })
+    }
+    if operations.is_empty() && command.is_none() { return .None }
+    let expected = answered_revisions(open, operations, wait.revisions)?
+    check_edit_origin(servers, operations, wait.document.uri)?
+
+    let server = source.key[..source.key.find(":") ?? source.key.len()]
+    let kind: Option<str> = if value.get_view("kind") is .Some(.Str(text)) { .Some(text.clone()) } else { .None }
+    let preferred = value.get_view("isPreferred") is .Some(.Bool(true))
+    let item = red.config.PickerItem {
+        id: id.clone(), label: title.clone(), kind: .Some(if preferred { "Preferred" } else { "CodeAction" }),
+        annotation: .Some(if kind is .Some(name) { "$server · $name" } else { server.clone() }),
+        detail: if preferred { .Some("preferred") } else { .None }
+    }
+    .Some((move item, workspace_edit_action(move operations, move expected, move command, move title, source)))
+}
+
+/// An edit that somebody has asked for, and that no save or server waits for.
+priv fn workspace_edit_action(
+    move operations: Vec<red.lsp.WorkspaceEditOperation>,
+    move expected_revisions: Vec<(str, u64)>,
+    move command: Option<red.lsp.Command>,
+    move label: str,
+    source: red.lsp.LspRequestSource
+) -> red.config.Action {
+    let boxed: Option<Box<red.lsp.Command>> = if move command is .Some(known) { .Some(Box.new(move known)) } else { .None }
+    if operations.any({ operation => !(operation is .Document { .. }) }) {
+        return .Language(.ApplyLspWorkspaceEditOperations {
+            operations: move operations, expected_revisions: move expected_revisions, command: move boxed,
+            label: move label, response: .None, save_after_uri: .None, save_as: .None, save_previous_file: .None,
+            source: .Some(source.clone())
+        })
+    }
+    let documents: Vec<red.lsp.DocumentEdit> = []
+    for operation in move operations {
+        if move operation is .Document { edit } { documents.push(move edit) }
+    }
+    .Language(.ApplyLspWorkspaceEdit {
+        documents: move documents, expected_revisions: move expected_revisions, command: move boxed,
+        label: move label, source: .Some(source.clone())
+    })
+}
+
+/// Every open file with its revision, for an answer that comes later.
+priv fn open_revisions(
+    documents: Documents,
+    mut servers: LanguageServers
+) -> Vec<OpenRevision> needs { std.sys.Env, std.sys.Fs } {
+    let revisions: Vec<OpenRevision> = []
+    for buffer in documents.buffers {
+        if (try learn_uri(mut servers, buffer)) is .Ok(.Some(uri)) {
+            revisions.push(OpenRevision { uri: uri.clone(), buffer: buffer.id(), revision: buffer.revision() })
+        }
+    }
+    move revisions
+}
+
+/// The revisions that the edits were made for. If a file was opened or closed since red asked, nobody knows which
+/// text the server means. Rust red goes by the name alone, and puts the edit into the wrong text.
+priv fn answered_revisions(
+    open: [OpenRevision],
+    operations: [red.lsp.WorkspaceEditOperation],
+    asked: [OpenRevision]
+) -> Vec<(str, u64)> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let revisions: Vec<(str, u64)> = []
+    for operation in operations {
+        let .Document { edit } = operation else { continue }
+        let .Ok(uri) = try canonical_uri(edit.uri) else { continue }
+        let now = open_position(open, uri)
+        let before = open_position(asked, uri)
+        if now is .None && before is .Some(_) {
+            fail Error { message: "LSP response targets file ${server_file(uri)}, which was closed meanwhile" }
+        }
+        let .Some(at) = now else { continue }
+        let known: Option<u64> = if before is .Some(old) && asked[old].buffer == open[at].buffer {
+            .Some(asked[old].revision)
+        } else { .None }
+        let .Some(revision) = known else {
+            let message = "LSP response targets open file ${server_file(uri)} without a request-time revision snapshot"
+            fail Error { message: move message }
+        }
+        revisions.push((edit.uri.clone(), revision))
+    }
+    move revisions
+}
+
+priv fn open_position(open: [OpenRevision], uri: str) -> Option<u64> {
+    for at in 0..open.len() { if open[at].uri == uri { return .Some(at) } }
+    .None
+}
+
+/// Servers may only touch files of the project that they were asked about.
+priv fn check_edit_origin(
+    servers: LanguageServers,
+    operations: [red.lsp.WorkspaceEditOperation],
+    origin: str
+) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let file = server_file(origin)
+    let .Some(root) = servers.manager.workspace_root(.File(file.clone())) else {
+        fail Error { message: "LSP response has no originating workspace for $file" }
+    }
+    for operation in operations {
+        let touched: Vec<str> = match operation {
+            .Document { edit } => [edit.uri.clone()],
+            .Create { uri, .. } | .Delete { uri, .. } => [uri.clone()],
+            .Rename { old_uri, new_uri, .. } => [old_uri.clone(), new_uri.clone()],
+        }
+        for uri in touched {
+            let path = std.path.OsPath.from_str(server_file(canonical_uri(uri)?))
+            if path_is_inside(path, root) { continue }
+            let places = "${root.to_str_lossy()}: ${path.to_str_lossy()}"
+            fail Error { message: "LSP response target is outside its originating workspace $places" }
+        }
+    }
+}
+
+priv fn path_is_inside(path: std.path.OsPath, folder: std.path.OsPath) -> bool {
+    let place = path.clone()
+    loop {
+        if place == folder { return true }
+        let .Some(parent) = place.parent() else { return false }
+        place = std.path.OsPath.from_bytes(parent)
+    }
+}

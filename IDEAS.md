@@ -93,3 +93,30 @@ You want this one, later, as a change of its own in red.
 - **Could break:** the order of the first error messages. They're recorded.
 - **Effort:** small.
 - **My advice:** only if such a file turns out to be slow. Measure it in the live test.
+
+## Let `3i` add its text three times while a call's parameters show up
+
+- **Where:** `only_shows_suggestions` in `red/editor/file_vim.blood`, and red
+- **Today:** the answer of a language server about a call's parameters ends the count, as in Rust red (`BUGS.md`). Whether `3ifoo(` works depends on how fast the server is.
+- **Better:** treat that answer like suggestions, which already leave Insert alone.
+- **Could break:** nothing. The recorder's copy of red needs the same change, so that recordings can still be compared.
+- **Effort:** small.
+- **My advice:** yes.
+
+## Stop what a language server leaves behind when it ends by itself
+
+- **Where:** `server_spec` in `red/lsp/client/launch.blood`
+- **Today:** when red stops a server, the programs that it started go too. When a server ends or crashes by itself, they stay, as in Rust red.
+- **Better:** `end_group: true`, which the program service already has.
+- **Could break:** servers that start a helper on purpose and expect it to be there next time, such as a compiler that stays warm. It would only start more slowly.
+- **Effort:** one line and a test.
+- **My advice:** no, unless you ever see such leftovers.
+
+## Quit even while a disk doesn't answer
+
+- **Where:** `ServerHost.find_servers` in `red/editor/language_servers/host.blood`
+- **Today:** red looks for a file's servers on a worker. On a network drive that hangs, that worker can hang too, and quitting waits for it after the terminal is back. Rust red freezes completely there, and can't even be quit.
+- **Better:** look in a program of its own, which red can stop.
+- **Could break:** each lookup gets a little slower.
+- **Effort:** medium.
+- **My advice:** not now.

@@ -106,8 +106,8 @@ pub enum Input {
     },
     /// The connection to a server breaks, and a round of background work follows.
     ServerFails { server: usize, reason: String },
-    /// The clock of the servers or of the plugins' timers goes on by this many milliseconds, and a round of background
-    /// work follows.
+    /// The clock goes on by this many milliseconds, in the editor and for its servers and plugins, and a round of
+    /// background work follows.
     Wait(u64),
     /// The test itself changed these parts of the state.
     Set(Value),
@@ -525,6 +525,7 @@ impl Editor {
             Input::Wait(time) => {
                 if let Some(manager) = self.scripted_manager() {
                     crate::lsp::manager::recorder::postpone(manager, Duration::from_millis(time), false);
+                    plugins::wait(time);
                 }
                 self.background_after(input).await
             }
