@@ -1,0 +1,168 @@
+// Pane composition and restart from src/editor/rendering.rs, src/plugin/panel.rs,
+// src/editor/readonly_preview.rs and the Rust rows and workspace_with_panel recordings.
+namespace red.editor
+
+priv fn surface_test_editor(services: Services) -> Editor
+    needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    let source = red.text.buffer.Buffer.new(services.buffer_ids, .Some("source.txt"), "source\n")
+    save_test_editor(services, [move source])?
+}
+
+test "rows restores the whole dock on a partial text paint and invalidates its old position" {
+    provide { PluginBufferHost } {
+        let editor = surface_test_editor(input_services())?
+        let panels: Option<PanelFrame> = .None
+        editor.screen.panels.create_panel("files", .{ title: .Some("Files"), width: 24 })
+        assert editor.screen.panels.focus_panel("files", 80)
+        prepare_plugin_surfaces(mut editor, mut panels)
+        assert has_docked_panels(editor.screen)
+        let assert .Some(layer) = panels
+        assert layer.cursor.is_none()
+        let full = red.ui.RenderBuffer.new(80, 24, editor.theme().style)
+        render_prepared_panels(layer, .All, mut full)
+        assert full.cells[0].text == "F"
+        assert full.cells[24].text == " "
+
+        let partial = full.clone()
+        partial.shortcut_help_regions.clear()
+        partial.set_text(0, 0, "local first = 1", editor.theme().style)
+        render_prepared_panels(layer, .Rows([0]), mut partial)
+        assert partial.cells == full.cells
+        assert partial.shortcut_help_regions.len() == full.shortcut_help_regions.len()
+
+        let _ = take_damage(mut editor.changes)
+        editor.screen.panels.create_panel("files", .{ side: .Right, width: 8 })
+        prepare_plugin_surfaces(mut editor, mut panels)
+        assert take_damage(mut editor.changes) == .Layout
+        editor.screen.panels.close_panel("files")
+        prepare_plugin_surfaces(mut editor, mut panels)
+        assert panels.is_none()
+        assert take_damage(mut editor.changes) == .Layout
+    }
+}
+
+test "both keyboard dividers and the captured divider survive composition" {
+    provide { PluginBufferHost } {
+        let editor = surface_test_editor(input_services())?
+        editor.screen.size = (40, 24)
+        editor.screen.panels.create_panel("left", .{ side: .Left, width: 6 })
+        editor.screen.panels.create_panel("right", .{ side: .Right, width: 6 })
+        editor.screen.panels.create_panel("bottom", .{ side: .Bottom, width: 6 })
+        editor.screen.divider_drag = .Some(DividerDrag {
+            target: .Panel { id: "left", side: .Left }, last_position: red.editing.window.Point.new(6, 3)
+        })
+        editor.screen.pane_resize_mode = .Some(PaneResizeMode {
+            vertical: .Some(.Panel { id: "right", side: .Right }),
+            horizontal: .Some(.Panel { id: "bottom", side: .Bottom })
+        })
+
+        let panels: Option<PanelFrame> = .None
+        prepare_panel_frame(mut editor.screen, editor.themes.theme, true, mut panels)
+        let assert .Some(layer) = panels
+        let grid = red.ui.RenderBuffer.new(40, 24, editor.theme().style)
+        render_prepared_panels(layer, .All, mut grid)
+        assert grid.cells[3 * 40 + 6].text == "|"
+        assert grid.cells[3 * 40 + 33].text == "|"
+        assert grid.cells[15 * 40 + 8].text == "-"
+    }
+}
+
+test "a suspended workspace refreshes and paints above panels but leaves the command row" {
+    provide { PluginBufferHost } {
+        let editor = surface_test_editor(input_services())?
+        editor.screen.workspace.open("git", .{ title: "Git" })
+        editor.screen.workspace.suspend()
+        let panels: Option<PanelFrame> = .None
+        editor.screen.surface_color_change = .Theme
+        prepare_plugin_surfaces(mut editor, mut panels)
+        editor.screen.surface_color_change = .Languages
+        prepare_plugin_surfaces(mut editor, mut panels)
+        assert editor.screen.workspace.is_suspended()
+        assert editor.screen.workspace.resume()
+
+        let grid = red.ui.RenderBuffer.new(60, 12, editor.theme().style)
+        grid.set_text(0, 0, "Files", editor.theme().style)
+        grid.set_text(0, 11, "fatal: index.lock already exists", editor.theme().style)
+        render_workspace(editor.screen.workspace, editor.theme(), picker_icons(editor.settings), mut grid)
+        assert grid.cells[0].text == " "
+        assert grid.cells[2].text == "G"
+        assert grid.cells[11 * 60].text == "f"
+    }
+}
+
+test "a session stages pane intents and preserves the composer draft across animation" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = surface_test_editor(services)?
+        let path = std.path.OsPath.from_str("")
+        let sessions = new_session_manager(path, path, test_journal_position(), .Initial)
+        let saved = std.json.Value.parse(r#"{"focused":"agent","panels":[{"id":"agent","side":"right","kind":"text","visible":true,"vertical_size":42,"text":{"focus":"composer","composer":{"text":"keep this draft","cursor":5}}}]}"#)?
+        stage_session_panels(mut editor.screen, .Some(saved))?
+        let plugins = event_plugins(["editor:panes_restore"])
+        notify_pane_restore_intents(editor.screen, mut plugins)
+        assert plugins.notes[0] is .Event(.Notify { topic: "editor:panes_restore", .. })
+
+        editor.screen.panels.create_text_panel("agent", .{
+            side: .Right, width: 42, composer: .Some(.{ placeholder: "Ask", rows: 3 })
+        }, services.buffer_ids)
+        assert editor.screen.panels.apply_pending_shell_restore("agent")
+        assert editor.screen.panels.apply_pending_content_restore("agent", 20, 100)
+        update_session_panels(mut editor.screen, mut sessions)
+        let serial = sessions.serial
+        let _ = editor.screen.panels.set_text_panel_status("agent", .Some(.{ busy: true }))
+        poll_panel_animation(mut editor.screen, mut editor.changes)
+        update_session_panels(mut editor.screen, mut sessions)
+        assert sessions.serial == serial
+
+        let assert .Some(snapshot) = sessions.extensions.panels
+        stage_session_panels(mut editor.screen, .Some(snapshot))?
+        let pending = editor.screen.panels.pending_restore_snapshot()
+        assert pending.focused == .Some("agent")
+        let assert .Some(state) = pending.panels[0].text
+        let assert .Some(draft) = state.composer
+        assert draft.text == "keep this draft"
+        assert draft.cursor == 5
+    }
+}
+
+test "quitting from the preview source resumes the workspace" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = surface_test_editor(services)?
+        editor.settings.config.markdown_link_split_focus = .Source
+        editor.screen.workspace.open("git", .{ title: "Git" })
+        let _ = plugin_buffer_request(mut editor, .OpenReadonlySplit {
+            key: "before:src/main.rs", name: "[Git before] src/main.rs@HEAD",
+            text: "old\n", line: 0, syntax: .None, side: .Some("before")
+        }, services)?
+        editor.screen.workspace.suspend()
+        let step = begin_action(editor, .App(.Quit(false)), false)
+        assert quit_readonly_preview(mut editor, services, mut step)?
+        assert editor.windows().window_count() == 1
+        assert editor.screen.workspace.is_active()
+        assert editor.plugins.readonly_previews.is_empty()
+        assert current_buffer(editor.documents).contents() == "source\n"
+    }
+}
+
+// src/plugin/panel.rs, pane zoom preserves docking and uses one fullscreen placement.
+test "a zoomed pane covers the editor and hiding it drops the prepared layer" {
+    provide { PluginBufferHost } {
+        let editor = surface_test_editor(input_services())?
+        editor.screen.panels.create_panel("other", red.plugin.PanelConfig.default())
+        editor.screen.panels.create_panel("target", .{ side: .Top, width: 12 })
+        assert editor.screen.panels.focus_panel("target", 80)
+        let saved = snapshot_session_panels(mut editor.screen)
+        let panels: Option<PanelFrame> = .None
+        editor.screen.panels.set_presentation(.Zoomed { id: "target", size: (80, 22) })
+        prepare_panel_frame(mut editor.screen, editor.themes.theme, false, mut panels)
+        assert panels is .Some(layer) && layer.coverage == [
+            red.ui.ScreenRect { x: 0, y: 0, width: 80, height: 22 }
+        ]
+        editor.screen.panels.set_presentation(.Hidden)
+        prepare_panel_frame(mut editor.screen, editor.themes.theme, false, mut panels)
+        assert panels.is_none()
+        editor.screen.panels.set_presentation(.Docked)
+        assert snapshot_session_panels(mut editor.screen) == saved
+    }
+}

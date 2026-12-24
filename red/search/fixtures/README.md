@@ -21,3 +21,5 @@ A query is the pattern and its flags: `regex`, `hidden`, `ignored`, `follow`.
 - `refused` instead, with the message, when a pattern isn't valid.
 
 Each search ran before Rust red's index was ready and again after, with the same result.
+
+**`refusals.jsonl`** has regular expressions, most of them broken, and what Rust red says about each. `null` means that it accepts the pattern. `record_refusals` in the same file holds the list.

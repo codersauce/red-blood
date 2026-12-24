@@ -1,0 +1,143 @@
+// Durable pane state, restore intents and suspended previews from src/editor.rs and src/editor/readonly_preview.rs.
+namespace red.editor
+
+/// Decode the session extension and stage by resource ID after restoring
+/// the window tree. Do not apply to existing panels on this path.
+priv fn stage_session_panels(
+    mut screen: Screen,
+    saved: Option<view std.json.Value>
+) fails { Error } {
+    let snapshot = if saved is .Some(value) {
+        decode_session_panels(value)?
+    } else { red.plugin.PanelManagerSnapshot.default() }
+    screen.panels.stage_restore(move snapshot)
+}
+
+/// Freeze live pane state for session and workspace saves. Exclude modal
+/// workspaces. Reuse the wire representation of editor_state_snapshot.
+priv fn snapshot_session_panels(
+    mut screen: Screen
+) -> std.json.Value needs { red.syntax.highlighter.Queries } {
+    plugin_panels_value(screen.panels.snapshot(screen.size.0.to_u64()))
+}
+
+/// Refresh the saved extension before issuing the revision ticket. Advance
+/// Panels only if durable state changed, never for animation alone.
+priv fn update_session_panels(
+    mut screen: Screen,
+    mut sessions: SessionManager
+) needs { red.syntax.highlighter.Queries } {
+    let snapshot = snapshot_session_panels(mut screen)
+    let saved = std.mem.take(mut sessions.extensions.panels) ?? plugin_panels_value(red.plugin.PanelManagerSnapshot.default())
+    let changed = saved != snapshot
+    sessions.extensions.panels = .Some(move snapshot)
+    if changed { change_session_part(mut sessions, .Panels) }
+}
+
+/// Publish unclaimed intents after editor:ready or editor:state_restored.
+priv fn notify_pane_restore_intents(screen: Screen, mut plugins: Plugins) {
+    let pending = screen.panels.pending_restore_snapshot()
+    if pending.panels.is_empty() { return }
+    note_plugin_event(mut plugins, "editor:panes_restore", .None) {
+        .Notify { owner: .None, topic: "editor:panes_restore", payload: plugin_panels_value(pending) }
+    }
+}
+
+/// Reconcile and focus the preview before checking scratch commands or
+/// unsaved buffers. Close its split or delete the generated buffer.
+/// True consumes Quit without exiting and damages Everything.
+priv fn quit_readonly_preview(
+    mut editor: Editor,
+    services: Services,
+    mut step: ActionStep
+) -> bool needs { ActionServices } fails { Error } {
+    reconcile_preview_quit(mut editor)
+    let suspended = editor.screen.workspace.is_suspended()
+    if !focus_preview_for_quit(mut editor, suspended) { return false }
+
+    step.add_to_history = false
+    let count = editor.screen.window_manager.window_count()
+    arrange_windows(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, .CloseWindow, mut step)
+    if editor.screen.window_manager.window_count() == count {
+        delete_current_buffer(mut editor, true, services, mut step)?
+    }
+    reconcile_preview_quit(mut editor)
+    step.damage = .Everything
+    true
+}
+
+// Only closing the last tracked preview releases a suspended workspace.
+priv fn reconcile_preview_quit(mut editor: Editor) {
+    if reconcile_readonly_previews(mut editor) { note_change(mut editor.changes, .Everything) }
+}
+
+// The host-call decoder is private and takes Lua values. Read the session
+// JSON directly so sizes and byte offsets keep their full unsigned range.
+priv fn decode_session_panels(value: std.json.Value) -> red.plugin.PanelManagerSnapshot fails { Error } {
+    if !value.is_object() { fail invalid_panel_field("panels") }
+    let snapshot = red.plugin.PanelManagerSnapshot {
+        focused: saved_panel_field<Option<str>>(value, "focused", .None)?
+    }
+    if value.get_view("panels") is .Some(list) {
+        let .List(items) = list else { fail invalid_panel_field("panels") }
+        for i in 0..items.len() { snapshot.panels.push(decode_session_panel(items[i])?) }
+    }
+    move snapshot
+}
+
+priv fn decode_session_panel(value: std.json.Value) -> red.plugin.PanelSessionSnapshot fails { Error } {
+    let id = required_panel_field<str>(value, "id")?
+    let kind: red.plugin.PanelSnapshotKind = match required_panel_field<str>(value, "kind")? {
+        "row" => .Row,
+        "text" => .Text,
+        _ => fail invalid_panel_field("kind"),
+    }
+    let pane = red.plugin.PanelSessionSnapshot {
+        id: move id, kind, side: required_panel_field<red.onboarding.preferences.PanelSide>(value, "side")?,
+        visible: saved_panel_field(value, "visible", false)?,
+        z_index: saved_panel_field<Option<u64>>(value, "z_index", .None)?,
+        vertical_size: saved_panel_field<Option<u64>>(value, "vertical_size", .None)?,
+        horizontal_size: saved_panel_field<Option<u64>>(value, "horizontal_size", .None)?,
+        selected_row_id: saved_panel_field<Option<str>>(value, "selected_row_id", .None)?,
+        row_scroll: saved_panel_field<u64>(value, "row_scroll", 0)?
+    }
+    if value.get_view("text") is .Some(text) && !text.is_null() {
+        pane.text = .Some(decode_session_text_panel(text)?)
+    }
+    move pane
+}
+
+priv fn decode_session_text_panel(value: std.json.Value) -> red.plugin.TextPanelSessionSnapshot fails { Error } {
+    if !value.is_object() { fail invalid_panel_field("text") }
+    let focus: red.plugin.TextPanelSnapshotFocus = match saved_panel_field(value, "focus", "scrollback")? {
+        "scrollback" => .Scrollback,
+        "composer" => .Composer,
+        _ => fail invalid_panel_field("focus"),
+    }
+    let text = red.plugin.TextPanelSessionSnapshot {
+        focus, follow_tail: saved_panel_field(value, "follow_tail", false)?,
+        scroll_anchor: saved_panel_field<Option<u64>>(value, "scroll_anchor", .None)?,
+        cursor: saved_panel_field<u64>(value, "cursor", 0)?
+    }
+    if value.get_view("composer") is .Some(draft) && !draft.is_null() {
+        text.composer = .Some(red.plugin.TextPanelComposerSnapshot {
+            text: required_panel_field<str>(draft, "text")?,
+            cursor: required_panel_field<u64>(draft, "cursor")?
+        })
+    }
+    move text
+}
+
+priv fn saved_panel_field<T: std.Json>(value: std.json.Value, key: str, move fallback: T) -> T fails { Error } {
+    if value.get_view(key).is_none() { return move fallback }
+    required_panel_field<T>(value, key)?
+}
+
+priv fn required_panel_field<T: std.Json>(value: std.json.Value, key: str) -> T fails { Error } {
+    let .Some(field) = value.get_view(key) else { fail invalid_panel_field(key) }
+    std.json.decode<T>(field.encode()) catch { std.json.Bad { .. } => fail invalid_panel_field(key) }
+}
+
+priv fn invalid_panel_field(key: str) -> Error {
+    Error { message: "Invalid panel session field '$key'" }
+}

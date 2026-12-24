@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at 5 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at a quarter to 6 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -26,10 +26,10 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 **For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
 
-- **These seven tests fail on `main` too,** so they don't block a hand-over. None is left out of the run.
-  - Four in `red/plugin` need the detached plugin editor. Port plugins writes it.
-  - "plugin edits replay with the recorded ages in their history" in `red/editor/plugins` (`STATUS-plugins.md`, question 1)
-  - "a program gets no other files…" and "a direct child gets only stdio…" in `red/system/children`, only on Linux: red passes on files that it inherited itself, and the CI's machine leaves two open. Port syntax has the fix.
+- **These three tests fail on `main` too,** all from `phase-10` and only on Linux, so they don't block a hand-over. None is left out of the run. Port agents is fixing them.
+  - "projects in a repository read like in the recordings" and "projects without a repository read like in the recordings" in `red/agent`
+  - "red finds its own conversations in Claude's transcripts" in `red/providers`
+- **`tools/check-editor` needs 16 GB,** so start it with `tools/limited --gb 16 --seconds 580`. Its last check compiles a copy of the editor.
 - **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
 - **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
 

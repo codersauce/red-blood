@@ -1,0 +1,166 @@
+// Docked pane mouse input and text links from src/editor.rs.
+namespace red.editor
+
+/// Actions precede modified links, double clicks and focus. Scroll the hit
+/// pane even without focus. Selection drag/release refresh only on success.
+priv fn panel_mouse_action(
+    mut editor: Editor,
+    event: tty.MouseEvent,
+    now: u64
+) -> Option<red.config.KeyAction> needs { red.plugin.PanelFrameServices, red.commands.CompletionPaths } {
+    let x = event.column.to_u64()
+    let y = event.row.to_u64()
+    let width = editor.screen.size.0.to_u64()
+    let height = editor.screen.size.1.to_u64()
+    match event.kind {
+        .Down(.Left) => {
+            if panel_click_target(mut editor.screen.panels, event, width, height) is .Some(target) {
+                return .Some(follow_text_panel_link(
+                    editor.documents, mut editor.screen, mut editor.notifications, move target, now
+                ))
+            }
+            let hit = editor.screen.panels.focus_panel_at_position(x, y, width, height)?
+            panel_event_key_action(move hit)
+        },
+        .Drag(.Left) => {
+            if !editor.screen.panels.drag_focused_text_selection(x, y, width, height) { return .None }
+            .Some(.Single(.App(.Refresh)))
+        },
+        .Up(.Left) => {
+            if !editor.screen.panels.finish_focused_text_selection() { return .None }
+            .Some(.Single(.App(.Refresh)))
+        },
+        .ScrollUp | .ScrollDown => {
+            let pane = editor.screen.panels.panel_at_position(x, y, width, height)?
+            let lines = editor.settings.config.mouse_scroll_lines ?? 3
+            let scroll = std.num.min(lines, std.i64.MAX.to_u64()).to_i64()
+            let delta = if event.kind is .ScrollUp { -scroll } else { scroll }
+            let scrolled = editor.screen.panels.handle_mouse_scroll(
+                pane.id, delta, pane.height, width, editor.settings.config.scrolloff ?? 0
+            )?
+            panel_event_key_action(move scrolled)
+        },
+        _ => .None,
+    }
+}
+
+priv fn panel_click_target(
+    mut panels: red.plugin.PanelManager,
+    event: tty.MouseEvent,
+    width: u64,
+    height: u64
+) -> Option<red.ui.text_link.TextPanelLinkTarget> needs { red.plugin.PanelFrameServices } {
+    let x = event.column.to_u64()
+    let y = event.row.to_u64()
+    if panels.text_action_at_position(x, y, width, height) is .Some(target) {
+        return .Some(move target)
+    }
+    if event.modifiers.intersects(tty.KeyModifiers.CONTROL.union(tty.KeyModifiers.SUPER))
+        && panels.text_link_at_position(x, y, width, height) is .Some(target) {
+        return .Some(move target)
+    }
+    panels.double_clicked_text_link_at_position(x, y, width, height)
+}
+
+/// File links blur only after validation. Locations are one-based UTF-8 bytes.
+/// Block actions send the short activate_block payload before Refresh.
+priv fn follow_text_panel_link(
+    documents: Documents,
+    mut screen: Screen,
+    mut notifications: Notifications,
+    move target: red.ui.text_link.TextPanelLinkTarget,
+    now: u64
+) -> red.config.KeyAction needs { red.commands.CompletionPaths } {
+    match move target {
+        .Annotation(id) => {
+            let bytes: [u8; 16] = [0; 16]
+            std.bytes.store_u64_be_slice(mut bytes, 0, id.hi)
+            std.bytes.store_u64_be_slice(mut bytes, 8, id.lo)
+            .Single(.Agent(.OpenAgentAnnotation(bytes)))
+        },
+        .File { path, location } => {
+            let resolved = resolve_text_panel_file_path(documents, path) catch {
+                Error { message } => {
+                    set_legacy_message(mut notifications, .Some("Unable to open link: $message"), now)
+                    return .Single(.App(.Refresh))
+                },
+            }
+            screen.panels.focus_editor()
+            let .Some(at) = location else { return .Single(.Files(.OpenFile(move resolved))) }
+            let position = red.config.PluginLocation {
+                path: move resolved, line: at.line.saturating_sub(1),
+                column: at.column.saturating_sub(1), column_encoding: .Utf8Byte
+            }
+            .Single(.Files(.OpenLocation(move position, .Current)))
+        },
+        .ExternalUrl(url) => .Single(.Files(.OpenExternalUrl(move url))),
+        .PanelAction { panel_id, block_id } => {
+            let topic = "panel:event:$panel_id"
+            let payload = std.json.object()
+            payload.push("panel_id", .Str(move panel_id))
+            payload.push("action", .Str("activate_block"))
+            payload.push("text", .Str(move block_id))
+            .Multiple([.Plugins(.NotifyPlugins(move topic, payload.finish())), .App(.Refresh)])
+        },
+    }
+}
+
+/// Try the direct file, then the current file and a unique open path suffix.
+/// Absolute and tilde paths never use suffix matching.
+priv fn resolve_text_panel_file_path(
+    documents: Documents,
+    path: str
+) -> str needs { red.commands.CompletionPaths } fails { Error } {
+    let .Err(direct_error) = try validate_text_panel_file(path) else {
+        return open_buffer_name_for_path(documents, path) ?? path.clone()
+    }
+    if path.starts_with("/") || path.starts_with("~") { fail move direct_error }
+
+    let relative = panel_path_components(path)
+    if current_buffer(documents).file is .Some(current) && panel_file_matches(current, relative) {
+        return current.clone()
+    }
+    let first: Option<str> = .None
+    for buffer in documents.buffers {
+        let .Some(file) = buffer.file else { continue }
+        if !panel_file_matches(file, relative) { continue }
+        if first.is_some() { fail Error { message: "Link target matches multiple open files: $path" } }
+        first = .Some(file.clone())
+    }
+    let .Some(found) = move first else { fail move direct_error }
+    move found
+}
+
+// Rust Path::ends_with compares whole components. Keep a leading dot and
+// never collapse '..' against the preceding component during suffix lookup.
+priv fn panel_path_components(path: str) -> Vec<view str> from { path } {
+    let parts: Vec<view str> = []
+    for part in move path.split_views("/") {
+        if part.is_empty() { continue }
+        if part == "." && (!parts.is_empty() || path.starts_with("/")) { continue }
+        parts.push(move part)
+    }
+    move parts
+}
+
+priv fn panel_file_matches(
+    path: str,
+    relative: [view str]
+) -> bool needs { red.commands.CompletionPaths } {
+    let parts = panel_path_components(path)
+    if parts.len() < relative.len() { return false }
+    let start = parts.len() - relative.len()
+    for i in 0..relative.len() {
+        if parts[start + i] != relative[i] { return false }
+    }
+    (try validate_text_panel_file(path)).is_ok()
+}
+
+/// Require a regular file after expansion and absolutization.
+priv fn validate_text_panel_file(path: str) needs { red.commands.CompletionPaths } fails { Error } {
+    let resolved = document_path(path)?
+    let metadata = std.sys.Fs.stat_follow_os(resolved) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: document_io_message(kind) },
+    }
+    if metadata.kind != .File { fail Error { message: "Link target is not a file: $path" } }
+}

@@ -1,0 +1,320 @@
+// What a plugin that's a program of its own asks of the editor, from src/editor.rs and src/editor/rpc_commands.rs.
+// Improvement 22. Documents, panels, storage and issues run the same code as the calls of a plugin in Lua.
+namespace red.editor
+
+/// Improvement 22. Read, run and encode one request. An error answers it and leaves the connection open.
+priv fn answer_program_request(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    owner: str,
+    request: red.plugin.RpcHostRequest,
+    services: Services
+) -> std.json.Value needs { PluginTurn } fails { red.system.json_rpc.RpcErrorObject } {
+    let method = red.plugin.rpc_method(request.method)?
+    let operation = method.read_params(
+        owner, request.params, runtime.rpc_command_document(owner), current_buffer(editor.documents).id()
+    )?
+    let result: red.plugin.RpcResult = match move operation {
+        .Shared(call) => program_shared_call(mut editor, mut runtime, owner, move call, services)?,
+        .Document { target, call } => program_document(mut editor, owner, target, move call, services)?,
+        .DocumentCreate { text, syntax } => {
+            let id = create_program_document(mut editor, owner, text, syntax, services.buffer_ids)?
+            .DocumentId(id)
+        },
+        .DocumentShow { document_id, target } => {
+            show_program_document(mut editor, open_document_index(editor.documents, document_id)?, target, services)?
+            .Null
+        },
+        .DocumentWatch(document_id) => {
+            let index = open_document_index(editor.documents, document_id)?
+            let buffer = editor.documents.buffers[index]
+            runtime.watch_rpc_document(owner, buffer.id().as_u64())?
+            .Revision(buffer.revision())
+        },
+        // Unwatching a closed document is fine, so only its number has to be right.
+        .DocumentUnwatch(document_id) => {
+            runtime.unwatch_rpc_document(owner, program_document_number(document_id)?)?
+            .Null
+        },
+        .StorageDelete(key) => {
+            delete_plugin_storage_value(mut editor, owner, key) catch { error => fail program_error(-32603, error.message) }
+            .Null
+        },
+        .ClipboardWrite(text) => {
+            write_program_clipboard(mut editor, text)?
+            .Null
+        },
+        .MessageShow { message, severity } => {
+            set_foreground_message(mut editor.notifications, severity, .Some(move message), services.now.monotonic)
+            note_change(mut editor.changes, .Cursor)
+            .Null
+        },
+        .StatuslineSet { text, side } => {
+            runtime.set_rpc_statusline(owner, side, move text)
+            .Null
+        },
+        .StatuslineClear => {
+            runtime.clear_rpc_statusline(owner)
+            .Null
+        },
+        .Picker { id, title, items } => {
+            open_program_picker(mut editor, mut runtime, owner, move id, move title, move items, services)
+            .Null
+        },
+    }
+    method.encode_result(move result)?
+}
+
+/// Calls that a plugin in Lua has too. The names of panels belong to the connection.
+priv fn program_shared_call(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    owner: str,
+    move call: red.plugin.HostCall,
+    services: Services
+) -> red.plugin.RpcResult needs { PluginTurn } fails { red.system.json_rpc.RpcErrorObject } {
+    match move call {
+        // A program only sees its own settings.
+        .GetConfig(_) => {
+            let own = editor.settings.config.plugin_config.get_view(owner)
+            return .Value(own.map { move value => value.to_owned() } ?? std.json.Value.Null)
+        },
+        .GetStorage(key) => return .Value(plugin_storage_value(editor, owner, key) ?? .Null),
+        .SetStorage { key, value } => {
+            store_plugin_value(mut editor, owner, key, move value) catch {
+                error => fail program_error(-32603, error.message),
+            }
+        },
+        .PublishIssue { key, message, remedy } => publish_plugin_issue(
+            mut editor.notifications, .PublishIssue { owner: owner.clone(), key, message, remedy }, services.now
+        ),
+        .ResolveIssue(key) => resolve_plugin_issue(mut editor.notifications, owner, key),
+        panel => program_panel(mut editor, mut runtime, owner, move panel, services)?,
+    }
+    .Null
+}
+
+/// Without a program's own name for a panel nobody finds it, so another plugin can't touch it.
+priv fn program_panel(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    owner: str,
+    move call: red.plugin.HostCall,
+    services: Services
+) needs { PluginTurn } fails { red.system.json_rpc.RpcErrorObject } {
+    let ids: view red.text.buffer.BufferIds = services.buffer_ids
+    match move call {
+        .CreateTextPanel { id, config } => {
+            let actions = panel_action_ids(config.header_actions)
+            let (host_id, replaced) = runtime.register_rpc_text_panel(owner, id, move actions) catch {
+                error => fail program_error(-32004, error.message),
+            }
+            if move replaced is .Some(old) { plugin_panel_call(mut editor, .ClosePanel(move old), .JsonRpc, ids) }
+            plugin_panel_call(mut editor, .CreateTextPanel { id: move host_id, config }, .JsonRpc, ids)
+        },
+        .UpdateTextPanel { id, blocks } => {
+            let host_id = shown_program_panel(editor.screen, runtime, owner, id)?
+            plugin_panel_call(mut editor, .UpdateTextPanel { id: move host_id, blocks }, .JsonRpc, ids)
+        },
+        .SetTextPanelActions { id, actions } => {
+            let host_id = shown_program_panel(editor.screen, runtime, owner, id)?
+            let _ = runtime.update_rpc_text_panel_actions(owner, id, panel_action_ids(actions))
+            plugin_panel_call(mut editor, .SetTextPanelActions { id: move host_id, actions }, .JsonRpc, ids)
+        },
+        .FocusPanel(id) => {
+            let host_id = runtime.rpc_text_panel(owner, id) ?? fail panel_unavailable(id)
+            let width = editor.screen.size.0.to_u64()
+            if !editor.screen.panels.focus_panel(host_id, width) { fail panel_unavailable(id) }
+            note_change(mut editor.changes, .Everything)
+        },
+        .ClosePanel(id) => {
+            let host_id = runtime.take_rpc_text_panel(owner, id) ?? fail panel_unavailable(id)
+            plugin_panel_call(mut editor, .ClosePanel(move host_id), .JsonRpc, ids)
+        },
+        other => fail program_error(-32603, "unexpected call of a program: ${other.label()}"),
+    }
+}
+
+priv fn shown_program_panel(
+    screen: Screen,
+    runtime: red.plugin.Runtime,
+    owner: str,
+    id: str
+) -> str fails { red.system.json_rpc.RpcErrorObject } {
+    let host_id = runtime.rpc_text_panel(owner, id) ?? fail panel_unavailable(id)
+    if screen.panels.panel_layout(host_id).is_none() { fail panel_unavailable(id) }
+    host_id
+}
+
+priv fn panel_action_ids(actions: [red.plugin.TextPanelHeaderAction]) -> std.BTreeSet<str> {
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for action in actions { let _ = ids.insert(action.id.clone()) }
+    move ids
+}
+
+priv fn panel_unavailable(id: str) -> red.system.json_rpc.RpcErrorObject {
+    program_error(-32004, "text panel is unavailable: $id")
+}
+
+/// Improvement 22. A program can name a document that isn't on the screen. Its edit then leaves the view alone.
+priv fn program_document(
+    mut editor: Editor,
+    owner: str,
+    target: red.plugin.RpcDocumentTarget,
+    move call: red.plugin.HostCall,
+    services: Services
+) -> red.plugin.RpcResult needs { ActionServices } fails { red.system.json_rpc.RpcErrorObject } {
+    let document_id: Option<red.text.buffer.BufferId> = if target.document_id is .Some(text) {
+        .Some(editor.documents.buffers[open_document_index(editor.documents, text)?].id())
+    } else { .None }
+    let focus: PluginDocumentFocus = .Preserve { allow_inactive: target.allow_inactive }
+    try {
+        match move call {
+            .DocumentSnapshot(path) => {
+                let read = PluginDocumentRead {
+                    target: .{ path, document_id }, include_selection: target.include_selection,
+                    max_bytes: .Some(red.plugin.MAX_RPC_FRAME_BYTES)
+                }
+                program_snapshot(plugin_document_snapshot(editor, read)?, target)
+            },
+            .DocumentApply { path, expected_revision, label, edits } => {
+                let commit = apply_plugin_document_transaction(mut editor, .{
+                    owner: owner.clone(), target: .{ path, document_id }, focus, expected_revision, label, edits
+                }, services)?
+                .Transaction { transaction_id: move commit.transaction_id, revision: commit.revision }
+            },
+            .DocumentUndo { path, transaction_id } => .Revision(undo_plugin_document_transaction(mut editor, .{
+                owner: owner.clone(), target: .{ path, document_id }, focus, transaction_id
+            }, services)?),
+            other => fail program_error(-32603, "unexpected call of a program: ${other.label()}"),
+        }
+    } catch {
+        PluginDocumentError { problem, message } => fail document_error(problem, message),
+        _ => ?,
+    }
+}
+
+priv fn program_snapshot(
+    move seen: PluginDocumentView,
+    target: red.plugin.RpcDocumentTarget
+) -> red.plugin.RpcResult {
+    let named = target.include_document_id || target.include_selection
+    let selection = (move seen.selection).map { move selected =>
+        red.plugin.RpcSelection { range: selected.range, text: move selected.text }
+    }
+    .Snapshot {
+        snapshot: move seen.document, document_id: if named { .Some(seen.document_id.as_u64()) } else { .None },
+        include_selection: target.include_selection, selection
+    }
+}
+
+priv fn document_error(problem: PluginDocumentProblem, message: str) -> red.system.json_rpc.RpcErrorObject {
+    match problem {
+        .InvalidTarget => program_error(-32602, message),
+        .Unavailable => program_error(-32001, message),
+        .RevisionChanged => program_error(-32002, message),
+        .TooLarge => red.plugin.rpc_response_too_large("red/DocumentSnapshot"),
+        .Rejected | .Internal => program_error(-32003, message),
+    }
+}
+
+/// The new document isn't shown. `u` takes its text back, as for any other change of a plugin.
+priv fn create_program_document(
+    mut editor: Editor,
+    owner: str,
+    text: str,
+    syntax: Option<str>,
+    ids: red.text.buffer.BufferIds
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { red.system.json_rpc.RpcErrorObject } {
+    let language: Option<str> = .None
+    if syntax is .Some(name) {
+        let .Some(known) = editor.syntax.registry.language_id_for_name(name) else {
+            fail program_error(-32602, "red/DocumentCreate unknown syntax ${red.text.debug_string(name)}")
+        }
+        language = .Some(known.to_owned())
+    }
+    // A refused request doesn't use up a document's number.
+    let buffer = red.text.buffer.Buffer.new(ids, .None, "")
+    if move language is .Some(known) { buffer.set_syntax_selection(.Language(known)) }
+    let cursor = red.text.undo.CursorSnapshot.default()
+    buffer.begin_transaction_with_origin("create plugin document", cursor, .Plugin(owner.clone()))
+    let start = red.text.undo.TextPosition.new(0, 0)
+    let end = buffer.char_idx_to_position(buffer.char_len())
+    let _ = buffer.apply_transactional_replacement(red.text.undo.TextRange.new(start, end), text)
+    let _ = buffer.commit_transaction(cursor)
+    buffer.refresh_dirty()
+    let id = buffer.id().as_u64()
+    push_buffer(mut editor.documents, move buffer)
+    id
+}
+
+priv fn show_program_document(
+    mut editor: Editor,
+    index: u64,
+    target: red.config.OpenLocationTarget,
+    services: Services
+) needs { ActionServices } fails { red.system.json_rpc.RpcErrorObject } {
+    if target == .Current {
+        let id = editor.documents.buffers[index].id().as_u64()
+        let step = begin_action(editor, .Files(.OpenBufferById(id)), false)
+        set_current_buffer(mut editor, index, mut step)
+    } else {
+        if !split_file_location(mut editor, index, target, services) {
+            fail program_error(-32003, "unable to show document in requested target")
+        }
+        want_diagnostics(editor.documents, mut editor.changes.publication)
+    }
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn program_document_number(text: str) -> u64 fails { red.system.json_rpc.RpcErrorObject } {
+    std.num.parse_u64(text) ?? fail program_error(-32602, "document_id must be a decimal u64 string")
+}
+
+priv fn open_document_index(
+    documents: Documents,
+    text: str
+) -> u64 fails { red.system.json_rpc.RpcErrorObject } {
+    let number = program_document_number(text)?
+    for index in 0..buffer_count(documents) {
+        if documents.buffers[index].id().as_u64() == number { return index }
+    }
+    fail program_error(-32001, "document_id is no longer open")
+}
+
+/// Only the user's clipboard. Red's registers keep what they have.
+priv fn write_program_clipboard(
+    mut editor: Editor,
+    text: str
+) needs { Clipboard } fails { red.system.json_rpc.RpcErrorObject } {
+    if !editor.settings.config.clipboard.enabled || !Clipboard.is_available() {
+        fail program_error(-32004, "system clipboard is unavailable")
+    }
+    let _ = Clipboard.copy_text(text, mut editor.screen.output.stdout) catch {
+        error => fail program_error(-32003, error.message),
+    }
+}
+
+/// The program hears of the choice later, so opening the picker answers at once.
+priv fn open_program_picker(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    owner: str,
+    move id: str,
+    move title: Option<str>,
+    move items: Vec<red.config.PickerItem>,
+    services: Services
+) needs { ActionServices } {
+    release_current_dialog_callbacks(mut editor, services)
+    let handle = runtime.register_rpc_picker(owner, move id)
+    let options = plugin_picker_options(red.plugin.PickerOptions {})
+    let picker = red.ui.Picker.new_callback(
+        move title, editor_picker_view(editor, services), move items, handle, move options
+    )
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn program_error(code: i64, message: str) -> red.system.json_rpc.RpcErrorObject {
+    red.system.json_rpc.RpcErrorObject { code, message: message.clone(), data: .None }
+}
