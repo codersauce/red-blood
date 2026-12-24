@@ -32,6 +32,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **The recording player finds the Git branch like the editor does.** It showed `main` for every file, also for those outside the repo. Six recordings get past their start now, and none got worse. Commit 2fdd983.
 - **The check of a Codex job may use 16 GB of memory instead of 8.** The tests of `red/editor` need 13 now, because Blood compiles them together. This Mac has 128. Commit 887202f.
 - **If the threads behind the pickers have stopped, an open picker closes with a message.** Rust red has nothing like it, because its pickers can't lose their threads. Commit c02e40b.
+- **Pictures are decoded by Blood's `image` package, as planned, but a few pixels round differently.** For 8-bit PNG and GIF they're the same as Rust red's. For 16-bit PNG they're off by at most 1 of 255, and for JPEG by at most 4. Nobody can see that, but the recordings do: 51 sessions show the two pictures. They stay in and count as differences until you've looked at it. Shrinking isn't affected, because the port gets Rust's own filters for that.
 
 ## Questions for you
 

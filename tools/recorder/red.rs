@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::lsp::client::recorder::scripted;
 
+pub mod graphics;
 pub mod plugins;
 pub mod rpc;
 pub mod viewport;
@@ -53,6 +54,9 @@ pub struct Start {
     /// shortens it, so it has to be the same in every run. The names of files begin here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// As in a step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graphics: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -71,6 +75,9 @@ pub struct Step {
     /// What red sent to its language servers. Each message comes with the server's number, in the order they started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent: Vec<(usize, Value)>,
+    /// What went to the terminal for the pictures on the screen, in the modes that send any. See `graphics.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graphics: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -195,6 +202,7 @@ impl Editor {
                 screen: Vec::new(),
                 files: BTreeMap::new(),
                 sent: Vec::new(),
+                graphics: Vec::new(),
             });
         }
         true
@@ -228,6 +236,7 @@ impl Editor {
             screen: Vec::new(),
             files: BTreeMap::new(),
             sent: Vec::new(),
+            graphics: Vec::new(),
         });
         self.record_step(None);
     }
@@ -246,6 +255,7 @@ impl Editor {
     /// Fills in what the last input did.
     fn record_step(&mut self, result: Option<String>) {
         let screen = self.recorded_rows();
+        let graphics = graphics::sent(self);
         let state = self.recorded_state();
         let files = self.recorded_files();
         let too_long = self.buffer_manager.iter().any(|b| b.contents().len() > MOST_TEXT);
@@ -262,6 +272,7 @@ impl Editor {
             step.screen = screen;
             step.files = changed_files;
             step.sent = scripted::sent();
+            step.graphics = graphics;
         }
     }
 
@@ -305,6 +316,7 @@ impl Editor {
                     Some(_) => std::env::current_dir().ok(),
                     None => self.recorder.started.clone(),
                 },
+                graphics: Vec::new(),
             },
             steps: Vec::new(),
             styles: Vec::new(),
@@ -313,8 +325,10 @@ impl Editor {
         self.recorder.state = state;
         self.recorder.files = files;
         let screen = self.recorded_rows();
+        let graphics = graphics::sent(self);
         if let Some(recording) = &mut self.recorder.recording {
             recording.start.screen = screen;
+            recording.start.graphics = graphics;
         }
     }
 
