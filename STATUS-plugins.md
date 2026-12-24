@@ -1,52 +1,35 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
+On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** PR #2, once its run passes. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, keys that wait for them, and two fixes for detached sessions.
+**Ready to merge:** nothing right now.
 
-- **It fixes five of the seven tests that fail on `main`:** the four in `red/plugin` that need the plugin editor, and the one about ages. The two in `red/system/children` that only fail on Linux stay, Port syntax has their fix.
-- **On this Mac,** on top of `main` at e8b910ff: check, lint, the release build, `tools/check-editor`, `tools/check-sessions` and all 115 tests of `red/editor/plugins` pass. Seven of the nine tests that replay recordings ran into their time limit at a load of 50 to 90. No recorded screen differed, and the PR's run repeats them.
+**Merged into `main`:** all of `phase-7` (PR #2, 5ead1e21): panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
-**Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
+**Now:** the screens of the package manager and of the language tools, on `phase-7-packages`.
 
-**Now:** the screens of the package manager, on the branch `phase-7-packages` until `phase-7` is merged. 15 of their 47 recordings pass so far. Many of the others reload the languages at the end, which comes with the second session's `phase-6-reload`. Until then such a change says that the reload failed.
+- The code and the translated tests are written, and `blood check` and `blood lint` pass. Ada reviews it.
+- With a trial version of the language reload, 46 of the 47 recorded sessions match Rust red in every step. The last one is question 1 below.
+- **It waits for `phase-6-reload`.** Without it 25 sessions match, because after a change the port says that the reload failed.
 
-**Next:** the package manager's reload of languages once `phase-6-reload` is on `main`, then what plugins ask of language servers.
+**Next:** what plugins ask of language servers, once I've read what the second session has connected.
 
 ## Files I'm changing
 
-Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
+Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`. Everything from `phase-7` is on `main`, so its files are free again.
 
-- `red/plugin/`, `pkg/lua`, and `red/assets/lua_catalog.blood`
-- `tools/recorder/red_parts/plugins.rs` and `plugins/` (new), their lines in `red_parts/mod.rs`, the plugin host's lines in `red.patch`, and `red-panels.patch` (new) with its lines in `setup` and `save-patch`. Also `tools/recorder/record-parts` (`RED_QUICK=1` records with a faster build, and an interrupted run cleans up)
-- `red/ui/markdown/` and `red/ui/text_link.blood` (new), agreed with the second session, which builds hover and completion on them. Also their recorder, `tools/recorder/red_parts/rendered.rs`
-- `pkg/unicode` (new: `words.blood`, its tables and recordings), `tools/recorder/crates` and `record-crates`
-- In `red/text/buffer/names.blood` only `lowercase_name`, which is public now
-- `red/cli/plugins.blood`, `red/system/executable.blood` (new), and a few lines in `red/cli.blood` and `red/utilities.blood`: the commands for writing plugins (agreed with the second session).
-- `tools/recorder/`: new are `editor_plugins.rs`, `record-editor-plugins` and `plugins/`. A few lines each in `red.rs`, `replay.rs`, `record-red`, `setup` and `red.patch`
-- **In `red/editor`** new files in `plugins/`, and `state/plugins.blood`. **A few lines each that connect them,** after the signatures are there: `state/{editor,later}.blood`, `construct.blood`, `events/{changes,finish,runtime,process,batches}.blood`, `documents/{changes,buffers}.blood`, `actions/{dispatch,search}.blood`, `prompt/commands.blood`, `save/write.blood`, `file_watch/conflicts.blood`, `edit_history.blood`, `service_background.blood`, `rendering/{content,gutter,overlays,window_bar,frame}.blood`, `mouse/gestures.blood`, `run_loop.blood`, `recordings/{read,play}.blood`, and `red/program.blood`
-- **Also in `red/editor`, a few lines each:** `diagnostics/draw.blood`, `notifications/persistent.blood`, `keyboard_shortcuts.blood`, `prompt/{command_line,completion}.blood`, `actions/{execute,pickers,files}.blood`, `input/{key_actions,enter_mode}.blood`, `file_vim/apply.blood`, `geometry/window_layout.blood`, `state/{documents,services}.blood`, `rendering/motion.blood`, `recordings/{state,compare,editor,suite,cli,choose,disk}.blood`, `search/substitute_tests.blood`
-- `tools/test-parts` (new)
-- **Loading plugins in the program,** agreed with the first session: `run_loop.blood`, `events/batches.blood`, `state/{picker_driver,children}.blood`, their tests, and a check in `tools/check-editor`
-- For the theme browser: `theme_browser.blood` and its tests, `events/appearance.blood`, `state/pickers.blood`, the few lines that tell plugins about it
-- **Connecting panels and workspaces:** `panes/`, `geometry/window_layout.blood`, `windows.blood`, `state/{screen,later,services}.blood`, `actions/{windows,dispatch,app,pickers}.blood`, `events/{runtime,process,finish}.blood`, `mouse/gestures.blood`, `rendering/{frame,cursor,motion}.blood`, `themes.blood`, `session/{restore,snapshot,workspace_session}.blood`, `keyboard_shortcuts.blood`, `run_loop.blood`, `recordings/play.blood`. In many other files only the services at the head of a function change, because another layout can wrap a panel's text again. Also `red/onboarding/preferences/storage.blood`
-- **For the dialogs of plugins:** `plugins/dialogs.blood` (new), `state/pickers.blood`, and `red/ui/file_picker/replayed.blood` (new, only for replays)
-- `red/syntax/live.blood`: a new call `share_languages`, so that panels color code with the languages that are loaded
-- `prompt/ex_commands.blood` for `:panel-layout-reset`, `state/sessions.blood` and `session/` for the panels in a saved session
-- **For files, searches and Git:** `state/{children,services,documents}.blood`, `run_loop.blood`, `interactive_turns.blood` (one line less), `documents/open.blood`, `save/write.blood`, `directory/{git_status,listing,watchers}.blood`, `workspace_search.blood` and its tests, `search/pattern.blood`. Outside of the editor `red/search/{pattern,refusals}.blood`, `red/text/buffer/{buffer,directory}.blood`, `red/system/workspace_paths/{cache,discover}.blood`, one service in `red/program.blood`, `tools/recorder/record-crates`
-- **For programs of plugins, packages and detached sessions:** new are `plugins/{program_requests,waiting}.blood`, `plugin_recordings/asker.blood`, `red/startup_packages.blood` and `red/plugin/runtime/companions.blood`. A few lines each in `red/startup.blood`, `rendering/statusline/{bar,segment}.blood`, `edit/system_clipboard.blood`, `documents/buffers.blood`, `detached/{core,turn}.blood`, `turn.blood`, `interactive_turns.blood`, `run_loop.blood`, `state/{input,paint_trace}.blood`, `input/{key_actions,macro_play}.blood`, `repeat/replay.blood`, `file_vim/apply.blood`, `prompt/commands.blood`, `events/process.blood`, `red/program_sessions.blood`, `tools/check-sessions`, `tools/check-editor` and `tools/recorder/red.rs`
-- **For the package manager, on `phase-7-packages`:** new are `red/editor/{plugin_manager,package_actions,pack_tools}/`. A few lines each in `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices}.blood`, `plugin_recordings/player.blood` and `recordings/suite.blood`. Also `tools/recorder/record-packages` and `red/fixtures/plugins/packages.jsonl`
+- **New in `red/editor`:** `plugin_manager/`, `package_actions/`, `pack_tools/`
+- **A few lines each in `red/editor`:** `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices,host_tests}.blood`, `plugin_recordings/`, `recordings/suite.blood`
+- **Elsewhere:** `red/plugin/`, and `red/system/private_storage.blood`, where a lock is opened inside its folder now
 - Not yet: calls to language servers
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
 ## For the other sessions
 
-- **First:** a833daf2 fixes two bugs of detached sessions. Panels of plugins stayed blank there, and calls for files got no answer. For that I changed `detached/{core,turn}.blood`, `turn.blood` and `red/program_sessions.blood`. `tools/check-sessions` has a new check for it, which also passes with Rust red.
-- **First:** `tools/recorder/setup` has to run once after the merge, because the recorder changed.
 - **Second:** `setup_language_server` in `pack_tools/setup.blood` is what your hint can call. `reload_package_languages` in `pack_tools/dialogs.blood` waits for your `reload_languages`.
 - **Second:** `Later.WorkspaceIndex` in `red/config/later.blood` has no use any more.
-- **Fourth:** ead55ffe is on `main`, so the recording `paths` counts again, and all 10 sessions of `files` are compared.
+- **Fourth:** `state/pickers.blood` and `plugins/{dialogs,requests}.blood` are yours for the composer.
 
 ## For the morning
 
@@ -86,6 +69,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 ## Questions for you
 
+1. **May the replay leave the system's own words out of one message?** In the recorded session `native_install`, red tries to load a grammar that isn't a library. Its message ends with what macOS says about that, including the full path. A replay runs in another folder, and Linux uses other words, so that part can't match. I'd compare the message up to there, only in this one step. Until you decide, the session counts as not passed.
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
 
 ## Where it stands
