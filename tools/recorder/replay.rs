@@ -5,6 +5,9 @@
 #[allow(dead_code)]
 mod mock_lsp;
 
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
 use red::buffer::Buffer;
 use red::config::Config;
 use red::editor::recorder::{plugins, Recording};
@@ -33,8 +36,47 @@ fn main() {
     std::process::exit(failed.into());
 }
 
+/// Where the files of a recording are. A given folder is emptied, and other processes wait until it's free.
+enum Folder {
+    Temporary(tempfile::TempDir),
+    Given(PathBuf, #[allow(dead_code)] File),
+}
+
+impl Folder {
+    fn new(given: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(path) = given else {
+            return Ok(Self::Temporary(tempfile::tempdir()?));
+        };
+        // It gets deleted, so nothing else will do.
+        let right = path.parent() == Some(Path::new("/private/tmp/red")) && path.file_name().is_some();
+        anyhow::ensure!(right, "not a folder for recordings");
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let lock = File::create(path.with_extension("lock"))?;
+        lock.lock()?;
+        let _ = std::fs::remove_dir_all(path);
+        std::fs::create_dir_all(path)?;
+        Ok(Self::Given(path.to_path_buf(), lock))
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temporary(folder) => folder.path(),
+            Self::Given(path, _) => path,
+        }
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if let Self::Given(path, _) = self {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 async fn replay(text: &str) -> anyhow::Result<()> {
-    let folder = tempfile::tempdir()?;
+    let given = serde_json::from_str::<Recording>(text)?.start.folder;
+    let folder = Folder::new(given.as_deref())?;
     let program = std::env::current_exe()?;
     let text = text
         .replace("{program}", &program.to_string_lossy())

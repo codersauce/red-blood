@@ -48,6 +48,10 @@ pub struct Start {
     pub buffers: Vec<(Option<String>, String)>,
     pub state: Value,
     pub screen: Vec<Row>,
+    /// Where red was started, for a recording with plugins. Red shows the path of a file and shortens it, so it has to be
+    /// the same in every run. The names of files begin here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -115,6 +119,8 @@ pub(super) struct Recorder {
     files: BTreeMap<String, String>,
     /// The test's own folder, whose name is different in every run.
     root: Option<PathBuf>,
+    /// Where red was started, if that's always the same folder.
+    started: Option<PathBuf>,
 }
 
 impl Recorder {
@@ -261,6 +267,7 @@ impl Editor {
                 buffers,
                 state: state.clone(),
                 screen: Vec::new(),
+                folder: self.recorder.started.clone(),
             },
             steps: Vec::new(),
             styles: Vec::new(),
@@ -483,7 +490,7 @@ fn read_files(root: &Path, folder: &Path, files: &mut BTreeMap<String, String>) 
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if files.len() > MOST_FILES || path.is_symlink() || path.ends_with(".git") {
+        if files.len() > MOST_FILES || path.is_symlink() || path.ends_with(".git") || path == root.join("red.log") {
             continue;
         }
         if path.is_dir() {
@@ -514,7 +521,7 @@ impl Drop for Recorder {
             if let Ok(program) = std::env::current_exe() {
                 text = text.replace(&*program.to_string_lossy(), "{program}");
             }
-            if let Some(root) = &self.root {
+            if let Some(root) = self.root.as_ref().filter(|_| recording.start.folder.is_none()) {
                 let resolved = root.canonicalize().unwrap_or_else(|_| root.clone());
                 text = text
                     .replace(&*resolved.to_string_lossy(), "{folder}")

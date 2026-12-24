@@ -16,6 +16,11 @@ pub fn clock() -> Instant {
     CLOCK.get().map_or_else(Instant::now, |(start, passed)| start + passed)
 }
 
+/// The time of a change to the text. A recording begins at the time of `recorder::now`.
+pub fn now() -> SystemTime {
+    passed().map_or_else(SystemTime::now, |passed| recorder::now() + Duration::from_millis(passed as u64))
+}
+
 /// What `time.now` answers in a recording.
 pub fn passed() -> Option<i64> {
     CLOCK.get().map(|(_, passed)| passed.as_millis() as i64)
@@ -33,7 +38,10 @@ pub fn wanted(recording: &Recording) -> bool {
 
 pub async fn play(mut editor: Editor, recording: &Recording, folder: &Path) -> anyhow::Result<()> {
     wait(0);
+    // Plugins are told where red was started. The recordings of one process are played one after the other.
+    std::env::set_current_dir(folder)?;
     editor.recorder.root = Some(folder.to_path_buf());
+    editor.recorder.started = recording.start.folder.clone();
     let started = editor.record_before(|| Input::Plugins);
     let mut core = DetachedEditorCore::new(editor).await?;
     core.editor.record_after(started, None);
