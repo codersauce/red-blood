@@ -13,7 +13,7 @@ On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.
 | `blood check`, lint | nothing found | nothing found |
 | Tests | 1,748, all pass | all pass; `red/editor` is left out there, since it has unported parts |
 | 283 recordings of whole sessions | all match | - |
-| Second part with the patch | 251 tests of plugins, command line and system, and 18 real packs | not run |
+| Second part with the patch | 251 tests of plugins, command line and system, and 18 real packs | the same tests, 252 there |
 
 One test on each system hit its time limit because the Mac was busy: `rust indents after edits agree with Rust` on macOS and `An archive holds at most 1,024 entries, with folders` on Linux. Both pass alone. Neither has anything to do with this work.
 
