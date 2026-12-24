@@ -28,6 +28,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`tools/crash-red` asks Rust red about `:w` too.** One run of 200 seemed to come back with another text. Rust red gives the same text once it gets the same keys: `2gp`, Escape leaves a count waiting, and `:w` uses it up. The check is stricter now, not looser. Commit 3764e04.
 - **Down or Up from a new line removes its untouched indentation,** as Neovim does and as the recording `generated_indent_cleans_up_when_insert_mode_moves_to_another_line` says. With real keys, Rust red leaves the spaces behind. Commit cceace7.
 - **`compare-keys` no longer counts a wheel turn with a very big `scrolloff` as a difference.** Improvement 33 limits the margin to half of the window. The recorder's copy of Rust red had that everywhere except for the wheel. No recording changed. Commit 70caff4.
+- **Two mistakes of Rust red with macros and ranges aren't copied.** It loses `q` and `@` right after `gc` or `gq` over a selection, so `qa` starts Insert mode and types into the text. And after `Vrf` the range `'<,'>` covers one line too many. The port does what Neovim does in both cases (`BUGS.md`). It has done so since the parts were ported, so there is no commit of its own.
 
 ## Questions for you
 
