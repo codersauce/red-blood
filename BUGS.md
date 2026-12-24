@@ -74,7 +74,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** on a small HFS+ volume with 300 KB free, open a file of 70,000 lines, copy 60,000 of them above the first line, and save. 10,000 of the old lines are missing from the file.
 - **Status:** confirmed with the release build on HFS+. On APFS, the usual file system of a Mac, the same test left the file unchanged. Linux file systems that overwrite in place, such as ext4, should behave like HFS+, but that wasn't tested.
 - **Fix:** reserve the space for the longer file before writing, or keep a copy until the save is complete, as Vim does.
-- **The port** keeps the old file whole, as you approved. It writes the part beyond the old end first, and puts the old bytes back if a later step fails. If even that fails, it says that the file is damaged. Found by Ada in the job `signatures-editor-save`.
+- **The port** keeps the old file whole, as you approved. It writes the part beyond the old end first, and puts the old bytes back if a later step fails. If even that fails, it says that the file is damaged, the text counts as unsaved until it's written again, and a plain `:w` repairs the file. Found by Ada in the job `signatures-editor-save`.
 
 ## red and vimlet
 
