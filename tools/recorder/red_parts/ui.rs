@@ -41,7 +41,7 @@ fn style(style: &Style) -> String {
 
 /// Each row as its cells' texts, with `\u{1}` between them only where a cell has more or less than one character.
 /// Then the styles, as runs over the whole grid.
-fn screen(buffer: &RenderBuffer) -> Value {
+pub fn screen(buffer: &RenderBuffer) -> Value {
     let rows: Vec<String> = buffer.cells.chunks(buffer.width.max(1)).map(|row| {
         row.iter().map(|cell| if cell.text.chars().count() == 1 { cell.text.clone() } else { format!("\u{1}{}\u{1}", cell.text) }).collect()
     }).collect();

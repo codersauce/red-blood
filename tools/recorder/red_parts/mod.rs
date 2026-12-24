@@ -6,6 +6,7 @@ mod editing;
 mod explore;
 pub(crate) mod lsp;
 mod markdown;
+mod plugins;
 pub mod samples;
 pub mod structure;
 mod syntax;
@@ -16,6 +17,7 @@ mod walks;
 use std::path::Path;
 
 /// Writes the fixtures below the port's root. RED_ONLY=lsp only asks about language servers, and RED_ONLY=tools about installing them.
+/// RED_ONLY=plugins only asks about plugins.
 pub fn run(root: &Path) -> anyhow::Result<()> {
     // Some questions end red, which is an answer too.
     if std::env::var_os("RED_SHOW_PANICS").is_none() {
@@ -35,6 +37,10 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "tools") {
         return lsp::tools(root);
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "plugins") {
+        plugins::run(&root.join("red/plugin/fixtures"))?;
+        return plugins::files(&root.join("red/plugin/fixtures"));
+    }
     std::thread::scope(|scope| {
         let languages = scope.spawn(|| languages(&root.join("red/syntax/fixtures")));
         crate::theme::recorder::run(&root.join("red/theme/fixtures"))?;
@@ -44,8 +50,10 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         syntax::run(&root.join("red/syntax/fixtures"))?;
         config::run(&root.join("red/config/fixtures"))?;
         lsp::run(root)?;
+        plugins::run(&root.join("red/plugin/fixtures"))?;
         languages.join().unwrap_or_else(|_| anyhow::bail!("the recorder of the languages ended early"))
     })?;
+    plugins::files(&root.join("red/plugin/fixtures"))?;
     lsp::tools(root)
 }
 
