@@ -29,6 +29,7 @@ pub enum QueryKind {
 /// on exit. The final release closes the queries. Libraries stay pinned.
 pub linear struct LanguageStore {
     priv assets: Shared<Mutex<Option<red.assets.Bundled>>>
+    priv grammars: Shared<Mutex<std.BTreeMap<str, langpack.Language>>>
     priv registry: LanguageRegistry
     priv indices: std.BTreeMap<str, u64>
     priv slots: Vec<Shared<Mutex<LanguageSlot>>>
@@ -38,7 +39,6 @@ pub linear struct LanguageStore {
 /// No parser or query cursor crosses a thread boundary.
 priv linear struct LanguageSlot {
     priv language: Option<langpack.Language>
-    priv task_language: Option<langpack.Language> = .None
     priv queries: Vec<CompiledQuery>
 }
 
@@ -49,11 +49,11 @@ priv linear struct CompiledQuery {
 }
 
 pub fn LanguageStore.bundled() -> LanguageStore needs { std.sys.Fs, std.sys.Env } {
-    LanguageStore.new(move LanguageRegistry.bundled())
+    new_language_store(move LanguageRegistry.bundled())
 }
 
 pub fn LanguageStore.with_detector(move detector: red.filetype.Detector) -> LanguageStore {
-    LanguageStore.new(move LanguageRegistry.with_detector(move detector))
+    new_language_store(move LanguageRegistry.with_detector(move detector))
 }
 
 pub fn LanguageStore.registry(store: LanguageStore) -> view LanguageRegistry from { store } {
@@ -66,6 +66,7 @@ pub fn LanguageStore.share(store: LanguageStore) -> LanguageStore {
     for slot in store.slots.view_linear() { slots.push_linear(move slot.share()) }
     LanguageStore {
         assets: store.assets.share(),
+        grammars: store.grammars.share(),
         registry: store.registry.clone(),
         indices: store.indices.clone(),
         slots: move slots
@@ -73,8 +74,9 @@ pub fn LanguageStore.share(store: LanguageStore) -> LanguageStore {
 }
 
 pub fn LanguageStore.close(move store: LanguageStore) needs { langpack.Runtime } {
-    let LanguageStore { assets, slots, .. } = move store
+    let LanguageStore { assets, grammars, slots, .. } = move store
     Shared.release_mutex(move assets)
+    Shared.release_mutex(move grammars)
     Vec.drain_with(move slots) { move slot => Shared.release_mutex_with(move slot, close_slot) }
 }
 
@@ -92,21 +94,39 @@ pub fn LanguageStore.install(
     config_dir: std.path.OsPath,
     explicit: bool
 ) needs { Installation } fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:241 install")
+    if !valid_language_id(id) { fail language_error("invalid language identifier `$id`") }
+    let definition = store.registry.languages.get_cloned(id) ?? RuntimeLanguageDefinition { id: id.clone() }
+    configure_selectors(mut definition, config)?
+    let language = configured_language(store, mut definition, config, config_dir, explicit)?
+    let slot = LanguageSlot { language, queries: Vec.new_linear() }
+    errdefer close_slot(move slot)
+    validate_language(store, mut slot, mut definition)?
+
+    if explicit { replace_selectors(mut store.registry.detector, definition, config) }
+    insert(mut store.registry, move definition)
+    let accepted = Shared.new_mutex(move slot)
+    if store.indices.get_cloned(id) is .Some(index) {
+        let previous = std.mem.replace(mut store.slots[index], move accepted)
+        Shared.release_mutex_with(move previous, close_slot)
+    } else {
+        store.indices.insert(id.clone(), store.slots.len_linear())
+        store.slots.push_linear(move accepted)
+    }
 }
 
 pub fn LanguageStore.language(
     store: LanguageStore,
     id: str
 ) -> Option<langpack.Language> needs { langpack.Runtime } fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:653 grammar_language")
+    let .Some(definition) = store.registry.languages.get_view(id) else { return .None }
+    language_slot(store, id).with_mutex { slot => slot_language(store, mut slot, definition)? }
 }
 
 /// Match the grammar used by QueryKind.MarkdownTask on the markdown slot.
 pub fn LanguageStore.task_language(
     store: LanguageStore
 ) -> langpack.Language needs { langpack.Runtime } fails { Error } {
-    fail todo.port<Error>("src/editor/markdown_lists.rs:13 task_state_byte")
+    bundled_language(store, "markdown")?
 }
 
 /// Caller owns the returned reference and must defer Query.close.
@@ -115,7 +135,12 @@ pub fn LanguageStore.query(
     id: str,
     kind: QueryKind
 ) -> Option<langpack.Query> needs { Queries } fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:1490 query")
+    if kind == .MarkdownTask && id != "markdown" { return .None }
+    let .Some(definition) = store.registry.languages.get_view(id) else { return .None }
+    language_slot(store, id).with_mutex { slot =>
+        let index = compile_query(store, mut slot, definition, kind)?
+        share_query(slot.queries.view_linear()[index])
+    }
 }
 
 /// Identifies a bounded set of configured fenced languages before the
@@ -126,7 +151,20 @@ pub fn LanguageStore.startup_injected_language_ids(
     language_id: str,
     source: str
 ) -> Vec<str> {
-    todo.port("src/highlighter.rs:1021 startup_injected_language_ids")
+    let ids: Vec<str> = []
+    if language_id != "markdown" { return ids }
+    let start: u64 = 0
+    while start < source.len() {
+        let end = source.find_from("\n", start) ?? source.len()
+        let line: view str = source[start..end]
+        start = end + 1
+        let .Some(name) = fence_info(line) else { continue }
+        let .Some(id) = store.registry.language_id_for_name(name) else { continue }
+        if id == language_id || ids.contains(id) { continue }
+        ids.push(id.to_owned())
+        if ids.len() == MAX_STARTUP_INJECTION_LANGUAGES { break }
+    }
+    ids
 }
 
 /// Run on a worker with a store share. Completion publishes to that snapshot
@@ -137,17 +175,28 @@ pub fn LanguageStore.prepare_language(
     store: LanguageStore,
     language_id: str
 ) needs { Queries } fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:1059 prepare_language_in_background")
+    let .Some(definition) = store.registry.languages.get_view(language_id) else { return }
+    if definition.specialized.is_some() || definition.highlight_queries.is_empty() { return }
+    language_slot(store, language_id).with_mutex { slot =>
+        let _ = compile_query(store, mut slot, definition, .Highlight)?
+        let _ = compile_query(store, mut slot, definition, .Injection)?
+    }
 }
 
 // Bound the number of Markdown fence languages warmed at startup.
 priv const MAX_STARTUP_INJECTION_LANGUAGES: u64 = 3
 
 /// Allocate a cold slot per definition, including markdown_inline.
-priv fn LanguageStore.new(move registry: LanguageRegistry) -> LanguageStore {
-    todo.port<()>("src/highlighter.rs:995 with_registry")
+priv fn new_language_store(move registry: LanguageRegistry) -> LanguageStore {
+    let slots = Vec.new_linear<Shared<Mutex<LanguageSlot>>>()
+    let indices: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for id in move registry.languages.keys_cloned() {
+        indices.insert(move id, slots.len_linear())
+        let slot = LanguageSlot { language: .None, queries: Vec.new_linear() }
+        slots.push_linear(move Shared.new_mutex(move slot))
+    }
     let assets: Shared<Mutex<Option<red.assets.Bundled>>> = Shared.new_mutex(move .None)
-    LanguageStore { assets, registry, indices: std.BTreeMap.new(), slots: Vec.new_linear() }
+    LanguageStore { assets, registry, indices, slots, grammars: Shared.new_mutex(move std.BTreeMap.new()) }
 }
 
 /// Open only a newly selected source. Inherited dynamic definitions keep
@@ -159,7 +208,52 @@ priv fn open_configured_grammar(
     source: DynamicGrammar,
     explicit: bool
 ) -> Result<langpack.Language, u32> needs { Installation } fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:317 load_dynamic_grammar")
+    let consent = explicit && source.trusted
+    if !consent { reject_missing_approval(source)? }
+    let trust = red.lsp.grammar.GrammarTrustStore.new(source.config_dir)
+    let approved = trust.approved_grammar_path(source.path, source.symbol, consent) catch {
+        red.lsp.grammar.Error { message, details } => fail Error { message, details }
+    }
+    let path = approved.path().to_owned()
+    match load_dynamic_grammar(move approved) {
+        .Ok(language) => .Ok(language)
+        .Err(.Version(version)) => .Err(version)
+        .Err(.Library(cause)) => fail caused_error("failed to open trusted native grammar $path", cause)
+        .Err(.Symbol(cause)) => fail caused_error("native grammar does not export `${source.symbol}`", cause)
+    }
+}
+
+// A missing trust store has no approvals (src/grammar.rs). Only reject
+// after a successful bounded inspection, so source errors take precedence.
+// Leave all other cases, including inspection errors, to the trust store.
+priv fn reject_missing_approval(source: DynamicGrammar) needs { std.sys.Fs } fails { Error } {
+    let approvals = source.config_dir.join_str("trusted-grammars.json")
+    if !missing_approvals(approvals) { return }
+    let .Some(path) = inspected_grammar_path(source.path) else { return }
+    // Another process may have published an approval during the read.
+    if missing_approvals(approvals) {
+        fail language_error("native grammar $path is not approved; run `red language trust $path` or set grammar.trusted = true explicitly")
+    }
+}
+
+priv fn missing_approvals(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Err(error) && error.kind == .NotFound
+}
+
+priv fn inspected_grammar_path(path: std.path.OsPath) -> Option<str> needs { std.sys.Fs } {
+    // resolve folds missing trailing components. Require the original path
+    // to exist before resolving it, as Rust's canonicalize does.
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() { return .None }
+    let name = (try path.to_str()).ok()?
+    let canonical = (try std.path.resolve(name)).ok()?
+    let resolved = std.path.OsPath.from_str(canonical)
+    let file = (try red.system.private_storage.open_regular(resolved, "native grammar")).ok()?
+    defer std.sys.Fs.close_quiet(move file)
+    let metadata = (try std.sys.Fs.stat_fd(file)).ok()?
+    let limit = red.lsp.grammar.MAX_NATIVE_GRAMMAR_BYTES
+    let bytes = (try red.system.file_io.read_bounded_bytes(file, metadata.len, limit)).ok()?
+    if bytes.is_none() { return .None }
+    .Some(canonical)
 }
 
 /// This is the only dynamic loader. It consumes the exact staged export.
@@ -170,53 +264,6 @@ priv fn load_dynamic_grammar(
     try langpack.Language.load(path, symbol)
 }
 
-/// A rejected ABI reports "language `{id}` uses an incompatible Tree-sitter grammar".
-/// Keep the original loader and compiler causes in Error.details for CFG401.
-priv fn validate_language(
-    assets: Shared<Mutex<Option<red.assets.Bundled>>>,
-    mut slot: LanguageSlot,
-    mut definition: RuntimeLanguageDefinition
-) needs { Queries } fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:358 validate_language")
-}
-
-/// An incompatible fallback must never quarantine a grammar. Reuse a
-/// successful probe for full-query validation instead of compiling twice.
-priv fn try_textobject_fallback(
-    assets: Shared<Mutex<Option<red.assets.Bundled>>>,
-    mut slot: LanguageSlot,
-    mut definition: RuntimeLanguageDefinition
-) needs { Queries } {
-    todo.port("src/highlighter.rs:366 try_textobject_fallback")
-}
-
-/// Configured errors read "language `{id}` has an invalid {kind} query",
-/// with highlight, text-object, indentation or injection for kind.
-priv fn compile_query(
-    assets: Shared<Mutex<Option<red.assets.Bundled>>>,
-    mut slot: LanguageSlot,
-    definition: RuntimeLanguageDefinition,
-    kind: QueryKind
-) needs { Queries } fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:372 compile_query")
-}
-
-/// Check general predicates in pattern order. Report "language `{id}`
-/// uses unsupported text-object predicate `#{operator}`".
-priv fn validate_textobject_query(id: str, query: langpack.Query) fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:376 validate_textobject_query")
-}
-
-/// Strip queries/ from bundled paths. Grammar exports use grammars/<id>.scm,
-/// with jsx for JSX_HIGHLIGHT_QUERY and toml for toml_ng. Copy only the SCM
-/// while holding the asset lock. Release it before compiling.
-priv fn query_source(
-    mut bundled: red.assets.Bundled,
-    source: QuerySource
-) -> str needs { red.assets.Data } fails { Error } {
-    fail todo.port<Error>("src/highlighter.rs:1490 query_source")
-}
-
 priv fn close_slot(move slot: LanguageSlot) needs { langpack.Runtime } {
     let LanguageSlot { queries, .. } = move slot
     Vec.drain_with(move queries) { move entry => close_query(move entry) }
@@ -225,4 +272,154 @@ priv fn close_slot(move slot: LanguageSlot) needs { langpack.Runtime } {
 priv fn close_query(move entry: CompiledQuery) needs { langpack.Runtime } {
     let CompiledQuery { query, .. } = move entry
     if move query is .Some(q) { langpack.Query.close(move q) }
+}
+
+// The registry extracts the first Unicode-whitespace-delimited word.
+priv fn fence_info(line: str) -> Option<view str> from { line } {
+    let start: u64 = 0
+    while start < line.len() {
+        let scalar = line.decode_char(start)
+        if !std.text.is_whitespace(scalar.c) { break }
+        start += scalar.len
+    }
+    let trimmed: view str = line[start..]
+    if !trimmed.starts_with("```") && !trimmed.starts_with("~~~") { return .None }
+    .Some(line[start + 3..])
+}
+
+priv fn configured_language(
+    store: LanguageStore,
+    mut definition: RuntimeLanguageDefinition,
+    config: red.config.LanguageConfig,
+    config_dir: std.path.OsPath,
+    explicit: bool
+) -> Option<langpack.Language> needs { Installation } fails { Error } {
+    let inherited = definition.id.clone()
+    let opened: Option<Result<langpack.Language, u32>> = .None
+    if config.grammar is .Some(grammar) {
+        let selected = configure_grammar_source(store.registry, mut definition, grammar, config_dir)?
+        if definition.grammar is .Some(.Dynamic(source)) && selected {
+            opened = .Some(open_configured_grammar(source, explicit)?)
+        } else if grammar.builtin is .Some(id) {
+            inherited = id.clone()
+        }
+        read_grammar_queries(mut definition, grammar, config_dir)?
+    }
+    if !definition.indent_queries.is_empty() && definition.grammar.is_none() {
+        fail language_error("language `${definition.id}` declares indentation queries without a grammar")
+    }
+    match opened {
+        .Some(.Err(version)) => fail incompatible_grammar(definition.id, version)
+        .Some(.Ok(language)) => .Some(language)
+        .None if definition.grammar is .Some(.Dynamic(_)) => store.language(inherited)?
+        .None => .None
+    }
+}
+
+priv fn caused_error(move message: str, cause: str) -> Error {
+    Error { details: "$message: $cause", message }
+}
+
+priv fn incompatible_grammar(id: str, version: u32) -> Error {
+    caused_error("language `$id` uses an incompatible Tree-sitter grammar",
+        "Incompatible language version $version. Expected minimum 13, maximum 15")
+}
+
+priv fn bundled_language(
+    store: LanguageStore,
+    name: str
+) -> langpack.Language needs { langpack.Runtime } fails { Error } {
+    store.grammars.with_mutex { languages =>
+        if languages.get_cloned(name) is .Some(language) { return language }
+        let language = langpack.Language.bundled("tree_sitter_$name") catch {
+            langpack.LoadError.Version(version) => fail incompatible_grammar(name, version)
+            langpack.LoadError.Symbol(cause) | langpack.LoadError.Library(cause) =>
+                fail caused_error("missing bundled grammar `$name`", cause)
+        }
+        languages.insert(name.clone(), language)
+        language
+    }
+}
+
+priv fn language_slot(store: LanguageStore, id: str) -> view Shared<Mutex<LanguageSlot>> from { store } {
+    // Every registered ID has a slot, even if it has no grammar.
+    let assert .Some(index) = store.indices.get_cloned(id)
+    store.slots[index]
+}
+
+priv fn slot_language(
+    store: LanguageStore,
+    mut slot: LanguageSlot,
+    definition: RuntimeLanguageDefinition
+) -> Option<langpack.Language> needs { langpack.Runtime } fails { Error } {
+    if slot.language.is_some() { return slot.language }
+    match definition.grammar {
+        .None => return .None
+        .Some(.Bundled(name)) => slot.language = .Some(bundled_language(store, name)?)
+        .Some(.Dynamic(_)) => fail language_error("native grammar for `${definition.id}` was not installed")
+    }
+    slot.language
+}
+
+priv fn share_query(entry: CompiledQuery) -> Option<langpack.Query> {
+    if entry.query is .Some(query) { return .Some(query.share()) }
+    .None
+}
+
+priv fn validate_language(
+    store: LanguageStore,
+    mut slot: LanguageSlot,
+    mut definition: RuntimeLanguageDefinition
+) needs { Queries } fails { Error } {
+    if slot_language(store, mut slot, definition)?.is_none() { return }
+
+    // A stale fallback must never quarantine the grammar. Keep a successful
+    // probe, but report predicate errors only after validating highlights.
+    if definition.textobject_queries.is_empty() {
+        if package_textobject_fallback(definition.id) is .Some(source) {
+            definition.textobject_queries.push(move source)
+            if (try compile_query(store, mut slot, definition, .TextObjects)).is_err() {
+                definition.textobject_queries.clear()
+            }
+        }
+    }
+    let _ = compile_query(store, mut slot, definition, .Highlight)?
+    let objects = compile_query(store, mut slot, definition, .TextObjects)?
+    if slot.queries.view_linear()[objects].query is .Some(query) {
+        validate_textobject_query(definition.id, query)?
+    }
+    let indents = compile_query(store, mut slot, definition, .Indentation)?
+    if slot.queries.view_linear()[indents].query is .Some(query) { validate_indent_query(query)? }
+    let _ = compile_query(store, mut slot, definition, .Injection)?
+}
+
+priv fn compile_query(
+    store: LanguageStore,
+    mut slot: LanguageSlot,
+    definition: RuntimeLanguageDefinition,
+    kind: QueryKind
+) -> u64 needs { Queries } fails { Error } {
+    let count = slot.queries.len_linear()
+    for index in 0..count {
+        if slot.queries.view_linear()[index].kind == kind { return index }
+    }
+    let language = if kind == .MarkdownTask { Option.Some(store.task_language()?) }
+        else { slot_language(store, mut slot, definition)? }
+    let query = new_query(store, language, definition, kind)?
+    slot.queries.push_linear(move CompiledQuery { kind, query })
+    count
+}
+
+priv fn new_query(
+    store: LanguageStore,
+    grammar: Option<langpack.Language>,
+    definition: RuntimeLanguageDefinition,
+    kind: QueryKind
+) -> Option<langpack.Query> needs { Queries } fails { Error } {
+    let .Some(language) = grammar else { return .None }
+    let .Some(source) = language_query_source(store, definition, kind)? else { return .None }
+    let query = langpack.Query.new(language, source) catch {
+        error => fail caused_error(invalid_query(definition.id, kind), error.shown())
+    }
+    .Some(move query)
 }
