@@ -1,0 +1,286 @@
+// The floating prompt for an agent, from src/ui/agent_composer.rs.
+namespace red.ui
+
+/// What a newcomer most needs to know, shown while the prompt is empty.
+priv const EMPTY_TIPS: [str; 3] = [
+    "It sees the file you are in and edits through Red",
+    "Ctrl+C stops a turn; new messages queue behind it",
+    "One u undoes an agent edit · :AgentHistory lists them",
+]
+// Below this width a tip would break into single words.
+priv const MIN_TIP_WIDTH: u64 = 12
+
+/// Who gets the finished prompt: a plugin that listens for an event, or one that passed a callback.
+pub enum ComposerTarget {
+    Legacy { owner: str, id: i32 }
+    Callback(red.config.ComposerHandle)
+}
+
+/// Why a prompt can't be sent. It stays open, so that nothing typed gets lost.
+@derive(Copy, Eq, Show)
+priv enum ComposerProblem {
+    Empty
+    TooLong
+}
+
+/// A multi-line prompt that hands over its whole text at once.
+pub struct AgentComposer {
+    priv target: ComposerTarget
+    priv dialog: DialogFrame
+    priv prompt: PromptBuffer
+    priv problem: Option<ComposerProblem>
+    priv surface: SurfaceView
+}
+
+/// Opens at the right edge, with the cursor at the end of `query`.
+pub fn AgentComposer.new(
+    ids: red.text.buffer.BufferIds,
+    surface: SurfaceView,
+    move title: Option<str>,
+    query: str,
+    move history: Vec<str>,
+    move target: ComposerTarget
+) -> AgentComposer {
+    let query_too_long = query.len() > PROMPT_MAX_BYTES
+    let text = if query_too_long { "" } else { normalize_prompt_newlines(query) }
+    let history_len = history.len()
+    let kept = history.filter { entry => entry.len() <= PROMPT_MAX_BYTES }
+    let prompt = PromptBuffer.with_history(ids, text, move kept).with_key_policy(.EnterSends)
+    let too_long = query_too_long || prompt.history().len() != history_len
+    let (x, y, width, height) = composer_geometry(surface.width, surface.height)
+    AgentComposer {
+        target: move target,
+        dialog: DialogFrame.new(move title, x, y, width, height, .Popup),
+        prompt,
+        problem: if too_long { .Some(.TooLong) } else { .None },
+        surface,
+    }
+}
+
+pub fn AgentComposer.composer_handle(composer: AgentComposer) -> Option<red.config.ComposerHandle> {
+    if composer.target is .Callback(handle) { .Some(handle) } else { .None }
+}
+
+impl Component for AgentComposer {
+    fn draw(c: Self, mut buffer: RenderBuffer, theme: red.theme.Theme) {
+        c.dialog.draw(mut buffer, theme)
+        let body_height = c.body_height()
+        if c.dialog.width == 0 || body_height == 0 { return }
+        if c.prompt.text().is_empty() {
+            draw_composer_welcome(c.dialog, body_height, mut buffer, theme)
+        } else {
+            draw_composer_text(c, body_height, mut buffer, theme)
+        }
+        if c.dialog.height > body_height {
+            let actions = Component.surface_actions(c)
+            let status: Option<view str> = if c.problem is .Some(problem) { .Some(problem.text()) } else { .None }
+            let bar = ActionBar.new(actions).with_mode(composer_action_mode(c.prompt.mode())).with_status(status)
+            let _ = bar.render(
+                mut buffer, c.dialog.x + 1, c.dialog.y + 1 + body_height, c.dialog.width,
+                theme, theme.ui_style.popup
+            )
+        }
+    }
+
+    /// Undo steps get a fixed time and ID. Only edits of files are ever looked up by these.
+    fn handle_event(move c: Self, event: tty.Event, now_ns: u64, mut reply: DialogReply) -> Self {
+        let updated = move c
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            reply = composer_event(mut updated, event)
+        }
+        updated
+    }
+
+    fn resize(move c: Self, width: u64, height: u64, mut changed: bool) -> Self {
+        let updated = move c
+        let (x, y, inner_width, inner_height) = composer_geometry(width, height)
+        updated.dialog.place(x, y, inner_width, inner_height)
+        updated.surface = SurfaceView { width, height }
+        changed = true
+        updated
+    }
+
+    fn tick(move c: Self, now_ns: u64, mut changed: bool) -> Self {
+        changed = false
+        move c
+    }
+
+    fn shortcut_context(c: Self) -> str {
+        if c.dialog.title() is .Some(title) { title.to_owned() } else { "Agent composer" }
+    }
+
+    fn surface_actions(c: Self) -> Vec<UiAction> {
+        let normal = c.prompt.mode() == .Normal
+        let sending: ActionPriority = if c.problem.is_some() { .Secondary } else { .Essential }
+        let actions: Vec<UiAction> = [
+            UiAction.new("send", "Enter", "send").with_compact_key("↵").with_priority(sending),
+            UiAction.new("cancel", "Esc", if normal { "cancel" } else { "normal" }).with_priority(.Essential),
+        ]
+        if c.problem.is_none() {
+            if !normal { actions.push(UiAction.new("newline", "Ctrl+J", "new line")) }
+            actions.push(
+                UiAction.new("history", "Ctrl+P/N", "history").with_compact_key("^P/N").with_priority(.Secondary)
+            )
+        }
+        actions.append_move(prompt_reference_actions(c.prompt.mode()))
+        actions
+    }
+
+    fn is_sensitive_input(c: Self) -> bool { true }
+
+    fn cursor_position(c: Self) -> Option<(u64, u64)> {
+        let position = c.wrapped_text().position(c.prompt.cursor()) ?? red.text.text_layout.DisplayPosition { row: 0, column: 0 }
+        let scroll = position.row.saturating_sub(c.body_height().saturating_sub(1))
+        let x = c.dialog.x + 1 + position.column
+        let y = c.dialog.y + 1 + position.row - scroll
+        .Some((
+            std.num.min(x, c.surface.width.saturating_sub(1)),
+            std.num.min(y, c.surface.height.saturating_sub(1)),
+        ))
+    }
+
+    fn cursor_mode(c: Self) -> Option<red.editing.Mode> { .Some(c.prompt.mode()) }
+}
+
+/// Position and inner size: a bit over half of the screen, at its right edge.
+priv fn composer_geometry(width: u64, height: u64) -> (u64, u64, u64, u64) {
+    let outer_width = std.num.min(std.num.clamp(width * 60 / 100, 36, 80), width)
+    let outer_height = std.num.min(std.num.clamp(height * 65 / 100, 8, 18), height)
+    (
+        width - outer_width, (height - outer_height) / 2,
+        outer_width.saturating_sub(2), outer_height.saturating_sub(2),
+    )
+}
+
+/// The rows for text. The last row of the dialog has the actions, unless it's the only one.
+priv fn AgentComposer.body_height(composer: AgentComposer) -> u64 {
+    let height = composer.dialog.height
+    if height > 1 { height - 1 } else { height }
+}
+
+priv fn AgentComposer.wrapped_text(composer: AgentComposer) -> red.text.text_layout.TextLayout {
+    composer.prompt.layout(red.text.text_layout.LayoutOptions.word(composer.dialog.width))
+}
+
+priv fn ComposerProblem.text(problem: ComposerProblem) -> view str from {} {
+    match problem {
+        .Empty => "Prompt is empty",
+        .TooLong => "Prompt exceeds 128 KiB",
+    }
+}
+
+priv fn composer_action_mode(mode: red.editing.Mode) -> ActionMode {
+    match mode {
+        .Normal => .Normal,
+        .Visual | .VisualLine | .VisualBlock => .Visual,
+        .Search => .Read,
+        .Insert | .Command => .Insert,
+    }
+}
+
+/// The question, and tips in the free rows between it and the actions.
+priv fn draw_composer_welcome(
+    dialog: DialogFrame,
+    body_height: u64,
+    mut buffer: RenderBuffer,
+    theme: red.theme.Theme
+) {
+    let (x, y) = (dialog.x + 1, dialog.y + 1)
+    let question = red.text.unicode_utils.truncate_display_width("What should the agent do?", dialog.width)
+    buffer.set_text(x, y, question, theme.ui_style.muted)
+    let rows = empty_tip_rows(dialog.width, body_height.saturating_sub(3))
+    let top = y + body_height.saturating_sub(rows.len() + 1)
+    for i in 0..rows.len() { buffer.set_text(x, top + i, rows[i], theme.ui_style.muted) }
+}
+
+/// The wrapped prompt, scrolled so far that the cursor's row shows.
+priv fn draw_composer_text(
+    composer: AgentComposer,
+    body_height: u64,
+    mut buffer: RenderBuffer,
+    theme: red.theme.Theme
+) {
+    let wrapped = composer.wrapped_text()
+    let cursor_row = if wrapped.position(composer.prompt.cursor()) is .Some(position) { position.row } else { 0 }
+    let scroll = cursor_row.saturating_sub(body_height - 1)
+    let rows = wrapped.rows()
+    for i in scroll..std.num.min(rows.len(), scroll + body_height) {
+        buffer.set_text(composer.dialog.x + 1, composer.dialog.y + 1 + i - scroll, rows[i].text, theme.ui_style.popup)
+    }
+}
+
+/// Bulleted tips, wrapped between words. A tip that doesn't fit ends the list.
+priv fn empty_tip_rows(width: u64, max_rows: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if width < MIN_TIP_WIDTH { return rows }
+    for tip in EMPTY_TIPS {
+        let layout = red.text.text_layout.TextLayout.new(tip, red.text.text_layout.LayoutOptions.word(width - 2))
+        let lines = layout.rows()
+        if rows.len() + lines.len() > max_rows { break }
+        for i in 0..lines.len() {
+            let bullet = if i == 0 { "· " } else { "  " }
+            rows.push("$bullet${lines[i].text.trim_start()}")
+        }
+    }
+    rows
+}
+
+priv fn composer_event(
+    mut composer: AgentComposer,
+    event: tty.Event
+) -> DialogReply needs { red.editing.AreaEditServices } {
+    let used = composer.prompt.text().len()
+    let inserted = composer_inserted_bytes(event)
+    let layout = red.text.text_layout.LayoutOptions.word(composer.dialog.width)
+    match composer.prompt.handle_event_with_layout_options(event, layout) {
+        .Changed => composer.problem = .None,
+        .Submit => {
+            let text = composer.prompt.text()
+            if text.len() > PROMPT_MAX_BYTES {
+                composer.problem = .Some(.TooLong)
+            } else if action_trim(text).is_empty() {
+                composer.problem = .Some(.Empty)
+            } else {
+                return .Action(composer.submit_action(move text))
+            }
+        },
+        .Cancel => return .Action(composer.cancel_action()),
+        .Unhandled if inserted > PROMPT_MAX_BYTES - used => composer.problem = .Some(.TooLong),
+        .Unhandled => return .Unhandled,
+    }
+    .Action(.Single(.App(.Refresh)))
+}
+
+/// How much text an event would add, to tell a refused insertion from a key that means nothing here.
+priv fn composer_inserted_bytes(event: tty.Event) -> u64 {
+    match event {
+        .Paste(text) => normalize_prompt_newlines(text).len(),
+        .Key(key) if !key.modifiers.contains(tty.KeyModifiers.CONTROL)
+            && !key.modifiers.contains(tty.KeyModifiers.ALT) && key.code is .Char(character) =>
+            std.text.from_scalar(character).len(),
+        _ => 0,
+    }
+}
+
+/// A plugin's callback is released with the dialog, so it's told before that closes.
+priv fn AgentComposer.cancel_action(composer: AgentComposer) -> red.config.KeyAction {
+    match composer.target {
+        .Legacy { owner, id } => .Multiple([
+            .App(.CloseDialog), .Plugins(.NotifyPlugin(owner.clone(), "composer:cancelled:$id", .Null)),
+        ]),
+        .Callback(handle) => .Multiple([
+            .Plugins(.NotifyComposer(handle, Box.new(.Cancelled))), .App(.CloseDialog),
+        ]),
+    }
+}
+
+priv fn AgentComposer.submit_action(composer: AgentComposer, move text: str) -> red.config.KeyAction {
+    match composer.target {
+        .Legacy { owner, id } => .Multiple([
+            .App(.CloseDialog), .Plugins(.NotifyPlugin(owner.clone(), "composer:submitted:$id", .Str(move text))),
+        ]),
+        .Callback(handle) => .Multiple([
+            .Plugins(.NotifyComposer(handle, Box.new(.Submitted(move text)))), .App(.CloseDialog),
+        ]),
+    }
+}

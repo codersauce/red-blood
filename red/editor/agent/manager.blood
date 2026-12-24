@@ -1,0 +1,158 @@
+// What the editor remembers about agents. From src/editor/agent_manager.rs.
+//
+// The agent's programs stay outside the editor, like the plugin host. Their provider also has the one record of each
+// running turn (improvement 27), so nothing here says whether a session is busy.
+namespace red.editor
+
+priv struct Agents {
+    /// The workspace of the running agent, or of the restored conversation.
+    priv root: Option<std.path.OsPath> = .None
+    /// The model that the next conversation starts with.
+    priv next_model: Option<red.agent.ModelSelection> = .None
+    priv conversation: Option<red.agent.AgentConversationSnapshot> = .None
+    /// Goes up with each change of `conversation`, so that only a changed one gets saved.
+    priv conversation_revision: u64 = 0
+    /// Closed by the user. An answer that brings one of these back comes too late.
+    priv forgotten: Set<str> = Set.new()
+    /// Prompts for busy sessions, in the order they were sent.
+    priv queued: Vec<QueuedPrompt> = []
+    priv follow: Follow = Follow.default()
+    /// Writes and commands of an agent that wait for the user.
+    priv decisions: EditDecisions = EditDecisions.default()
+    priv pending_start: Option<PendingStart> = .None
+}
+
+/// Waits until the previous turn of its session has fully ended.
+@derive(Eq)
+priv struct QueuedPrompt {
+    priv session: str
+    priv text: str
+    priv context: Option<red.agent.EditorContext>
+}
+
+/// Codex is the default, and a saved conversation leaves it out.
+priv fn conversation_backend(kind: red.agent.BackendKind) -> Option<red.agent.BackendKind> {
+    if kind == .Codex { .None } else { .Some(kind) }
+}
+
+priv fn begin_conversation(
+    mut agents: Agents, provider: red.providers.AgentProvider, thread_id: str, cwd: std.path.OsPath
+) {
+    let _ = agents.forgotten.remove(thread_id)
+    let conversation = red.agent.AgentConversationSnapshot.new(thread_id, cwd.to_text())
+    conversation.tool_contract_version = provider.contract().value
+    conversation.backend = conversation_backend(provider.kind)
+    set_conversation(mut agents, .Some(move conversation))
+}
+
+/// Takes over a saved conversation, unless the user has switched to the other agent since.
+priv fn restore_conversation(
+    mut agents: Agents, kind: red.agent.BackendKind, move conversation: red.agent.AgentConversationSnapshot
+) {
+    if (conversation.backend ?? .Codex) != kind { return }
+    agents.root = .Some(std.path.OsPath.from_str(conversation.cwd))
+    set_conversation(mut agents, .Some(move conversation))
+}
+
+/// Puts what the provider saved together with what red knows about the same conversation.
+priv fn reconcile_conversation(
+    mut agents: Agents, provider: red.providers.AgentProvider, thread_id: str, cwd: std.path.OsPath,
+    history: red.agent.RestoredHistory
+) {
+    let known = agents.conversation.take()
+    let conversation = if move known is .Some(cached) && cached.thread_id == thread_id {
+        move cached
+    } else {
+        red.agent.AgentConversationSnapshot.new(thread_id, cwd.to_text())
+    }
+    conversation.tool_contract_version = provider.contract().value
+    conversation.backend = conversation_backend(provider.kind)
+    conversation.reconcile(history)
+    set_conversation(mut agents, .Some(move conversation))
+}
+
+/// Drops it without forgetting its thread, for one that another editor already drives.
+priv fn discard_conversation(mut agents: Agents) {
+    if agents.conversation.is_some() { set_conversation(mut agents, .None) }
+}
+
+priv fn forget_conversation(mut agents: Agents, session: str) {
+    agents.next_model = .None
+    let _ = agents.forgotten.insert(session.clone())
+    if conversation_of(agents, session).is_some() { set_conversation(mut agents, .None) }
+}
+
+/// The conversation, if it's the one of this session.
+priv fn conversation_of(
+    agents: Agents, session: str
+) -> Option<view red.agent.AgentConversationSnapshot> from { agents } {
+    if agents.conversation is .Some(conversation) && conversation.thread_id == session {
+        .Some(conversation)
+    } else {
+        .None
+    }
+}
+
+/// The version of the tools that a conversation started with.
+priv fn conversation_contract(agents: Agents, session: str) -> Option<red.agent.ContractStamp> {
+    let conversation = conversation_of(agents, session)?
+    .Some(red.agent.ContractStamp { value: conversation.tool_contract_version })
+}
+
+/// Changes the conversation of this session. Another one stays as it is.
+priv fn change_conversation(
+    mut agents: Agents, session: str, change: (mut red.agent.AgentConversationSnapshot) -> ()
+) {
+    let .Some(conversation) = agents.conversation.take() else { return }
+    let changed = move conversation
+    if changed.thread_id == session {
+        change(mut changed)
+        agents.conversation_revision += 1
+    }
+    agents.conversation = .Some(move changed)
+}
+
+/// The whole answer replaces what streamed in, in case something was missing.
+priv fn complete_agent_message(mut agents: Agents, session: str, turn: str, text: str) {
+    change_conversation(mut agents, session) { mut conversation =>
+        for i in 0..conversation.items.len() {
+            let at = conversation.items.len() - 1 - i
+            let item: view red.agent.AgentTranscriptItem = conversation.items[at]
+            if item.role == .Agent && item.turn_id is .Some(id) && id == turn {
+                conversation.items[at].text = text.clone()
+                return
+            }
+        }
+        conversation.append_agent_delta(turn, text)
+    }
+}
+
+/// The next prompt for a session whose turn has ended.
+priv fn take_queued_prompt(mut agents: Agents, session: str) -> Option<QueuedPrompt> {
+    let at = agents.queued.find_index { prompt => prompt.session == session }?
+    agents.queued.try_remove(at)
+}
+
+/// The texts that a lost session never got, for the pane to give back.
+priv fn take_queued_texts(mut agents: Agents, session: str) -> Vec<str> {
+    let texts: Vec<str> = []
+    while take_queued_prompt(mut agents, session) is .Some(prompt) { texts.push(prompt.text.clone()) }
+    texts
+}
+
+/// The same for every session, sorted by its ID.
+priv fn take_all_queued_texts(mut agents: Agents) -> Vec<(str, Vec<str>)> {
+    let returned: Vec<(str, Vec<str>)> = []
+    let sessions: Vec<str> = [prompt.session.clone() for prompt in agents.queued]
+    sessions.sort()
+    for session in sessions {
+        let texts = take_queued_texts(mut agents, session)
+        if !texts.is_empty() { returned.push((session.clone(), move texts)) }
+    }
+    returned
+}
+
+priv fn set_conversation(mut agents: Agents, move conversation: Option<red.agent.AgentConversationSnapshot>) {
+    agents.conversation = move conversation
+    agents.conversation_revision += 1
+}

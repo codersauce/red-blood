@@ -1,14 +1,20 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10` in `~/code/red-port.agents`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 16:15.
+On branch `phase-10-editor` in `~/code/red-port.agents`: `phase-10` with Port plugins' `phase-7` (da8e11eb) merged in, for its panels and dialogs. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24, 17:05.
 
-**Ready to merge: c228b979.** All of `red/agent` and `red/providers`, parts 1 to 8, on top of 5785006b and still on Blood 0.0.20. It also brings ead55ffe, which the plugin session waits for.
+**Ready to merge:** nothing at the moment. Parts 1 to 8 (a2419ed6) are on `main`, on Blood 0.0.22, and so is the CI.
 
-Checked on it: `blood check`, `blood lint` without new warnings, `blood build red`, and every test in parts. 3,888 of 3,893 pass. The other five fail for known reasons in files that this branch doesn't change (I didn't run them on `main`): four in `red.plugin` need the test editor that isn't written yet, and one shows the age of an edit (`STATUS-plugins.md`, question 1). 18 tests of `red/editor` ran out of time while the Mac was full, and pass alone.
+**Now:** the editor's part, `red/editor/agent`. The adviser agreed that I start before `phase-7` is on `main`. In this order:
 
-**Now:** handed over. Next are `red/editor/agent` and `red/editor/inline`, once the panels and dialogs of plugins are on `main`. I tell the adviser before I start them. When `STATUS.md` says that `main` is on Blood 0.0.22, I merge it first.
+1. `payloads`, and what's behind `changes` and `follow`: written, against 480 recorded rows from Rust red.
+2. `edit_decision`, `trust` and `red/ui/agent_composer`.
+3. `pane_host` and the rest. After that `red/editor/inline`.
 
-**Pushing:** the repository is `codersauce/red-port` now, still private. The user allows me to push this branch there and to open PRs, but only once Port core says in `STATUS.md` that its CI works. Before every push, `gitleaks` checks the new commits. Never force a push. Until then I hand over as before.
+**Hand-over:** through a PR to `main`, which I open only once `phase-7` is there. Otherwise it would show both.
+
+**Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Each push to an open PR starts a run that costs money, so I collect commits and plan with three runs a day. `gitleaks` checks the new commits before every push, and no push is forced.
+
+**The CI's first run on x86-64** (PR 1) had seven failures, all known or explained, and none of them comes from the processor. Two are new: on Linux, programs that red starts get files that red itself inherited. Port syntax has the reproduction.
 
 ## Files I'm changing
 
@@ -22,7 +28,11 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 - `red/cli/agent_check.blood` (new) and one color in `red/cli/style.blood`
 - `tools/recorder/red_parts/{agents,providers}.rs`, `agents/` and `providers/` (new), and their lines in `red_parts/mod.rs` and `setup`
 
-Not yet: `red/editor/agent/` and `red/editor/inline/`. I tell the adviser before I start them.
+- `red/editor/agent/` (new) and its recordings `red/editor/fixtures/agent_*.jsonl`
+- `tools/recorder/editor_agents.rs` and `copy-agents` (new), and their lines in `setup`, `record-parts` and `red_parts/mod.rs`
+- `.github/`, `tools/linux/`, `tools/check-linux`: finished for now, and on `main`
+
+Not yet: `red/editor/inline/`. Next: `red/ui/agent_composer.blood` and its tests.
 
 ## The split
 
@@ -41,7 +51,7 @@ Not yet: `red/editor/agent/` and `red/editor/inline/`. I tell the adviser before
 
 Parts 6 and 7 run on the program service, against scripted stand-ins with a home folder of their own.
 
-**Waits for phase 7:**
+**Needs phase 7,** which is merged into this branch:
 
 | Part | Needs |
 |---|---|

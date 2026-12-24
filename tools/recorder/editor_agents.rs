@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::super::{agent_changes, agent_follow, agent_payloads};
+use super::super::{agent_changes, agent_disk_revision, agent_file_page, agent_follow, agent_payloads, commit_message_prompt};
 use crate::agent_backend::events::*;
 use crate::agent_backend::ids::{SessionId, TurnId};
 use crate::agent_backend::types::{Activity, ModelInfo, RestoredHistory, ToolActivity, ToolKind, ToolStatus};
@@ -17,6 +17,8 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_conversations.jsonl"), lines(conversations()?))?;
     std::fs::write(folder.join("agent_changes.jsonl"), lines(changes()))?;
     std::fs::write(folder.join("agent_follow.jsonl"), lines(follows()))?;
+    std::fs::write(folder.join("agent_files.jsonl"), lines(files()))?;
+    std::fs::write(folder.join("agent_commits.jsonl"), lines(commits()))?;
     Ok(())
 }
 
@@ -159,6 +161,51 @@ fn changes() -> Vec<Value> {
         rows.push(json!([root, path, created, saved, before, after, change]));
     }
     rows
+}
+
+/// `[[text, times], ...]`, joined. It keeps long texts out of the recordings.
+fn repeated(parts: &Value) -> String {
+    parts.as_array().unwrap().iter().map(|part| part[0].as_str().unwrap().repeat(part[1].as_u64().unwrap() as usize)).collect()
+}
+
+/// `[text as in repeated, its revision on disk, first line, lines, page]`. The page has its text as length and revision.
+fn files() -> Vec<Value> {
+    let texts = [
+        json!([]), json!([["\n", 1]]), json!([["one", 1]]), json!([["one\ntwo\r\n\n日本\n", 1], ["end", 1]]), json!([["fn main() {}\n", 40]]),
+        // At the limit of 256 KiB, one byte above it, and in the middle of a character.
+        json!([["x", 262143], ["\n", 1], ["next\n", 2]]), json!([["x", 262144], ["\n", 1], ["next", 1]]), json!([["x", 262144]]),
+        json!([["x", 262145]]), json!([["x", 1], ["日", 100000]]), json!([["0123456789abcde\n", 20000]]), json!([["a\n", 3], ["é", 140000], ["\nb", 1]]),
+    ];
+    let mut rows = Vec::new();
+    for parts in texts {
+        let text = repeated(&parts);
+        for (start, count) in [(0, 0), (1, 1), (1, 2000), (2, 1), (2, 3), (4, 2000), (5, 1), (41, 1), (16385, 5), (99999, 10)] {
+            let page = agent_file_page(&text, start, count);
+            rows.push(json!([parts, agent_disk_revision(&text), start, count, [page.content.len(), agent_disk_revision(&page.content),
+                page.start_line, page.end_line, page.truncated, page.line_truncated, page.next_line]]));
+        }
+    }
+    rows
+}
+
+/// `[branch, diff, history, prompt or error]`, the first three as in `repeated`. Of the prompt, length and revision.
+fn commits() -> Vec<Value> {
+    let rows = [
+        [json!([["main", 1]]), json!([["+a \"quoted\"\n\t日本\u{1b}\n", 1]]), json!([["fix: b\n", 2]])],
+        [json!([]), json!([[" \n", 3]]), json!([])],
+        [json!([["b", 512]]), json!([["d", 196608]]), json!([["h", 24576]])],
+        [json!([["b", 513]]), json!([["d", 196609]]), json!([["h", 24577]])],
+        [json!([["é", 300]]), json!([["+", 1], ["日本", 40000]]), json!([["ü ", 9000]])],
+    ];
+    rows.into_iter()
+        .map(|[branch, diff, history]| {
+            let prompt = match commit_message_prompt(&repeated(&branch), &repeated(&diff), &repeated(&history)) {
+                Ok(prompt) => json!([prompt.len(), agent_disk_revision(&prompt)]),
+                Err(error) => json!(error.to_string()),
+            };
+            json!([branch, diff, history, prompt])
+        })
+        .collect()
 }
 
 /// `[[step, after it], ...]`. A step is `["edit", file, name, ms, reduced motion]`, `["poll", ms, whether the turns are over]`
