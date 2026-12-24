@@ -13,7 +13,7 @@ Write the bodies in `red/editor/plugins/drawing.blood`: decorations in the text,
 - Decorations have to fit wrapped lines, scrolled lines, tabs, wide characters and empty lines, and several can cover one place. The order decides which wins.
 - A bar takes a row from its window, so text, cursor, clicks and the height for scrolling have to agree. `plugin_bar_height` is the only place that says so.
 - `red/editor/rendering/{content,gutter,window_bar,overlays,frame}.blood` will call these functions. I connect them after the merge. Say in your reply what each call needs, with file and line.
-- If something in `surfaces.rs` already exists in `red/editor` or `red/ui`, use that and delete the declaration here.
+- `red/editor/panes/surfaces.blood` already has `anchored_view`. If `red/editor` or `red/ui` has more of `surfaces.rs`, use that and delete the declaration here. The same goes for a declaration that nothing of this phase needs.
 
 Recordings: `decorations`, `signs`, `overlays`, `window_bars`, and all of `bundled.jsonl` (the plugins `indent_guides` and `barbecue`).
 

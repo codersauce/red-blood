@@ -8,16 +8,16 @@ write: red/editor/plugins/notices.blood
 write: red/editor/plugins/host_tests.blood
 write: red/plugin/runtime/
 write: red/plugin/registry/
-check: test $(cat red/editor/plugins/lifecycle.blood red/editor/plugins/background.blood red/editor/plugins/commands.blood red/editor/plugins/notices.blood | grep -c todo.port) -le 2 && blood check && blood lint red/editor && blood test red/editor/plugins --timeout 120 && blood test red/plugin/runtime --timeout 120
+check: test $(cat red/editor/plugins/lifecycle.blood red/editor/plugins/background.blood red/editor/plugins/commands.blood red/editor/plugins/notices.blood | grep -c todo.port) -le 1 && blood check && blood lint red/editor && blood test red/editor/plugins --timeout 120 && blood test red/plugin/runtime --timeout 120
 
 # Run the plugin host beside the editor
 
 Write the bodies in `red/editor/plugins/{lifecycle,background,commands,notices}.blood`: starting and stopping plugins, delivering what the editor noted, one background round, commands, and warnings about stopped plugins. The Rust is `rust/red/src/editor.rs` from 9418 to 10100 and from 11690 to 11850, `editor/plugin_status.rs` and `editor/notifications.rs` from 293. This task includes improvements **7**, **20** and **23**, and nothing else.
 
 - `red/plugin/runtime/` and `red/plugin/registry/` need a few new functions for `plugin_facts_revision`, `copy_plugin_facts` and `plugin_deadline`: a counter that goes up whenever commands, listeners, activation, status or segments change, which topics someone listens for, and when the next timer or reload is due. Keep them small, and don't make starting or running plugins slower.
-- **`service_plugin_background` replaces the editor's own background round while plugins are attached,** in the order of the Rust. `red/editor/service_background.blood` has that round without plugins. Another session changes that file right now, so don't edit it. Share its steps instead of copying them, and say in your reply which functions have to be split out. Parts that aren't ported (agents, RPC, panels, language tools, updates) get no call at all, only a line in the comment that says where they join.
+- **`service_plugin_background` replaces the editor's own background round while plugins are attached,** in the order of the Rust. `red/editor/service_background.blood` has that round without plugins. `run_picker_loop` and `run_loop.blood` call it. Other sessions change these files right now, so don't edit them. Share the steps of the round instead of copying them, and say in your reply which functions have to be split out. Parts that aren't ported (agents, RPC, panels, language tools, updates) get no call at all, only a line in the comment that says where they join.
 - **`process_plugin_input`, `dispatch_plugin_keys`, `execute_plugin_input` and `publish_plugin_replay_slice`:** `events/process.blood`, `input/key_actions.blood` and `events/batches.blood` run several actions for one key, and don't know the host. Find the smallest way to deliver between two of them. If that needs changes in those files, leave a `todo.port` only in `publish_plugin_replay_slice`, deliver after each input, and describe the change in your reply with file and line.
-- `open_plugin_status` opens a picker. If pickers can't be opened from the editor yet, keep its `todo.port` and say what's missing.
+- `open_plugin_status` opens a picker, with `open_picker` in `red/editor/actions/pickers.blood`.
 - Look closely at failures: a handler that fails stops only its own plugin, a request that fails keeps what was noted before, and `before_exit` and all deactivations run after every kind of failure.
 
 Recordings: `many_calls`, `timers`, `messages`, `wrong_*`. Test with `Runtime` itself: a command that gets delivered, a plugin that stops between two actions, 64 requests per round, an answer for a stopped plugin, and shutdown after a failure.
