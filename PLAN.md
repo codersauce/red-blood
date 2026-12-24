@@ -25,7 +25,7 @@ Sections: Strategy, Decisions, Scope and versions, How we know it's right, How a
 |---|---|
 | What does the first release include? | The core, plus Markdown view, images and AI agents. Helix mode and Revide come later. Mermaid diagrams wait too. |
 | Which platforms? | macOS arm64, Linux x86-64 and Linux arm64. Windows and Intel Macs stay on Rust red. |
-| Where does Linux x86-64 get tested? | In GitHub Actions, from a public repo that's set up before phase 2 ends. I ask you before I create it or push to it. |
+| Where does Linux x86-64 get tested? | In GitHub Actions. The libraries run in a public repo, and I ask you before every push to it. Since 2026-12-24 everything also runs in the private `codersauce/red-port`, on machines of WarpBuild that you pay for. |
 | How does unsaved work survive a crash? | A journal of every edit, on top of snapshots every five seconds |
 | Which red commit do we port? | `main` as of 2026-12-23, ignoring Husk |
 | Does work on Rust red pause? | No |
@@ -47,7 +47,8 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 ### What approving this plan allows
 
 - I run Codex jobs in the jail on your account, repeat its setup when a pin moves, and commit to this repo as described here.
-- I push `main` to your private backup repo, `fcoury/red-port`, after each merge and at the end of each step. Before that, `gitleaks git .` checks the commits for credentials. I never force a push, push job branches or change the repo's settings.
+- I push `main` to your private repo, `codersauce/red-port`, after each merge and at the end of each step. Since 2026-12-24 every session may also push its branches there and open PRs. `tools/push [BRANCH]` first checks the new commits for credentials with `gitleaks`. Nobody forces a push, changes the repo's settings or makes anything public. It used to be `fcoury/red-port`, which redirects. A new repo with that name would end the redirect, so nobody creates one.
+- **One PR per hand-over to `main`,** once its run on Linux x86-64 is useful, and not one per small merge. There were 319 merges in the last seven days, and every run costs you money. The first session reviews and merges when the run is green. GitHub doesn't enforce that for private repos on your plan, so it's our own rule. A draft PR and changes that only touch documents don't start a run.
 - I don't create another repo, push anywhere else or publish anything without asking you first. I don't change your red and vimlet repos.
 - After every phase I show you the results. Three times I also wait for your OK before going on, and show you the best ideas from `IDEAS.md` with a recommendation:
   - **After the pilot (phase 1),** because that's when we know what a job costs in time and tokens, for Codex and for Claude.
