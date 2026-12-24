@@ -10,6 +10,9 @@ priv const MAX_GRAPH_BYTES: u64 = 8 * 1024 * 1024
 /// Dotted names contain only nonempty ASCII alphanumeric or underscore components.
 priv const MAX_MODULE_NAME_BYTES: u64 = 128
 
+// Bound link expansion even for loops. Linux permits forty links per lookup.
+priv const MAX_MODULE_LINKS: u64 = 40
+
 /// The loading turn owns these maps. Workers replay the frozen generation.
 @derive(Default)
 pub struct Inputs {
@@ -38,11 +41,17 @@ pub bundle LocalSources = { std.sys.Fs, ModuleFiles }
 
 pub layer ModuleFiles.Live: ModuleFiles needs { std.sys.Fs, std.os.Libc } {
     fn open_dir(root: std.path.OsPath) -> std.os.Fd fails { Error } {
-        fail todo.port<Error>("src/plugin/lua/source.rs:79 open_dir")
+        let path = if root.is_empty() { std.path.OsPath.from_str(".") } else { root.clone() }
+        let flags = std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC
+        std.os.open_bytes(path.view_of(), flags, 0) catch {
+            std.os.Errno { .. } => fail Error { message: "open module root ${path.to_str_lossy()}" }
+        }
     }
 
     fn open(directory: std.os.Fd, relative: std.path.OsPath) -> std.os.Fd fails { Error } {
-        fail todo.port<Error>("src/plugin/lua/source.rs:89 read")
+        open_module(directory, relative) catch {
+            std.os.Errno { .. } => fail Error { message: "read Lua source ${relative.to_str_lossy()}" }
+        }
     }
 }
 
@@ -51,7 +60,12 @@ pub fn Inputs.frozen(move files: std.BTreeMap<str, str>) -> Inputs {
 }
 
 pub fn Inputs.record(mut inputs: Inputs, path: str, source: str) fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/source.rs:34 record")
+    let bytes = source.len()
+    inputs.sources.for_each { _, text => bytes += text.len() }
+    if inputs.sources.len() >= MAX_GRAPH_FILES || bytes > MAX_GRAPH_BYTES {
+        fail Error { message: "plugin source graph exceeds limit" }
+    }
+    inputs.sources.insert(path.clone(), source.clone())
 }
 
 pub fn Inputs.take_stamps(mut inputs: Inputs) -> PluginInputs { std.mem.take(mut inputs.stamps) }
@@ -67,12 +81,27 @@ pub fn is_entry(path: std.path.OsPath) -> bool {
 /// A package owns its root. A loose name.lua owns the adjacent name/ directory.
 /// For init.lua use its parent. Search ancestors for PLUGIN_MANIFEST_FILE first.
 pub fn module_root(path: std.path.OsPath) -> std.path.OsPath needs { red.assets.plugin_manifest.Files } {
-    todo.port("src/plugin/lua/source.rs:53 module_root")
+    if module_package(path) is .Some(root) { return move root }
+    if path.file_name() is .Some(name) && name.eq(b"init.lua") {
+        if path.parent() is .Some(parent) { return std.path.OsPath.from_bytes(parent) }
+        return std.path.OsPath.from_str(".")
+    }
+    path.with_extension_str("") ?? path.clone()
 }
 
 /// Loose entries are read relative to their parent.
 pub fn read_entry(path: std.path.OsPath) -> str needs { LocalSources } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/source.rs:67 read_entry")
+    let root = module_package(path) ?? {
+        let .Some(parent) = path.parent() else { fail Error { message: "Lua entry has no parent" } }
+        std.path.OsPath.from_bytes(parent)
+    }
+    let directory = ModuleFiles.open_dir(root)?
+    defer std.sys.Fs.close_quiet(move directory)
+    // The root is a byte prefix taken directly from an ancestor of this path.
+    let bytes = path.view_of()
+    let start = root.len()
+    while start < bytes.len() && bytes[start] == '/' { start += 1 }
+    read_module(directory, std.path.OsPath.from_bytes(bytes[start..]))?
 }
 
 /// Before State.install_require, reject symlink module directories and watch
@@ -81,7 +110,16 @@ pub fn Root.for_entry(
     path: std.path.OsPath,
     mut inputs: Inputs
 ) -> Root needs { LocalSources } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/source.rs:108 for_entry")
+    if (try path.to_str()) is .Ok(spec) && red.assets.is_bundled_plugin_specifier(spec) {
+        let end = spec.len()
+        while spec[..end].ends_with(".lua") { end -= ".lua".len() }
+        let base: view str = spec[..end]
+        return .Embedded(base.to_owned())
+    }
+    let root = module_root(path)
+    errdefer inputs.stamps.observe(root)
+    let directory = module_directory(root)?
+    .Files { directory: move directory, path: move root }
 }
 
 /// Return (text, @chunk_name) for resume_module, or a resume_module_error.
@@ -93,7 +131,18 @@ pub fn Root.source(
     mut inputs: Inputs,
     mut bundled: red.assets.Bundled
 ) -> (str, str) needs { SourceFiles } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/source.rs:125 source")
+    let (source, path) = if inputs.frozen {
+        let .Some(saved) = inputs.modules.get_cloned(name) else {
+            fail Error { message: "module absent from loaded generation" }
+        }
+        (move saved, "$name.lua")
+    } else {
+        let loaded = live_source(root, name, mut inputs.stamps, mut bundled)?
+        inputs.modules.insert(name.clone(), loaded.0.clone())
+        move loaded
+    }
+    inputs.record(path, source)?
+    (move source, "@$path")
 }
 
 pub fn Root.close(move root: Root) needs { std.sys.Fs } {
@@ -101,4 +150,179 @@ pub fn Root.close(move root: Root) needs { std.sys.Fs } {
         .Files { directory, .. } => if move directory is .Some(fd) { std.sys.Fs.close_quiet(move fd) },
         .Embedded(_) => (),
     }
+}
+
+priv fn module_package(
+    path: std.path.OsPath
+) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let directory = path.clone()
+    while directory.parent() is .Some(parent) {
+        directory = std.path.OsPath.from_bytes(parent)
+        if package_file(directory.join_str(red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE)) {
+            return .Some(move directory)
+        }
+    }
+    .None
+}
+
+priv fn module_directory(
+    root: std.path.OsPath
+) -> Option<std.os.Fd> needs { LocalSources } fails { Error } {
+    let .Ok(target) = try std.sys.Fs.stat_follow_os(root) else { return .None }
+    if target.kind != .Dir { return .None }
+    let refusal = "Lua module directory cannot be a symbolic link"
+    let .Ok(entry) = try std.sys.Fs.stat_os(root) else { fail Error { message: refusal } }
+    if entry.kind == .Symlink { fail Error { message: refusal } }
+
+    // Loose entry parents may be links. For require, also verify the identity
+    // after the ambient open so a root swapped to a link cannot redirect it.
+    let directory = ModuleFiles.open_dir(root)?
+    errdefer std.sys.Fs.close_quiet(move directory)
+    let pinned = std.sys.Fs.stat_fd(directory) catch { error => fail source_io(error) }
+    if entry.file_id().is_none() || pinned.file_id() != entry.file_id() {
+        fail Error { message: refusal }
+    }
+    .Some(move directory)
+}
+
+priv fn live_source(
+    root: Root,
+    name: str,
+    mut stamps: PluginInputs,
+    mut bundled: red.assets.Bundled
+) -> (str, str) needs { SourceFiles } fails { Error } {
+    if !valid_module_name(name) {
+        fail Error { message: "invalid package-local module name ${red.text.debug_string(name)}" }
+    }
+    let file = "${name.replace(".", "/")}.lua"
+    match root {
+        .Embedded(base) => {
+            let path = "$base/$file"
+            let .Some(text) = red.assets.bundled_plugin_contents(mut bundled, path) else {
+                fail Error { message: "missing embedded module $path" }
+            }
+            (text.to_owned(), move path)
+        },
+        .Files { directory, path } => {
+            let full = path.join_str(file)
+            stamps.observe(full)
+            let .Some(dir) = directory else {
+                fail Error { message: "module ${red.text.debug_string(name)} not found under ${path.to_str_lossy()}" }
+            }
+            (read_module(dir, std.path.OsPath.from_str(file))?, full.to_str_lossy())
+        },
+    }
+}
+
+priv fn valid_module_name(name: str) -> bool {
+    if name.len() > MAX_MODULE_NAME_BYTES { return false }
+    let empty = true
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if byte == '.' {
+            if empty { return false }
+            empty = true
+        } else {
+            if !std.text.is_ascii_alnum(byte) && byte != '_' { return false }
+            empty = false
+        }
+    }
+    !empty
+}
+
+priv fn read_module(
+    directory: std.os.Fd,
+    relative: std.path.OsPath
+) -> str needs { LocalSources } fails { Error } {
+    let file = ModuleFiles.open(directory, relative)?
+    defer std.sys.Fs.close_quiet(move file)
+    let meta = std.sys.Fs.stat_fd(file) catch { error => fail source_io(error) }
+    if meta.kind != .File || meta.len > MAX_SOURCE {
+        fail Error { message: "expected a Lua source file up to 4 MiB" }
+    }
+    let contents = red.system.file_io.read_bounded_text(file, meta.len, MAX_SOURCE) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: red.assets.read_error_message(kind) },
+        std.Malformed { .. } => fail Error { message: "stream did not contain valid UTF-8" },
+    }
+    contents ?? fail Error { message: "Lua source exceeds 4 MiB" }
+}
+
+priv fn source_io(error: std.sys.IoError) -> Error {
+    Error { message: red.assets.read_error_message(error.kind) }
+}
+
+// Only open single leaves with O_NOFOLLOW. A link adds work to the front
+// of the path. Its .. returns to a saved descriptor, never the OS parent.
+priv fn open_module(
+    root: std.os.Fd,
+    relative: std.path.OsPath
+) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let pending: Vec<std.path.OsPath> = []
+    push_module_path(mut pending, relative.view_of())?
+    let directories = Vec.new_linear<std.os.Fd>()
+    defer {
+        for dir in move directories { std.os.close_quiet(move dir) }
+    }
+    let links: u64 = 0
+    while (try pending.pop()).ok() is .Some(name) {
+        if name.eq_bytes(b".") { continue }
+        if name.eq_bytes(b"..") {
+            let .Ok(dir) = try directories.pop_linear() else { fail std.os.Errno { code: std.os.EACCES } }
+            std.os.close_quiet(move dir)
+            continue
+        }
+
+        let depth = directories.len_linear()
+        let parent: view std.os.Fd = if depth == 0 { root } else { directories.view_linear()[depth - 1] }
+        let how: red.system.file_io.Open = if pending.is_empty() { .Read } else { .Directory }
+        match move (try red.system.file_io.open_at(.Some(parent), name.view_of(), how)) {
+            .Ok(file) => {
+                if pending.is_empty() { return move file }
+                directories.push_linear(move file)
+            },
+            .Err(error) => {
+                if links >= MAX_MODULE_LINKS { fail error }
+                expand_module_link(parent, name, mut pending)?
+                links += 1
+            },
+        }
+    }
+    // A link ending in . or .. names a directory. Let the usual regular
+    // file check report this just as it would for a directory opened by name.
+    if (try directories.pop_linear()) is .Ok(dir) { return move dir }
+    let base = std.os.DirFd.from_raw(root.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move base) }
+    base.open_at_bytes(b".", std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0)?
+}
+
+priv fn push_module_path(
+    mut pending: Vec<std.path.OsPath>,
+    bytes: [u8]
+) fails { std.os.Errno } {
+    if bytes.is_empty() || bytes[0] == '/' { fail std.os.Errno { code: std.os.EACCES } }
+    // A trailing separator requires the preceding component to be a directory.
+    if bytes[bytes.len() - 1] == '/' { pending.push(std.path.OsPath.from_str(".")) }
+    let end = bytes.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && bytes[start - 1] != '/' { start -= 1 }
+        if start < end { pending.push(std.path.OsPath.from_bytes(bytes[start..end])) }
+        end = start.saturating_sub(1)
+    }
+}
+
+priv fn expand_module_link(
+    parent: std.os.Fd,
+    name: std.path.OsPath,
+    mut pending: Vec<std.path.OsPath>
+) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.validate_single_leaf_bytes_in(false, name.view_of())?
+    let leaf = name.to_str() catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+    let dir = std.os.DirFd.from_raw(parent.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    // One byte beyond the larger Unix path limit detects a truncated target.
+    let buffer: [u8; 4097] = [0; 4097]
+    let size = std.os.readlinkat(dir, leaf, mut buffer)?
+    if size == buffer.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    push_module_path(mut pending, buffer[..size])?
 }
