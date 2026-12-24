@@ -15,7 +15,8 @@ It keeps the texts of open files from the changes it gets, and answers from them
 LOG gets one line per message: the method, or "answer" for the answer to a question. After didChangeWatchedFiles come the
 files, such as "deleted:a.zz". The first line is the process id.
 Habits: "noisy" writes to the errors, "deaf" stops reading after the first file is open, "stubborn" ignores shutdown and
-signals, and "late" does nothing as long as there is a file LOG.wait. It ends by itself after a minute at the latest.
+signals, "late" does nothing as long as there is a file LOG.wait, and "busy" reports progress from the first file on until a
+file changes. It ends by itself after a minute at the latest.
 """
 import json
 import os
@@ -78,6 +79,10 @@ def publish(document, text):
          params={"uri": document["uri"], "version": document["version"], "diagnostics": found})
 
 
+def progress(**value):
+    send(method="$/progress", params={"token": "work", "value": value})
+
+
 def answer(method, params, texts):
     if method == "initialize":
         return {"capabilities": {
@@ -123,12 +128,16 @@ def main():
             if "noisy" in HABITS:
                 sys.stderr.write("error: only for the log\nfatal: the stand-in says hello\n")
                 sys.stderr.flush()
+            if "busy" in HABITS:
+                progress(kind="begin", title="Indexing", percentage=0)
             if "deaf" in HABITS:
                 time.sleep(60)
         elif method == "textDocument/didChange":
             document = params["textDocument"]
             texts[document["uri"]] = change(texts[document["uri"]], params["contentChanges"])
             publish(document, texts[document["uri"]])
+            if "busy" in HABITS:
+                progress(kind="end", message="done")
         elif method == "exit":
             if "stubborn" not in HABITS:
                 break
