@@ -1,0 +1,186 @@
+// Sessions that outlive the terminal: their owner, and the commands that start, show and stop it. From src/main.rs.
+namespace red.program
+
+/// Rust red asks tput, which says this without a terminal. The first client brings its own size.
+priv const OWNER_SIZE: (u16, u16) = (80, 24)
+
+/// The owner has no terminal. Only clients show the editor.
+priv layer NoTerminal: red.editor.Terminal, red.editor.InputSource, red.editor.JobControl needs { std.sys.Clock } {
+    fn size() -> (u16, u16) { OWNER_SIZE }
+    fn enter() -> red.editing.keyboard.KeyboardProtocol { .Legacy }
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) {}
+    fn write(bytes: [u8]) {}
+    fn now() -> red.config.NotificationTime {
+        red.config.NotificationTime { monotonic: std.sys.Clock.now(), wall: std.sys.Clock.wall() }
+    }
+    fn read(timeout_ns: u64) -> Option<tty.Event> { .None }
+    fn suspend() {}
+}
+
+/// Runs the editor of a session until a client stops it. Workers wake it as they wake the terminal's reader.
+priv fn run_owner(args: red.cli.Args, session: str) needs { Host } fails { red.editor.Error } {
+    let guard = ignore_sigpipe()?
+    defer std.sys.SigpipeGuard.restore(move guard)
+    let sleeper = tty.Sleeper.open() catch { error => fail terminal_error(error) }
+    defer tty.Sleeper.close(move sleeper)
+    let waker = sleeper.waker()
+    defer tty.Waker.release(move waker)
+    provide { NoTerminal } {
+        let host = red.editor.SessionHost.new()
+        let result = try run_prepared_editor(args, waker, host, .Some(sleeper))
+        if (try red.editor.SessionHost.close(move host)) is .Err(error) { print_error(error) }
+        (move result)?
+    }
+}
+
+/// Only after the editor is ready. A client that finds the socket then gets an answer at once.
+priv fn bind_owner(
+    args: red.cli.Args
+) -> Option<red.session.ipc.BoundSession> needs { Host } fails { red.editor.Error } {
+    let .Some(session) = args.core_session else { return .None }
+    .Some(red.session.ipc.bind_session(red.config.Config.path("run"), session) catch {
+        error => fail red.editor.Error { message: error.message }
+    })
+}
+
+/// Removes the socket, the token and the PID file.
+priv fn close_bound(move bound: Option<red.session.ipc.BoundSession>) needs { Host } {
+    if move bound is .Some(session) {
+        if (try red.session.ipc.BoundSession.close(move session)) is .Err(error) { print_error(terminal_error(error)) }
+    }
+}
+
+/// Like Editor.run_with_children, but the editor belongs to the session and clients come and go.
+priv fn own_session(
+    move editor: red.editor.Editor,
+    mut services: red.editor.Services,
+    waker: tty.Waker,
+    session: red.session.ipc.BoundSession,
+    sleeper: tty.Sleeper
+) needs {
+    Host, red.editor.ActionServices, red.editor.Workers, red.editor.PreferencesWriter
+} fails { red.editor.Error } {
+    let children = red.editor.ChildHost.open() catch { error => {
+        editor.shutdown(services)
+        fail red.editor.Error { message: "Could not open child service ($error)" }
+    } }
+    let result = scope {
+        let driver = fork { try children.serve(waker) }
+        let shell = fork { red.editor.run_shell_workers(children, waker) }
+        let (ended, ids) = {
+            let lent = services.lend()
+            lent.children = .Some(children)
+            let ended = try own_pickers(move editor, children.service(), mut lent, session, sleeper)
+            (move ended, lent.take_ids())
+        }
+        services.restore_ids(move ids)
+        std.tasks.Task.join_ok(move shell)
+        let _ = std.tasks.Task.join_ok(move driver)
+        move ended
+    }
+    if (try red.editor.ChildHost.close(move children)) is .Err(error) {
+        std.sys.Stdio.eprintln("Could not close child service ($error)")
+    }
+    (move result)?
+}
+
+/// The workers for pickers and the writer of their settings, as in the normal editor's run_picker_loop.
+priv fn own_pickers(
+    move editor: red.editor.Editor,
+    programs: view red.system.children.Service,
+    mut services: red.editor.Services,
+    session: red.session.ipc.BoundSession,
+    sleeper: tty.Sleeper
+) needs {
+    Host, red.editor.ActionServices, red.editor.Workers, red.editor.PreferencesWriter
+} fails { red.editor.Error } {
+    let (driver, wake) = red.editor.open_picker_driver() catch { error => {
+        editor.shutdown(services)
+        fail error
+    } }
+    let reader: view std.sys.Waker = if services.reader_wake is .Some(outer) { outer } else { wake }
+    let host = red.editor.PickerHost.new(red.ui.PickerWorkers.new(wake, reader))
+    std.sys.Waker.release(move wake)
+    let workspace = red.search.WorkspaceSearch.from_env()
+    let slot = Mutex.new<Option<std.sys.Poller>>(.Some(move driver))
+    let workers: view red.ui.PickerWorkers = host.workers
+    let (saver, writer) = red.system.save.Saver.new<red.editor.DialogSetting>()
+    let result = scope {
+        let queue = Mutex.new(move saver)
+        let writing = fork { writer.run() }
+        let picking = fork { red.editor.drive_pickers(workers, slot, workspace) }
+        let (ended, ids) = {
+            let lent = services.lend()
+            lent.pickers = .Some(host)
+            lent.layout_writer = .Some(queue)
+            let ended = try serve_session(move editor, programs, mut lent, session, sleeper)
+            (move ended, lent.take_ids())
+        }
+        services.restore_ids(move ids)
+        // Closes the pickers too, in case the core never started.
+        host.workers.shutdown()
+        let finished = try red.system.save.Saver.finish(Mutex.into_inner(move queue))
+        std.tasks.Task.join_ok(move writing)
+        let _ = std.tasks.Task.join_ok(move picking)
+        if finished.is_err() { print_error(red.editor.Error { message: "settings writer stopped" }) }
+        move ended
+    }
+    red.system.save.Worker.close(move writer)
+    red.editor.PickerHost.close(move host)
+    assert Mutex.into_inner(move slot).is_none()
+    (move result)?
+}
+
+/// The core shuts down before this returns, also after an error. Its workers can only end after that.
+priv fn serve_session(
+    move editor: red.editor.Editor,
+    programs: view red.system.children.Service,
+    mut services: red.editor.Services,
+    session: red.session.ipc.BoundSession,
+    sleeper: tty.Sleeper
+) needs {
+    Host, red.editor.ActionServices, red.editor.PluginSupport, red.editor.Workers, red.editor.PreferencesWriter
+} fails { red.editor.Error } {
+    provide {
+        red.detach.OwnerWait.Live(sleeper), red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live,
+        red.plugin.PluginPrograms.Live(programs)
+    } {
+        let core = red.editor.DetachedEditorCore.new(move editor, mut services)?
+        red.detach.serve_editor_session(session, move core, mut services) catch {
+            error => fail session_failure(move error)
+        }
+    }
+}
+
+/// Starts the owner, waits until it answers, and shows it here.
+priv fn detach(args: red.cli.Args, session: str) needs { Host } fails { red.editor.Error } {
+    let pid = red.detach.start_detached_owner(session, args.root, args.config_overrides, args.files) catch {
+        error => fail session_failure(move error)
+    }
+    red.detach.wait_for_detached_owner(session, pid) catch { error => fail session_failure(move error) }
+    attach(session)?
+}
+
+priv fn attach(session: str) needs { Host } fails { red.editor.Error } {
+    let guard = ignore_sigpipe()?
+    defer std.sys.SigpipeGuard.restore(move guard)
+    let reader = tty.Reader.open() catch { error => fail terminal_error(error) }
+    provide { Terminal.Live(move reader), red.detach.ClipboardOutput.Stdout } {
+        red.detach.attach_session(session) catch { error => fail session_failure(move error) }
+    }
+}
+
+priv fn stop(session: str) needs { Host } fails { red.editor.Error } {
+    let guard = ignore_sigpipe()?
+    defer std.sys.SigpipeGuard.restore(move guard)
+    red.detach.stop_named_session(session) catch { error => fail session_failure(move error) }
+}
+
+/// Writing to a client or owner that is gone has to be an error, not the end of this program.
+priv fn ignore_sigpipe() -> std.sys.SigpipeGuard needs { std.sys.Process } fails { red.editor.Error } {
+    std.sys.ignore_sigpipe_scoped() catch {
+        std.os.Errno { code } => fail terminal_error(std.sys.io_of(code, "ignore SIGPIPE"))
+    }
+}
+
+priv fn session_failure(move error: red.detach.Error) -> red.editor.Error { red.editor.Error { message: move error.message } }

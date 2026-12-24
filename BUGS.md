@@ -15,8 +15,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** `red --detach=work a.txt`, type something, wait two seconds, `kill -9` the process in `~/.config/red/run/work.pid`, start it again, and make two edits a few seconds apart. Nothing in `~/.config/red/sessions` has the first text any more.
 - **Status:** confirmed with the release build in an empty home.
 - **Until it's fixed:** after a crash, run `red --resume` before you start the same session again. A plain `red --detach` always uses the name `default`, so it's affected too.
-- **Fix:** if the folder has unsaved work, start in a new one, and say that `red --resume` brings the old text back.
-- **The port** will do that.
+- **Fix:** if the folder has unsaved work, start in a new one, or always use a new one, as normal editors do.
+- **The port** always uses a new one, so `red --resume` finds the old text.
 
 ### red 0.17.0: an inline edit whose new text has a lone carriage return can crash the editor
 
@@ -175,6 +175,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
+
+### red 0.17.0: quitting the editor inside an attached session ends with an error
+
+- **Where:** `src/headless/mod.rs:205`. After the last frame the owner only closes the connection. `attach_session` in `src/main.rs` then sends its next heartbeat and gets `Broken pipe`.
+- **What happens:** `:qa!` in a session that you attached to ends with `Error: Broken pipe (os error 32)` and status 1, though everything went well.
+- **Shortest test:** `red --detach=work a.txt`, then `:qa!`.
+- **Status:** confirmed with the release build, every time.
+- **The port's** owner says that it stopped, and its client ends normally. With an owner of Rust red it shows the same error.
+
+### red 0.17.0: a file given to `--detach` can be taken for an option or a command
+
+- **Where:** `start_detached_owner` in `src/main.rs:797` passes the files on without `--` before them.
+- **What happens:** with `red --detach=work -- plugin`, the owner gets `plugin` as a command, not as a file. The session never starts, and red says so after five seconds.
+- **Status:** suspected, from reading the code.
+- **The port** puts `--` before the files.
 
 ### red 0.17.0: a FIFO in place of a session's PID file hangs red
 

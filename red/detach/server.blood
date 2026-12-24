@@ -1,4 +1,4 @@
-// The single editor owner and socket readiness loop. From src/headless/mod.rs.
+// The single editor owner and its loop over sockets, workers and deadlines. From src/headless/mod.rs.
 namespace red.detach
 
 /// Rust propagates editor, protocol and host errors as anyhow messages.
@@ -8,24 +8,159 @@ pub struct Error {
 }
 
 pub bundle OwnerLoop = {
-    red.editor.DetachedTurn, red.session.ipc.Transport, std.sys.Unix, std.tasks.Tasks
+    red.editor.DetachedTurn, red.session.ipc.Transport, std.sys.Unix, std.tasks.Tasks, OwnerWait
 }
 
-// Skip missed ticks. Background work continues during handshake and partial writes.
-priv const BACKGROUND_INTERVAL: u64 = 10_000_000
+/// How the owner sleeps. A worker's wake ends the wait too, as do both descriptors.
+pub service OwnerWait {
+    fn wait(client: Option<i32>, listener: Option<i32>, timeout_ns: Option<u64>) fails { Error }
+}
+
+pub layer OwnerWait.Live(sleeper: view tty.Sleeper): OwnerWait needs { tty.SourceServices } {
+    fn wait(client: Option<i32>, listener: Option<i32>, timeout_ns: Option<u64>) fails { Error } {
+        sleeper.wait(client, listener, timeout_ns) catch { error => fail Error { message: "$error" } }
+    }
+}
+
+// Only while a client is slow to read, or is being turned away. An idle owner has no timer (improvement 7).
+priv const SHORT_WAIT: u64 = 10_000_000
+/// Rust red has no limit. More clients than this are closed at once, without an answer.
+priv const MAX_BUSY_CONNECTIONS: u64 = 8
 
 /// Runs the detachable editor owner until an authenticated client stops it.
 ///
 /// Only one interactive client may be attached at a time. Background editor
 /// work continues while detached, and pending paste state is cleared whenever
-/// an attachment ends.
+/// an attachment ends. The editor also shuts down in order if its own turn fails.
 pub fn serve_editor_session(
     session: red.session.ipc.BoundSession,
     move core: red.editor.DetachedEditorCore,
     mut services: red.editor.Services
 ) needs { OwnerLoop } fails { Error } {
-    defer red.editor.DetachedEditorCore.shutdown(move core, services)
-    fail todo.port<Error>("src/headless/mod.rs:26 serve_editor_session")
+    let result = try {
+        std.sys.Net.set_nonblocking(session.listener(), true) catch { error => fail Error { message: "$error" } }
+        drive_owner(.Some(session.listener()), .None, session.token(), mut core, mut services)?
+    }
+    red.editor.DetachedEditorCore.shutdown(move core, services)
+    let _ = (move result)?
+}
+
+/// Serve one end of a Unix.pair without a listener, until that client leaves. True means stop.
+pub fn serve_editor_connection(
+    move stream: std.os.Fd,
+    expected_token: str,
+    mut core: red.editor.DetachedEditorCore,
+    mut services: red.editor.Services
+) -> bool needs { OwnerLoop } fails { Error } {
+    drive_owner(.None, .Some(move stream), expected_token, mut core, mut services)?
+}
+
+/// Every turn serves all clients and the editor's background work, and only then waits. A client that writes
+/// half a message or reads nothing never holds up the editor. True means that somebody stopped the session.
+priv fn drive_owner(
+    listener: Option<view std.os.Fd>,
+    move initial_peer: Option<std.os.Fd>,
+    expected_token: str,
+    mut core: red.editor.DetachedEditorCore,
+    mut services: red.editor.Services
+) -> bool needs { OwnerLoop } fails { Error } {
+    let peers: Vec<ClientLink> = Vec.new_linear()
+    defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+    if move initial_peer is .Some(stream) {
+        peers.push_linear(ClientLink.new(move stream, false, std.sys.Clock.now()))
+    }
+    loop {
+        services.now = red.config.NotificationTime { monotonic: std.sys.Clock.now(), wall: std.sys.Clock.wall() }
+        let accepting = listener.is_some()
+        if listener is .Some(socket) { accepting = accept_clients(socket, mut peers) }
+
+        let progress = false
+        for peer in mut peers {
+            if advance_connection(mut peer, expected_token, mut core, mut services) { progress = true }
+        }
+        let stopped = close_finished(mut core, mut peers)
+        if stopped { return true }
+
+        if core.stopped() {
+            // It quit by itself, for example once a save was done. Its client hears about it first.
+            for peer in mut peers { say_goodbye(mut peer) }
+            if !writing(peers) { return true }
+        } else { let _ = core.tick(mut services) catch { error => fail editor_error(error) } }
+        if listener.is_none() && peers.len_linear() == 0 { return false }
+        if !progress { wait_for_work(if accepting { listener } else { .None }, accepting, peers, core)? }
+    }
+}
+
+/// Take everybody who is waiting. The first one gets the editor, the rest are turned away. False means that
+/// no client can be accepted for now, as when there are too many open files. Rust red ends then, and
+/// loses what isn't saved.
+priv fn accept_clients(
+    listener: std.os.Fd,
+    mut peers: Vec<ClientLink>
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    loop {
+        let stream = std.sys.Unix.accept(listener) catch { error => return error.kind is .WouldBlock }
+        let attached = peers.view_linear().any { peer => !peer.busy }
+        if attached && peers.len_linear() > MAX_BUSY_CONNECTIONS {
+            std.sys.Net.close_quiet(move stream)
+            continue
+        }
+        peers.push_linear(ClientLink.new(move stream, attached, std.sys.Clock.now()))
+    }
+}
+
+/// True if one of them has stopped the session.
+priv fn close_finished(
+    mut core: red.editor.DetachedEditorCore,
+    mut peers: Vec<ClientLink>
+) -> bool needs { std.sys.Net } {
+    let stopped = false
+    let index = peers.len_linear()
+    while index > 0 {
+        index -= 1
+        let phase = peers[index].phase
+        if phase == .Stopped { stopped = true }
+        if phase is .Closed | .Stopped && peers.try_remove(index) is .Some(peer) {
+            close_peer(mut core, move peer)
+        }
+    }
+    stopped
+}
+
+/// The attached client takes its unfinished paste and its clipboard along, however it left.
+priv fn close_peer(mut core: red.editor.DetachedEditorCore, move peer: ClientLink) needs { std.sys.Net } {
+    if !peer.busy {
+        core.clear_pending_paste()
+        core.client_disconnected()
+    }
+    ClientLink.close(move peer)
+}
+
+priv fn writing(peers: [ClientLink]) -> bool {
+    peers.any { peer => peer.phase == .Writing }
+}
+
+/// Sleep until a client writes, a worker wakes the owner, or the next deadline of a client or the editor.
+priv fn wait_for_work(
+    listener: Option<view std.os.Fd>,
+    accepting: bool,
+    peers: [ClientLink],
+    core: red.editor.DetachedEditorCore
+) needs { OwnerWait, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let deadline = core.next_deadline(now)
+    let client: Option<i32> = .None
+    if !accepting { deadline = .Some(now + SHORT_WAIT) }
+    for peer in peers {
+        deadline = .Some(std.num.min(deadline ?? std.u64.MAX, peer.deadline))
+        if peer.busy || peer.phase == .Writing {
+            deadline = .Some(std.num.min(deadline ?? std.u64.MAX, now + SHORT_WAIT))
+        } else {
+            client = .Some(peer.stream.borrow().raw_fd())
+        }
+    }
+    let socket: Option<i32> = if listener is .Some(fd) { .Some(fd.borrow().raw_fd()) } else { .None }
+    OwnerWait.wait(client, socket, deadline.map { move at => at.saturating_sub(now) })?
 }
 
 /// Connects an interactive client to a named detachable session.
@@ -37,34 +172,32 @@ pub fn connect_session(
     name: str,
     last_revision: Option<u64>,
     size: (u16, u16)
-) -> HeadlessClient needs { ClientTransport } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:327 connect_session")
+) -> HeadlessClient needs { ClientTransport, red.session.ipc.Endpoint } fails { Error } {
+    let (stream, token) = open_session(directory, name)?
+    HeadlessClient.connect_session(move stream, token, last_revision, size, true)?
 }
 
 /// Authenticates a control connection and asks a named owner to shut down.
-pub fn stop_session(directory: std.path.OsPath, name: str) needs { ClientTransport } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:341 stop_session")
+pub fn stop_session(directory: std.path.OsPath, name: str) needs { ClientTransport, red.session.ipc.Endpoint } fails { Error } {
+    let (stream, token) = open_session(directory, name)?
+    defer std.sys.Net.close_quiet(move stream)
+    write_request(stream, .StopControl {
+        protocol_version: red.session.ipc.IPC_PROTOCOL_VERSION, reconnect_token: move token
+    })?
+    let reader = red.session.ipc.FrameReader.new()
+    let reply = read_response(
+        mut reader, stream, red.session.ipc.CLIENT_HANDSHAKE_TIMEOUT, "detach IPC stop response timed out"
+    )?
+    match move reply {
+        .Some(.Stopped) => (),
+        .Some(.Error { message }) => fail Error { message: message.clone() },
+        other => fail Error { message: "unexpected stop response: ${debug_response(other)}" },
+    }
 }
 
-// Queue Stopped for valid StopControl even when busy. Stop even if its write fails.
-priv fn reject_busy_connection(
-    mut peer: Connection,
-    message: Option<red.session.ipc.ClientMessage>,
-    expected_token: str
-) fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:290 reject_busy_connection")
-}
-
-// Poll the listener, peers and worker Waker until the earliest tick or peer deadline.
-// Without a listener return when the initial peer leaves. With a listener keep
-// accepting control requests during attachment. Always clear_pending_paste and
-// client_disconnected before freeing the interactive slot, even after an error.
-priv fn drive_owner(
-    listener: Option<view std.os.Fd>,
-    initial_peer: Option<view std.os.Fd>,
-    expected_token: str,
-    mut core: red.editor.DetachedEditorCore,
-    mut services: red.editor.Services
-) -> bool needs { OwnerLoop } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:26 serve_editor_session")
+priv fn open_session(
+    directory: std.path.OsPath,
+    name: str
+) -> (std.os.Fd, str) needs { red.session.ipc.Endpoint } fails { Error } {
+    red.session.ipc.connect_session_socket(directory, name) catch { e => fail client_error(e) }
 }
