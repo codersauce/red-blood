@@ -1,0 +1,128 @@
+// What plugins ask of language servers. From src/editor.rs:10958 to 11235, 13972 to 14027 and 14190.
+// Rust red keeps a map for each kind of question. Here the manager keeps the question with its request (improvement 16).
+namespace red.editor
+
+/// Which plugin waits, and for what.
+priv enum PluginQuestion {
+    /// Only counts while the document is still the same.
+    Symbols { id: red.plugin.RequestId, document: PendingLspEdit }
+    WorkspaceSymbols(red.plugin.RequestId)
+    References(red.plugin.RequestId)
+    Hints(red.plugin.RequestId)
+}
+
+/// The answer, if red already knows that no server gives one.
+priv fn ask_servers_for_plugin(
+    mut editor: Editor,
+    call: red.plugin.HostCall,
+    id: red.plugin.RequestId
+) -> Option<std.json.Value> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let result = try { match call {
+        .DocumentSymbols(index) => ask_plugin_symbols(mut editor, index ?? active_index(editor.documents), id)?,
+        .WorkspaceSymbols(query) => ask_about_current(mut editor, .WorkspaceSymbol(query.clone()), .WorkspaceSymbols(id))?,
+        .References(include_declaration) => {
+            let position = cursor_lsp_position(editor)
+            ask_about_current(mut editor, .References { position, include_declaration }, .References(id))?
+        },
+        .InlayHints(asked) => {
+            let range = asked ?? whole_text(current_buffer(editor.documents))
+            ask_about_current(mut editor, .InlayHint(range), .Hints(id))?
+        },
+        _ => { assert false },
+    } }
+    if result is .Err(error) { .Some(plugin_server_error(error.message)) } else { .None }
+}
+
+priv fn ask_plugin_symbols(
+    mut editor: Editor,
+    index: u64,
+    id: red.plugin.RequestId
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    if index >= buffer_count(editor.documents) { fail Error { message: "requested buffer does not exist" } }
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let .Some(uri) = learn_uri(mut editor.servers, buffer)? else {
+        fail Error { message: "requested buffer is not file-backed" }
+    }
+    let document = PendingLspEdit { buffer_id: buffer.id(), revision: buffer.revision(), uri }
+    if !send_document_request(mut editor, index, .DocumentSymbols, .Plugin(.Symbols { id, document }))? {
+        fail Error { message: red.lsp.RequestFailure.NoServer.message() }
+    }
+}
+
+priv fn ask_about_current(
+    mut editor: Editor,
+    request: red.lsp.DocumentRequest,
+    move question: PluginQuestion
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    if current_buffer(editor.documents).file.is_none() { fail Error { message: "current buffer is not file-backed" } }
+    let index = active_index(editor.documents)
+    if !send_document_request(mut editor, index, request, .Plugin(move question))? {
+        fail Error { message: red.lsp.RequestFailure.NoServer.message() }
+    }
+}
+
+priv fn whole_text(buffer: red.text.buffer.Buffer) -> red.lsp.Range {
+    let contents = buffer.contents()
+    let start: u64 = if (try contents.rfind("\n")) is .Ok(at) { at + 1 } else { 0 }
+    let end = contents.len()
+    while end > start && contents.byte(end - 1) == '\r' { end -= 1 }
+    let character: u64 = 0
+    // In UTF-16: one for each character's first byte, and two if the character has four bytes.
+    for at in start..end {
+        let byte = contents.byte(at)
+        character += if byte >= 0xF0 { 2 } else if byte < 0x80 || byte >= 0xC0 { 1 } else { 0 }
+    }
+    red.lsp.Range {
+        start: red.lsp.Position { line: 0, character: 0 },
+        end: red.lsp.Position { line: std.bytes.count_byte(contents, '\n'), character }
+    }
+}
+
+/// An answer is an action, as in Rust red, so it also takes the last message away.
+priv fn answer_plugin_question(
+    mut editor: Editor,
+    question: PluginQuestion,
+    source: red.lsp.LspRequestSource,
+    request: Option<view red.lsp.Request>,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    reason: Option<view red.lsp.LspError>
+) -> Option<red.config.Action> needs { std.sys.Env, std.sys.Fs } {
+    let answered = try {
+        let .Answer(value) = outcome else { fail Error { message: failure_message(outcome, reason) } }
+        plugin_server_answer(mut editor, question, request, value)?
+    }
+    let payload = match move answered {
+        .Ok(fields) => plugin_object(move fields),
+        .Err(error) => plugin_server_error(error.message),
+    }
+    let id = question.id()
+    // Rust red knows this within the request, so nothing was ever sent.
+    if outcome is .Error(.NoServer) || source.key.is_empty() {
+        queue_plugin_callback(mut editor.plugins, .Resolve(id, move payload))
+        return .None
+    }
+    if question is .Hints(_) {
+        // Only a refusal comes with an empty list, and an answer that makes no sense doesn't.
+        if !(outcome is .Answer(_)) { payload = with_plugin_field(payload, "hints", plugin_list([])) }
+        payload = with_plugin_field(payload, "request_id", std.json.Value.from_i64(id.get()))
+    }
+    .Some(.Plugins(.ResolvePluginRequest(id.get(), move payload)))
+}
+
+priv fn PluginQuestion.id(question: PluginQuestion) -> red.plugin.RequestId {
+    match question {
+        .Symbols { id, .. } | .WorkspaceSymbols(id) | .References(id) | .Hints(id) => id,
+    }
+}
+
+priv fn plugin_server_error(message: str) -> std.json.Value {
+    plugin_object([("ok", .Bool(false)), ("error", .Str(message.clone()))])
+}
+
+priv fn with_plugin_field(object: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let assert .Object { keys, values } = object
+    let result = std.json.object()
+    for at in 0..keys.len() { result.push(keys[at], values[at]) }
+    result.push(name, value)
+    result.finish()
+}
