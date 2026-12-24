@@ -1,30 +1,6 @@
-// One poll worker replaces the supervisors in src/plugin/process.rs,
-// src/plugin/rpc.rs, src/lsp/client.rs and src/editor/shell_command.rs.
-// The scoped worker borrows the service. Only it owns live pipes and PIDs.
+// Caller handles and mailboxes for src/plugin/process.rs and src/plugin/rpc.rs.
+// Improvement 3 separates queue ownership from the poll worker in driver.blood.
 namespace red.system.children
-
-/// Fallback timer only for unwatched leaders or cleanup retries.
-priv const PROBE_NS: u64 = 10_000_000
-
-/// Raw POSIX words need a different ABI from ProcSys.spawn_attrs(Vec<str>).
-pub shareable extern service Native {
-    fn spawn(
-        mut pid: std.sys.SpawnPid,
-        path: std.ffi.CStr,
-        actions: std.sys.SpawnActions,
-        attrs: std.sys.SpawnAttrs,
-        @ptr argv: [u64],
-        @ptr envp: [u64]
-    ) -> i32 = "posix_spawn"
-
-    fn directory(
-        mut actions: std.sys.SpawnActions,
-        path: std.ffi.CStr
-    ) -> i32 = "posix_spawn_file_actions_addchdir_np"
-
-    @target(os: "linux")
-    fn pidfd(number: i64, ...pid: i64, flags: i64) -> i64 = "syscall"
-}
 
 pub bundle Setup = { std.sys.Poll, std.sys.Env, std.sys.Process }
 pub bundle Host = {
@@ -53,10 +29,9 @@ pub enum Error {
 pub enum Cleanup {
     Reaped
     NeverStarted
-    Kept
     /// ECHILD: ownership lost. Report the wait error and never signal again.
     Lost
-    /// The service still owns the wait obligation. Includes a failed kill.
+    /// Cleanup exceeded its budget. Retry while serving and report outstanding IDs at shutdown.
     Pending { error: Option<i32> }
 }
 
@@ -83,7 +58,6 @@ pub enum Event {
     /// Ordered after the stream's messages. Probe leader exit in the same
     /// turn so LSP can distinguish a live peer closing stdout from exit.
     Closed { stream: Stream, error: Option<ReadError>, leader: Option<std.sys.Exit> }
-    Exited(std.sys.Exit)
     /// Exactly once, after all messages and control events, even on launch failure.
     Finished(Completion)
 }
@@ -102,26 +76,35 @@ priv struct Mailbox {
     priv id: Id
     priv wake: Option<std.sys.Waker>
     priv launch: Option<Spec>
+    priv launch_ready: bool = false
     priv deadline: Option<u64>
     priv input: Input
-    priv writes: Vec<Vec<u8>>
+    /// Reserve an empty slot per ticket before copying outside the lock.
+    priv writes: Vec<Option<Vec<u8>>>
     priv submitted: u64
     priv written: u64
     priv input_bytes: u64
     priv sealed: bool
+    priv event_limit: u64
+    priv byte_limit: u64
     priv events: Vec<Event>
     priv stdout_remainder: Option<Buffered>
     priv stderr_remainder: Option<Buffered>
     priv output_bytes: u64
     priv default_stop: Stop
     priv stop: Option<Stop>
+    priv cause: Option<Error> = .None
     priv abandoned: bool
+    priv notify_pending: bool = false
+    priv finished: bool = false
+    priv retired: bool = false
 }
 
 priv struct State {
     priv poller: Option<std.sys.Poller>
     priv slots: Vec<Mailbox>
     priv counts: Counts
+    priv dispatch: Option<Id> = .None
     priv quitting: bool
 }
 
@@ -131,65 +114,6 @@ pub struct Service {
     priv state: Mutex<State>
     priv wake: std.sys.Waker
     priv environment: Vec<std.sys.EnvEntryBytes>
-}
-
-/// Wrap each end immediately, even during setup. No duplicated raw owner.
-priv linear struct Descriptor { priv raw: i32 }
-
-/// Transfer this token to the driver even if cancellation races spawn.
-priv linear struct Leader { priv pid: i32 }
-
-priv struct Pipes {
-    priv leader: Leader
-    priv input: Option<Descriptor>
-    priv output: Option<Descriptor>
-    priv errors: Option<Descriptor>
-}
-
-priv struct Reader {
-    priv pipe: Option<Descriptor>
-    priv buffered: Buffered
-}
-
-/// Move into the mailbox at a forced cutoff without keeping the pipe open.
-priv struct Buffered {
-    priv decoder: Decoder
-    priv suffix: Vec<u8>
-    priv offset: u64
-}
-
-@derive(Copy)
-priv enum Phase {
-    Launching
-    Running
-    Grace { until: u64 }
-    Killing { until: u64 }
-    Pending
-    Draining
-}
-
-priv struct Child {
-    priv id: Id
-    priv spec: Spec
-    priv launch: Option<Shared<Mutex<Option<Result<Pipes, Error>>>>>
-    priv phase: Phase
-    priv leader: Option<Leader>
-    priv watch: Option<Descriptor>
-    priv probe_at: Option<u64>
-    priv input: Option<Descriptor>
-    priv writing: Vec<u8>
-    priv sent: u64
-    priv write_deadline: Option<u64>
-    priv stdout: Reader
-    priv stderr: Reader
-    priv report: Completion
-}
-
-priv struct Driver {
-    priv poller: std.sys.Poller
-    priv ready: Vec<std.sys.PollEvent>
-    priv children: Vec<Child>
-    priv quit_deadline: Option<u64>
 }
 
 /// Open one poller and its coalescing waker. Bound the raw environment
@@ -232,10 +156,11 @@ pub fn Service.close_input(service: Service, id: Id) {
     todo.port("src/language_tools/store.rs:313 drop(input)")
 }
 
-/// Fetch without waiting. Leader exit can overtake unread output.
+/// Fetch without waiting. Decode saved remainders outside the lock before Closed
+/// and fold any framing errors into Finished. Each ID has one consumer.
 /// None means empty, Gone means stale or consumed.
 /// Return credit and wake the poller, including on the full-to-readable
-/// transition. Finished releases the mailbox but never a pending reap.
+/// transition. Finished ends delivery but a pending launch or reap still occupies its slot.
 pub fn Service.next(service: Service, id: Id) -> Option<Event> fails { Error } {
     fail todo.port<Error>("src/plugin/process.rs:315 poll_events")
 }
@@ -243,14 +168,14 @@ pub fn Service.next(service: Service, id: Id) -> Option<Event> fails { Error } {
 /// Out-of-band, idempotent. None selects Spec.stop, Kill can escalate.
 /// Seal new writes. Kill and Interrupt cancel pending writes and report
 /// Cancelled. Finish preserves input order and allows a normal completion.
-/// An explicit stop committed before keep detaches overrides keep.
+/// An explicit stop committed before retirement overrides keep.
 /// Repeated requests cannot extend a deadline. Stale IDs do nothing.
 pub fn Service.stop(service: Service, id: Id, how: Option<Stop>) {
     todo.port("src/editor/shell_command.rs:334 cancel_child")
 }
 
-/// Consumer disappeared. Relinquish queued output and stop an owned group
-/// even if launch is in flight. Keep jobs are detached unless already stopped.
+/// Discard queued output and kill a running or launching job regardless of keep.
+/// Probe before stopping a draining job. A natural exit needs only close and reap.
 pub fn Service.release(service: Service, id: Id) {
     todo.port("src/plugin/process.rs:327 shutdown_plugin")
 }
@@ -264,20 +189,6 @@ pub fn Service.counts(service: Service) -> Counts {
 /// Keep queued messages for next until close. Cutoff is explicit.
 pub fn Service.shutdown(service: Service) {
     todo.port("src/plugin/process.rs:341 shutdown")
-}
-
-/// Run once in a scoped fork. Publish before waking, outside the lock.
-/// notify only signals the editor's wake handle. Never decode JSON or run
-/// a sink here. Cancellation or poll failure initiates the same shutdown.
-/// Return remaining cleanup debts to the owner even if nobody reads events.
-///
-/// Take the poller out of State once, hold ignore_sigpipe_scoped locally
-/// until all writes cease, and call turn until shutdown completes. The
-/// guard cannot cross a fork. Restore the poller for close even on failure.
-/// Failed setup must finish every admitted ID. After admission, a driver
-/// failure goes in Finished so it cannot hide pending cleanup.
-pub fn Service.serve(service: Service, notify: () -> ()) -> Vec<Id> needs { Host } fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:540 spawn_process_supervisor")
 }
 
 /// After joining serve, release shared wakes, close the poller.
@@ -297,71 +208,14 @@ pub fn Service.close(move service: Service) needs { std.sys.Poll } fails { Error
     }
 }
 
-/// A detached or pending leader must already have a new owner.
+/// Commit a stop and its first cause together before waking the driver.
+/// run supplies Rejected, TimedOut or Cancelled and keeps a local sink error
+/// even if retirement won the race.
+priv fn request_stop(service: Service, id: Id, how: Option<Stop>, cause: Option<Error>) {
+    todo.port("src/editor/shell_command.rs:334 cancel and src/download.rs:7 reject body")
+}
+
+/// serve has disposed of every local handle and reported any outstanding waits.
 priv fn check_joined(service: Service) {
     assert service.counts().programs == 0
-}
-
-/// Launch outside the poll worker, without holding a mailbox lock. Native
-/// spawn can stall in exec. Use bounded launch slots outside the task pool,
-/// return ownership even for a late success and wake the driver. A standalone
-/// run has the same requirement. Budget six setup ends plus a temporary
-/// duplicate, then three parent ends and one exit watch at steady state.
-/// Fail cleanly on EMFILE. Never inherit the editor's standard streams.
-///
-/// Use pipe2(O_CLOEXEC) on Linux. On Darwin hold
-/// WatchedSpawn across pipe and both FD_CLOEXEC operations, closing on
-/// failure before unlocking. This is std.sys/clipboard's own spawn lock.
-/// Move ends above 2 with F_DUPFD_CLOEXEC before dup2. Set only parent ends
-/// nonblocking. Close child ends after spawn and destroy initialized actions
-/// and attributes on every path. After spawn, setup failure still owns a PID.
-///
-/// Snapshot WatchedSpawn's defaults, release it, use CLOEXEC_DEFAULT on
-/// Darwin so concurrent pipe creation is safe during exec. Reset watched
-/// dispositions and SIGPIPE, clear the mask and set pgroup=0. Use SETSID
-/// alone for keep jobs. Search the effective PATH in the child
-/// cwd (empty entries mean '.', absent uses system default, '/' skips search).
-/// Try candidates with posix_spawn and chdir actions, preserving EACCES.
-/// Keep CStr backing and null-terminated pointer arrays live. Check every
-/// POSIX spawn/action return directly: spawn_attrs can return Ok(ENOENT).
-priv fn launch(spec: Spec, environment: [std.sys.EnvEntryBytes]) -> Pipes needs { Host } fails { Error } {
-    fail todo.port<Error>("src/lsp/client.rs:221 spawn_lsp_process")
-}
-
-/// Wake on every admission, seal, stop, release and launch result.
-/// Rotate ready children, one quantum per stream. Deregister empty stdin,
-/// paused reads (including HUP), and terminal watches. On EPIPE or other
-/// permanent write failure close immediately and publish InputFailed.
-/// Timeout poisons stdin, reports TimedOut and requests Kill. EPIPE alone
-/// must preserve the peer's status and diagnostics. Retry EINTR/EAGAIN later.
-/// Reserve room for a whole message before decoding. A Tail can evict
-/// until EOF without event credit. Preserve unconsumed suffixes.
-/// Bound controls separately. Coalesce Written and reserve one of each
-/// other kind per stream or child. Never wait for space. Recheck credits and timers before sleep.
-/// Only Poll.wait may sleep, until the earliest Clock deadline or wake.
-/// Ignore stale poll tokens by generation, even within the same batch.
-///
-/// Register NOTE_EXIT or pidfd, then probe with zeroed waitid(P_PID,
-/// WEXITED|WNOHANG|WNOWAIT). On ESRCH, unavailable/denied pidfd or watch
-/// failure close any failed watch and probe now and every PROBE_NS while
-/// unwatched. Protect new watch FDs with CLOEXEC too. Never waitpid(-1).
-/// On natural exit kill residual owned group members before reaping, even
-/// with both pipes closed. During interrupt grace keep the leader pinned
-/// until the final group SIGKILL. Check send_signal(-pid, ...), treating
-/// ESRCH as already gone. ECHILD forbids further signals. Invalidate
-/// signal authority before waitpid(WNOHANG). Retry EINTR with the token
-/// still held. Kept exits reap without kill. Serialize the keep decision
-/// with stop before giving up signal authority.
-///
-/// Drain through EOF even after exit. Stop deadlines override backpressure:
-/// close descriptors at cutoff, retain the decoder and chunk as a bounded
-/// remainder for next, then report CutOff for streams lacking EOF. Natural
-/// backpressure alone never starts a cutoff. Null streams have no events.
-/// Failed kill or delayed reap after CLEANUP_NS reports Pending, closes
-/// pipes and retries on a timer without blocking other children. On return
-/// transfer outstanding waits (including live kept leaders) and late launches
-/// to a process-lifetime reaper before closing. Charge them to the process-wide
-/// admission limit until reaped. Never signal again after successful final kill.
-priv fn turn(mut driver: Driver, service: Service, notify: () -> ()) needs { Host } fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:549 child.try_wait and src/plugin/rpc.rs:746 write_messages")
 }
