@@ -234,6 +234,12 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs`, saved workspaces | A file with exactly one undo step, saved and closed with the workspace, comes back without its undo history. |
 | `src/editor.rs:12858` | Recording a macro leaves out the Delete key, although red understands `<Delete>` when it plays one. |
 | `src/buffer/history.rs:46` | In a read-only preview, a refused replacement can still end up in the undo history. The editor turns previews away before that, so I found no way to get there. |
+| `src/lsp/client.rs:1813` | Quitting can hang if a language server stopped reading and 512 messages wait for it, because the limit of one second only starts after `shutdown` got into the queue. It belongs to the first of the five problems at the top, a stuck server that freezes the editor. The port's queues never wait. |
+| `src/lsp/client.rs:1235,1378` | red still answers a server's question for its settings after the server refused to start. The port stops such a server. |
+| `src/lsp/client.rs:272` | A toolchain called `beta-.` counts as an official one, so red would offer to install rust-analyzer for it. rustup never prints such a name. The port does the same. |
+| `src/lsp/manager.rs:968` | If your settings start rust-analyzer with `rustup run --install stable rust-analyzer`, red takes `--install` for the name of the toolchain and can't ask Cargo for the project's folders. The port does the same. |
+| `src/lsp/workspace_edit.rs:404` | A language server that renames a file with invalid UTF-8 and edits it in the same step works on a text with replacement characters. A direct edit of such a file is refused. The port does the same. |
+| `src/lsp/workspace_edit.rs:347` | A language server that renames an open file twice in one step, from `a` to `b` to `c`, is refused, because `b` isn't on the disk yet. The port does the same, and a recording shows it. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
@@ -491,3 +497,4 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 
 - **Status:** confirmed, also in 0.0.21. The issue is open.
 - **The port** works around it: `red/syntax/syntax_indent/indentation.blood` copies `request.language` first.
+- **Maybe the same cause:** the compiler also refuses a number that a callback of `Waiting.update` captures. `mark_dispatched` in `red/lsp/client/requests.blood` takes the entry out and puts it back instead.
