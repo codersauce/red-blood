@@ -2,9 +2,9 @@ model: ada
 effort: high
 kind: signatures
 on: signatures-editor-programs
-write: red/detach
-write: red/session
-write: red/editor/detached
+write: red/detach/
+write: red/session/
+write: red/editor/detached/
 check: blood check && blood lint red/detach red/session red/editor
 
 # Declare sessions that outlive the terminal
@@ -31,7 +31,8 @@ No improvement is included. `src/editor/native.rs` is left out.
 
 - **Protocol 5 has to stay the same, byte for byte.** A client of Rust red must be able to attach to the port's owner, and the other way round. The order of fields, what serde leaves out, how a key like `Character('é')`, crossterm's mouse event, a `Result` and a `Style` get written: all of it counts. Read what crossterm and serde really write, and note anything surprising in a comment.
 - **One loop, not two.** `run_loop.blood` runs the editor with a terminal: actions, plugins, child programs, pickers, saving, the journal and quitting. `DetachedEditorCore` does the same steps without one. Say which functions both share, and where the port's loop has to be split for it. A second copy of the loop would drift apart from the first one.
-- **`red plugin test` and `red plugin try`** use `DetachedEditorCore` inside of one process, without a socket (`src/editor/plugin_fixture.rs`). So the core may not need the server.
+- **The plugin runtime stays outside of `Editor`,** because it's linear and owns the Lua states. So the core holds both side by side, as `run_and_finish` in `run_loop.blood` does, and calls `initialize_plugins`, `deliver_plugin_notes`, `before_plugin_exit` and `deactivate_plugins` from `red/editor/plugins/lifecycle.blood`.
+- **`red plugin test` and `red plugin try`** use `DetachedEditorCore` inside of one process, without a socket (`src/editor/plugin_fixture.rs`). So the core may not need the server. The plugin session writes that part itself in `red/editor/plugins/fixture.blood`, with 80 by 24 cells and only `new`, `service_background`, `key` and `render_text_rows`.
 - **No async.** Say which tasks and threads exist in the owner and in the client, what each of them waits for, what wakes it, and how each one ends. The owner serves one client at a time, renews a lease of 15 seconds, and must not hang on a client that stops reading. Blood's `std.sys.Unix`, `Poll` and `Waker` are there. `run_loop.blood` and `red/system/children/` show how the port waits.
 - **Security.** The socket, the token and the pid file are private to the user. Keep the Rust's order of creating them, its checks of owner and mode, the comparison of the token, and the limits for frames, pastes and sizes before anything gets allocated.
 - **Crash safety.** The owner keeps the journal and the session folder like an editor with a terminal does. A client that disappears at any moment must lose nothing. The clean-up of old sessions must see that a detached session is still running.
