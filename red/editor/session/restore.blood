@@ -1,5 +1,6 @@
-// Reconstruction and metadata restoration from src/editor.rs. Saved indices
-// need not be dense. Resolve them once to Blood's process-local BufferIds.
+// Session recovery from src/editor.rs and src/editor/notifications.rs.
+// Map sparse saved indices to live BufferIds. Later phases own the opaque
+// session fields that Rust restores through agents, panels and plugins.
 namespace red.editor
 
 /// Rebuild in saved order from text, saved baseline, revision and undo.
@@ -12,8 +13,24 @@ pub fn buffers_from_session_snapshot(
     ids: red.text.buffer.BufferIds,
     snapshot: red.session.SessionSnapshot
 ) -> Vec<red.text.buffer.Buffer> needs { std.sys.Env, std.sys.Fs } {
-    todo.port<()>("src/editor.rs:27359 buffers_from_session_snapshot")
-    buffers_from_session_snapshot(ids, snapshot)
+    let paths = red.system.utils.FileIdentities.default()
+    let buffers: Vec<red.text.buffer.Buffer> = Vec.with_capacity(snapshot.buffers.len())
+    for saved in snapshot.buffers {
+        let file = restored_session_path(mut paths, saved.path)
+        let duplicate = saved.path.is_some() && file.is_none()
+        let baseline: Option<str> = if duplicate { .None } else { saved.saved_contents.clone() }
+        let buffer = red.text.buffer.Buffer.from_session_snapshot(
+            ids, move file, saved.contents.clone(), move baseline, saved.dirty || duplicate,
+            saved.revision, saved.undo_history.clone()
+        )
+        if saved.directory is .Some(directory) {
+            buffer = restored_session_directory(ids, directory)
+        }
+        buffer.vtop = saved.viewport_top
+        buffer.pos = (saved.cursor_x, saved.cursor_y.saturating_sub(saved.viewport_top))
+        buffers.push(move buffer)
+    }
+    move buffers
 }
 
 /// Restore layout and metadata after reconstructing buffers in snapshot order
@@ -26,9 +43,65 @@ pub fn Editor.restore_session_snapshot(
     mut editor: Editor,
     services: Services,
     snapshot: red.session.SessionSnapshot
-) -> Vec<red.session.RecoveryDivergence> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor.rs:27413 restore_session_snapshot")
-    Editor.restore_session_snapshot(mut editor, services, snapshot)?
+) -> Vec<red.session.RecoveryDivergence> needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, red.filetype.Callback
+} fails { Error } {
+    if snapshot.version != red.session.SESSION_SCHEMA_VERSION {
+        fail Error { message: "session snapshot was not migrated to the current schema" }
+    }
+    if editor.documents.buffers.len() != snapshot.buffers.len() {
+        fail Error { message: "session buffer count does not match the reconstructed editor" }
+    }
+    let divergences = red.session.detect_disk_divergence(snapshot)
+    let indices = restore_session_layout(
+        mut editor.documents, mut editor.screen, services.window_ids, snapshot
+    )
+    restore_session_registers(mut editor.input.file_vim, mut editor.registers, snapshot)
+    restore_window_jumps(editor.documents, mut editor.screen, snapshot, indices)
+    restore_session_marks(mut editor.marks, snapshot, indices)
+
+    if editor.sessions.take() is .Some(sessions) {
+        let sessions = move sessions
+        restore_session_extensions(mut sessions, snapshot)
+        editor.sessions = .Some(move sessions)
+    }
+    // A headless editor can restore a snapshot without a store claim.
+    let first = if editor.sessions is .Some(manager) && manager.first is .Some(pending) {
+        pending.clone()
+    } else {
+        FirstSnapshot.Initial
+    }
+    report_recovery_issues(
+        editor.documents, mut editor.notifications, snapshot, divergences, first, services.now
+    )
+    finish_restored_view(mut editor)
+    move divergences
+}
+
+priv fn restored_session_path(
+    mut paths: red.system.utils.FileIdentities,
+    saved: Option<str>
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = saved else { return .None }
+    let absolute: Option<std.path.OsPath> = try red.system.utils.normalized_file_path(path)
+    let .Some(normalized) = absolute else { return .Some(path.clone()) }
+    // Preserve a duplicate's text without keeping a second live file identity.
+    if !paths.insert(normalized) { return .None }
+    .Some(normalized.to_str_lossy())
+}
+
+priv fn restored_session_directory(
+    ids: red.text.buffer.BufferIds,
+    directory: str
+) -> red.text.buffer.Buffer needs { std.sys.Env, std.sys.Fs } {
+    red.text.buffer.Buffer.from_directory(ids, std.path.OsPath.from_str(directory)) catch {
+        error => {
+            let message = "Cannot read directory: ${error.message}\n"
+            let buffer = red.text.buffer.Buffer.new(ids, move .None, move message)
+            buffer.directory = .Some(.{ path: directory.clone(), entries: [] })
+            buffer
+        }
+    }
 }
 
 /// Clear zoom. Select the mapped current index or zero. Rebuild the tree
@@ -40,7 +113,20 @@ priv fn restore_session_layout(
     ids: red.editing.window.WindowIds,
     snapshot: red.session.SessionSnapshot
 ) -> Map<u64, red.text.buffer.BufferId> {
-    todo.port("src/editor.rs:27666 restore_session_layout")
+    clear_pane_zoom(mut screen)
+    let indices: Map<u64, red.text.buffer.BufferId> = Map.new()
+    let current: u64 = 0
+    for i in 0..snapshot.buffers.len() {
+        let index = snapshot.buffers[i].index
+        indices.insert(index, documents.buffers[i].id())
+        if index == snapshot.current_buffer_index { current = i }
+    }
+    set_active_index(mut documents, current)
+    let size = (screen.size.0.to_u64(), screen.size.1.to_u64())
+    screen.window_manager = red.editing.window.WindowManager.from_snapshot(
+        ids, snapshot.window_layout, size, indices
+    ) ?? red.editing.window.WindowManager.new(ids, current_buffer(documents).id(), size)
+    move indices
 }
 
 /// Reset FileVim and replace the Content mirror directly. Import valid
@@ -50,13 +136,79 @@ priv fn restore_session_registers(
     mut registers: Registers,
     snapshot: red.session.SessionSnapshot
 ) {
-    todo.port<()>("src/editor.rs:27427 restore_session_registers")
+    vim = FileVim.default()
+    registers.values.clear()
+    snapshot.registers.for_each { name, content =>
+        registers.values.insert(name, content.clone())
+        import_macro_register(mut vim, std.text.Char(name), content)
+    }
 }
 
 /// Ignore non-ASCII-alphanumeric names and invalid notation. Import only
 /// convertible file keys into vimlet's register bank.
 priv fn import_macro_register(mut vim: FileVim, name: std.text.Char, content: red.editing.Content) {
-    todo.port<()>("src/editor.rs:23398 import_macro_register")
+    if name > 127 || !std.text.is_ascii_alnum(name.to_u8()) { return }
+    vim.session.registers_mut { bank =>
+        if session_macro_keys(content.text) is .Some(keys) {
+            let _ = bank.set(name, vimlet.Register.from_keys(move keys))
+        }
+    }
+}
+
+// A malformed token rejects the entire macro. A recognized event without
+// file notation (Delete in Rust) is skipped by file_macro_key.
+priv fn session_macro_keys(notation: str) -> Option<Vec<vimlet.Key>> {
+    let keys: Vec<vimlet.Key> = []
+    let cursor: u64 = 0
+    while cursor < notation.len() {
+        let key = if notation.byte(cursor) == '<' {
+            let .Ok(end) = try notation.find_from(">", cursor) else { return .None }
+            let event = session_macro_token(notation[cursor + 1..end])?
+            cursor = end + 1
+            event
+        } else {
+            let character = notation.decode_char(cursor)
+            cursor += character.len
+            tty.KeyEvent.new(.Char(character.c), tty.KeyModifiers.NONE)
+        }
+        if macro_event_notation(key) is .Some(text) {
+            keys.push(red.editing.keyboard.modal_key(key) ?? .Named(move text))
+        }
+    }
+    .Some(move keys)
+}
+
+priv fn session_macro_token(token: str) -> Option<tty.KeyEvent> {
+    let code: tty.KeyCode = match token {
+        "lt" => .Char(std.text.Char('<')),
+        "Esc" => .Esc,
+        "CR" | "Enter" => .Enter,
+        "BS" => .Backspace,
+        "Delete" => .Delete,
+        "Tab" => .Tab,
+        "S-Tab" => return .Some(tty.KeyEvent.new(.BackTab, tty.KeyModifiers.SHIFT)),
+        "Up" => .Up,
+        "Down" => .Down,
+        "Left" => .Left,
+        "Right" => .Right,
+        "Home" => .Home,
+        "End" => .End,
+        "PageUp" => .PageUp,
+        "PageDown" => .PageDown,
+        _ => {
+            if !token.starts_with("C-") && !token.starts_with("A-") { return .None }
+            if token.len() == 2 { return .None }
+            let key = token.decode_char(2)
+            if key.len + 2 != token.len() { return .None }
+            let modifier = if token.byte(0) == 'C' {
+                tty.KeyModifiers.CONTROL
+            } else {
+                tty.KeyModifiers.ALT
+            }
+            return .Some(tty.KeyEvent.new(.Char(key.c), modifier))
+        }
+    }
+    .Some(tty.KeyEvent.new(code, tty.KeyModifiers.NONE))
 }
 
 /// Legacy jumps belong to the active window if window_jumps is empty.
@@ -68,7 +220,43 @@ priv fn restore_window_jumps(
     snapshot: red.session.SessionSnapshot,
     indices: Map<u64, red.text.buffer.BufferId>
 ) {
-    todo.port<()>("src/editor.rs:27432 restore_window_jumps")
+    let active = screen.window_manager.active_window_id()
+    screen.window_manager.windows_mut { windows =>
+        if snapshot.window_jumps.is_empty() {
+            windows[active].jump_list_mut { list =>
+                list = restored_jump_list(documents, indices, snapshot.jumps, snapshot.jump_index, .None)
+            }
+        } else {
+            for saved in snapshot.window_jumps {
+                if saved.window_index >= windows.len() { continue }
+                windows[saved.window_index].jump_list_mut { list =>
+                    list = restored_jump_list(
+                        documents, indices, saved.jumps, saved.jump_index, saved.previous_context
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn restored_jump_list(
+    documents: Documents,
+    indices: Map<u64, red.text.buffer.BufferId>,
+    jumps: [red.session.SessionJump],
+    index: u64,
+    previous: Option<red.session.SessionJump>
+) -> red.editing.window.JumpList {
+    let list = red.editing.window.JumpList.default()
+    for jump in jumps {
+        if restore_session_jump(documents, jump, indices) is .Some(entry) {
+            list.entries.push(entry)
+        }
+    }
+    list.index = std.num.min(index, list.entries.len())
+    if previous is .Some(jump) {
+        list.previous_context = restore_session_jump(documents, jump, indices)
+    }
+    move list
 }
 
 /// Try saved index, exact file, then active document. If no scalar offset
@@ -79,7 +267,39 @@ priv fn restore_session_jump(
     jump: red.session.SessionJump,
     indices: Map<u64, red.text.buffer.BufferId>
 ) -> Option<red.editing.window.JumpEntry> {
-    todo.port("src/editor.rs:27714 restore_session_jump")
+    let index = session_jump_buffer(documents, jump, indices)
+    let buffer = documents.buffers.get_view(index)?
+    let offset = if jump.char_index is .Some(saved) {
+        saved
+    } else {
+        let character = if buffer.line_text(jump.y) is .Some(line) {
+            red.text.unicode_utils.grapheme_to_char(line.as_str(), jump.x)
+        } else { 0u64 }
+        buffer.position_to_char_idx(red.text.undo.TextPosition.new(jump.y, character))
+    }
+    let fallback = buffer.char_idx_to_position(offset)
+    .Some(.{
+        buffer_id: buffer.id(),
+        char_index: buffer.position_to_char_idx(fallback),
+        fallback
+    })
+}
+
+priv fn session_jump_buffer(
+    documents: Documents,
+    jump: red.session.SessionJump,
+    indices: Map<u64, red.text.buffer.BufferId>
+) -> u64 {
+    if jump.buffer_index is .Some(saved) && indices.lookup(saved) is .Some(id)
+        && buffer_index(documents, id) is .Some(index) {
+        return index
+    }
+    if jump.file.is_some() {
+        if documents.buffers.find_index({ buffer => buffer.file == jump.file }) is .Some(index) {
+            return index
+        }
+    }
+    active_index(documents)
 }
 
 /// Clear all mark banks and last selections. Restore local, global and
@@ -90,7 +310,37 @@ priv fn restore_session_marks(
     snapshot: red.session.SessionSnapshot,
     indices: Map<u64, red.text.buffer.BufferId>
 ) {
-    todo.port<()>("src/editor.rs:27469 restore_session_marks")
+    marks.local_marks.clear()
+    marks.global_marks.clear()
+    marks.special_marks.clear()
+    marks.last_visual_selections.clear()
+    for mark in snapshot.local_marks {
+        if restore_session_mark(mark, indices) is .Some(anchor) {
+            insert_buffer_mark(mut marks.local_marks, mark.name, move anchor)
+        }
+    }
+    for mark in snapshot.global_marks {
+        if restore_session_mark(mark, indices) is .Some(anchor) {
+            let name: u32 = mark.name
+            marks.global_marks.insert(name, move anchor)
+        }
+    }
+    for mark in snapshot.special_marks {
+        if restore_session_mark(mark, indices) is .Some(anchor) {
+            insert_buffer_mark(mut marks.special_marks, mark.name, move anchor)
+        }
+    }
+    for selection in snapshot.last_visual_selections {
+        let .Some(id) = indices.lookup(selection.buffer_index) else { continue }
+        let mode: red.editing.Mode = match selection.mode {
+            .Character => .Visual,
+            .Line => .VisualLine,
+            .Block => .VisualBlock
+        }
+        marks.last_visual_selections.insert(id, LastVisualSelection {
+            mode, anchor_at_start: selection.anchor_at_start
+        })
+    }
 }
 
 /// Require a mapped index, even for a named file. Preserve offset,
@@ -99,7 +349,13 @@ priv fn restore_session_mark(
     mark: red.session.SessionMark,
     indices: Map<u64, red.text.buffer.BufferId>
 ) -> Option<EditAnchor> {
-    todo.port("src/editor.rs:27695 restore_session_mark")
+    .Some(EditAnchor {
+        buffer_id: indices.lookup(mark.buffer_index)?,
+        file: mark.file.clone(),
+        char_index: mark.char_index,
+        fallback: mark.fallback,
+        affinity: match mark.affinity { .Left => .Left, .Right => .Right }
+    })
 }
 
 /// Keep panels, transcript, conversation, legacy agent workspace, resumability,
@@ -109,14 +365,27 @@ priv fn restore_session_extensions(
     mut sessions: SessionManager,
     snapshot: red.session.SessionSnapshot
 ) {
-    todo.port<()>("src/editor.rs:27512 restore_session_extensions")
+    sessions.extensions = SessionExtensions {
+        panels: snapshot.panels.clone(),
+        agent_transcript: snapshot.agent_transcript.clone(),
+        agent_conversation: snapshot.agent_conversation.clone(),
+        legacy_agent_workspace: snapshot.legacy_agent_workspace.clone(),
+        agent_session_resumable: snapshot.agent_session_resumable,
+        inline_history: snapshot.inline_history.clone(),
+        plugin_extensions: snapshot.plugin_extensions.clone(),
+        legacy_extensions: snapshot.legacy_extensions.clone()
+    }
 }
 
 /// Recompute window cursor goals, select the focused buffer, then check
 /// bounds against the live text and grid, also for a shorter workspace file.
 priv fn finish_restored_view(mut editor: Editor) needs { red.filetype.Callback } {
-    todo.port<()>("src/editor.rs:27660 finish_restored_view")
-    finish_restored_view(mut editor)
+    recompute_window_cursor_goals(editor.documents, editor.settings, mut editor.syntax, mut editor.screen)
+    select_window_buffer(mut editor.documents, editor.screen)
+    let _ = check_bounds(
+        editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout,
+        editor.selection, mut editor.screen
+    )
 }
 
 /// Track recovery-files and recovery-duplicates by live ID. For Archived
@@ -130,11 +399,64 @@ priv fn report_recovery_issues(
     first: FirstSnapshot,
     now: red.config.NotificationTime
 ) {
-    todo.port<()>("src/editor.rs:27614 report_recovery_issues")
+    let changed: Set<red.text.buffer.BufferId> = []
+    let duplicates: Set<red.text.buffer.BufferId> = []
+    for i in 0..snapshot.buffers.len() {
+        let .Some(path) = snapshot.buffers[i].path else { continue }
+        let buffer: view red.text.buffer.Buffer = documents.buffers[i]
+        if divergences.any({ difference => difference.path == path }) {
+            changed.insert(buffer.id())
+        }
+        // A hard link may have disappeared since reconstruction.
+        if buffer.is_unnamed() { duplicates.insert(buffer.id()) }
+    }
+    if !divergences.is_empty() {
+        notifications.recovery_issue_buffers.insert("recovery-files", move changed)
+        let message = recovery_files_message(notifications, divergences)
+        report_issue(mut notifications, "recovery-files", message, now)
+    }
+    let count = duplicates.len()
+    if count > 0 {
+        notifications.recovery_issue_buffers.insert("recovery-duplicates", move duplicates)
+        let message = if notifications.last_error is .Some(existing) { "$existing; " } else { "" }
+        message.push("Recovered $count duplicate file buffer(s) as unnamed buffers to preserve their contents")
+        message.push(". Save, merge, or discard the unnamed recovered buffers.")
+        report_issue(mut notifications, "recovery-duplicates", message, now)
+    }
+    // This notice is independent of the files and survives a save.
+    if first is .Archived { marker, archive } {
+        let message = "Recovered snapshot generation ${marker.generation}. Later edits are missing."
+        message.push(" The journal was archived at ${archive.to_str_lossy()}.")
+        report_issue(mut notifications, "recovery-archive", message, now)
+    }
+}
+
+priv fn recovery_files_message(
+    notifications: Notifications,
+    divergences: [red.session.RecoveryDivergence]
+) -> str {
+    let warning = "Recovered unsaved state; ${divergences.len()} file(s) changed on disk (see recovery report)"
+    if notifications.last_error is .Some(message) && message.contains("could not be persisted") {
+        warning.push("; agent transcript could not be persisted")
+    }
+    warning.push(". Compare the recovered buffers with disk, then save or discard them.")
+    for difference in divergences {
+        warning.push("\n")
+        warning.push(difference.path)
+    }
+    move warning
 }
 
 /// From resolve_buffer_issues after a save or deliberate discard, remove
 /// this ID from each recovery group. Resolve only groups now empty.
 priv fn resolve_recovery_issues(mut notifications: Notifications, id: red.text.buffer.BufferId) {
-    todo.port<()>("src/editor/notifications.rs:506 resolve_recovery_issues")
+    let resolved: Vec<str> = []
+    notifications.recovery_issue_buffers.for_each_mut { key, buffers =>
+        let _ = buffers.remove(id)
+        if buffers.is_empty() { resolved.push(key.clone()) }
+    }
+    for key in resolved {
+        let _ = notifications.recovery_issue_buffers.remove(key)
+        resolve_issue(mut notifications, .Editor, key)
+    }
 }
