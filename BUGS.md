@@ -26,6 +26,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** only close a buffer that's in `scratch_buffers`.
 - **The port** does that. No recording shows the difference. Found by Ada.
 
+### red 0.17.0: a plugin that undoes its edit while you type deletes the wrong text
+
+- **Where:** `undo_plugin_document_transaction` in `src/editor.rs:25483`. For Lua plugins it doesn't look whether you have an open Insert mode step. It takes back the plugin's older edit below your typing, at positions that no longer fit. For JSON-RPC plugins the open step is ended first, so the undo is refused.
+- **What happens:** a plugin inserts `XYZ` into `local first`, you type `abcd` at the start of the line, and the plugin undoes its edit. red deletes `cal` instead of `XYZ`. Pressing `u` then ends at `lo XYZfirst`, so the original text can't be reached anymore.
+- **Shortest test:** `red.documents.apply` before `first`, then `i`, `abcd`, then `red.documents.undo` with the id from the first call.
+- **Status:** confirmed with the recorder's copy of Rust red. None of the bundled plugins does this by itself.
+- **Fix:** refuse the undo while a step with changes is open.
+- **The port** does that, with the message for "no longer the latest change". No recording shows the difference.
+- **Related, ported as it is:** an edit from a Lua plugin while you type becomes part of your own step. `u` takes back both, and the plugin can't undo its edit, because the step belongs to you.
+
 ### red 0.17.0: `o`, an arrow key and Escape crash the editor
 
 - **Where:** `cleanup_generated_indent` in `src/editor.rs:18177`, called when Insert mode ends. It removes the indentation of a line that stayed empty. An arrow key has already ended the undo step by then, and `replace_observing` in `src/buffer/history.rs:41` panics if text changes outside one. It's an `assert!`, so release builds have it too.

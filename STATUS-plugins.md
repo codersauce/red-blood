@@ -24,12 +24,14 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 
 - **red 0.17.0 can crash:** dock the conversation with an agent at the bottom, focus its messages, hide it and show it again. Confirmed in the installed version with a small plugin, at the top of `BUGS.md`. Until it's fixed, keep that pane on the side.
 - **red 0.17.0 can throw away an unsaved file:** open a commit message in the Git plugin, close it with `:bd!`, change another file, then run "Cancel Git message". At the top of `BUGS.md`. Rust red closes the unsaved file when a plugin asks for its number, that's confirmed. I haven't tried the whole way through the Git plugin.
+- **A plugin that undoes its own edit while you type can delete the wrong text** in red 0.17.0. None of the bundled plugins does it by itself. At the top of `BUGS.md`.
 
 ## Decided overnight
 
 On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
 
 - **`red.buffers.close_scratch` only closes buffers that a plugin opened.** Rust red closes whatever has that number, also your unsaved file. No recording shows the difference.
+- **A plugin can't undo an older edit while you're typing.** Rust red deletes the wrong text there, and `u` can't bring it back (`BUGS.md`). The port refuses. No recording shows the difference.
 - **The editor gets a plugin's call as it was read.** Rust red copies most of its 149 calls into a second list of 135 requests. Improvement 20 wants each call described once, so `PluginRequest` now holds the call itself. Plugins notice nothing. Commit 6bc4ea3.
 - **Showing a panel again won't crash the port.** Rust red draws the panel with an endless width there and ends. The port uses the real width. The recording leaves this case out, and the code comes with the panels.
 - **I corrected my own recording of file operations.** It contained the path of this Mac's temporary folder. No answer of Rust red changed. Commit 5c4e045.
