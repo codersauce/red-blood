@@ -2,11 +2,11 @@
 
 On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-24, morning.
 
-**Ready to merge:** 87a6a8d (branch `phase-6-servers`): language servers and Copilot, without the installer. It only adds files below `red/lsp` and `red/system/json_rpc`, one test program (`tools/real-servers`) and notes. Nothing calls them yet.
+**Ready to merge:** 849051f (branch `phase-6-servers`): language servers and Copilot, without the installer. The Blood code is all new files below `red/lsp` and `red/system/json_rpc`, and nothing calls them yet. It also brings `tools/real-servers`, recorder parts, task files and notes.
 
 - **Checked:** all 2,009 tests on macOS and everything `tools/check-linux` runs. `tools/play-recordings` has 283 passed and 0 failed. `tools/real-servers` works with rust-analyzer and with the TypeScript server.
 - **Timeouts:** `rust indents after edits` on both systems and `lua indents after edits` on Linux hit the 30 seconds in the full runs, and passed alone.
-- **Merge order:** it's based on `aa246df` and merges into the current `main` without conflicts.
+- **Current `main`:** `dd613d7` is merged in, and `BUGS.md` was the only conflict.
 
 Merged into `main` already: the program service with the JSON-RPC connection (a215104), and downloads (1d0350a).
 

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Plays random keys in Rust red and in the port, and compares the whole state after each key.
 
-    tools/compare-keys [--runs 100] [--steps 40] [--from SEED] [--edit] [--keys "G / t h e Enter" --size 40x20 --set wrap=false]
+    tools/compare-keys [--runs 100] [--steps 40] [--from SEED] [--edit] [--shrink SEED ...] [--keys "G / t h e Enter" --size 40x20 --set wrap=false]
 
 Rust red plays them with the recorder's replay program (run `tools/recorder/setup` first), which writes them down like
 the recordings in red/fixtures. The port then plays those. Nothing in red/fixtures changes. With --keys it plays only
-those keys, and with --edit it also changes text. The files stay in .rust/compare-keys for a closer look.
+those keys, and with --edit it also changes text. With --shrink it drops keys and lines of these seeds for as long as
+the same thing differs, and prints what's left. The files stay in .rust/compare-keys for a closer look.
 
 About 4 of 1,000 runs differ on purpose: `0`, `^` or `$` in a partly scrolled first line with a scrolloff, see
 "Differences from Rust red" in PLAN.md.
@@ -45,12 +46,15 @@ def main():
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--from", type=int, default=0, dest="first")
     parser.add_argument("--edit", action="store_true")
+    parser.add_argument("--shrink", type=int, nargs="+", metavar="SEED")
     parser.add_argument("--keys")
     parser.add_argument("--file")
     parser.add_argument("--size", default="80x24")
     parser.add_argument("--set", action="append", default=[], metavar="NAME=JSON")
     args = parser.parse_args()
     base = default_config()
+    if args.shrink:
+        return shrink({seed: random_run(seed, args.steps, base, args.edit) for seed in args.shrink})
     if args.keys:
         text = Path(args.file).read_text() if args.file else sources()[0]
         size = [int(part) for part in args.size.split("x")]
@@ -59,7 +63,63 @@ def main():
     else:
         runs = [random_run(seed, args.steps, base, args.edit) for seed in range(args.first, args.first + args.runs)]
     record(runs)
-    play()
+    differences, summary, failed = play()
+    print(*differences, summary, sep="\n")
+    sys.exit(failed)
+
+
+def shrink(runs):
+    """Tries many shorter versions of every run at once, and goes on with the first one that still differs in the same way."""
+    size = {seed: {"steps": 32, "lines": 32} for seed in runs}
+    wanted = {}
+    while True:
+        tried = {}
+        for seed, run in runs.items():
+            for what in ("steps", "lines"):
+                items = run["steps"] if what == "steps" else run["start"]["buffers"][0][1].splitlines(keepends=True)
+                part = min(size[seed][what], max(1, len(items) // 2))
+                for i in range(0, len(items), part) if size[seed][what] and seed in wanted else ():
+                    left = items[:i] + items[i + part:]
+                    name = f"try_{len(tried)}"
+                    start = run["start"] | ({"buffers": [[None, "".join(left)]]} if what == "lines" else {})
+                    tried[name] = (seed, what, run | {"start": start, "steps": left if what == "steps" else run["steps"], "name": name})
+            if seed not in wanted:
+                name = f"try_{len(tried)}"
+                tried[name] = (seed, "steps", run | {"name": name})
+        if not tried:
+            break
+        record([run for _, _, run in tried.values()])
+        found = {}
+        for line in play()[0]:
+            name, step = re.search(r"(try_\d+) step (\d+)", line).groups()
+            differs = line.rpartition("}} ")[2].split()[0]
+            found[name] = (int(step), differs)
+        better = set()
+        for name, (step, differs) in sorted(found.items(), key=lambda each: each[1][0]):
+            seed, what, run = tried[name]
+            if wanted.setdefault(seed, differs) == differs and (seed, what) not in better:
+                # Both kinds were tried on the old run, so each takes over only its own part.
+                better.add((seed, what))
+                if what == "steps":
+                    runs[seed] = runs[seed] | {"steps": run["steps"][:step + 1]}
+                elif (seed, "steps") not in better:
+                    runs[seed] = runs[seed] | {"start": run["start"]}
+        for seed in runs:
+            for what in ("steps", "lines"):
+                if (seed, what) not in better:
+                    size[seed][what] //= 2
+    for seed, run in runs.items():
+        settings = {name: run["start"]["config"][name] for name in SETTINGS}
+        keys = " ".join(key(step["input"]["event"]) for step in run["steps"])
+        print(f"seed {seed}: {keys}", f"differs: {wanted.get(seed, 'nothing')}", f"size {run['start']['size']}, {settings}",
+              f"text {json.dumps(run['start']['buffers'][0][1], ensure_ascii=False)[:600]}", sep="\n    ")
+
+
+def key(event):
+    if "Resize" in event:
+        return "x".join(map(str, event["Resize"]))
+    code = event["Key"]["code"]
+    return ("C-" if event["Key"]["modifiers"] else "") + (code["Char"] if isinstance(code, dict) else code)
 
 
 def default_config():
@@ -199,6 +259,7 @@ def record(runs):
 
 
 def play():
+    """Returns the differences, the last line with the numbers, and whether something failed."""
     program = WORK / "play"
     blood = Path.home() / ".blood/bin/blood"
     subprocess.run([blood, "build", "red.editor.recordings.play", "--release", "-o", program], cwd=ROOT, check=True,
@@ -206,14 +267,13 @@ def play():
     limited = [ROOT / "tools/limited", "--gb", "4", "--seconds", "900", "--"]
     parts = [subprocess.Popen([*limited, program, "--all", "--file", f"random_{part}"], cwd=WORK, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for part in range(PARTS)]
-    totals = []
+    differences, totals = [], []
     for part in parts:
-        *differences, summary = part.communicate()[0].splitlines()
-        print("".join(line + "\n" for line in differences), end="")
+        *lines, summary = part.communicate()[0].splitlines()
+        differences += lines
         totals.append(re.split(r"(\d+)", summary))
     words = [text if i % 2 == 0 else str(sum(int(each[i]) for each in totals)) for i, text in enumerate(totals[0])]
-    print("".join(words))
-    sys.exit(any(part.returncode for part in parts))
+    return differences, "".join(words), any(part.returncode for part in parts)
 
 
 if __name__ == "__main__":
