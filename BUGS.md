@@ -197,6 +197,11 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:23803` | Pasting a block of one row into an empty buffer adds a line. |
 | `src/editor.rs:9345` | If a plugin's or language server's notification fails while red reverts a change in another file, that file stays on the screen. |
 | `src/editor.rs:27922` | A crash session with fields that red doesn't know, for example from an older plugin, may lose them the next time it's saved. |
+| `src/editor.rs:23296` | Insert before a block (`VjI`), paste two lines and press Escape: red repeats the paste on the rows that the block had before, although the paste moved them. `a` and `b` turn into `X`, `X`, `YYa`, `b`. Seen in the port, which has the same loop. |
+| `src/editor.rs:19287` | The action `ReplaceLineAt` counts what's seen as one character but cuts by code points, so an accented line keeps some of its end. red binds no key to it. |
+| `src/editor.rs:28013` | While an agent's spinner turns, red saves the whole session again every five seconds, even without a change. The port only saves what changed (improvement 28). |
+| `src/editor.rs`, file watching | If another program changes a file between the moment red reads it and the moment it notes the file's state, red doesn't notice. The moment is very short. |
+| `src/editor.rs`, saved workspaces | A file with exactly one undo step, saved and closed with the workspace, comes back without its undo history. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
