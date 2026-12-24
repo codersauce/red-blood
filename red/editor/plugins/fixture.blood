@@ -1,21 +1,52 @@
-// Detached author scenarios from src/editor/plugin_fixture.rs. The CLI child owns the runtime.
+// Detached author scenarios from src/editor/plugin_fixture.rs and DetachedEditorCore in src/editor.rs.
+// The CLI child owns the runtime. Empty startup uses AuthorExecutable because
+// the recording worker cannot share the native executable lookup.
 namespace red.editor
 
 // Reject oversized scenarios before loading the draft.
 priv const PLUGIN_FIXTURE_BUFFERS: u64 = 64
 priv const PLUGIN_FIXTURE_STEPS: u64 = 256
 
+// Match DetachedEditorCore's initial screen.
+priv const PLUGIN_FIXTURE_WIDTH: u64 = 80
+priv const PLUGIN_FIXTURE_HEIGHT: u64 = 24
+
+/// A draft has no attached clipboard and cannot launch a real child.
+pub bundle PluginFixtureHost = { DetachedClipboard, NoPluginPrograms, RecordedPluginClock, PluginFixture }
+
 /// Wire only in the supervised author child. Reject absolute, parent and tilde
 /// paths. Start at 80 by 24 without configured plugins, AI, LSP or permissions.
 /// Supply trees, a fresh test clock and fixture-controlled programs.
-pub layer PluginFixture: red.plugin.RunFixture needs { EditorHost, red.plugin.PluginHost, red.syntax.highlighter.Installation } {
+pub layer PluginFixture: red.plugin.RunFixture needs {
+    EditorHost, red.plugin.PluginHost, red.syntax.highlighter.Installation, red.plugin.AuthorExecutable
+} {
     fn run(
         id: str,
         path: str,
         source: str,
         move fixture: red.plugin.Fixture
     ) -> std.json.Value fails { red.plugin.Error } {
-        fail todo.port<red.plugin.Error>("src/editor/plugin_fixture.rs:45 run")
+        if fixture.buffers.len() > PLUGIN_FIXTURE_BUFFERS || fixture.steps.len() > PLUGIN_FIXTURE_STEPS {
+            fail red.plugin.Error { message: "fixture supports 64 buffers and 256 steps" }
+        }
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 0 })
+            let services = Services {
+                buffer_ids: red.text.buffer.BufferIds.new(),
+                window_ids: red.editing.window.WindowIds.new(),
+                now: replayed_now()
+            }
+            try {
+                let editor = plugin_fixture_editor(services, std.mem.take(mut fixture.buffers))?
+                if (try red.plugin.AuthorExecutable.path()) is .Ok(program) {
+                    editor.plugins.program = .Some(program.to_str_lossy())
+                }
+                let trees = editor.open_trees(false)?
+                provide { red.syntax.Trees.Live(move trees), RecordedWallClock, RecordedPluginClock } {
+                    run_plugin_fixture(mut editor, id, path, source, move fixture, mut services)?
+                }
+            } catch { Error { message } => fail red.plugin.Error { message } }
+        }
     }
 }
 
@@ -30,7 +61,37 @@ priv fn run_plugin_fixture(
     move fixture: red.plugin.Fixture,
     mut services: Services
 ) -> std.json.Value needs { PluginTurn, PluginTestTime } fails { Error } {
-    fail todo.port<Error>("src/editor/plugin_fixture.rs:45 run_plugin_fixture")
+    let runtime = create_plugin_runtime(editor)?
+    defer red.plugin.Runtime.close(move runtime)
+    defer deactivate_plugins(mut editor, mut runtime)
+    defer before_plugin_exit(mut editor, mut runtime, services)
+
+    let drawing = ReplayDrawing {
+        frame: Frame.new(services.now),
+        painter: Painter.new(PLUGIN_FIXTURE_WIDTH, PLUGIN_FIXTURE_HEIGHT)
+    }
+    // The first ready belongs to the empty editor. Only the second reaches the draft.
+    initialize_fixture_plugins(mut editor, mut runtime, services)?
+    draw_plugin_fixture(mut editor, mut drawing, services)
+    try {
+        runtime.start_fixture(fixture.r#defer, move fixture.processes)?
+        runtime.load_plugin_at(id, path, source)?
+        runtime.fixture_notify("editor:ready", std.json.object().finish())?
+        settle_plugin_fixture(mut editor, mut runtime, mut drawing, services)?
+        if fixture.command is .Some(command) {
+            invoke_plugin_fixture(mut runtime, command, fixture.args)?
+            settle_plugin_fixture(mut editor, mut runtime, mut drawing, services)?
+        }
+        for step in move fixture.steps {
+            if step is .Reload(true) { runtime.load_plugin_at(id, path, source)? }
+            else { plugin_fixture_step(mut editor, mut runtime, move step, mut services)? }
+            settle_plugin_fixture(mut editor, mut runtime, mut drawing, services)?
+        }
+    } catch {
+        red.plugin.Error { message } => fail Error { message },
+        _ => ?,
+    }
+    plugin_fixture_report(editor, runtime)
 }
 
 /// Service one turn, reject quarantined plugins and draw without terminal output.
@@ -40,5 +101,162 @@ priv fn settle_plugin_fixture(
     mut drawing: ReplayDrawing,
     services: Services
 ) needs { PluginTurn } fails { Error } {
-    fail todo.port<Error>("src/editor/plugin_fixture.rs:18 settle_plugin_fixture")
+    service_plugin_background(mut editor, mut runtime, services)?
+    let _ = take_deferred_quit(mut editor)
+    runtime.check_fixture_status() catch { red.plugin.Error { message } => fail Error { message } }
+    draw_plugin_fixture(mut editor, mut drawing, services)
+}
+
+priv fn plugin_fixture_editor(
+    services: Services,
+    move input: Vec<red.plugin.InputBuffer>
+) -> Editor needs { EditorHost } fails { Error } {
+    let bundled = red.assets.Bundled.open() ?? fail Error { message: "invalid bundled index" }
+    let roots = red.assets.Roots.from_env()
+    let config = red.config.Config.from_user_toml_with_overrides(mut bundled, roots, "", []) catch {
+        red.config.Error { message } => fail Error { message }
+    }
+    config.lsp.enabled = false
+    config.disable_ai = true
+    config.plugin_permissions.clear()
+    config.plugins.clear()
+    let .Some(contents) = red.assets.bundled_theme(mut bundled, config.theme) else {
+        fail Error { message: "missing default theme" }
+    }
+    let theme_source = contents.to_owned()
+    let theme = red.theme.parse_vscode_theme_contents(mut bundled, theme_source, roots) catch {
+        red.theme.Error { message } => fail Error { message }
+    }
+
+    let buffers: Vec<red.text.buffer.Buffer> = []
+    for item in move input {
+        // Path::components removes internal dots and repeated separators, but keeps a leading dot.
+        if item.name.starts_with("/") || item.name.starts_with("~") || item.name == "."
+            || item.name.starts_with("./") || item.name.split("/").contains("..") {
+            fail Error { message: "buffer names must be workspace relative" }
+        }
+        buffers.push(red.text.buffer.Buffer.new(services.buffer_ids, .Some(move item.name), move item.text))
+    }
+    if buffers.is_empty() { buffers.push(red.text.buffer.Buffer.new(services.buffer_ids, .None, "")) }
+    Editor.test_with_size(
+        services, PLUGIN_FIXTURE_WIDTH, PLUGIN_FIXTURE_HEIGHT, move config, move theme, move buffers
+    )?
+}
+
+// The empty-config part of initialize_plugins. A shareable author worker cannot
+// forward executable.Native, so the caller gets the path from AuthorExecutable.
+priv fn initialize_fixture_plugins(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    sync_plugin_facts(mut editor.plugins, runtime)
+    editor.plugins.cwd = (try std.sys.Fs.resolve(".")).ok()
+    if red.system.utils.home_dir() is .Some(home) {
+        editor.plugins.home = .Some(home.to_str_lossy())
+    }
+    refresh_plugin_snapshots(mut editor, ALL_PLUGIN_SNAPSHOTS)
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+    runtime.initialize() catch { red.plugin.Error { message } => fail Error { message } }
+    sync_plugin_facts(mut editor.plugins, runtime)
+    queue_plugin_callback(mut editor.plugins, .Ready)
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+}
+
+priv fn draw_plugin_fixture(
+    mut editor: Editor,
+    mut drawing: ReplayDrawing,
+    services: Services
+) needs { PluginTurn } {
+    if settle_editor_view(mut editor) { note_change(mut editor.changes, .Layout) }
+    editor.prepare_frame(mut drawing.frame, services.now)
+    editor.paint_headless(drawing.frame, mut drawing.painter)
+}
+
+priv fn invoke_plugin_fixture(
+    mut runtime: red.plugin.Runtime,
+    command: str,
+    args: std.json.Value
+) needs { red.plugin.PluginHost } fails { red.plugin.Error } {
+    if args.is_null() { runtime.try_command(command, .Str(""))? }
+    else { runtime.try_command(command, args)? }
+}
+
+priv fn plugin_fixture_step(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    move step: red.plugin.Step,
+    mut services: Services
+) needs { PluginTurn, PluginTestTime } fails { Error, red.plugin.Error } {
+    match move step {
+        .Process { process, value } => runtime.fixture_process_event(process, move value)?,
+        .Key(key) => {
+            if editor.dialogs.current_dialog.is_none() {
+                fail Error { message: "key $key requires an open dialog" }
+            }
+            let event = tty.Event.Key(tty.KeyEvent.new(plugin_fixture_key(key)?, tty.KeyModifiers.NONE))
+            let _ = process_plugin_input(mut editor, mut runtime, event, services)?
+        },
+        .Command { command, args } => invoke_plugin_fixture(mut runtime, command, args)?,
+        .Event { event, payload } => runtime.fixture_notify(event, payload)?,
+        .Reply { reply, index, value } => {
+            let id = runtime.reply_id(reply, index ?? 1)?
+            runtime.fixture_reply(id, value)?
+        },
+        .Advance(ms) => {
+            runtime.advance(ms)
+            // The editor's signed nanosecond clock has less range than the fixture's milliseconds.
+            let remaining = (std.i64.MAX - REPLAY_TIME).to_u64() - services.now.monotonic
+            let ns = std.num.min(remaining, ms.saturating_mul(1_000_000))
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: ns.to_i64() })
+            services.now = replayed_now()
+        },
+        .Reload(_) => {},
+    }
+}
+
+priv fn plugin_fixture_key(key: str) -> tty.KeyCode fails { Error } {
+    match key {
+        "Enter" => .Enter,
+        "Escape" | "Esc" => .Esc,
+        "Down" => .Down,
+        "Up" => .Up,
+        "Tab" => .Tab,
+        "Backspace" => .Backspace,
+        _ => {
+            if !key.is_empty() && key.decode_char(0).len == key.len() { return .Char(key.decode_char(0).c) }
+            fail Error { message: "unsupported fixture key $key" }
+        },
+    }
+}
+
+priv fn plugin_fixture_report(editor: Editor, runtime: red.plugin.Runtime) -> std.json.Value {
+    let report = std.json.object()
+    let assert .Object { keys, values } = runtime.fixture_report()
+    for i in 0..keys.len() { report.push(keys.get(i), values.get(i)) }
+    let buffer = current_buffer(editor.documents)
+    report.push("active", if buffer.file is .Some(name) { .Str(name.clone()) } else { .Null })
+    report.push("buffer_id", std.json.Value.from_u64(buffer.id().as_u64()))
+    report.push("revision", std.json.Value.from_u64(buffer.revision()))
+    report.push("text", .Str(buffer.contents()))
+    report.push("dialog", .Bool(editor.dialogs.current_dialog.is_some()))
+    let assert .Some(screen) = editor.screen()
+    report.push("screen", plugin_fixture_rows(screen))
+    report.finish()
+}
+
+// Like render_text_rows in src/editor.rs, skip the cells covered by wide graphemes.
+priv fn plugin_fixture_rows(screen: red.ui.RenderBuffer) -> std.json.Value {
+    let rows: buf<std.json.Value> = std.buf.new()
+    for y in 0..screen.height {
+        let text = ""
+        let column: u64 = 0
+        while column < screen.width {
+            let cell: view red.ui.Cell = screen.cells[y * screen.width + column]
+            text.push(cell.text)
+            column += std.num.max(red.text.unicode_utils.display_width(cell.text), 1)
+        }
+        rows.push(.Str(move text))
+    }
+    .List(move rows)
 }
