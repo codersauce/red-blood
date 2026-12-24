@@ -112,6 +112,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** remember the buffer's number, not its name, as the rest of the save already does. Rust red also sends servers wrong changes for such a pair, because it compares each buffer with the other one's text.
 - **The port** saves the right buffer without formatting it and says why, and it sends servers the whole text. Found by Ada in the job `syntax-edits-review`.
 
+### red 0.17.0: one letter in a snippet can replace the whole file
+
+- **Where:** `transform_snippet_anchors` and `selected_snippet_range` in `src/editor/snippet.rs:384` and `:352`. The places of a snippet follow every edit, also one that replaces much more than the place.
+- **What happens:** you accept a suggestion with places to fill in, such as `turn(left, right)`, and `left` is selected. Before you type, a language server changes the file and sends the whole text, as many do for formatting or organizing imports. The selected place then covers the whole file, and your next letter replaces all of it. `u` brings the text back.
+- **Shortest test:** the above, with a server that answers with one edit from the first line to behind the last.
+- **Status:** confirmed with a recording of Rust red and a stand-in server.
+- **Fix:** end the snippet when an edit from outside reaches over the edge of one of its places.
+- **The port** does that. Found by Ada in the review `syntax-completion-review`.
+
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
@@ -265,6 +274,8 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/diagnostic_info.rs:285` | If the code of a problem, such as `E0308`, wraps to the next row of the popup, it gets the color of the message instead of its own. The port does the same. |
 | `src/ui/completion.rs:159,852` | A character that accepts an item, such as `.`, counts for the whole list. If only `cow` names it, typing `c.` with `cat` selected inserts `cat.`. Confirmed with the recording `a_commit_character_of_another_item`. The port does the same. |
 | `src/editor/completion_resolve.rs:283,302,360` | If a server can't send the details of a picked item, such as its imports, red writes a message about it. The action that inserts the item clears the message before it's drawn, so you never see why the import is missing. |
+| `src/editor.rs:28775` | While the list of suggestions is open, a server changes a line elsewhere. If you type one more letter and accept an item, its import goes to the old place, and wrong text is left there: `LETst one` instead of `const one`. Without the letter, red says that the item is stale, and the port says so in both cases. Confirmed with a recording. |
+| `src/editor.rs:29123` | An item inserts `cat` and replaces the letter behind it with `X`. If both start at the same place, red writes `Xatc` instead of `catX`. The port gets it right. Confirmed with a recording. |
 | `src/editor.rs:29100` | Accepting a word that's already complete tells the server about a change that changes nothing. The port stays silent. |
 | vimlet, repeated Insert | `2ob` below an indented line only indents the first new line. Neovim indents both. The recording `a_count_and_suggestions` shows it. The port does the same. |
 | `src/editor.rs:12932` | A server reports problems for a file that isn't open. When you open it with `:e`, the messages show up without the signs next to the line numbers, until the next report. Neovim shows the signs at once, and so does the port. |
