@@ -78,6 +78,15 @@ pub enum Message {
     Error { id: Option<std.json.Value>, envelope: std.json.Value }
 }
 
+@derive(Copy)
+priv enum Shape { Ignore, Call, Answer, Error }
+
+priv struct Call {
+    priv id: Option<std.json.Value> = .None
+    priv method: str = ""
+    priv params: std.json.Value = .Null
+}
+
 /// A decoding failure can carry a best-effort reply. A drained oversized
 /// frame carries its byte count even if no id could be recovered.
 pub enum Error {
@@ -128,16 +137,8 @@ pub const PLUGIN: Options = Options {
     oversize: .Stop,
 }
 
-pub const COPILOT: Options = Options {
-    framing: .ContentLength,
-    rules: .UnsignedReplies,
-    ids: .Unsigned,
-    max_incoming: BODY_LIMIT,
-    max_outgoing: .None,
-    count_incoming_lf: false,
-    damage: .Stop,
-    oversize: .Stop,
-}
+// Copilot uses the LSP frame reader and writer.
+pub const COPILOT: Options = Options { rules: .UnsignedReplies, ids: .Unsigned, ..LSP }
 
 pub const CODEX: Options = Options {
     framing: .Lines,
@@ -161,46 +162,336 @@ pub fn Sequence.next_number(sequence: Sequence) -> u64 {
 
 /// Share this sequence across LSP instances and requests. Decimal strings use checked increment.
 pub fn next_id(sequence: Sequence, form: IdForm) -> std.json.Value fails { Error } {
-    fail todo.port<Error>("src/lsp/mod.rs:342 next_id")
+    match form {
+        .Signed => std.json.Value.from_i64(sequence.next_number().to_i64()),
+        .Unsigned => std.json.Value.from_u64(sequence.next_number()),
+        .RedPrefixed => .Str("red-${sequence.next_number()}"),
+        .DecimalString => {
+            // A failed reservation must leave the sequence exhausted.
+            loop {
+                let id = sequence.next.load(.SeqCst)
+                if id == std.u64.MAX { fail .IdExhausted }
+                let (_, reserved) = sequence.next.compare_exchange(id, id + 1, .SeqCst, .SeqCst)
+                if reserved { break std.json.Value.Str("$id") }
+            }
+        },
+    }
 }
 
 /// Strict keys distinguish s: and n: and normalize numbers as serde_json does. MethodFirst uses the string or serialized id.
 pub fn id_key(rules: Rules, id: std.json.Value) -> str fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:922 rpc_id_key")
+    if rules == .Strict { check_rpc_id(id)? }
+    if id is .Str(text) { return if rules == .Strict { "s:$text" } else { text.clone() } }
+    let writer = std.json.Writer.new()
+    write_value(mut writer, id)?
+    if rules == .Strict { "n:${writer.finish()}" } else { writer.finish() }
 }
 
 /// Return only the body. Account for the LF that children append. Preserve absent jsonrpc and params.
 pub fn encode(options: Options, value: std.json.Value) -> Vec<u8> fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:356 RpcWriter::encode")
+    let writer = std.json.Writer.new()
+    write_value(mut writer, value)?
+    let bytes = writer.len() + if options.framing == .Lines { 1 } else { 0 }
+    if options.max_outgoing is .Some(limit) && bytes > limit {
+        fail .TooLarge { id: .None, bytes, policy: .Stop }
+    }
+    std.bytes.Bytes.into_vec(move writer.finish_bytes())
 }
 
 /// None means the selected rules deliberately ignored an unknown shape. Count CR before trimming it.
 pub fn decode(options: Options, body: [u8]) -> Option<Message> fails { Error } {
-    fail todo.port<Error>("src/lsp/client.rs:570 process_lsp_message")
+    let bytes = body.len() + if options.count_incoming_lf { 1 } else { 0 }
+    if bytes > options.max_incoming {
+        let end = std.num.min(body.len(), options.max_incoming.saturating_add(1))
+        fail oversized(options, body[..end], bytes)
+    }
+
+    let value = read_body(body) catch {
+        std.json.Bad { at, expected, .. } => {
+            if options.rules == .SignedReplies && !body.is_valid_utf8() { fail .InvalidUtf8 }
+            if options.damage == .ReplyAndStop {
+                let reply = error_response(move .Null, PARSE_ERROR, "parse error")
+                fail .InvalidJson { detail: "RPC plugin returned invalid JSON", reply: .Some(reply) }
+            }
+            fail .InvalidJson { detail: "expected $expected at byte $at", reply: .None }
+        },
+    }
+    classify_envelope(options, move value)?
 }
 
 /// For a drained line, children supply the bounded prefix and total bytes. Truncation is fatal.
 pub fn oversized(options: Options, prefix: [u8], bytes: u64) -> Error {
-    todo.port("src/codex/mod.rs:2714 read_frame")
+    let id: Option<std.json.Value> = if options.oversize == .RecoverId { frame_id(prefix) } else { .None }
+    .TooLarge { id, bytes, policy: options.oversize }
 }
 
 pub fn frame_too_large_message(bytes: u64) -> str {
-    todo.port("src/codex/mod.rs:2750 frame_too_large_message")
+    let size = std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / (1024.0 * 1024.0), 1)
+    "Codex sent a $size MiB response, more than Red reads at once"
 }
 
 /// Validate outbound plugin parameters before reserving an id.
 pub fn ensure_named_params(params: std.json.Value) fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:930 ensure_named_params")
+    if !(params is .Null | .Object { .. }) { fail invalid("RPC params must be an object or null") }
 }
 
 priv fn classify_envelope(
     options: Options,
     move value: std.json.Value
 ) -> Option<Message> fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:871 classify_envelope")
+    let shape = match options.rules {
+        .SignedReplies => signed_shape(value)?,
+        .Strict => strict_shape(value) catch {
+            Error.InvalidEnvelope { detail, .. } if options.damage == .ReplyAndStop => {
+                let id = take_call(move value).id ?? .Null
+                let reply = error_response(move id, INVALID_REQUEST, "invalid request")
+                fail .InvalidEnvelope { detail, reply: .Some(reply) }
+            },
+            _ => ?,
+        },
+        .UnsignedReplies => unsigned_shape(value),
+        .MethodFirst => {
+            if value.get_view("method").is_some() { Shape.Call }
+            else if value.get_view("error").is_some() { Shape.Error }
+            else { Shape.Answer }
+        },
+    }
+
+    // A response needs an independent correlation id and the original envelope.
+    match shape {
+        .Ignore => .None,
+        .Call => {
+            let Call { id, method, params } = take_call(move value)
+            if move id is .Some(key) { return .Some(.Request { id: move key, method, params }) }
+            .Some(.Notification { method, params })
+        },
+        .Answer => {
+            let id = value.get("id") ?? .Null
+            .Some(.Answer { id, envelope: move value })
+        },
+        .Error => {
+            let id: Option<std.json.Value> = try value.get("id")
+            if options.rules == .SignedReplies && id is .Some(.Null) { id = .None }
+            .Some(.Error { id, envelope: move value })
+        },
+    }
+}
+
+// Callers can supply ordinary Blood values with repeated keys and unnormalized numbers.
+priv fn write_value(mut writer: std.json.Writer, value: std.json.Value) fails { Error } {
+    match value {
+        .Object { keys, values } => {
+            writer.begin_object()
+            // Stable sorting puts the winning duplicate last without copying any members.
+            let order = [i for i in 0..keys.len()]
+            order.sort_by { a, b => keys.get(a).cmp(keys.get(b)) }
+            for i in 0..order.len() {
+                let key = keys.get(order[i])
+                if i + 1 < order.len() && key == keys.get(order[i + 1]) { continue }
+                writer.key(key)
+                write_value(mut writer, values.get(order[i]))?
+            }
+            writer.end_object()
+        },
+        .List(items) => {
+            writer.begin_array()
+            for item in items.view_of() { write_value(mut writer, item)? }
+            writer.end_array()
+        },
+        .Number(n) => {
+            let .Some(number) = rpc_number(n.text) else {
+                fail .InvalidJson { detail: "number out of range", reply: .None }
+            }
+            writer.value(number)
+        },
+        .Null | .Bool(_) | .Str(_) => writer.value(value),
+    }
 }
 
 /// Only an initial literal {"id": followed by a complete string or number qualifies.
 priv fn frame_id(prefix: [u8]) -> Option<std.json.Value> {
-    todo.port("src/codex/mod.rs:2741 frame_id")
+    let opening = "{\"id\":"
+    if !prefix.starts_with(opening) { return .None }
+    let rest = prefix[opening.len()..]
+    let start = std.json.skip_ws(rest, 0)
+    if start == rest.len() { return .None }
+    if rest[start] == '"' {
+        let parser = std.json.Pull.with_surrogates(rest, .Reject)
+        return .Some(.Str(parser.read_str() ?? return .None))
+    }
+    let end = start
+    if std.json.lex(rest, mut end) != .Number { return .None }
+    rpc_number(rest[start..end])
+}
+
+priv fn invalid(move detail: str) -> Error {
+    .InvalidEnvelope { detail, reply: .None }
+}
+
+// serde_json stores integers in i64 or u64, except negative zero and overflow.
+priv fn rpc_number(raw: [u8]) -> Option<std.json.Value> {
+    if raw.starts_with("-") {
+        let signed: Option<i64> = try std.num.parse_i64_bytes(raw)
+        if signed is .Some(n) && n != 0 { return .Some(std.json.Value.from_i64(n)) }
+    } else {
+        let end: u64 = 0
+        let unsigned: Option<u64> = try std.bytes.parse_u64(raw, 10, mut end)
+        if unsigned is .Some(n) && end == raw.len() { return .Some(std.json.Value.from_u64(n)) }
+    }
+    let number = std.num.parse_f64_bytes(raw) ?? return .None
+    if !number.is_finite() { return .None }
+    let text = ""
+    text.push_f64_shortest(number)
+    if text.contains("e") && !text.contains("e-") { text = text.replace("e", "e+") }
+    .Some(.Number(std.json.Number { text }))
+}
+
+priv fn read_body(body: [u8]) -> std.json.Value fails { std.json.Bad } {
+    let parser = std.json.Pull.with_surrogates(body, .Reject)
+    let value = read_value(mut parser, 0)?
+    if !parser.at_end() {
+        fail std.json.Bad { at: parser.offset(), expected: "end of input", found: .Other }
+    }
+    move value
+}
+
+// serde_json refuses the opening delimiter of the 128th container.
+priv fn read_value(mut parser: std.json.Pull, depth: u64) -> std.json.Value fails { std.json.Bad } {
+    let kind = parser.peek_kind()?
+    if depth + 1 >= std.json.MAX_DEPTH && kind is .Array | .Object {
+        fail std.json.Bad { at: parser.offset(), expected: "less nesting", found: .Other }
+    }
+    match kind {
+        .Null => {
+            parser.read_null()?
+            .Null
+        },
+        .Bool => .Bool(parser.read_bool()?),
+        .Str => .Str(parser.read_str()?),
+        .Number => {
+            let at = parser.offset()
+            let .Some(number) = rpc_number(parser.read_raw()?) else {
+                fail std.json.Bad { at, expected: "a finite number", found: .Number }
+            }
+            move number
+        },
+        .Array => {
+            parser.enter_array()?
+            let items: buf<std.json.Value> = std.buf.new()
+            while parser.next_elem_kind()?.is_some() { items.push(read_value(mut parser, depth + 1)?) }
+            .List(move items)
+        },
+        .Object => read_object(mut parser, depth + 1)?,
+    }
+}
+
+// As in serde_json's Map, insertion replaces an earlier key and iteration sorts keys.
+priv fn read_object(mut parser: std.json.Pull, depth: u64) -> std.json.Value fails { std.json.Bad } {
+    parser.enter_object()?
+    let fields: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    while parser.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        fields.insert(move key, move read_value(mut parser, depth)?)
+    }
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    while fields.pop_first() is .Some((key, value)) {
+        keys.push(move key)
+        values.push(move value)
+    }
+    .Object { keys, values }
+}
+
+priv fn signed_shape(value: std.json.Value) -> Shape fails { Error } {
+    let id = value.get_view("id")
+    if value.get_view("error") is .Some(error) {
+        if id is .Some(key) && !key.is_null() && key.as_i64().is_none() {
+            fail invalid("LSP error response id is not an integer")
+        }
+        if !(error.get_view("code") is .Some(code) && code.as_i64().is_some()) {
+            fail invalid("LSP error response is missing an integer code")
+        }
+        if !(error.get_view("message") is .Some(message) && message.is_str()) {
+            fail invalid("LSP error response is missing a message")
+        }
+        return .Error
+    }
+    if value.get_view("method") is .Some(method) { return if method.is_str() { .Call } else { .Ignore } }
+    let .Some(key) = id else { return .Ignore }
+    if key.as_i64().is_none() { fail invalid("LSP response id is not an integer") }
+    if value.get_view("result").is_none() { fail invalid("LSP response is missing a result") }
+    .Answer
+}
+
+priv fn unsigned_shape(value: std.json.Value) -> Shape {
+    if value.get_view("method") is .Some(method) && method.is_str() { return .Call }
+    if !(value.get_view("id") is .Some(id) && id.as_u64().is_some()) { return .Ignore }
+    if value.get_view("error") is .Some(error) && !error.is_null() { return .Error }
+    .Answer
+}
+
+priv fn strict_shape(value: std.json.Value) -> Shape fails { Error } {
+    if !value.is_object() { fail invalid("RPC message must be an object") }
+    if !(value.get_view("jsonrpc") is .Some(.Str("2.0"))) {
+        fail invalid("RPC message has an invalid jsonrpc version")
+    }
+    let result = value.get_view("result")
+    let error = value.get_view("error")
+    let id = value.get_view("id")
+    if value.get_view("method") is .Some(method) {
+        if result.is_some() || error.is_some() { fail invalid("RPC request contains response fields") }
+        if !(method is .Str(name) && !name.is_empty()) { fail invalid("RPC method must be a nonempty string") }
+        if value.get_view("params") is .Some(params) { ensure_named_params(params)? }
+        if id is .Some(key) { check_rpc_id(key)? }
+        return .Call
+    }
+    let .Some(key) = id else { fail invalid("RPC response is missing an id") }
+    check_rpc_id(key)?
+    if result.is_some() == error.is_some() {
+        fail invalid("RPC response must contain exactly one result or error")
+    }
+    if error is .Some(sent) {
+        if !valid_rpc_error(sent) { fail invalid("RPC response has an invalid error object") }
+        return .Error
+    }
+    .Answer
+}
+
+priv fn check_rpc_id(id: std.json.Value) fails { Error } {
+    if !id.is_str() && !id.is_number() { fail invalid("RPC id must be a string or number") }
+}
+
+priv fn valid_rpc_error(error: std.json.Value) -> bool {
+    let .Object { keys, .. } = error else { return false }
+    for key in keys.view_of() {
+        if key != "code" && key != "message" && key != "data" { return false }
+    }
+    error.get_view("code") is .Some(code) && code.as_i64().is_some()
+        && error.get_view("message") is .Some(message) && message.is_str()
+}
+
+// Invalid requests also echo the id, even if it is a large array or object.
+priv fn take_call(move value: std.json.Value) -> Call {
+    let .Object { keys, values } = move value else { return Call {} }
+    let values = move values
+    let call = Call {}
+    while values.len() > 0 {
+        let field = values.pop()
+        match keys.get(values.len()) {
+            "id" => call.id = .Some(move field),
+            "method" => if move field is .Str(text) { call.method = move text },
+            "params" => call.params = move field,
+            _ => (),
+        }
+    }
+    move call
+}
+
+priv fn error_response(move id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let error = std.json.object()
+    error.push("code", std.json.Value.from_i64(code))
+    error.push("message", .Str(message.clone()))
+    let keys: Vec<str> = ["error", "id", "jsonrpc"]
+    let values: Vec<std.json.Value> = [error.finish(), move id, .Str("2.0")]
+    .Object { keys: move keys.items, values: move values.items }
 }
