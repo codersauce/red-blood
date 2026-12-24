@@ -1,0 +1,264 @@
+// Preview tests from src/editor/edit_history.rs and selective reverts from
+// src/editor.rs and tests/editing.rs. Seed transactions at the buffer boundary
+// so the agent and input dispatchers need not be present.
+namespace red.editor
+
+test "replacement diffs split lines and count changes" {
+    let preview = replacement_diff([history_replace(4, 5, "old\n", "new one\nnew two\n")])
+    assert preview.total == preview.lines.len()
+    assert preview.stat == red.editing.DiffStat { added: 2, removed: 1 }
+    let text = [line.text.clone() for line in preview.lines]
+    assert text == ["@@ line 5 @@", "old", "new one", "new two"]
+    assert preview.lines[3].new_line == .Some(6)
+}
+
+test "a whole document replacement keeps a bounded preview and full counts" {
+    let old_text = ""
+    let new_text = ""
+    for line in 0u64..1_000 { old_text.push("old $line\n") }
+    for line in 0u64..1_500 { new_text.push("new $line\n") }
+    let preview = replacement_diff([history_replace(0, 1_000, move old_text, move new_text)])
+    assert preview.lines.len() == MAX_PREVIEW_LINES
+    assert preview.total == 1 + 1_000 + 1_500
+    assert preview.stat == red.editing.DiffStat { added: 1_500, removed: 1_000 }
+}
+
+test "fallback diffs list bottom up agent hunks in document order" {
+    let preview = replacement_diff([
+        history_replace(30, 31, "thirty\n", "30\n"),
+        history_replace(2, 3, "two\n", "2\n")
+    ])
+    let headers = [line.text.clone() for line in preview.lines if line.kind == .Hunk]
+    assert headers == ["@@ line 3 @@", "@@ line 31 @@"]
+}
+
+test "labels read naturally" {
+    assert age_label(3_000) == "just now"
+    assert age_label(42_000) == "42s ago"
+    assert age_label(5 * 60_000) == "5m ago"
+    assert age_label(3 * 3_600_000) == "3h ago"
+    assert prompt_excerpt("\n  Fix the sign bug\nthen more") == "Fix the sign bug"
+    assert prompt_excerpt("x".repeat(80)).char_count() == 60
+}
+
+test "workspace history labels agent turns shows context and reverts other files" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let original = ""
+        for line in 1u64..=20 { original.push("line $line\n") }
+        let other = red.text.buffer.Buffer.new(services.buffer_ids, .Some("/other.rs"), "other\n")
+        let active = other.id()
+        let document = red.text.buffer.Buffer.new(services.buffer_ids, .Some("/document.rs"), original.clone())
+        let origin = red.text.undo.EditOrigin.Agent { session_id: "session-1", turn_id: "turn-1" }
+        let start = document.position_to_char_idx(red.text.undo.TextPosition.new(9, 0))
+        let id = history_commit(mut document, start, start + 7, "line ten", move origin)?
+        let after = document.contents()
+        assert after == original.replace("line 10\n", "line ten\n")
+        let editor = Editor.test_with_size(services, 100, 30, red.config.Config.default(),
+            red.theme.Theme.default(), [move other, move document])?
+        editor.git.working_directory = std.path.OsPath.from_str("/")
+        let diff = red.editing.line_diff(original, after)
+        insert_edit_preview(mut editor.changes.edit_previews, move id, edit_preview(diff))
+        let prompts: Vec<HistoryPrompt> = [.{ turn_id: .Some("turn-1"), text: "Rename line ten\nplease" }]
+        let payload = history_payload(editor, .Workspace, services.now, prompts)
+        let entry = payload.get("entries")?.at(0)?
+        assert entry.get("file")?.as_str() == .Some("document.rs")
+        assert entry.get_view("edits").is_none()
+        assert entry.get("turn")?.as_u64() == .Some(1)
+        assert entry.get("prompt")?.as_str() == .Some("Rename line ten")
+        assert entry.get("added")?.as_u64() == .Some(1)
+        assert entry.get("removed")?.as_u64() == .Some(1)
+        assert entry.get("applied")?.as_bool() == .Some(true)
+        check_history_context(entry.get("document")?)?
+        let assert .Some(transaction) = entry.get("transaction_id")?.as_str()
+        history_revert(mut editor, transaction, services)?
+        assert current_buffer(editor.documents).id() == active
+        assert editor.buffers()[1].contents() == original
+    }
+}
+
+test "selective revert applies only when the post image still matches" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "abc")
+        let id = history_commit(mut buffer, 0, 1, "", .User)?
+        let _ = history_commit(mut buffer, 1, 2, "", .User)?
+        assert buffer.contents() == "b"
+        let editor = history_editor(services, move buffer)?
+        history_revert(mut editor, id, services)?
+        assert current_buffer(editor.documents).contents() == "ab"
+        assert current_buffer(editor.documents).undo_history().node_count() >= 3
+    }
+}
+
+test "selective revert conflicts at a changed deletion point" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "abc")
+        let id = history_commit(mut buffer, 0, 1, "", .User)?
+        let _ = history_commit(mut buffer, 0, 0, "X", .User)?
+        let editor = history_editor(services, move buffer)?
+        history_revert(mut editor, id, services)?
+        assert current_buffer(editor.documents).contents() == "Xbc"
+        assert editor.notifications.last_error is .Some(message) && message.contains("revert conflict")
+    }
+}
+
+test "selective revert accepts adjacent insertions from one insert transaction" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "")
+        let cursor = red.text.undo.CursorSnapshot.default()
+        buffer.begin_transaction("insert", cursor)
+        for i in 0u64..3 {
+            let position = red.text.undo.TextPosition.new(0, i)
+            let range = red.text.undo.TextRange.insertion(position)
+            let _ = buffer.apply_transactional_replacement(range, "abc"[i..i + 1])
+        }
+        assert buffer.commit_transaction(cursor)
+        assert buffer.contents() == "abc\n"
+        let id = buffer.undo_history().latest_transaction().get()?.id.clone()
+        let editor = history_editor(services, move buffer)?
+        history_revert(mut editor, id, services)?
+        assert current_buffer(editor.documents).contents() == "\n"
+        assert !(editor.notifications.last_error is .Some(message) && message.contains("revert conflict"))
+    }
+}
+
+test "selective revert shifts a replacement past a later left edge insertion" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "abc")
+        let id = history_commit(mut buffer, 1, 2, "B", .User)?
+        assert buffer.contents() == "aBc"
+        let _ = history_commit(mut buffer, 1, 1, "!", .User)?
+        assert buffer.contents() == "a!Bc"
+        let editor = history_editor(services, move buffer)?
+        history_revert(mut editor, id, services)?
+        assert current_buffer(editor.documents).contents() == "a!bc"
+        assert !(editor.notifications.last_error is .Some(message) && message.contains("revert conflict"))
+    }
+}
+
+test "workspace history returns the newest entries and counts the rest" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some("/workspace/many.rs"), "")
+        let cursor = red.text.undo.CursorSnapshot.default()
+        let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 0))
+        for count in 0u64..600 {
+            buffer.begin_transaction("edit $count", cursor)
+            let _ = buffer.apply_transactional_replacement(range, "$count\n")
+            assert buffer.commit_transaction(cursor)
+        }
+
+        let editor = history_editor(services, move buffer)?
+        let payload = editor.edit_history_payload(.Workspace, services.now)
+        let assert .Some(entries) = payload.get_view("entries")
+        assert payload.get("total")?.as_u64() == .Some(600)
+        assert entries.len() == 500
+        assert entries.at(0)?.get("label")?.as_str() == .Some("edit 599")
+        assert entries.at(499)?.get("label")?.as_str() == .Some("edit 100")
+        assert entries.at(0)?.get("applied")?.as_bool() == .Some(true)
+
+        let tree = editor.edit_history_payload(.Buffer, services.now)
+        let assert .Some(nodes) = tree.get_view("entries")
+        assert nodes.len() == 600
+        let first = nodes.at(0)?
+        assert first.get("index")?.as_u64() == .Some(0)
+        assert first.get("label")?.as_str() == .Some("edit 0")
+        assert nodes.at(599)?.get("label")?.as_str() == .Some("edit 599")
+        assert first.get("edits")?.is_array() && first.get("edits")?.len() == 1
+        assert first.get_view("document").is_none() && first.get_view("file").is_none()
+    }
+}
+
+test "a large agent edit reports its full length without offering a full patch" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let original = ""
+        for line in 0u64..600 { original.push("old $line\n") }
+        let after = original.replace("old", "new")
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some("/big.rs"), original.clone())
+        let origin = red.text.undo.EditOrigin.Agent { session_id: "big", turn_id: "" }
+        let id = history_commit(mut buffer, 0, original.char_count(), after, move origin)?
+        let editor = history_editor(services, move buffer)?
+        let diff = red.editing.line_diff(original, after)
+        insert_edit_preview(mut editor.changes.edit_previews, move id, edit_preview(diff))
+
+        let payload = editor.edit_history_payload(.Workspace, services.now)
+        let assert .Some(entries) = payload.get_view("entries")
+        let assert .Some(entry) = entries.at_view(0)
+        let assert .Some(document) = entry.get_view("document")
+        assert document.get("total_lines")?.as_u64() == .Some(1 + 600 + 600)
+        assert document.get("truncated")?.as_bool() == .Some(false)
+        assert document.get("added")?.as_u64() == .Some(600)
+        assert document.get("removed")?.as_u64() == .Some(600)
+        let assert .Some(lines) = document.get_view("lines")
+        let note = lines.at(lines.len() - 1)?
+        assert note.get("kind")?.as_str() == .Some("context")
+        assert note.get("old_line")?.is_null()
+        assert note.get("text")?.as_str() == .Some("… 801 more diff lines not shown (the preview keeps 400)")
+    }
+}
+
+priv fn history_replace(
+    first: u64,
+    end: u64,
+    move old_text: str,
+    move new_text: str
+) -> red.text.undo.TextEdit {
+    let range = red.text.undo.TextRange.new(
+        red.text.undo.TextPosition.new(first, 0), red.text.undo.TextPosition.new(end, 0)
+    )
+    .Replace { range, start_char: 0, old_text: move old_text, new_text: move new_text }
+}
+
+priv fn check_history_context(document: std.json.Value) fails { NotFound } {
+    let lines = document.get("lines")?
+    let rendered: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines.at(i)?
+        let assert .Some(kind) = line.get("kind")?.as_str()
+        let assert .Some(text) = line.get("text")?.as_str()
+        rendered.push("$kind:$text")
+    }
+    assert rendered == [
+        "hunk:@@ -7,7 +7,7 @@", "context:line 7", "context:line 8", "context:line 9",
+        "removed:line 10", "added:line ten", "context:line 11", "context:line 12", "context:line 13"
+    ]
+}
+
+priv fn history_commit(
+    mut buffer: red.text.buffer.Buffer,
+    start: u64,
+    end: u64,
+    replacement: str,
+    move origin: red.text.undo.EditOrigin
+) -> str needs { TransactionServices } fails { NotFound } {
+    let cursor = red.text.undo.CursorSnapshot.default()
+    let range = red.text.undo.TextRange.new(buffer.char_idx_to_position(start), buffer.char_idx_to_position(end))
+    buffer.begin_transaction_with_origin("edit", cursor, move origin)
+    let _ = buffer.apply_transactional_replacement(range, replacement)
+    let _ = buffer.commit_transaction(cursor)
+    buffer.undo_history().latest_transaction().get()?.id.clone()
+}
+
+priv fn history_editor(
+    services: Services,
+    move buffer: red.text.buffer.Buffer
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    Editor.test_with_size(services, 80, 24, red.config.Config.default(), red.theme.Theme.default(), [move buffer])?
+}
+
+priv fn history_revert(
+    mut editor: Editor,
+    id: str,
+    services: Services
+) needs { TextEditServices } fails { Error } {
+    revert_transaction(
+        mut editor.documents, editor.settings, mut editor.syntax, mut editor.layout, mut editor.screen,
+        mut editor.marks, mut editor.search, mut editor.changes, mut editor.notifications,
+        editor.git.working_directory, id, services
+    )?
+}

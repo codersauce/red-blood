@@ -1,4 +1,5 @@
 // Attributed undo history and bounded previews from src/editor/edit_history.rs.
+// Revert from src/editor.rs addresses the owning buffer directly (improvement 2).
 namespace red.editor
 
 /// Agent edits keep surrounding lines from both images at application time.
@@ -25,6 +26,21 @@ pub enum EditHistoryScope {
     Workspace
 }
 
+@derive(Copy)
+priv struct HistoryCandidate {
+    priv timestamp: red.text.undo.Timestamp
+    priv index: u64
+    priv slot: u64
+    priv applied: bool = false
+}
+
+// User messages without a turn ID still count towards the turn number.
+@derive(Copy)
+priv struct HistoryPrompt {
+    priv turn_id: Option<view str>
+    priv text: view str
+}
+
 /// Previews kept for recent agent transactions.
 priv const MAX_EDIT_PREVIEWS: u64 = 256
 /// Unchanged lines shown around each change.
@@ -42,7 +58,154 @@ pub fn Editor.edit_history_payload(
     scope: EditHistoryScope,
     now: red.config.NotificationTime
 ) -> std.json.Value {
-    todo.port("src/editor/edit_history.rs:72 Editor.edit_history_payload")
+    let prompts: Vec<HistoryPrompt> = if scope == .Workspace { history_user_prompts(editor) } else { [] }
+    history_payload(editor, scope, now, prompts)
+}
+
+priv fn history_payload(
+    editor: Editor,
+    scope: EditHistoryScope,
+    now: red.config.NotificationTime,
+    prompts: [HistoryPrompt]
+) -> std.json.Value {
+    let candidates: Vec<HistoryCandidate> = []
+    let with_edits = scope == .Buffer
+    if with_edits {
+        add_history_candidates(mut candidates, current_buffer(editor.documents), active_index(editor.documents))
+    } else {
+        for slot in 0..editor.documents.buffers.len() {
+            let buffer: view red.text.buffer.Buffer = editor.documents.buffers[slot]
+            if buffer.file.is_some() && !history_scratch_buffer(editor, buffer.id()) {
+                add_history_candidates(mut candidates, buffer, slot)
+            }
+        }
+    }
+
+    let total = candidates.len()
+    if !with_edits {
+        candidates.sort_by { a, b =>
+            if a.timestamp == b.timestamp { b.index.cmp(a.index) } else { b.timestamp.cmp(a.timestamp) }
+        }
+        candidates.truncate(MAX_HISTORY_ENTRIES)
+    }
+    let now_ms = std.num.max(now.wall.ns, 0).to_u64() / 1_000_000
+    let entries: Vec<std.json.Value> = Vec.with_capacity(candidates.len())
+    for candidate in candidates {
+        if history_entry(editor, candidate, with_edits, now_ms, prompts) is .Some(entry) {
+            entries.push(move entry)
+        }
+    }
+    // ObjectBuilder.push copies its value. Move the entire tree into the response once.
+    let keys: Vec<str> = ["scope", "entries", "total"]
+    let values: Vec<std.json.Value> = [
+        .Str(if with_edits { "buffer" } else { "workspace" }),
+        .List(move entries.items),
+        std.json.Value.from_u64(total)
+    ]
+    .Object { keys: move keys.items, values: move values.items }
+}
+
+// Node indices are dense within each history. Only the path from current to
+// the virtual root is applied, even if a newer sibling sorts ahead of it.
+priv fn add_history_candidates(
+    mut candidates: Vec<HistoryCandidate>,
+    buffer: red.text.buffer.Buffer,
+    slot: u64
+) {
+    let history = buffer.undo_history()
+    let base = candidates.len()
+    let parents: Vec<Option<u64>> = Vec.with_capacity(history.node_count())
+    history.node_summaries { index, parent, timestamp =>
+        candidates.push(HistoryCandidate { timestamp, index, slot })
+        parents.push(parent)
+    }
+    let cursor = history.current_index()
+    while cursor is .Some(index) {
+        candidates[base + index].applied = true
+        cursor = parents[index]
+    }
+}
+
+priv fn history_entry(
+    editor: Editor,
+    candidate: HistoryCandidate,
+    with_edits: bool,
+    now_ms: u64,
+    prompts: [HistoryPrompt]
+) -> Option<std.json.Value> {
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[candidate.slot]
+    let history = buffer.undo_history()
+    let entry = history.undo_tree_entry(candidate.index, with_edits)?
+    let transaction = history.node_transaction(candidate.index)?
+    let value = std.json.Value.parse(std.json.encode(entry)) ?? std.json.Value.Null
+    if with_edits { return .Some(move value) }
+
+    let .Object { keys, values } = value else { return .Some(.Null) }
+    let fields = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != "edits" { fields.push(keys[i], values[i]) }
+    }
+
+    let path = history_buffer_name(editor.git.working_directory, buffer)
+    let elapsed = if candidate.timestamp.high > 0 { 0 } else { now_ms.saturating_sub(candidate.timestamp.low) }
+    fields.push("file", .Str(path.clone()))
+    fields.push("buffer_id", std.json.Value.from_u64(buffer.id().as_u64()))
+    fields.push("applied", .Bool(candidate.applied))
+    fields.push("age", .Str(age_label(elapsed)))
+    if editor.changes.edit_previews.previews.get_view(entry.transaction_id) is .Some(preview) {
+        add_history_document(mut fields, entry.transaction_id, path, preview)
+    } else {
+        let preview = replacement_diff(transaction.edits)
+        add_history_document(mut fields, entry.transaction_id, path, preview)
+    }
+    if entry.origin is .Agent { turn_id, .. } && agent_turn_summary(prompts, turn_id) is .Some((turn, prompt)) {
+        fields.push("turn", std.json.Value.from_u64(turn))
+        fields.push("prompt", .Str(move prompt))
+    }
+    .Some(fields.finish())
+}
+
+priv fn add_history_document(
+    mut fields: std.json.ObjectBuilder,
+    transaction_id: str,
+    path: str,
+    preview: EditPreview
+) {
+    let lines: Vec<std.json.Value> = []
+    for line in preview.lines {
+        lines.push(history_line(transaction_id, lines.len(), line))
+    }
+    // The workspace hides meta lines. Show omissions as unnumbered context
+    // and mark the document complete so it offers no unavailable full patch.
+    let omitted = preview.total.saturating_sub(lines.len())
+    if omitted > 0 {
+        let note = red.editing.DiffLine {
+            kind: .Context,
+            text: "… $omitted more diff lines not shown (the preview keeps $MAX_PREVIEW_LINES)"
+        }
+        lines.push(history_line(transaction_id, lines.len(), note))
+    }
+    fields.push("added", std.json.Value.from_u64(preview.stat.added))
+    fields.push("removed", std.json.Value.from_u64(preview.stat.removed))
+    let document = std.json.object()
+    document.push("path", .Str(path.clone()))
+    document.push("lines", .List(move lines.items))
+    document.push("added", std.json.Value.from_u64(preview.stat.added))
+    document.push("removed", std.json.Value.from_u64(preview.stat.removed))
+    document.push("total_lines", std.json.Value.from_u64(preview.total))
+    document.push("truncated", .Bool(false))
+    fields.push("document", document.finish())
+}
+
+priv fn history_line(transaction_id: str, index: u64, line: red.editing.DiffLine) -> std.json.Value {
+    let item = std.json.object()
+    item.push("id", .Str("$transaction_id:$index"))
+    item.push("text", .Str(line.text.clone()))
+    let assert .Ok(kind) = try std.json.Value.parse(std.json.encode(line.kind))
+    item.push("kind", kind)
+    item.push("old_line", if line.old_line is .Some(n) { std.json.Value.from_u64(n) } else { .Null })
+    item.push("new_line", if line.new_line is .Some(n) { std.json.Value.from_u64(n) } else { .Null })
+    item.finish()
 }
 
 priv fn insert_edit_preview(
@@ -50,7 +213,14 @@ priv fn insert_edit_preview(
     move transaction_id: str,
     move preview: EditPreview
 ) {
-    todo.port("src/editor/edit_history.rs:38 insert_edit_preview")
+    if !previews.previews.contains(transaction_id) {
+        previews.order.push_back(transaction_id.clone())
+    }
+    previews.previews.insert(move transaction_id, move preview)
+    while previews.order.len() > MAX_EDIT_PREVIEWS {
+        let assert .Some(oldest) = previews.order.pop_front()
+        let _ = previews.previews.remove(oldest)
+    }
 }
 
 priv fn edit_preview(diff: red.editing.LineDiff) -> EditPreview {
@@ -59,11 +229,112 @@ priv fn edit_preview(diff: red.editing.LineDiff) -> EditPreview {
 }
 
 priv fn history_display_path(working_directory: std.path.OsPath, file: str) -> str {
-    todo.port("src/editor/edit_history.rs:201 history_display_path")
+    statusline_strip_prefix(file, working_directory) ?? file.clone()
+}
+
+priv fn history_buffer_name(working_directory: std.path.OsPath, buffer: red.text.buffer.Buffer) -> str {
+    if buffer.file is .Some(file) { return history_display_path(working_directory, file) }
+    buffer.name().to_owned()
+}
+
+priv fn history_scratch_buffer(editor: Editor, id: red.text.buffer.BufferId) -> bool {
+    if red.config.disabled(.Plugins) { return false }
+    todo.port("src/editor/edit_history.rs:83 plugin scratch buffers")
+}
+
+priv fn history_user_prompts(editor: Editor) -> Vec<HistoryPrompt> from { editor } {
+    if red.config.disabled(.Agents) { return [] }
+    todo.port("src/editor/edit_history.rs:214 agent conversation snapshot and root")
+}
+
+/// One-based turn number and a short excerpt of the prompt that started it.
+priv fn agent_turn_summary(prompts: [HistoryPrompt], turn_id: str) -> Option<(u64, str)> {
+    for i in 0..prompts.len() {
+        if prompts[i].turn_id is .Some(id) && id == turn_id {
+            return .Some((i + 1, prompt_excerpt(prompts[i].text)))
+        }
+    }
+    .None
+}
+
+priv fn prompt_excerpt(text: str) -> str {
+    for line in text.lines_views() {
+        let trimmed = line.trim_view()
+        if trimmed.is_empty() { continue }
+        if trimmed.char_count() <= MAX_PROMPT_CHARS { return trimmed.to_owned() }
+        let cut = red.text.unicode_utils.truncate_chars(trimmed, MAX_PROMPT_CHARS - 1)
+        return "${cut.trim_end_view()}…"
+    }
+    ""
+}
+
+priv fn age_label(elapsed_ms: u64) -> str {
+    let seconds = elapsed_ms / 1000
+    if seconds < 10 { return "just now" }
+    if seconds < 60 { return "${seconds}s ago" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86_400 { return "${seconds / 3600}h ago" }
+    "${seconds / 86_400}d ago"
+}
+
+/// A diff rendered from the transaction's own replacements. Line numbers
+/// refer to the document at the time of each replacement.
+priv fn replacement_diff(edits: [red.text.undo.TextEdit]) -> EditPreview {
+    let preview = EditPreview { lines: [], stat: red.editing.DiffStat.default(), total: 0 }
+    // Agent hunks arrive bottom up. Sort indices stably to avoid copying the images.
+    let order: Vec<u64> = []
+    for i in 0..edits.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let .Replace { range: left, .. } = edits[a]
+        let .Replace { range: right, .. } = edits[b]
+        if left.start.line != right.start.line { left.start.line.cmp(right.start.line) }
+        else { left.start.character.cmp(right.start.character) }
+    }
+    for index in order {
+        let .Replace { range, old_text, new_text, .. } = edits[index]
+        let start = range.start.line + 1
+        preview.total += 1
+        if preview.lines.len() < MAX_PREVIEW_LINES {
+            preview.lines.push(.{ kind: .Hunk, text: "@@ line $start @@" })
+        }
+        add_replacement_lines(mut preview, start, old_text, .Removed)
+        add_replacement_lines(mut preview, start, new_text, .Added)
+    }
+    move preview
+}
+
+// Count the complete replacement, but only materialize the displayed prefix.
+// A trailing LF terminates the last row and all trailing CRs are stripped.
+priv fn add_replacement_lines(
+    mut preview: EditPreview,
+    start: u64,
+    text: str,
+    kind: red.editing.DiffLineKind
+) {
+    let at: u64 = 0
+    let offset: u64 = 0
+    while at < text.len() {
+        let next = text.find_from("\n", at) ?? text.len()
+        if preview.lines.len() < MAX_PREVIEW_LINES {
+            let end = next
+            while end > at && text.byte(end - 1) == '\r' { end -= 1 }
+            preview.lines.push(red.editing.DiffLine {
+                kind, text: red.editing.preview_line_text(text[at..end]),
+                old_line: if kind == .Removed { .Some(start + offset) } else { .None },
+                new_line: if kind == .Added { .Some(start + offset) } else { .None }
+            })
+        }
+        offset += 1
+        at = next + 1
+    }
+    preview.total += offset
+    if kind == .Added { preview.stat.added += offset } else { preview.stat.removed += offset }
 }
 
 priv fn transaction_buffer_index(documents: Documents, transaction_id: str) -> Option<u64> {
-    todo.port("src/editor/edit_history.rs:227 transaction_buffer_index")
+    documents.buffers.find_index { buffer =>
+        buffer.undo_history().transaction_by_id(transaction_id).is_some()
+    }
 }
 
 /// Reverts one recorded transaction in whichever open buffer owns it.
@@ -84,5 +355,57 @@ priv fn revert_transaction(
     transaction_id: str,
     services: Services
 ) needs { TextEditServices } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:9345 revert_transaction")
+    let now = services.now.monotonic
+    let .Some(index) = transaction_buffer_index(documents, transaction_id) else {
+        set_routine_warning(mut notifications, .Some("That edit is no longer in an open buffer's history"), now)
+        return
+    }
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    let id = buffer.id()
+    let name = history_buffer_name(working_directory, buffer)
+    let assert .Some(transaction) = buffer.undo_history().transaction_by_id(transaction_id)
+    let who = if transaction.origin is .Agent { .. } { "agent edit" } else { "edit" }
+    let edits = buffer.prepare_revert(transaction_id) catch {
+        error => {
+            let message = "revert conflict in $name: ${error.message}; later edits changed the same text"
+            set_routine_warning(mut notifications, .Some(move message), now)
+            return
+        }
+    }
+
+    let edit = track_document_edit(
+        mut documents, settings, mut syntax, screen, mut changes.publication, id, .All(false)
+    )
+    defer finish_document_edit(
+        mut documents, mut syntax, mut layout, mut screen, mut search, mut changes, move edit
+    )
+    apply_revert(mut documents.buffers[index], mut marks, mut screen, move edits, "revert $who $name")
+    finish_document_edit(mut documents, mut syntax, mut layout, mut screen, mut search, mut changes, edit.take())
+    notify_change_at(mut changes, id)
+    if changes.replay is .Idle && changes.block_replay_depth == 0 && changes.publication.tracking.is_empty() {
+        let _ = flush_edit_batch_changes(
+            documents, settings, screen, mut notifications, mut changes.publication, services
+        )?
+    }
+    let message = "Reverted the $who in $name; the buffer is unsaved and u in it undoes the revert"
+    set_quiet_message(mut notifications, .Some(move message), now)
+}
+
+priv fn apply_revert(
+    mut buffer: red.text.buffer.Buffer,
+    mut marks: Marks,
+    mut screen: Screen,
+    move edits: Vec<red.text.undo.RevertEdit>,
+    move label: str
+) needs { TransactionServices } {
+    edits.sort_by { a, b => a.start_char.cmp(b.start_char) }
+    edits.reverse()
+    begin_transaction(mut buffer, screen, move label)
+    for edit in edits {
+        let _ = replace_scalars(
+            mut buffer, mut marks, mut screen, edit.start_char, edit.end_char, edit.replacement
+        )
+    }
+    let cursor = document_cursor_snapshot(buffer, screen)
+    let _ = commit_transaction(mut buffer, cursor)
 }
