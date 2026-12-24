@@ -494,12 +494,17 @@ impl Editor {
         lsp.downcast_mut().filter(|_| scripted::enabled())
     }
 
-    #[doc(hidden)]
-    pub async fn replay_input(&mut self, input: Input) -> anyhow::Result<()> {
+    /// The time since the last input doesn't count for the servers.
+    fn forget_idle_time(&mut self) {
         let idle = self.recorder.done.map(|done| done.elapsed());
         if let (Some(idle), Some(manager)) = (idle, self.scripted_manager()) {
             crate::lsp::manager::recorder::postpone(manager, idle, true);
         }
+    }
+
+    #[doc(hidden)]
+    pub async fn replay_input(&mut self, input: Input) -> anyhow::Result<()> {
+        self.forget_idle_time();
         let result = self.replay_one(input).await;
         self.recorder.done = Some(Instant::now());
         result
