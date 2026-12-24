@@ -1,0 +1,221 @@
+// Bounded lines from src/session_ipc.rs and src/framing.rs. The owner's poll loop
+// and the timed client share nonblocking steps in place of Tokio futures.
+namespace red.session.ipc
+
+/// Retain read-ahead across handshakes, inputs and clipboard replies.
+pub struct FrameReader {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv start: u64 = 0
+    priv scanned: u64 = 0
+}
+
+/// WouldBlock preserves the partial line and deadline. EOF inside a line fails.
+pub enum FrameRead {
+    Pending
+    Eof
+    Line(std.bytes.Bytes)
+}
+
+pub bundle Transport = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+// Limit read-ahead to one chunk, even if many lines are already queued.
+priv const READ_CHUNK: u64 = 8192
+priv const TOO_LARGE: str = "detach IPC frame is too large"
+
+pub fn FrameReader.new() -> FrameReader {
+    FrameReader {}
+}
+
+/// Shared by timed reads and the owner's poll loop. Drain read-ahead before waiting.
+/// At exactly the limit without LF, distinguish EOF from an extra byte (framing.rs).
+pub fn read_ready(
+    mut reader: FrameReader,
+    stream: std.os.Fd
+) -> FrameRead needs { Transport } fails { Error } {
+    prepare_socket(stream)?
+    read_available(mut reader, stream, .None)?
+}
+
+/// Advance the offset without waiting. True means the entire line was sent.
+pub fn write_ready(
+    stream: std.os.Fd,
+    line: std.bytes.Bytes,
+    mut written: u64
+) -> bool needs { Transport } fails { Error } {
+    if line.len() > MAX_FRAME_BYTES { fail Error { message: TOO_LARGE.clone() } }
+    if written >= line.len() { return true }
+    prepare_socket(stream)?
+    let count = std.sys.Net.send_from(stream, line, written) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false,
+        std.sys.IoError { kind: .Other(code), .. } if code == std.os.EINTR => return false,
+        e => fail frame_io_error(e),
+    }
+    if count == 0 { fail Error { message: "write zero" } }
+    written += count
+    written == line.len()
+}
+
+pub fn read_frame(
+    mut reader: FrameReader,
+    stream: std.os.Fd
+) -> Option<std.bytes.Bytes> needs { Transport } fails { Error } {
+    read_until(mut reader, stream, .None, "")?
+}
+
+pub fn read_frame_with_timeout(
+    mut reader: FrameReader,
+    stream: std.os.Fd,
+    duration: u64,
+    message: str
+) -> Option<std.bytes.Bytes> needs { Transport } fails { Error } {
+    let deadline = std.sys.Clock.now().saturating_add(duration)
+    read_until(mut reader, stream, .Some(deadline), message)?
+}
+
+/// Use nonblocking send_from and one absolute deadline for all partial writes.
+pub fn write_frame(stream: std.os.Fd, line: std.bytes.Bytes) needs { Transport } fails { Error } {
+    let deadline = std.sys.Clock.now().saturating_add(CLIENT_WRITE_TIMEOUT)
+    let written: u64 = 0
+    if write_ready(stream, line, mut written)? { return }
+
+    let poller = frame_poller(stream, .Writable)?
+    defer close_frame_poller(mut poller)?
+    loop {
+        wait_ready(mut poller, .Some(deadline), "detach IPC client write timed out")?
+        if write_ready(stream, line, mut written)? { return }
+    }
+}
+
+priv fn read_until(
+    mut reader: FrameReader,
+    stream: std.os.Fd,
+    deadline: Option<u64>,
+    message: str
+) -> Option<std.bytes.Bytes> needs { Transport } fails { Error } {
+    prepare_socket(stream)?
+    let result = read_available(mut reader, stream, deadline)?
+    if result is .Pending {
+        let poller = frame_poller(stream, .Readable)?
+        defer close_frame_poller(mut poller)?
+        while result is .Pending {
+            wait_ready(mut poller, deadline, message)?
+            result = read_available(mut reader, stream, deadline)?
+        }
+    }
+    if move result is .Line(line) { return .Some(move line) }
+    .None
+}
+
+priv fn read_available(
+    mut reader: FrameReader,
+    stream: std.os.Fd,
+    deadline: Option<u64>
+) -> FrameRead needs { Transport } fails { Error } {
+    loop {
+        let length = reader.pending.len()
+        let end = std.bytes.find_byte(reader.pending, reader.scanned, length, '\n')
+        if end < length { return .Line(reader.take_line(end + 1)) }
+
+        // Compact only when refilling, so many short lines cost one pass.
+        reader.pending.consume(reader.start)
+        reader.start = 0
+        reader.scanned = reader.pending.len()
+        let remaining = MAX_FRAME_BYTES - reader.scanned
+        let amount = if remaining == 0 { 1 } else { std.num.min(READ_CHUNK, remaining) }
+        let count = std.sys.Net.recv_upto(stream, mut reader.pending, amount) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .Pending,
+            std.sys.IoError { kind: .Other(code), .. } if code == std.os.EINTR => {
+                if deadline is .Some(limit) && std.sys.Clock.now() >= limit { return .Pending }
+                continue
+            },
+            e => fail frame_io_error(e),
+        }
+        if count == 0 {
+            if reader.pending.is_empty() { return .Eof }
+            reader.pending.clear()
+            reader.scanned = 0
+            fail Error { message: "detach IPC frame ended before newline" }
+        }
+        if remaining == 0 {
+            // Keep the probe byte for the next read, like BufReader.fill_buf.
+            reader.pending.consume(MAX_FRAME_BYTES)
+            reader.scanned = 0
+            fail Error { message: TOO_LARGE.clone() }
+        }
+        if deadline is .Some(limit) && std.sys.Clock.now() >= limit { return .Pending }
+    }
+}
+
+priv fn FrameReader.take_line(mut reader: FrameReader, end: u64) -> std.bytes.Bytes {
+    if end == reader.pending.len() {
+        reader.pending.consume(reader.start)
+        reader.start = 0
+        reader.scanned = 0
+        return std.mem.replace(mut reader.pending, move std.bytes.Bytes.new())
+    }
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(reader.pending.view_range(reader.start, end))
+    reader.start = end
+    reader.scanned = end
+    move line
+}
+
+priv fn prepare_socket(stream: std.os.Fd) needs { std.sys.Net } fails { Error } {
+    std.sys.Net.set_nonblocking(stream, true) catch { e => fail frame_io_error(e) }
+}
+
+priv fn frame_poller(
+    stream: std.os.Fd,
+    interest: std.sys.InterestFlag
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller = std.sys.Poll.open() catch { e => fail frame_io_error(e) }
+    errdefer { let _ = try close_frame_poller(mut poller) }
+    std.sys.Poll.register_fd(
+        mut poller, stream.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(interest)
+    ) catch { e => fail frame_io_error(e) }
+    move poller
+}
+
+priv fn close_frame_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } fails { Error } {
+    std.sys.Poll.close(mut poller) catch { e => fail frame_io_error(e) }
+}
+
+priv fn wait_ready(
+    mut poller: std.sys.Poller,
+    deadline: Option<u64>,
+    message: str
+) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        let timeout = deadline.map { move limit => limit.saturating_sub(now) }
+        if timeout is .Some(0) { fail Error { message: message.clone() } }
+        let count = std.sys.Poll.wait(mut poller, mut events, timeout) catch {
+            e => fail frame_io_error(e)
+        }
+        if count > 0 {
+            if deadline is .Some(limit) && std.sys.Clock.now() >= limit {
+                fail Error { message: message.clone() }
+            }
+            return
+        }
+    }
+}
+
+priv fn frame_io_error(error: std.sys.IoError) -> Error {
+    let code = match error.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .Other(code) => code,
+        .UnexpectedEof => return Error { message: error.kind.message() },
+    }
+    Error { message: "${error.kind.message()} (os error $code)" }
+}

@@ -1,0 +1,177 @@
+// Fragmentation and EOF from src/framing.rs and src/headless/mod.rs.
+// Unix pairs exercise the same transport as src/session_ipc.rs.
+namespace red.session.ipc
+
+test "read-ahead survives a fragmented line and two lines in one write" {
+    provide { std.sys.Host } {
+        let (writer, stream) = std.sys.Unix.pair()?
+        defer std.sys.Net.close(move writer)?
+        defer std.sys.Net.close(move stream)?
+        let reader = FrameReader.new()
+        let line = b"123\n"
+        for i in 0..line.len() {
+            std.sys.Net.send(writer, line[i..i + 1])?
+            let result = read_ready(mut reader, stream)?
+            if i + 1 < line.len() {
+                assert result is .Pending
+            } else {
+                assert result is .Line(bytes) && bytes.view_of().eq(line)
+            }
+        }
+
+        let lines = std.bytes.Bytes.new()
+        lines.push_bytes(line)
+        lines.push_bytes(line)
+        write_frame(writer, lines)?
+        assert read_frame(mut reader, stream)? is .Some(first) && first.view_of().eq(line)
+        assert read_ready(mut reader, stream)? is .Line(second) && second.view_of().eq(line)
+    }
+}
+
+test "a peer closing in the middle of a heartbeat leaves an unterminated frame" {
+    provide { std.sys.Host } {
+        let (writer, stream) = std.sys.Unix.pair()?
+        defer std.sys.Net.close(move stream)?
+        let reader = FrameReader.new()
+        {
+            defer std.sys.Net.close(move writer)?
+            std.sys.Net.send(writer, r#"{"type":"heartbeat"}"#)?
+            assert read_ready(mut reader, stream)? is .Pending
+        }
+        let result = try read_frame(mut reader, stream)
+        assert result is .Err(e) && e.message == "detach IPC frame ended before newline"
+    }
+}
+
+test "silent peers do not hold client reads forever" {
+    provide { std.sys.Host } {
+        let (writer, stream) = std.sys.Unix.pair()?
+        defer std.sys.Net.close(move writer)?
+        defer std.sys.Net.close(move stream)?
+        let reader = FrameReader.new()
+        let result = try read_frame_with_timeout(mut reader, stream, 20_000_000, "test response timed out")
+        assert result is .Err(e) && e.message == "test response timed out"
+    }
+}
+
+test "Rust byte limits include the newline on both read and write" {
+    provide { std.sys.Host } {
+        for row in std.sys.Fs.read_text(RECORDINGS)?.lines() {
+            let record = std.json.Cursor.new(row)
+            let input = record.index(1)?
+            let answer = record.index(2)?
+            match record.index(0)?.as_str()? {
+                "spaces" => check_spaces(input.index(0)?.as_u64()?, input.index(1)?.as_bool()?, answer)?,
+                "written" => check_written(input.as_u64()?, answer)?,
+                _ => (),
+            }
+        }
+    }
+}
+
+priv fn check_spaces(
+    length: u64,
+    ended: bool,
+    answer: std.json.Cursor
+) needs { Transport, std.sys.Unix, std.r#test.Asserts }
+    fails { std.sys.IoError, Error, std.json.Bad } {
+    assert length <= MAX_FRAME_BYTES
+    let (writer, stream) = std.sys.Unix.pair()?
+    defer std.sys.Net.close(move writer)?
+    defer std.sys.Net.close(move stream)?
+    let reader = FrameReader.new()
+
+    feed_prefix(writer, stream, mut reader, length, ' ')?
+    if ended { std.sys.Net.send(writer, b"\n")? }
+    std.sys.Net.shutdown_write(writer)?
+
+    let result = try read_frame(mut reader, stream)
+    if answer.kind()? is .Null {
+        assert result is .Ok(.None)
+        return
+    }
+    let expected = answer.field("error")?.as_str()?
+    if expected.starts_with("EOF while parsing") {
+        // An exactly full whitespace line reaches the JSON parser in Rust.
+        let .Ok(.Some(bytes)) = result else {
+            assert false
+            return
+        }
+        assert bytes.len() == length + 1
+        assert bytes.byte(length) == '\n'
+        assert (try decode_client(bytes)).is_err()
+    } else {
+        assert result is .Err(e) && e.message == expected
+    }
+}
+
+// src/headless/mod.rs:rejects_oversized_frames_before_the_delimiter_arrives
+test "the first excess byte rejects a frame even while the peer is still open" {
+    provide { std.sys.Host } {
+        let (writer, stream) = std.sys.Unix.pair()?
+        defer std.sys.Net.close(move writer)?
+        defer std.sys.Net.close(move stream)?
+        let reader = FrameReader.new()
+        feed_prefix(writer, stream, mut reader, MAX_FRAME_BYTES, 'x')?
+        std.sys.Net.send(writer, b"x")?
+        let result = try read_ready(mut reader, stream)
+        assert result is .Err(e) && e.message == "detach IPC frame is too large"
+    }
+}
+
+// Interleave the two ends so neither needs a 2 MiB socket buffer.
+priv fn feed_prefix(
+    writer: std.os.Fd,
+    stream: std.os.Fd,
+    mut reader: FrameReader,
+    length: u64,
+    byte: u8
+) needs { Transport, std.r#test.Asserts } fails { std.sys.IoError, Error } {
+    assert length <= 2 * 1024 * 1024
+    let chunk: [u8; 8192] = [byte; 8192]
+    let remaining = length
+    while remaining > 0 {
+        let count = std.num.min(remaining, chunk.len())
+        std.sys.Net.send(writer, chunk[..count])?
+        assert read_ready(mut reader, stream)? is .Pending
+        remaining -= count
+    }
+}
+
+priv fn check_written(
+    length: u64,
+    answer: std.json.Cursor
+) needs { Transport, std.sys.Unix, std.r#test.Asserts }
+    fails { std.sys.IoError, Error, std.json.Bad } {
+    assert length <= MAX_FRAME_BYTES
+    let message = ServerMessage.Error("x".repeat(length))
+    if answer.kind()? is .Str {
+        let error = (try encode_server(message)).err()
+        assert error.map { move e => move e.message } == .Some(answer.as_str()?)
+        return
+    }
+
+    let line = encode_server(message)?
+    let (writer, stream) = std.sys.Unix.pair()?
+    defer std.sys.Net.close(move writer)?
+    defer std.sys.Net.close(move stream)?
+    let reader = FrameReader.new()
+    let written: u64 = 0
+
+    // Leave the peer stalled until send_from stops making progress.
+    while written < line.len() {
+        let before = written
+        let done = write_ready(writer, line, mut written)?
+        assert done == (written == line.len())
+        if written == before { break }
+    }
+    while written < line.len() {
+        assert read_ready(mut reader, stream)? is .Pending
+        let before = written
+        let done = write_ready(writer, line, mut written)?
+        assert done == (written == line.len())
+        assert written > before
+    }
+    let result = read_frame(mut reader, stream)?
+    assert result is .Some(bytes) && bytes.view_of().eq(line)
+}
