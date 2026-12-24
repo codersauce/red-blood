@@ -21,10 +21,9 @@ pub enum WorkspaceEditOperation {
     Delete { uri: str, recursive: bool, ignore_if_not_exists: bool }
 }
 
-@std.Json(rename_all: "camelCase")
 priv struct WorkspaceEdit {
     priv changes: Option<std.BTreeMap<str, Vec<TextEdit>>>
-    priv document_changes: Option<Vec<std.json.Value>>
+    priv document_changes: Option<view std.json.Value>
     priv change_annotations: Option<std.BTreeMap<str, ChangeAnnotation>>
 }
 
@@ -34,14 +33,6 @@ priv struct WorkspaceEdit {
 priv struct ChangeAnnotation {
     @std.Json(default)
     priv needs_confirmation: bool
-}
-
-/// One documentChanges entry without a resource kind.
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct TextDocumentEdit {
-    priv text_document: VersionedTextDocument
-    priv edits: Vec<TextEdit>
 }
 
 /// Null or missing version imposes no protocol version check.
@@ -102,54 +93,314 @@ pub fn file_uri(path: std.path.OsPath) -> str needs { std.sys.Fs } fails { LspEr
 }
 
 pub fn file_path(uri: str) -> str fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:147 file_path")
+    decode_uri(uri) catch {
+        error => {
+            let message = match error {
+                .Scheme => "unsupported LSP document URI",
+                .Authority => "unsupported LSP document URI authority",
+                .Escape => "invalid percent escape in LSP document URI",
+                .Utf8 => "LSP document URI is not valid UTF-8",
+            }
+            fail .ProtocolError("$message: $uri")
+        }
+    }
 }
 
 /// Sort changes by URI. Preserve documentChanges order and validate every file URI.
 pub fn workspace_edit_operations(
     value: std.json.Value
 ) -> Vec<WorkspaceEditOperation> fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:160 workspace_edit_operations")
+    let edit = decode_workspace_edit(value)?
+    if edit.changes.is_some() && edit.document_changes.is_some() {
+        fail .ProtocolError("LSP workspace edit included both changes and documentChanges")
+    }
+    if edit.change_annotations is .Some(annotations) {
+        let confirmation = false
+        annotations.for_each { _, annotation =>
+            if annotation.needs_confirmation { confirmation = true }
+        }
+        if confirmation {
+            fail .ProtocolError("LSP workspace edit requires change-annotation confirmation")
+        }
+    }
+
+    let operations: Vec<WorkspaceEditOperation> = []
+    if std.mem.take(mut edit.changes) is .Some(changes) {
+        let changes = move changes
+        while changes.pop_first() is .Some((uri, edits)) {
+            let _ = file_path(uri)?
+            operations.push(.Document(DocumentEdit { uri: move uri, version: .None, edits: move edits }))
+        }
+    } else if edit.document_changes is .Some(.List(changes)) {
+        for i in 0..changes.len() { operations.push(document_change(changes[i])?) }
+    }
+    move operations
 }
 
 /// Text-only callers must reject resource operations.
 pub fn workspace_edits(value: std.json.Value) -> Vec<DocumentEdit> fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:257 workspace_edits")
+    let documents: Vec<DocumentEdit> = []
+    for operation in move workspace_edit_operations(value)? {
+        let .Document(edit) = move operation else {
+            fail .ProtocolError("LSP workspace resource operations require ordered application")
+        }
+        documents.push(move edit)
+    }
+    move documents
 }
 
 pub fn apply_text_edits(contents: rope.Rope, edits: [TextEdit]) -> rope.Rope fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:289 apply_text_edits")
+    // Resolve against one snapshot and build the result in a single forward pass.
+    let original = edit_text(contents.slice(0, contents.len_chars()))
+    let batch = prepare_text_edits(original.as_str(), edits)?
+    rope.Rope.from_str(batch.apply())
 }
 
 /// Return scalar offsets. Reject reversed ranges, missing lines and split surrogates.
 pub fn text_edit_char_range(contents: rope.Rope, range: Range) -> (u64, u64) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:321 text_edit_char_range")
+    let start = edit_scalar_offset(contents, range.start)?
+    let end = edit_scalar_offset(contents, range.end)?
+    if start > end { fail .ProtocolError("LSP text edit ends before it starts") }
+    (start, end)
 }
 
-/// Borrow the immutable batch input for utf16_byte_ranges and ResolvedTextEdits.prepare.
+/// Index lines once so only the replacements need sorting. Validate in input order.
 /// Coincident insertions retain input order. Reject overlaps.
 priv fn prepare_text_edits(
     contents: view str,
     edits: [TextEdit]
 ) -> red.text.unicode_utils.edits.ResolvedTextEdits from { contents } fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:293 prepare_text_edits")
+    let starts = red.text.text_position.line_starts(contents)
+    let replacements: Vec<red.text.unicode_utils.edits.Replacement> = Vec.with_capacity(edits.len())
+    for index in 0..edits.len() {
+        let range = edits[index].range
+        let start = edit_byte_offset(contents, starts, range.start)?
+        let end = edit_byte_offset(contents, starts, range.end)?
+        if start > end { fail .ProtocolError("LSP text edit $index ends before it starts") }
+        replacements.push(red.text.unicode_utils.edits.Replacement {
+            bytes: (start, end),
+            text: edits[index].new_text.clone()
+        })
+    }
+
+    let batch = red.text.unicode_utils.edits.ResolvedTextEdits.prepare(
+        contents, move replacements, .InOrder
+    )
+    let .Some(prepared) = batch else { fail .ProtocolError("LSP text edits overlap") }
+    move prepared
+}
+
+priv fn edit_text(move part: rope.Slice) -> red.text.unicode_utils.Text from { part } {
+    if part.as_str() is .Some(text) { return .Borrowed(text) }
+    .Owned(part.to_str())
+}
+
+priv fn edit_scalar_offset(contents: rope.Rope, position: Position) -> u64 fails { LspError } {
+    let .Some(line) = contents.get_line(position.line) else {
+        fail position_error(position, .MissingLine)
+    }
+    let text = edit_text(line)
+    let byte = edit_column(text.as_str(), position)?
+    contents.line_to_char(position.line) + line.byte_to_char(byte)
+}
+
+priv fn edit_byte_offset(
+    contents: str,
+    starts: [u64],
+    position: Position
+) -> u64 fails { LspError } {
+    let line = position.line
+    if line >= starts.len() { fail position_error(position, .MissingLine) }
+    let start = starts[line]
+    let end = if line + 1 < starts.len() { starts[line + 1] } else { contents.len() }
+    start + edit_column(contents[start..end], position)?
+}
+
+priv fn edit_column(line: str, position: Position) -> u64 fails { LspError } {
+    let body = red.text.unicode_utils.trim_line_ending(line)
+    red.text.text_position.utf16_boundary(body, position.character) catch {
+        error => fail position_error(position, error)
+    }
+}
+
+priv fn document_change(change: std.json.Value) -> WorkspaceEditOperation fails { LspError } {
+    if change.get_view("kind") is .Some(.Str(kind)) {
+        return resource_operation(change, kind)?
+    }
+    let (document, edits) = edit_pair(change, "textDocument", "edits")?
+    let target = edit_record<VersionedTextDocument>(document, ["uri", "version"], false)?
+    let replacements = decode_text_edits(edits)?
+    let _ = file_path(target.uri)?
+    .Document(DocumentEdit {
+        uri: move target.uri,
+        version: target.version,
+        edits: move replacements
+    })
+}
+
+priv fn resource_operation(
+    change: std.json.Value,
+    kind: str
+) -> WorkspaceEditOperation fails { LspError } {
+    match kind {
+        "create" => {
+            let uri = required_uri(change, "uri")?
+            let options = optional_options<DestinationOptions>(change)?
+            .Create { uri, overwrite: options.overwrite, ignore_if_exists: options.ignore_if_exists }
+        },
+        "rename" => {
+            let old_uri = required_uri(change, "oldUri")?
+            let new_uri = required_uri(change, "newUri")?
+            let options = optional_options<DestinationOptions>(change)?
+            .Rename {
+                old_uri,
+                new_uri,
+                overwrite: options.overwrite,
+                ignore_if_exists: options.ignore_if_exists
+            }
+        },
+        "delete" => {
+            let uri = required_uri(change, "uri")?
+            let options = optional_options<DeleteFileOptions>(change)?
+            .Delete {
+                uri,
+                recursive: options.recursive,
+                ignore_if_not_exists: options.ignore_if_not_exists
+            }
+        },
+        _ => fail .ProtocolError("unsupported LSP workspace resource operation: $kind"),
+    }
 }
 
 priv fn required_uri(value: std.json.Value, field: str) -> str fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:271 required_uri")
+    let .Some(.Str(uri)) = value.get_view(field) else {
+        fail .ProtocolError("LSP resource operation is missing $field")
+    }
+    let _ = file_path(uri)?
+    uri.clone()
 }
 
 priv fn optional_options<T: std.Json + Default>(value: std.json.Value) -> T fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:279 optional_options")
+    let .Some(options) = value.get_view("options") else { return Default.default<T>() }
+    if value.get_view("kind") is .Some(.Str("delete")) {
+        return edit_record<T>(options, ["recursive", "ignoreIfNotExists"], true)?
+    }
+    edit_record<T>(options, ["overwrite", "ignoreIfExists"], true)?
 }
 
 priv fn position_error(position: Position, error: red.text.text_position.PositionError) -> LspError {
-    todo.port("src/lsp/edit.rs:337 position_error")
+    let Position { line, character } = position
+    let message = match error {
+        .MissingLine => "LSP position line $line is outside the document",
+        .OutsideLine => "LSP position $line:$character is outside its line",
+        .SplitSurrogate => "LSP position $line:$character splits a UTF-16 character",
+    }
+    .ProtocolError(move message)
 }
 
 /// Decode camelCase keys into ordered maps. Reject malformed annotations and edits.
-priv fn decode_workspace_edit(value: std.json.Value) -> WorkspaceEdit fails { LspError } {
-    fail todo.port<LspError>("src/lsp/edit.rs:64 WorkspaceEdit")
+priv fn decode_workspace_edit(
+    value: std.json.Value
+) -> WorkspaceEdit from { value } fails { LspError } {
+    // Serde also accepts a sequence in declaration order.
+    if !value.is_object() && !(value.is_array() && value.len() == 3) {
+        fail .JsonError("expected workspace edit object or three fields")
+    }
+    let document_changes = edit_member(value, "documentChanges", 1)
+    if document_changes is .Some(changes) {
+        if changes.is_null() { document_changes = .None }
+        else if !changes.is_array() { fail .JsonError("expected an array of document changes") }
+    }
+    WorkspaceEdit {
+        changes: workspace_map(edit_member(value, "changes", 0), decode_text_edits)?,
+        document_changes,
+        change_annotations: workspace_map(edit_member(value, "changeAnnotations", 2), decode_annotation)?
+    }
+}
+
+priv fn edit_member(
+    value: std.json.Value,
+    field: str,
+    index: u64
+) -> Option<view std.json.Value> from { value } {
+    if value.is_array() { value.at_view(index) } else { value.get_view(field) }
+}
+
+@inline
+priv fn workspace_map<T>(
+    field: Option<view std.json.Value>,
+    decode: std.json.Value -> T fails E
+) -> Option<std.BTreeMap<str, T>> fails { LspError, E } {
+    let .Some(entries) = field else { return .None }
+    if entries.is_null() { return .None }
+    let .Object { keys, values } = entries else { fail .JsonError("expected workspace edit map") }
+    // serde_json keeps the final value of each key before decoding the map.
+    let result: std.BTreeMap<str, T> = std.BTreeMap.new()
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if !result.contains(keys[i]) { result.insert(keys[i].clone(), decode(values[i])?) }
+    }
+    .Some(move result)
+}
+
+priv fn decode_annotation(value: std.json.Value) -> ChangeAnnotation fails { LspError } {
+    edit_record<ChangeAnnotation>(value, ["needsConfirmation"], true)?
+}
+
+// Serde allows missing trailing fields in sequences only for defaulted options.
+priv fn edit_record<T: std.Json>(
+    value: std.json.Value,
+    fields: [str],
+    defaulted: bool
+) -> T fails { LspError } {
+    if value.is_array() {
+        if value.len() > fields.len() || (!defaulted && value.len() < fields.len()) {
+            fail .JsonError("wrong number of fields in workspace edit record")
+        }
+    } else if !value.is_object() {
+        fail .JsonError("expected a workspace edit record")
+    }
+    let object = std.json.object()
+    for i in 0..fields.len() {
+        if edit_member(value, fields[i], i) is .Some(item) { object.push(fields[i], item) }
+    }
+    std.json.decode<T>(object.finish().encode()) catch { error => fail .JsonError(error.format()) }
+}
+
+// Read the potentially large lists and replacement strings directly from the JSON tree.
+priv fn decode_text_edits(value: std.json.Value) -> Vec<TextEdit> fails { LspError } {
+    let .List(items) = value else { fail .JsonError("expected an array of text edits") }
+    let edits: Vec<TextEdit> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let (range, text) = edit_pair(items[i], "range", "newText")?
+        let (start, end) = edit_pair(range, "start", "end")?
+        let .Some(new_text) = text.as_str() else { fail .JsonError("expected string for newText") }
+        edits.push(TextEdit {
+            range: Range { start: edit_position(start)?, end: edit_position(end)? },
+            new_text: move new_text
+        })
+    }
+    move edits
+}
+
+priv fn edit_position(value: std.json.Value) -> Position fails { LspError } {
+    let (line, character) = edit_pair(value, "line", "character")?
+    Position {
+        line: line.as_u64() ?? fail .JsonError("expected unsigned line number"),
+        character: character.as_u64() ?? fail .JsonError("expected unsigned character offset")
+    }
+}
+
+priv fn edit_pair(
+    value: std.json.Value,
+    first: str,
+    second: str
+) -> (view std.json.Value, view std.json.Value) from { value } fails { LspError } {
+    if value.is_array() && value.len() != 2 { fail .JsonError("expected $first and $second") }
+    let a = edit_member(value, first, 0) ?? fail .JsonError("missing field $first")
+    let b = edit_member(value, second, 1) ?? fail .JsonError("missing field $second")
+    (a, b)
 }
 
 priv fn absolute_document_path(
