@@ -2,6 +2,14 @@
 // src/plugin/package.rs and src/download.rs. The caller owns capture policy.
 namespace red.system.children
 
+@derive(Copy)
+priv struct Command {
+    priv slice: u64
+    priv sent: u64 = 0
+    priv sealed: bool = false
+    priv error: Option<Error> = .None
+}
+
 /// Runs a short command to its end on a worker of the editor. Registers a local
 /// Poller.waker before admission and drains next before each wait.
 ///
@@ -20,7 +28,23 @@ pub fn Service.run(
     input: [u8],
     deliver: (Stream, [u8]) -> bool
 ) -> Completion needs { Host } fails { Error } {
-    fail todo.port<Error>("src/formatter.rs:186 run and src/download.rs:7 receive")
+    let command = prepare_command(spec, input)?
+    let poller = std.sys.Poll.open() catch { error => fail .Poll(error.kind) }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let wake = poller.waker(std.sys.Token { raw: 1 }) catch { error => fail .Poll(error.kind) }
+    defer std.sys.Waker.release(move wake)
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let id = service.start(move spec, .Some(wake))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if pump_command(service, id, mut command, input, deliver) is .Some(report) {
+            return move report
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None) catch { error => {
+            cancel_command(service, id, mut command, .Poll(error.kind))
+            0u64
+        } }
+    }
 }
 
 /// The same for the command line, where no service runs. Opens one, launches
@@ -31,5 +55,104 @@ pub fn run_alone(
     input: [u8],
     deliver: (Stream, [u8]) -> bool
 ) -> Completion needs { Host, Setup } fails { Error } {
-    fail todo.port<Error>("src/formatter.rs:186 run and src/download.rs:7 receive")
+    let command = prepare_command(spec, input)?
+    let service = Service.open()?
+    defer { let _ = try Service.close(move service) }
+    let driver = open_driver(service)?
+    defer { let _ = close_driver(service, move driver) }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let id = service.start(move spec, .None)?
+    launch_alone(mut driver, service, id)
+    loop {
+        turn(mut driver, service)
+        if pump_command(service, id, mut command, input, deliver) is .Some(report) {
+            return move report
+        }
+        wait_for_children(mut driver, service)
+    }
+}
+
+priv fn launch_alone(mut driver: Driver, service: Service, id: Id) needs { Host } {
+    let dispatched = dispatch_launch(mut driver, service)
+    assert dispatched == .Some(id)
+    let result = launch_dispatched(service)
+    adopt_launch(mut driver, service, id, move result)
+}
+
+priv fn prepare_command(spec: Spec, input: [u8]) -> Command fails { Error } {
+    if spec.keep || !(spec.stdout is .Null | .Chunks) || !(spec.stderr is .Null | .Chunks) {
+        fail .Invalid
+    }
+    if spec.stdin is .Pipe { bytes, .. } {
+        return Command { slice: std.num.min(bytes, CHUNK_BYTES) }
+    }
+    if !input.is_empty() { fail .Invalid }
+    Command { slice: 0, sealed: true }
+}
+
+priv fn cancel_command(service: Service, id: Id, mut command: Command, error: Error) {
+    if command.error.is_some() { return }
+    command.error = .Some(error)
+    command.sealed = true
+    request_stop(service, id, .Some(.Kill), .Some(error))
+}
+
+priv fn pump_command(
+    service: Service,
+    id: Id,
+    mut command: Command,
+    input: [u8],
+    deliver: (Stream, [u8]) -> bool
+) -> Option<Completion> {
+    loop {
+        if std.tasks.scope_cancelled() { cancel_command(service, id, mut command, .Cancelled) }
+        feed_command(service, id, mut command, input)
+        let next = service.next(id) catch { error => {
+            assert false
+            let report = empty_report()
+            report.error = .Some(error)
+            return .Some(move report)
+        } }
+        let .Some(event) = next else { return .None }
+        match move event {
+            .Output { stream, message } => {
+                if command.error.is_none() && !deliver(stream, message.bytes) {
+                    cancel_command(service, id, mut command, .Rejected)
+                }
+            }
+            .Finished(report) => {
+                let report = move report
+                if report.error.is_none() { report.error = command.error }
+                return .Some(move report)
+            }
+            .InputFailed(_) => command.sealed = true
+            .Started | .Closed { .. } | .Written(_) => ()
+        }
+    }
+}
+
+priv fn feed_command(service: Service, id: Id, mut command: Command, input: [u8]) {
+    if command.sealed { return }
+    while command.sent < input.len() {
+        if std.tasks.scope_cancelled() {
+            cancel_command(service, id, mut command, .Cancelled)
+            return
+        }
+        let end = std.num.min(command.sent + command.slice, input.len())
+        let write = try service.write(id, input[command.sent..end])
+        match write {
+            .Ok(_) => command.sent = end
+            .Err(.Full) => return
+            .Err(.Gone) => {
+                command.sealed = true
+                return
+            }
+            .Err(error) => {
+                cancel_command(service, id, mut command, error)
+                return
+            }
+        }
+    }
+    service.close_input(id)
+    command.sealed = true
 }
