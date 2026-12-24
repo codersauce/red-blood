@@ -4,7 +4,37 @@ namespace red.editor
 
 /// The clock stands still, except when a recording says that time goes by.
 priv bundle PluginTestTime = { std.sys.Clock.TestControl, std.sys.Clock }
-priv bundle PluginReplay = { ReplayServices, red.plugin.PluginHost, PluginTestTime, red.system.executable.Native }
+priv bundle PluginReplay = {
+    ReplayServices, red.plugin.PluginHost, PluginTestTime, red.system.executable.Native, PluginFileWorker,
+    PluginStatusWorker, std.sys.Poll
+}
+
+/// Answers can lead to new requests. This only stops a plugin that never ends.
+priv const REPLAYED_ROUNDS: u64 = 1_000
+
+/// A recording never uses the user's trash.
+priv layer NoTrash: red.plugin.filesystem.Trash {
+    fn undo_supported() -> bool { false }
+    fn delete_all(_paths: [std.path.OsPath]) fails { red.plugin.filesystem.Error } {
+        fail red.plugin.filesystem.Error { message: "this replay has no trash" }
+    }
+    fn list() -> Vec<trash.Item> fails { red.plugin.filesystem.Error } { [] }
+    fn restore_all(_items: [trash.Item]) fails { red.plugin.filesystem.Error } {
+        fail red.plugin.filesystem.Error { message: "this replay has no trash" }
+    }
+}
+
+/// The recorded folders aren't in a repository, so Git never starts.
+priv layer NoGit: red.system.children.Programs {
+    fn run(
+        move spec: red.system.children.Spec,
+        _input: [u8],
+        _deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        let _ = move spec
+        fail .Invalid
+    }
+}
 
 /// What `time.now` answers. It counts from the start of the recording, not from the first question.
 priv layer RecordedPluginClock: red.plugin.PluginClock needs { std.sys.Clock } {
@@ -37,12 +67,18 @@ priv fn report_plugin_recording(
     disk: PlayedDisk,
     recording: Recording,
     shared: std.json.Value
-) needs { ReplayHost, PluginTestTime, red.plugin.ModuleFiles, lua.Vm, red.system.executable.Native } {
+) needs {
+    ReplayHost, PluginTestTime, red.plugin.ModuleFiles, lua.Vm, red.system.executable.Native, trash.Unix,
+    std.tasks.Tasks
+} {
     std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 0 })
-    let outcome = provide {
-        DiskInFolder(disk), ModulesInFolder(disk), RecordedPluginClock, NoPluginPrograms, DetachedClipboard,
-        std.sys.Poll.Live
-    } { try play_plugin_recording(recording, shared) }
+    let outcome = provide { red.plugin.filesystem.EntryFiles.Live } {
+        provide {
+            DiskInFolder(disk), ModulesInFolder(disk), EntriesInFolder(disk), RenamesInFolder(disk),
+            RecordedPluginClock, NoPluginPrograms, DetachedClipboard, NoTrash, NoGit,
+            std.sys.Poll.Live
+        } { try play_plugin_recording(recording, shared) }
+    }
     match outcome {
         .Ok(_) => std.sys.Stdio.eprintln("passed ${recording.steps.len()}"),
         .Err(error) => std.sys.Stdio.eprintln("failed ${one_line(error.message)}"),
@@ -52,7 +88,10 @@ priv fn report_plugin_recording(
 priv fn play_plugin_recording(
     recording: Recording,
     shared: std.json.Value
-) needs { ReplayHost, red.plugin.PluginHost, PluginTestTime, red.system.executable.Native, std.sys.Poll } fails { Error } {
+) needs {
+    ReplayHost, red.plugin.PluginHost, PluginTestTime, red.system.executable.Native, PluginFileWorker,
+    PluginStatusWorker, std.sys.Poll
+} fails { Error } {
     let expected = initial_expected(recording)?
     let services = Services {
         buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(), now: replayed_now()
@@ -67,16 +106,23 @@ priv fn play_plugin_recording(
     // Pickers get the mailbox of their worker, and the player answers in its place.
     let (driver, wake) = open_picker_driver()?
     let host = PickerHost.new(red.ui.PickerWorkers.new(wake, wake))
-    std.sys.Waker.release(move wake)
+    let work = PluginWork.new()
+    let search = WorkspaceSearchService.new(red.search.WorkspaceSearch.from_env())
     let played = try {
         let trees = editor.open_trees(false)?
         provide { red.syntax.Trees.Live(move trees), RecordedWallClock } {
             let lent = services.lend()
             lent.pickers = .Some(host)
+            lent.plugin_work = .Some(work)
+            lent.workspace_search = .Some(search)
+            lent.reader_wake = .Some(wake)
             play_plugin_steps(mut editor, recording, move expected, mut lent)?
         }
     }
     PickerHost.close(move host)
+    PluginWork.close(move work)
+    WorkspaceSearchService.close(move search)
+    std.sys.Waker.release(move wake)
     let closed = try std.sys.Poll.close(mut driver)
     (move played)?
     if closed.is_err() { fail Error { message: "the picker's poller didn't close" } }
@@ -141,6 +187,12 @@ priv fn play_plugin_input(
             service_plugin_background(mut editor, mut runtime, services)?
             take_deferred_quit(mut editor)
         },
+        .Answers(milliseconds) => try {
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: (milliseconds * 1_000_000).to_i64() })
+            services.now = replayed_now()
+            answer_replayed_requests(mut editor, mut runtime, services)?
+            take_deferred_quit(mut editor)
+        },
         .Lookup(_) | .Set(_) | .Server(_) | .ServerFails(_) => {
             fail Error { message: "this input doesn't work with plugins" }
         },
@@ -150,6 +202,25 @@ priv fn play_plugin_input(
         .Ok(true) => .Some("quit"),
         .Ok(false) => .None,
     }
+}
+
+/// Rust red answers from threads, and the recorder waited for all of them.
+priv fn answer_replayed_requests(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginReplay } fails { Error } {
+    let assert .Some(work) = services.plugin_work
+    let assert .Some(search) = services.workspace_search
+    let assert .Some(wake) = services.reader_wake
+    service_plugin_background(mut editor, mut runtime, services)?
+    for _ in 0..REPLAYED_ROUNDS {
+        work.run_waiting()
+        search.run_waiting(wake)
+        if work.is_idle() && search.is_idle() { return }
+        service_plugin_background(mut editor, mut runtime, services)?
+    }
+    fail Error { message: "plugins never stopped asking" }
 }
 
 priv fn begin_replayed_scans(mut editor: Editor, services: Services) {

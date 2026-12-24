@@ -1,0 +1,210 @@
+// Folders, paths, Git and files that plugins ask about, from src/editor.rs.
+// Rust red starts a thread for each request. Here three workers take them in turn (improvement 3),
+// so that a slow walk or Git can't hold up a listing. The editor alone sends requests and takes answers.
+namespace red.editor
+
+/// Where files change. macOS moves something to the trash with a program that can take seconds.
+priv bundle PluginFileWorker = { std.sys.Fs, red.plugin.filesystem.Operations }
+priv bundle PluginPathWorker = { std.sys.Fs, std.os.Libc }
+priv bundle PluginStatusWorker = { GitListing, std.tasks.Tasks }
+pub bundle PluginWorkers = {
+    std.sys.Fs, std.os.Libc, red.plugin.filesystem.TrashHost, red.system.file_io.RenameSys,
+    red.system.children.Host
+}
+
+/// How often a running Git looks whether its request was cancelled.
+priv const GIT_CANCEL_CHECK_NS: u64 = 50_000_000
+
+/// After more saves than this between two searches for paths, the folders are walked again.
+priv const NOTED_SAVES: u64 = 256
+
+/// Paths are absolute, because the current folder can change before a worker gets to them.
+priv enum PluginFileJob {
+    List { id: i64, path: str, scan_path: std.path.OsPath }
+    Change { id: i64, root: std.path.OsPath, operation: std.json.Value, documents: Vec<str> }
+}
+
+priv struct PluginPathJob {
+    priv id: i64
+    priv root: std.path.OsPath
+    priv query: str
+    priv directories_only: bool
+    priv changes: TreeChanges
+}
+
+priv struct PluginStatusJob {
+    priv id: i64
+    priv path: str
+    priv cancelled: std.tasks.CancelSource
+}
+
+/// What happened to files since the last search for paths. The next one takes it along.
+priv struct TreeChanges {
+    priv invalid: bool = false
+    priv saved: Vec<std.path.OsPath> = []
+}
+
+/// Only a file that's new to the list, or one that says what to leave out, makes it old.
+priv fn note_saved_path(mut changes: TreeChanges, path: str) {
+    if changes.invalid { return }
+    let saved = std.path.OsPath.from_str(path)
+    if changes.saved.contains(saved) { return }
+    if changes.saved.len() >= NOTED_SAVES { changes.invalid = true }
+    else { changes.saved.push(move saved) }
+}
+
+/// One per running editor. The fields are linear, so it has to be closed.
+pub struct PluginWork {
+    priv files: std.sync.Channel<PluginFileJob>
+    priv paths: std.sync.Channel<PluginPathJob>
+    priv statuses: std.sync.Channel<PluginStatusJob>
+    priv replies: std.sync.Channel<PluginWorkReply>
+    priv ignore_home: red.text.buffer.IgnoreHome
+    priv home_trash: str
+    /// Only the worker for paths uses it.
+    priv trees: Mutex<red.system.workspace_paths.TreePathCache>
+    priv git_cache: Mutex<GitStatusCache>
+    priv pending_git: Mutex<Vec<PendingGitStatus>>
+}
+
+priv enum PluginWorkReply {
+    Answer { id: i64, payload: std.json.Value }
+    Changed { id: i64, changes_paths: bool, outcome: red.plugin.filesystem.FileOperationOutcome }
+}
+
+pub fn PluginWork.new() -> PluginWork needs { std.sys.Env } {
+    let trees = red.system.workspace_paths.TreePathCache.new()
+    PluginWork {
+        files: std.sync.Channel.unbounded(), paths: std.sync.Channel.unbounded(),
+        statuses: std.sync.Channel.unbounded(), replies: std.sync.Channel.unbounded(),
+        ignore_home: red.text.buffer.IgnoreHome.from_env(), home_trash: red.plugin.filesystem.home_trash(),
+        trees: Mutex.new(move trees),
+        git_cache: Mutex.new(GitStatusCache.default()),
+        pending_git: Mutex.new(Vec.new_linear<PendingGitStatus>())
+    }
+}
+
+/// The workers end after what they're doing. A running Git ends at once.
+pub fn PluginWork.shutdown(work: PluginWork) {
+    work.files.close()
+    work.paths.close()
+    work.statuses.close()
+    cancel_git_requests(work)
+}
+
+pub fn PluginWork.close(move work: PluginWork) {
+    let PluginWork { files, paths, statuses, replies, trees, git_cache, pending_git, .. } = move work
+    std.sync.Channel.release(move files)
+    std.sync.Channel.release(move paths)
+    std.sync.Channel.close_drain(move statuses) { move job => close_status_job(move job) }
+    std.sync.Channel.release(move replies)
+    red.system.workspace_paths.TreePathCache.close(Mutex.into_inner(move trees))
+    let _ = Mutex.into_inner(move git_cache)
+    Vec.drain_with(move Mutex.into_inner(move pending_git)) { move request =>
+        close_pending_git_status(move request)
+    }
+}
+
+/// Where trashed files go depends on the system. The environment was read before.
+priv fn run_plugin_files(work: PluginWork, waker: tty.Waker) needs { PluginWorkers, tty.WakeSys } {
+    provide { red.plugin.filesystem.EntryFiles.Live } {
+        if std.os.target() is .Linux {
+            provide { red.plugin.filesystem.Trash.Freedesktop(work.home_trash, "/proc/self/mountinfo") } {
+                serve_plugin_files(work, waker)
+            }
+        } else {
+            provide { red.plugin.filesystem.Trash.Finder("/usr/bin/osascript") } { serve_plugin_files(work, waker) }
+        }
+    }
+}
+
+priv fn serve_plugin_files(work: PluginWork, waker: tty.Waker) needs { PluginFileWorker, tty.WakeSys } {
+    while (try work.files.recv()) is .Ok(job) {
+        run_file_job(work, job)
+        waker.wake()
+    }
+}
+
+priv fn run_plugin_paths(work: PluginWork, waker: tty.Waker) needs { PluginPathWorker, tty.WakeSys } {
+    while (try work.paths.recv()) is .Ok(job) {
+        run_path_job(work, job)
+        waker.wake()
+    }
+}
+
+priv fn run_plugin_statuses(
+    work: PluginWork,
+    children: red.system.children.Service,
+    waker: tty.Waker
+) needs { PluginWorkers, std.tasks.Tasks, tty.WakeSys } {
+    provide { red.system.children.Programs.Shared(children) } {
+        while (try work.statuses.recv()) is .Ok(job) {
+            run_status_job(work, job)
+            close_status_job(move job)
+            waker.wake()
+        }
+    }
+}
+
+/// Without workers, such as in a replay or a test of a plugin, the caller does what's waiting.
+pub fn PluginWork.run_waiting(work: PluginWork) needs { PluginFileWorker, PluginStatusWorker } {
+    while work.files.try_recv() is .Ok(job) { run_file_job(work, job) }
+    while work.paths.try_recv() is .Ok(job) { run_path_job(work, job) }
+    while work.statuses.try_recv() is .Ok(job) {
+        run_status_job(work, job)
+        close_status_job(move job)
+    }
+}
+
+/// Nothing waits, neither work nor an answer.
+pub fn PluginWork.is_idle(work: PluginWork) -> bool {
+    work.files.len() + work.paths.len() + work.statuses.len() + work.replies.len() == 0
+}
+
+priv fn run_file_job(work: PluginWork, job: PluginFileJob) needs { PluginFileWorker } {
+    let reply: PluginWorkReply = match job {
+        .List { id, path, scan_path } => .Answer { id, payload: directory_listing_from(path, scan_path, work.ignore_home) },
+        .Change { id, root, operation, documents } => {
+            let outcome = red.plugin.filesystem.apply_file_operation(root, operation, documents)
+            // An operation in several parts can change paths before one of them fails.
+            let looks = operation.get_view("kind") is .Some(.Str("stat"))
+            .Changed { id, changes_paths: !looks, outcome: move outcome }
+        },
+    }
+    let _ = work.replies.send(move reply)
+}
+
+priv fn run_path_job(work: PluginWork, job: PluginPathJob) needs { PluginPathWorker } {
+    let paths = work.trees.with { cache =>
+        if job.changes.invalid { cache.invalidate() }
+        for path in job.changes.saved { cache.file_saved(path) }
+        cache.for_root(job.root)
+    }
+    defer red.system.workspace_paths.TreePaths.close(move paths)
+    let found = paths.search(job.query, job.directories_only)
+    let _ = work.replies.send(.Answer { id: job.id, payload: plugin_buffer_json(found) })
+}
+
+/// A cancelled request gets no answer.
+priv fn run_status_job(work: PluginWork, job: PluginStatusJob) needs { PluginStatusWorker } {
+    if job.cancelled.is_cancelled() { return }
+    let payload = race {
+        Option.Some(git_status_listing(job.path, work.git_cache)),
+        wait_git_cancel(job.cancelled)
+    }
+    if move payload is .Some(listing) && !job.cancelled.is_cancelled() {
+        let _ = work.replies.send(.Answer { id: job.id, payload: move listing })
+    }
+}
+
+priv fn wait_git_cancel(cancelled: std.tasks.CancelSource) -> Option<std.json.Value> needs { std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if cancelled.token().wait_timeout(GIT_CANCEL_CHECK_NS) { break }
+    }
+    .None
+}
+
+priv fn close_status_job(move job: PluginStatusJob) {
+    let PluginStatusJob { cancelled, .. } = move job
+    std.tasks.CancelSource.close(move cancelled)
+}

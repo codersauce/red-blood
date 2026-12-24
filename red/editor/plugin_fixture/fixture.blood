@@ -12,13 +12,16 @@ priv const PLUGIN_FIXTURE_WIDTH: u64 = 80
 priv const PLUGIN_FIXTURE_HEIGHT: u64 = 24
 
 /// A draft has no attached clipboard and cannot launch a real child.
-pub bundle PluginFixtureHost = { DetachedClipboard, NoPluginPrograms, RecordedPluginClock, PluginFixture }
+pub bundle PluginFixtureHost = {
+    DetachedClipboard, NoPluginPrograms, RecordedPluginClock, red.plugin.filesystem.EntryFiles.Live, PluginFixture
+}
 
 /// Wire only in the supervised author child. Reject absolute, parent and tilde
 /// paths. Start at 80 by 24 without configured plugins, AI, LSP or permissions.
 /// Supply trees, a fresh test clock and fixture-controlled programs.
 pub layer PluginFixture: red.plugin.RunFixture needs {
-    EditorHost, red.plugin.PluginHost, red.syntax.highlighter.Installation, red.plugin.AuthorExecutable
+    EditorHost, red.plugin.PluginHost, red.syntax.highlighter.Installation, red.plugin.AuthorExecutable,
+    red.plugin.filesystem.EntryFiles, std.tasks.Tasks
 } {
     fn run(
         id: str,
@@ -29,7 +32,7 @@ pub layer PluginFixture: red.plugin.RunFixture needs {
         if fixture.buffers.len() > PLUGIN_FIXTURE_BUFFERS || fixture.steps.len() > PLUGIN_FIXTURE_STEPS {
             fail red.plugin.Error { message: "fixture supports 64 buffers and 256 steps" }
         }
-        provide { std.sys.Clock.Test } {
+        provide { std.sys.Clock.Test, std.sys.Poll.Live } {
             std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 0 })
             let services = Services {
                 buffer_ids: red.text.buffer.BufferIds.new(),
@@ -41,9 +44,23 @@ pub layer PluginFixture: red.plugin.RunFixture needs {
                 if (try red.plugin.AuthorExecutable.path()) is .Ok(program) {
                     editor.plugins.program = .Some(program.to_str_lossy())
                 }
+                // The search wakes a loop, and here nobody waits in one.
+                let (driver, wake) = open_picker_driver()?
+                defer { let _ = try std.sys.Poll.close(mut driver) }
+                defer std.sys.Waker.release(move wake)
+                let work = PluginWork.new()
+                defer PluginWork.close(move work)
+                let search = WorkspaceSearchService.new(red.search.WorkspaceSearch.from_env())
+                defer WorkspaceSearchService.close(move search)
                 let trees = editor.open_trees(false)?
-                provide { red.syntax.Trees.Live(move trees), RecordedWallClock, RecordedPluginClock } {
-                    run_plugin_fixture(mut editor, id, path, source, move fixture, mut services)?
+                provide {
+                    red.syntax.Trees.Live(move trees), RecordedWallClock, RecordedPluginClock, NoTrash, NoGit
+                } {
+                    let lent = services.lend()
+                    lent.plugin_work = .Some(work)
+                    lent.workspace_search = .Some(search)
+                    lent.reader_wake = .Some(wake)
+                    run_plugin_fixture(mut editor, id, path, source, move fixture, mut lent)?
                 }
             } catch { Error { message } => fail red.plugin.Error { message } }
         }
@@ -60,7 +77,7 @@ priv fn run_plugin_fixture(
     source: str,
     move fixture: red.plugin.Fixture,
     mut services: Services
-) -> std.json.Value needs { PluginTurn, PluginTestTime } fails { Error } {
+) -> std.json.Value needs { PluginTurn, PluginTestTime, PluginFileWorker, PluginStatusWorker } fails { Error } {
     let runtime = create_plugin_runtime(editor)?
     defer red.plugin.Runtime.close(move runtime)
 
@@ -96,13 +113,16 @@ priv fn run_plugin_fixture(
 }
 
 /// Service one turn, reject quarantined plugins and draw without terminal output.
+/// Rust red has threads for files and searches. Here they run after the turn, so a test always goes the same way.
 priv fn settle_plugin_fixture(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
     mut drawing: ReplayDrawing,
     services: Services
-) needs { PluginTurn } fails { Error } {
+) needs { PluginTurn, PluginFileWorker, PluginStatusWorker } fails { Error } {
     service_plugin_background(mut editor, mut runtime, services)?
+    if services.plugin_work is .Some(work) { work.run_waiting() }
+    if services.workspace_search is .Some(search) && services.reader_wake is .Some(wake) { search.run_waiting(wake) }
     let _ = take_deferred_quit(mut editor)
     runtime.check_fixture_status() catch { red.plugin.Error { message } => fail Error { message } }
     draw_plugin_fixture(mut editor, mut drawing, services)

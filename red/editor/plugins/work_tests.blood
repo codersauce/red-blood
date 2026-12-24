@@ -1,0 +1,146 @@
+// The workers behind plugin requests: what they remember between requests, and how a running Git ends.
+// The answers themselves are compared with Rust red in plugin_recordings/.
+namespace red.editor
+
+priv bundle WorkTestHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, red.system.children.Native, std.tasks.PoolTasks
+}
+
+priv fn asks_for_paths(
+    mut documents: Documents,
+    work: PluginWork,
+    folder: str,
+    query: str
+) -> u64 needs { std.sys.Fs, std.os.Libc, std.r#test.Asserts } {
+    submit_plugin_work(mut documents, work, .SearchWorkspacePaths {
+        path: folder.clone(), query: query.clone(), directories_only: false
+    }, 1)
+    let assert .Ok(job) = work.paths.try_recv()
+    run_path_job(work, job)
+    let assert .Ok(.Answer { payload, .. }) = move work.replies.try_recv()
+    let assert .Some(.List(found)) = payload.get_view("matches")
+    found.len()
+}
+
+test "a search for paths walks the folder again only after a change that red knows about" {
+    provide { WorkTestHost } {
+        let directory = listing_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let folder = directory.path().clone()
+        let work = PluginWork.new()
+        defer PluginWork.close(move work)
+        let documents = with_buffers([])
+        std.sys.write_text(directory.join("one.txt")?, "")?
+        assert asks_for_paths(mut documents, work, folder, "txt") == 1
+
+        // As in Rust red, a file that another program makes stays unknown until something else changes.
+        std.sys.write_text(directory.join("two.txt")?, "")?
+        assert asks_for_paths(mut documents, work, folder, "txt") == 1
+        // Neither does saving a file that's already in the list.
+        note_saved_path(mut documents.tree_changes, directory.join("one.txt")?)
+        assert asks_for_paths(mut documents, work, folder, "txt") == 1
+        note_saved_path(mut documents.tree_changes, directory.join("two.txt")?)
+        assert asks_for_paths(mut documents, work, folder, "txt") == 2
+
+        std.sys.write_text(directory.join("three.txt")?, "")?
+        invalidate_workspace_paths(mut documents, std.path.OsPath.from_str(folder))
+        assert asks_for_paths(mut documents, work, folder, "txt") == 3
+    }
+}
+
+test "many saves between two searches become one walk" {
+    let changes = TreeChanges {}
+    for i in 0..NOTED_SAVES {
+        note_saved_path(mut changes, "/project/$i.txt")
+        note_saved_path(mut changes, "/project/$i.txt")
+    }
+    assert !changes.invalid && changes.saved.len() == NOTED_SAVES
+    note_saved_path(mut changes, "/project/last.txt")
+    assert changes.invalid
+}
+
+test "a renamed folder takes its files along, and no neighbour" {
+    let renames = [(std.path.OsPath.from_str("/project/src"), std.path.OsPath.from_str("/project/source"))]
+    for (before, after) in [
+        ("/project/src", "/project/source"), ("/project/src/deep/a.rs", "/project/source/deep/a.rs"),
+        ("/project/src2/a.rs", ""), ("/project", ""), ("/other/src/a.rs", "")
+    ] {
+        let moved = renamed_plugin_path(renames.to_vec(), std.path.OsPath.from_str(before))
+        let place = if move moved is .Some(path) { path.to_str_lossy() } else { "" }
+        assert place == after
+    }
+    let below = path_below(std.path.OsPath.from_str("/etc/hosts"), std.path.OsPath.from_str("/"))
+    assert below == .Some(std.path.OsPath.from_str("etc/hosts"))
+}
+
+/// Stands in for Git, says that it runs, and then takes a minute.
+priv layer SlowGit(pid_file: str): red.system.children.Programs needs { red.system.children.Programs } {
+    fn run(
+        move spec: red.system.children.Spec,
+        input: [u8],
+        deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        spec.argv = [
+            program_argument("/bin/sh"), program_argument("-c"),
+            program_argument(r#"echo $$ > "$1"; exec sleep 60"#), program_argument("red-git-test"),
+            program_argument(pid_file)
+        ]
+        red.system.children.Programs.run(move spec, input, deliver)?
+    }
+}
+
+priv fn serve_slow_statuses(
+    work: PluginWork,
+    children: red.system.children.Service,
+    pid_file: str
+) needs { GitObservation, red.system.children.Host, std.tasks.Tasks } {
+    provide { red.system.children.Programs.Shared(children) } {
+        provide { SlowGit(pid_file) } {
+            while (try work.statuses.recv()) is .Ok(job) {
+                run_status_job(work, job)
+                close_status_job(move job)
+            }
+        }
+    }
+}
+
+priv fn slow_git_pid(pid_file: str) -> i32 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let text: Option<str> = try std.sys.Fs.read_text(pid_file)
+        let pid = if text is .Some(value) { std.num.parse_i32(value.trim()) ?? 0 } else { 0 }
+        if pid > 0 { return pid }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    0
+}
+
+test "cancelling a request and leaving red both stop a running Git, without an answer" {
+    provide { WorkTestHost } {
+        for leaves in [false, true] {
+            let directory = listing_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            std.sys.Fs.make_dir_all(directory.join(".git")?)?
+            let pid_file = directory.join("pid")?
+            let children = red.system.children.Service.open()?
+            defer red.system.children.Service.close(move children)?
+            let work = PluginWork.new()
+            defer PluginWork.close(move work)
+            let documents = with_buffers([])
+            scope {
+                let driver = fork { try children.serve({ => () }) }
+                defer { assert std.tasks.Task.join_ok(move driver) == .Ok([]) }
+                defer children.shutdown()
+                let worker = fork { serve_slow_statuses(work, children, pid_file) }
+                defer std.tasks.Task.join_ok(move worker)
+                defer work.shutdown()
+                submit_plugin_work(mut documents, work, .GetGitStatus(directory.path().clone()), 7)
+                let pid = slow_git_pid(pid_file)
+                assert pid > 0
+                if leaves { work.shutdown() } else { remove_git_status(work, 7) }
+                assert git_process_reaped(pid)
+            }
+            assert work.replies.len() == 0
+        }
+    }
+}
