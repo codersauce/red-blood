@@ -9,7 +9,11 @@ use super::super::{agent_changes, agent_disk_revision, agent_file_page, agent_fo
 use crate::agent_backend::events::*;
 use crate::agent_backend::ids::{SessionId, TurnId};
 use crate::agent_backend::types::{Activity, ModelInfo, RestoredHistory, ToolActivity, ToolKind, ToolStatus};
+use super::super::{Editor, Mode, Rect};
 use crate::buffer::Buffer;
+use crate::config::Config;
+use crate::theme::Theme;
+use crate::undo::{TextPosition, TextRange};
 use crate::recorder::{lines, Random};
 
 pub fn run(folder: &Path) -> anyhow::Result<()> {
@@ -19,6 +23,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_follow.jsonl"), lines(follows()))?;
     std::fs::write(folder.join("agent_files.jsonl"), lines(files()))?;
     std::fs::write(folder.join("agent_commits.jsonl"), lines(commits()))?;
+    std::fs::write(folder.join("agent_context.jsonl"), lines(contexts()?))?;
     Ok(())
 }
 
@@ -206,6 +211,92 @@ fn commits() -> Vec<Value> {
             json!([branch, diff, history, prompt])
         })
         .collect()
+}
+
+/// `[place, context, state]`: what an agent hears about a place in the editor. Every place has the same workspace, `ROOT`.
+/// Of the windows only what the agent's part decides, since plugins get the same ones.
+fn contexts() -> anyhow::Result<Vec<Value>> {
+    let home = std::env::temp_dir().join(format!("red-agents-{}", std::process::id()));
+    let root = home.join("work");
+    std::fs::create_dir_all(root.join("src"))?;
+    let root = root.canonicalize()?;
+    std::fs::write(root.join(".gitignore"), "*.log\nbuild/\n")?;
+    std::fs::write(home.join("outside.rs"), "outside\n")?;
+    std::os::unix::fs::symlink(home.join("outside.rs"), root.join("link.rs"))?;
+    let texts = ["", "one", "one\ntwo\r\n\n日本 👩‍👩‍👧 é\n\tfn main() {}\n", "a\0b\n"];
+    let long = (0..200).map(|line| format!("line {line} {}\n", "日x".repeat(line % 7))).collect::<String>();
+    let wide = "é".repeat(45_000) + "\nend\n";
+    let texts: Vec<&str> = texts.into_iter().chain([long.as_str(), wide.as_str()]).collect();
+    let files = [Some("src/main.rs"), None, Some("notes.md"), Some("run.log"), Some(".env"), Some("build/x.rs"), Some("../outside.rs"),
+        Some("link.rs"), Some("src/日 本.rs"), Some("missing/new.rs")];
+    let modes = [Mode::Normal, Mode::Visual, Mode::VisualLine, Mode::VisualBlock, Mode::Insert];
+    let mut random = Random(41);
+    let mut rows = Vec::new();
+    for index in 0..240 {
+        let text = texts[random.below(texts.len())];
+        // Mostly files that an agent may see.
+        let pick = random.below(4 * files.len());
+        let file = files[if index < files.len() { index } else if pick < files.len() { pick } else { [0, 1, 2, 8][pick % 4] }];
+        // `../` stays out of the names, as in an opened file.
+        let path = file.map(|file| if let Some(name) = file.strip_prefix("../") { root.parent().unwrap().join(name) } else { root.join(file) });
+        let mut buffer = Buffer::new(path.map(|path| path.to_string_lossy().into_owned()), text.to_string());
+        let dirty = random.below(3) == 0;
+        if dirty {
+            buffer.replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "x");
+            buffer.refresh_dirty();
+        }
+        let config = Config::default();
+        let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+        let mut editor = Editor::with_size(lsp, 80, 24, config, Theme::default(), vec![buffer])?;
+        editor.test_disable_terminal_output();
+        let rooted = random.below(12) != 0 || file.is_some();
+        if rooted {
+            editor.agent_manager.set_root(Some(root.clone()));
+        }
+        let last = editor.buffer_manager[0].len().saturating_sub(1);
+        let line = random.below(last + 1);
+        let length = |editor: &Editor, line: usize| crate::unicode_utils::grapheme_len(editor.buffer_manager[0].get(line).unwrap_or_default().trim_end_matches(['\n', '\r']));
+        let (top, column) = (line.saturating_sub(random.below(10)), random.below(length(&editor, line).min(30) + 1));
+        editor.test_set_viewport_cursor(top, column, line - top);
+        let mode = modes[random.below(modes.len())];
+        editor.mode = mode;
+        if matches!(mode, Mode::Visual | Mode::VisualLine | Mode::VisualBlock) {
+            let other = random.below(last + 1).max(line.saturating_sub(3)).min(line + 60);
+            let end = random.below(length(&editor, other).min(30) + 1);
+            let ((y0, x0), (y1, x1)) = if (line, column) <= (other, end) { ((line, column), (other, end)) } else { ((other, end), (line, column)) };
+            editor.selection = Some(Rect::new(x0, y0, x1, y1));
+        }
+        let problems: Vec<Value> = (0..[0, 0, 3, 30][random.below(4)]).map(|at| {
+            let start = random.below(last + 2);
+            let severity = [json!(1), json!(2), json!(3), json!(4), Value::Null][random.below(5)].clone();
+            json!({"range": {"start": {"line": start, "character": 0}, "end": {"line": start + random.below(3), "character": 1}},
+                "severity": severity, "message": format!("problem {at}\nmore")})
+        }).collect();
+        if let Some(uri) = editor.buffer_manager[0].uri()? {
+            editor.diagnostics.insert(uri, serde_json::from_value(json!(problems))?);
+        }
+        let selection = editor.selection.map(|rect| json!([rect.x0, rect.y0, rect.x1, rect.y1]));
+        let place = json!({"file": file, "text": if text.len() > 1000 { json!(if text == wide { "wide" } else { "long" }) } else { json!([text]) },
+            "dirty": dirty, "rooted": rooted, "view": [top, column, line - top], "mode": format!("{mode:?}"), "selection": selection,
+            "problems": problems});
+        let mut state = editor.agent_editor_state();
+        let context = state["context"].take();
+        let windows: Vec<Value> = state["windows"].as_array().unwrap().iter().map(|window| json!([window["file"], window["cursor"]])).collect();
+        state["windows"] = json!(windows);
+        state["revision"].take();
+        rows.push(json!([place, context, state]));
+    }
+    std::fs::remove_dir_all(&home)?;
+    // The text of a wide or long place is only there as its length and hash.
+    Ok(rows.into_iter().map(|mut row| {
+        for (part, key) in [(1, "text"), (2, "selection")] {
+            let text = if part == 1 { &mut row[1][key] } else if row[2][key].is_object() { &mut row[2][key]["text"] } else { continue };
+            let Some(full) = text.as_str().filter(|text| text.len() > 1000) else { continue };
+            *text = json!([full.len(), agent_disk_revision(full)]);
+        }
+        let folder = root.parent().unwrap().to_string_lossy().into_owned();
+        serde_json::from_str(&row.to_string().replace(&folder, "HOME")).unwrap()
+    }).collect())
 }
 
 /// `[[step, after it], ...]`. A step is `["edit", file, name, ms, reduced motion]`, `["poll", ms, whether the turns are over]`

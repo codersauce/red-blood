@@ -12,6 +12,10 @@ priv fn agent_rows(name: str, count: u64) -> Vec<std.json.Value> needs { std.sys
     rows
 }
 
+priv fn agent_field(row: std.json.Value, at: u64) -> std.json.Value fails { NotFound } {
+    let .Some(field) = row.at_view(at) else { fail NotFound {} }
+    field.to_owned()
+}
 priv fn agent_text(row: std.json.Value, at: u64) -> str fails { NotFound } { row.at_view(at).get()?.as_str().get()? }
 priv fn agent_flag(row: std.json.Value, at: u64) -> bool fails { NotFound } { row.at_view(at).get()?.as_bool().get()? }
 priv fn agent_count(row: std.json.Value, at: u64) -> u64 fails { NotFound } { row.at_view(at).get()?.as_u64().get()? }
@@ -178,8 +182,160 @@ test "the prompt for a commit message has bounded parts" {
                     assert prompt.len() == agent_count(expected, 0)?
                     assert agent_disk_revision(prompt) == agent_count(expected, 1)?
                 },
-                .Err(error) => assert .Some(error.message) == expected.as_str(),
+                .Err(error) => assert error.message == expected.as_str().get()?,
             }
         }
+    }
+}
+
+test "agents hear the same about every place in the editor" {
+    provide { std.sys.Host, red.assets.Data, red.filetype.Callback.Disabled } {
+        let dir = std.r#test.TempDir.with_prefix("red-agents-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$home/work/src")?
+        std.sys.write_text("$home/work/.gitignore", "*.log\nbuild/\n")?
+        std.sys.write_text("$home/outside.rs", "outside\n")?
+        std.sys.Fs.symlink("$home/outside.rs", "$home/work/link.rs")?
+        let different: u64 = 0
+        for row in agent_rows("agent_context", 240)? {
+            let place = agent_field(row, 0)?
+            let editor = recorded_place(home, place)?
+            let state = agent_editor_state(editor)
+            different += different_fields(place, state.get("context")?, agent_field(row, 1)?, home)?
+            different += different_fields(place, state, agent_field(row, 2)?, home)?
+        }
+        assert different == 0
+    }
+}
+
+/// Compares every field that was recorded. Null stands for one that isn't the same in every run.
+priv fn different_fields(
+    place: std.json.Value, found: std.json.Value, expected: std.json.Value, home: str
+) -> u64 needs { std.sys.Stdio } fails { NotFound } {
+    let different: u64 = 0
+    let .Object { keys, values } = expected else { fail NotFound {} }
+    for i in 0..keys.len() {
+        let field = found.get(keys.get(i))?
+        let shown = match keys.get(i) {
+            "revision" | "context" => continue,
+            "windows" => shown_windows(field)?,
+            "text" => shown_text(field),
+            "selection" if field is .Object { .. } => plugin_object([
+                ("end", field.get("end")?), ("kind", field.get("kind")?),
+                ("start", field.get("start")?),
+                ("text", shown_text(field.get("text")?)),
+            ]),
+            _ => field.clone(),
+        }
+        let text = shown.encode().replace(home, "HOME")
+        let recorded = red.system.sorted_json(values.get(i)).encode()
+        if text == recorded { continue }
+        different += 1
+        std.sys.Stdio.eprintln("${keys.get(i)} at ${place.encode()}\nport: $text\nrust: $recorded")
+    }
+    different
+}
+
+/// Long texts are recorded as their length and revision.
+priv fn shown_text(field: std.json.Value) -> std.json.Value {
+    let .Str(text) = field else { return field.clone() }
+    if text.len() <= 1000 { return field.clone() }
+    plugin_list([plugin_number(text.len()), plugin_number(agent_disk_revision(text))])
+}
+
+priv fn shown_windows(field: std.json.Value) -> std.json.Value fails { NotFound } {
+    let .List(panes) = field else { fail NotFound {} }
+    let shown: Vec<std.json.Value> = []
+    for pane in panes.view_of() {
+        shown.push(plugin_list([pane.get("file")?, pane.get("cursor")?]))
+    }
+    plugin_list(move shown)
+}
+
+priv fn recorded_text(value: std.json.Value) -> str fails { NotFound } {
+    let text = ""
+    match value {
+        .Str("wide") => {
+            text = "é".repeat(45_000)
+            text.push("\nend\n")
+        },
+        .Str(_) => for line in 0..200 { text.push("line $line ${"日x".repeat(line % 7)}\n") },
+        _ => text = agent_text(value, 0)?,
+    }
+    text
+}
+
+priv fn recorded_place(home: str, place: std.json.Value) -> Editor needs {
+    std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback
+} fails { NotFound, Error } {
+    let services = Services {
+        buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
+        now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+    let path: Option<str> = .None
+    if place.get_view("file") is .Some(.Str(file)) {
+        path = .Some(if file.starts_with("../") { "$home/${file[3..]}" } else { "$home/work/$file" })
+    }
+    let uri: Option<str> = .None
+    if path is .Some(file) { uri = .Some(file_document_uri(file)?) }
+    let text = recorded_text(place.get("text")?)?
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move path, move text)
+    if json_is_true(place, "dirty") {
+        let start = red.text.undo.TextPosition.new(0, 0)
+        buffer.replace_range_raw(red.text.undo.TextRange.new(start, start), "x")
+        buffer.refresh_dirty()
+    }
+    let editor = save_test_editor(services, [move buffer])?
+    if json_is_true(place, "rooted") { editor.agents.root = .Some(std.path.OsPath.from_str("$home/work")) }
+    let view_at = place.get("view")?
+    let (top, column, row) = (agent_count(view_at, 0)?, agent_count(view_at, 1)?, agent_count(view_at, 2)?)
+    window_mut(mut editor.screen) { mut pane =>
+        pane.vtop = top
+        pane.cx = column
+        pane.cy = row
+    }
+    editor.input.mode = match place.get("mode")? {
+        .Str("Visual") => .Visual,
+        .Str("VisualLine") => .VisualLine,
+        .Str("VisualBlock") => .VisualBlock,
+        .Str("Insert") => .Insert,
+        _ => .Normal,
+    }
+    let area = place.get("selection")?
+    if area is .List(_) {
+        editor.selection.selection = .Some(Rect {
+            x0: agent_count(area, 0)?, y0: agent_count(area, 1)?, x1: agent_count(area, 2)?, y1: agent_count(area, 3)?
+        })
+    }
+    if uri is .Some(known) {
+        let .List(problems) = place.get("problems")? else { fail NotFound {} }
+        let found: Vec<red.lsp.Diagnostic> = []
+        for problem in problems.view_of() { found.push(recorded_problem(problem)?) }
+        update_reports(mut editor.servers.reports, known, "server", .Push, move found)
+    }
+    move editor
+}
+
+priv fn recorded_problem(problem: std.json.Value) -> red.lsp.Diagnostic fails { NotFound } {
+    let range = problem.get("range")?
+    let severity: Option<red.lsp.DiagnosticSeverity> = match problem.get("severity")?.as_u64() {
+        .Some(1) => .Some(.Error),
+        .Some(2) => .Some(.Warning),
+        .Some(3) => .Some(.Information),
+        .Some(4) => .Some(.Hint),
+        _ => .None,
+    }
+    red.lsp.Diagnostic {
+        range: .{ start: recorded_position(range, "start")?, end: recorded_position(range, "end")? }, severity,
+        code: .None, source: .None, message: problem.get("message")?.as_str().get()?,
+        related_information: .None, data: .None, tags: .None
+    }
+}
+
+priv fn recorded_position(range: std.json.Value, name: str) -> red.lsp.Position fails { NotFound } {
+    let at = range.get(name)?
+    red.lsp.Position {
+        line: at.get("line")?.as_u64().get()?, character: at.get("character")?.as_u64().get()?
     }
 }
