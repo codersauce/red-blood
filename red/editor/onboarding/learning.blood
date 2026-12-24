@@ -1,0 +1,320 @@
+// The practice buffer of a Learn Red lesson, and the way back to the user's own work.
+// From src/editor/learning.rs. The focus of a docked panel joins with the panels.
+namespace red.editor
+
+/// What the user had before the lesson. All of it comes back at the end.
+priv struct LearnSession {
+    priv lesson: red.onboarding.Lesson
+    priv step: red.onboarding.PracticeStep
+    priv practice_buffer_id: red.text.buffer.BufferId
+    priv workspace: Option<red.onboarding.PracticeWorkspace>
+    priv original_buffer_id: red.text.buffer.BufferId
+    priv original_windows: red.editing.window.WindowManager
+    priv original_zoom: Option<FocusTarget>
+    priv original_repeat: Option<SemanticChange>
+    priv original_vim: FileVim
+    priv original_registers: Map<u32, red.editing.Content>
+    /// A crash during the lesson has to bring back the user's work, not the exercise. So the journal rests.
+    priv original_journal: Option<ActionJournal>
+}
+
+priv fn learn_command(mut editor: Editor, arguments: str) -> Vec<red.config.Action> {
+    match arguments {
+        "essentials" => [.Onboarding(.StartLearnLesson)],
+        "next" => [.Onboarding(.FinishLearnLesson)],
+        "restart" => [.Onboarding(.RestartLearnLesson)],
+        "quit" | "exit" => [.Onboarding(.ExitLearnLesson)],
+        _ => {
+            if arguments.starts_with("essentials ") { return learn_lesson_command(mut editor, arguments[11..]) }
+            editor.notifications.last_error = .Some("usage: learn [essentials [1-4]|next|restart|quit]")
+            []
+        },
+    }
+}
+
+priv fn learn_lesson_command(mut editor: Editor, number: str) -> Vec<red.config.Action> {
+    // Rust's integers may start with a plus.
+    let digits: view str = if number.starts_with("+") { number[1..] } else { number }
+    let wanted: Option<u64> = (try std.num.parse_u64(digits)).ok()
+    if wanted is .Some(index) && red.onboarding.lesson_from_number(index) is .Some(lesson) {
+        return [.Onboarding(.StartLearnLessonAt(lesson.id()))]
+    }
+    editor.notifications.last_error = .Some("choose an Essentials lesson from 1 to 4")
+    []
+}
+
+priv fn open_learn_hub(mut editor: Editor, services: Services) needs { ActionServices } {
+    let composing = editor.dialogs.current_dialog is .Some(.InputPrompt(prompt)) && prompt.composer_handle().is_some()
+    if composing || agent_work_is_open(editor) {
+        let message = "finish the current proposal, composer, or workspace before opening Learn Red"
+        set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+        return
+    }
+    release_current_dialog_callbacks(mut editor, services)
+    let view = red.ui.SurfaceView { width: editor.vwidth(), height: inline_history_viewport_height(editor.screen) }
+    let store = editor.prompt.preferences.store
+    let completed = [store.learn_lesson_completed(lesson.id()) for lesson in red.onboarding.AVAILABLE_LESSONS]
+    editor.dialogs.current_dialog = .Some(.Learn(red.ui.LearnHub.for_view(view, move completed)))
+}
+
+/// Whoever ports the agents finds this through `disabled`, and asks inline assists, workspaces and turns here.
+priv fn agent_work_is_open(editor: Editor) -> bool {
+    if red.config.disabled(.Agents) { return false }
+    todo.port("src/editor/learning.rs:150 inline_assist, workspace_manager and agent_manager")
+}
+
+priv fn next_learn_lesson(editor: Editor) -> red.onboarding.Lesson {
+    for lesson in red.onboarding.AVAILABLE_LESSONS {
+        if !editor.prompt.preferences.store.learn_lesson_completed(lesson.id()) { return lesson }
+    }
+    red.onboarding.Lesson.default()
+}
+
+priv fn continue_learn_lesson(
+    mut editor: Editor,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    if editor.onboarding.lesson is .Some(session) {
+        if session.step != .Complete {
+            let message = "finish this checkpoint first, or use :learn quit to leave"
+            set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+            return
+        }
+        if session.lesson.next() is .Some(next) { return start_learn_lesson(mut editor, next, services, mut step)? }
+    }
+    finish_tutorial(mut editor, false, services)
+    finish_learn_lesson(mut editor, services)
+    open_learn_hub(mut editor, services)
+}
+
+priv fn start_learn_lesson(
+    mut editor: Editor,
+    lesson: red.onboarding.Lesson,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    finish_tutorial(mut editor, false, services)
+    finish_learn_lesson(mut editor, services)
+    let refusal: Option<str> = if editor.screen.size.0 < 32 || editor.screen.size.1 < 12 {
+        .Some("make the terminal at least 32 columns by 12 rows to start a lesson")
+    } else if agent_work_is_open(editor) {
+        .Some("finish the current agent turn, inline assist, or workspace before starting a lesson")
+    } else { .None }
+    if refusal.is_some() {
+        set_legacy_message(mut editor.notifications, move refusal, services.now.monotonic)
+        return
+    }
+    // The folder comes first. If that fails, nothing has changed yet.
+    let workspace: Option<red.onboarding.PracticeWorkspace> = if lesson == .SaveAPracticeFile {
+        .Some(red.onboarding.PracticeWorkspace.create() catch {
+            std.sys.IoError { kind, .. } => fail Error { message: kind.message() },
+        })
+    } else { .None }
+
+    close_onboarding_dialog(mut editor, services)
+    checkpoint_session(mut editor, services)
+    let size = (editor.screen.size.0.to_u64(), editor.screen.size.1.to_u64())
+    let wrap = window(editor.screen).wrap || lesson == .FindACommand
+    let file: Option<str> = if workspace is .Some(folder) { .Some(folder.path("practice.txt")) } else { .None }
+    let practice = red.text.buffer.Buffer.new(services.buffer_ids, move file, lesson.contents())
+    let practice_buffer_id = practice.id()
+    let original_buffer_id = current_buffer(editor.documents).id()
+    let journal = editor.documents.journal.take()
+    push_buffer(mut editor.documents, move practice)
+    remember_window_positions(mut editor.documents, editor.screen)
+    let windows = red.editing.window.WindowManager.new(services.window_ids, practice_buffer_id, size)
+    editor.onboarding.lesson = .Some(LearnSession {
+        lesson, step: lesson.first_step(), practice_buffer_id, workspace: move workspace, original_buffer_id,
+        original_windows: std.mem.replace(mut editor.screen.window_manager, move windows),
+        original_zoom: editor.screen.zoomed_pane.take(),
+        original_repeat: editor.input.last_semantic_change.take(),
+        original_vim: std.mem.take(mut editor.input.file_vim),
+        original_registers: editor.registers.values.clone(),
+        original_journal: move journal
+    })
+    editor.screen.lesson_frame = true
+    editor.input.pending_semantic_change = .None
+    editor.input.mode = .Normal
+    window_mut(mut editor.screen) { mut pane => pane.wrap = wrap }
+    editor.screen.splash_dismissed = true
+    editor.screen.force_full_redraw = true
+    set_current_buffer(mut editor, buffer_count(editor.documents) - 1, mut step)
+}
+
+priv fn finish_learn_lesson(mut editor: Editor, services: Services) needs { ActionServices } {
+    let .Some(session) = editor.onboarding.lesson.take() else { return }
+    let practice = session.practice_buffer_id
+    close_onboarding_dialog(mut editor, services)
+    editor.completion.snapshot = .None
+    forget_practice_buffer(mut editor, practice)
+    editor.documents.journal = move session.original_journal
+    editor.screen.window_manager = move session.original_windows
+    editor.screen.lesson_frame = false
+    editor.screen.zoomed_pane = session.original_zoom
+    if buffer_index(editor.documents, session.original_buffer_id) is .Some(index) {
+        let _ = set_active_index(mut editor.documents, index)
+    }
+    editor.input.last_semantic_change = move session.original_repeat
+    editor.input.pending_semantic_change = .None
+    editor.input.file_vim = move session.original_vim
+    editor.registers.values = move session.original_registers
+    let _ = editor.marks.local_marks.remove(practice)
+    let _ = editor.marks.special_marks.remove(practice)
+    let _ = editor.marks.last_visual_selections.remove(practice)
+    editor.dialogs.keyboard_shortcuts = .None
+    editor.input.waiting_key_action = .None
+    editor.prompt.command = vimlet.CommandLine.default()
+    return_from_practice(mut editor)
+    checkpoint_session(mut editor, services)
+    if move session.workspace is .Some(folder) { remove_practice_folder(editor.settings, move folder, services.now) }
+}
+
+/// Before the windows of the user's own work come back.
+priv fn forget_practice_buffer(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId
+) needs { red.syntax.Trees } {
+    let .Some(index) = buffer_index(editor.documents, id) else { return }
+    let _ = editor.servers.names.remove(id)
+    red.syntax.Trees.forget(id)
+    let _ = remove_buffer(mut editor.documents, mut editor.syntax, index)
+}
+
+/// After the windows are back.
+priv fn return_from_practice(mut editor: Editor) {
+    select_window_buffer(mut editor.documents, editor.screen)
+    editor.input.mode = .Normal
+    editor.layout.layout_cache.clear()
+    editor.screen.prev_highlight_y = .None
+    editor.screen.force_full_redraw = true
+    note_change(mut editor.changes, .Everything)
+}
+
+/// Rust red deletes the folder when it drops the session, and doesn't mind if that fails.
+priv fn remove_practice_folder(
+    settings: Settings,
+    move folder: red.onboarding.PracticeWorkspace,
+    now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    red.onboarding.PracticeWorkspace.remove(move folder) catch {
+        error => log_session_error(settings, now, "practice_folder", error.kind.message())
+    }
+}
+
+/// An editor that stops during a lesson leaves no folder behind.
+priv fn drop_practice_folder(mut editor: Editor, now: red.config.NotificationTime) needs { std.sys.Fs } {
+    let .Some(session) = editor.onboarding.lesson.take() else { return }
+    if session.workspace.take() is .Some(folder) { remove_practice_folder(editor.settings, move folder, now) }
+    editor.onboarding.lesson = .Some(move session)
+}
+
+/// Doesn't wait for the interval, as a lesson replaces the windows that a later snapshot would save.
+priv fn checkpoint_session(mut editor: Editor, services: Services) needs { SessionStorage } {
+    finish_journal_action(mut editor, services)
+    persist_session_snapshot(mut editor, services, .Quit) catch {
+        error => log_session_error(editor.settings, services.now, "session_snapshot_postponed", error.message)
+    }
+}
+
+/// True if a lesson handled the action, or refused it to protect the user's files.
+priv fn intercept_learn_action(
+    mut editor: Editor,
+    action: red.config.Action,
+    services: Services
+) -> bool needs { ActionServices } {
+    let .Some(session) = editor.onboarding.lesson else { return false }
+    let now = services.now.monotonic
+    if action is .App(.Quit(_)) {
+        finish_learn_lesson(mut editor, services)
+        return true
+    }
+    if current_buffer(editor.documents).id() != session.practice_buffer_id {
+        finish_learn_lesson(mut editor, services)
+        let message = "lesson paused because the active buffer changed"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return true
+    }
+    if !red.onboarding.practice_action_allowed(session.lesson, action) {
+        let message = "this practice step only edits tutorial text; use :learn quit to return"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return true
+    }
+    if !(action is .Files(.Save)) || session.workspace.is_none() { return false }
+    if !practice_file_is_permitted(editor) {
+        let message = "practice save refused: file is outside the lesson workspace"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return true
+    }
+    save_practice_file(mut editor, now)
+    observe_learn_action(mut editor, action)
+    true
+}
+
+priv fn practice_file_is_permitted(editor: Editor) -> bool needs { std.sys.Fs } {
+    editor.onboarding.lesson is .Some(session) && session.workspace is .Some(folder)
+        && current_buffer(editor.documents).file is .Some(file) && folder.permits_file(file)
+}
+
+/// The editor's real save, but without formatters and plugins of the user's project.
+priv fn save_practice_file(mut editor: Editor, now: u64) needs { ActionServices } {
+    let index = active_index(editor.documents)
+    let id = current_buffer(editor.documents).id()
+    let result = if transaction_active(editor.documents.buffers[index]) {
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            let resume = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+            let saved = try target.documents.buffers[index].save()
+            resume_insert_transaction(
+                mut target.documents.buffers[index], target.screen, target.input.mode, resume
+            )
+            move saved
+        }
+    } else { try editor.documents.buffers[index].save() }
+    match move result {
+        .Ok(message) => set_notification_message(mut editor.notifications, .Success, .Some(move message), now),
+        .Err(error) => set_notification_message(mut editor.notifications, .Error, .Some(move error.message), now),
+    }
+}
+
+priv fn observe_learn_action(mut editor: Editor, action: red.config.Action) needs { std.sys.Fs } {
+    if action is .Onboarding(.StartLearnLesson | .StartLearnLessonAt(_) | .RestartLearnLesson | .FinishLearnLesson) {
+        return
+    }
+    let .Some(session) = editor.onboarding.lesson else { return }
+    let buffer = current_buffer(editor.documents)
+    if buffer.id() != session.practice_buffer_id { return }
+    let contents = buffer.contents()
+    let position = cursor_text_position(editor.documents, editor.screen)
+    let seen = red.onboarding.PracticeView {
+        command_palette_open: editor.dialogs.current_dialog is .Some(dialog)
+            && red.ui.Component.shortcut_context(dialog) == "Commands",
+        wrapping: window(editor.screen).wrap,
+        shortcuts_open: editor.dialogs.keyboard_shortcuts.is_some(),
+        file_matches_buffer: practice_file_matches(editor, contents),
+        dirty: buffer.is_dirty()
+    }
+    let lesson = session.lesson
+    let next = session.step
+    if !next.observe(lesson, action, editor.input.mode, contents, (position.character, position.line))
+        && !next.observe_view(action, seen) { return }
+
+    let assert .Some(active) = editor.onboarding.lesson.take()
+    active.step = next
+    editor.onboarding.lesson = .Some(move active)
+    if next == .Complete { editor.prompt.preferences.store.complete_learn_lesson(lesson.id()) }
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn practice_file_matches(editor: Editor, contents: str) -> bool needs { std.sys.Fs } {
+    let buffer = current_buffer(editor.documents)
+    if buffer.is_dirty() || !practice_file_is_permitted(editor) { return false }
+    let .Some(file) = buffer.file else { return false }
+    let saved: Option<str> = try std.sys.Fs.read_text(file.clone())
+    saved is .Some(text) && text == contents
+}
+
+priv fn draw_lesson(editor: Editor, mut buffer: red.ui.RenderBuffer) {
+    let .Some(session) = editor.onboarding.lesson else { return }
+    let shortcut = coach_shortcut(editor, session.step.suggested_action())
+    red.ui.draw_learn_coach(mut buffer, editor.theme(), session.lesson, session.step, coach_key(shortcut))
+}
