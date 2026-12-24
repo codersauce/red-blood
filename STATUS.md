@@ -22,11 +22,11 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 
 ## Open
 
-1. **The public repo:** the user approved the first push, but auto mode blocks creating it. The commit is ready in `.rust/public-push`: 727 files, checked against `.rust/public-76b7862`, only the three comments differ, and `gitleaks` finds nothing. Ask the user. Every later push needs their OK as well.
+1. **The public repo** `fcoury/red-blood-libs` exists since 2026-12-24, with one commit, `91547cc`. The user pushed it, and their other session watches the first run on Linux x86-64. Fix failures here first, collect them, and ask the user before every later push.
 2. **3c, recordings:** mark the last 38 Helix recordings as left out, then give the 47 recordings of improvement 9 new expected values, each checked against Neovim where it applies. The user approved both. Each gets a commit of its own, and the 47 are listed at the stop.
 3. **3d:** two tests under "Crashes" in `PLAN.md`, comparing the session files with Rust red's, and the cost of the journal while typing.
 4. **Reviews:** OpenAI refused Ada's reviews of saving, capturing and restoring sessions as a security risk. Another Claude model reviewed the change for full disks instead, and the main session reads the rest itself.
-5. **`red plugin`:** the hook-up at the end of `STATUS-syntax.md`, then `tools/compare-packs`.
+5. **For the syntax session:** `resident memory stays bounded over 20000 edits and questions` and `rust indents after edits agree with Rust` pass, but can hit the 30-second limit when the Mac is very busy.
 
 ## Killing the editor while someone types
 
