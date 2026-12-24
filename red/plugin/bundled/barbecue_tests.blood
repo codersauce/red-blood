@@ -1,0 +1,198 @@
+// Barbecue tests from src/plugin/runtime.rs.
+namespace red.plugin
+
+test "Barbecue handles large symbol lists and opens symbol action" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        runtime.set_windows_snapshot([
+            bar_window(7, 906, "plugins", "example.rs"), bar_window(8, 905, "plugins", "example.rs")
+        ])
+        let config = start_barbecue(mut runtime)?
+        let assert .Call { call: .GetWindows, reply: .Result(windows), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, config, r#"{"value":{"cwd":"/repo","plugin_config":{"barbecue":{"separator":"›"}}}}"#)?
+        resolve(mut runtime, windows, """
+            {"windows":[{"window_id":7,"buffer_index":2,"document_id":42,
+            "buffer_path":"/repo/plugins/example.rs","breadcrumb_components":["plugins",
+            "example.rs"],"revision":4,"cursor":{"x":1,"y":906},"lsp_position":{"line":906,
+            "character":1}},{"window_id":8,"buffer_index":2,"document_id":42,
+            "buffer_path":"/repo/plugins/example.rs","breadcrumb_components":["plugins",
+            "example.rs"],"revision":4,"cursor":{"x":1,"y":905},"lsp_position":{"line":905,
+            "character":1}}]}
+            """)?
+        let ids: Vec<RequestId> = []
+        for effect in collect_requests(mut runtime) {
+            if effect is .Call { call: .DocumentSymbols(buffer), reply: .Result(id), .. } {
+                assert buffer == .Some(2)
+                ids.push(id)
+            }
+        }
+        assert ids.len() == 1
+        let symbols: Vec<str> = []
+        for i in 0u64..1000 { symbols.push(bar_symbol(i)) }
+        resolve(mut runtime, ids[0], """
+            {"ok":true,"file":"plugins/example.rs","buffer_index":2,"document_id":42,
+            "revision":4,"symbols":[${std.text.join(symbols, ",")}]}
+            """)?
+        check_split_breadcrumbs(collect_requests(mut runtime))
+        check_symbol_boundaries(mut runtime)?
+        notify(mut runtime, "window_bar:action:barbecue", r#"{"action":"jump:42:root:905:outer:0:inner"}"#)?
+        let assert .Call { call: .OpenLocation { location, .. }, .. } = next_effect(mut runtime)?
+        assert location.path == "plugins/example.rs"
+        assert location.line == 906
+        assert location.column == 0
+        assert location.column_encoding == .Utf16
+    }
+}
+
+test "Barbecue debounced refresh uses live window cursor" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        start_stale_bar(mut runtime)?
+        notify(mut runtime, "cursor:moved", r#"{"window_id":7,"x":8,"y":97,"lsp_character":8}"#)?
+        let assert .Call { call: .UpdateWindowBar { segments, .. }, .. } = next_effect(mut runtime)?
+        assert segments.any({ entry => entry.text.contains("run") })
+        assert !segments.any({ entry => entry.text.contains("DETACHED_PASTE_CHUNK_BYTES") })
+
+        notify(mut runtime, "buffer:changed", r#"{"buffer_id":2,"revision":5,"cursor":{"line":97,"column":8}}"#)?
+        let assert .Str(timer) = lua_state(mut runtime, "barbecue")?.get("timer")?
+        fire_timeout(mut runtime, timer)?
+        let refresh = refresh_bar(mut runtime, 97)?
+        notify(mut runtime, "cursor:moved", r#"{"window_id":7,"x":8,"y":98,"lsp_character":8}"#)?
+        assert runtime.try_recv_request().is_none()
+        let empty = """
+            {"ok":true,"file":"/repo/src/main.rs","buffer_index":2,"document_id":42,"revision":5,
+            "symbols":[]}
+            """
+        resolve(mut runtime, refresh, empty)?
+        assert runtime.try_recv_request().is_none()
+
+        notify(mut runtime, "file:saved", r#"{"file":"/repo/src/main.rs","buffer_index":2,"document_id":42}"#)?
+        let saved = refresh_bar(mut runtime, 98)?
+        resolve(mut runtime, saved, empty)?
+        let assert .Call { call: .UpdateWindowBar { segments: after, .. }, .. } = next_effect(mut runtime)?
+        assert !after.any({ entry => entry.text.contains("run") })
+    }
+}
+
+priv fn bar_window(id: u64, y: u64, directory: str, file: str) -> PluginWindow {
+    PluginWindow {
+        id, active: false, buffer_index: 2, document_id: red.text.buffer.BufferId.from_test_id(42),
+        file: .Some("/repo/$directory/$file"), breadcrumb_components: [directory.clone(), file.clone()],
+        name: "", revision: 4, bounds: red.ui.ScreenRect { x: 0, y: 0, width: 0, height: 0 },
+        content_top: 0, content_width: 0, content_height: 0, vtop: 0, vleft: 0,
+        cursor: PluginCursor { x: 1, y, lsp_character: 1 }
+    }
+}
+
+priv fn start_barbecue(mut runtime: Runtime) -> RequestId
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound } {
+    let theme = red.theme.Theme.default()
+    theme.style = red.theme.Style {
+        fg: .None, bg: .Some(.Rgb { r: 17, g: 17, b: 17 }), bold: false, italic: false
+    }
+    publish_theme(mut runtime, theme)
+    load_bundled(mut runtime, "barbecue")?
+    assert next_effect(mut runtime)? is .Call { call: .CreateWindowBar { .. }, .. }
+    let assert .Call { call: .GetConfig(_), reply: .Result(config), .. } = next_effect(mut runtime)?
+    config
+}
+
+priv fn bar_symbol(i: u64) -> str {
+    let (id, name, parent, depth, end, character): (str, str, str, u64, u64, u64) = match i {
+        905 => ("root:905:outer", "outer", "null", 0, 908, 0),
+        906 => ("root:905:outer:0:inner", "inner", "\"root:905:outer\"", 1, 906, 6),
+        _ => ("symbol-$i", "symbol_$i", "null", 0, i + 1, 0),
+    }
+    """
+        {"id":"$id","parent_id":$parent,"name":"$name","kind_name":"Function",
+        "file":"plugins/example.rs","depth":$depth,
+        "range":{"start":{"line":$i,"character":0},"end":{"line":$end,"character":$character}},
+        "selection_range":{"start":{"line":$i,"character":0},"end":{"line":$i,"character":5}}}
+        """
+}
+
+priv fn check_split_breadcrumbs(requests: Vec<PluginRequest>) needs { std.r#test.Asserts } {
+    let saw_outer = false
+    let saw_inner = false
+    for request in requests {
+        if request is .Call { call: .UpdateWindowBar { window_id, segments, .. }, .. } {
+            let outer = segments.any({ entry => entry.text == "󰊕 outer" })
+            let inner = segments.any({ entry => entry.text == "󰊕 inner" })
+            if window_id == 7 {
+                assert outer && inner
+                saw_inner = true
+            } else if window_id == 8 {
+                assert outer && !inner
+                saw_outer = true
+            }
+        }
+    }
+    assert saw_outer && saw_inner
+}
+
+// Both splits share the outline, but the UTF-16 end of a symbol is exclusive.
+priv fn check_symbol_boundaries(mut runtime: Runtime)
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    let moves: Vec<(u64, u64, str)> = [
+        (906, 6, "symbol:root:905:outer"), (906, 5, "symbol:root:905:outer:0:inner"),
+        (922, 1, "symbol:symbol-922"), (906, 1, "symbol:root:905:outer:0:inner")
+    ]
+    for step in moves {
+        notify(mut runtime, "cursor:moved", """
+            {"window_id":7,"x":1,"y":${step.0},"lsp_character":${step.1}}
+            """)?
+        let assert .Call { call: .UpdateWindowBar { window_id, segments, .. }, .. } = next_effect(mut runtime)?
+        assert window_id == 7
+        assert segments[segments.len() - 1].id == .Some(step.2.clone())
+    }
+}
+
+priv fn start_stale_bar(mut runtime: Runtime)
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    runtime.set_windows_snapshot([bar_window(7, 48, "src", "main.rs")])
+    let config = start_barbecue(mut runtime)?
+    resolve(mut runtime, config, r#"{"value":{"cwd":"/repo","plugin_config":{"barbecue":{}}}}"#)?
+    let symbols = loop {
+        match next_effect(mut runtime)? {
+            .Call { call: .DocumentSymbols(_), reply: .Result(id), .. } => break id,
+            .Call { call: .GetWindows, reply: .Result(id), .. } => {
+                resolve(mut runtime, id, """
+                    {"windows":[{"window_id":7,"buffer_index":2,"document_id":42,
+                    "buffer_path":"/repo/src/main.rs","breadcrumb_components":["src","main.rs"],
+                    "revision":4,"cursor":{"x":1,"y":48},"lsp_position":{"line":48,"character":1}}]}
+                    """)?
+            },
+            .Call { call: .CreateWindowBar { .. } | .UpdateWindowBar { .. }, .. } => {},
+            _ => fail NotFound {},
+        }
+    }
+    let entries = """
+        [{"id":"detached-paste-bytes","parent_id":null,"name":"DETACHED_PASTE_CHUNK_BYTES",
+        "kind_name":"Constant","file":"/repo/src/main.rs","depth":0,
+        "range":{"start":{"line":47,"character":0},"end":{"line":49,"character":0}},
+        "selection_range":{"start":{"line":47,"character":6},"end":{"line":47,
+        "character":32}}},{"id":"run","parent_id":null,"name":"run","kind_name":"Function",
+        "file":"/repo/src/main.rs","depth":0,"range":{"start":{"line":81,"character":0},
+        "end":{"line":126,"character":0}},"selection_range":{"start":{"line":81,
+        "character":9},"end":{"line":81,"character":12}}}]
+        """
+    resolve(mut runtime, symbols, """
+        {"ok":true,"file":"/repo/src/main.rs","buffer_index":2,"document_id":42,
+        "revision":4,"symbols":$entries}
+        """)?
+    drain_requests(mut runtime)
+}
+
+priv fn refresh_bar(mut runtime: Runtime, y: u64) -> RequestId
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    let assert .Call { call: .GetWindows, reply: .Result(id), .. } = next_effect(mut runtime)?
+    resolve(mut runtime, id, """
+        {"windows":[{"window_id":7,"buffer_index":2,"document_id":42,"buffer_path":"/repo/src/main.rs",
+        "breadcrumb_components":["src","main.rs"],"revision":5,"cursor":{"x":8,"y":$y},
+        "lsp_position":{"line":$y,"character":8}}]}
+        """)?
+    let assert .Call { call: .DocumentSymbols(_), reply: .Result(symbols), .. } = next_effect(mut runtime)?
+    symbols
+}
