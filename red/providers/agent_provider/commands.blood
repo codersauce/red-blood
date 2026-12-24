@@ -1,0 +1,121 @@
+// Commands to the chosen agent, and its events and tool calls. From src/agent_backend/ledger.rs:301.
+namespace red.providers
+
+/// Hands a command to the agent. Nothing waits here: every answer comes as an event.
+pub fn AgentProvider.run(
+    mut provider: AgentProvider, move command: red.agent.Command, now: u64
+) needs { ProviderNeeds } fails { red.agent.AgentError } {
+    if provider.kind is .Codex { return provider.run_codex(move command, now)? }
+    let running = provider.claude.is_running()
+    let .Some(sent) = provider.claude_books.begin(command, running, now) else { return }
+    let result = try provider.run_claude(move command, now)
+    provider.claude_books.settle(move sent, result)
+    result?
+}
+
+pub fn AgentProvider.run_codex(
+    mut provider: AgentProvider, move command: red.agent.Command, now: u64
+) needs { ProviderNeeds } fails { red.agent.AgentError } {
+    let running = provider.codex.is_running()
+    let .Some(sent) = provider.codex_books.begin(command, running, now) else { return }
+    let result = try provider.codex.run(move command, now)
+    provider.codex_books.settle(move sent, result)
+    result?
+}
+
+/// Takes what the programs said and sends what's due. True if there's more to do right away.
+pub fn AgentProvider.advance(mut provider: AgentProvider, now: u64) -> bool needs { ProviderNeeds } {
+    let more = provider.codex.advance(now)
+    provider.claude.advance(now) || more
+}
+
+/// The next event for the editor.
+pub fn AgentProvider.next_event(mut provider: AgentProvider) -> Option<red.agent.Event> needs { ProviderNeeds } {
+    if provider.kind is .Codex { return provider.next_codex_event() }
+    loop {
+        if provider.claude_books.next() is .Some(event) { return .Some(move event) }
+        let event = provider.next_claude_event()?
+        provider.claude_books.receive(move event)
+    }
+}
+
+/// One at a time, because the rules apply when the editor reads an event.
+pub fn AgentProvider.next_codex_event(
+    mut provider: AgentProvider
+) -> Option<red.agent.Event> needs { ProviderNeeds } {
+    loop {
+        if provider.codex_books.next() is .Some(event) { return .Some(move event) }
+        let event = provider.codex.next_event()?
+        provider.codex_books.receive(move event)
+    }
+}
+
+/// The next tool call for the editor. From src/editor/agent_manager.rs:145.
+pub fn AgentProvider.next_tool(
+    mut provider: AgentProvider
+) -> Option<(ToolTicket, red.agent.EditorToolRequest)> {
+    // An agent can refuse a stop and then go on with its turn. The editor has to read the refusal before the call.
+    if provider.has_events() && provider.is_stopping() { return .None }
+    loop {
+        let (ticket, request) = provider.next_queued_tool()?
+        if provider.is_tool_live(ticket, request) { return .Some((ticket, move request)) }
+        provider.answer_tool(ticket, .Err("editor tool dispatcher dropped the response"))
+    }
+}
+
+/// Whether the editor may still do what this call asks for. Checked before it starts, after the user approved it, and
+/// right before an edit.
+pub fn AgentProvider.is_tool_live(
+    provider: AgentProvider, ticket: ToolTicket, request: red.agent.EditorToolRequest
+) -> bool {
+    let is_open = match ticket.source.backend {
+        .Codex => !provider.codex_has_ended() && provider.codex.is_tool_live(ticket),
+        .Claude => provider.claude.is_tool_live(ticket),
+    }
+    let running = provider.turn(request.session)
+    // An inline request has no turn, so its conversation can't have one either.
+    let .Some(wanted) = request.turn else { return is_open && running.is_none() }
+    is_open && running is .Some(turn) && turn.id == wanted && turn.phase == .Running
+}
+
+/// An answer that comes too late goes nowhere.
+pub fn AgentProvider.answer_tool(
+    mut provider: AgentProvider, ticket: ToolTicket, move result: Result<std.json.Value, str>
+) {
+    match ticket.source.backend {
+        .Codex => provider.codex.answer_tool(ticket, move result),
+        .Claude => provider.claude.answer_tool(ticket, move result),
+    }
+}
+
+/// Ends every program at once, and forgets everything that was open.
+pub fn AgentProvider.shutdown(mut provider: AgentProvider) needs { ProviderNeeds } {
+    provider.claude.shutdown()
+    provider.codex.shutdown()
+    provider.claude_books.reset()
+    provider.codex_books.reset()
+    provider.helper = CodexHelper {}
+}
+
+/// Red ends. Codex may end by itself, within two seconds. Call `advance` until `is_finished`, then `shutdown`.
+pub fn AgentProvider.finish(mut provider: AgentProvider, now: u64) needs { ProviderNeeds } {
+    provider.claude.shutdown()
+    provider.codex.finish(now)
+}
+
+pub fn AgentProvider.is_finished(provider: AgentProvider) -> bool {
+    !provider.codex.is_running() || provider.codex.has_ended()
+}
+
+priv fn AgentProvider.next_queued_tool(
+    mut provider: AgentProvider
+) -> Option<(ToolTicket, red.agent.EditorToolRequest)> {
+    let request = provider.claude.next_tool()
+    if request.is_some() { return move request }
+    provider.codex.next_tool()
+}
+
+priv fn AgentProvider.is_stopping(provider: AgentProvider) -> bool {
+    let turns = if provider.kind is .Codex { provider.codex_books.turns() } else { provider.claude_books.turns() }
+    turns.any { turn => turn.phase == .Stopping }
+}

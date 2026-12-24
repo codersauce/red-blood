@@ -18,7 +18,7 @@ pub struct PathVisibility {
 pub struct Directory {
     priv relative: std.path.OsPath
     // Most directories inherit the shared root rules unchanged.
-    priv local: Vec<walk.Ignore> = []
+    priv local: Vec<FolderRules> = []
     priv ancestors: Vec<(std.sys.FileId, std.path.OsPath)> = []
 }
 
@@ -30,31 +30,13 @@ priv enum Job {
 pub linear struct Walker {
     priv root: std.path.OsPath
     priv visibility: Visibility
-    priv rules: walk.Ignore
+    priv rules: FolderRules
     priv jobs: std.sync.Channel<Job>
     // Queued plus active jobs. The last finisher closes the channel.
     priv outstanding: Atomic<u64>
 }
 
-// Content search registers .rgignore as an extra source. Path discovery
-// uses the default sources. Keep an explicitly configured global excludesFile
-// of that name readable until load_rules starts probing directory metadata.
-priv layer Fs.PathRules(move local: Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        if path.ends_with("/.git") { local.store(true, .Relaxed) }
-        std.sys.Fs.stat(path)?
-    }
-
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if local.load(.Relaxed) && path.ends_with("/.rgignore") {
-            fail std.sys.io_of(std.os.ENOENT, path)
-        }
-        std.sys.Fs.open(path, how)?
-    }
-    ..
-}
-
-/// Path discovery uses the same rules and job queue, but handles links without descending.
+/// Path discovery uses the same rules without `.rgignore`, and the same job queue, but handles links without descending.
 pub fn Walker.open_paths(
     engine: WorkspaceSearch,
     root: std.path.OsPath,
@@ -63,9 +45,9 @@ pub fn Walker.open_paths(
 ) -> Walker needs { std.sys.Fs } fails { std.sys.IoError } {
     let directory = std.sys.Fs.stat_follow_os(root)?.kind == .Dir
     let rules = if visibility.ignored || !directory {
-        walk.Ignore.empty()
+        no_folder_rules(false)
     } else {
-        path_rules(engine, root, cancel)
+        root_rules(engine, root, false, cancel)
     }
     let flags = Visibility { hidden: visibility.hidden, ignored: visibility.ignored }
     let walker = new_walker(root, flags, move rules)
@@ -116,14 +98,14 @@ pub fn Walker.enter_paths(
     if !walker.visibility.ignored && !directory.relative.is_empty() {
         let name = full.to_str() catch { std.Malformed { .. } => return full }
         let rules = directory_rules(walker, directory).to_owned()
-        let mark = rules.mark()
-        let repo = rules.peek_repo()
-        let local = Atomic.new(true)
-        provide { Fs.PathRules(move local) } {
-            load_rules(mut rules, name, directory.relative.view_of(), .UnderRoot)
-        }
+        let mark = rules.ignore.mark()
+        let repo = rules.ignore.peek_repo()
+        let in_repo = rules.in_repo
+        load_rules(mut rules, name, directory.relative.view_of(), .UnderRoot)
         // Keep inheriting the shared rules when nothing new was loaded.
-        if rules.mark() != mark || rules.peek_repo() != repo { directory.local = [move rules] }
+        if rules.ignore.mark() != mark || rules.ignore.peek_repo() != repo || rules.in_repo != in_repo {
+            directory.local = [move rules]
+        }
     }
     full
 }
@@ -136,6 +118,17 @@ pub fn Walker.visible_path(
     hidden: bool
 ) -> Option<std.path.OsPath> {
     if metadata_name(name) { return .None }
+    walker.unignored_path(directory, name, kind, hidden)
+}
+
+/// Goes by the rules alone, for callers that decide themselves about Git's own files.
+pub fn Walker.unignored_path(
+    walker: Walker,
+    directory: Directory,
+    name: [u8],
+    kind: std.sys.FileKind,
+    hidden: bool
+) -> Option<std.path.OsPath> {
     let relative = directory.relative.join(name)
     if !visible(walker, directory, relative, kind == .Dir, hidden || name[0] == '.') { return .None }
     .Some(move relative)
@@ -151,32 +144,8 @@ priv fn visible(
     hidden: bool
 ) -> bool {
     let entry: walk.EntryKind = if is_directory { .Dir } else { .File }
-    let verdict = directory_rules(walker, directory).verdict_bytes(relative.view_of(), entry)
+    let verdict = directory_rules(walker, directory).ignore.verdict_bytes(relative.view_of(), entry)
     !(verdict is .Some(true)) && (walker.visibility.hidden || !hidden || verdict.is_some())
-}
-
-// root_rules takes a SearchRun for cancellation while loading ancestor files.
-// An empty literal supplies its unused content matcher.
-priv fn path_rules(
-    engine: WorkspaceSearch,
-    root: std.path.OsPath,
-    cancel: std.tasks.CancelSource
-) -> walk.Ignore needs { std.sys.Fs } {
-    let matcher = compile_query(Query { pattern: "", regex: false }) catch {
-        Refused { .. } => {
-            assert false
-            return walk.Ignore.empty()
-        }
-    }
-    let run = SearchRun {
-        matcher, cancel: cancel.share(), full: Atomic.new(false), outcome: Mutex.new(Outcome {}),
-    }
-    let local = Atomic.new(false)
-    let rules = provide { Fs.PathRules(move local) } { root_rules(engine, root, run) }
-    let SearchRun { cancel: signal, outcome, .. } = move run
-    std.tasks.CancelSource.close(move signal)
-    let _ = Mutex.into_inner(move outcome)
-    rules
 }
 
 priv fn walk_workspace(
@@ -197,9 +166,9 @@ priv fn walk_workspace(
         .Symlink | .Other => return,
     }
     let rules = if visibility.ignored || stat.kind != .Dir {
-        walk.Ignore.empty()
+        no_folder_rules(true)
     } else {
-        root_rules(engine, root, run)
+        root_rules(engine, root, true, run.cancel)
     }
     let walker = new_walker(root, visibility, move rules)
     submit_job(walker, move seed)
@@ -208,7 +177,7 @@ priv fn walk_workspace(
     Walker.close(move walker)
 }
 
-priv fn new_walker(root: std.path.OsPath, visibility: Visibility, move rules: walk.Ignore) -> Walker {
+priv fn new_walker(root: std.path.OsPath, visibility: Visibility, move rules: FolderRules) -> Walker {
     Walker {
         root: root.clone(), visibility, rules,
         jobs: std.sync.Channel.unbounded(),

@@ -124,6 +124,9 @@ priv fn run_interactive(
     let frame = Frame.new(services.now)
     let painter = Painter.new(width.to_u64(), height.to_u64())
     let last_size_check = services.now.monotonic
+    // Also a macro that a background turn starts or goes on with.
+    editor.input.live_macro_input = true
+    defer { editor.input.live_macro_input = false }
 
     // No watcher reload, input or periodic rotation before the replay marker
     // can be retired. After a failed first draw, SessionHost.close takes the marker
@@ -191,7 +194,10 @@ priv fn drain_input(
             publish(mut trace, "navigation:publish")
             return quit
         }
-        let result = try dispatch_scheduled_event(mut editor, event, services, mut trace, "CoalescedNavigation")
+        let result = try {
+            let first = dispatch_scheduled_event(mut editor, event, services, mut trace, "CoalescedNavigation")?
+            resume_held_input(mut editor, mut runtime, services)? ?? first
+        }
         let serviced = editor.plugins.background_before_next_input
         settle_plugin_input(mut editor, mut runtime, services)?
         let processed = (move result)?
@@ -241,8 +247,9 @@ priv fn dispatch_scheduled_event(
     if event is .Resize(_, _) {
         publish(mut trace, "resize:publish")
     }
+    let live = editor.input.live_macro_input
     editor.input.live_macro_input = true
-    defer { editor.input.live_macro_input = false }
+    defer { editor.input.live_macro_input = live }
     process_scheduled_event(mut editor, event, services)?
 }
 
@@ -263,7 +270,7 @@ priv fn finish_interactive(
     mut editor: Editor,
     services: Services,
     trace: Trace
-) needs { Terminal, Workers, PreferencesWriter, SessionStorage, std.sys.Clock } fails { Error } {
+) needs { Terminal, Workers, PreferencesWriter, SessionStorage, std.sys.Clock, red.syntax.highlighter.Queries } fails { Error } {
     let restore = start_span(trace, "shutdown:restore_terminal")
     let restored = try editor.cleanup()
     finish_span(trace, move restore)
@@ -295,7 +302,7 @@ priv fn finish_with_plugins(
 pub fn Editor.shutdown(
     mut editor: Editor,
     services: Services
-) needs { Workers, PreferencesWriter, SessionStorage } {
+) needs { Workers, PreferencesWriter, SessionStorage, red.syntax.highlighter.Queries } {
     save_on_shutdown(mut editor, services)
     stop_services(mut editor, services)
 }
@@ -303,7 +310,7 @@ pub fn Editor.shutdown(
 priv fn save_on_shutdown(
     mut editor: Editor,
     services: Services
-) needs { PreferencesWriter, SessionStorage } {
+) needs { PreferencesWriter, SessionStorage, red.syntax.highlighter.Queries } {
     if services.picker_colors is .Some(colors) { colors.requests.close() }
     if services.pickers is .Some(host) { editor.shutdown_pickers(host) }
     flush_command_history(mut editor.prompt.preferences)
@@ -316,6 +323,7 @@ priv fn save_on_shutdown(
 priv fn stop_services(mut editor: Editor, services: Services) needs { Workers } {
     if services.images is .Some(images) { images.shutdown() }
     if services.workspace_search is .Some(search) { search.shutdown() }
+    if services.plugin_work is .Some(work) { work.shutdown() }
     if services.children is .Some(host) {
         // say_goodbye tells the language servers, so that their time starts when somebody listens to them.
         // run_with_children stops all programs after that.
@@ -333,12 +341,13 @@ priv fn publish_resize(mut editor: Editor, services: Services) needs { ActionSer
     invalidate_terminal_render_state(mut editor.screen, mut editor.changes)
     // NotifyPlugins also ends Vimlet's insert transaction before dispatch.
     if file_inserting(editor.input.file_vim) { leave_file_insert(mut editor.input) }
+    let before = event_snapshot(editor.documents, editor.screen, editor.input.mode)
     // Rust tells the plugins with an action. Each starts by clearing these two, and ends with a bounds check.
     editor.screen.half_page_keeps_screen_row = false
     set_legacy_message(mut editor.notifications, .None, services.now.monotonic)
     let _ = check_editor_bounds(mut editor)
     let _ = settle_editor_view(mut editor)
-    if plugins_attached(editor.plugins) { note_plugin_resize(mut editor) }
+    if plugins_attached(editor.plugins) { note_plugin_resize(mut editor, move before) }
     else { editor.service_background(services)? }
 }
 
@@ -400,14 +409,14 @@ priv fn replay_macro_turn(
     if result is .Ok(true) { return false }
     let cancelled = editor.changes.replay is .Active(slice) && slice.cancelled
     let cleanup = try close_macro(mut editor, result.is_err(), services)
-    let rest = editor.input.after_macro.take()
+    let rest = std.mem.take(mut editor.input.after_macro)
     settle_batch(mut editor)
     let finished = try finish_replay_scope(mut editor, .Idle, move result, services)
     settle_plugin_input(mut editor, mut runtime, services)?
     let _ = (move finished)?
     (move cleanup)?
-    if !cancelled && move rest is .Some(mapping) {
-        let quit = try resume_macro_mapping(mut editor, move mapping, services)
+    if !cancelled && !rest.is_empty() {
+        let quit = try run_waiting_tails(mut editor, move rest, services)
         settle_plugin_input(mut editor, mut runtime, services)?
         if (move quit)? { return true }
     }
@@ -426,6 +435,7 @@ priv fn run_macro_slice(
     // Report command failures at the terminal and keep retained input.
     // Reader and paint failures still unwind the interactive session.
     while true {
+        let before = editor.plugins.asked
         let played = replay_macro_key(mut editor, services) catch {
             Error { message } => {
                 stop_macro(mut editor, move message, services.now.monotonic)
@@ -433,7 +443,10 @@ priv fn run_macro_slice(
             },
         }
         if !played { break }
+        let waits = asked_program(editor.plugins, before)
+        if waits { wait_for_program(mut editor, .Macro) }
         deliver_plugin_notes(mut editor, mut runtime, services)?
+        if waits { return false }
         // The loop suspends red and finishes this key's mapping before the next key.
         if editor.screen.output.suspend_requested { return true }
         services.now = InputSource.now()

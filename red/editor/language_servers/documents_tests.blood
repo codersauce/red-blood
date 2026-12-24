@@ -7,7 +7,10 @@ priv bundle LateHost = {
     red.filetype.Callback.Disabled, red.syntax.highlighter.Installation
 }
 
-priv bundle LateRoom = { std.sys.Env.Test, std.sys.Clock.Test, Clipboard.Memory, red.syntax.Trees.None }
+priv bundle LateRoom = {
+    std.sys.Env.Test, std.sys.Clock.Test, Clipboard.Memory, red.syntax.Trees.None,
+    red.syntax.highlighter.Queries
+}
 
 priv const ONE_SERVER: str = r#"
 theme = "mocha.json"
@@ -24,7 +27,7 @@ documents = [{ language_id = "zz", file_extensions = ["zz"] }]
 /// The server wants the text of a saved file.
 priv const READY: str = r#"{"jsonrpc":"2.0","id":0,"result":{"capabilities":{
     "textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},
-    "diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false}}}}"#
+    "executeCommandProvider":{"commands":["run"]},"diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false}}}}"#
 
 priv struct LateStage {
     priv editor: Editor
@@ -193,4 +196,175 @@ priv fn test_problem(start: (u64, u64), end: (u64, u64)) -> red.lsp.Diagnostic {
     let text = "{\"message\":\"m\",\"range\":{\"start\":$from,\"end\":$to}}"
     let assert .Ok(problem) = try std.json.decode<red.lsp.Diagnostic>(text)
     problem
+}
+
+test "code actions wait until red knows the servers of the file" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.CodeAction))?
+            let lookups = stage.editor.take_server_lookups()
+            assert lookups.len() == 1 && code_action_picker_is_open(stage.editor)
+            assert stage.editor.servers.manager.matching({ _, task => task is .CodeActions(_) }).is_empty()
+            find_servers(mut stage, lookups[0])
+            assert stage.editor.servers.manager.matching({ _, task => task is .CodeActions(_) }).len() == 1
+            // This server has none, which is only clear once it's ready.
+            let _ = heard(mut stage, script)?
+            deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+            assert !code_action_picker_is_open(stage.editor)
+            assert stage.editor.notifications.last_error is .Some(_)
+        }
+    }
+}
+
+test "code actions close again if the file has no servers" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.CodeAction))?
+            let lookups = stage.editor.take_server_lookups()
+            stage.editor.attach_language_servers(lookups[0], .Ok([]), stage.services)
+            assert !code_action_picker_is_open(stage.editor)
+            assert stage.editor.notifications.last_error == .Some("no language server is available for this file")
+        }
+    }
+}
+
+test "code actions close if red can't look for the servers, and the next request tries again" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.CodeAction))?
+            let lookups = stage.editor.take_server_lookups()
+            let broken: Result<Vec<red.lsp.ServerLaunch>, red.lsp.LspError> = .Err(.ProtocolError("no such folder"))
+            stage.editor.attach_language_servers(lookups[0], move broken, stage.services)
+            assert !code_action_picker_is_open(stage.editor) && stage.editor.servers.code_actions is .None
+            assert stage.editor.notifications.last_error is .Some(message) && message.contains("no such folder")
+            assert stage.editor.take_server_lookups().is_empty()
+            run(mut stage, .Language(.CodeAction))?
+            assert code_action_picker_is_open(stage.editor) && stage.editor.take_server_lookups().len() == 1
+        }
+    }
+}
+
+test "code actions close if the file gets another name while red looks for its servers" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.CodeAction))?
+            let lookups = stage.editor.take_server_lookups()
+            let old = document_uri("${dir.path()}/a.zz")
+            let index = active_index(stage.editor.documents)
+            stage.editor.documents.buffers[index].file = .Some("${dir.path()}/b.zz")
+            sync_server_identity(mut stage.editor, .Some(old.clone()), index)?
+            find_servers(mut stage, lookups[0])
+            assert !code_action_picker_is_open(stage.editor)
+            assert stage.editor.notifications.last_error == .Some(STALE_CODE_ACTIONS.clone())
+            assert !stage.editor.servers.opened.contains(old)
+        }
+    }
+}
+
+test "a command waits until the server knows the file that its edit renamed" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.RefreshDiagnostics))?
+            let first = stage.editor.take_server_lookups()
+            find_servers(mut stage, first[0])
+            let _ = heard(mut stage, script)?
+            let folder = std.sys.Fs.resolve(dir.path())?
+            let rename = red.lsp.WorkspaceEditOperation.Rename {
+                old_uri: document_uri("$folder/a.zz"), new_uri: document_uri("$folder/b.zz"),
+                overwrite: false, ignore_if_exists: false
+            }
+            run(mut stage, .Language(.ApplyLspWorkspaceEditOperations {
+                operations: [move rename], expected_revisions: [],
+                command: .Some(Box.new(red.lsp.Command { title: "Run", command: "run", arguments: .None })),
+                label: "rename", response: .None, save_after_uri: .None, save_as: .None, save_previous_file: .None,
+                source: .None
+            }))?
+            let later = stage.editor.take_server_lookups()
+            assert later.len() == 1 && stage.editor.servers.answers.len() == 1
+            find_servers(mut stage, later[0])
+            assert stage.editor.servers.answers.is_empty()
+            std.r#test.assert_eq_str("error", stage.editor.notifications.last_error.clone() ?? "", "")
+            exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+            let methods = script.with { state => [sent_method(message) for message in state.servers[0].sent] }
+            expect_heard(methods, ["textDocument/didClose", "textDocument/didOpen", "workspace/executeCommand"])
+        }
+    }
+}
+
+test "an edit isn't for a file that was closed or opened again since red asked" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            std.sys.Env.Test.set("HOME", "/")
+            let ids = red.text.buffer.BufferIds.new()
+            let (first, second) = (
+                red.text.buffer.Buffer.embedded(ids, "one\n"), red.text.buffer.Buffer.embedded(ids, "two\n")
+            )
+            let uri = "file:///b.zz"
+            let at = "{\"line\":0,\"character\":0}"
+            let text = "{\"changes\":{\"$uri\":[{\"range\":{\"start\":$at,\"end\":$at},\"newText\":\"x\"}]}}"
+            let assert .Ok(edit) = try std.json.Value.parse(text)
+            let assert .Ok(operations) = try red.lsp.workspace_edit_operations(edit)
+            let asked = [OpenRevision { uri: uri.clone(), buffer: first.id(), revision: 0 }]
+            assert (try answered_revisions(asked, operations, asked)) is .Ok(known) && known == [(uri.clone(), 0)]
+            let again = [OpenRevision { uri: uri.clone(), buffer: second.id(), revision: 0 }]
+            assert (try answered_revisions(again, operations, asked)).is_err()
+            assert (try answered_revisions([], operations, asked)).is_err()
+            assert (try answered_revisions([], operations, [])) is .Ok(none) && none.is_empty()
+        }
+    }
+}
+
+test "a server sees its problems at the cursor as often as it reported them" {
+    let reports = DiagnosticReports.default()
+    let (here, away) = (test_problem((0, 0), (0, 3)), test_problem((4, 0), (4, 3)))
+    update_reports(mut reports, "file:///a.zz", "one", .Push, [here.clone(), here.clone(), away.clone()])
+    update_reports(mut reports, "file:///a.zz", "one", .Pull, [here.clone(), away.clone()])
+    assert producer_reports_at(reports, "file:///a.zz", "one", red.lsp.Position { line: 0, character: 1 }) == [here.clone(), here.clone()]
+    assert producer_reports_at(reports, "file:///a.zz", "one", red.lsp.Position { line: 4, character: 3 }) == [away.clone()]
+    assert producer_reports_at(reports, "file:///a.zz", "two", red.lsp.Position { line: 4, character: 3 }).is_empty()
+}
+
+test "a closed buffer takes along the text that its servers would have got" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.RefreshDiagnostics))?
+            run(mut stage, .Edits(.InsertString("a ")))?
+            run(mut stage, .Files(.Save))?
+            assert stage.editor.servers.names.len() == 1
+            run(mut stage, .Files(.DeleteBuffer(false)))?
+            assert stage.editor.servers.names.is_empty()
+        }
+    }
+}
+
+test "a definition in a line that no file has doesn't end the editor" {
+    provide { std.sys.SystemFs } {
+        let at = "{\"line\":18446744073709551615,\"character\":0}"
+        let place = "{\"uri\":\"file:///a.zz\",\"range\":{\"start\":$at,\"end\":$at}}"
+        let assert .Ok(answer) = try std.json.Value.parse(place)
+        let assert .Some(.Files(.MoveToFilePos(_, 0, line))) = definition_action(answer)
+        assert line == 18446744073709551615
+    }
 }

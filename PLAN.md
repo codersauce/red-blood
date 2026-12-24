@@ -48,7 +48,10 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 
 - I run Codex jobs in the jail on your account, repeat its setup when a pin moves, and commit to this repo as described here.
 - I push `main` to your private repo, `codersauce/red-port`, after each merge and at the end of each step. Since 2026-12-24 every session may also push its branches there and open PRs. `tools/push [BRANCH]` first checks the new commits for credentials with `gitleaks`. Nobody forces a push, changes the repo's settings or makes anything public. It used to be `fcoury/red-port`, which redirects. A new repo with that name would end the redirect, so nobody creates one.
-- **One PR per hand-over to `main`,** once its run on Linux x86-64 is useful, and not one per small merge. There were 319 merges in the last seven days, and every run costs you money. The first session reviews and merges when the run is green. GitHub doesn't enforce that for private repos on your plan, so it's our own rule. A draft PR and changes that only touch documents don't start a run.
+- **The complete test runs happen in the CI, not on this Mac** (approved on 2026-12-24). Before a hand-over, a session pushes its branch with `tools/push BRANCH` and opens a PR to `main`, or pushes to the one that's open. The hand-over in its status file names the PR. The first session reviews and merges it. GitHub doesn't enforce that for private repos on your plan, so it's our own rule.
+  - **On this Mac** there's only `check`, `lint` and the tests of the files that changed, one heavy command at a time. What only runs on macOS stays here too: `tools/check-editor`, `tools/check-sessions`, `tools/crash-red` and the build.
+  - **Every push to an open PR starts a run, and each costs about half a dollar.** All sessions together have about 15 a day, so each plans with three. Collect commits, and push when a hand-over is ready. If one job failed for a reason outside the code, repeat only that one. A draft PR and changes that only touch documents don't start a run. Push the last commit before `gh pr ready` and wait a few seconds in between, because otherwise the push cancels the run.
+  - **A failure that `main` has too doesn't block a hand-over.** Name it.
 - I don't create another repo, push anywhere else or publish anything without asking you first. I don't change your red and vimlet repos.
 - After every phase I show you the results. Three times I also wait for your OK before going on, and show you the best ideas from `IDEAS.md` with a recommendation:
   - **After the pilot (phase 1),** because that's when we know what a job costs in time and tokens, for Codex and for Claude.
@@ -796,7 +799,8 @@ From phase 5:
 From phase 6:
 
 - Formatters outside of red, such as Prettier, don't run yet. Red finds the program and then says that they aren't ported. This comes with the language tools in this phase.
-- A server's edit that brings a command with it gets applied, but its command doesn't run. That comes with code actions.
+- A rename or a code action is refused if one of its files was closed, or closed and opened again, since red asked. Rust red puts the edit into whatever text is there now (BUGS.md).
+- When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
 - `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
 - Arrow keys and Delete keep working in Insert mode after a list was open, such as suggestions or the palette, and so does a count after suggestions. In Rust red, the keys do nothing until you leave Insert, and `2ob` adds only one line (`BUGS.md`). The recorder patches Rust red for that (`red-suggestions.patch`).
 - Accepting a word that's already complete doesn't tell the server about a change, because nothing changed.

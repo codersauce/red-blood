@@ -108,6 +108,22 @@ fn rows(outcome: &Outcome) -> Vec<Json> {
     rows.iter().map(|row| json!([row.path.to_str().unwrap(), row.line, row.detail, row.spans, row.detail_matches])).collect()
 }
 
+/// What the search says about patterns that it can't use. The list of the project search shows this text.
+pub fn record_refusals() {
+    let empty = workplace();
+    for pattern in [
+        "(", ")", "a(b", "(a))", "((", "(?:a", "(?i", "(?z)a", "(?", "(?<n", "(?<1>a)", "(?<n>a)(?<n>b)", "[", "[a", "a[b-", "[z-a]",
+        "[[:foo:]]", "[]", "*", "a**", "+a", "?", "a|*", "(*)", "a{", "a{2", "a{2,1}", "a{,", "{2}", "a{99999999999}", "\\", "a\\", "\\q",
+        "\\8", "\\1", "\\xg", "\\x{110000}", "\\x{}", "\\u12", "\\p{Foo}", "\\pX", "\\p{", "(?=a)", "(?!a)", "(?<=a)", "(?<!a)b", "a\n", "\\n",
+        "a\nb(", "[\\n]", "\0", "\\x00", "a\\x00b", "größe(", "日本[", "é\\q", "a{1000}{1000}{1000}",
+    ] {
+        let query = Query { pattern: pattern.into(), regex: true, visibility: Visibility::default() };
+        let refused = WorkspaceSearch::default().search(&empty, &query, &AtomicBool::new(false)).err().map(|e| e.to_string());
+        println!("{}", json!({"pattern": pattern, "refused": refused}));
+    }
+    fs::remove_dir_all(empty).unwrap();
+}
+
 /// Times searches in red's own source, or in the folder given: the first one, and the median of nine more once the
 /// index is there. `()` changes nothing about a pattern, except that Rust red doesn't use its index then.
 pub fn show_speed() {

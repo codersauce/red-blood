@@ -1,0 +1,243 @@
+// Starting a thread: red reads Codex's configuration, turns off what the user didn't allow, checks what an
+// organization requires, and only then asks for the thread. From src/codex/mod.rs:1160, 1880, 2203 and 2495.
+//
+// The order of the questions stays as it is for now (improvement 29).
+namespace red.providers
+
+pub fn CodexWorker.request_thread(mut worker: CodexWorker, move request: SessionRequest) {
+    let params = config_params(request.cwd)
+    worker.ask("config/read", move params, .Config(move request))
+}
+
+priv fn SessionRequest.allows_extensions(request: SessionRequest) -> bool {
+    !(request.launch is .Inline { .. } | .CommitMessage { .. })
+}
+
+/// Inline requests and commit messages get nothing beyond red's tools.
+priv fn CodexWorker.policy_for(worker: CodexWorker, request: SessionRequest) -> CodexPolicy {
+    if request.allows_extensions() { worker.policy.clone() } else { CodexPolicy {} }
+}
+
+pub fn CodexWorker.config_read(mut worker: CodexWorker, move request: SessionRequest, message: std.json.Value) {
+    let .Some(.Object { keys, .. }) = json_at(message, "result/config/mcp_servers") else {
+        return worker.thread_failed(request, "Codex could not restrict configured tools")
+    }
+    let servers = keys.view_of().to_vec()
+    worker.ask("configRequirements/read", .Null, .Requirements { request: move request, servers: move servers })
+}
+
+pub fn CodexWorker.requirements_read(
+    mut worker: CodexWorker, move request: SessionRequest, servers: Vec<str>, message: std.json.Value
+) {
+    let policy = worker.policy_for(request)
+    let .Some(hooks) = required_hooks(message, policy) else {
+        return worker.thread_failed(request, "Managed Codex requirements prevent an agent-edit session")
+    }
+    if hooks && request.launch is .CommitMessage { .. } {
+        return worker.thread_failed(
+            request, "Managed Codex requirements prevent tool-free commit-message generation"
+        )
+    }
+    let method = if request.launch is .Resume { .. } { "thread/resume" } else { "thread/start" }
+    let params = thread_params(request, policy, servers, hooks)
+    worker.ask(method, move params, .Start(move request))
+}
+
+/// Whether an organization demands hooks. None if it demands something that red can't allow, because it would act
+/// outside of red's review.
+priv fn required_hooks(message: std.json.Value, policy: CodexPolicy) -> Option<bool> {
+    let .Some(features) = json_at(message, "result/requirements/featureRequirements") else { return .Some(false) }
+    if features.is_null() { return .Some(false) }
+    if !features.is_object() { return .None }
+    for (key, feature) in THREAD_FEATURES {
+        if flag_at(features, key) == .Some(true) && !policy.allows(feature) { return .None }
+    }
+    .Some(flag_at(features, "hooks") == .Some(true) || flag_at(features, "codex_hooks") == .Some(true))
+}
+
+/// The features that a thread's configuration names, with their keys there.
+priv const THREAD_FEATURES: [(str, red.config.AgentCodexFeature); 5] = [
+    ("apps", .Apps), ("connectors", .Connectors), ("plugins", .Plugins), ("remote_plugin", .RemotePlugin),
+    ("skill_mcp_dependency_install", .SkillMcpDependencyInstall)
+]
+
+priv fn CodexPolicy.allows(policy: CodexPolicy, feature: red.config.AgentCodexFeature) -> bool {
+    policy.features.contains(feature)
+}
+
+priv fn thread_config(
+    policy: CodexPolicy, servers: [str], hooks: bool, effort: Option<str>
+) -> std.json.Value {
+    let allowed = std.json.object()
+    for name in servers { allowed.push(name, json_object([("enabled", .Bool(policy.servers.contains(name)))])) }
+    let features = std.json.object()
+    for (key, feature) in THREAD_FEATURES { features.push(key, .Bool(policy.allows(feature))) }
+    features.push("hooks", .Bool(hooks))
+    let orchestrator = json_object([("enabled", .Bool(policy.allows(.OrchestratorMcp)))])
+    let config = std.json.object()
+    config.push("mcp_servers", allowed.finish())
+    config.push("features", features.finish())
+    config.push("orchestrator", json_object([("mcp", move orchestrator)]))
+    config.push("notify", json_list([]))
+    if effort is .Some(name) { config.push("model_reasoning_effort", json_text(name)) }
+    config.finish()
+}
+
+/// A conversation with Codex's own tools keeps Codex's sandbox and approvals. Every other one gets none.
+priv fn thread_params(
+    request: SessionRequest, policy: CodexPolicy, servers: [str], hooks: bool
+) -> std.json.Value {
+    let resumes = request.launch is .Resume { .. }
+    let params = std.json.object()
+    if request.launch is .Resume { session } {
+        params.push("threadId", json_text(session))
+        params.push("excludeTurns", .Bool(true))
+    } else {
+        params.push("ephemeral", .Bool(!request.allows_extensions()))
+        params.push("dynamicTools", thread_tools(request.launch))
+        let service = if request.launch is .Inline { .. } { "red-inline-assist" } else { "red" }
+        params.push("serviceName", json_text(service))
+        if request.allows_extensions() { params.push("threadSource", json_text("red")) }
+    }
+    params.push("cwd", json_path(request.cwd))
+    if policy.native {
+        params.push("developerInstructions", json_text(NATIVE_GUIDANCE))
+    } else {
+        params.push("approvalPolicy", json_text("never"))
+        params.push("sandbox", json_text("read-only"))
+        if !resumes { params.push("environments", json_list([])) }
+        params.push("baseInstructions", json_text(thread_instructions(request.launch)))
+    }
+    let effort: Option<str> = .None
+    if request.model is .Some(selection) {
+        params.push("model", json_text(selection.model))
+        effort = selection.effort.clone()
+    }
+    params.push("config", thread_config(policy, servers, hooks, effort))
+    params.finish()
+}
+
+priv fn thread_tools(launch: SessionLaunch) -> std.json.Value {
+    match launch {
+        .Inline { .. } => {
+            let tools = red.agent.inline_submission_definitions()
+            for tool in red.agent.inline_context_definitions() { tools.push(tool.clone()) }
+            json_list(move tools)
+        },
+        .CommitMessage { .. } => json_list([]),
+        _ => red.agent.tool_definitions(),
+    }
+}
+
+priv fn thread_instructions(launch: SessionLaunch) -> str {
+    match launch {
+        .Inline { .. } => INLINE_INSTRUCTIONS.clone(),
+        .CommitMessage { .. } => COMMIT_MESSAGE_INSTRUCTIONS.clone(),
+        _ => red.agent.AGENT_INSTRUCTIONS.clone(),
+    }
+}
+
+/// The thread exists. What comes next depends on what it's for.
+pub fn CodexWorker.thread_started(mut worker: CodexWorker, move request: SessionRequest, message: std.json.Value) {
+    let session = text_at(message, "result/thread/id") ?? ""
+    if request.launch is .Resume { session: expected } {
+        if session.is_empty() || session != expected {
+            return worker.thread_failed(request, "Codex returned a different thread during restoration")
+        }
+    } else if session.is_empty() {
+        return worker.thread_failed(request, "Codex returned an invalid thread")
+    }
+    let model: Option<red.agent.ModelInfo> = .None
+    if message.get_view("result") is .Some(result) { model = model_info(result) }
+    worker.add_session(session, request, model)
+    match move request.launch {
+        .New => {
+            worker.tell_session(.Created { session: session_id(session) })
+            worker.tell_model(session, model)
+        },
+        .Resume { .. } => worker.thread_resumed(session, move model, message),
+        .Continue { source, thread } => worker.import_thread(source, session, move thread, move model),
+        .Inline { request: name, prompt, context } => {
+            worker.tell_inline(.SessionCreated { request: move name, session: session_id(session) })
+            worker.start_turn(session, .None, inline_input(prompt, context))
+        },
+        .CommitMessage { prompt, .. } => worker.start_turn(session, .None, [text_part(prompt)]),
+    }
+}
+
+priv fn CodexWorker.add_session(
+    mut worker: CodexWorker, session: str, request: SessionRequest, model: Option<red.agent.ModelInfo>
+) {
+    let work: SessionWork = match request.launch {
+        .Inline { request: name, .. } => .Inline { request: name.clone(), result: .None },
+        .CommitMessage { id, .. } => .CommitMessage { id, output: "", too_long: false, started: worker.now },
+        _ => .Agent,
+    }
+    let is_native = worker.policy.native && request.allows_extensions()
+    worker.forget_session(session)
+    let permit = worker.tools.permits.issue()
+    worker.sessions.insert(session.clone(), CodexSession {
+        cwd: request.cwd.clone(), work: move work, model: model.clone(),
+        native: if is_native { .Some(NativeTurn.new()) } else { .None }, permit
+    })
+}
+
+priv fn CodexWorker.thread_resumed(
+    mut worker: CodexWorker, session: str, move model: Option<red.agent.ModelInfo>, message: std.json.Value
+) {
+    // An app-server that doesn't know `excludeTurns` already sent the history.
+    let turns: Vec<std.json.Value> = []
+    for turn in items_at(message, "result/thread/turns") ?? [] { turns.push(turn.clone()) }
+    if turns.is_empty() { return worker.read_history(.Resume { model: move model }, session) }
+    let truncated = flag_at(message, "result/thread/historyTruncated") ?? false
+    worker.tell_restored(session, SavedThread { turns: move turns, truncated })
+    worker.tell_model(session, model)
+}
+
+/// Gives the new thread the messages of the old one.
+priv fn CodexWorker.import_thread(
+    mut worker: CodexWorker, move source: str, session: str, move thread: SavedThread,
+    move model: Option<red.agent.ModelInfo>
+) {
+    let items = continuation_items(thread.turns)
+    if items.is_empty() {
+        worker.tell_restored(session, thread)
+        return worker.tell_model(session, model)
+    }
+    let params = json_object([("threadId", json_text(session)), ("items", json_list(move items))])
+    worker.ask("thread/inject_items", move params, .Import {
+        source: move source, session: session.clone(), thread: move thread, model: move model
+    })
+}
+
+pub fn CodexWorker.thread_imported(
+    mut worker: CodexWorker, source: str, session: str, thread: SavedThread, model: Option<red.agent.ModelInfo>,
+    message: std.json.Value
+) {
+    if message.get_view("error") is .Some(error) {
+        worker.forget_session(session)
+        let reason = text_at(error, "message") ?? "Codex could not import the selected session"
+        return worker.tell_session(.RestoreFailed { requested: session_id(source), message: move reason })
+    }
+    worker.tell_restored(session, thread)
+    worker.tell_model(session, model)
+}
+
+/// Tells the one who wanted this thread that there won't be one.
+pub fn CodexWorker.thread_failed(mut worker: CodexWorker, request: SessionRequest, message: str) {
+    match request.launch {
+        .New => worker.tell_session(.CreateFailed { message: message.clone() }),
+        .Resume { session } => {
+            worker.tell_session(.RestoreFailed { requested: session_id(session), message: message.clone() })
+        },
+        .Continue { source, .. } => {
+            worker.tell_session(.RestoreFailed { requested: session_id(source), message: message.clone() })
+        },
+        .Inline { request: name, .. } => {
+            worker.tell_inline(.Failed {
+                request: .Some(name.clone()), session: .None, message: message.clone()
+            })
+        },
+        .CommitMessage { id, .. } => worker.reply(id, .CommitMessage, .Err(message.clone())),
+    }
+}

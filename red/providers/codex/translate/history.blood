@@ -1,0 +1,167 @@
+// What a saved thread said, for the preview, for a restored transcript and for a new thread that goes on from it.
+// From src/codex/translate.rs:28, 268 and src/codex/mod.rs:2580.
+namespace red.providers
+
+priv const MAX_SESSION_PREVIEW_CHARACTERS: u64 = 12 * 1024
+
+/// The latest exchange in the answer to `thread/read`.
+priv fn read_session_preview(session: str, message: std.json.Value) -> Result<red.agent.SessionPreview, str> {
+    if message.get_view("error") is .Some(error) {
+        return .Err(text_at(error, "message") ?? "Codex could not load the session preview")
+    }
+    let thread = json_at(message, "result/thread") ?? return .Err("Codex returned an invalid session preview")
+    if !thread.is_object() { return .Err("Codex returned an invalid session preview") }
+    if text_at(thread, "id") != .Some(session.clone()) {
+        return .Err("Codex returned a preview for a different session")
+    }
+    let .Ok(turns) = try items_at(thread, "turns") else {
+        return .Err("Codex returned a session without conversation history")
+    }
+    .Ok(latest_exchange(session, turns))
+}
+
+/// Turns come oldest first. Both texts are empty if none of them says anything.
+priv fn latest_exchange(session: str, turns: [std.json.Value]) -> red.agent.SessionPreview {
+    for back in 1..=turns.len() {
+        let prompt = ""
+        let response = ""
+        // The last message of each side counts, even if it's empty.
+        for item in items_at(turns[turns.len() - back], "items") ?? [] {
+            match text_at(item, "type") ?? "" {
+                "userMessage" => prompt = preview_text(item),
+                "agentMessage" => response = preview_text(item),
+                _ => {},
+            }
+        }
+        if !prompt.is_empty() || !response.is_empty() {
+            return red.agent.SessionPreview { session_id: session.clone(), prompt, response }
+        }
+    }
+    red.agent.SessionPreview { session_id: session.clone(), prompt: "", response: "" }
+}
+
+priv fn preview_text(item: std.json.Value) -> str {
+    let text = text_at(item, "text") ?? join_texts(item)
+    let typed = red.agent.typed_prompt(text)
+    let trimmed = red.text.unicode_utils.trim_text(typed)
+    red.text.unicode_utils.truncate_chars(trimmed, MAX_SESSION_PREVIEW_CHARACTERS).to_owned()
+}
+
+priv fn join_texts(item: std.json.Value) -> str {
+    let texts: Vec<str> = []
+    for part in items_at(item, "content") ?? [] {
+        if text_at(part, "text") is .Some(text) && !text.starts_with(red.agent.EDITOR_CONTEXT_PREFIX) {
+            texts.push(move text)
+        }
+    }
+    std.text.join(texts, "\n")
+}
+
+/// A thread's turns, oldest first, as the transcript and its annotations read them.
+priv fn restored_history(turns: [std.json.Value], truncated: bool) -> red.agent.RestoredHistory {
+    let restored: Vec<red.agent.RestoredTurn> = []
+    for turn in turns {
+        let id = text_at(turn, "id")
+        if id is .Some("") { id = .None }
+        let items: Vec<red.agent.RestoredItem> = []
+        for item in items_at(turn, "items") ?? [] {
+            if restored_item(item) is .Some(known) { items.push(move known) }
+        }
+        restored.push(red.agent.RestoredTurn { id: move id, items: move items })
+    }
+    red.agent.RestoredHistory { truncated, turns: move restored }
+}
+
+priv fn restored_item(item: std.json.Value) -> Option<red.agent.RestoredItem> {
+    let id = text_at(item, "id")
+    match text_at(item, "type")? {
+        "userMessage" => .Some(.User { id: move id, text: first_typed_text(item) }),
+        "agentMessage" => .Some(.Agent { id: move id, text: text_at(item, "text") ?? "" }),
+        "dynamicToolCall" => .Some(.Annotations(annotation_change(item)?)),
+        _ => .None,
+    }
+}
+
+/// Without the context and recap that red sent with it, unless that's all there is.
+priv fn first_typed_text(item: std.json.Value) -> Option<str> {
+    for part in items_at(item, "content") ?? [] {
+        if !(text_at(part, "type") is .Some("text")) { continue }
+        let .Some(text) = text_at(part, "text") else { continue }
+        let typed = red.agent.typed_prompt(text)
+        return .Some(if typed.is_empty() { move text } else { move typed })
+    }
+    .None
+}
+
+/// What a completed, successful call of an annotation tool did.
+priv fn annotation_change(item: std.json.Value) -> Option<red.agent.AnnotationChange> {
+    if !(text_at(item, "status") is .Some("completed")) || flag_at(item, "success") != .Some(true) { return .None }
+    let tool = text_at(item, "tool")?
+    if !(tool is "add_annotations" | "dismiss_annotations") { return .None }
+    let output = successful_output(item)?
+    if tool == "dismiss_annotations" {
+        let ids: Vec<str> = []
+        for id in items_at(output, "dismissed") ?? [] { if id.as_str() is .Some(text) { ids.push(move text) } }
+        return .Some(.Dismissed { ids: move ids })
+    }
+    let drafts: Vec<red.agent.AnnotationDraft> = []
+    for note in items_at(output, "annotations") ?? [] {
+        let .Some(id) = text_at(note, "id") else { continue }
+        drafts.push(red.agent.AnnotationDraft {
+            id: move id, start_line: count_at(note, "start_line"), end_line: count_at(note, "end_line"),
+            message: text_at(note, "message")
+        })
+    }
+    let path = text_at(output, "path")
+    if path.is_none() { path = text_at(item, "arguments/path") }
+    .Some(.Added { path: move path, annotations: move drafts })
+}
+
+priv fn successful_output(item: std.json.Value) -> Option<std.json.Value> {
+    for part in items_at(item, "contentItems") ?? [] {
+        let .Some(text) = text_at(part, "text") else { continue }
+        let .Ok(output) = try std.json.Value.parse(text) else { continue }
+        if flag_at(output, "ok") == .Some(true) { return .Some(move output) }
+    }
+    .None
+}
+
+priv fn count_at(value: std.json.Value, path: str) -> Option<u64> { json_at(value, path)?.as_u64() }
+
+/// The messages of a thread in the form that another one takes in.
+priv fn continuation_items(turns: [std.json.Value]) -> Vec<std.json.Value> {
+    let messages: Vec<std.json.Value> = []
+    for turn in turns {
+        for item in items_at(turn, "items") ?? [] {
+            if continuation_item(item) is .Some(message) { messages.push(move message) }
+        }
+    }
+    move messages
+}
+
+priv fn continuation_item(item: std.json.Value) -> Option<std.json.Value> {
+    match text_at(item, "type")? {
+        "userMessage" => {
+            let content: Vec<std.json.Value> = []
+            for part in items_at(item, "content") ?? [] {
+                if !(text_at(part, "type") is .Some("text")) { continue }
+                content.push(message_part("input_text", text_at(part, "text") ?? ""))
+            }
+            if content.is_empty() { .None } else { .Some(thread_message("user", move content)) }
+        },
+        "agentMessage" => {
+            let text = text_at(item, "text")?
+            if text.is_empty() { return .None }
+            .Some(thread_message("assistant", [message_part("output_text", text)]))
+        },
+        _ => .None,
+    }
+}
+
+priv fn message_part(kind: str, text: str) -> std.json.Value {
+    json_object([("type", json_text(kind)), ("text", json_text(text))])
+}
+
+priv fn thread_message(role: str, move content: Vec<std.json.Value>) -> std.json.Value {
+    json_object([("type", json_text("message")), ("role", json_text(role)), ("content", json_list(move content))])
+}
