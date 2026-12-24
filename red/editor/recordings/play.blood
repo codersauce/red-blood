@@ -3,7 +3,7 @@
 namespace red.editor
 
 priv bundle ReplayServices = { ReplayHost, red.syntax.Trees }
-priv bundle ReplayHost = { EditorHost, std.sys.Stdio, red.syntax.highlighter.Installation }
+priv bundle ReplayHost = { EditorHost, ServerClock, std.sys.Stdio, red.syntax.highlighter.Installation }
 
 // 2026-01-01 12:00:00 UTC. A replay never samples the host clocks.
 priv const REPLAY_TIME: i64 = 1_767_268_800_000_000_000
@@ -16,7 +16,8 @@ priv struct ReplayDrawing {
 
 priv fn play_recording(
     recording: Recording,
-    shared: std.json.Value
+    shared: std.json.Value,
+    setup: red.lsp.Initialization
 ) needs { ReplayHost } fails { Error } {
     if !recording.changed_directly.is_empty() {
         fail Error { message: "unreplayable direct changes ${recording.changed_directly}" }
@@ -26,33 +27,67 @@ priv fn play_recording(
         buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
         now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: REPLAY_TIME } }
     }
-    install_recorded_files(recording.files)?
+    let folder = recorded_folder(recording)
+    install_recorded_files(folder, recording.files)?
     let editor = build_replay_editor(recording, shared, services)?
     replay_set(mut editor, recording.state)?
     let trees = editor.open_trees(false)?
-    provide { red.syntax.Trees.Live(move trees) } { play_steps(mut editor, recording, move expected, services)? }
+    provide { red.syntax.Trees.Live(move trees) } { play_steps(mut editor, recording, move expected, setup, services)? }
 }
 
 priv fn play_steps(
     mut editor: Editor,
     recording: Recording,
     move expected: Expected,
+    setup: red.lsp.Initialization,
     services: Services
 ) needs { ReplayServices } fails { Error } {
     let drawing = ReplayDrawing {
         frame: Frame.new(services.now),
         painter: Painter.new(recording.size.0.to_u64(), recording.size.1.to_u64())
     }
-    check_replay_frame(mut editor, mut drawing, expected, .None, recording.styles, services)?
+    let folder = recorded_folder(recording)
+    let script = Mutex.new(StandIns {})
+    defer { let _ = Mutex.into_inner(move script) }
+    let arrived = Arrived {}
+    if recording.folder.is_some() {
+        editor.connect_language_servers(setup.clone())
+    }
+    check_replay_frame(mut editor, mut drawing, expected, .None, recording.styles, folder, services)?
 
     for i in 0..recording.steps.len() {
         // The parent needs the current input even if the next call traps.
         std.sys.Stdio.eprintln("step ${i + 1}")
         let step: view ReplayStep = recording.steps[i]
-        let result = replay_input(mut editor, step.input, services)?
+        let result = if recording.folder.is_some() {
+            replay_with_servers(mut editor, script, mut arrived, step, services)?
+        } else { replay_input(mut editor, step.input, services)? }
         advance_expected(mut expected, step, recording.styles.len())?
-        check_replay_frame(mut editor, mut drawing, expected, result, recording.styles, services)?
+        check_replay_frame(mut editor, mut drawing, expected, result, recording.styles, folder, services)?
     }
+}
+
+priv fn replay_with_servers(
+    mut editor: Editor,
+    script: Mutex<StandIns>,
+    mut arrived: Arrived,
+    step: ReplayStep,
+    services: Services
+) -> Option<str> needs { ReplayServices } fails { Error } {
+    let result: Option<str> = .None
+    if replay_server_input(script, step.input) {
+        deliver_server_events(mut editor, script, mut arrived, services)?
+    } else {
+        result = replay_input(mut editor, step.input, services)?
+    }
+    exchange_with_servers(mut editor, script, mut arrived, services)
+    let sent = sent_to_servers(script)
+    for i in 0..std.num.max(sent.len(), step.sent.len()) {
+        let expected = if i < step.sent.len() { step.sent[i].clone() } else { "nothing" }
+        let actual = if i < sent.len() { sent[i].clone() } else { "nothing" }
+        replay_equal("message ${i + 1} to servers", expected, actual)?
+    }
+    result
 }
 
 priv fn build_replay_editor(
@@ -63,13 +98,24 @@ priv fn build_replay_editor(
     let config = recording_config(shared, recording.config)?
     let theme = recording_theme(shared, recording.theme)?
     let buffers: Vec<red.text.buffer.Buffer> = []
-    for pair in recording.buffers {
+    if recording.folder.is_some() {
+        // Like a user who starts red with these files.
+        let files = [pair.0.clone() ?? "" for pair in recording.buffers]
+        buffers = red.text.buffer.load_startup_buffers(services.buffer_ids, files) catch {
+            red.text.buffer.Error { message, .. } => fail Error { message: message.clone() }
+        }
+    } else { for pair in recording.buffers {
         buffers.push(red.text.buffer.Buffer.new(services.buffer_ids, pair.0.clone(), pair.1.clone()))
-    }
+    } }
     let editor = Editor.test_with_size(
         services, recording.size.0.to_u64(), recording.size.1.to_u64(),
         move config, move theme, move buffers
     )?
+    if recording.folder is .Some(folder) {
+        editor.git.working_directory = std.path.OsPath.from_str(folder)
+        find_folder_by_file(mut editor.settings.config.lsp)
+        return editor
+    }
     // The recorder ran in red's own checkout, and a resize looks again.
     let git = "${red.system.utils.get_workspace_path().to_str_lossy()}/.git"
     try {
@@ -97,6 +143,7 @@ priv fn replay_input(
             editor.service_background(services)?
             false
         },
+        .Server(_) | .ServerFails(_) | .Wait(_) => fail Error { message: "no servers in this recording" },
         .Set(parts) => {
             // A test reached into the editor, so nobody noted what changed.
             replay_set(mut editor, parts)?
@@ -117,6 +164,7 @@ priv fn check_replay_frame(
     expected: Expected,
     result: Option<str>,
     styles: [red.theme.Style],
+    folder: str,
     services: Services
 ) needs { ReplayServices } fails { Error } {
     // Rust writes down the state first. Then it draws, which also settles the view.
@@ -125,7 +173,7 @@ priv fn check_replay_frame(
     let state = observe_editor(editor, cursor)?
     if settle_editor_view(mut editor) { note_change(mut editor.changes, .Layout) }
     let full = paint_full_and_check_damage(mut editor, mut drawing, services)?
-    let files = observe_files()?
+    let files = observe_files(folder)?
     compare_recording(expected, result, state, full, styles, files)?
 }
 

@@ -1,0 +1,250 @@
+// Stand-in language servers for recordings, from tools/recorder/red_lsp/client/scripted.rs.
+// A recording says what each server writes. What red sends has to be the same as in Rust, message by message.
+namespace red.editor
+
+@derive(Eq, std.Json)
+priv struct ServerLine {
+    priv server: u64
+    priv message: std.json.Value
+    /// The number of the request that this answers, from 1.
+    priv to: Option<u64> = .None
+}
+
+@derive(Eq, std.Json)
+priv struct ServerFailure {
+    priv server: u64
+    priv reason: str
+}
+
+/// In the order that red started them.
+priv struct StandIns {
+    priv servers: Vec<StandIn> = []
+}
+
+priv struct StandIn {
+    priv events: std.VecDeque<red.lsp.ProgramEvent>
+    /// Messages since the last look.
+    priv sent: Vec<std.json.Value> = []
+    /// Red's ID of each request, in the order it sent them.
+    priv requests: Vec<std.json.Value> = []
+}
+
+/// What the servers did that the editor hasn't heard of. Red finds a file's servers and writes to them in the background, but Rust does both at once.
+/// So everything gets sent after every step, and what comes back waits until the next round.
+priv struct Arrived {
+    priv events: Vec<red.lsp.ServerEvent<()>> = []
+}
+
+priv bundle ServerClock = { std.sys.Clock, std.sys.Clock.TestControl }
+
+priv layer StandInPrograms(script: Mutex<StandIns>): red.lsp.ServerPrograms {
+    fn start(
+        move spec: red.system.children.Spec,
+        _protocol: red.system.json_rpc.Options
+    ) -> red.lsp.Program fails { red.system.children.Error } {
+        if spec.argv[0].view_of().starts_with(b"/missing/") { fail .Spawn(2) }
+        script.with { state =>
+            let events = std.VecDeque.new<red.lsp.ProgramEvent>()
+            events.push_back(.Other(.Started))
+            state.servers.push(StandIn { events: move events })
+            red.lsp.Program.Recorded(state.servers.len() - 1)
+        }
+    }
+
+    fn write(program: red.lsp.Program, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let assert .Recorded(index) = program
+        let assert .Ok(text) = try std.text.from_utf8_slice(bytes)
+        let assert .Ok(frame) = try std.text.split_once(text, "\r\n\r\n")
+        let assert .Ok(body) = try std.json.Value.parse(frame.after)
+        script.with { state => state.servers[index].sent.push(move body) }
+        1
+    }
+
+    fn next(program: red.lsp.Program) -> Option<red.lsp.ProgramEvent> fails { red.system.children.Error } {
+        let assert .Recorded(index) = program
+        script.with { state => state.servers[index].events.pop_front() }
+    }
+
+    fn stop(program: red.lsp.Program, _how: red.system.children.Stop) {
+        let assert .Recorded(index) = program
+        script.with { state =>
+            state.servers[index].events.push_back(.Other(.Finished(red.system.children.Completion {
+                status: .Some(.Code(0)), error: .None, input_error: .None,
+                stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+            })))
+        }
+    }
+
+    fn release(_program: red.lsp.Program) {}
+}
+
+/// Finding a workspace never has to run Cargo here.
+priv layer NoPrograms: red.system.children.Programs {
+    fn run(
+        move _spec: red.system.children.Spec,
+        _input: [u8],
+        _deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        fail .Spawn(2)
+    }
+}
+
+/// Without a marker, a server works in the current folder, which the files in memory don't have.
+/// Every folder contains itself, so this marker finds the one of the file.
+priv fn find_folder_by_file(mut lsp: red.config.LspConfig) {
+    for name in lsp.servers.keys_cloned() {
+        let assert .Some(server) = lsp.servers.get_cloned(name)
+        server.root_markers = ["."]
+        lsp.servers.insert(name.clone(), move server)
+    }
+}
+
+/// What a step does on the servers' side. False if it's an input for the editor.
+priv fn replay_server_input(script: Mutex<StandIns>, input: ReplayInput) -> bool needs { ServerClock } {
+    match input {
+        .Server(line) => {
+            let message = line.message.clone()
+            script.with { state =>
+                if line.server >= state.servers.len() { return }
+                if line.to is .Some(number) {
+                    let asked: view Vec<std.json.Value> = state.servers[line.server].requests
+                    // Red may not have asked that much.
+                    if number > asked.len() { return }
+                    message = with_id(message, asked[number - 1])
+                }
+                let decoded = try red.system.json_rpc.decode(red.system.json_rpc.LSP, message.encode())
+                state.servers[line.server].events.push_back(.Message(move decoded))
+            }
+        },
+        .ServerFails(failure) => script.with { state =>
+            if failure.server >= state.servers.len() { return }
+            let error: red.system.json_rpc.Error = .InvalidEnvelope { detail: failure.reason.clone(), reply: .None }
+            state.servers[failure.server].events.push_back(.Message(.Err(move error)))
+        },
+        .Wait(milliseconds) => std.sys.Clock.Test.advance(std.time.millis(milliseconds.to_i64())),
+        .Background => {},
+        _ => return false,
+    }
+    true
+}
+
+/// The editor hears what arrived since the last round, and then what this step added.
+priv fn deliver_server_events(
+    mut editor: Editor,
+    script: Mutex<StandIns>,
+    mut arrived: Arrived,
+    services: Services
+) needs { ReplayServices } fails { Error } {
+    exchange_with_servers(mut editor, script, mut arrived, services)
+    for event in std.mem.take(mut arrived.events) {
+        handle_server_event(mut editor, event, services)?
+    }
+}
+
+/// Looks up the servers of new files and sends all that waits. It keeps what comes back.
+priv fn exchange_with_servers(
+    mut editor: Editor,
+    script: Mutex<StandIns>,
+    mut arrived: Arrived,
+    services: Services
+) needs { ReplayServices } {
+    provide { StandInPrograms(script), NoPrograms } {
+        // A broken server could always ask for another round.
+        for _ in 0..100 {
+            let lookups = editor.take_server_lookups()
+            for lookup in lookups {
+                let found = try red.lsp.prepare_launches(lookup, mut red.lsp.CargoRoots.default(), .None)
+                editor.attach_language_servers(lookup, move found, services)
+            }
+            let turn = red.lsp.Turn {}
+            while turn.remaining > 0 && editor.servers.manager.poll(mut turn) is .Some(event) {
+                arrived.events.push(move event)
+            }
+            if lookups.is_empty() && !turn.again { return }
+        }
+        assert false
+    }
+}
+
+/// Servers in the order that red started them, with requests numbered from 1.
+priv fn sent_to_servers(script: Mutex<StandIns>) -> Vec<str> {
+    let all: Vec<str> = []
+    script.with { state =>
+        for index in 0..state.servers.len() {
+            let sent = std.mem.take(mut state.servers[index].sent)
+            sort_diagnostic_requests(mut sent)
+            for message in sent {
+                all.push("[$index,${sorted_json(numbered(mut state.servers[index].requests, message))}]")
+            }
+        }
+    }
+    all
+}
+
+/// Rust goes through a hash map to find the files to ask for, so requests that follow each other are sorted.
+priv fn sort_diagnostic_requests(mut sent: Vec<std.json.Value>) {
+    let start: u64 = 0
+    while start < sent.len() {
+        let end = start
+        while end < sent.len() && sent_method(sent[end]) == "textDocument/diagnostic" { end += 1 }
+        let run = [message.clone() for message in sent[start..end]]
+        run.sort_by { a, b => sent_params(a).cmp(sent_params(b)) }
+        for i in start..end { sent[i] = run[i - start].clone() }
+        start = end + 1
+    }
+}
+
+priv fn sent_method(message: std.json.Value) -> str {
+    if message.get_view("method") is .Some(.Str(method)) { method.clone() } else { "" }
+}
+
+priv fn sent_params(message: std.json.Value) -> str {
+    if message.get_view("params") is .Some(params) { params.encode() } else { "" }
+}
+
+priv fn numbered(mut requests: Vec<std.json.Value>, message: std.json.Value) -> std.json.Value {
+    let method = sent_method(message)
+    let result = message.clone()
+    if method != "" && message.get_view("id") is .Some(id) {
+        requests.push(id.to_owned())
+        result = with_id(result, std.json.Value.from_u64(requests.len()))
+    }
+    if method == "initialize" { result = with_member(result, "params", .Str("see first_messages.jsonl")) }
+    if method == "$$/cancelRequest" && message.get_view("params") is .Some(params)
+        && params.get_view("id") is .Some(id) {
+        let place = requests.find_index { known => known == id }
+        let number: std.json.Value = if place is .Some(at) { std.json.Value.from_u64(at + 1) } else { .Null }
+        result = with_member(result, "params", with_id(params, number))
+    }
+    result
+}
+
+priv fn with_id(message: std.json.Value, id: std.json.Value) -> std.json.Value { with_member(message, "id", id) }
+
+priv fn with_member(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = object else { return object.clone() }
+    let members = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != key { members.push(keys[i], values[i].clone()) }
+    }
+    members.push(key, value.clone())
+    members.finish()
+}
+
+/// Rust and Blood write the members of an object in different orders.
+priv fn sorted_json(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values } => {
+            let order = [at for at in 0..keys.len()]
+            order.sort_by { a, b => keys[a].cmp(keys[b]) }
+            let members = ["${std.json.encode(keys[at])}:${sorted_json(values[at])}" for at in order]
+            "{${std.text.join(members, ",")}}"
+        },
+        .List { items } => {
+            let all: Vec<str> = []
+            for i in 0..items.len() { all.push(sorted_json(items[i])) }
+            "[${std.text.join(all, ",")}]"
+        },
+        _ => value.encode(),
+    }
+}
