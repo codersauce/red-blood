@@ -799,6 +799,8 @@ From phase 5:
 From phase 6:
 
 - Formatters outside of red, such as Prettier, don't run yet. Red finds the program and then says that they aren't ported. This comes with the language tools in this phase.
+- The problems of the last session show a moment after the first frame, because a worker reads them. If you type before that, they wait for the server. When red quits, the worker writes them while the servers say goodbye. Each version throws away what the other one kept, because they store a server's settings in another form.
+- **Files that other programs change:** one worker watches the projects of all servers, where Rust red has a thread for each. A renamed file is reported as deleted under its old name and created under its new one, where Rust red calls both changed. A file that's deleted and written again within a moment can be called created instead of changed. The same goes for a file on Linux that another program replaces by renaming a new one into its place, unless it's in the folder of an open file or red has reported it as created before. On Linux, starting the watch walks through all folders of a project. red waits for that if you quit in just that time, and Rust red doesn't.
 - A rename or a code action is refused if one of its files was closed, or closed and opened again, since red asked. Rust red puts the edit into whatever text is there now (BUGS.md).
 - When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
 - `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
@@ -806,6 +808,8 @@ From phase 6:
 - Accepting a word that's already complete doesn't tell the server about a change, because nothing changed.
 - When a server changes the text while a snippet or the list of suggestions is open, the port doesn't replace text that it no longer knows the place of. Two edits of an item that start at the same place come out in the right order (`BUGS.md`).
 - A server that broke is gone. Rust red may report a second error of the same server.
+- **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
+- When a detached session ends, its language servers are told. Rust red just kills them.
 
 ## Which Blood files each big Rust file becomes
 

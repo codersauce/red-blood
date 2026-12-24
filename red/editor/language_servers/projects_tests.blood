@@ -1,0 +1,109 @@
+// The worker with the system's real watch, in real folders.
+namespace red.editor
+
+priv fn zz_server() -> red.lsp.ServerConfig {
+    red.lsp.ServerConfig {
+        command: "one", args: [], language_id: "zz",
+        documents: [red.lsp.DocumentSelector { language_id: "zz", file_extensions: ["zz"], filenames: [] }],
+        root_markers: [], env: std.BTreeMap.new(), initialization_options: .None, settings: .None, workspace_name: .None
+    }
+}
+
+priv fn watched_source(key: str) -> red.lsp.LspRequestSource {
+    red.lsp.LspRequestSource { key: key.clone(), instance: 1 }
+}
+
+priv fn start_watching(host: ServerHost, key: str, folder: str) {
+    let root = std.path.OsPath.from_str(folder)
+    let _ = host.projects.try_send(ProjectChange {
+        source: watched_source(key), change: .Start { root: move root, config: zz_server() }
+    })
+}
+
+priv fn note_changes(mut heard: Vec<str>, source: red.lsp.LspRequestSource, changes: [red.lsp.WorkspaceFileChange]) {
+    for change in changes {
+        // The last folder and the name.
+        let parts = change.uri.split("/")
+        let count = parts.len()
+        heard.push("${source.key} ${change.kind} ${parts[count - 2]}/${parts[count - 1]}")
+    }
+}
+
+/// Waits until a server has to hear this, as "server kind file". Collects everything on the way.
+priv fn hears(host: ServerHost, mut heard: Vec<str>, wanted: str) -> bool {
+    while !heard.contains(wanted) {
+        let .Ok(.Files { source, changes }) = host.done.recv_timeout(WATCH_TEST_TIMEOUT) else { return false }
+        note_changes(mut heard, source, changes)
+    }
+    true
+}
+
+/// Nothing says when the watch has started, so keep writing until it reports something.
+priv fn wait_for_watch(
+    host: ServerHost,
+    mut heard: Vec<str>,
+    key: str,
+    path: str
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for _ in 0..20 {
+        text.push("x")
+        std.sys.write_text(path, text)?
+        let .Ok(.Files { source, changes }) = host.done.recv_timeout(WATCH_TEST_TIMEOUT / 10) else { continue }
+        note_changes(mut heard, source, changes)
+        if source.key == key { return true }
+    }
+    false
+}
+
+test "each server hears of the files in its own project, also after another one has left" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, tty.WakeSys, std.tasks.PoolTasks } {
+        // Link tty.WakeSys as Reader.open does, without requiring /dev/tty.
+        let (_, status) = std.os.term_wake_open()
+        if status < 0 { fail std.sys.io_of(-status, "open wake pipe") }
+        defer { let _ = std.os.term_wake_close() }
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        for name in ["one/deep/er", "one/target", "two"] { std.sys.Fs.make_dir_all("$folder/$name")? }
+        std.sys.Fs.symlink("$folder/two", "$folder/link")?
+        std.sys.write_text("$folder/one/deep/er/old.zz", "old")?
+        let host = ServerHost.new()
+        defer ServerHost.close(move host)
+        scope {
+            let task = fork { watch_projects_until_closed(host, .None) }
+            defer std.tasks.Task.join_ok(move task)
+            defer host.shutdown()
+            start_watching(host, "first", "$folder/one")
+            start_watching(host, "second", "$folder/two")
+            let heard: Vec<str> = []
+            assert wait_for_watch(host, mut heard, "first", "$folder/one/start.zz")?
+            assert wait_for_watch(host, mut heard, "second", "$folder/two/start.zz")?
+
+            std.sys.write_text("$folder/one/target/built.zz", "text")?
+            std.sys.write_text("$folder/one/deep/er/note.md", "text")?
+            std.sys.write_text("$folder/one/deep/er/new.zz", "text")?
+            assert hears(host, mut heard, "first 1 er/new.zz")
+            std.sys.write_text("$folder/one/deep/er/new.zz", "other text")?
+            assert hears(host, mut heard, "first 2 er/new.zz")
+            std.sys.Fs.remove("$folder/one/deep/er/new.zz")?
+            assert hears(host, mut heard, "first 3 er/new.zz")
+            std.sys.Fs.remove("$folder/one/deep/er/old.zz")?
+            assert hears(host, mut heard, "first 3 er/old.zz")
+
+            // The same folder under two names, and nobody waits for the change in between.
+            start_watching(host, "third", "$folder/link")
+            let _ = host.projects.try_send(ProjectChange { source: watched_source("first"), change: .Stop })
+            std.sys.write_text("$folder/two/last.zz", "text")?
+            assert hears(host, mut heard, "second 1 two/last.zz")
+            std.sys.write_text("$folder/two/linked.zz", "text")?
+            assert hears(host, mut heard, "third 1 link/linked.zz")
+            start_watching(host, "first", "$folder/one")
+            assert wait_for_watch(host, mut heard, "first", "$folder/one/again.zz")?
+            for line in heard {
+                assert !line.contains("built") && !line.contains("note")
+                assert !line.starts_with("second") || line.contains(" two/")
+            }
+        }
+    }
+}

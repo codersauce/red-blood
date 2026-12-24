@@ -123,6 +123,10 @@ async fn replay(text: &str) -> anyhow::Result<()> {
     };
     let mut editor = Editor::test_with_size(lsp, width, height, config, theme, buffers)?;
     editor.test_disable_terminal_output();
+    if start.files.contains_key("config.toml") {
+        // What `:languages reload` reads.
+        editor.set_language_reload_source(folder.path().join("config.toml"), Vec::new());
+    }
     editor.replay_set(&start.state)?;
     if plugins::wanted(&recording) {
         return plugins::play(editor, &recording, folder.path()).await;

@@ -17,6 +17,7 @@ use super::*;
 use crate::lsp::client::recorder::scripted;
 
 pub mod completion;
+pub mod diagnostic_cache;
 pub mod graphics;
 pub mod plugins;
 pub mod rpc;
@@ -109,6 +110,8 @@ pub enum Input {
     /// The clock goes on by this many milliseconds, in the editor and for its servers and plugins, and a round of
     /// background work follows.
     Wait(u64),
+    /// Another program writes these files in the current folder, and a round of background work follows.
+    Write(BTreeMap<String, String>),
     /// The test itself changed these parts of the state.
     Set(Value),
 }
@@ -531,6 +534,12 @@ impl Editor {
                 if let Some(manager) = self.scripted_manager() {
                     crate::lsp::manager::recorder::postpone(manager, Duration::from_millis(time), false);
                     plugins::wait(time);
+                }
+                self.background_after(input).await
+            }
+            Input::Write(files) => {
+                for (name, text) in files {
+                    std::fs::write(name, text)?;
                 }
                 self.background_after(input).await
             }
