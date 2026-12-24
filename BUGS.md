@@ -583,13 +583,16 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
 - **The port** keeps it. Found by Astra in the job `vimlet-edits-operator`.
 
-### red: five small ones in plugins, read in the code
+### red: eight small ones in plugins, read in the code
 
 - **`src/plugin/registry.rs:1630`:** the first use of a lazy command named `A B` splits the name at the space. Once the plugin is active, only the whole name matches. The port does the same.
 - **`src/plugin/registry.rs:2533` to `:2545`:** reload an active JSON-RPC plugin, and again with a missing dependency before the first new program has answered. The first program can still become active, and the error of the second reload disappears. The port does the same.
 - **`src/plugin/author/templates.rs:53` and `:95`:** `red plugin new a` can replace an empty folder `a` that another program creates at the same moment. The port refuses.
 - `before_exit_all` in `src/plugin/runtime.rs:4327`: if one plugin raises an error there, the plugins after it never hear that red quits. Ported as it is.
 - `src/editor/rendering.rs:3189`: in split windows, what plugins draw at the end of a line is measured with the tab width of the active buffer, also in windows with another file. Ported as it is.
+- `sync_compact_pane_views` in `src/editor.rs:5212`: in a narrow terminal, closing a panel that isn't on the screen tells its plugin that the panel is `visible`. Ported as it is.
+- `src/editor.rs:14664`: in a plugin's workspace, `Ctrl-A` acts like a plain `a`, and so do most other keys with Ctrl. Ported as it is.
+- `src/editor.rs:14988`: after `2j` in a panel with rows, the count stays, so the next key can use it again. Ported as it is.
 - **Status:** suspected. The workers noticed them while porting, and no test shows them yet.
 
 ### red 0.17.0: after a resize, plugins hear of the cursor too late
@@ -792,6 +795,13 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** `regex.parse_runtime_bytes("foo|bar")?.info().required_literals` has both `foo` and `bar`.
 - **Status:** confirmed. Found by Ada in the job `search-bodies`.
 - **The port** uses the list only when it has a single entry.
+
+### `regex` refuses `[[:foo:]]`, which Rust accepts
+
+- **Where:** package `regex`, named classes inside of brackets
+- **What happens:** a name that doesn't exist, as in `[[:foo:]]`, is an error. Rust's `regex` reads it as a class of the letters `:`, `f` and `o` in a class.
+- **Status:** confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
+- **The port** shows an error for such a pattern in the search, where Rust red searches.
 
 ### `blood check` accepts a lock inside a lock that a native test refuses
 

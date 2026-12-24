@@ -40,14 +40,16 @@ pub fn service_plugin_background(
     if editor.plugins.overlays.poll_animation(services.now.monotonic / 1_000_000) {
         note_change(mut editor.changes, .Everything)
     }
-    // Panel/inline animations and language replies precede requests.
+    poll_panel_animation(mut editor.screen, mut editor.changes)
+    // Inline animations and language replies precede requests.
     drain_plugin_requests(mut editor, mut runtime, services)?
     // Rust draws here, and the next key starts from the view that this settles.
     if editor.changes.pending is .Everything | .Layout { let _ = settle_editor_view(mut editor) }
     // Pane effects precede shell results.
     service_children(mut editor, services)
-    // Explore, updates and RPC continuations precede notifications.
+    // Explore and updates come before what waited for a program, and notifications after it.
     deliver_plugin_notes(mut editor, mut runtime, services)?
+    resume_answered_commands(mut editor, mut runtime, services)?
     service_background_notifications(mut editor, services)
 }
 
@@ -71,6 +73,11 @@ priv fn poll_plugin_callbacks(
         let .Some(field) = event.get_view("process_id") else { continue }
         let .Some(id) = field.as_str() else { continue }
         queue_plugin_callback(mut editor.plugins, .Process { id: move id, payload: move event })
+    }
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+
+    for answer in move runtime.poll_companions() {
+        queue_plugin_callback(mut editor.plugins, .Resolve(answer.request_id, move answer.payload))
     }
     deliver_plugin_notes(mut editor, mut runtime, services)?
 
@@ -104,6 +111,7 @@ priv fn drain_plugin_requests(
     mut runtime: red.plugin.Runtime,
     services: Services
 ) needs { PluginTurn } fails { Error } {
+    receive_plugin_work(mut editor, runtime, services)?
     deliver_plugin_notes(mut editor, mut runtime, services)?
     for _ in 0..PLUGIN_REQUESTS_PER_TICK {
         // Drain pane effects and pause for unread agent termination here.
@@ -116,6 +124,11 @@ priv fn drain_plugin_requests(
             note_change(mut editor.changes, .Everything)
             continue
         }
+        if request is .Call { call: .CompanionCall { .. }, .. } {
+            start_companion_call(mut runtime, move request)
+            continue
+        }
+        if plugin_dialog_orphaned(mut editor, mut runtime, request, services.now.monotonic) { continue }
         let result = try apply_plugin_request(mut editor, move request, services)
         let delivered = try deliver_plugin_notes(mut editor, mut runtime, services)
         let answer = (move result)?
@@ -128,6 +141,16 @@ priv fn drain_plugin_requests(
     }
 }
 
+/// The runtime owns the programs, so the editor doesn't see this call. The answer comes in a later turn.
+priv fn start_companion_call(
+    mut runtime: red.plugin.Runtime,
+    move request: red.plugin.PluginRequest
+) needs { red.plugin.PluginHost } {
+    let assert .Call { owner, call, reply: .Result(id) } = move request
+    let assert .CompanionCall { method, params, timeout_ms } = move call
+    runtime.call_companion(owner, method, move params, timeout_ms, id)
+}
+
 /// Improvements 7 and 20. Execute Action and note Everything, retaining Rust’s
 /// ignored quit. Route Call once. Handle timeout, quarantine and dropped results.
 /// Report unsupported composer, picker, language and agent actions by name and continue.
@@ -138,7 +161,8 @@ priv fn apply_plugin_request(
 ) -> Option<PluginAnswer> needs { PluginRequests } fails { Error } {
     match move request {
         .Action(action) => {
-            if action is .Language(_) | .Agent(_) | .Completion(_) | .Plugins(.ListPlugins) {
+            let turn = action is .Agent(.OpenTextPanelTurnActions | .CopyTextPanelTurn { .. } | .ReuseTextPanelPrompt { .. })
+            if !turn && action is .Language(_) | .Agent(_) | .Completion(_) | .Plugins(.ListPlugins) {
                 report_later_plugin_call(mut editor, action.name(), services.now.monotonic)
             } else {
                 let result = try editor.execute(action, services)
@@ -149,7 +173,7 @@ priv fn apply_plugin_request(
         .Call { owner, call, reply } =>
             return apply_plugin_call(mut editor, owner, move call, reply, services)?,
         .TimeoutCallback(id) => queue_plugin_callback(mut editor.plugins, .Timeout(move id)),
-        .CloseComposer(_) => report_later_plugin_call(mut editor, "CloseComposer", services.now.monotonic),
+        .CloseComposer(handle) => close_plugin_composer(mut editor, handle, services),
         failure => report_plugin_failure(mut editor, failure, services),
     }
     .None

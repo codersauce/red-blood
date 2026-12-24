@@ -14,8 +14,6 @@ pub struct ChildHost {
     priv service: red.system.children.Service
     priv requests: std.sync.Channel<ShellRequest>
     priv replies: std.sync.Channel<ShellEvent>
-    priv cache: Mutex<GitStatusCache>
-    priv pending_git_status: Mutex<Vec<PendingGitStatus>>
 }
 
 /// The host queues replace the Rust sender and receiver. Ordered shell
@@ -34,20 +32,13 @@ pub fn ChildHost.open() -> ChildHost needs { red.system.children.Setup } fails {
     ChildHost {
         service: move service,
         requests: std.sync.Channel.new(red.system.children.MAX_CHILDREN),
-        replies: std.sync.Channel.new(SHELL_EVENT_CAPACITY),
-        cache: Mutex.new(GitStatusCache.default()),
-        pending_git_status: Mutex.new(Vec.new_linear<PendingGitStatus>())
+        replies: std.sync.Channel.new(SHELL_EVENT_CAPACITY)
     }
 }
 
 /// Improvement 3. Lend the same endpoint for start/next and Programs.Shared.
 pub fn ChildHost.service(host: ChildHost) -> view red.system.children.Service from { host } {
     host.service
-}
-
-/// Improvement 3. Share successful listings between plugin request workers.
-pub fn ChildHost.git_cache(host: ChildHost) -> view Mutex<GitStatusCache> from { host } {
-    host.cache
 }
 
 /// Improvements 3 and 7. Relay coalesced serve notifications to the
@@ -81,15 +72,13 @@ pub fn ChildHost.shutdown(host: ChildHost) {
 /// The first half of a shutdown. Programs that aren't jobs run on.
 pub fn ChildHost.end_jobs(host: ChildHost) {
     close_shell_channels(host)
-    if host.pending_git_status.with({ pending => !pending.is_empty() }) {
-        cancel_git_requests(host)
-    }
 }
 
-/// Improvement 3. Consume the queues and cache even if closing the poller fails.
+/// Improvement 3. Consume the queues even if closing the poller fails.
 pub fn ChildHost.close(move host: ChildHost) needs { std.sys.Poll } fails { red.system.children.Error } {
-    let ChildHost { service, requests, replies, cache, pending_git_status } = move host
-    release_child_state(move requests, move replies, move cache, move pending_git_status)
+    let ChildHost { service, requests, replies } = move host
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
     red.system.children.Service.close(move service)?
 }
 
@@ -102,7 +91,7 @@ pub fn Editor.run_with_children(
     logger: Option<red.system.logger.Logger>
 ) needs {
     ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter,
-    ShellWorkers, PluginSupport, std.sys.Stdio, std.sys.FsSys
+    ShellWorkers, PluginSupport, PluginWorkers, std.sys.Stdio, std.sys.FsSys
 } fails { Error } {
     assert services.children.is_none()
     let host = ChildHost.open() catch { error => {
@@ -113,6 +102,8 @@ pub fn Editor.run_with_children(
     } }
     let servers = ServerHost.new()
     defer ServerHost.close(move servers)
+    let work = PluginWork.new()
+    defer PluginWork.close(move work)
     let result = scope {
         let driver = fork { try host.serve(waker) }
         let shell = fork { run_shell_workers(host, waker) }
@@ -121,9 +112,11 @@ pub fn Editor.run_with_children(
             // A worker can't read the live environment, only the copy from the start.
             provide { std.sys.Env.Snapshot } { servers.find_servers(host.service, waker) }
         }
+        let plugins = fork { run_plugin_workers(work, host, waker) }
         let (ran, ids) = {
             let lent = services.lend()
             lent.children = .Some(host)
+            lent.plugin_work = .Some(work)
             let ended = try run_with_servers(mut editor, mut lent, host.service, servers, logger)
             (move ended, lent.take_ids())
         }
@@ -132,6 +125,7 @@ pub fn Editor.run_with_children(
         host.shutdown()
         std.tasks.Task.join_ok(move finding)
         std.tasks.Task.join_ok(move reading)
+        std.tasks.Task.join_ok(move plugins)
         std.tasks.Task.join_ok(move shell)
         let ended = std.tasks.Task.join_ok(move driver)
         report_child_cleanup(ended)
@@ -192,23 +186,6 @@ priv fn serve_notifying(
 priv fn close_shell_channels(host: ChildHost) {
     host.requests.close()
     host.replies.close()
-}
-
-priv fn release_child_state(
-    move requests: std.sync.Channel<ShellRequest>,
-    move replies: std.sync.Channel<ShellEvent>,
-    move cache: Mutex<GitStatusCache>,
-    move pending: Mutex<Vec<PendingGitStatus>>
-) {
-    std.sync.Channel.release(move requests)
-    std.sync.Channel.release(move replies)
-    release_git_state(move cache, move pending)
-}
-
-priv fn release_git_state(move cache: Mutex<GitStatusCache>, move pending: Mutex<Vec<PendingGitStatus>>) {
-    let _ = Mutex.into_inner(move cache)
-    let requests = Mutex.into_inner(move pending)
-    Vec.drain_with(move requests) { move request => close_pending_git_status(move request) }
 }
 
 priv fn report_child_cleanup(

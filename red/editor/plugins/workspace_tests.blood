@@ -1,0 +1,370 @@
+// Modal input from src/editor/command_mode.rs and notifications from src/editor.rs.
+// Payloads come from the Rust editor's plugins/surfaces.jsonl recordings.
+namespace red.editor
+
+priv bundle PluginWorkspaceTestHost = {
+    std.sys.Env.Test, std.sys.MemFs, red.syntax.highlighter.Queries,
+    red.filetype.FileFacts.Unavailable, red.filetype.Callback.Disabled
+}
+
+// The probe stores its input calls as JSON in PluginCommand. Read just the
+// git() model used by record-editor-plugins, including the original diff.
+@derive(std.Json)
+priv struct GitProbeModel {
+    priv rows: Vec<GitProbeRow>
+    priv detail_document: Option<GitProbeDocument>
+    priv paired_columns: bool = false
+    priv actions: Vec<GitProbeAction> = []
+    priv header: Vec<GitProbeSegment>
+    priv footer: Vec<GitProbeSegment>
+    priv status: str
+    priv detail_title: str
+}
+
+@derive(std.Json)
+priv struct GitProbeSegment {
+    priv text: str
+    priv semantic: Option<red.theme.ThemeStyleSpec>
+}
+
+@derive(std.Json)
+priv struct GitProbeRow {
+    priv id: str
+    priv selectable: bool = false
+    priv depth: u64 = 0
+    priv path: Option<str>
+    priv segments: Vec<GitProbeSegment>
+    priv right_segments: Vec<GitProbeSegment> = []
+    priv data: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct GitProbeAction {
+    priv hint: red.ui.UiAction
+    priv focus: str = ""
+}
+
+@derive(std.Json)
+priv struct GitProbeDocument {
+    priv path: str
+    priv lines: Vec<GitProbeLine>
+    priv added: u64
+    priv removed: u64
+    priv total_lines: u64
+}
+
+@derive(std.Json)
+priv struct GitProbeLine {
+    priv id: str
+    priv text: str
+    priv kind: str
+    priv old_line: Option<u64>
+    priv new_line: Option<u64>
+    priv hunk_id: Option<str>
+}
+
+test "workspace command aliases leave the filter in charge until Escape" {
+    provide { std.sys.Env.Test } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        screen.workspace.open("test", .{})
+        let keys = red.config.Keys.default()
+        let command = red.config.KeyAction.Single(.App(.EnterMode(.Command)))
+        keys.normal.insert(";", command.clone())
+        let alias = input_key(.Char(std.text.Char(';')))
+        assert handle_workspace_event(mut screen, keys, alias) == .Some(command.clone())
+
+        let _ = handle_workspace_event(mut screen, keys, input_key(.Char(std.text.Char('/'))))
+        assert screen.workspace.is_filtering()
+        assert handle_workspace_event(mut screen, keys, alias) != .Some(command.clone())
+        assert screen.workspace.is_filtering()
+        let _ = handle_workspace_event(mut screen, keys, input_key(.Esc))
+        assert handle_workspace_event(mut screen, keys, alias) == .Some(move command)
+    }
+}
+
+priv fn surface_recording(name: str) -> std.json.Value needs { std.sys.Fs } fails { Error, std.json.Bad } {
+    let data = read_fixture("red/fixtures/plugins/surfaces.jsonl")?
+    for line in data.lines_views() {
+        if recording_name(line) is .Some(found) && found == name { return std.json.Value.parse(line)? }
+    }
+    fail Error { message: "Missing surface recording $name" }
+}
+
+test "conversation submission keeps null row and multiline text before refresh" {
+    let record = provide { std.sys.Host } { surface_recording("conversation")? }
+    let event = red.plugin.PanelEvent {
+        panel_id: "chat", action: "submit", selected_index: 0, text: .Some("Hi\ny")
+    }
+    let assert .Some(.Multiple(actions)) = panel_event_key_action(move event)
+    assert actions.len() == 2
+    let assert .Plugins(.NotifyPlugins(topic, payload)) = actions[0]
+    assert topic == "panel:event:chat"
+    assert sorted_json(payload) == sorted_json(event_probe(record, "0009 $topic")?)
+    assert actions[1] is .App(.Refresh)
+}
+
+test "workspace open and close request a full paint" {
+    let record = provide { std.sys.Host } { surface_recording("workspace")? }
+    provide { PluginWorkspaceTestHost } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let themes = Themes {
+            theme: red.theme.Theme.default(), terminal_appearance: .None, committed_theme: "",
+            terminal_theme_errors: [.None, .None], theme_generation: 0,
+            roots: red.assets.Roots.from_env(), bundled: red.assets.Bundled.open()?
+        }
+        let work = red.filetype.Work.new()
+        let opened = plugin_workspace_request(
+            mut screen, themes, mut work,
+            .OpenWorkspace { id: "git", config: .{ title: "Git" } }, store
+        )
+        assert opened == .Everything
+        assert screen.workspace.is_active()
+
+        let steps = record.get_view("steps").get()?
+        install_git_probe(mut screen, record_at(steps, 4)?)?
+        check_workspace_inputs(mut screen, steps, 6, 22)?
+        install_git_probe(mut screen, record_at(steps, 22)?)?
+        check_workspace_inputs(mut screen, steps, 24, 32)?
+
+        let closed = plugin_workspace_request(
+            mut screen, themes, mut work, .CloseWorkspace("git"), store
+        )
+        assert closed == .Everything
+        assert !screen.workspace.is_active()
+    }
+}
+
+test "pending conversation events publish in order and only once" {
+    let record = provide { std.sys.Host } { surface_recording("conversation")? }
+    provide { std.sys.Env.Test } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        let plugins = event_plugins(["panel:event:chat"])
+        screen.pending_panel_events = [
+            .{ panel_id: "chat", action: "composer_input", selected_index: 0 },
+            .{ panel_id: "chat", action: "submit", selected_index: 0, text: .Some("Hi\ny") }
+        ]
+        note_pending_panel_events(mut screen, mut plugins)
+        note_pending_panel_events(mut screen, mut plugins)
+        assert plugins.notes.len() == 2
+        let keys = ["0005", "0009"]
+        for index in 0..keys.len() {
+            let assert .Event(.Notify { owner: .None, topic, payload }) = plugins.notes[index]
+            assert topic == "panel:event:chat"
+            assert sorted_json(payload) == sorted_json(event_probe(record, "${keys[index]} $topic")?)
+        }
+    }
+}
+
+test "row and tree events preserve concrete and semantic styles and expansion" {
+    provide { std.sys.Host } {
+        let added = red.theme.ThemeStyleSpec {
+            foreground: ["gitDecoration.addedResourceForeground"], ..red.theme.ThemeStyleSpec.default()
+        }
+        let guides = red.theme.ThemeStyleSpec {
+            foreground: ["tree.indentGuidesStroke", "editorIndentGuide.background",
+                "editorLineNumber.foreground", "scope:comment"],
+            bold: .Some(false), ..red.theme.ThemeStyleSpec.default()
+        }
+        let style = red.theme.Style { fg: .Some(.Rgb { r: 200, g: 0, b: 0 }), ..red.theme.Style.default() }
+        let files = red.plugin.PanelEvent {
+            panel_id: "files", action: "top", selected_index: 0,
+            row: .Some(.{
+                id: "file0.rs", path: .Some("src/file0.rs"), kind: .File,
+                segments: [.{ text: "file0.rs " }, .{ text: "日本", semantic: .Some(added.clone()) }],
+                right_segments: [.{ text: "M", style: .Some(style) }]
+            })
+        }
+        let tree = red.plugin.PanelEvent {
+            panel_id: "tree", action: "down", selected_index: 2,
+            row: .Some(.{
+                id: "src", path: .Some("src/src"), kind: .Directory, expanded: .Some(true),
+                segments: [.{ text: "  ", semantic: .Some(move guides) }, .{ text: "src " },
+                    .{ text: "日本", semantic: .Some(move added) }],
+                right_segments: [.{ text: "2", style: .Some(style) }]
+            })
+        }
+        let file_probe = event_probe(surface_recording("rows")?, "0010 panel:event:files")?
+        let tree_probe = event_probe(surface_recording("tree")?, "0006 panel:event:tree")?
+        assert sorted_json(panel_event_payload(files)) == sorted_json(file_probe)
+        assert sorted_json(panel_event_payload(tree)) == sorted_json(tree_probe)
+    }
+}
+
+priv fn git_probe_segments(move input: Vec<GitProbeSegment>) -> Vec<red.plugin.PanelSegment> {
+    let result: Vec<red.plugin.PanelSegment> = []
+    for part in move input { result.push(.{ text: move part.text, semantic: move part.semantic }) }
+    result
+}
+
+priv fn git_probe_model(step: std.json.Value) -> red.plugin.WorkspaceModel fails { NotFound, std.json.Bad, Error } {
+    let command = step.get("input")?.get("action")?.get("PluginCommand")?
+    let calls = std.json.Value.parse(command.as_str().get()?.strip_prefix("Call calls=")?)?
+    let update = record_at(calls, calls.len() - 1)?
+    if record_at(update, 0)? != .Str("ui.update_workspace") { fail NotFound {} }
+    let input = record_decode<GitProbeModel>(record_at(update, 2)?)?
+    let model = red.plugin.WorkspaceModel {
+        header: git_probe_segments(move input.header), footer: git_probe_segments(move input.footer),
+        status: move input.status, detail_title: move input.detail_title, paired_columns: input.paired_columns
+    }
+    for row in move input.rows {
+        model.rows.push(.{
+            id: move row.id, selectable: row.selectable, depth: row.depth, path: move row.path,
+            segments: git_probe_segments(move row.segments), right_segments: git_probe_segments(move row.right_segments),
+            data: move row.data
+        })
+    }
+    for action in move input.actions { model.actions.push(.{ hint: move action.hint, focus: move action.focus }) }
+    if input.detail_document is .Some(doc) {
+        let document = red.plugin.WorkspaceDocument {
+            path: move doc.path, added: doc.added, removed: doc.removed, total_lines: doc.total_lines
+        }
+        for line in move doc.lines {
+            document.lines.push(.{
+                id: move line.id, text: move line.text, kind: move line.kind,
+                hunk_id: move line.hunk_id, old_line: line.old_line, new_line: line.new_line
+            })
+        }
+        model.detail_document = .Some(move document)
+    }
+    model
+}
+
+priv fn install_git_probe(
+    mut screen: Screen,
+    step: std.json.Value
+) needs { std.sys.Fs, std.sys.Env, red.plugin.WorkspaceHighlighting, std.r#test.Asserts }
+    fails { NotFound, std.json.Bad, Error } {
+    let model = git_probe_model(step)?
+    let store = red.syntax.highlighter.LanguageStore.bundled()
+    defer red.syntax.highlighter.LanguageStore.close(move store)
+    let work = red.filetype.Work.new()
+    let highlighter = red.syntax.highlighter.Highlighter.new(red.theme.Theme.default())
+    assert screen.workspace.update("git", move model, mut highlighter, store, mut work)
+}
+
+priv fn check_workspace_notification(
+    action: Option<red.config.KeyAction>,
+    expected: std.json.Value
+) needs { std.r#test.Asserts } {
+    let assert .Some(.Multiple(actions)) = action
+    assert actions.len() == 2
+    let assert .Plugins(.NotifyPlugins(topic, payload)) = actions[0]
+    assert topic == "workspace:event:git"
+    assert sorted_json(payload) == sorted_json(expected)
+    assert actions[1] is .App(.Refresh)
+}
+
+// Each recorded input is followed by a background step storing its callback.
+priv fn check_workspace_inputs(
+    mut screen: Screen,
+    steps: std.json.Value,
+    start: u64,
+    end: u64
+) needs { std.r#test.Asserts } fails { Error, NotFound } {
+    let keys = red.config.Keys.default()
+    let index = start
+    while index < end {
+        let event = record_event(record_at(steps, index)?.get("input")?.get("event")?)?
+        let action = handle_workspace_event(mut screen, keys, event)
+        let storage = record_at(steps, index + 1)?.get("state")?.get("storage")?
+        let (key, expected) = record_tag(storage)?
+        assert key.ends_with(" workspace:event:git")
+        check_workspace_notification(action, expected)
+        index += 2
+    }
+}
+
+test "workspace mouse clicks, drags, releases and scrolling match the Git dashboard" {
+    let record = provide { std.sys.Host } { surface_recording("workspace_mouse")? }
+    provide { PluginWorkspaceTestHost } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        let steps = record.get_view("steps").get()?
+        screen.workspace.open("git", .{ title: "Git" })
+        install_git_probe(mut screen, record_at(steps, 2)?)?
+        check_workspace_inputs(mut screen, steps, 4, steps.len())?
+    }
+}
+
+test "workspace paired columns report layout, side and smart word highlighting" {
+    let record = provide { std.sys.Host } { surface_recording("workspace_columns")? }
+    provide { PluginWorkspaceTestHost } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        let steps = record.get_view("steps").get()?
+        screen.workspace.open("git", .{ title: "Git", min_two_pane_width: 60 })
+        install_git_probe(mut screen, record_at(steps, 2)?)?
+        check_workspace_inputs(mut screen, steps, 4, steps.len())?
+    }
+}
+
+test "workspace diff preserves selection, prefixes and page movement across a model update" {
+    let record = provide { std.sys.Host } { surface_recording("workspace_diff")? }
+    provide { PluginWorkspaceTestHost } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        let steps = record.get_view("steps").get()?
+        screen.workspace.open("git", .{ title: "Git" })
+        install_git_probe(mut screen, record_at(steps, 2)?)?
+        check_workspace_inputs(mut screen, steps, 4, 38)?
+        install_git_probe(mut screen, record_at(steps, 38)?)?
+        check_workspace_inputs(mut screen, steps, 40, steps.len())?
+    }
+}
+
+test "narrow workspace focus survives a terminal resize" {
+    let record = provide { std.sys.Host } { surface_recording("narrow_workspace")? }
+    provide { PluginWorkspaceTestHost } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        let steps = record.get_view("steps").get()?
+        screen.size = recorded_size(record.get("start")?.get("size")?)?
+        screen.workspace.open("git", .{ title: "Git" })
+        install_git_probe(mut screen, record_at(steps, 2)?)?
+        check_workspace_inputs(mut screen, steps, 4, 12)?
+        let assert .Resize(width, height) = record_event(record_at(steps, 12)?.get("input")?.get("event")?)?
+        screen.size = (width, height)
+        check_workspace_inputs(mut screen, steps, 14, steps.len())?
+    }
+}
+
+test "Git shortcuts use the advertised ID while Ctrl-a arrives as a plain character" {
+    let record = provide { std.sys.Host } { surface_recording("workspace_actions")? }
+    provide { PluginWorkspaceTestHost } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        let steps = record.get_view("steps").get()?
+        screen.workspace.open("git", .{ title: "Git" })
+        install_git_probe(mut screen, record_at(steps, 2)?)?
+        check_workspace_inputs(mut screen, steps, 4, 10)?
+
+        let (context, entries) = workspace_shortcuts(screen.workspace)
+        assert context == "Git · Files"
+        assert entries.any { entry => entry.label == "Do all" && entry.key == "ctrl-a" }
+        check_workspace_inputs(mut screen, steps, 14, 18)?
+        let shortcut_screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        shortcut_screen.workspace.open("git", .{ title: "Git" })
+        install_git_probe(mut shortcut_screen, record_at(steps, 2)?)?
+        let filter = entries.find_index { entry => entry.key == "/" }.get()?
+        let assert .Some(.Workspace(id)) = entries[filter].target
+        let action = activate_workspace_shortcut(mut shortcut_screen, id.clone())
+        check_workspace_notification(action, event_probe(record, "0012 workspace:event:git")?)
+        check_workspace_inputs(mut screen, steps, 28, steps.len())?
+    }
+}
+
+test "core-owned workspace navigation still refreshes and line operations reach the plugin" {
+    // src/plugin/workspace.rs:3610 core_owned_detail_navigation_skips_plugin_callbacks_but_keeps_operations
+    let record = provide { std.sys.Host } { surface_recording("workspace_diff")? }
+    provide { PluginWorkspaceTestHost } {
+        let screen = initial_screen(input_services(), (80, 24), [], true, .Headless)
+        let steps = record.get_view("steps").get()?
+        screen.size = (100, 20)
+        screen.workspace.open("git", .{ notify_detail_navigation: false })
+        install_git_probe(mut screen, record_at(steps, 2)?)?
+        for name in ["toggle", "down"] {
+            let assert .Some(.Multiple(actions)) = activate_workspace_shortcut(mut screen, name.clone())
+            assert actions.len() == 1 && actions[0] is .App(.Refresh)
+        }
+        let assert .Some(.Multiple(actions)) = activate_workspace_shortcut(mut screen, "s")
+        assert actions.len() == 2 && actions[0] is .Plugins(.NotifyPlugins("workspace:event:git", _))
+        assert actions[1] is .App(.Refresh)
+    }
+}
