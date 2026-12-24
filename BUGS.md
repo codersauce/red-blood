@@ -510,7 +510,7 @@ None of them loses work, and the port does the same unless noted.
 - **What happens:** with `((a)(b))` and the cursor on the `b`, `d2i(` and `d2a(` do nothing. Neovim deletes the contents of the outer pair, or all of it. The same goes for `[`, `{` and `<`.
 - **Shortest test:** the text above. With a space between the pairs it works.
 - **Status:** confirmed in vimlet, compared with Neovim.
-- **The port** keeps it. Found by Astra in the job `vimlet-objects`.
+- **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found by Astra in the job `vimlet-objects`.
 
 ### red 0.17.0: a last line without a line break has no syntax colors
 
@@ -543,7 +543,7 @@ None of them loses work, and the port does the same unless noted.
 - **What should happen:** in Vim it goes to the first letter.
 - **Shortest test:** the text `  one\ntwo` and `yyp`. The cursor is at 6 in vimlet and at 8 in Neovim. `ddp` and `P` do the same.
 - **Status:** confirmed in vimlet, compared with Neovim. red corrects the cursor itself, except when it also indents the pasted lines: `P` with an unindented line in a Rust function leaves the cursor in column 0.
-- **The port** keeps it. Found while recording pastes for improvement 31.
+- **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found while recording pastes for improvement 31.
 
 ### vimlet 0.2.1: `<C-v>P` at the end of a line pastes lines above instead of below
 
@@ -551,14 +551,14 @@ None of them loses work, and the port does the same unless noted.
 - **What should happen:** when the selection contains the last character of a line and the register holds whole lines, Neovim pastes them below, also for `P`.
 - **Shortest test:** the text `one\ntwo\n` and `yyj$<C-v>P`. vimlet gives `one\none\ntw`, Neovim `one\ntw\none`.
 - **Status:** confirmed in vimlet, compared with Neovim. Not tried in red.
-- **The port** keeps it. Found while recording pastes for improvement 31.
+- **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found while recording pastes for improvement 31.
 
 ### vimlet 0.2.1: `~` can leave the cursor in the wrong place
 
 - **Where:** `edit_operator` in vimlet's `src/engine/edits.rs:275`. The cursor goes to where the old character ended, also when the new one is longer.
 - **What happens:** `~` on `ŉ` gives `ʼN` with the cursor on the `N`, not after it. On `İ` it asks for a place in the middle of a character. red corrects that, so nothing crashes.
 - **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
-- **The port** keeps it. Found by Astra in the job `vimlet-edits-operator`.
+- **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found by Astra in the job `vimlet-edits-operator`.
 
 ### red: five small ones in plugins, read in the code
 
