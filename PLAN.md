@@ -780,6 +780,12 @@ From steps 3c and 3d:
 - Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
 - If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
 - A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
+- After `G` onto a last line that wraps, plugins get the view's final first line. Rust red tells them the one from before its last scroll.
+- With hidden markup and a very low window, the port and Rust red can remember a different `skipcol` after `}`. The screen is the same.
+- A save that can't create its file names that file. Rust red names a temporary one, or none after `:w!`.
+- A syntax error in `config.toml` has the same line, but its column can differ by a few characters, because the port has another TOML parser.
+- Saving the status line's layout changes only its values in `config.toml`. Rust red writes the table again, without the comments inside it.
+- `:w ~bob/x`, with the home folder of somebody else, only shows a message, as `:e ~bob/x` does. So do `:w new.txt` and `Ctrl-P` after red's starting folder was deleted. Rust red ends there, also with unsaved text, which `red --resume` brings back.
 - After Insert mode, an arrow key and Escape on an indented line that's still empty, the indentation stays. Rust red crashes there (`BUGS.md`, top).
 - After changing a selected word with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the character behind it. At the end of a line that's the line break, and `d` then joins two lines (`BUGS.md`).
 - After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
@@ -793,7 +799,8 @@ From phase 5:
 - While you type inside a comment or a string, code with a syntax error elsewhere on the screen can change its colors. Rust red keeps the old ones until something makes it parse again.
 - If a language's color query fails, the text is shown without colors, and a message says why. In Rust red, the error ends the editor's current action.
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
-- `red plugin install` doesn't suggest optional language tools afterwards. That comes in phase 6, with the language tools.
+- `red language check-indent` doesn't accept a fixture that's written as a list without names. serde_json does, although nobody writes them like that.
+- `red language` names the general usage after a mistake in the arguments. Rust red leaves out the options that don't matter for it.
 - Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
 
 From phase 6:
