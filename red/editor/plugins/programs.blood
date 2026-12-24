@@ -1,0 +1,84 @@
+// Plugins that are programs of their own, from src/editor.rs and src/plugin/registry.rs.
+// Improvement 3. Each turn takes what arrived and never waits, except when red ends.
+namespace red.editor
+
+/// A program gets two seconds to end by itself before it's stopped. This only guards against a lost reply.
+priv const PLUGIN_PROGRAMS_EXIT_LIMIT: u64 = 3_000_000_000
+priv const PLUGIN_PROGRAMS_EXIT_STEP: i64 = 2
+
+/// Finish starts and ends, then commands, then what programs ask of the editor.
+/// Panel events belong between the first two.
+priv fn service_plugin_programs(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    let now = services.now.monotonic
+    let turn = red.plugin.RpcTurn { remaining: PLUGIN_REQUESTS_PER_TICK }
+    runtime.poll_rpc_lifecycle(now, mut turn)
+    editor.plugins.programs_deadline = if turn.again { .Some(now) } else { turn.deadline }
+    runtime.poll_rpc_commands()
+    for _ in 0..PLUGIN_REQUESTS_PER_TICK {
+        let .Some((owner, incoming)) = runtime.take_rpc_host_request() else { break }
+        let .Request(request) = move incoming else { continue }
+        // TODO(7) src/editor.rs:24210 EditorRpcHost.respond. The program hears that the method is missing.
+        report_later_plugin_call(mut editor, request.method, now)
+        runtime.respond_rpc(owner, request.reply, .Err(red.plugin.rpc_method_not_found(request.method)))
+    }
+    runtime.flush_rpc_document_events(now)
+    sync_plugin_facts(mut editor.plugins, runtime)
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+}
+
+/// A command of a program answers later. None of the program's own commands runs twice at once.
+priv fn start_plugin_program_command(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    command: str,
+    document: red.text.buffer.BufferId,
+    services: Services
+) -> bool needs { red.plugin.PluginHost } {
+    let started = runtime.start_rpc_command(command, document) catch {
+        error => {
+            // It answers this key, so it replaces an earlier "is starting".
+            set_routine_foreground_message(
+                mut editor.notifications, .Warning, error.message.clone(), services.now.monotonic
+            )
+            note_change(mut editor.changes, .Cursor)
+            return true
+        },
+    }
+    let .Some(token) = move started else { return false }
+    if token.awaits_activation(runtime.registry()) {
+        let name = invoked_command_name(command)
+        set_routine_foreground_message(
+            mut editor.notifications, .Info,
+            "plugin `${token.owner()}` is starting; `$name` runs once it is ready", services.now.monotonic
+        )
+        note_change(mut editor.changes, .Cursor)
+    }
+    true
+}
+
+/// Blood's dev backend rejects red.config.command.split_invocation's pair of borrowed strings.
+priv fn invoked_command_name(command: str) -> str {
+    for (at, c) in command.char_indices() {
+        if std.text.is_whitespace(c) { return command[..at].clone() }
+    }
+    command.clone()
+}
+
+/// After deactivation, let the programs end before the service that runs them stops.
+/// The terminal is restored and everything saved by now.
+priv fn finish_plugin_programs(mut runtime: red.plugin.Runtime) needs { red.plugin.PluginHost } {
+    let limit = std.sys.Clock.now().saturating_add(PLUGIN_PROGRAMS_EXIT_LIMIT)
+    while runtime.has_rpc_retirements() {
+        let now = std.sys.Clock.now()
+        if now >= limit { return }
+        let turn = red.plugin.RpcTurn { remaining: PLUGIN_REQUESTS_PER_TICK }
+        runtime.poll_rpc_lifecycle(now, mut turn)
+        if runtime.has_rpc_retirements() && !turn.again {
+            std.sys.Clock.sleep(std.time.millis(PLUGIN_PROGRAMS_EXIT_STEP))
+        }
+    }
+}
