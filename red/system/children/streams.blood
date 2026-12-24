@@ -1,0 +1,357 @@
+// Nonblocking pipes for src/plugin/rpc.rs, src/plugin/process.rs and src/lsp/client.rs.
+// The worker owns the descriptors. Each decoder can keep one partially used read.
+namespace red.system.children
+
+// The low two token bits identify the descriptor for this admission.
+priv const INPUT: u64 = 0
+priv const OUTPUT: u64 = 1
+priv const ERRORS: u64 = 2
+priv const EXIT: u64 = 3
+
+priv fn stream_token(id: Id, kind: u64) -> std.sys.Token {
+    std.sys.Token { raw: (id.number << 2) | kind }
+}
+
+priv fn new_reader(output: Output) -> Reader {
+    Reader { buffered: new_buffer(output) }
+}
+
+priv fn new_buffer(output: Output) -> Buffered {
+    Buffered { decoder: Decoder { output }, suffix: [], offset: 0, ending: .None }
+}
+
+priv fn mark_ready(mut child: Child, ready: [std.sys.PollEvent]) -> bool {
+    let exit = false
+    for event in ready {
+        if event.token.raw >> 2 != child.id.number { continue }
+        match event.token.raw & 3 {
+            INPUT => child.writable = true
+            OUTPUT => child.stdout.ready = true
+            ERRORS => child.stderr.ready = true
+            _ => exit = true
+        }
+    }
+    exit
+}
+
+/// Deregister idle stdin, paused reads including HUP, and completed watches.
+/// Match tokens by ID and stream even within one batch so reused FDs cannot see stale events.
+priv fn update_interest(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child
+) needs { Host } fails { Error } {
+    if child.input is .Some(pipe) {
+        set_interest(mut poller, pipe.raw, stream_token(child.id, INPUT), .Writable,
+            child.writing.is_some(), mut child.input_registered)?
+    }
+    let id = child.id
+    reader_interest(mut poller, service, id, OUTPUT, mut child.stdout)?
+    reader_interest(mut poller, service, id, ERRORS, mut child.stderr)?
+}
+
+priv fn reader_interest(
+    mut poller: std.sys.Poller,
+    service: Service,
+    id: Id,
+    kind: u64,
+    mut reader: Reader
+) needs { Host } fails { Error } {
+    let .Some(pipe) = reader.pipe else { return }
+    let credit = read_credit(service, id, reader.buffered.decoder.output)
+    let buffered = reader.buffered.offset < reader.buffered.suffix.len()
+    reader.ready = reader.remaining.is_some() || (credit > 0 && buffered)
+    set_interest(mut poller, pipe.raw, stream_token(id, kind), .Readable,
+        credit > 0 && !reader.ready, mut reader.registered)?
+}
+
+priv fn set_interest(
+    mut poller: std.sys.Poller,
+    raw: i32,
+    token: std.sys.Token,
+    flag: std.sys.InterestFlag,
+    needed: bool,
+    mut registered: bool
+) needs { std.sys.Poll } fails { Error } {
+    if registered == needed { return }
+    try {
+        if needed {
+            std.sys.Poll.register(mut poller, raw, token, std.sys.Interest.of(flag))?
+        } else {
+            std.sys.Poll.deregister(mut poller, raw)?
+        }
+    } catch { error => fail .Poll(error.kind) }
+    registered = needed
+}
+
+priv fn drop_pipe(
+    mut poller: std.sys.Poller,
+    service: Service,
+    move pipe: Option<Descriptor>
+) needs { Host } {
+    if pipe is .Some(handle) {
+        std.sys.Poll.deregister(mut poller, handle.raw) catch {
+            error => fail_worker(service, .Poll(error.kind))
+        }
+    }
+    close_descriptor(service, move pipe)
+}
+
+/// Advance the oldest published ticket and acknowledge only whole writes.
+/// Retry EINTR/EAGAIN later, but close and deregister immediately on permanent failure.
+/// EPIPE preserves diagnostics and status, while a write timeout also requests Kill.
+priv fn write_input(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child,
+    now: u64
+) needs { Host } {
+    let writable = std.mem.replace(mut child.writable, move false)
+    if child.input.is_none() { return }
+    if child.writing.is_none() && load_write(service, mut child, now) {
+        close_input_pipe(mut poller, service, mut child, .Cancelled)
+        return
+    }
+    if due(child.write_deadline, now) {
+        close_input_pipe(mut poller, service, mut child, .TimedOut)
+        request_stop(service, child.id, .Some(.Kill), .Some(.TimedOut))
+        return
+    }
+    let .Some(bytes) = child.writing else { return }
+    let .Some(pipe) = child.input else { return }
+    if child.sent < bytes.len() {
+        if !writable { return }
+        let end = std.num.min(bytes.len(), child.sent + CHUNK_BYTES)
+        let count = std.os.Libc.write(pipe.raw, bytes[child.sent..end]) catch {
+            error => {
+                if error.code != std.os.EAGAIN && error.code != std.os.EINTR {
+                    close_input_pipe(mut poller, service, mut child, .Io(error.code))
+                }
+                return
+            }
+        }
+        child.sent += count.to_u64()
+    }
+    if child.sent == bytes.len() {
+        acknowledge(service, child.id, child.sent)
+        child.writing = .None
+        child.write_deadline = .None
+        child.sent = 0
+        if load_write(service, mut child, now) {
+            close_input_pipe(mut poller, service, mut child, .Cancelled)
+        }
+    }
+}
+
+// An empty reservation still belongs to its writer. Only a sealed, empty queue sends EOF.
+priv fn load_write(service: Service, mut child: Child, now: u64) -> bool {
+    let id = child.id
+    let (next, timeout, eof) = service.state.with { state =>
+        let i = slot_number(state, id)
+        take_write(mut state.slots[i])
+    }
+    if next is .Some(bytes) && bytes.is_empty() { child.writable = true }
+    if timeout is .Some(duration) { child.write_deadline = .Some(now.saturating_add(duration)) }
+    child.writing = move next
+    eof
+}
+
+priv fn take_write(mut slot: Mailbox) -> (Option<Vec<u8>>, Option<u64>, bool) {
+    if slot.writes.is_empty() { return (.None, .None, slot.sealed) }
+    if slot.writes[0].is_none() { return (.None, .None, false) }
+    let .Pipe { write_timeout_ns, .. } = slot.input else { return (.None, .None, true) }
+    (slot.writes.try_remove(0) ?? .None, write_timeout_ns, false)
+}
+
+priv fn acknowledge(service: Service, id: Id, size: u64) {
+    service.state.with { state =>
+        let i = slot_number(state, id)
+        state.slots[i].written += 1
+        state.slots[i].input_bytes -= size
+        let ticket = state.slots[i].written
+        publish(mut state.slots[i], .Written(ticket))
+    }
+}
+
+priv fn close_input_pipe(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child,
+    error: Error
+) needs { Host } {
+    drop_pipe(mut poller, service, child.input.take())
+    child.writing = .None
+    child.write_deadline = .None
+    child.writable = false
+    let id = child.id
+    let (failed, discarded) = service.state.with { state =>
+        let i = slot_number(state, id)
+        fail_writes(mut state.slots[i], error)
+    }
+    if failed { child.report.input_error = .Some(error) }
+    let _ = move discarded
+}
+
+priv fn fail_writes(mut slot: Mailbox, error: Error) -> (bool, Vec<Option<Vec<u8>>>) {
+    slot.sealed = true
+    let failed = slot.written < slot.submitted
+    if failed {
+        publish(mut slot, .InputFailed(error))
+        slot.submitted = slot.written
+    }
+    (failed, std.mem.take(mut slot.writes))
+}
+
+priv fn read_credit(service: Service, id: Id, output: Output) -> u64 {
+    if output is .Tail(_) { return CHUNK_BYTES }
+    service.state.with { state =>
+        let i = slot_number(state, id)
+        available_credit(state.slots[i], output)
+    }
+}
+
+priv fn available_credit(slot: Mailbox, output: Output) -> u64 {
+    if slot.abandoned { return CHUNK_BYTES }
+    let left = slot.byte_limit - slot.output_bytes
+    if slot.output_count >= slot.event_limit || left < message_bound(output) { return 0 }
+    std.num.min(left, CHUNK_BYTES)
+}
+
+/// Reserve credit for a whole message before decoding and retain the untouched suffix.
+/// Tail can evict without credit until EOF, and Null produces no events.
+/// Probe before Closed so LSP can distinguish exit from a live peer closing stdout.
+priv fn read_output(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child,
+    stream: Stream
+) needs { Host } {
+    let id = child.id
+    let closed = match stream {
+        .Stdout => read_turn(service, id, mut child.stdout, stream)
+        .Stderr => read_turn(service, id, mut child.stderr, stream)
+    }
+    if closed {
+        probe_leader(mut poller, service, mut child)
+        finish_output(mut poller, service, mut child, stream, .None)
+    }
+}
+
+priv fn read_turn(service: Service, id: Id, mut reader: Reader, stream: Stream) -> bool needs { Host } {
+    let ready = std.mem.replace(mut reader.ready, move false)
+    if reader.pipe.is_none() { return false }
+    if reader.remaining.is_some() {
+        read_snapshot(mut reader)
+        return reader.remaining == .Some(0)
+    }
+    if !ready { return false }
+    let credit = read_credit(service, id, reader.buffered.decoder.output)
+    if credit == 0 { return false }
+    if reader.buffered.offset == reader.buffered.suffix.len() {
+        if !fill_reader(mut reader, credit) { return reader.buffered.ending.is_some() }
+        if reader.buffered.suffix.is_empty() { return true }
+    }
+    let start = reader.buffered.offset
+    let end = std.num.min(start + credit, reader.buffered.suffix.len())
+    let decoded = decode(mut reader.buffered.decoder, reader.buffered.suffix[start..end], false)
+    reader.buffered.offset += decoded.consumed
+    reader.buffered.ending = move decoded.error
+    if decoded.message.is_some() {
+        service.state.with { state =>
+            let i = slot_number(state, id)
+            if decoded.message.take() is .Some(message) {
+                publish(mut state.slots[i], .Output { stream, message: move message })
+            }
+        }
+    }
+    reader.buffered.decoder.closed
+}
+
+priv fn fill_reader(mut reader: Reader, credit: u64) -> bool needs { std.os.Libc } {
+    let .Some(pipe) = reader.pipe else { return false }
+    let bytes = [0u8; 4096]
+    let count = std.os.Libc.read(pipe.raw, mut bytes[..credit]) catch { error => {
+        if error.code != std.os.EINTR && error.code != std.os.EAGAIN {
+            reader.buffered.ending = .Some(.Io(error.code))
+        }
+        return false
+    } }
+    reader.buffered.offset = 0
+    reader.buffered.suffix.clear()
+    reader.buffered.suffix.push_bytes(bytes[..count.to_u64()])
+    true
+}
+
+/// Append at most the sampled count to the saved suffix over fair nonblocking
+/// turns, then close without waiting for EOF or taking later writes.
+/// Retry short reads and EINTR, reporting a failed count or missing bytes as a stream error.
+priv fn read_snapshot(mut reader: Reader) needs { std.os.Libc } {
+    let .Some(pipe) = reader.pipe else { return }
+    let .Some(left) = reader.remaining else { return }
+    if left == 0 { return }
+    let bytes = [0u8; 4096]
+    let length = std.num.min(left, CHUNK_BYTES)
+    let count = std.os.Libc.read(pipe.raw, mut bytes[..length]) catch { error => {
+        if error.code == std.os.EINTR { return }
+        reader.buffered.ending = .Some(.Io(error.code))
+        reader.remaining = .Some(0)
+        return
+    } }
+    if count == 0 {
+        reader.buffered.ending = .Some(.UnexpectedEof)
+        reader.remaining = .Some(0)
+        return
+    }
+    reader.buffered.suffix.push_bytes(bytes[..count.to_u64()])
+    reader.remaining = .Some(left - count.to_u64())
+}
+
+/// Close and move the decoder and unread suffix to next even with a full mailbox.
+/// End the snapshot as logical EOF, preserving partial messages, or report CutOff
+/// on a forced drain deadline and mark interrupted captures Partial.
+priv fn finish_output(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child,
+    stream: Stream,
+    error: Option<ReadError>
+) needs { Host } {
+    let saved = match stream {
+        .Stdout => detach_reader(mut poller, service, mut child.stdout)
+        .Stderr => detach_reader(mut poller, service, mut child.stderr)
+    }
+    if saved.is_none() { return }
+    let id = child.id
+    let leader = child.report.status
+    service.state.with { state =>
+        let i = slot_number(state, id)
+        if saved.take() is .Some(buffered) {
+            let buffered = move buffered
+            if buffered.ending.is_none() { buffered.ending = error.clone() }
+            match stream {
+                .Stdout => state.slots[i].stdout_remainder = .Some(move buffered)
+                .Stderr => state.slots[i].stderr_remainder = .Some(move buffered)
+            }
+            publish(mut state.slots[i], .Closed { stream, leader, error: .None })
+        }
+    }
+}
+
+priv fn detach_reader(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut reader: Reader
+) -> Option<Buffered> needs { Host } {
+    if reader.pipe.is_none() { return .None }
+    drop_pipe(mut poller, service, reader.pipe.take())
+    reader.ready = false
+    .Some(std.mem.replace(mut reader.buffered, new_buffer(.Null)))
+}
+
+priv fn install_pipe(mut slot: Option<Descriptor>, move pipe: Option<Descriptor>) {
+    let old = std.mem.replace(mut slot, move pipe)
+    if move old is .Some(handle) {
+        let Descriptor { .. } = move handle
+        assert false
+    }
+}

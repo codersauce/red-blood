@@ -1,0 +1,120 @@
+// Off-thread body decoding from src/lsp/client.rs. One scoped worker replaces
+// the per-server reader tasks. The child service still owns framing.
+namespace red.system.json_rpc
+
+/// Never reused on this endpoint, even after cancellation.
+@derive(Copy, Eq, Hash)
+pub struct Ticket { priv number: u64 }
+
+priv struct Body {
+    priv options: Options
+    priv bytes: Vec<u8>
+}
+
+priv struct Inbox {
+    priv serial: u64 = 0
+    priv stopped: bool = false
+    priv queued: std.OrderedMap<Ticket, Body> = std.OrderedMap.new()
+    /// None marks the job currently outside the lock.
+    priv answers: Map<Ticket, Option<Result<Option<Message>, Error>>> = Map.new()
+}
+
+/// Borrow across a scoped fork. Only queue moves happen under the lock.
+pub struct Decoder {
+    priv inbox: Mutex<Inbox>
+    priv wake: std.sync.Channel<bool>
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder { inbox: Mutex.new(Inbox {}), wake: std.sync.Channel.new(1) }
+}
+
+/// The caller holds at most one ticket per program and checks the wire limit.
+pub fn Decoder.submit(
+    decoder: Decoder,
+    options: Options,
+    move bytes: Vec<u8>
+) -> Option<Ticket> requires bytes.len() <= options.max_incoming {
+    let body = Body { options, bytes: move bytes }
+    let ticket = decoder.inbox.with { inbox =>
+        if inbox.stopped { return Option<Ticket>.None }
+        inbox.serial += 1
+        let key = Ticket { number: inbox.serial }
+        inbox.queued.insert(key, move body)
+        .Some(key)
+    }
+    // A full channel already promises a drain. A closed one means shutdown.
+    if ticket.is_some() { let _ = decoder.wake.try_send(true) }
+    ticket
+}
+
+/// None while queued or decoding. A missing ticket is stale or shut down.
+pub fn Decoder.take(
+    decoder: Decoder,
+    ticket: Ticket
+) -> Option<Result<Option<Message>, Error>> fails { NotFound } {
+    let slot: Option<Option<Result<Option<Message>, Error>>> = decoder.inbox.with { inbox =>
+        if inbox.queued.contains(ticket) { return .Some(.None) }
+        if inbox.answers.get_view(ticket) is .Some(answer) && answer.is_none() {
+            return .Some(.None)
+        }
+        inbox.answers.remove(ticket)
+    }
+    let .Some(result) = move slot else { fail NotFound {} }
+    move result
+}
+
+pub fn Decoder.cancel(decoder: Decoder, ticket: Ticket) {
+    // Drop a completed tree outside the lock. An active parse loses its slot.
+    let _ = decoder.inbox.with { inbox =>
+        (inbox.queued.remove(ticket), inbox.answers.remove(ticket))
+    }
+}
+
+/// Run once in PoolTasks. Notify only after the answer is visible.
+pub fn Decoder.serve(decoder: Decoder, notify: () -> ()) {
+    while (try decoder.wake.recv()).is_ok() {
+        while decoder_claim(decoder) is .Some((ticket, body)) {
+            let answer = try decode(body.options, body.bytes)
+            if decoder_publish(decoder, ticket, move answer) { notify() }
+        }
+    }
+}
+
+/// Seal and detach all jobs without joining the active parse.
+pub fn Decoder.shutdown(decoder: Decoder) {
+    let discarded = decoder.inbox.with { inbox =>
+        std.mem.replace(mut inbox, move Inbox { stopped: true })
+    }
+    decoder.wake.close()
+    let _ = move discarded
+}
+
+/// After joining serve, or if no worker was started.
+pub fn Decoder.close(move decoder: Decoder) {
+    let Decoder { inbox, wake } = move decoder
+    std.sync.Channel.release(move wake)
+    let _ = Mutex.into_inner(move inbox)
+}
+
+priv fn decoder_claim(decoder: Decoder) -> Option<(Ticket, Body)> {
+    decoder.inbox.with { inbox =>
+        let ticket = inbox.queued.key_at(0) ?? return .None
+        let .Some(body) = inbox.queued.remove(ticket) else { return .None }
+        inbox.answers.insert(ticket, .None)
+        .Some((ticket, move body))
+    }
+}
+
+priv fn decoder_publish(
+    decoder: Decoder,
+    ticket: Ticket,
+    move answer: Result<Option<Message>, Error>
+) -> bool {
+    let result = Option.Some(move answer)
+    decoder.inbox.with { inbox =>
+        if !inbox.answers.contains(ticket) { return false }
+        inbox.answers.insert(ticket, result.take())
+        true
+    }
+}

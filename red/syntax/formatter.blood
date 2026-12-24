@@ -3,18 +3,14 @@ namespace red.syntax.formatter
 
 pub bundle Files = { std.sys.SystemFs }
 pub bundle Discovery = { Files, std.sys.SystemEnv }
-pub bundle Execution = { Discovery, std.sys.SystemProcess, std.sys.Clock.Live }
+pub bundle Execution = { Discovery, red.system.children.Programs }
 
 // Drain both pipes but retain only these prefixes. Stdout overflow is an error.
 priv const FORMAT_TIMEOUT_NS: u64 = 30_000_000_000
 priv const MAX_FORMATTED_BYTES: u64 = 16 * 1024 * 1024
 priv const MAX_ERROR_BYTES: u64 = 64 * 1024
-// Alternate writes with reads at least once per 64 KiB, even on a fast reader.
-priv const INPUT_TURN: u64 = 64 * 1024
-// Once stdin closes, batch reads from both pipes inside IoChild.
-priv const PIPE_WAIT_NS: u64 = 2_000_000
-// Back off briefly when all three nonblocking operations would block.
-priv const IDLE_NS: i64 = 500_000
+// Bound queued stdin independently of document size. Programs feeds it on credit.
+priv const INPUT_QUEUE: red.system.children.Input = .Pipe { messages: 16, bytes: 64 * 1024 }
 
 priv const PROJECT_DIRECTORIES: [str; 4] = ["node_modules/.bin", ".venv/bin", "venv/bin", "vendor/bin"]
 
@@ -38,15 +34,6 @@ priv const LINUX_SIGNALS: [str; 32] = [
 pub struct FormattedDocument {
     pub name: str
     pub contents: str
-}
-
-/// Preserve child failure before stdin errors and the stdout size check.
-priv struct FormatterOutput {
-    priv status: Option<std.sys.Exit>
-    priv stdout: std.bytes.Bytes
-    priv stdout_overflowed: bool
-    priv stderr: std.bytes.Bytes
-    priv write_error: Option<std.sys.IoError>
 }
 
 /// Returns the workspace used for formatter discovery and execution.
@@ -114,26 +101,10 @@ pub fn format_document(
 ) -> Option<FormattedDocument> needs { Execution } fails { red.syntax.highlighter.Error } {
     let workspace = workspace_root(file, config.root_markers)
     let .Some(executable) = resolve_command(config.command, workspace) else { return .None }
-    let output = run_formatter(config, executable, workspace, file, contents, FORMAT_TIMEOUT_NS)?
+    let formatted = run_formatter(
+        config, move executable, move workspace, file, contents, FORMAT_TIMEOUT_NS
+    )?
     let name = config.name
-    if output.status is .Some(exit) && exit != .Code(0) {
-        let status = formatter_status(exit)
-        let stderr = std.text.from_utf8_lossy(output.stderr)
-        let detail = formatter_trim(stderr)
-        let message = "formatter $name exited with $status"
-        if !detail.is_empty() { message.push(": $detail") }
-        fail formatter_error(move message)
-    }
-    if output.write_error is .Some(error) {
-        fail formatter_io_error("failed to write document to formatter $name", error)
-    }
-    if output.stdout_overflowed {
-        fail formatter_error("formatter $name returned more than 16 MiB")
-    }
-
-    let formatted = output.stdout.to_str() catch {
-        std.Malformed { .. } => fail formatter_error("formatter $name returned non-UTF-8 output"),
-    }
     let label = if formatter_trim(name).is_empty() { config.command.clone() } else { name.clone() }
     .Some(FormattedDocument { name: move label, contents: move formatted })
 }
@@ -161,189 +132,101 @@ priv fn executable_candidate(
     .Some(path.clone())
 }
 
-/// Only process boundary. Use Blood's Process pipes, inherit the environment
-/// with overrides, and kill and reap on timeout or partial setup failure.
 priv fn run_formatter(
     config: red.config.LanguageFormatterConfig,
-    executable: std.path.OsPath,
-    workspace: std.path.OsPath,
+    move executable: std.path.OsPath,
+    move workspace: std.path.OsPath,
     file: std.path.OsPath,
     contents: str,
     timeout_ns: u64
-) -> FormatterOutput needs { Execution } fails { red.syntax.highlighter.Error } {
-    // Rust passes an empty parent to chdir for a bare filename. Blood
-    // would silently inherit the current directory in this case.
-    if workspace.view_of().is_empty() {
-        let error = std.sys.IoError { kind: .NotFound, path: "" }
-        fail formatter_io_error("failed to launch formatter ${config.name}", error)
-    }
-    let command = formatter_command(config, executable, workspace, file, timeout_ns)?
-    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch {
-        error => fail formatter_io_error("failed to launch formatter ${config.name}", error),
-    }
-    let deadline = std.sys.Clock.now() + timeout_ns
-    let output = pump_formatter(mut child, contents, deadline) catch {
-        error => {
-            std.sys.IoChild.abort(move child)
-            fail formatter_run_error(config.name, error)
-        },
+) -> str needs { red.system.children.Programs } fails { red.syntax.highlighter.Error } {
+    let spec = formatter_spec(config, move executable, move workspace, file, timeout_ns)
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let overflowed = false
+    let report = red.system.children.Programs.run(move spec, contents, { stream, bytes =>
+        match stream {
+            .Stdout => {
+                let room = MAX_FORMATTED_BYTES - stdout.len()
+                stdout.push_bytes(bytes[..std.num.min(room, bytes.len())])
+                if bytes.len() > room { overflowed = true }
+            }
+            .Stderr => {
+                let room = MAX_ERROR_BYTES - stderr.len()
+                stderr.push_bytes(bytes[..std.num.min(room, bytes.len())])
+            }
+        }
+        // Even on overflow, drain both pipes so the formatter can report its own failure.
+        true
+    }) catch {
+        error => fail formatter_launch_error(config.name, error)
     }
 
-    let status = std.sys.IoChild.wait(move child) catch {
-        error => fail formatter_run_error(config.name, error),
+    check_formatter(config.name, report, stderr)?
+    if overflowed { fail formatter_error("formatter ${config.name} returned more than 16 MiB") }
+    std.bytes.Bytes.into_str(move stdout) catch {
+        std.Malformed { .. } => fail formatter_error("formatter ${config.name} returned non-UTF-8 output")
     }
-    output.status = .Some(status)
-    output
 }
 
-priv fn formatter_command(
+priv fn formatter_spec(
     config: red.config.LanguageFormatterConfig,
-    executable: std.path.OsPath,
-    workspace: std.path.OsPath,
+    move executable: std.path.OsPath,
+    move workspace: std.path.OsPath,
     file: std.path.OsPath,
     timeout_ns: u64
-) -> std.sys.Command needs { std.sys.Env } fails { red.syntax.highlighter.Error } {
-    // Only placeholder values can use lossy conversion. Never launch a
-    // different executable or select a different directory after replacement.
+) -> red.system.children.Spec {
+    // Rust expands placeholders as text, but passes the executable and cwd unchanged.
     let path = file.to_str_lossy()
-    let cwd = formatter_path(workspace, config.name)?
-    let command = std.sys.command(formatter_path(executable, config.name)?)
-    command.args = [formatter_expand(arg, path, cwd) for arg in config.args]
-    if !config.env.is_empty() {
-        let entries: Vec<str> = []
-        for (key, value) in std.sys.Env.vars() {
-            if !config.env.contains(key) { entries.push("$key=$value") }
-        }
-        config.env.for_each { key, value =>
-            entries.push("$key=${formatter_expand(value, path, cwd)}")
-        }
-        command.env = .Some(move entries)
+    let cwd = workspace.to_str_lossy()
+    let argv: Vec<std.bytes.Bytes> = [std.path.OsPath.into_bytes(move executable)]
+    for arg in config.args { argv.push(formatter_expand(arg, path, cwd)) }
+    let overrides: Vec<std.sys.EnvEntryBytes> = []
+    config.env.for_each { key, value =>
+        overrides.push(std.sys.EnvEntryBytes {
+            key: std.bytes.Bytes.from_vec(std.bytes.of_str(key)),
+            value: formatter_expand(value, path, cwd)
+        })
     }
-    command.cwd = move cwd
-    command.timeout_ns = timeout_ns
-    command
-}
-
-priv fn formatter_path(
-    path: std.path.OsPath,
-    name: str
-) -> str fails { red.syntax.highlighter.Error } {
-    path.to_str() catch {
-        std.Malformed { .. } => fail red.syntax.highlighter.Error {
-            message: "failed to launch formatter $name",
-            details: "spawn_io requires UTF-8 paths"
-        },
+    red.system.children.Spec {
+        argv: move argv, cwd: .Some(move workspace), env: .Inherit(move overrides),
+        group: .Own, stdin: INPUT_QUEUE, end: .Drained, timeout_ns: .Some(timeout_ns)
     }
 }
 
-priv fn formatter_expand(value: str, file: str, workspace: str) -> str {
-    value.replace("{file}", file).replace("{workspace}", workspace)
+priv fn formatter_expand(value: str, file: str, workspace: str) -> std.bytes.Bytes {
+    let expanded = value.replace("{file}", file).replace("{workspace}", workspace)
+    std.bytes.Bytes.from_vec(std.bytes.of_str(expanded))
 }
 
-priv fn pump_formatter(
-    mut child: std.sys.IoChild,
-    input: [u8],
-    deadline: u64
-) -> FormatterOutput needs { Execution } fails { std.sys.IoError } {
-    let output = FormatterOutput {
-        status: .None,
-        stdout: std.bytes.Bytes.new(),
-        stderr: std.bytes.Bytes.new(),
-        write_error: .None,
-        stdout_overflowed: false
+// Rust checks the wait and both reads before the exit status, then the write.
+priv fn check_formatter(
+    name: str,
+    report: red.system.children.Completion,
+    stderr: [u8]
+) fails { red.syntax.highlighter.Error } {
+    if report.error is .Some(error) {
+        if error is .TimedOut { fail formatter_error("formatter $name timed out after 30 seconds") }
+        if report.cleanup == .NeverStarted || error is .Spawn(_) {
+            fail formatter_launch_error(name, error)
+        }
+        fail formatter_error(formatter_cause(error))
     }
-    let scratch = std.bytes.Bytes.new()
-    let written: u64 = 0
-    let stdout_open = true
-    let stderr_open = true
-    if input.is_empty() { child.close_stdin() }
-
-    let writing = !input.is_empty()
-    // A failed write or too much output doesn't end the wait. The child may
-    // still report why it stopped reading, and its exit status comes first.
-    while stdout_open || stderr_open || writing {
-        if std.sys.Clock.now() >= deadline {
-            fail std.sys.IoError { kind: .TimedOut, path: "" }
-        }
-        let before = written
-        if writing {
-            written += write_formatter_input(mut child, input[written..], mut output)
-            writing = written < input.len() && output.write_error.is_none()
-        }
-        if !writing { let _ = child.wait_within(PIPE_WAIT_NS)? }
-        let progress = read_formatter_pipes(
-            mut child, mut output, mut scratch, mut stdout_open, mut stderr_open
-        )?
-        if writing && written == before && !progress {
-            std.sys.Clock.sleep(std.time.Duration { ns: IDLE_NS })
-        }
+    let .Some(exit) = report.status else { fail formatter_error("unknown exit status") }
+    if report.cleanup != .Reaped { fail formatter_error("failed to wait for formatter $name") }
+    if report.stdout_error is .Some(error) { fail formatter_read_error(error) }
+    if report.stderr_error is .Some(error) { fail formatter_read_error(error) }
+    if exit != .Code(0) {
+        let diagnostic = std.text.from_utf8_lossy(stderr)
+        let detail = formatter_trim(diagnostic)
+        let message = "formatter $name exited with ${formatter_status(exit)}"
+        if !detail.is_empty() { message.push(": $detail") }
+        fail formatter_error(move message)
     }
-    output
-}
-
-priv fn write_formatter_input(
-    mut child: std.sys.IoChild,
-    bytes: [u8],
-    mut output: FormatterOutput
-) -> u64 needs { std.sys.Process } {
-    let written: u64 = 0
-    let end = std.num.min(bytes.len(), INPUT_TURN)
-    while written < end {
-        let result = try child.write_some(bytes[written..end])
-        match move result {
-            .Ok(count) => { written += count },
-            .Err(error) if error.kind is .WouldBlock => break,
-            .Err(error) => {
-                output.write_error = .Some(move error)
-                break
-            },
+    if report.input_error is .Some(error) {
+        fail red.syntax.highlighter.Error {
+            message: "failed to write document to formatter $name", details: formatter_cause(error)
         }
-    }
-    if written == bytes.len() || output.write_error.is_some() { child.close_stdin() }
-    written
-}
-
-priv fn read_formatter_pipes(
-    mut child: std.sys.IoChild,
-    mut output: FormatterOutput,
-    mut scratch: std.bytes.Bytes,
-    mut stdout_open: bool,
-    mut stderr_open: bool
-) -> bool fails { std.sys.IoError } {
-    let progress = false
-    if stdout_open {
-        scratch.clear()
-        if formatter_read(mut child, mut scratch, false)? is .Some(count) {
-            progress = true
-            stdout_open = count != 0
-            let remaining = MAX_FORMATTED_BYTES - output.stdout.len()
-            output.stdout.push_bytes(scratch.view_of()[..std.num.min(remaining, count)])
-            output.stdout_overflowed = output.stdout_overflowed || count > remaining
-        }
-    }
-    if stderr_open {
-        scratch.clear()
-        if formatter_read(mut child, mut scratch, true)? is .Some(count) {
-            progress = true
-            stderr_open = count != 0
-            let remaining = MAX_ERROR_BYTES - output.stderr.len()
-            output.stderr.push_bytes(scratch.view_of()[..std.num.min(remaining, count)])
-        }
-    }
-    progress
-}
-
-priv fn formatter_read(
-    mut child: std.sys.IoChild,
-    mut scratch: std.bytes.Bytes,
-    stderr: bool
-) -> Option<u64> fails { std.sys.IoError } {
-    try {
-        if stderr { .Some(child.read_stderr_within(mut scratch, 0)?) }
-        else { .Some(child.read_stdout_within(mut scratch, 0)?) }
-    } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => .None,
-        _ => ?,
     }
 }
 
@@ -378,14 +261,32 @@ priv fn formatter_error(move message: str) -> red.syntax.highlighter.Error {
     red.syntax.highlighter.Error { message: move message, details: "" }
 }
 
-priv fn formatter_io_error(
-    move message: str,
-    error: std.sys.IoError
+priv fn formatter_launch_error(
+    name: str,
+    error: red.system.children.Error
 ) -> red.syntax.highlighter.Error {
-    red.syntax.highlighter.Error { message: move message, details: error.kind.message() }
+    red.syntax.highlighter.Error {
+        message: "failed to launch formatter $name", details: formatter_cause(error)
+    }
 }
 
-priv fn formatter_run_error(name: str, error: std.sys.IoError) -> red.syntax.highlighter.Error {
-    if error.kind is .TimedOut { return formatter_error("formatter $name timed out after 30 seconds") }
-    formatter_error(error.kind.message())
+priv fn formatter_cause(error: red.system.children.Error) -> str {
+    match error {
+        .Spawn(code) | .Io(code) => {
+            let cause = std.os.Errno { code }
+            "${cause.message()} (os error $code)"
+        }
+        .Poll(kind) => kind.message()
+        .Invalid | .Full | .Gone | .TimedOut | .Cancelled | .Rejected => {
+            red.text.variant_name.variant_name(error)
+        }
+    }
+}
+
+priv fn formatter_read_error(error: red.system.children.ReadError) -> red.syntax.highlighter.Error {
+    match error {
+        .Io(code) => formatter_error(formatter_cause(.Io(code)))
+        .Header(message) => formatter_error(message.clone())
+        .UnexpectedEof | .CutOff => formatter_error(std.sys.IoKind.UnexpectedEof.message())
+    }
 }

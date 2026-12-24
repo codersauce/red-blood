@@ -1,0 +1,376 @@
+// Watching and stopping leaders from src/plugin/process.rs and src/editor/shell_command.rs.
+namespace red.system.children
+
+// Linux syscall number on arm64 and x86_64, and Darwin's sys/event.h.
+priv const PIDFD_OPEN: i64 = 434
+priv const EVFILT_PROC: i16 = -5
+priv const NOTE_EXIT: u32 = 2147483648
+
+/// Poll the exit watch that the launch armed, then probe immediately.
+/// Without a watch, or if polling it fails, probe with waitid every PROBE_NS.
+priv fn watch_leader(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child
+) needs { Host } {
+    if child.watch is .Some(handle) {
+        let registered = try std.sys.Poll.register(mut poller, handle.raw,
+            stream_token(child.id, EXIT), std.sys.Interest.of(.Readable))
+        if registered.is_err() { close_descriptor(service, child.watch.take()) }
+    }
+    probe_leader(mut poller, service, mut child)
+}
+
+/// Probe only this PID with zeroed waitid(P_PID, WEXITED | WNOHANG | WNOWAIT).
+/// Save status without reaping, seal stdin and settle outstanding tickets on exit.
+/// ECHILD loses ownership and forbids further signals.
+priv fn probe_leader(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child
+) needs { Host } {
+    if child.report.status.is_some() { return }
+    let .Some(leader) = child.leader else { return }
+    let info = std.sys.WaitSigInfo.zero()
+    let flags = std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT
+    let result = try std.sys.ProcSys.waitid(std.sys.P_PID, leader.pid.to_u32(), mut info, flags)
+    if result is .Err(error) {
+        if error.code == std.os.ECHILD {
+            lose_leader(mut child)
+        } else {
+            if error.code != std.os.EINTR {
+                request_stop(service, child.id, .Some(.Kill), .Some(.Io(error.code)))
+            }
+            child.probe_at = .Some(std.sys.Clock.now().saturating_add(PROBE_NS))
+            return
+        }
+    } else if std.sys.decode_waitid_siginfo(std.os.linux(), info) is .Some(status) {
+        child.report.status = .Some(status.exit)
+    } else {
+        child.probe_at = .None
+        if child.watch.is_none() {
+            child.probe_at = .Some(std.sys.Clock.now().saturating_add(PROBE_NS))
+        }
+        return
+    }
+    child.probe_at = .None
+    drop_pipe(mut poller, service, child.watch.take())
+    close_input_pipe(mut poller, service, mut child, .Io(std.os.EPIPE))
+    begin_drain(mut child)
+}
+
+/// On natural Leader exit sample FIONREAD once on each open pipe before reading
+/// either, regardless of mailbox credit. Drained leaves the leader pinned until
+/// both outputs close, even when descendants keep them open.
+priv fn begin_drain(mut child: Child) needs { Host } {
+    if child.end == .Leader || child.report.cleanup is .Lost {
+        sample_pipe(mut child.stdout)
+        sample_pipe(mut child.stderr)
+    }
+}
+
+/// Check explicit stops and limits before release or quit, probing before deciding
+/// whether the leader ended naturally. On quit spare only an already-ended keep job
+/// and snapshot its outputs, otherwise start the configured stop with capped grace.
+priv fn apply_requests(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child,
+    now: u64,
+    quit_deadline: Option<u64>
+) needs { Host } {
+    if child.phase is .Pending { return }
+    let id = child.id
+    let (stop, abandoned) = service.state.with { state =>
+        let i = slot_number(state, id)
+        requested_stop(mut state.slots[i], now)
+    }
+    let quitting = quit_deadline.is_some()
+    if stop.is_some() || abandoned || quitting {
+        probe_leader(mut poller, service, mut child)
+    }
+
+    let how = stop
+    if abandoned && stop.is_some() { how = .Some(.Kill) }
+    if how.is_none() && (abandoned || quitting) && child.phase is .Running {
+        if child.report.status.is_some() && (abandoned || child.keep) {
+            child.end = .Leader
+            begin_drain(mut child)
+            return
+        }
+        how = service.state.with { state =>
+            let i = slot_number(state, id)
+            let choice: Stop = if abandoned { .Kill } else { state.slots[i].default_stop }
+            commit_stop(mut state.slots[i], .Some(choice), .None)
+            state.slots[i].stop
+        }
+    }
+    let .Some(method) = how else { return }
+    if child.phase is .Running || (method is .Kill && child.phase is .Grace(_)) {
+        start_stop(mut poller, service, mut child, method, now)
+    }
+    if quit_deadline is .Some(end) {
+        match child.phase {
+            .Grace(at) => child.phase = .Grace(std.num.min(at, end.saturating_sub(CLEANUP_NS)))
+            .Killing(at) => child.phase = .Killing(std.num.min(at, end))
+            .Running | .Pending => ()
+        }
+    }
+}
+
+/// Kill immediately, interrupt then wait, or flush and close stdin within Finish grace.
+/// Pin an Own leader through the final group kill, which follows at once if it exits during grace.
+/// Cap drain and reap by CLEANUP_NS after escalation, shortening to the quit deadline.
+priv fn advance_stop(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child,
+    now: u64
+) needs { Host } {
+    if child.interrupt_pending && !child.launching && child.phase is .Grace(_) {
+        child.interrupt_pending = false
+        close_input_pipe(mut poller, service, mut child, .Cancelled)
+        signal_child(mut child, std.os.SIGINT) catch {
+            error => child.report.error = .Some(error)
+        }
+    }
+    // The leader's end also ends the grace, for what it left behind too.
+    let ended = child.report.status.is_some() && !child.interrupt_pending
+    if child.phase is .Grace(until) && (ended || now >= until) {
+        child.phase = .Killing(std.num.min(now, until).saturating_add(CLEANUP_NS))
+        // Tell the launch task, which may still be looking for the program.
+        if child.launching { request_stop(service, child.id, .Some(.Kill), .None) }
+        close_input_pipe(mut poller, service, mut child, .Cancelled)
+    }
+    if child.launching || !(child.phase is .Killing(_) | .Pending) { return }
+    if child.retry_at is .Some(at) && at > now { return }
+    if child.signal_allowed {
+        child.retry_at = .None
+        signal_child(mut child, std.sys.SIGKILL) catch {
+            Error.Io(code) => {
+                child.cleanup_error = .Some(code)
+                child.retry_at = .Some(now.saturating_add(PROBE_NS))
+            }
+            _ => { assert false }
+        }
+    }
+    if child.phase is .Pending {
+        close_input_pipe(mut poller, service, mut child, .Cancelled)
+        finish_output(mut poller, service, mut child, .Stdout, .Some(.CutOff))
+        finish_output(mut poller, service, mut child, .Stderr, .Some(.CutOff))
+    }
+}
+
+/// Signal the group for Own and only the leader for Shared, while the token is waitable.
+/// A final kill of an Own group also names the leader, which may have moved to another group.
+/// Skip exited leaders and treat ESRCH as gone. Never signal after a successful final kill or retirement.
+priv fn signal_child(mut child: Child, signal: i32) needs { Host } fails { Error } {
+    if !child.signal_allowed { return }
+    let .Some(token) = child.leader else { return }
+    let kill = signal == std.sys.SIGKILL
+    let running = child.report.status.is_none()
+    let group: Result<(), Error> = if child.group == .Own {
+        try send_signal(-token.pid, signal, !running)
+    } else { .Ok(()) }
+    let leader: Result<(), Error> = if running && (kill || child.group == .Shared) {
+        try send_signal(token.pid, signal, false)
+    } else { .Ok(()) }
+    group?
+    leader?
+    if kill { child.signal_allowed = false }
+}
+
+// Darwin returns EPERM for a group with nothing but its zombie leader. `ended` says that it has ended.
+priv fn send_signal(target: i32, signal: i32, ended: bool) needs { Host } fails { Error } {
+    let _: i32 = std.sys.ProcSys.send_signal(target, signal) catch { error => {
+        if error.code == std.os.ESRCH || (ended && std.os.macos() && error.code == std.os.EPERM) { return }
+        fail .Io(error.code)
+    } }
+}
+
+/// Serialize retirement against stop under the mailbox lock before disabling signals.
+/// Natural completion sends no signal. Use waitpid(pid, WNOHANG) outside the lock
+/// and retain the token on EINTR or a delayed reap.
+priv fn reap_leader(service: Service, mut child: Child) needs { Host } {
+    if child.leader.is_none() || child.report.status.is_none() { return }
+    if child.stdout.pipe.is_some() || child.stderr.pipe.is_some() { return }
+    if child.phase is .Grace(_) && child.group == .Own { return }
+    if child.phase is .Killing(_) | .Pending && child.signal_allowed { return }
+    if child.retry_at is .Some(at) && std.sys.Clock.now() < at { return }
+    let id = child.id
+    let natural = child.phase is .Running
+    let keep = child.keep
+    let retired = service.state.with { state =>
+        let i = slot_number(state, id)
+        let quitting = state.quitting
+        retire(mut state.slots[i], natural, quitting && !keep)
+    }
+    if !retired { return }
+    child.signal_allowed = false
+    let .Some(token) = child.leader else { return }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let result = try std.sys.ProcSys.wait(token.pid, mut status, std.sys.WNOHANG)
+    if result is .Ok(pid) && pid == token.pid {
+        consume_leader(child.leader.take())
+        child.report.cleanup = .Reaped
+        child.retry_at = .None
+        return
+    }
+    if result is .Err(error) {
+        if error.code == std.os.ECHILD {
+            lose_leader(mut child)
+            return
+        }
+        child.cleanup_error = .Some(error.code)
+    }
+    let now = std.sys.Clock.now()
+    if child.phase is .Running | .Grace(_) { child.phase = .Killing(now.saturating_add(CLEANUP_NS)) }
+    child.retry_at = .Some(now.saturating_add(PROBE_NS))
+}
+
+/// Publish Finished once after both outputs, keeping the first cause and status.
+/// At cutoff report Pending for a late launch, failed kill or delayed reap and
+/// retry outstanding cleanup every PROBE_NS while serving.
+priv fn finish_child(service: Service, mut child: Child, expired: bool) {
+    let complete = !child.launching && child.leader.is_none() &&
+        child.stdout.pipe.is_none() && child.stderr.pipe.is_none()
+    if !complete && (!expired || child.phase is .Pending) { return }
+    child.done = complete
+    if !complete {
+        child.phase = .Pending
+        child.report.cleanup = .Pending(child.cleanup_error)
+    }
+
+    // Update counts with the final event so a fast consumer can admit a
+    // replacement as soon as it takes Finished. Pending keeps its slot.
+    let id = child.id
+    let report = Option.Some(child.report.clone())
+    service.state.with { state =>
+        let i = slot_number(state, id)
+        if complete {
+            state.slots[i].collected = true
+            state.counts.programs -= 1
+        }
+        if report.take() is .Some(value) {
+            let value = move value
+            if state.slots[i].cause.is_some() { value.error = state.slots[i].cause }
+            publish(mut state.slots[i], .Finished(move value))
+        }
+    }
+}
+
+priv fn cutoff(child: Child, now: u64) -> bool {
+    child.phase is .Killing(until) && now >= until
+}
+
+/// Watch with a kqueue of its own or a pidfd. Both close on exec. Darwin holds
+/// WatchedSpawn until that is set, so only launch tasks may call this.
+priv fn exit_watch(service: Service, pid: i32) -> Descriptor needs { Host } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let raw = Native.pidfd(PIDFD_OPEN, pid.to_i64(), 0).to_i32()
+        if raw < 0 { fail std.os.Errno { code: std.os.ENOSYS } }
+        service.state.with { state => state.counts.descriptors += 1 }
+        return Descriptor { raw }
+    }
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let raw = std.os.KqueueSys.kqueue()?
+    let watch = Descriptor { raw }
+    service.state.with { state => state.counts.descriptors += 1 }
+    errdefer close_descriptor(service, .Some(move watch))
+    std.sys.close_on_exec(raw)?
+    let change = std.os.Kevent64 {
+        ident: pid.to_u64(), filter: EVFILT_PROC, flags: std.os.EV_ADD | std.os.EV_ONESHOT,
+        fflags: NOTE_EXIT, udata: 0
+    }
+    let none = std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }
+    std.os.KqueueSys.kevent64_one(raw, change, 1, mut none, 0, 0, .None)?
+    move watch
+}
+
+priv fn consume_leader(move leader: Option<Leader>) {
+    if move leader is .Some(token) { let Leader { .. } = move token }
+}
+
+priv fn lose_leader(mut child: Child) {
+    consume_leader(child.leader.take())
+    child.signal_allowed = false
+    child.report.cleanup = .Lost
+    child.report.error = .Some(.Io(std.os.ECHILD))
+}
+
+priv fn sample_pipe(mut reader: Reader) needs { std.os.Libc } {
+    if reader.remaining.is_some() { return }
+    let .Some(pipe) = reader.pipe else { return }
+    let value = std.os.SockValue { bytes: [0; 128] }
+    std.os.Libc.ioctl(pipe.raw, std.os.FIONREAD, mut value) catch { error => {
+        reader.buffered.ending = .Some(.Io(error.code))
+        reader.remaining = .Some(0)
+        return
+    } }
+    reader.remaining = .Some(value.load_u32_le(0).to_u64())
+}
+
+/// Finish programs that were stopped, released or out of time before their launch began.
+/// The one in dispatch belongs to its launch task.
+priv fn settle_queued(service: Service, now: u64) {
+    let settled: Vec<(Id, Spec)> = []
+    service.state.with { state =>
+        for i in 0..state.slots.len() {
+            if state.slots[i].launch.is_none() || state.dispatch == .Some(state.slots[i].id) { continue }
+            if !unwanted(mut state, i, now) { continue }
+            let .Some(spec) = state.slots[i].launch.take() else { continue }
+            settled.push((state.slots[i].id, move spec))
+            finish_unstarted(mut state.slots[i], state.slots[i].cause ?? .Cancelled)
+            state.counts.programs -= 1
+        }
+    }
+    for (id, _) in settled { forget_slot(service, id) }
+}
+
+/// Whether to give up on a launch, also between two places where the program could be.
+priv fn still_wanted(service: Service, id: Id) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    service.state.with { state =>
+        if slot_index(state, id) is .Some(i) { !unwanted(mut state, i, now) } else { true }
+    }
+}
+
+priv fn unwanted(mut state: State, index: u64, now: u64) -> bool {
+    let (stop, abandoned) = requested_stop(mut state.slots[index], now)
+    abandoned || state.quitting || stop is .Some(.Kill) | .Some(.Interrupt(_))
+}
+
+priv fn requested_stop(mut slot: Mailbox, now: u64) -> (Option<Stop>, bool) {
+    if due(slot.deadline, now) {
+        commit_stop(mut slot, .Some(.Kill), .Some(.TimedOut))
+        slot.deadline = .None
+    }
+    (slot.stop, slot.abandoned)
+}
+
+priv fn start_stop(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child,
+    method: Stop,
+    now: u64
+) needs { Host } {
+    if method is .Kill || (method is .Interrupt(_) && child.launching) {
+        close_input_pipe(mut poller, service, mut child, .Cancelled)
+    }
+    match method {
+        .Kill => child.phase = .Killing(now.saturating_add(CLEANUP_NS))
+        .Finish(duration) => child.phase = .Grace(now.saturating_add(duration))
+        .Interrupt(duration) => {
+            child.phase = .Grace(now.saturating_add(duration))
+            child.interrupt_pending = true
+        }
+    }
+}
+
+priv fn retire(mut slot: Mailbox, natural: bool, stop_on_quit: bool) -> bool {
+    if natural && (slot.stop.is_some() || (stop_on_quit && !slot.abandoned)) { return false }
+    slot.retired = true
+    true
+}
