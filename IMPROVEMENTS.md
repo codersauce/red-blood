@@ -217,12 +217,27 @@ You approved the first two after the pilot, and the third after phase 2. They ca
 - **In the port:** Only a line feed ends a line, and a `\r` right before it belongs to the ending, as in Neovim. Any other `\r` is text and counts as punctuation. `rope`, `vimlet` and red follow the same rule, and so does [vimlet's pull request 7](https://github.com/codersauce/vimlet/pull/7). Done, except for the parts of red that aren't ported yet.
 - **Keep:** Everything about `\n` and `\r\n`. A lone `\r` in pasted text still becomes a line break, because terminals send one for each. You approved the recordings that changed.
 
+## From the comparison after step 3b
+
+You approved these two from `IDEAS.md`. Their line numbers start at red's root folder.
+
+### 33. Scroll margins take at most half the window
+
+- **Today:** With a `scrolloff` of half the window's height or more, the view jumps up and down with every key (`src/editor.rs:7874`). `sidescrolloff` does the same sideways (`src/editor.rs:5860`), and so does a `sidescroll` wider than the space between the margins.
+- **In the port:** Both margins are at most `(size - 1) / 2`, as in Vim, and a sideways step ends before the other margin. `tools/recorder/red-margins.patch` makes the same change in the recorder's copy of red, so that random keys can still be compared. Done.
+- **Keep:** Everything with smaller margins. No recording changed.
+
+### 34. A search stops at the first match
+
+- **Today:** Each letter of a search finds all matches in the file (`search_match_from_origin` in `src/editor.rs`), although the preview needs only the next one and the highlights only those on the screen.
+- **In the port:** The search goes line by line from the cursor and stops at the first match. The highlights only read the visible lines. All matches are still collected if the status line shows their number, or if the pattern can match a line feed. Done: the slowest keys take 0.6 ms instead of 6 ms in a file of 2 MB.
+- **Keep:** Every answer, in both directions, with and without wrapping. 120 random texts with 18 patterns give the same as the list of all matches.
+
 ## Small ones
 
 These get fixed along the way, and aren't counted in the estimates.
 
 - Each paint walks over all selected lines, even those off screen (`editor/rendering.rs:3924`).
-- Highlighting search results reads the whole file (`buffer.rs:544`).
 - After each edit, drawing pairs up all brackets of the file again (`matchit.rs:89`, `editor/rendering.rs:3431`).
 - Every key copies the table of key bindings (`editor.rs:17102, 17314`).
 - Installed language tools get hashed at every start (`language_tools/store.rs:97`).

@@ -22,27 +22,12 @@ Bugs go in `BUGS.md`. Line numbers are those of the commits pinned in `PLAN.md`.
 - **Could break:** nothing in what's found, since 125 recorded searches gave the same with and without it. Searches get slower in big folders: the port is about level with Rust in red's source, but takes two to three times as long for a rare word in 7,800 files with 60 MB (question 3 in `QUESTIONS.md` has the numbers, with files already in memory). A disk that's slow or not cached would show more.
 - **Effort:** none in the port, small in red.
 
-## Limit the scroll margins to half the window
-
-- **Where:** red (`src/editor.rs:5860` and `:7874`) and the port
-- **Today:** with a `scrolloff` of half the window's height or more, the view jumps up and down with every key. `sidescrolloff` does the same sideways. Small splits are enough for that.
-- **Simpler:** `min(margin, (size - 1) / 2)` in both places, as Vim does and as red already does in two others.
-- **Could break:** nothing that works today. In such small windows, the cursor's line stays in the middle.
-- **Effort:** two lines in each.
-
-## Preview a search without collecting every match
-
-- **Where:** red (`search_match_from_origin` in `src/editor.rs`) and the port
-- **Today:** each letter of a search finds all matches in the file, although the preview shows only the next one, and the highlights only those on the screen.
-- **Simpler:** search forward from the cursor and stop at the first match. Collect the rest once the search ends.
-- **Saves:** most of the time of the slowest keys, 4 ms in Rust red and 8 ms in the port for a file of 2 MB, and more in bigger files.
-- **Could break:** an error in a pattern has to show up as before. Searches without a match still read the whole file.
-- **Effort:** small.
-
 ## Compare random keys in red's own tests
 
+You want this one, later, as a change of its own in red.
+
 - **Where:** red
-- **Today:** red's tests press keys that someone thought of. None of them shows the jumping view above, or the empty row after `0` in `BUGS.md`.
+- **Today:** red's tests press keys that someone thought of. None of them shows the jumping view with a large `scrolloff`, or the empty row after `0`, which are both in `BUGS.md`.
 - **Simpler:** a test that presses random keys, and checks rules that always hold: the cursor is visible, a key that does nothing changes nothing, and a full paint gives the same screen as the partial ones.
 - **Could break:** nothing, since it only adds a test.
 - **Effort:** small. `tools/compare-keys` has the generator.
