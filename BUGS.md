@@ -301,6 +301,10 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/editor.rs:20293,22270` | If you switch to another window or file after `gd`, the answer still moves the cursor there. A `Ctrl-O` that waited for it then uses that window's list of jumps. Recorded for files in `a_definition_that_comes_late`. The port does the same. |
+| `src/editor.rs:20546` | If the file of a definition can't be opened, `gd` still moves the cursor to that line, but in the file you're in, and the error disappears. Found by Ada. The port does the same. |
+| `src/editor/signature_help.rs:252` | The answer about a call's parameters ends a counted insert, so `3i` adds the text only once if it comes before Escape. Suggestions had the same problem, which the port fixed. Found by Ada. The port does the same here. |
+| `src/editor.rs:25914`, `src/editor/signature_help.rs:98` | Turning the mouse wheel over another window can take the parameters of a call along into it. Found by Ada. The port does the same. |
 | `src/editor.rs:22062` | After `p` or `P` with `formatting.on_paste`, red asks the server to format the pasted lines before it tells the server about them. A server that checks the range against its text can refuse or format other lines. The port sends the same messages in the same order. |
 | `src/editor/buffer_do.rs:67` | `:wa` counts a buffer as written once it no longer looks changed. If you only added spaces at line ends, and another program has changed the file, red removes the spaces, refuses to write, and still says "wrote 1 buffer". `:wqa` then quits. Nothing of yours is lost. The port reports the conflict and stays open. |
 | `src/editor.rs` line 30634, `classify_git_status` | A file that was added to Git and then deleted from the folder counts as a conflict in the file tree. Git reports it as `AD`, which isn't one of its codes for conflicts. The port does the same. |
