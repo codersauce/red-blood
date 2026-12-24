@@ -72,6 +72,8 @@ priv struct Documents {
     priv routes: std.BTreeMap<str, Vec<DocumentInfo>>
     priv open: std.BTreeMap<str, DocumentSync>
     priv discovering: std.BTreeMap<str, u64>
+    /// Files that keep their servers until the worker has looked again.
+    priv rechecking: std.BTreeMap<str, u64>
     priv failed: std.BTreeMap<str, str>
 }
 
@@ -99,7 +101,7 @@ pub struct LspManager<C> {
 pub fn LspManager.new<C>(move config: ManagerConfig, move setup: Initialization) -> LspManager<C> {
     let documents = Documents {
         routes: std.BTreeMap.new(), open: std.BTreeMap.new(),
-        discovering: std.BTreeMap.new(), failed: std.BTreeMap.new()
+        discovering: std.BTreeMap.new(), rechecking: std.BTreeMap.new(), failed: std.BTreeMap.new()
     }
     let requests = Requests<C> {
         sequence: red.system.json_rpc.Sequence.new(), table: red.system.json_rpc.Waiting.new(),
@@ -149,6 +151,23 @@ pub fn LspManager.discover<C>(mut manager: LspManager<C>, file: str) -> Option<D
     .Some(Discovery { ticket, file: file.clone(), config: manager.config.clone() })
 }
 
+/// Looks again for the servers of a file that has some. They stay in use until the answer comes.
+pub fn LspManager.recheck<C>(mut manager: LspManager<C>, file: str) -> Option<Discovery> {
+    let key = document_route_key(manager.documents, file)
+    if manager.closing || !manager.documents.routes.contains(key) { return .None }
+    manager.generation += 1
+    let ticket = manager.generation
+    manager.documents.rechecking.insert(move key, ticket)
+    .Some(Discovery { ticket, file: file.clone(), config: manager.config.clone() })
+}
+
+/// False once a reload, a newer lookup or closing the file has made the answer useless.
+pub fn LspManager.awaits<C>(manager: LspManager<C>, lookup: Discovery) -> bool {
+    let key = document_route_key(manager.documents, lookup.file)
+    manager.documents.discovering.get_cloned(key) == .Some(lookup.ticket)
+        || manager.documents.rechecking.get_cloned(key) == .Some(lookup.ticket)
+}
+
 /// A worker is still looking for the servers of this file.
 pub fn LspManager.is_discovering<C>(manager: LspManager<C>, file: str) -> bool {
     manager.documents.discovering.contains(document_route_key(manager.documents, file))
@@ -163,9 +182,12 @@ pub fn LspManager.attach<C>(
     move result: Result<Vec<ServerLaunch>, LspError>
 ) -> bool needs { std.sys.Clock } {
     let key = document_route_key(manager.documents, file)
-    if manager.closing || manager.documents.discovering.get_cloned(key) != .Some(ticket) {
-        return false
-    }
+    if manager.closing { return false }
+    if manager.documents.rechecking.get_cloned(key) == .Some(ticket) {
+        let _ = manager.documents.rechecking.remove(key)
+        // Better the servers from before than none.
+        if !(result is .Ok(found) && !found.is_empty()) { return false }
+    } else if manager.documents.discovering.get_cloned(key) != .Some(ticket) { return false }
     let _ = manager.documents.discovering.remove(key)
     let launches = match move result {
         .Ok(items) => move items,
@@ -206,6 +228,7 @@ pub fn LspManager.reconfigure<C>(
     let now = std.sys.Clock.now()
     let affected = manager.documents.discovering.keys_cloned()
     manager.documents.discovering.clear()
+    manager.documents.rechecking.clear()
     end_all_undiscovered(mut manager)
     let disabled = manager.config.enabled != config.enabled
     let replaced = manager.failed_clients.clone()
@@ -240,6 +263,7 @@ pub fn LspManager.restart<C>(
 ) -> Vec<str> needs { std.sys.Clock } {
     let affected = manager.documents.discovering.keys_cloned()
     manager.documents.discovering.clear()
+    manager.documents.rechecking.clear()
     end_all_undiscovered(mut manager)
     let files = manager.documents.routes.keys_cloned()
     for file in files {
@@ -259,6 +283,7 @@ pub fn LspManager.shutdown<C>(mut manager: LspManager<C>) needs { std.sys.Clock 
     if manager.closing { return }
     manager.closing = true
     manager.documents.discovering.clear()
+    manager.documents.rechecking.clear()
     end_all_undiscovered(mut manager)
     let now = std.sys.Clock.now()
     let keys = manager.poll_order.clone()
@@ -391,10 +416,13 @@ priv fn invalidate_route<C>(
     invalidate_file(mut manager, file)
 }
 
+/// A reload has ended the request before any server got it.
+pub const ROUTING_CHANGED: str = "language-server routing changed before the request was dispatched"
+
 priv fn invalidate_file<C>(mut manager: LspManager<C>, file: str) {
     let _ = manager.documents.routes.remove(file)
     let _ = manager.documents.failed.remove(file)
-    retire_deferred(mut manager, file, "language-server routing changed before the request was dispatched")
+    retire_deferred(mut manager, file, ROUTING_CHANGED)
 }
 
 priv fn discard_startup_failures<C>(mut events: Vec<ServerEvent<C>>) {

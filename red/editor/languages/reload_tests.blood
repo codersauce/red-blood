@@ -178,37 +178,154 @@ test "a reload drops the hints about formatters and servers, and its own last er
     }
 }
 
+/// The editor with one server that's ready, and with a config file for the reload.
+priv fn served_stage(
+    dir: str,
+    script: Mutex<StandIns>,
+    capabilities: str,
+    extra: str = ""
+) -> LateStage needs { ReplayServices, std.sys.Env.TestControl } fails { Error, std.sys.IoError, red.text.buffer.Error } {
+    let stage = late_stage(dir, extra)?
+    let config = std.path.OsPath.from_str("$dir/config.toml")
+    stage.editor.set_language_reload_source(config, [])
+    run(mut stage, .Language(.RefreshDiagnostics))?
+    for lookup in stage.editor.take_server_lookups() { find_servers(mut stage, lookup) }
+    exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+    let _ = sent_to_servers(script)
+    for server in 0..script.with({ state => state.servers.len() }) { make_ready(script, server, capabilities) }
+    for _ in 0..2 { deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)? }
+    stage
+}
+
+priv fn make_ready(script: Mutex<StandIns>, server: u64, capabilities: str) needs { ServerClock } {
+    let assert .Ok(message) = try std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{$capabilities}}}")
+    let _ = replay_server_input(script, .Server(ServerLine { server, message: move message, to: .Some(1) }))
+}
+
+priv fn reload_with(mut stage: LateStage, dir: str, config: str) needs { ReplayServices } fails { Error, std.sys.IoError } {
+    std.sys.write_text("$dir/config.toml", config)?
+    let _ = reload_languages(mut stage.editor, stage.services)?
+}
+
+/// What the server has heard since the last look, as "method text".
+priv fn heard_since(script: Mutex<StandIns>, server: u64) -> Vec<str> {
+    script.with { state =>
+        ["${sent_method(message)} ${sent_text(message)}" for message in std.mem.take(mut state.servers[server].sent)]
+    }
+}
+
+priv fn server_config(name: str, command: str) -> str {
+    "[lsp.servers.$name]\ncommand = '$command'\ndocuments = [{ language_id = 'zz', file_extensions = ['zz'] }]\n"
+}
+
 test "a save that waits for a formatter is written when a reload takes the server away" {
     // Improvement 16. In Rust red the file never gets written, and `:q` hangs.
+    provide { LateHost } {
+        provide { LateRoom } {
+            for types_on in [false, true] {
+                let dir = save_test_directory()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let script = Mutex.new(StandIns {})
+                defer { let _ = Mutex.into_inner(move script) }
+                let stage = served_stage(dir.path(), script, "\"documentFormattingProvider\":true")?
+                stage.editor.settings.config.formatting.on_save = true
+                run(mut stage, .Edits(.InsertString("a ")))?
+                run(mut stage, .Files(.Save))?
+                if types_on { run(mut stage, .Edits(.InsertString("b ")))? }
+                deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+                let path = "${dir.path()}/a.zz"
+                assert std.sys.Fs.read_text(path)? == "one\n"
+
+                reload_with(mut stage, dir.path(), "[lsp]\nenabled = false\n")?
+                for _ in 0..3 { deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)? }
+                assert std.sys.Fs.read_text(path)? == if types_on { "a b one\n" } else { "a one\n" }
+                assert !stage.editor.documents.buffers[0].is_dirty()
+            }
+        }
+    }
+}
+
+test "an answer from before a reload doesn't get in the way of the new one" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            for fails_first in [false, true] {
+                let script = Mutex.new(StandIns {})
+                defer { let _ = Mutex.into_inner(move script) }
+                let stage = late_stage(dir.path())?
+                stage.editor.set_language_reload_source(std.path.OsPath.from_str("${dir.path()}/config.toml"), [])
+                run(mut stage, .Language(.RefreshDiagnostics))?
+                let old = stage.editor.take_server_lookups()
+                reload_with(mut stage, dir.path(), server_config("one", "other"))?
+                let new = stage.editor.take_server_lookups()
+                assert old.len() == 1 && new.len() == 1
+                let late: Result<Vec<red.lsp.ServerLaunch>, red.lsp.LspError> =
+                    if fails_first { .Err(.ProtocolError("too late")) } else { .Ok([]) }
+                stage.editor.attach_language_servers(old[0], move late, stage.services)
+                assert stage.editor.servers.opened.len() == 1
+                assert stage.editor.notifications.notifications.records().len() == 0
+                find_servers(mut stage, new[0])
+                expect_heard(heard(mut stage, script)?, ["textDocument/didOpen one\n"])
+            }
+        }
+    }
+}
+
+test "a server that stays hears of what was typed and saved while red looked for the others" {
     provide { LateHost } {
         provide { LateRoom } {
             let dir = save_test_directory()?
             defer std.r#test.TempDir.close_quiet(move dir)
             let script = Mutex.new(StandIns {})
             defer { let _ = Mutex.into_inner(move script) }
-            let stage = late_stage(dir.path())?
-            run(mut stage, .Language(.RefreshDiagnostics))?
-            for lookup in stage.editor.take_server_lookups() { find_servers(mut stage, lookup) }
-            exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
-            let ready = r#"{"jsonrpc":"2.0","result":{"capabilities":{"documentFormattingProvider":true}}}"#
-            let assert .Ok(message) = try std.json.Value.parse(ready)
-            let _ = replay_server_input(script, .Server(ServerLine { server: 0, message: move message, to: .Some(1) }))
-            deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+            let stage = served_stage(
+                dir.path(), script, "\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true}", server_config("two", "two")
+            )?
+            let first = script.with { state => state.servers.len() }
+            assert first == 2
+            for server in 0..first { let _ = heard_since(script, server) }
 
-            stage.editor.settings.config.formatting.on_save = true
+            reload_with(mut stage, dir.path(), "[formatting]\non_save = false\n${server_config("one", "one")}${server_config("two", "other")}")?
             run(mut stage, .Edits(.InsertString("a ")))?
             run(mut stage, .Files(.Save))?
             deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
-            let path = "${dir.path()}/a.zz"
-            assert std.sys.Fs.read_text(path)? == "one\n"
+            let _ = replay_server_input(script, .Wait(300))
+            deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+            expect_heard(heard_since(script, 0), ["textDocument/didChange a one\n", "textDocument/didSave "])
+        }
+    }
+}
 
-            let config = "${dir.path()}/config.toml"
-            std.sys.write_text(config, "[languages.zz]\nextensions = ['zz']\n[lsp]\nenabled = false\n")?
-            stage.editor.set_language_reload_source(std.path.OsPath.from_str(config), [])
-            assert reload_languages(mut stage.editor, stage.services)? == 1
-            for _ in 0..3 { deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)? }
-            assert std.sys.Fs.read_text(path)? == "a one\n"
-            assert !stage.editor.documents.buffers[0].is_dirty()
+test "a reload looks again which project a file belongs to" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let folder = dir.path().clone()
+            let rust = "[lsp.servers.rusty]\ncommand = 'rusty'\ndocuments = [{ language_id = 'rust', file_extensions = ['rs'] }]\n"
+            std.sys.Fs.make_dir_all("$folder/part")?
+            std.sys.write_text("$folder/part/Cargo.toml", "[package]\nname = 'part'\n[workspace]\n")?
+            std.sys.write_text("$folder/part/a.rs", "fn a() {}\n")?
+            let stage = served_stage(folder, script, "", rust)?
+            run(mut stage, .Files(.OpenFile("$folder/part/a.rs")))?
+            run(mut stage, .Language(.RefreshDiagnostics))?
+            exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+            let before = stage.editor.servers.manager.attachment_sources_for_file("$folder/part/a.rs")
+            // The part now belongs to a bigger project.
+            std.sys.write_text("$folder/Cargo.toml", "[workspace]\nmembers = ['part']\n")?
+            std.sys.write_text("$folder/part/Cargo.toml", "[package]\nname = 'part'\n")?
+            reload_with(mut stage, folder, "${server_config("one", "one")}$rust")?
+            assert stage.editor.servers.cargo_changed
+            exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+            let after = stage.editor.servers.manager.attachment_sources_for_file("$folder/part/a.rs")
+            // Red's own config has another server for Rust.
+            before.retain { key => key.contains("rusty") }
+            after.retain { key => key.contains("rusty") }
+            std.r#test.assert_msg(before.len() == 1 && before[0].ends_with("/part"), std.json.encode(before))
+            std.r#test.assert_msg(after.len() == 1 && !after[0].ends_with("/part"), std.json.encode(after))
         }
     }
 }
