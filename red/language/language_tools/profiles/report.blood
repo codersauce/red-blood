@@ -1,0 +1,239 @@
+// Built-in Rust and pack profile reports. From src/language_tools/profiles/report.rs.
+namespace red.language
+
+priv fn builtin_snapshot(dir: std.path.OsPath) -> str needs { std.sys.Fs } {
+    tool_hash(json_list([.Str(RUST), json_text((try digest(dir.join_str("config.toml"))).ok())]))
+}
+
+priv fn builtin(
+    dir: std.path.OsPath,
+    config: red.config.Config,
+    store: Store,
+    file: Option<view std.path.OsPath>,
+    project_scope: bool
+) -> Option<Tool> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(server) = config.lsp.servers.get_view("rust") else { return .None }
+    let project: Option<std.path.OsPath> = .None
+    if file is .Some(path) {
+        let root = red.lsp.rust_tool_project(path, server_config(server))
+        if project_scope || store.groups.contains(scoped(BUILTIN, .Some(root))) {
+            project = .Some(move root)
+        }
+    }
+    let key = scoped(BUILTIN, borrowed(project))
+    let explicit = config.package_tools.explicit.contains("rust")
+        || (config.languages.get_view("rust") is .Some(lang) && lang.lsp.is_some())
+    let context = Context {
+        dir: dir.clone(), key, snapshot: builtin_snapshot(dir), builtin: true, ..Context.default()
+    }
+    let tool = Tool {
+        package: BUILTIN, language: "rust", role: "lsp", origin: "built-in",
+        command: server.command.clone(), project,
+        source: if explicit { "user" } else { "package" },
+        status: if !config.lsp.enabled { "disabled" } else if explicit { "overridden" } else { "found" },
+        path: red.system.utils.find_executable_with_path(server.command, server.env.get_view("PATH")),
+        context: Box.new(move context), ..Tool.default()
+    }
+    attach_profiles(mut tool, rust_metadata(), config, store, BUILTIN, file, .None)
+    .Some(move tool)
+}
+
+priv fn attach_profiles(
+    mut tool: Tool,
+    meta: [toml.Entry],
+    config: red.config.Config,
+    store: Store,
+    base: str,
+    file: Option<view std.path.OsPath>,
+    default_launch: Option<view red.config.LanguageLspConfig>
+) needs { std.sys.Fs, std.sys.Env } {
+    if !(member(meta, "schema_version") is .Some(.Int(2))) { return }
+    let catalog = load_catalog(meta, tool.language, default_launch) catch {
+        error => {
+            tool.instructions = .Some(clean("Ignoring invalid profiles: ${error.message}"))
+            return
+        }
+    }
+    let context = tool.context.take()
+    let saved = store.groups.get_view(context.key)
+    let effective = if saved.is_some() { saved } else { store.groups.get_view(base) }
+    if saved is .Some(record) { context.group = .Some(record.to_owned()) }
+    let disabled = tool.status == "disabled"
+    let explicit = tool.source == "user"
+    let name = if default_launch is .Some(lsp) && lsp.server is .Some(server) { server.clone() }
+        else { tool.language.clone() }
+    let server = config.lsp.servers.get_view(name)
+    let active = if explicit { explicit_profile(catalog, server) }
+        else if effective is .Some(record) { record.active.name.clone() }
+        else { catalog.definition.default_profile.clone() }
+    let directory = if file is .Some(path) && parent_path(path) is .Some(parent) { move parent }
+        else { std.path.OsPath.from_str(std.sys.Fs.resolve(".") ?? "") }
+    let env = if server is .Some(settings) { settings.env.clone() } else { std.BTreeMap.new<str, str>() }
+
+    catalog.definition.profiles.for_each { profile_name, spec =>
+        let current = active == profile_name
+        let profile = inspect_profile(catalog, profile_name, spec, effective, directory, env,
+            !disabled && (!explicit || current), explicit, current, tool.command)
+        if current { apply_primary(mut tool, mut context, profile, explicit, disabled) }
+        tool.profiles.push(move profile)
+    }
+    tool.context.set(move context)
+    if effective is .Some(record) {
+        if !explicit && !tool.profiles.any({ p => p.name == record.active.name && p.binding == record.active.binding }) {
+            active = "off"
+            tool.status = "altered"
+            tool.path = .None
+            tool.command = "off"
+            tool.instructions = .Some("Saved profile changed. Review and select it again.")
+        }
+        append_notices(mut tool, record.notices)
+    }
+    tool.can_locate = !explicit && !disabled && active != "off"
+    tool.candidates = if tool.can_locate && tool.path.is_none() { candidates(tool.command) } else { [] }
+    tool.can_forget = saved.is_some()
+    tool.can_rollback = !explicit && saved is .Some(record) && record.previous.is_some()
+    tool.active_profile = .Some(move active)
+}
+
+priv fn explicit_profile(
+    catalog: Catalog,
+    server: Option<view red.config.LanguageServerConfig>
+) -> str {
+    let .Some(settings) = server else { return "custom" }
+    let path = std.path.OsPath.from_str(settings.command)
+    let .Some(file) = path.file_name() else { return "custom" }
+    let command = std.text.from_utf8_lossy(file)
+    while command.ends_with(".exe") { command = command.strip_suffix(".exe") ?? "" }
+    let matches: Vec<str> = []
+    catalog.definition.profiles.for_each { name, spec =>
+        if catalog.launches.get_view(spec.primary) is .Some(launch)
+            && launch.command == command && launch.args == settings.args { matches.push(name.clone()) }
+    }
+    if matches.len() == 1 { matches[0].clone() } else { "custom" }
+}
+
+priv fn inspect_profile(
+    catalog: Catalog,
+    name: str,
+    spec: Spec,
+    saved: Option<view Saved>,
+    directory: std.path.OsPath,
+    env: std.BTreeMap<str, str>,
+    selectable: bool,
+    explicit: bool,
+    active: bool,
+    command: str
+) -> Profile needs { std.sys.Fs, std.sys.Env } {
+    let key = binding(catalog, spec)
+    let current: Option<view Group> = if saved is .Some(record) && record.active.name == name
+        && (!explicit || active) && record.active.binding == key { .Some(record.active) } else { .None }
+    let enabled = if current is .Some(group) { group.optional.clone() } else { [] }
+    let required = resolved(catalog, spec, .Some([]))
+    let optional = spec.companions.clone()
+    let requirements: Vec<Requirement> = []
+    for id in resolved(catalog, spec, .None) {
+        let .Some(launch) = catalog.launches.get_view(id) else {
+            assert false
+            continue
+        }
+        for dep in launch.optional { optional.push(dep.clone()) }
+        let role = if id == spec.primary || spec.companions.contains(id) { "lsp" }
+            else if spec.formatter is .Some(format) && format == id { "formatter" } else { "dependency" }
+        let protected = explicit && active && id == spec.primary
+        requirements.push(inspect_requirement(id, role, required.contains(id), launch,
+            catalog.recipes.get_view(id), current, directory, env, protected, command))
+    }
+    optional.sort()
+    optional.dedup()
+    optional.retain { id => !required.contains(id) }
+    Profile {
+        name: name.clone(), primary: spec.primary.clone(), optional, enabled, requirements,
+        binding: move key, spec: spec.clone(), selectable
+    }
+}
+
+priv fn inspect_requirement(
+    id: str,
+    role: str,
+    required: bool,
+    launch: Launch,
+    recipe: Option<view Recipe>,
+    group: Option<view Group>,
+    directory: std.path.OsPath,
+    env: std.BTreeMap<str, str>,
+    protected: bool,
+    command: str
+) -> Requirement needs { std.sys.Fs, std.sys.Env } {
+    let component = if launch.component is .Some(name) { red.lsp.rustup.Component.resolve(name, directory, env) }
+        else { Option<red.lsp.rustup.Component>.None }
+    let selected: Option<view Installation> = if !protected && group is .Some(current) {
+        current.files.get_view(id)
+    } else { .None }
+    let valid: Option<Installation> = if selected is .Some(file) && valid_installation(file) {
+        .Some(file.to_owned())
+    } else { .None }
+    let executable: view str = if protected { command } else { launch.command }
+    let path: Option<std.path.OsPath> = if valid is .Some(file) { .Some(std.path.OsPath.from_str(file.path)) }
+        else { red.system.utils.find_executable_with_path(executable, env.get_view("PATH")) }
+    let toolchain: Option<str> = .None
+    if component is .Some(c) {
+        toolchain = .Some(c.toolchain.clone())
+        // An installed rustup proxy alone does not provide the component.
+        if c.name == "rust-src" || (!protected && selected.is_none()) {
+            path = if c.present() { .Some(c.path.clone()) } else { .None }
+        }
+    }
+    let version = detected_version(borrowed(valid), borrowed(path), recipe)
+    if version.is_none() && component is .Some(c) && c.present() { version = .Some(c.toolchain.clone()) }
+    let recommended = recommended_version(recipe)
+    let latest = group is .Some(current) && current.latest
+    let status = if selected.is_some() && valid.is_none() { "altered" }
+        else if path.is_none() && launch.component.is_some() && component.is_none() { "toolchain_missing" }
+        else if path.is_none() { "missing" }
+        else if compared_status(recipe, version, recommended, latest) is .Some(result) { move result }
+        else if version.is_none() && recommended.is_some() { "unverified" }
+        else { "found" }
+    Requirement {
+        id: id.clone(), role: role.clone(), required, toolchain, path, version, status, recommended,
+        launch: launch.clone(), component, selected: move valid,
+        recipe: if recipe is .Some(r) { .Some(r.to_owned()) } else { .None }
+    }
+}
+
+priv fn apply_primary(
+    mut tool: Tool,
+    mut context: Context,
+    profile: Profile,
+    explicit: bool,
+    disabled: bool
+) {
+    for primary in profile.requirements {
+        if primary.id != profile.primary { continue }
+        if !explicit { tool.command = primary.launch.command.clone() }
+        tool.path = primary.path.clone()
+        tool.installed = primary.version.clone()
+        tool.recommended = primary.recommended.clone()
+        tool.compatible = compatible_version(borrowed(primary.recipe))
+        context.recipe = primary.recipe.clone()
+        context.args = primary.launch.args.clone()
+        if !disabled {
+            let missing = profile.requirements.any { r => r.required && r.id != profile.primary && r.path.is_none() }
+            tool.status = if missing { "component_missing" } else { primary.status.clone() }
+        }
+        if !explicit && primary.selected is .Some(file) { tool.source = installation_source(file) }
+        return
+    }
+    tool.status = "disabled"
+    tool.path = .None
+    tool.command = "off"
+}
+
+priv fn append_notices(mut tool: Tool, notices: [str]) {
+    for warning in notices {
+        if warning.starts_with("Skipped") || warning.starts_with("Kept optional") { tool.warnings = true }
+        let notes = tool.instructions.take() ?? ""
+        if !notes.is_empty() { notes.push(" ") }
+        notes.push(clean(warning))
+        tool.instructions = .Some(move notes)
+    }
+}

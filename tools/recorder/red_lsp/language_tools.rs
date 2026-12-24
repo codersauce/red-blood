@@ -239,14 +239,23 @@ fn configuration(dir: &Path) -> Result<LoadedConfig> {
     Ok(loaded)
 }
 
+/// serde leaves out nulls in the options, because TOML has none. The server still gets them.
+fn told_server<'a>((name, server): (&'a String, &crate::lsp::config::LanguageServerConfig)) -> (&'a String, Value) {
+    let mut told = json!(server);
+    if let Some(options) = &server.initialization_options {
+        told["initialization_options"] = options.clone();
+    }
+    (name, told)
+}
+
 /// The servers and formatters that differ from those of an empty config.
 fn routes(loaded: &LoadedConfig) -> Value {
     let plain = tempfile::tempdir().ok().and_then(|dir| configuration(dir.path()).ok()).expect("red's own config");
     let config = &loaded.config;
     let servers: BTreeMap<_, _> = config.lsp.servers.iter()
-        .filter(|(name, server)| plain.config.lsp.servers.get(*name) != Some(server)).collect();
+        .filter(|(name, server)| plain.config.lsp.servers.get(*name) != Some(server)).map(told_server).collect();
     let formatters: BTreeMap<_, _> = config.languages.iter().filter_map(|(id, language)| Some((id, language.formatter.as_ref()?))).collect();
-    json!({"servers": servers, "project_servers": config.lsp.project_servers.iter().collect::<BTreeMap<_, _>>(),
+    json!({"servers": servers, "project_servers": config.lsp.project_servers.iter().map(told_server).collect::<BTreeMap<_, _>>(),
         "profile_servers": config.lsp.profile_servers.iter().collect::<BTreeMap<_, _>>(), "formatters": formatters,
         "chosen_formatters": config.package_tools.formatters, "explicit": config.package_tools.explicit.iter().collect::<BTreeSet<_>>()})
 }

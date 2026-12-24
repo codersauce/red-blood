@@ -1,0 +1,456 @@
+//! Drives red's pickers, prompts and panels with random keys and writes down every screen, for `red/ui/fixtures`.
+//! Part of `tools/recorder`, not of red. `setup` puts it at `src/recorder/dialogs.rs`, where it can ask private code.
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::time::Duration;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use serde_json::{json, Map, Value};
+
+use super::colors::REGISTRY;
+use super::ui::{cells, runs};
+use super::{lines, Random};
+use crate::config::{AppearanceConfig, AppearanceMode, EditingModel, PickerConfig, StatuslineConfig};
+use crate::notification::{NotificationCounts, Severity};
+use crate::plugin_contract::dialogs::PickerHandle;
+use crate::preferences::PreferencesStore;
+use crate::theme::{Theme, ThemeMode};
+use crate::ui::*;
+
+const SIZES: [(usize, usize); 7] = [(100, 30), (80, 24), (60, 16), (130, 36), (44, 12), (24, 8), (9, 4)];
+const WORDS: [&str; 24] = [
+    "open", "Open file", "src/editor.rs", "src/ui/picker.rs", "README.md", "世界", "naïve", "👨‍👩‍👧 family", "e\u{301}clair", "editor", "Editor: split window",
+    "config/default_config.toml", "a", "A", "src/editor/file_vim/apply.rs", "docs/a b.md", "tab\there", "save all", "Save", "window left", "quit!", "x", "tests/it.rs", "a very long label that doesn't fit into any of the columns it gets, whatever the size",
+];
+
+/// Preview files. The paths are relative, so the port reads the same ones from its fixtures.
+const PREVIEWS: [(&str, &str); 4] = [
+    ("main.rs", "//! A file to look at.\nuse std::fmt;\n\nfn main() {\n    let name = \"世界\";\n    println!(\"Hello {name}\"); // a comment that goes on and on, further than any preview is wide, so it has to be cut or wrapped\n}\n\nstruct Point {\n    x: u32,\n\ty: u32,\n}\n\nimpl Point {\n    fn sum(&self) -> u32 {\n        self.x + self.y\n    }\n}\n// 19\n// 20\n// 21\n// 22\n// 23\n// 24\n// 25\n// 26\n// 27\n// 28\n// 29\n// 30\n// 31\n// 32\n// 33\n// 34\n"),
+    ("notes.md", "# Notes\n\nSome *text* with `code` and a [link](https://example.com).\n\n- one\n- two 👨‍👩‍👧\n\n```rust\nlet x = 1;\n```\n"),
+    ("plain.txt", "one\r\ntwo\ttab\n\n世界 wide\nlast line without an end"),
+    ("empty.txt", ""),
+];
+
+pub fn run(folder: &Path) -> anyhow::Result<()> {
+    // The recorder's own folder and the fixtures get the same files.
+    for root in [folder.to_path_buf(), Path::new("red/ui/fixtures").to_path_buf()] {
+        std::fs::create_dir_all(root.join("preview"))?;
+        for (name, text) in PREVIEWS {
+            std::fs::write(root.join("preview").join(name), text)?;
+        }
+    }
+    let themes = [crate::theme::recorder::bundled_theme("red.json")?, crate::theme::recorder::bundled_theme("github-light.json")?];
+    std::fs::write(folder.join("pickers.jsonl"), lines((0..170).map(|seed| picker(seed, &themes))))?;
+    std::fs::write(folder.join("panels.jsonl"), lines((0..180).map(|seed| panel(seed, &themes))))?;
+    std::fs::write(folder.join("prompts.jsonl"), lines((0..200).map(prompt)))?;
+    std::fs::write(folder.join("key_hints.jsonl"), lines((0..60).map(|seed| key_hints(seed, &themes))))?;
+    std::fs::write(folder.join("shortcuts.jsonl"), lines((0..60).map(|seed| shortcuts(seed, &themes))))?;
+    Ok(())
+}
+
+/// What the screen showed last, so that a step only needs the rows that differ.
+#[derive(Default)]
+struct Shown {
+    rows: Vec<Value>,
+    styles: Vec<Value>,
+}
+
+impl Shown {
+    fn paint(&mut self, size: (usize, usize), theme: &Theme, draw: impl FnOnce(&mut RenderBuffer) -> anyhow::Result<()>) -> Value {
+        let mut buffer = RenderBuffer::new(size.0, size.1, &theme.style);
+        match catch_unwind(AssertUnwindSafe(|| draw(&mut buffer))) {
+            Err(_) => return json!("panics"),
+            Ok(Err(error)) => return json!({"error": error.to_string()}),
+            Ok(Ok(())) => {}
+        }
+        let rows: Vec<Value> = buffer.cells.chunks(size.0.max(1)).map(|row| json!(cells(row))).collect();
+        let styles: Vec<Value> = buffer.cells.chunks(size.0.max(1)).map(|row| json!(runs(row))).collect();
+        let changed = |new: &[Value], old: &[Value]| -> Map<String, Value> {
+            new.iter().enumerate().filter(|(y, row)| old.get(*y) != Some(*row)).map(|(y, row)| (y.to_string(), row.clone())).collect()
+        };
+        let answer = json!({"rows": changed(&rows, &self.rows), "styles": changed(&styles, &self.styles)});
+        *self = Self { rows, styles };
+        answer
+    }
+}
+
+fn word(random: &mut Random) -> String {
+    WORDS[random.below(WORDS.len())].to_string()
+}
+
+fn some<T>(random: &mut Random, one_in: usize, value: impl FnOnce(&mut Random) -> T) -> Option<T> {
+    (random.below(one_in) == 0).then(|| value(random))
+}
+
+fn size(random: &mut Random) -> (usize, usize) {
+    SIZES[(random.below(SIZES.len())).min(random.below(SIZES.len()))]
+}
+
+fn event_name(event: &Event) -> Value {
+    match event {
+        Event::Key(key) => json!(["key", format!("{:?}", key.code), key.modifiers.bits()]),
+        Event::Mouse(mouse) => json!(["mouse", format!("{:?}", mouse.kind), mouse.column, mouse.row]),
+        Event::Paste(text) => json!(["paste", text]),
+        other => json!(["other", format!("{other:?}")]),
+    }
+}
+
+/// Mostly what `letters` offers, sometimes a key that moves or edits, a click, the wheel or a paste.
+fn event(random: &mut Random, size: (usize, usize), letters: &[char]) -> Event {
+    let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+    let moves = [
+        KeyCode::Down, KeyCode::Up, KeyCode::PageDown, KeyCode::PageUp, KeyCode::Home, KeyCode::End, KeyCode::Left, KeyCode::Right, KeyCode::Tab, KeyCode::BackTab,
+        KeyCode::Backspace, KeyCode::Delete, KeyCode::Enter, KeyCode::Esc, KeyCode::F(1), KeyCode::F(6), KeyCode::F(2),
+    ];
+    match random.below(20) {
+        0..=6 => key(KeyCode::Char(letters[random.below(letters.len())]), KeyModifiers::NONE),
+        7..=12 => key(moves[random.below(moves.len()).min(random.below(moves.len()))], KeyModifiers::NONE),
+        13..=14 => key(KeyCode::Char(['n', 'p', 'u', 'd', 'w', 'a', 'e', 'k', 'j', 'l', 'r', 'f', 'b', 't', 'y', 'c'][random.below(16)]), KeyModifiers::CONTROL),
+        15 => key([KeyCode::Backspace, KeyCode::Enter, KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down, KeyCode::Char('b'), KeyCode::Char('p')][random.below(8)], [KeyModifiers::ALT, KeyModifiers::SHIFT, KeyModifiers::CONTROL][random.below(3)]),
+        16..=18 => {
+            let kind = [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Down(MouseButton::Left), MouseEventKind::ScrollDown, MouseEventKind::ScrollUp, MouseEventKind::Moved, MouseEventKind::Down(MouseButton::Right)][random.below(6)];
+            Event::Mouse(MouseEvent { kind, column: random.below(size.0) as u16, row: random.below(size.1) as u16, modifiers: KeyModifiers::NONE })
+        }
+        _ => Event::Paste(["ed", "two\nlines", "世界", "\r\n", "tab\tin"][random.below(5)].to_string()),
+    }
+}
+
+/// Fourteen steps on one dialog. Each has the event, red's answer, the cursor and the rows that changed.
+/// Clicks follow each other at once, except after a step "wait", when a second click no longer counts as a double one.
+fn session(
+    random: &mut Random, dialog: &mut dyn Component, first_size: (usize, usize), themes: &[Theme; 2], letters: &[char],
+    mut other: impl FnMut(&mut Random, &mut dyn Component) -> Option<Value>,
+) -> Value {
+    let (mut size, mut theme, mut shown) = (first_size, &themes[0], Shown::default());
+    let first = shown.paint(size, theme, |buffer| dialog.draw(buffer));
+    let mut steps = vec![json!([["start"], null, dialog.cursor_position(), first])];
+    for _ in 0..14 {
+        let (name, answer) = match random.below(24) {
+            0 => {
+                size = SIZES[random.below(SIZES.len())];
+                (json!(["resize", size.0, size.1]), json!(dialog.resize(size.0, size.1)))
+            }
+            1 if random.below(3) == 0 => {
+                theme = &themes[random.below(2)];
+                dialog.set_theme(theme);
+                (json!(["theme", usize::from(std::ptr::eq(theme, &themes[1]))]), Value::Null)
+            }
+            2 if random.below(3) == 0 => {
+                std::thread::sleep(Duration::from_millis(420));
+                (json!(["wait"]), Value::Null)
+            }
+            3..=5 => match other(random, dialog) {
+                Some(done) => (done, Value::Null),
+                None => continue,
+            },
+            _ => {
+                let event = event(random, size, letters);
+                let name = event_name(&event);
+                match catch_unwind(AssertUnwindSafe(|| dialog.handle_event(&event))) {
+                    // Some actions of the message history can't be serialized.
+                    Ok(answer) => (name, serde_json::to_value(&answer).unwrap_or_else(|_| json!({"debug": format!("{answer:?}")}))),
+                    Err(_) => {
+                        steps.push(json!([name, "panics"]));
+                        break;
+                    }
+                }
+            }
+        };
+        let screen = shown.paint(size, theme, |buffer| dialog.draw(buffer));
+        steps.push(json!([name, answer, dialog.cursor_position(), screen]));
+    }
+    json!({"context": dialog.shortcut_context(), "actions": dialog.surface_actions(), "steps": steps})
+}
+
+fn preview(random: &mut Random) -> Value {
+    match random.below(6) {
+        0 => json!({"text": "plain text\nwith 世界\tand a tab\n\nand a line that is a good deal longer than most previews are wide, so it gets cut"}),
+        1 => json!({"text": "fn main() {\n    let x = 1;\n}\n", "language": "rust"}),
+        2 => json!({"path": "red/ui/fixtures/preview/missing.rs", "line": 3}),
+        _ => {
+            let (name, text) = PREVIEWS[random.below(PREVIEWS.len())];
+            let mut place = json!({"path": format!("red/ui/fixtures/preview/{name}")});
+            if random.below(3) > 0 {
+                place["line"] = json!(random.below(text.lines().count() + 2));
+                if random.below(2) == 0 {
+                    place["column"] = json!(random.below(12));
+                }
+                if random.below(2) == 0 {
+                    let from = random.below(8);
+                    place["matches"] = json!([[from, from + 1 + random.below(9)]]);
+                }
+            }
+            place
+        }
+    }
+}
+
+fn item(random: &mut Random, at: usize, tree: bool) -> Value {
+    let label = word(random);
+    let mut item = json!({"id": if random.below(4) == 0 { label.clone() } else { format!("item {at}") }, "label": label});
+    let kinds = ["FilePath", "Command", "Function", "Struct", "Theme", "Folder", "unknown"];
+    let fields = [
+        ("kind", some(random, 2, |r| json!(kinds[r.below(kinds.len())]))),
+        ("annotation", some(random, 2, |r| json!(word(r)))),
+        ("detail", some(random, 3, |r| json!(word(r)))),
+        ("preview", some(random, 3, preview)),
+        ("icon", some(random, 5, |r| [json!("★"), json!({"text": "世", "role": "warning"}), json!({"kind": "folder", "role": "error"}), json!({"kind": "nothing"})][r.below(4)].clone())),
+        ("matches", some(random, 6, |r| { let from = r.below(4); json!([[from, from + 1 + r.below(3)]]) })),
+        ("detail_matches", some(random, 8, |r| { let from = r.below(4); json!([[from, from + 1 + r.below(3)]]) })),
+    ];
+    for (name, value) in fields {
+        if let Some(value) = value {
+            item[name] = value;
+        }
+    }
+    let data = match random.below(8) {
+        0 => json!({"search_path": word(random)}),
+        1 => json!({"shortcut": "Ctrl-w s", "colon": ":split", "category": "Window"}),
+        2 => json!({"line": random.below(3000), "column": random.below(200)}),
+        3 => json!({"annotation_right_margin": random.below(5)}),
+        _ if tree && at > 0 => json!({"parent_id": format!("item {}", random.below(at))}),
+        _ => Value::Null,
+    };
+    item["data"] = data;
+    item
+}
+
+fn items(random: &mut Random) -> Value {
+    let count = [0, 1, 3, 7, 14, 40][random.below(6)];
+    let tree = random.below(4) == 0;
+    (0..count).map(|at| item(random, at, tree)).collect()
+}
+
+/// A picker as a plugin opens it, with the updates that a plugin sends.
+fn picker(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let config = json!({
+        "input_position": (["top", "bottom"][random.below(2)]), "tree_guides": random.below(4) > 0,
+        "icons": {"style": (["unicode", "nerd_font", "ascii", "none"][random.below(4)]), "color": random.below(3) > 0},
+    });
+    let list = items(random);
+    let mut options = json!({
+        "external_filter": random.below(4) == 0, "initial_query": some(random, 4, |r| ["ed", "src", "o", "世"][r.below(4)]).unwrap_or(""),
+        "item_layout": (["default", "label_first"][random.below(2)]), "presentation": (["default", "default", "compact"][random.below(3)]),
+        "badges": some(random, 4, |r| vec![word(r), "hidden".to_string()]).unwrap_or_default(),
+    });
+    let fields = [
+        ("placeholder", some(random, 2, |_| json!("Type to search"))), ("status", some(random, 3, |r| json!(word(r)))),
+        ("initial_selection", some(random, 3, |r| json!(format!("item {}", r.below(12))))), ("preview", some(random, 8, preview)),
+        ("actions", some(random, 3, |_| json!([{"key": "c-r", "action": "reload", "label": "Reload"}, {"key": "f2", "action": "rename"}, {"key": "tab", "action": "mark", "label": "Mark"}]))),
+    ];
+    for (name, value) in fields {
+        if let Some(value) = value {
+            options[name] = value;
+        }
+    }
+    let title = some(random, 2, word);
+    let parsed: PickerConfig = serde_json::from_value(config.clone()).unwrap();
+    let preferences = PreferencesStore::in_memory();
+    let surface = SurfaceView { theme: &themes[0], width: size.0, height: size.1 };
+    let view = PickerView { surface, registry: &REGISTRY, config: &parsed, preferences: &preferences, editing_model: EditingModel::default() };
+    let mut picker = Picker::new_dynamic(title.clone(), &view, serde_json::from_value(list.clone()).unwrap(), 7, serde_json::from_value(options.clone()).unwrap());
+    let update = |random: &mut Random, dialog: &mut dyn Component| {
+        let (name, value) = match random.below(6) {
+            0 => ("items", items(random)),
+            1 => ("query", json!(["", "e", "src", "zz"][random.below(4)])),
+            2 => ("selection", json!(format!("item {}", random.below(9)))),
+            3 => ("status", json!(some(random, 2, word))),
+            4 => ("badges", json!((0..random.below(3)).map(|_| word(random)).collect::<Vec<_>>())),
+            _ => ("preview", json!(some(random, 2, preview))),
+        };
+        let from = value.clone();
+        let update = match name {
+            "items" => PickerUpdate::Items(serde_json::from_value(from).unwrap()),
+            "query" => PickerUpdate::Query(serde_json::from_value(from).unwrap()),
+            "selection" => PickerUpdate::Selection(serde_json::from_value(from).unwrap()),
+            "status" => PickerUpdate::Status(serde_json::from_value(from).unwrap()),
+            "badges" => PickerUpdate::Badges(serde_json::from_value(from).unwrap()),
+            _ => PickerUpdate::Preview(serde_json::from_value(from).unwrap()),
+        };
+        dialog.update_picker(7, update);
+        Some(json!(["update", name, value]))
+    };
+    let played = session(random, &mut picker, size, themes, &['e', 'd', 's', 'r', 'o', ' ', 'c', '世', '/', '.', 'E', 'z'], update);
+    json!({"title": title, "size": [size.0, size.1], "config": config, "items": list, "options": options, "played": played})
+}
+
+fn mode(random: &mut Random) -> Option<ThemeMode> {
+    [None, Some(ThemeMode::Light), Some(ThemeMode::Dark)][random.below(3)]
+}
+
+/// The small dialogs: the input prompt, a text popup, messages, the status line's layout, and both theme dialogs.
+fn panel(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let theme = &themes[0];
+    let view = SurfaceView { theme, width: size.0, height: size.1 };
+    let config = PickerConfig::default();
+    let preferences = PreferencesStore::in_memory();
+    let pickers = PickerView { surface: view, registry: &REGISTRY, config: &config, preferences: &preferences, editing_model: EditingModel::default() };
+    let handle = some(random, 2, |_| 9);
+    let nothing = |_: &mut Random, _: &mut dyn Component| None;
+    let (kind, with, letters, mut dialog): (&str, Value, Vec<char>, Box<dyn Component>) = match seed % 6 {
+        0 => {
+            let (title, initial, masked) = (word(random), ["", "name", "世界 e\u{301}", "two\nlines", "tab\tin it and a text that is longer than the field is wide, by a good deal"][random.below(5)], random.below(4) == 0);
+            let submit = crate::action::Action::Print;
+            let prompt = if masked { InputPrompt::secret(&view, title.clone(), submit) } else { InputPrompt::new(&view, title.clone(), initial, submit) };
+            ("input", json!({"title": title, "initial": initial, "secret": masked}), vec!['a', 'b', ' ', '世', '\u{301}', '-'], Box::new(prompt))
+        }
+        1 => {
+            let text: String = (0..random.below(9)).map(|_| word(random) + "\n").collect();
+            let cursor = (random.below(size.0), random.below(size.1));
+            ("info", json!({"text": text, "cursor": [cursor.0, cursor.1]}), vec!['q', 'j'], Box::new(Info::for_view(view, cursor, text)))
+        }
+        2 => messages(random, size, theme),
+        3 => {
+            let names = ["mode", "git_branch", "filename", "syntax", "position", "diagnostics", "git_changes", "lsp_status", "current_symbol", "selection", "recording", "search_matches"];
+            let mut sides = [Vec::new(), Vec::new()];
+            for name in names {
+                match random.below(4) {
+                    0 | 1 => sides[random.below(2)].push(name),
+                    _ => {}
+                }
+            }
+            let config = json!({"left": sides[0], "right": sides[1]});
+            let parsed: StatuslineConfig = serde_json::from_value(config.clone()).unwrap();
+            ("statusline", config, vec!['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L', 'x', 's', ' ', 'q'], Box::new(StatuslineLayoutPanel::for_view(view, &parsed)))
+        }
+        4 => {
+            let catalog: Vec<_> = (0..random.below(20)).map(|at| (format!("{} {at}", word(random)), format!("theme{at}.json"), mode(random), word(random))).collect();
+            let (slot, back, current) = (mode(random), random.below(2) == 0, format!("theme{}.json", random.below(12)));
+            let pair = AppearanceConfig { mode: AppearanceMode::Fixed, light_theme: Some("theme1.json".into()), dark_theme: some(random, 2, |_| "theme2.json".to_string()) };
+            let with = json!({
+                "catalog": catalog.iter().map(|(name, file, mode, detail)| json!([name, file, mode.map(|mode| mode.label()), detail])).collect::<Vec<_>>(),
+                "slot": slot.map(|mode| mode.label()), "return": back, "current": current, "pair": pair, "handle": handle,
+            });
+            let catalog = catalog.into_iter().map(|(name, file, mode, detail)| ThemeCatalogEntry { name, file, mode, detail }).collect();
+            let browser = ThemeBrowser::new(&pickers, catalog, slot, back, &current, pair, handle.map(PickerHandle::from_raw));
+            ("themes", with, vec!['e', 'o', 's', '1', ' ', 'a'], Box::new(browser))
+        }
+        _ => {
+            let (enabled, light, dark, appearance) = (random.below(2) == 0, word(random), word(random), mode(random));
+            let with = json!({"enabled": enabled, "light": light, "dark": dark, "appearance": appearance.map(|mode| mode.label()), "handle": handle});
+            let settings = ThemeSettings::new(&pickers, enabled, light, dark, appearance, handle.map(PickerHandle::from_raw));
+            ("theme_settings", with, vec!['j', 'k', ' ', 'q'], Box::new(settings))
+        }
+    };
+    let played = session(random, dialog.as_mut(), size, themes, &letters, nothing);
+    json!({"kind": kind, "with": with, "size": [size.0, size.1], "played": played})
+}
+
+fn messages(random: &mut Random, size: (usize, usize), theme: &Theme) -> (&'static str, Value, Vec<char>, Box<dyn Component>) {
+    let severities = [Severity::Info, Severity::Success, Severity::Warning, Severity::Error];
+    let rows: Vec<_> = (0..random.below(14)).map(|at| (at + 1, random.below(4), word(random), word(random))).collect();
+    let (tasks, selected, scroll) = (random.below(3) == 0, random.below(rows.len() + 1), random.below(4));
+    let detail = (0..random.below(12)).map(|_| word(random)).collect::<Vec<_>>().join(["\n", " "][random.below(2)]);
+    let (query, searching, filter) = (["", "ed", "世"][random.below(3)], random.below(3) == 0, ["all", "errors", "unread"][random.below(3)]);
+    let counts = [rows.len(), random.below(5), random.below(3), random.below(4), random.below(2), random.below(3)];
+    let flags = [0; 4].map(|_| random.below(3) == 0);
+    let feedback = some(random, 3, word);
+    let with = json!({
+        "rows": rows.iter().map(|(id, severity, summary, metadata)| json!([id, severities[*severity].label(), summary, metadata])).collect::<Vec<_>>(),
+        "tasks": tasks, "selected": selected, "scroll": scroll, "detail": detail, "query": query, "searching": searching, "filter": filter,
+        "counts": counts, "can_cancel": flags[0], "can_install": flags[1], "has_pack_tools": flags[2], "confirming_install": flags[3], "feedback": feedback,
+    });
+    let rows = rows.into_iter().map(|(id, severity, summary, metadata)| MessageRow {
+        id: serde_json::from_value(json!(id)).unwrap(), severity: severities[severity], summary, metadata,
+    }).collect();
+    let view = MessagesView {
+        tasks, rows, selected, detail, scroll, query: query.into(), searching, filter,
+        counts: NotificationCounts { total: counts[0], active: counts[1], running: counts[2], unread: counts[3], needs_acknowledgment: counts[4], unseen: counts[5] },
+        can_cancel: flags[0], can_install: flags[1], has_pack_tools: flags[2], confirming_install: flags[3], feedback,
+    };
+    let letters = "jkgGdux/fariytcq?".chars().collect();
+    ("messages", with, letters, Box::new(MessagesPanel::new(view, size.0, size.1, theme)))
+}
+
+/// The multi-line prompt field with its small Vim, its history and the three rules for Enter.
+fn prompt(seed: u64) -> Value {
+    let random = &mut Random(seed + 1);
+    let texts = ["", "one line", "first line\nsecond 世界 line\n\n  fourth (a [b] c), \"quoted text\"", "e\u{301}x 👨‍👩‍👧 family\ttab\nlast"];
+    let text = texts[random.below(texts.len())];
+    let history: Vec<&str> = ["fix the test", "explain this\nin two lines", "fix the build", "世界", "Fix it"].into_iter().take(random.below(6)).collect();
+    let (policy, name) = [(PromptKeyPolicy::Vim, "vim"), (PromptKeyPolicy::EnterSends, "enter_sends"), (PromptKeyPolicy::EnterSendsWithShellHistory, "shell_history")][random.below(3)];
+    let width = [40, 12, 1, 80][random.below(4)];
+    let layout = crate::text_layout::LayoutOptions::grapheme(width);
+    let mut buffer = PromptBuffer::with_history(text, history.iter().map(|text| text.to_string()).collect()).with_key_policy(policy);
+    let state = |buffer: &PromptBuffer| {
+        json!([buffer.text(), buffer.cursor(), format!("{:?}", buffer.mode()), buffer.display_text(), buffer.display_cursor(), buffer.has_pending_input(), buffer.history_search_query(), buffer.history_search_match_position()])
+    };
+    let first = state(&buffer);
+    let mut last = first.clone();
+    let mut steps = Vec::new();
+    let letters: Vec<char> = "ihlwbexdcyrfta0$^GgjkvVpPuoOAIsSDCxJ~/n;,\"({w2 世".chars().collect();
+    for _ in 0..40 {
+        let event = event(random, (width, 5), &letters);
+        let Ok(answer) = catch_unwind(AssertUnwindSafe(|| buffer.handle_event_with_layout_options(&event, layout))) else {
+            steps.push(json!([event_name(&event), "panics"]));
+            break;
+        };
+        let mut now = state(&buffer);
+        let after = now.clone();
+        if now == last {
+            now = Value::Null;
+        }
+        last = after;
+        steps.push(json!([event_name(&event), format!("{answer:?}"), now]));
+        if format!("{answer:?}") == "Submit" && random.below(2) == 0 {
+            let sent = buffer.take_submission();
+            last = state(&buffer);
+            steps.push(json!([["take"], sent, last]));
+        }
+    }
+    json!({"text": text, "history": history, "policy": name, "width": width, "start": first, "steps": steps})
+}
+
+fn key_hints(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let size = SIZES[random.below(SIZES.len())];
+    let hints: Vec<_> = (0..random.below(40)).map(|_| (["a", "Ctrl-w", "g", "Space", "世", "Enter"][random.below(6)].to_string(), word(random), random.below(3) == 0)).collect();
+    let prefix = ["Space", "Ctrl-w", "g", "a very long prefix that nobody would ever configure, but that has to fit"][random.below(4)];
+    let given: Vec<_> = hints.iter().cloned().map(|(key, label, is_group)| KeymapHint { key, label, is_group }).collect();
+    let screen = Shown::default().paint(size, &themes[0], |buffer| draw_keymap_hints(buffer, &themes[0], prefix, &given));
+    json!({"size": [size.0, size.1], "prefix": prefix, "hints": hints, "screen": screen})
+}
+
+fn shortcut_entry(entry: &ShortcutEntry) -> Value {
+    json!([entry.group, entry.key, entry.label, entry.description])
+}
+
+/// The list of keyboard shortcuts, which has a search field of its own.
+fn shortcuts(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let mut size = size(random);
+    let mut entries = |limit: usize| -> Vec<ShortcutEntry> {
+        (0..random.below(limit)).map(|_| {
+            let mut entry = ShortcutEntry::new(["Files", "Window", "世界", ""][random.below(4)], ["a", "Ctrl-w s", "F1", "Space f"][random.below(4)], word(random));
+            entry.description = some(random, 3, word).unwrap_or_default();
+            entry.target = some(random, 2, |r| ShortcutTarget::Surface(["save", "open"][r.below(2)].into()));
+            entry
+        }).collect()
+    };
+    let (current, all) = (entries(12), entries(30));
+    let targets = |entries: &[ShortcutEntry]| entries.iter().map(|entry| json!([shortcut_entry(entry), entry.target.as_ref().map(|target| format!("{target:?}"))])).collect::<Vec<_>>();
+    let given = json!({"context": "Editor", "current": targets(&current), "all": targets(&all)});
+    let mut list = KeyboardShortcuts::new("Editor".into(), current, all);
+    let topic = some(random, 4, |r| ["save", "zz", "win"][r.below(3)]);
+    if let Some(topic) = topic {
+        list.search_all(topic);
+    }
+    let first_size = size;
+    let mut shown = Shown::default();
+    let mut steps = vec![json!([["start"], null, shown.paint(size, &themes[0], |buffer| list.render(buffer, &themes[0]))])];
+    for _ in 0..14 {
+        let (name, answer) = if random.below(12) == 0 {
+            size = SIZES[random.below(SIZES.len())];
+            (json!(["resize", size.0, size.1]), Value::Null)
+        } else {
+            let event = event(random, size, &['j', 'k', '/', 's', 'w', 'a', 'q', ' ', 'g', 'G', '世']);
+            (event_name(&event), json!(format!("{:?}", list.handle_event(&event, size.0, size.1))))
+        };
+        steps.push(json!([name, answer, shown.paint(size, &themes[0], |buffer| list.render(buffer, &themes[0]))]));
+    }
+    json!({"with": given, "topic": topic, "size": [first_size.0, first_size.1], "steps": steps})
+}

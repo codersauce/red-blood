@@ -1,7 +1,7 @@
 model: astra
 effort: high
 kind: translation
-write: red/language/language_tools
+write: red/language/language_tools/
 write: red/language/package.blood
 check: blood check && blood lint red/language && blood test red/language/language_tests.blood red/language/language_tools/tools_tests.blood red/language/language_tools/finding_tests.blood red/syntax/recordings_tests.blood && blood test red/language/language_tools/sessions_tests.blood -k "what red finds"
 

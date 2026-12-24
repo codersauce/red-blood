@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 
 use super::printed;
-use crate::{theme::Style, ui::render_buffer::RenderBuffer};
+use crate::{recorder::ui, theme::Style, ui::render_buffer::RenderBuffer};
 
 #[derive(Default)]
 pub struct Screens {
@@ -30,7 +30,7 @@ impl Screens {
         if self.shown.as_ref().is_some_and(|shown| shown.cells[part] == *cells) {
             return None;
         }
-        let text: String = cells.iter().map(|cell| if cell.text.chars().count() == 1 { cell.text.clone() } else { format!("\u{1}{}\u{1}", cell.text) }).collect();
+        let text = ui::cells(cells);
         let mut runs: Vec<[usize; 2]> = Vec::new();
         for cell in cells {
             let place = self.styles.iter().position(|style| *style == cell.style).unwrap_or_else(|| {

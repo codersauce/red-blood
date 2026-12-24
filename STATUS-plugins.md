@@ -9,8 +9,12 @@ On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
 - `red/plugin/`, except `package/` and `catalog.blood`, which are finished
-- `tools/recorder/red_parts/plugins.rs` and `plugins/` (new), their lines in `red_parts/mod.rs`, and the plugin host's lines in `red.patch`
+- `tools/recorder/red_parts/plugins.rs` and `plugins/` (new), their lines in `red_parts/mod.rs`, and the plugin host's lines in `red.patch`. Also `tools/recorder/record-parts` (`RED_QUICK=1` records with a faster build, and an interrupted run cleans up)
 - Nothing in `red/editor`
+
+## For the morning
+
+- **red 0.17.0 can crash:** dock the conversation with an agent at the bottom, focus its messages, hide it and show it again. Confirmed in the installed version with a small plugin, at the top of `BUGS.md`. Until it's fixed, keep that pane on the side.
 
 ## Decided overnight
 

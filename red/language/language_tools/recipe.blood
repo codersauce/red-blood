@@ -1,0 +1,270 @@
+// Optional pack data. A bad or newer recipe never disables a language. From src/language_tools/recipe.rs.
+namespace red.language
+
+/// Maximum sidecar size and number of additional releases.
+priv const MAX_METADATA_BYTES: u64 = 262_144
+priv const MAX_RELEASES: u64 = 64
+
+// Limit the version displayed in an installation offer.
+priv const MAX_VERSION_BYTES: u64 = 96
+
+/// The recommended release is flattened in the pack's TOML.
+@derive(Eq, Default)
+priv struct Recipe {
+    priv method: str
+    priv version_scheme: str
+    priv instructions: Option<str>
+    priv upstream: Option<GitHubUpstream>
+    priv components: Vec<str>
+    priv releases: Vec<Release>
+    priv recommended: Release
+}
+
+/// GitHub project used only by an explicit update check.
+@derive(Eq, Default)
+priv struct GitHubUpstream {
+    priv github: str
+}
+
+/// Archive targets or an integrity-pinned npm package with plugins.
+@derive(Eq, Default)
+priv struct Release {
+    priv version: str
+    priv targets: std.BTreeMap<str, Target>
+    priv package: str
+    priv integrity: str
+    priv plugins: Vec<Dependency>
+}
+
+/// Additional npm package pinned by version and integrity.
+@derive(Eq, Default)
+priv struct Dependency {
+    priv package: str
+    priv integrity: str
+    priv version: str
+}
+
+/// Host-specific artifact and files needed to validate an installation.
+@derive(Eq, Default)
+priv struct Target {
+    priv url: str
+    priv sha256: str
+    priv executable: str
+    priv executable_sha256: Option<str>
+    priv k1_home: Option<str>
+    priv required_paths: Vec<str>
+}
+
+priv fn metadata(
+    root: std.path.OsPath
+) -> Option<Vec<toml.Entry>> needs { std.sys.Fs } fails { ToolError } {
+    let path = root.join_str("red-tools.toml")
+    let info = std.sys.Fs.stat_os(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        error => fail io_failure(error)
+    }
+    if info.kind != .File { fail problem("red-tools.toml must be a regular file") }
+    let bytes = read_prefix(path, MAX_METADATA_BYTES + 1)?
+    let text = bytes.to_str() catch { std.Malformed {} => fail problem("stream did not contain valid UTF-8") }
+    if text.len() > MAX_METADATA_BYTES { fail problem("oversized red-tools.toml") }
+    let .Ok(.Table(meta)) = try toml.parse(text) else { fail problem("invalid red-tools.toml") }
+    if !(member(meta, "schema_version") is .Some(.Int(1 | 2))) {
+        fail problem("unsupported red-tools.toml version")
+    }
+    if !(member(meta, "languages") is .Some(.Table(_))) { fail problem("missing tool definitions") }
+    .Some(move meta)
+}
+
+priv fn parse_recipe(meta: [toml.Entry], id: str, role: str) -> Option<Recipe> fails { ToolError } {
+    let .Some(.Table(languages)) = member(meta, "languages") else { return .None }
+    let .Some(.Table(language)) = member(languages, id) else { return .None }
+    let .Some(value) = member(language, role) else { return .None }
+    let .Table(entry) = value else { fail problem("invalid tool definition") }
+    .Some(recipe_from_value(entry)?)
+}
+
+priv fn recipe_from_value(entry: [toml.Entry]) -> Recipe fails { ToolError } {
+    let recipe = decode_recipe(entry) catch { ToolError { .. } => fail problem("invalid tool definition") }
+    if !(recipe.method is "archive" | "npm" | "manual") { fail problem("unsupported installation method") }
+    if !(recipe.version_scheme is "numeric" | "semver" | "opaque" | "") {
+        fail problem("unknown version scheme")
+    }
+    if recipe.releases.len() > MAX_RELEASES { fail problem("too many releases") }
+
+    let versions = Set.new<str>()
+    for i in 0..=recipe.releases.len() {
+        let release = recipe_release(recipe, i)
+        if !versions.insert(release.version.clone()) { fail problem("ambiguous version") }
+        if recipe.method == "manual" || (recipe.method == "archive" && release_target(release).is_none()) {
+            continue
+        }
+        if !release_available(release, recipe.method) { fail problem("invalid installation data") }
+    }
+    move recipe
+}
+
+priv fn compare_versions(recipe: Recipe, a: str, b: str) -> Option<Ordering> {
+    if a == b { return .Some(.Equal) }
+    let left = version_number(a)
+    let right = version_number(b)
+    match recipe.version_scheme {
+        "numeric" => {
+            let x = numeric(left)?
+            let y = numeric(right)?
+            for i in 0..std.num.min(x.len(), y.len()) {
+                if x[i] != y[i] { return .Some(x[i].cmp(y[i])) }
+            }
+            .Some(x.len().cmp(y.len()))
+        }
+        "semver" => {
+            let .Ok(x) = try semver.Version.parse_bytes(left) else { return .None }
+            let .Ok(y) = try semver.Version.parse_bytes(right) else { return .None }
+            .Some(x.cmp_precedence(y))
+        }
+        _ => .None
+    }
+}
+
+priv fn version_number(value: str) -> view str from { value } {
+    if value.starts_with("v") { value[1..] } else { value }
+}
+
+priv fn recipe_release(recipe: Recipe, index: u64) -> view Release from { recipe } {
+    if index == 0 { recipe.recommended } else { recipe.releases[index - 1] }
+}
+
+priv fn visit_versions(recipe: Recipe, visit: Release -> ()) {
+    visit(recipe.recommended)
+    for release in recipe.releases { visit(release) }
+}
+
+priv fn select_release(recipe: Recipe, latest: bool) -> Option<view Release> from { recipe } {
+    let best: Option<u64> = .None
+    for i in 0..=recipe.releases.len() {
+        if !latest && i > 0 { break }
+        let candidate = recipe_release(recipe, i)
+        if !release_available(candidate, recipe.method) { continue }
+        let version = version_number(candidate.version)
+        let stable = match recipe.version_scheme {
+            "semver" => (try semver.Version.parse_bytes(version)) is .Ok(v) && !v.is_prerelease()
+            "numeric" => numeric(version).is_some()
+            _ => i == 0
+        }
+        if latest && !stable { continue }
+        if best is .Some(previous) {
+            let order = compare_versions(recipe, candidate.version, recipe_release(recipe, previous).version)
+            if !(order is .Some(.Greater)) { continue }
+        }
+        best = .Some(i)
+    }
+    .Some(recipe_release(recipe, best?))
+}
+
+priv fn release_target(release: Release) -> Option<view Target> from { release } {
+    release.targets.get_view(red.syntax.highlighter.host_target())
+}
+
+priv fn release_available(release: Release, method: str) -> bool {
+    if release.version.is_empty() || release.version.len() > MAX_VERSION_BYTES || has_control(release.version) { return false }
+    if method == "npm" {
+        if !valid_npm(release.package, release.version, release.integrity) { return false }
+        for plugin in release.plugins {
+            if !valid_npm(plugin.package, plugin.version, plugin.integrity) { return false }
+        }
+        return true
+    }
+    if method != "archive" { return false }
+    let .Some(target) = release_target(release) else { return false }
+    if target.executable_sha256 is .Some(hash) && !valid_digest(hash) { return false }
+    if target.k1_home is .Some(home) && !relative(home) { return false }
+    for path in target.required_paths { if !relative(path) { return false } }
+    target.url.starts_with("https://github.com/") && target.url.contains("/releases/download/")
+        && target.url.ends_with(".tar.gz") && valid_digest(target.sha256) && relative(target.executable)
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() { if c < 32 || (c >= 127 && c <= 159) { return true } }
+    false
+}
+
+priv fn relative(text: str) -> bool {
+    // Path::components preserves only a leading current-directory component.
+    !text.is_empty() && !text.starts_with("/") && text != "." && !text.starts_with("./")
+        && !text.contains(":") && !text.contains("\\") && !has_control(text)
+        && !text.split("/").contains("..")
+}
+
+priv fn valid_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() { if !std.text.is_ascii_hexdigit(value.byte(i)) { return false } }
+    true
+}
+
+priv fn npm_atom(name: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && !(c is '.' | '_' | '-') { return false }
+    }
+    true
+}
+
+priv fn valid_npm(name: str, version: str, integrity: str) -> bool {
+    if name.starts_with("@") {
+        let .Ok(at) = try name.find("/") else { return false }
+        if !npm_atom(name[1..at]) || !npm_atom(name[at + 1..]) { return false }
+    } else if !npm_atom(name) { return false }
+    let .Ok(v) = try semver.Version.parse_bytes(version) else { return false }
+    if v.is_prerelease() || v.has_build() || !integrity.starts_with("sha512-") { return false }
+    let encoded: view str = integrity[7..]
+    let .Ok(bytes) = try std.enc.base64_decode_vec(encoded, .Standard) else { return false }
+    bytes.len() == 64 && std.enc.base64_str(bytes, .Standard) == encoded
+}
+
+priv fn numeric(value: str) -> Option<Vec<u64>> {
+    let parts: Vec<u64> = []
+    for part in value.split_views(".") {
+        if part.is_empty() { return .None }
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return .None } }
+        parts.push((try std.num.parse_u64_radix(part, 10)).ok()?)
+    }
+    .Some(move parts)
+}
+
+/// The release as serde writes it, with all fields. It's part of the artifact's hash.
+priv fn release_value(release: Release) -> std.json.Value {
+    let targets = std.json.object()
+    release.targets.for_each { name, target =>
+        targets.push(name, target_value(target))
+    }
+    let result = std.json.object()
+    result.push("integrity", .Str(release.integrity.clone()))
+    result.push("package", .Str(release.package.clone()))
+    result.push("plugins", release_plugins(release))
+    result.push("targets", targets.finish())
+    result.push("version", .Str(release.version.clone()))
+    result.finish()
+}
+
+priv fn target_value(target: Target) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("executable", .Str(target.executable.clone()))
+    entry.push("executable_sha256", json_text(target.executable_sha256))
+    entry.push("k1_home", json_text(target.k1_home))
+    entry.push("required_paths", json_strings(target.required_paths))
+    entry.push("sha256", .Str(target.sha256.clone()))
+    entry.push("url", .Str(target.url.clone()))
+    entry.finish()
+}
+
+priv fn release_plugins(release: Release) -> std.json.Value {
+    let plugins = std.buf.new<std.json.Value>()
+    for plugin in release.plugins {
+        let entry = std.json.object()
+        entry.push("integrity", .Str(plugin.integrity.clone()))
+        entry.push("package", .Str(plugin.package.clone()))
+        entry.push("version", .Str(plugin.version.clone()))
+        plugins.push(entry.finish())
+    }
+    .List(move plugins)
+}

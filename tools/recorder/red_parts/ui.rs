@@ -14,6 +14,7 @@ use crate::config::CursorShape;
 use crate::plugin_contract::dialogs::PickerHandle;
 use crate::terminal_output::CursorState;
 use crate::theme::{SelectionForegroundPriority, Style, Theme};
+use crate::ui::render_buffer::Cell;
 use crate::ui::*;
 use crate::window::Point;
 
@@ -39,21 +40,28 @@ fn style(style: &Style) -> String {
     text
 }
 
-/// Each row as its cells' texts, with `\u{1}` between them only where a cell has more or less than one character.
-/// Then the styles, as runs over the whole grid.
-pub fn screen(buffer: &RenderBuffer) -> Value {
-    let rows: Vec<String> = buffer.cells.chunks(buffer.width.max(1)).map(|row| {
-        row.iter().map(|cell| if cell.text.chars().count() == 1 { cell.text.clone() } else { format!("\u{1}{}\u{1}", cell.text) }).collect()
-    }).collect();
+/// The cells' texts of a row, with `\u{1}` between them only where a cell has more or less than one character.
+pub(super) fn cells(row: &[Cell]) -> String {
+    row.iter().map(|cell| if cell.text.chars().count() == 1 { cell.text.clone() } else { format!("\u{1}{}\u{1}", cell.text) }).collect()
+}
+
+/// The styles of cells next to each other, as runs.
+pub(super) fn runs(cells: &[Cell]) -> Vec<(usize, String)> {
     let mut runs: Vec<(usize, String)> = Vec::new();
-    for cell in &buffer.cells {
+    for cell in cells {
         let style = style(&cell.style);
         match runs.last_mut() {
             Some((count, last)) if *last == style => *count += 1,
             _ => runs.push((1, style)),
         }
     }
-    json!({"rows": rows, "styles": runs})
+    runs
+}
+
+/// Each row, then the styles as runs over the whole grid.
+pub(super) fn screen(buffer: &RenderBuffer) -> Value {
+    let rows: Vec<String> = buffer.cells.chunks(buffer.width.max(1)).map(cells).collect();
+    json!({"rows": rows, "styles": runs(&buffer.cells)})
 }
 
 const TEXTS: [&str; 12] = [
