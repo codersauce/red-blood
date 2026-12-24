@@ -1,0 +1,239 @@
+// Cutting a stream of bytes into messages. The recordings hold what Rust red answers to whole streams, damaged ones
+// included. Here the same streams arrive in small pieces.
+namespace red.system.children
+
+priv struct Cut {
+    priv messages: Vec<Message>
+    priv error: Option<ReadError>
+}
+
+test "headers and bodies agree with every recording of a language server" {
+    provide { std.sys.Host } {
+        let compared: u64 = 0
+        for row in recorded("language_server", 137)? {
+            let bytes = stream_of(row)?
+            let expected = framing_error(last_error(row))
+            for size in sizes(bytes) {
+                let cut = cut_up(.Lsp, bytes, size)
+                if expected is .Some(error) { assert cut.error == error }
+                // A framed body is recorded as a part of its own.
+                if whole_body(row)? is .Some(body) {
+                    assert cut.messages.len() == 1 && cut.messages[0].boundary == .Complete
+                    assert cut.messages[0].bytes == body
+                    compared += 1
+                }
+            }
+        }
+        assert compared >= 97 * 3
+    }
+}
+
+test "lines agree with every recording of a plugin" {
+    provide { std.sys.Host } {
+        for row in recorded("plugin", 111)? {
+            let bytes = stream_of(row)?
+            let error = last_error(row)
+            for size in sizes(bytes) {
+                let cut = cut_up(.Lines { limit: 8 * 1024 * 1024, overflow: .Close }, bytes, size)
+                let end = match error {
+                    "RPC frame exceeds 8388608 bytes" => Boundary.Limit,
+                    "RPC frame ended before a newline" => Boundary.Partial,
+                    _ => Boundary.Complete,
+                }
+                let count = cut.messages.len()
+                assert count == 0 && end == .Complete || count > 0 && cut.messages[count - 1].boundary == end
+                check_lengths(row, cut)?
+            }
+        }
+    }
+}
+
+test "lines of Codex keep going after one that's too long" {
+    provide { std.sys.Host } {
+        for row in recorded("codex", 116)? {
+            let bytes = stream_of(row)?
+            for size in sizes(bytes) {
+                let cut = cut_up(.Lines { limit: 8 * 1024 * 1024 + 1, overflow: .Count }, bytes, size)
+                check_codex(row, cut)?
+            }
+        }
+    }
+}
+
+test "a line over the limit is skipped, and the next one is read" {
+    let lines: Output = .Lines { limit: 6, overflow: .Skip }
+    for size in 1..14 {
+        let cut = cut_up(lines, b"12345\n123456\nab\n", size)
+        assert told(cut) == ["Complete 12345\n", "Limit 123456", "Complete ab\n"]
+    }
+}
+
+test "at the limit some callers stop without looking for the line end" {
+    for size in 1..8 {
+        let close = cut_up(.Lines { limit: 6, overflow: .Close }, b"12345\n123456\nab\n", size)
+        assert told(close) == ["Complete 12345\n", "Limit 123456"]
+        let at_limit = cut_up(.Lines { limit: 6, overflow: .CloseAtLimit }, b"12345\n123456\nab\n", size)
+        assert told(at_limit) == ["Complete 12345\n", "Limit 123456"]
+    }
+}
+
+test "the last line may lack its end" {
+    for overflow in [LongLine.Close, .CloseAtLimit, .Skip, .Count] {
+        assert told(cut_up(.Lines { limit: 9, overflow }, b"a\n\nbc", 2)) == ["Complete a\n", "Complete \n", "Partial bc"]
+        assert told(cut_up(.Lines { limit: 9, overflow }, b"", 2)) == []
+    }
+}
+
+test "a whole output comes as one message, or not at all when it's too long" {
+    for size in 1..6 {
+        assert told(cut_up(.Raw { limit: 5 }, b"12345", size)) == ["Complete 12345"]
+        assert told(cut_up(.Raw { limit: 4 }, b"12345", size)) == ["Limit "]
+        assert told(cut_up(.Raw { limit: 4 }, b"", size)) == []
+    }
+}
+
+test "a tail keeps the last bytes" {
+    for size in 1..12 {
+        assert told(cut_up(.Tail { limit: 4 }, b"0123456789", size)) == ["Complete 6789"]
+        assert told(cut_up(.Tail { limit: 40 }, b"0123456789", size)) == ["Complete 0123456789"]
+    }
+}
+
+test "chunks lose nothing and null keeps nothing" {
+    let joined: Vec<u8> = []
+    for message in cut_up(.Chunks, b"0123456789", 3).messages { joined.append_copy(message.bytes) }
+    assert joined.view_of().eq(b"0123456789")
+    assert cut_up(.Null, b"0123456789", 3).messages.is_empty()
+}
+
+/// Feeds the bytes in pieces of `size`, and offers what a turn leaves over again, as the poll worker does.
+priv fn cut_up(output: Output, bytes: [u8], size: u64) -> Cut {
+    let decoder = Decoder { output }
+    let messages: Vec<Message> = []
+    let suffix: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let eof = at == bytes.len()
+        let turn = decode(mut decoder, suffix, eof)
+        let used = turn.consumed
+        let quiet = used == 0 && turn.message.is_none()
+        if turn.message is .Some(message) { messages.push(message.clone()) }
+        if turn.error is .Some(error) { return Cut { messages: move messages, error: .Some(error.clone()) } }
+        if decoder.closed { break }
+        suffix = suffix.view_of()[used..].to_vec()
+        if quiet && eof { break }
+        if quiet || suffix.is_empty() {
+            let end = std.num.min(at + size, bytes.len())
+            suffix.append_copy(bytes[at..end].to_vec())
+            at = end
+        }
+    }
+    Cut { messages: move messages, error: .None }
+}
+
+/// Long streams would take forever byte by byte.
+priv fn sizes(bytes: [u8]) -> Vec<u64> {
+    if bytes.len() > 100_000 { [CHUNK_BYTES] } else { [1, 7, CHUNK_BYTES] }
+}
+
+priv fn told(cut: Cut) -> Vec<str> {
+    let all: Vec<str> = []
+    for message in cut.messages {
+        let text = std.bytes.Bytes.from_vec(message.bytes.clone()).into_str_lossy()
+        let how = match message.boundary { .Complete => "Complete", .Partial => "Partial", .Limit => "Limit", .Oversized { .. } => "Oversized" }
+        all.push("$how $text")
+    }
+    all
+}
+
+priv fn recorded(name: str, count: u64) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let rows: Vec<std.json.Value> = []
+    for line in std.sys.Fs.read_text("red/system/json_rpc/fixtures/$name.jsonl")?.lines() {
+        rows.push(std.json.Value.parse(line)?)
+    }
+    assert rows.len() == count
+    rows
+}
+
+priv fn stream_of(row: std.json.Value) -> Vec<u8> fails { NotFound } {
+    let bytes: Vec<u8> = []
+    let parts = row.get_view("stream").get()?
+    for i in 0..parts.len() {
+        let part = parts.at_view(i).get()?
+        let piece = piece_of(part)?
+        for _ in 0..part.get_view("times").get()?.as_u64().get()? { bytes.append_copy(piece) }
+    }
+    bytes
+}
+
+priv fn piece_of(part: std.json.Value) -> Vec<u8> fails { NotFound } {
+    if part.get_view("text") is .Some(text) { return std.bytes.of_str(text.as_str().get()?) }
+    let bytes: Vec<u8> = []
+    let list = part.get_view("bytes").get()?
+    for i in 0..list.len() { bytes.push(list.at_view(i).get()?.as_u64().get()?.to_u8()) }
+    bytes
+}
+
+/// What went wrong at the end, or an empty text.
+priv fn last_error(row: std.json.Value) -> str {
+    let name = if row.get_view("events").is_some() { "events" } else { "messages" }
+    let last = ""
+    if row.get_view(name) is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(event) && event.get_view("broken") is .Some(text) { last = text.as_str() ?? "" }
+        }
+    }
+    last
+}
+
+/// None if the recording failed later, because of the JSON inside. Then the rest of the stream was never read.
+priv fn framing_error(text: str) -> Option<Option<ReadError>> {
+    if text == "" { return .Some(.None) }
+    if text == "IO error: early eof" { return .Some(.Some(.UnexpectedEof)) }
+    let message = text.strip_prefix("LSP protocol error: ") ?? ""
+    if message.starts_with("LSP frame") || message.starts_with("LSP line") { return .Some(.Some(.Header(message.clone()))) }
+    .None
+}
+
+/// The body of a stream that has exactly a header and a body.
+priv fn whole_body(row: std.json.Value) -> Option<Vec<u8>> fails { NotFound } {
+    let parts = row.get_view("stream").get()?
+    if parts.len() != 2 { return .None }
+    let header = parts.at_view(0).get()?.get_view("text")
+    if !(header is .Some(text) && text.as_str().get()?.ends_with("\r\n\r\n")) { return .None }
+    let last = parts.at_view(1).get()?
+    let body = piece_of(last)?
+    if header is .Some(text) && text.as_str().get()? == "Content-Length: ${body.len()}\r\n\r\n" { .Some(body) } else { .None }
+}
+
+/// The recording has the length of requests and notifications, with the end of the line.
+priv fn check_lengths(row: std.json.Value, cut: Cut) needs { std.r#test.Asserts } fails { NotFound } {
+    let all = row.get_view("messages").get()?
+    for i in 0..all.len() {
+        let message = all.at_view(i).get()?
+        if message.get_view("broken").is_some() { continue }
+        assert cut.messages[i].boundary == .Complete
+        if message.get_view("bytes") is .Some(length) { assert length.as_u64() == .Some(cut.messages[i].bytes.len()) }
+    }
+}
+
+priv fn check_codex(row: std.json.Value, cut: Cut)
+    needs { std.r#test.Asserts } fails { NotFound, std.json.Bad }
+{
+    let all = row.get_view("messages").get()?
+    for i in 0..all.len() {
+        let expected = all.at_view(i).get()?
+        if expected.get_view("message") is .Some(value) && value.as_str().is_none() {
+            assert cut.messages[i].boundary == .Complete
+            assert std.json.Value.parse_bytes(cut.messages[i].bytes)? == value.clone()
+        }
+        if expected.get_view("oversized") is .Some(size) {
+            assert cut.messages[i].boundary == .Oversized { bytes: size.as_u64().get()? }
+        }
+        if expected.get_view("broken") is .Some(text) && text.as_str() == .Some("Codex app-server stopped in the middle of a frame") {
+            assert cut.messages[i].boundary == .Partial || cut.messages[i].boundary is .Oversized { .. }
+        }
+    }
+}

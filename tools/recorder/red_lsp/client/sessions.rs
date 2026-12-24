@@ -333,7 +333,7 @@ fn random_script(seed: u64) -> Value {
             10 => hover(),
             11 => on("diagnose", file),
             12 => json!({"do": "receive", "to": request, "message": {"jsonrpc": "2.0", "result": {"kind": "full", "items": []}}}),
-            13 => json!({"do": "receive", "to": request, "message": {"jsonrpc": "2.0", "error": {"code": [-32800, -32801, -32802, -1][random.below(4)], "message": "no"}}}),
+            13 => json!({"do": "receive", "to": request, "message": {"jsonrpc": "2.0", "error": {"code": ([-32800, -32801, -32802, -1][random.below(4)]), "message": "no"}}}),
             14 => receive(json!({"id": 9, "method": "workspace/diagnostic/refresh"})),
             _ => edit(file, json!([at(0, 0, 0, ["x", "世", "\n"][random.below(3)])])),
         });

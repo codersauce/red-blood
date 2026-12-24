@@ -2,7 +2,7 @@
 //! `setup` puts it at `src/lsp/workspace_edit/recorder.rs`.
 //!
 //! A case names its files, the edit, the open buffers, and what somebody else changes right before a step. In all texts,
-//! ROOT stands for the folder.
+//! ROOT stands for the folder, and AROUND for the one it's in.
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 use serde_json::{json, Map, Value};
@@ -33,7 +33,9 @@ fn answer(case: &Value) -> anyhow::Result<Value> {
     }
     let real = root.to_string_lossy().into_owned();
     let case: Value = serde_json::from_str(&case.to_string().replace("ROOT", &real))?;
-    let hide = |text: String| text.replace(&real, "ROOT");
+    // The folder around it has a random name, which shows up in messages about places outside.
+    let around = base.to_string_lossy().into_owned();
+    let hide = |text: String| text.replace(&real, "ROOT").replace(&around, "AROUND");
 
     let operations = super::super::workspace_edit_operations(&case["edit"])?;
     let open = case["open"].as_array().into_iter().flatten().enumerate().map(|(index, open)| OpenWorkspaceDocument {
@@ -115,7 +117,7 @@ fn files(root: &Path, below: &str) -> anyhow::Result<Value> {
         } else {
             let mode = entry.metadata()?.permissions().mode() & 0o777;
             let bytes = fs::read(entry.path())?;
-            let content = if bytes.len() > 1000 { json!(bytes.len()) } else { json!(String::from_utf8_lossy(&bytes)) };
+            let content = text(&String::from_utf8_lossy(&bytes));
             all.insert(name, json!([mode, content]));
         }
     }
@@ -126,8 +128,8 @@ fn told(document: &PreparedWorkspaceDocument) -> Value {
     let batches: Vec<Vec<Value>> = document.edit_batches.iter().map(|batch| {
         batch.iter().map(|edit| json!([edit.start, edit.end, edit.new_text])).collect()
     }).collect();
-    json!({"index": document.index, "original_uri": document.original_uri, "uri": document.uri, "before": document.original_contents,
-        "after": document.contents, "text_changed": document.text_changed, "batches": batches})
+    json!({"index": document.index, "original_uri": document.original_uri, "uri": document.uri, "before": text(&document.original_contents),
+        "after": text(&document.contents), "text_changed": document.text_changed, "batches": batches})
 }
 
 fn uri(name: &str) -> String {
@@ -270,7 +272,7 @@ fn random_cases() -> Vec<Value> {
         let mut files = json!({"dir/": "folder"});
         for name in names {
             if random.below(3) > 0 {
-                files[name] = json!({"text": format!("{name}\n世 1\n"), "mode": [0o644, 0o600, 0o755][random.below(3)]});
+                files[name] = json!({"text": format!("{name}\n世 1\n"), "mode": ([0o644, 0o600, 0o755][random.below(3)])});
             }
         }
         let changes = (0..1 + random.below(5)).map(|_| {
@@ -286,4 +288,9 @@ fn random_cases() -> Vec<Value> {
         let more = if random.below(2) == 0 { json!({}) } else { json!({"fail_at": random.below(3)}) };
         case(files, changes, more)
     }).collect()
+}
+
+/// A text, or the size of a long one.
+fn text(contents: &str) -> Value {
+    if contents.len() > 1000 { json!(contents.len()) } else { json!(contents) }
 }

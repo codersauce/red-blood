@@ -23,6 +23,7 @@ It runs the steps in order and then ends with status 0. PIDS is a file that gets
     exit=N kill=N   end with a status or a signal
     print-signals   print which signals are blocked or ignored
     print-files     print the numbers of all open files
+    print-group     print "own" if this process leads a process group, else "shared"
 """
 import os
 import signal
@@ -86,6 +87,8 @@ def run(pids, name, value):
         write(1, f"blocked {blocked} ignored {sorted(set(ignored) - {signal.SIGPIPE, signal.SIGXFSZ})}\n".encode())
     elif name == "print-files":
         write(1, " ".join(str(number) for number in range(256) if is_open(number)).encode())
+    elif name == "print-group":
+        write(1, b"own" if os.getpgrp() == os.getpid() else b"shared")
     else:
         sys.exit(f"stand_in.py: unknown step {name}")
 

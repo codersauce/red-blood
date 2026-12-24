@@ -237,9 +237,11 @@ fn text_edits() -> Vec<Value> {
 fn random_edit(random: &mut Random, text: &str) -> TextEdit {
     let units: Vec<usize> = text.split('\n').map(|line| line.encode_utf16().count()).collect();
     let mut place = || {
-        let line = random.below(units.len() + usize::from(random.below(30) == 0));
+        let past_the_end = usize::from(random.below(30) == 0);
+        let line = random.below(units.len() + past_the_end);
         let width = units.get(line).copied().unwrap_or(0);
-        Position { line, character: random.below(width + 1 + usize::from(random.below(25) == 0)) }
+        let too_far = usize::from(random.below(25) == 0);
+        Position { line, character: random.below(width + 1 + too_far) }
     };
     let (mut start, mut end) = (place(), place());
     if (start.line, start.character) > (end.line, end.character) && random.below(20) > 0 {

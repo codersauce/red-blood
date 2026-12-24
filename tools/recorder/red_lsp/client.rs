@@ -3,6 +3,7 @@
 use tokio::io::BufReader;
 
 use super::*;
+use crate::lsp::ParsedNotification;
 use crate::recorder::lines;
 use crate::recorder::lsp::{bodies, Stream};
 

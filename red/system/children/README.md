@@ -44,11 +44,12 @@ tickets up to its number. Retry Full on credit. InputFailed fails the rest.
 Call close_input for EOF, stop to cancel, or release if you stop reading.
 For JSON-RPC plugin diagnostics use Tail with MAX_DIAGNOSTIC_BYTES (16 KiB).
 
-Only run waits. Call it on a worker with Some(service), or directly in a
-standalone CLI with None. No timeout is required. Cancellation still applies.
+Only `Service.run` and `run_alone` wait. The editor calls the first on a
+worker, the command line the second. No timeout is required. Cancelling the
+worker's task stops the command.
 ```blood
 let spec = Spec { argv: move argv, group: .Shared, stderr: .Null }
-let report = run(.Some(service), move spec, b"", { stream, bytes =>
+let report = service.run(move spec, b"", { stream, bytes =>
     accept_chunk(stream, bytes)
 })?
 ```
