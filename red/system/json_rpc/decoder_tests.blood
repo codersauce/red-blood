@@ -1,0 +1,109 @@
+// Reader tests from src/lsp/client.rs and the nesting cases recorded in
+// fixtures/language_server.jsonl. Claim and publish bracket an unlocked parse.
+namespace red.system.json_rpc
+
+priv const CANCELLED_REPLY: str = r#"{"jsonrpc":"2.0","id":42,"error":{"code":-32802,"message":"server cancelled the request","data":{"retriggerRequest":true}}}"#
+
+test "process_lsp_message_preserves_error_response_id" {
+    let decoder = Decoder.new()
+    defer Decoder.close(move decoder)
+    let ticket = decoder.submit(LSP, std.bytes.of_str(CANCELLED_REPLY)).get()?
+    assert decoder.take(ticket)?.is_none()
+    let (key, body) = decoder_claim(decoder).get()?
+    assert key == ticket
+    assert decoder.take(ticket)?.is_none()
+    assert decoder_publish(decoder, key, try decode(body.options, body.bytes))
+
+    let answer = decoder.take(ticket)?.get()?
+    let .Ok(.Some(.Error { id, envelope })) = answer else {
+        assert false
+        return
+    }
+    assert id.get()?.as_i64() == .Some(42)
+    let error = envelope.get_view("error").get()?
+    assert error.get_view("code").get()?.as_i64() == .Some(-32802)
+    assert error.get("data")? == std.json.Value.parse(r#"{"retriggerRequest":true}"#)?
+    assert (try decoder.take(ticket)).is_err()
+}
+
+test "process_lsp_message_rejects_invalid_utf8_and_malformed_responses" {
+    let invalid: Vec<Vec<u8>> = [
+        [0xff, 0xfe],
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":"wrong","result":{}}"#),
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1}"#),
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"error":{"message":"missing code"}}"#),
+        std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603}}"#),
+    ]
+    let decoder = Decoder.new()
+    defer Decoder.close(move decoder)
+    for bytes in move invalid {
+        let ticket = decoder.submit(LSP, move bytes).get()?
+        let (key, body) = decoder_claim(decoder).get()?
+        assert decoder_publish(decoder, key, try decode(body.options, body.bytes))
+        assert decoder.take(ticket)?.get()?.is_err()
+    }
+}
+
+test "cancel and shutdown invalidate even a claimed ticket" {
+    let decoder = Decoder.new()
+    defer Decoder.close(move decoder)
+    let first = decoder.submit(LSP, std.bytes.of_str(CANCELLED_REPLY)).get()?
+    let (key, body) = decoder_claim(decoder).get()?
+    decoder.cancel(first)
+    let queued = decoder.submit(LSP, std.bytes.of_str(CANCELLED_REPLY)).get()?
+    decoder.cancel(queued)
+    let second = decoder.submit(LSP, std.bytes.of_str(CANCELLED_REPLY)).get()?
+    assert !decoder_publish(decoder, key, try decode(body.options, body.bytes))
+    assert (try decoder.take(first)).is_err()
+
+    let (next, pending) = decoder_claim(decoder).get()?
+    assert next == second
+    decoder.shutdown()
+    assert !decoder_publish(decoder, next, try decode(pending.options, pending.bytes))
+    assert (try decoder.take(second)).is_err()
+    assert decoder.submit(LSP, []).is_none()
+}
+
+test "release after publication discards only that answer" {
+    let decoder = Decoder.new()
+    defer Decoder.close(move decoder)
+    let first = decoder.submit(LSP, std.bytes.of_str(CANCELLED_REPLY)).get()?
+    let second = decoder.submit(LSP, std.bytes.of_str(CANCELLED_REPLY)).get()?
+    for ticket in [first, second] {
+        let (key, body) = decoder_claim(decoder).get()?
+        assert key == ticket
+        assert decoder_publish(decoder, key, try decode(body.options, body.bytes))
+    }
+    decoder.cancel(first)
+    assert (try decoder.take(first)).is_err()
+    assert decoder.take(second)? is .Some(.Ok(.Some(.Error { .. })))
+}
+
+test "one worker wakes once per body and survives the recursion limit" {
+    provide { std.tasks.PoolTasks } {
+        let decoder = Decoder.new()
+        defer Decoder.close(move decoder)
+        let wakes = std.sync.Channel.new<bool>(4)
+        defer std.sync.Channel.release(move wakes)
+        let tickets: Vec<Ticket> = []
+        for depth in [128u64, 127u64] {
+            let body = "[".repeat(depth)
+            body.push("]".repeat(depth))
+            tickets.push(decoder.submit(LSP, std.bytes.of_str(body)).get()?)
+        }
+        scope {
+            let worker = fork { serve_counted(decoder, wakes) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer decoder.shutdown()
+            assert wakes.recv_timeout(5_000_000_000).is_ok()
+            assert decoder.take(tickets[0])? is .Some(.Err(.InvalidJson { .. }))
+            assert wakes.recv_timeout(5_000_000_000).is_ok()
+            assert decoder.take(tickets[1])? is .Some(.Ok(.None))
+        }
+        assert wakes.len() == 0
+    }
+}
+
+priv fn serve_counted(decoder: Decoder, wakes: std.sync.Channel<bool>) {
+    decoder.serve({ => assert wakes.try_send(true).is_ok() })
+}
