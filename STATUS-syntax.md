@@ -1,21 +1,29 @@
 # The second port session: where the work stands
 
-On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-24, night.
+On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-24, morning.
 
-**Ready to merge:** a215104, branch `phase-6-ready`, on top of `main` at d1c3850. It holds the program service, the move of the formatter and of Explore's `git` to it, and the JSON-RPC connection.
+**Ready to merge:** nothing new yet. The language servers without their installer (`phase-6-servers`) are being checked.
 
-**Second part, needs a change in your files:** 1d0350a, branch `phase-6-downloads`, on top of the first. It moves `curl` and the `git clone` of packages. Merge it together with `git apply tasks/hookup-downloads.patch`, as described under "For the hook-up".
+Merged into `main` already: the program service with the JSON-RPC connection (a215104), and downloads (1d0350a).
 
-**Checked,** on exactly these commits:
+## Files I'm changing
 
-| | macOS | Linux |
-|---|---|---|
-| `blood check`, lint | nothing found | nothing found |
-| Tests | 1,748, all pass | all pass; `red/editor` is left out there, since it has unported parts |
-| 283 recordings of whole sessions | all match | - |
-| Second part with the patch | 251 tests of plugins, command line and system, and 18 real packs | the same tests, 252 there |
+Before each area I read the same list at the top of the first session's `STATUS.md`.
 
-One test on each system hit its time limit because the Mac was busy: `rust indents after edits agree with Rust` on macOS and `An archive holds at most 1,024 entries, with folders` on Linux. Both pass alone. Neither has anything to do with this work.
+- `red/lsp/`, `red/language/`, `tools/recorder/red_lsp/`, `tools/real-servers`
+- Nothing in `red/editor` yet
+
+## Decided overnight
+
+On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
+
+- Nothing yet.
+
+## The order from here
+
+1. Hand over the language servers and Copilot (`phase-6-servers`).
+2. Finish the installer of language servers and hand it over.
+3. In `red/editor`, one area at a time and on top of the current `main`, once the first session's last commits of 3d are in it: the colors in the window, syntax motions and text objects, indentation, diagnostics, completion, hover, and the rest of phases 5 and 6.
 
 # Phase 6, "Language servers", and the program service
 
@@ -50,7 +58,7 @@ All five steps are done.
 
 E is in `red/lsp/`, not in `red/editor/lsp/`, because it needs nothing from the editor, and the caller says what a request is for with a type of its own.
 
-**Where they stand:** A to F are done and merged on `phase-6`. They come with the next handover. G and H are next, then step 5 below.
+**Where they stand:** A to F and H are done, and so is step 5 below. G is in work: its recordings and tests are there, two Codex jobs write the code.
 
 ### Recordings
 
@@ -95,9 +103,13 @@ Completion, snippets, hover, signature help, rename, code actions, showing diagn
 
 **Can't be stopped:** a program that leaves its group with `setsid` survives, as in Rust red.
 
-## For the hook-up
+## Language servers
 
-**Downloads (`phase-6-downloads`).** There, `curl` and the `git clone` of packages use the service too. It only compiles together with changes to three of your files, so it's a branch of its own, on top of `phase-6-ready`. `tasks/hookup-downloads.patch` has the changes: `run_utility` opens a service for `red plugin`, `Host` in `red/program.blood` gets three more services, and the tests of `red/cli/plugins` use the bundle of the package tests. With the patch, everything compiles, lint is clean and the tests pass. `tools/compare-packs` finds no difference to Rust red either: 31 commands and all 18 packs, over the real network.
+`red/lsp/`: 659 recorded workspace edits, all recorded sessions with one server, and Rust's own tests of the manager. Five tests talk to a small server that runs as a real program: edits, long texts, a server that ends, one that stops listening, and one that isn't there. They found a mistake that the scripted ones couldn't see: if a server's program was missing, the port said "operation cancelled" instead of naming the program and what to do. That's fixed.
+
+`tools/real-servers` asks the installed rust-analyzer and TypeScript server, each in a small project: hover, definition, references, rename, symbols, formatting, and problems after an edit. Both give the right answers, also behind an emoji, where positions are easy to get wrong. It takes about ten seconds.
+
+## For the hook-up
 
 **The editor's service**, for the first caller in `red/editor`:
 
@@ -107,6 +119,15 @@ Completion, snippets, hover, signature help, rename, code actions, showing diagn
 - Workers that format, index or install get `Programs.Shared(service)`. Never provide it to the main loop, because `run` waits.
 - `Host` needs `std.sys.Poll.Live`, `std.os.KqueueSys` and `red.system.children.Native`.
 - A layer can't borrow a local variable that holds a lock. Pass the service to another function and provide the layer there, as `run_plugin` does in the patch.
+
+**Language servers**, for the first caller in `red/editor`. `red/lsp/live_tests.blood` does all of this with real programs, so start from there:
+
+- One `red.system.json_rpc.Decoder` next to the service, with a task for `decoder.serve(notify)`. Both `notify` only wake the main loop.
+- `ServerPrograms.Live(service, decoder)` has to live as long as the servers, not only for one round of the loop.
+- `LspManager<C>` holds all servers. `C` is the editor's own type for why it asked. The answer brings it back, so the 16 fields of `editor.rs` aren't needed (16).
+- `discover(file)` gives a job for a worker with `Programs.Shared`, which calls `prepare_launches`. The main loop then calls `attach` and `did_open`.
+- In each round, call `poll` with a `Turn` until it returns None. If `turn.again` is set, start another round at once. Otherwise sleep until the next wake or `turn.deadline`.
+- On quitting, call `manager.shutdown()` and poll on until `closed()`. That takes about a second and a half for a server that no longer listens.
 
 # Phase 5, "Syntax"
 

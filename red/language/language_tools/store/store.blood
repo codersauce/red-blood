@@ -23,12 +23,34 @@ pub fn effective_formatter(
     id: str,
     file: Option<view std.path.OsPath>
 ) -> Option<view red.config.LanguageFormatterConfig> from { config } needs { std.sys.Fs } {
-    if file is .Some(path) && config.languages.get_view(id) is .Some(language) {
-        if language.formatter is .Some(formatter) {
-            let _root = red.syntax.formatter.workspace_root(path, formatter.root_markers)
-        }
+    let .Some(language) = config.languages.get_view(id) else { return .None }
+    let .Some(choices) = config.package_tools.formatters.get_view(id) else {
+        if borrowed(language.formatter) is .Some(original) { return .Some(original) }
+        return .None
     }
-    todo.port("src/language_tools/store.rs:169 formatter")
+    let global = std.path.OsPath.new()
+    if borrowed(language.formatter) is .Some(original) {
+        if file is .Some(path) {
+            let root = red.syntax.formatter.workspace_root(path, original.root_markers)
+            if red.syntax.formatter.project_command(original.command, root).is_some() { return .Some(original) }
+            if choices.get_view(root) is .Some(selected) { return .Some(selected) }
+        }
+        if choices.get_view(global) is .Some(selected) { return .Some(selected) }
+        return .Some(original)
+    }
+    if file is .Some(path) {
+        let markers: Vec<str> = []
+        let first = true
+        choices.for_each { _, format =>
+            if first {
+                markers = format.root_markers.clone()
+                first = false
+            }
+        }
+        let root = red.syntax.formatter.workspace_root(path, markers)
+        if choices.get_view(root) is .Some(selected) { return .Some(selected) }
+    }
+    choices.get_view(global)
 }
 
 /// Configuration assembly only. Unreadable stores are ignored.
@@ -43,19 +65,67 @@ priv fn apply_tools(
     config.lsp.profile_servers.clear()
     let .Ok(store) = try load_store(dir) else { return }
     if store.choices.is_empty() && store.groups.is_empty() { return }
-    todo.port<()>("src/language_tools/store.rs:211 apply")
+    let claimed = Set.new<str>()
+    for package in packages {
+        package.manifest.languages.for_each { id, lang =>
+            if !config.package_language_ids.contains(id) || !config.languages.contains(id)
+                || !claimed.insert(id.clone()) { return }
+            if lang.lsp is .Some(lsp) {
+                let name = lsp.server ?? id.clone()
+                if !explicit.contains(name) && lsp.command is .Some(command) {
+                    apply_server_choices(mut config, name, command, store, tool_key(package, id, "lsp"))
+                }
+            }
+            if lang.formatter is .Some(format) {
+                visit_launches(store, tool_key(package, id, "formatter")) { root, selected =>
+                    put_formatter(mut config, id, root, installed_formatter(selected, format), true)
+                }
+            }
+        }
+    }
+    apply_profiles(mut config, packages, store)
+}
+
+priv fn apply_server_choices(
+    mut config: red.config.Config,
+    name: str,
+    command: str,
+    store: Store,
+    key: str
+) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(original) = config.lsp.servers.get_cloned(name) else { return }
+    if command != original.command { return }
+    visit_launches(store, key) { root, selected =>
+        let server = original.clone()
+        use_installation(mut server, selected)
+        if root.is_empty() {
+            config.lsp.servers.insert(name.clone(), move server)
+        } else {
+            config.lsp.project_servers.insert(red.lsp.workspace_key(name, root), move server)
+        }
+    }
 }
 
 priv fn load_store(dir: std.path.OsPath) -> Store needs { std.sys.Fs } fails { ToolError } {
     let path = dir.join_str("language-tools.json")
     let saved = red.system.private_storage.read_json<Store>(path, "language tools", TOOL_STORE_LIMIT) catch {
-        error => fail ToolError { message: storage_message(error) }
+        red.system.private_storage.Error.Json(bad) => fail problem(store_json_message(bad, read_prefix(path, TOOL_STORE_LIMIT)?))
+        error => fail problem(storage_message(error))
     }
     saved ?? Store { choices: Map.new(), groups: Map.new(), upstream: Map.new() }
 }
 
 priv fn storage_message(error: red.system.private_storage.Error) -> str {
-    todo.port("src/private_storage.rs, how anyhow tells its errors")
+    match error {
+        .Io(io) => io_failure(io).message
+        .Invalid(message) => message.clone()
+        .Json(bad) => "expected ${bad.expected} at byte ${bad.at}"
+        .Write(write) => match write.cause {
+            .Io(io) => io_failure(io).message
+            .Rejected(message) => message.clone()
+            .TooLarge { size, limit } => "file too large ($size bytes, limit $limit)"
+        }
+    }
 }
 
 /// Under the workspace lock, reload, apply the change and atomically replace the bounded file.
@@ -73,50 +143,137 @@ priv fn modify_store(
     fail error
 }
 
-priv fn visit_launches(store: Store, key: str, visit: (std.path.OsPath, Installation) -> ()) {
-    todo.port("src/language_tools/store.rs:197 launches")
+priv fn visit_launches(
+    store: Store,
+    key: str,
+    visit: (std.path.OsPath, Installation) -> ()
+) needs { std.sys.Fs, std.sys.Env } {
+    for name in matching_keys(store.choices, key) {
+        if store.choices.get_view(name) is .Some(choice) && valid_installation(choice.active) {
+            visit(scope_path(name), choice.active)
+        }
+    }
+}
+
+priv fn matching_keys<T>(records: Map<str, T>, base: str) -> Vec<str> {
+    let keys = [key.clone() for key in records.keys_view() if key.starts_with(base)]
+    keys.sort()
+    move keys
+}
+
+priv fn scope_path(key: str) -> std.path.OsPath {
+    let .Ok(at) = try key.find(":") else { return std.path.OsPath.new() }
+    std.path.OsPath.from_str(key[at + 1..])
+}
+
+priv fn put_formatter(
+    mut config: red.config.Config,
+    id: str,
+    root: std.path.OsPath,
+    move format: red.config.LanguageFormatterConfig,
+    replace: bool
+) {
+    let choices = config.package_tools.formatters.remove(id) ?? std.BTreeMap.new()
+    if replace || !choices.contains(root) { choices.insert(root.clone(), move format) }
+    config.package_tools.formatters.insert(id.clone(), move choices)
+}
+
+priv fn use_installation(mut server: red.config.LanguageServerConfig, file: Installation) {
+    server.command = file.path.clone()
+    if file.k1_home is .Some(home) { server.env.insert("K1_HOME", home.clone()) }
 }
 
 /// SHA-256 of serde_json compact bytes. Object ordering is part of the key.
 priv fn tool_hash(value: std.json.Value) -> str {
-    todo.port("src/language_tools/store.rs:21 hash")
+    red.system.publication.hex_digest(value.encode())
 }
 
 priv fn digest(path: std.path.OsPath) -> str needs { std.sys.Fs } fails { ToolError } {
-    let _metadata = try std.sys.Fs.stat_follow_os(path)
-    fail todo.port<ToolError>("src/language_tools/store.rs:25 digest")
+    let info = std.sys.Fs.stat_follow_os(path) catch { error => fail io_failure(error) }
+    if info.kind != .File || info.len > MAX_TOOL_BYTES { fail problem("not a regular tool file") }
+    let file = std.sys.Fs.open_os(path, .Read) catch { error => fail io_failure(error) }
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.crypto.Sha256.new()
+    let remaining = info.len
+    let buffer = std.bytes.Bytes.new()
+    while remaining > 0 {
+        buffer.clear()
+        let n = std.sys.Fs.read_some_max(file, mut buffer, remaining) catch { error => fail io_failure(error) }
+        if n == 0 { break }
+        hash.update(buffer)
+        remaining -= n
+    }
+    std.enc.hex_str(hash.finish())
 }
 
 priv fn tool_origin(package: red.plugin.ActivePackage) -> str {
-    todo.port("src/language_tools/store.rs:36 origin")
+    match package.source {
+        .GitHub { repository, .. } => "github:$repository"
+        .Path(path) => "path:${path.to_str_lossy()}"
+        .Catalog { catalog_url, .. } => "catalog:$catalog_url:${package.manifest.plugin.repository ?? ""}"
+    }
 }
 
 priv fn tool_key(package: red.plugin.ActivePackage, id: str, role: str) -> str {
-    todo.port("src/language_tools/store.rs:47 key")
+    let .Some(language) = package.manifest.languages.get_view(id) else {
+        assert false
+        return ""
+    }
+    tool_hash(json_list([.Str(tool_origin(package)), .Str(package.manifest.plugin.id.as_str().to_owned()),
+        .Str(id.clone()), .Str(role.clone()), launch_value(language, role),
+        .Str(red.syntax.highlighter.host_target())]))
 }
 
 priv fn scoped(key: str, project: Option<view std.path.OsPath>) -> str {
-    todo.port("src/language_tools/store.rs:161 scoped")
+    if project is .Some(path) { return "$key:${path.to_str_lossy()}" }
+    key.clone()
 }
 
 priv fn external_installation(
     path: std.path.OsPath,
     command: str
 ) -> Installation needs { std.sys.Fs } fails { ToolError } {
-    let _sha256 = digest(path)?
-    fail todo.port<ToolError>("src/language_tools/store.rs:78 external")
+    let absolute = absolute_path(path)?
+    let home: Option<str> = .None
+    if command == "k1lsp" {
+        let .Some(root) = k1_home(absolute) else { fail problem("Missing K1 modules") }
+        home = .Some(root.to_str_lossy())
+    }
+    Installation {
+        path: absolute.to_str_lossy(), sha256: digest(absolute)?, k1_home: move home,
+        artifact: .None, version: .None, plugins: Map.new(), required: [], hashes: Map.new()
+    }
 }
 
 priv fn valid_installation(installation: Installation) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let _executable = red.system.utils.find_executable(installation.path)
-    todo.port("src/language_tools/store.rs:97 valid")
+    let path = std.path.OsPath.from_str(installation.path)
+    if !path.is_absolute() || red.system.utils.find_executable(installation.path).is_none() { return false }
+    if !((try digest(path)) is .Ok(actual) && actual == installation.sha256) { return false }
+    for required in installation.required {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(required))).is_err() { return false }
+    }
+    for name in installation.hashes.keys_view() {
+        let .Ok(actual) = try digest(std.path.OsPath.from_str(name)) else { return false }
+        if installation.hashes.get_view(name) is .Some(hash) && hash != actual { return false }
+    }
+    for plugin in installation.plugins.values_view() {
+        if !is_tool_file(std.path.OsPath.from_str(plugin)) { return false }
+    }
+    true
 }
 
 priv fn installed_formatter(
     installation: Installation,
     format: red.config.LanguageFormatterConfig
 ) -> red.config.LanguageFormatterConfig {
-    todo.port("src/language_tools/store.rs:109 format")
+    let result = format.clone()
+    result.command = installation.path.clone()
+    for arg in mut result.args {
+        if arg.starts_with("--plugin=") && installation.plugins.get_view(arg[9..]) is .Some(path) {
+            arg = "--plugin=$path"
+        }
+    }
+    move result
 }
 
 priv fn reviewed_bytes(
@@ -137,4 +294,8 @@ priv fn lock_store(
     red.system.private_storage.WorkspaceLock.acquire(path) catch { error =>
         fail todo.port<ToolError>("src/language_tools/store.rs:151 modify")
     }
+}
+
+priv fn borrowed<T>(value: Option<T>) -> Option<view T> from { value } {
+    match value { .Some(item) => .Some(item), .None => .None }
 }

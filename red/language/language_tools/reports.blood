@@ -1,6 +1,22 @@
 // Offline inventory. Run filesystem discovery on a worker. From src/language_tools/mod.rs.
 namespace red.language
 
+// Keep the manifest command and arguments for future reviews, even if the
+// current route uses a managed executable or expanded plugin paths.
+priv struct Route {
+    priv role: str
+    priv original: str
+    priv args: Vec<str>
+    priv command: str
+    priv effective_args: Vec<str>
+    priv project: Option<std.path.OsPath>
+    priv path: Option<std.path.OsPath>
+    priv k1: Option<std.path.OsPath> = .None
+    priv local: bool = false
+    priv overridden: bool
+    priv disabled: bool
+}
+
 /// Worker only. No program executes during diagnosis.
 pub fn inspect(
     config_dir: std.path.OsPath,
@@ -28,11 +44,285 @@ pub fn reports(
     group: str
 ) -> Vec<Tool> needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
     let store = load_store(config_dir)?
-    let _inventory = try red.plugin.PluginPackageManager.new(config_dir).inventory()
-    let _rust = builtin(config_dir, config, store, file, scoped)
-    fail todo.port<ToolError>("src/language_tools/mod.rs:253 reports")
+    let absolute: Option<std.path.OsPath> = if file is .Some(path) { .Some(absolute_path(path)?) } else { .None }
+    let packages = red.plugin.PluginPackageManager.new(config_dir).inventory() catch {
+        error => fail problem(move error.message)
+    }
+    packages.sort_by { a, b => a.0.id.as_str().cmp(b.0.id.as_str()) }
+    let seen = Set.new<str>()
+    let result: Vec<Tool> = []
+    for pair in move packages {
+        let (installed, manifest) = move pair
+        if !installed.has_languages || installed.is_legacy_python_pack() { continue }
+        let enabled = installed.enabled && installed.compatible
+            && !config.disabled_plugins.contains(installed.id.as_str())
+        let package = red.plugin.ActivePackage {
+            root: move installed.package_root, source: move installed.source, manifest
+        }
+        let meta = try metadata(package.root)
+        let data: Option<[toml.Entry]> = if meta is .Ok(.Some(entries)) { .Some(entries.view_of()) } else { .None }
+        let stamp = snapshot(package, config_dir, data)
+        package.manifest.languages.for_each { id, lang =>
+            let effective = enabled && seen.insert(id.clone()) && config.package_language_ids.contains(id)
+            // Avoid hashing unrelated installed tools to open a focused prompt.
+            if !group.is_empty() && id != group && package.manifest.plugin.id.as_str() != group { return }
+            if lang.lsp is .Some(lsp) {
+                let route = server_route(config, id, lsp, borrowed(absolute), enabled, effective)
+                let tool = diagnose(config_dir, package, id, stamp, meta, store, scoped, move route)
+                if meta is .Ok(.Some(entries)) {
+                    let base = tool_key(package, id, "lsp")
+                    attach_profiles(mut tool, entries, config, store, base, borrowed(absolute), .Some(lsp))
+                }
+                result.push(move tool)
+            }
+            if lang.formatter is .Some(format) {
+                let route = formatter_route(config, id, format, borrowed(absolute), enabled, effective)
+                result.push(diagnose(config_dir, package, id, stamp, meta, store, scoped, move route))
+            }
+        }
+    }
+    if (group is "" | "rust" | "builtin-rust") && !seen.contains("rust")
+        && builtin(config_dir, config, store, borrowed(absolute), scoped) is .Some(rust) {
+        result.push(move rust)
+    }
+    finish_inventory(mut result, store)
+    move result
+}
+
+priv fn finish_inventory(mut result: Vec<Tool>, store: Store) {
+    for tool in mut result {
+        if tool.check_source() is .Some(source) {
+            tool.has_upstream = true
+            if store.upstream.get_view(tool_hash(source)) is .Some(info) {
+                tool.latest = .Some(info.latest.clone())
+                tool.upstream_checked_at = .Some(info.checked_at)
+            }
+        }
+    }
+    result.sort_by { a, b =>
+        if a.package != b.package { a.package.cmp(b.package) }
+        else if a.language != b.language { a.language.cmp(b.language) }
+        else { a.role.cmp(b.role) }
+    }
+}
+
+priv fn server_route(
+    config: red.config.Config,
+    id: str,
+    lsp: red.config.LanguageLspConfig,
+    file: Option<view std.path.OsPath>,
+    enabled: bool,
+    effective: bool
+) -> Route needs { std.sys.Fs, std.sys.Env } {
+    let name = lsp.server ?? id.clone()
+    let original = lsp.command.clone() ?? name.clone()
+    let server = config.lsp.servers.get_view(name)
+    let project: Option<std.path.OsPath> = .None
+    if file is .Some(path) && server is .Some(settings) {
+        let start = parent_path(path) ?? path.to_owned()
+        let root = red.lsp.marker_workspace_root(start, server_config(settings))
+        let key = red.lsp.workspace_key(name, root)
+        if config.lsp.project_servers.get_view(key) is .Some(local) { server = .Some(local) }
+        project = .Some(move root)
+    }
+    let command = if server is .Some(settings) { settings.command.clone() } else { original.clone() }
+    let args = if server is .Some(settings) { settings.args.clone() } else { lsp.args.clone() }
+    let env: view std.BTreeMap<str, str> = if server is .Some(settings) { settings.env } else { lsp.env }
+    let path = red.system.utils.find_executable_with_path(command, env.get_view("PATH"))
+    Route {
+        role: "lsp", original, command, args: lsp.args.clone(), effective_args: move args,
+        project, path, disabled: !enabled || !config.lsp.enabled,
+        overridden: !effective || config.package_tools.explicit.contains(name) || lsp.command.is_none(),
+        k1: if env.get_view("K1_HOME") is .Some(home) { .Some(std.path.OsPath.from_str(home)) } else { .None }
+    }
+}
+
+priv fn formatter_route(
+    config: red.config.Config,
+    id: str,
+    original: red.config.LanguageFormatterConfig,
+    file: Option<view std.path.OsPath>,
+    enabled: bool,
+    effective: bool
+) -> Route needs { std.sys.Fs, std.sys.Env } {
+    let format: view red.config.LanguageFormatterConfig = if effective_formatter(config, id, file) is .Some(f) {
+        f
+    } else { original }
+    let project: Option<std.path.OsPath> = .None
+    let local = false
+    let path = if file is .Some(document) {
+        let root = red.syntax.formatter.workspace_root(document, format.root_markers)
+        local = red.syntax.formatter.project_command(format.command, root).is_some()
+        let resolved = red.syntax.formatter.resolve_command(format.command, root)
+        project = .Some(move root)
+        move resolved
+    } else { red.system.utils.find_executable(format.command) }
+    Route {
+        role: "formatter", original: original.command.clone(), args: original.args.clone(),
+        command: format.command.clone(), effective_args: format.args.clone(), project, path, local,
+        disabled: !enabled || config.formatting.provider == .Lsp, overridden: !effective
+    }
+}
+
+priv fn diagnose(
+    dir: std.path.OsPath,
+    package: red.plugin.ActivePackage,
+    id: str,
+    stamp: str,
+    meta: Result<Option<Vec<toml.Entry>>, ToolError>,
+    store: Store,
+    project_scope: bool,
+    move route: Route
+) -> Tool needs { std.sys.Fs, std.sys.Env } {
+    let base = tool_key(package, id, route.role)
+    let project_key = scoped(base, borrowed(route.project))
+    let scoped_choice = store.choices.contains(project_key) || store.groups.contains(project_key)
+    let project: Option<std.path.OsPath> = if project_scope || scoped_choice {
+        route.project.clone()
+    } else { .None }
+    let key = scoped(base, borrowed(project))
+    let choice = store.choices.get_view(key)
+    let active = if choice.is_some() { choice } else { store.choices.get_view(base) }
+    let intact = active is .Some(saved) && valid_installation(saved.active)
+    let using: Option<view Installation> = if intact && !route.overridden && active is .Some(saved)
+        && route.path is .Some(path) && path.eq_bytes(saved.active.path) { .Some(saved.active) } else { .None }
+    let notes: Vec<str> = []
+    let recipe = report_recipe(meta, id, route.role, mut notes)
+    let can_locate = !route.disabled && !route.overridden && !route.local
+    let paths = if can_locate && route.path.is_none() { candidates(route.original) } else { [] }
+    let installed = detected_version(using, borrowed(route.path), borrowed(recipe))
+    let recommended = recommended_version(borrowed(recipe))
+    let compatible = compatible_version(borrowed(recipe))
+    let latest = active is .Some(saved) && saved.latest
+    let comparison = compared_status(borrowed(recipe), installed, recommended, latest)
+    let status = route_status(route, active.is_some() && !intact, paths.is_empty(),
+        recipe.is_some(), move comparison, mut notes)
+    let source = route_source(route, using)
+    let can_rollback = can_locate && choice is .Some(saved) && saved.previous is .Some(previous)
+        && valid_installation(previous)
+    let context = Context {
+        dir: dir.clone(), key, snapshot: stamp.clone(), args: move route.args, recipe,
+        choice: if choice is .Some(record) { .Some(record.to_owned()) } else { .None },
+        group: .None, builtin: false
+    }
+    Tool {
+        package: package.manifest.plugin.id.as_str().to_owned(), language: id.clone(),
+        role: move route.role, command: if route.overridden { move route.command } else { move route.original },
+        path: move route.path, source, origin: tool_origin(package), project, status, installed,
+        recommended, compatible, candidates: move paths, can_locate, can_forget: choice.is_some(), can_rollback,
+        instructions: if notes.is_empty() { .None } else { .Some(clean(std.text.join(notes, " "))) },
+        context: Box.new(move context), ..Tool.default()
+    }
+}
+
+priv fn report_recipe(
+    meta: Result<Option<Vec<toml.Entry>>, ToolError>,
+    id: str,
+    role: str,
+    mut notes: Vec<str>
+) -> Option<Recipe> {
+    let result = match meta {
+        .Ok(.Some(data)) => try parse_recipe(data, id, role)
+        .Ok(.None) => return .None
+        .Err(error) => {
+            notes.push("Ignoring red-tools.toml: ${error.message}")
+            return .None
+        }
+    }
+    match move result {
+        .Err(error) => {
+            notes.push("Ignoring red-tools.toml: ${error.message}")
+            .None
+        }
+        .Ok(.None) => .None
+        .Ok(.Some(recipe)) => {
+            if recipe.instructions is .Some(info) { notes.push(info.clone()) }
+            if !recipe.components.is_empty() { notes.push("Check components: ${std.text.join(recipe.components, ", ")}") }
+            if recipe.method == "archive" && select_release(recipe, true).is_none() {
+                notes.push("No download for ${red.syntax.highlighter.host_target()}")
+            }
+            .Some(move recipe)
+        }
+    }
+}
+
+priv fn route_source(route: Route, using: Option<view Installation>) -> str {
+    if route.overridden { return "user" }
+    if route.local { return "project" }
+    if using is .Some(file) { return installation_source(file) }
+    if route.path.is_some() { "PATH" } else { "package" }
+}
+
+priv fn installation_source(file: Installation) -> str {
+    if file.artifact.is_some() { "managed" } else { "selected" }
+}
+
+priv fn route_status(
+    route: Route,
+    altered: bool,
+    no_candidates: bool,
+    has_recipe: bool,
+    move comparison: Option<str>,
+    mut notes: Vec<str>
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    if route.disabled { return "disabled" }
+    if route.overridden {
+        notes.push("User configuration takes precedence.")
+        return "overridden"
+    }
+    if altered && !route.local { return "altered" }
+    let .Some(path) = route.path else {
+        if is_tool_file(std.path.OsPath.from_str(route.command)) { return "permission_denied" }
+        return if no_candidates { "missing" } else { "outside_path" }
+    }
+    let missing = missing_component(path, route.original, route.effective_args,
+        borrowed(route.project), borrowed(route.k1))
+    if missing is .Some(name) {
+        notes.push("Missing component: $name.")
+        return "component_missing"
+    }
+    comparison ?? if has_recipe { "unverified" } else { "found" }
+}
+
+priv fn detected_version(
+    selected: Option<view Installation>,
+    path: Option<view std.path.OsPath>,
+    recipe: Option<view Recipe>
+) -> Option<str> needs { std.sys.Fs } {
+    if selected is .Some(file) && file.version is .Some(version) { return .Some(version.clone()) }
+    installed_version(path?, recipe?)
+}
+
+priv fn recommended_version(recipe: Option<view Recipe>) -> Option<str> {
+    let release: view Release = recipe?.recommended
+    if release.version.is_empty() { return .None }
+    .Some(release.version.clone())
+}
+
+priv fn compatible_version(recipe: Option<view Recipe>) -> Option<str> {
+    .Some(select_release(recipe?, true)?.version.clone())
+}
+
+priv fn compared_status(
+    recipe: Option<view Recipe>,
+    version: Option<str>,
+    recommended: Option<str>,
+    latest: bool
+) -> Option<str> {
+    let r = recipe?
+    let .Some(installed) = version else { return .None }
+    if latest && select_release(r, true) is .Some(release) {
+        return .Some(version_status(r, installed, release.version))
+    }
+    let .Some(want) = recommended else { return .None }
+    .Some(version_status(r, installed, want))
 }
 
 priv fn version_status(recipe: Recipe, version: str, wanted: str) -> str {
-    todo.port("src/language_tools/mod.rs:554 version_status")
+    match compare_versions(recipe, version, wanted) {
+        .Some(.Equal) => "up_to_date"
+        .Some(.Less) => "upgrade_available"
+        .Some(.Greater) => "newer"
+        .None => "different"
+    }
 }

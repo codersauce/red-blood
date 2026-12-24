@@ -1,6 +1,11 @@
 // Executable discovery and reviewed candidates. From src/language_tools/discovery.rs.
 namespace red.language
 
+// K1 installs put the executable in the home directory or its bin subdirectory.
+// npm wrappers can point farther down the package tree.
+priv const K1_ANCESTORS: u64 = 2
+priv const NPM_ANCESTORS: u64 = 6
+
 /// Keep the digest of the actual bytes reviewed by the user.
 pub struct Candidate {
     pub path: std.path.OsPath
@@ -14,16 +19,41 @@ pub fn setup_hint(
     key: str
 ) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Env } {
     let settings = manager_config(config.lsp)
-    if red.lsp.launch_config(settings, key) is .Some(server) {
-        let _command = red.system.utils.find_executable_with_path(server.command, server.env.get_view("PATH"))
+    let .Some(server) = red.lsp.launch_config(settings, key) else { return .None }
+    let name = (try key.split_once(":")).ok()?.before
+    if !settings.enabled || config.package_tools.explicit.contains(name)
+        || red.system.utils.find_executable_with_path(server.command, server.env.get_view("PATH")).is_some() {
+        return .None
     }
-    todo.port("src/language_tools/discovery.rs:162 setup_hint")
+    let matched: Option<str> = .None
+    for id in config.package_language_ids.items_view() {
+        let .Some(language) = config.languages.get_view(id) else { continue }
+        let .Some(lsp) = language.lsp else { continue }
+        if (lsp.server ?? id.clone()) == name && lsp.command is .Some(command) && command == server.command {
+            if matched.is_some() { return .None }
+            matched = .Some(id.clone())
+        }
+    }
+    let id = matched?
+    for path in candidates(server.command) {
+        if candidate_complete(path, server.command) { return .Some((move id, true)) }
+    }
+    .Some((move id, false))
 }
 
 /// Discovery worker only. Validate candidates without executing them.
-pub fn Tool.setup_candidates(tool: Tool) -> Vec<Candidate> needs { std.sys.Fs, std.sys.Env } {
-    let _paths = candidates(tool.command)
-    todo.port("src/language_tools/discovery.rs:212 setup_candidates")
+pub fn Tool.setup_candidates(tool: Tool) -> Vec<Candidate> needs { std.sys.Fs } {
+    let result: Vec<Candidate> = []
+    for path in tool.candidates {
+        if !candidate_complete(path, tool.command) { continue }
+        let .Ok(installation) = try external_installation(path, tool.command) else { continue }
+        let version = if tool.context.view().recipe is .Some(recipe) {
+            if recipe.method == "archive" { archive_version(installation.sha256, recipe) }
+            else { installed_version(path, recipe) }
+        } else { Option<str>.None }
+        result.push(Candidate { path: path.clone(), version, installation })
+    }
+    move result
 }
 
 /// Worker only. Revalidate and publish exactly the reviewed bytes.
@@ -35,39 +65,127 @@ pub fn Tool.use_candidate(tool: Tool, candidate: Candidate) needs { Install } fa
 }
 
 priv fn tool_home() -> Option<std.path.OsPath> needs { std.sys.Env } {
-    let _home = std.sys.Env.var("HOME")
-    todo.port("src/language_tools/discovery.rs:9 home")
+    if std.sys.Env.var_bytes("HOME") is .Some(home) { return .Some(std.path.OsPath.from_bytes(home)) }
+    .Some(std.path.OsPath.from_bytes(std.sys.Env.var_bytes("USERPROFILE")?))
+}
+
+priv fn parent_path(path: std.path.OsPath) -> Option<std.path.OsPath> {
+    .Some(std.path.OsPath.from_bytes(path.parent()?))
+}
+
+priv fn canonical_path(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    // resolve also takes a path whose end is missing.
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() { return .None }
+    .Some(std.path.OsPath.from_str((try std.path.resolve(path.to_str_lossy())).ok()?))
+}
+
+priv fn tool_directory_exists(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(stat) && stat.kind == .Dir
 }
 
 priv fn k1_home(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
-    let _canonical = try std.path.resolve(path.to_str_lossy())
-    todo.port("src/language_tools/discovery.rs:15 k1_home")
+    let directory = canonical_path(path)?
+    for _ in 0..K1_ANCESTORS {
+        directory = parent_path(directory)?
+        if tool_directory_exists(directory.join_str("modules/core")) { return .Some(move directory) }
+    }
+    .None
 }
 
 priv fn candidates(command: str) -> Vec<std.path.OsPath> needs { std.sys.Fs, std.sys.Env } {
-    let _home = tool_home()
-    let _executable = red.system.utils.find_executable(command)
-    todo.port("src/language_tools/discovery.rs:25 candidates")
+    if !relative(command) || command.contains("/") { return [] }
+    let dirs: Vec<std.path.OsPath> = []
+    if tool_home() is .Some(home) {
+        for suffix in [".local/bin", ".cargo/bin", "go/bin", ".dotnet/tools", ".npm-global/bin", ".k1/bin"] {
+            dirs.push(home.join_str(suffix))
+        }
+    }
+    dirs.push(std.path.OsPath.from_str("/opt/homebrew/bin"))
+    dirs.push(std.path.OsPath.from_str("/usr/local/bin"))
+    if command == "k1lsp" { k1_directories(mut dirs) }
+
+    let paths: Vec<std.path.OsPath> = []
+    for dir in dirs {
+        let text = (try dir.to_str()).ok()
+        if red.system.utils.find_executable_with_path(command, borrowed(text)) is .Some(path)
+            && canonical_path(path) is .Some(real) { paths.push(move real) }
+    }
+    paths.sort()
+    paths.dedup()
+    move paths
 }
+
+// Bound the number of version directories searched under each K1 installation.
+priv const MAX_K1_DIRECTORIES: u64 = 64
+
+priv fn k1_directories(mut dirs: Vec<std.path.OsPath>) needs { std.sys.Fs, std.sys.Env } {
+    let homes: Vec<std.path.OsPath> = []
+    if std.sys.Env.var_bytes("K1_HOME") is .Some(home) { homes.push(std.path.OsPath.from_bytes(home)) }
+    if red.system.utils.find_executable("k1") is .Some(exe)
+        && canonical_path(exe) is .Some(real) && parent_path(real) is .Some(bin) {
+        if bin.file_name() is .Some(name) && name.eq(b"k1") { homes.push(bin.clone()) }
+        dirs.push(move bin)
+    }
+    homes.push(std.path.OsPath.from_str("/opt/homebrew/share/k1"))
+    homes.push(std.path.OsPath.from_str("/usr/local/share/k1"))
+    for home in homes {
+        dirs.push(home.clone())
+        dirs.push(home.join_str("bin"))
+        let .Ok(entries) = try std.sys.Fs.list(home.to_str_lossy()) else { continue }
+        for i in 0..std.num.min(entries.len(), MAX_K1_DIRECTORIES) {
+            dirs.push(home.join_str(entries[i].name).join_str("bin"))
+        }
+    }
+}
+
+// Read at most the first MiB, as in serde_json::from_reader(file.take(...)).
+priv const MAX_PACKAGE_JSON_BYTES: u64 = 1 << 20
 
 priv fn metadata_version(
     directory: std.path.OsPath,
     name: str
 ) -> Option<str> needs { std.sys.Fs } {
-    let _metadata = try std.sys.Fs.stat_follow_os(directory.join_str("package.json"))
-    todo.port("src/language_tools/discovery.rs:77 metadata_version")
+    let path = directory.join_str("package.json")
+    if !is_tool_file(path) { return .None }
+    let bytes = (try read_prefix(path, MAX_PACKAGE_JSON_BYTES)).ok()?
+    let json = (try std.json.Value.parse_bytes(bytes)).ok()?
+    if json.get_view("name")?.as_str_view()? != name { return .None }
+    let version = json.get_view("version")?.as_str()?
+    if (try semver.Version.parse(version)).is_err() { return .None }
+    .Some(move version)
 }
 
 priv fn installed_version(
     path: std.path.OsPath,
     recipe: Recipe
 ) -> Option<str> needs { std.sys.Fs } {
-    let _canonical = try std.path.resolve(path.to_str_lossy())
-    todo.port("src/language_tools/discovery.rs:92 version")
+    if recipe.method == "npm" {
+        let dir = canonical_path(path)?
+        for _ in 0..NPM_ANCESTORS {
+            dir = parent_path(dir)?
+            if metadata_version(dir, recipe.recommended.package) is .Some(version) { return .Some(move version) }
+        }
+        return .None
+    }
+    let known = false
+    visit_versions(recipe) { release =>
+        if release_target(release) is .Some(target) && target.executable_sha256.is_some() { known = true }
+    }
+    if !known { return .None }
+    archive_version((try digest(path)).ok()?, recipe)
 }
 
 priv fn archive_version(actual: str, recipe: Recipe) -> Option<str> {
-    todo.port("src/language_tools/discovery.rs:110 archive_version")
+    let version: Option<str> = .None
+    for i in 0..=recipe.releases.len() {
+        let release = recipe_release(recipe, i)
+        if release_target(release) is .Some(target) && target.executable_sha256 is .Some(hash)
+            && hash.eq_ignore_ascii_case(actual) {
+            if version.is_some() { return .None }
+            version = .Some(release.version.clone())
+        }
+    }
+    move version
 }
 
 priv fn missing_component(
@@ -78,16 +196,33 @@ priv fn missing_component(
     k1: Option<view std.path.OsPath>
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if command == "k1lsp" {
-        let _home = std.sys.Env.var("K1_HOME")
-        let _local = k1_home(path)
+        let dir: Option<std.path.OsPath> = if k1 is .Some(home) { .Some(home.to_owned()) }
+            else if std.sys.Env.var_bytes("K1_HOME") is .Some(bytes) { .Some(std.path.OsPath.from_bytes(bytes)) }
+            else { k1_home(path) }
+        for required in ["modules/core", "modules/std"] {
+            if !(dir is .Some(root) && tool_directory_exists(root.join_str(required))) {
+                return .Some(required.clone())
+            }
+        }
     }
-    todo.port("src/language_tools/discovery.rs:120 missing_component")
+    if command == "prettier" && project is .Some(root) {
+        for arg in args {
+            if !arg.starts_with("--plugin=") { continue }
+            let plugin: view str = arg[9..]
+            if !relative(plugin) { continue }
+            let dir = root.to_owned()
+            while !is_tool_file(dir.join_str("node_modules").join_str(plugin).join_str("package.json")) {
+                let .Some(parent) = parent_path(dir) else { return .Some(plugin.to_owned()) }
+                dir = move parent
+            }
+        }
+    }
+    .None
 }
 
 priv fn candidate_complete(
     path: std.path.OsPath,
     command: str
-) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let _missing = missing_component(path, command, [], .None, .None)
-    todo.port("src/language_tools/discovery.rs:195 complete")
+) -> bool needs { std.sys.Fs } {
+    command != "k1lsp" || (k1_home(path) is .Some(root) && tool_directory_exists(root.join_str("modules/std")))
 }

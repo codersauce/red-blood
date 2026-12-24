@@ -341,6 +341,9 @@ fn reports() -> Vec<Value> {
     all.push(case("a recipe that's a folder").sample(None).file("packs/sample/red-tools.toml/", "").look("a").done());
     all.push(case("choices that can't be read").sample(None).file("config/language-tools.json", "{").look("a").config().done());
     all.push(case("choices with something unknown").sample(None).file("config/language-tools.json", r#"{"more":1}"#).look("a").config().done());
+    // Red writes this file over many lines.
+    all.push(case("choices that end on the third line").sample(None).file("config/language-tools.json", "{\n  \"choices\": {},\n  ").look("a").done());
+    all.push(case("choices with something unknown on the third line").sample(None).file("config/language-tools.json", "{\n  \"choices\": {},\n  \"more\": 1\n}\n").look("a").done());
     all.push(case("empty choices").sample(None).file("config/language-tools.json", "{}").look("a").config().done());
     all.push(case("a damaged pack").sample(None).file("packs/sample/red-plugin.toml", "broken").look("a").done());
     // the parts that a tool needs besides its program
