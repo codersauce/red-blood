@@ -10,7 +10,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
-**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`, which also holds `phase-6-hover`. Everything works in the editor. Ada's review found seven problems, all fixed in 15a241f7, and Ada looks at those fixes again. After that come the full tests, and the merge right after `phase-6-hover`.
+**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`. Everything works in the editor. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". What's missing: the complete run in the CI, the recordings and `tools/crash-red`. By your order it goes to `main` after hover, code actions and `phase-7`.
 
 - `red/onboarding/`, `red/ui/onboarding/`, `red/editor/onboarding/` (new), `red/ui/{dialogs,ui}.blood` and `red/ui/markdown/renderer.blood`
 - A few lines each in `red/editor`: `construct`, `interactive_turns`, `run_loop`, `service_background`, `state/{editor,screen,services}`, `actions/{dispatch,execute,pickers}`, `edit/blocks`, `input/modes`, `panes/layout`, `prompt/{commands,ex_commands}`, `rendering/{frame,motion,splash}`, `session/snapshot`, `detached/core`
@@ -76,6 +76,9 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **The guided tour goes on after the `u` it asks for.** Rust red's tour doesn't notice that key and stays at "press u to undo" (`BUGS.md`). Following it would copy a bug. Commit 15a241f7.
 - **A lesson doesn't start while a file waits for its formatter,** and says so. In Rust red the lesson seems to swallow that save. A language server that wants to change files during a lesson gets a no instead of no answer, and a plugin can't show a preview until the lesson is over. Commit 15a241f7.
 - **During a lesson, changes to your own files still reach the crash journal,** for example from a running shell filter. Only the practice text stays out. Rust red has no journal, so this is about the port's own promise. Commit 15a241f7.
+- **A crash or a quit during a lesson brings back your own windows, not the exercise.** Your windows wait aside meanwhile, and every snapshot saves those. Closing your last file during a lesson opens an empty one, so that recovery always has a file of yours. Commits 10692b7e, 8a018ad8 and 654184c0.
+- **After the guided tour you come back to the same file and zoomed pane.** Rust red remembers the file by its place in the list, so deleting a file during the tour can bring you back to its neighbor. It also forgets the zoom. What you copy in the tour stays in your registers, and the cursors of the windows put aside don't follow a file that changes meanwhile. Both as in Rust red. Commit 10692b7e.
+- **`tools/check-sessions` waits until the text is on the screen before it closes the terminal.** It used to wait a second, which was too short on a full Mac. It also lets the next client try again for up to 5 seconds, because both versions refuse one until they have read that the last one is gone. The rest of the check is the same, and it kept every line of 80 closed terminals. Commit 654184c0.
 
 ## New bugs in your installed red
 
