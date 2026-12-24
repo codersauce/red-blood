@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at a quarter past 6 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at 8 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -14,12 +14,12 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | A2 with A7 (a folder of its own for the port, done), B6, B7, B8 to B11, the lines for `PLAN.md`, `:update` (phase 11), and W20 before the release |
-| Port catch-up | B4 and A3 first, as one small PR. Then B12, B13, the completions for PowerShell and Elvish, `:w ~bob/x`, B14, B2, A4, B15, B16, B17 |
-| Port syntax | `:explore` with its keys and clicks (phase 5), B5, A6, and what the audit found in its own areas |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 is half done. Next are the rest of B19 and `:update` (phase 11) |
+| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. W20 and the outdated start message are in review. Next are B27, B22, B30, B31, A8, B1, B24, half of B23 and B32 |
+| Port plugins | B28, after `phase-7-packages` |
+| Port syntax | Done: B5. Next are A5, A6 with A1, and `:explore` with its keys and clicks (phase 5) |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
-- B6 and B7 change `red/editor/session/snapshot.blood`, `red/session/old_sessions.blood` and `red/session/journal/set_aside.blood`
 
 **Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". Only `:update` is missing.
 
@@ -110,6 +110,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
   - Rust red's folder stays the same, down to its timestamps. `tools/check-editor FILE own_folder` checks that with the real program.
 - **Without `HOME`, as in a cron job, the port takes the account's home folder,** as Rust red does. It used to crash (A7 of the audit).
 - **`tools/check-sessions` waits until the text is on the screen before it closes the terminal.** It used to wait a second, which was too short on a full Mac. It also lets the next client try again for up to 5 seconds, because both versions refuse one until they have read that the last one is gone. The rest of the check is the same, and it kept every line of 80 closed terminals. Commit 654184c0.
+- **After `--resume` on a full disk, the port doesn't try to save for a crash later on.** Rust red does. In the port, the old snapshot and journal stay instead, so the next `--resume` finds the same edits. What's typed in between isn't protected, and the warning says so. Everywhere else the port tries again, too (B6 of the audit). Commits 4d761db4 and 52a9f1ab.
+- **When Rust red went on with a session of the port, its snapshot counts, not the port's older journal** (B7 of the audit). The journal and the snapshot it belongs to move to `failed-journals/`, so nothing gets deleted. Commits 852a00c7 and 52a9f1ab.
 
 ## New bugs in your installed red
 

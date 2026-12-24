@@ -1,0 +1,573 @@
+// red language: file types, tools of language packs, native grammars and indentation.
+// From src/main.rs, src/cli.rs and src/language_tools_cli.rs.
+namespace red.cli.language
+
+/// Reads the settings and the installed packages, without starting a program.
+pub bundle Inspecting = {
+    red.plugin.Installation, red.syntax.highlighter.Installation, red.filetype.Callback, red.assets.Data,
+    std.sys.Stdio, std.sys.Env
+}
+/// Everything runs on this thread, because nothing else is waiting. Only updates and changes of tools start programs.
+pub bundle Host = {
+    Inspecting, red.syntax.highlighter.Queries, red.lsp.grammar.Approvals, red.language.Install, ToolChanges,
+    std.sys.Clock
+}
+
+/// How a reviewed change runs. In red, Ctrl-C ends it (red/utilities.blood).
+pub service ToolChanges {
+    fn apply(tool: red.language.Tool, action: red.language.Change) fails { red.language.ToolError }
+}
+
+@derive(Show)
+pub enum LanguageCommand {
+    /// Explain the detected filetype and available highlighter without opening the editor.
+    Detect(LanguageDetectArgs)
+    /// Inspect optional language servers and formatters, or change a selected tool.
+    Tools(LanguageToolsArgs)
+    /// Approve the exact current bytes of a native grammar path or language id.
+    Trust(str)
+    /// Revoke the current approval associated with a native grammar path or id.
+    Untrust(str)
+    /// Check portable indentation fixtures using the effective language configuration.
+    CheckIndent(str)
+}
+
+@derive(Show)
+pub struct LanguageDetectArgs {
+    /// Paths to inspect, or '-' for standard input.
+    pub files: Vec<str>
+    /// The filename of standard input.
+    pub name: Option<str>
+    pub json: bool
+}
+
+@derive(Show)
+pub struct LanguageToolsArgs {
+    pub language: Option<str>
+    /// The project of this file has the selection.
+    pub file: Option<str>
+    pub role: Option<str>
+    pub json: bool
+    pub check_updates: bool
+    pub change: Option<ChangeKind>
+    pub profile: Option<ProfileArgs>
+    pub latest_compatible: bool
+    /// Change without a question.
+    pub yes: bool
+}
+
+@derive(Show)
+pub enum ChangeKind {
+    Install
+    Update
+    Locate(str)
+    Forget
+    Rollback
+}
+
+@derive(Show)
+pub struct ProfileArgs {
+    pub name: str
+    pub optional: Vec<str>
+    pub no_optional: bool
+}
+
+// Each may stand there once.
+priv const SINGLE: [(str, str); 14] = [
+    ("name", "--name <NAME>"), ("json", "--json"), ("file", "--file <FILE>"), ("role", "--role <ROLE>"),
+    ("profile", "--profile <PROFILE>"), ("no_optional", "--no-optional"), ("check_updates", "--check-updates"),
+    ("install", "--install"), ("update", "--update"), ("latest_compatible", "--latest-compatible"),
+    ("locate", "--locate <PATH>"), ("forget", "--forget"), ("rollback", "--rollback"), ("yes", "--yes")
+]
+// Clap doesn't take an empty path.
+priv const PATHS: [(str, str); 4] = [
+    ("files", "<FILES>..."), ("fixtures", "<FIXTURES>"), ("file", "--file <FILE>"), ("locate", "--locate <PATH>")
+]
+priv const ROLES: [str; 2] = ["lsp", "formatter"]
+// Clap's group of options that each change a tool.
+priv const CHANGES: [str; 5] = ["install", "update", "locate", "forget", "rollback"]
+
+pub fn add_commands(mut spec: cli.Spec, root: cli.CmdId) {
+    let language = cli.sub(mut spec, root, "language", "Inspect and approve explicitly configured native language grammars")
+    let detect = cli.sub(
+        mut spec, language, "detect", "Explain the detected filetype and available highlighter without opening the editor"
+    )
+    cli.arg(mut spec, detect, "files", .Many, .{
+        role: .Positional {}, help: "Paths to inspect, or '-' for standard input"
+    })
+    cli.arg(mut spec, detect, "name", .Maybe, .{ help: "Give standard input a filename, for example ghostty/config" })
+    cli.arg(mut spec, detect, "json", .Flag, .{ help: "Print one JSON object per document" })
+    add_tools_command(mut spec, language)
+
+    let trust = cli.sub(
+        mut spec, language, "trust", "Approve the exact current bytes of a native grammar path or language id"
+    )
+    let untrust = cli.sub(
+        mut spec, language, "untrust", "Revoke the current approval associated with a native grammar path or id"
+    )
+    for command in [trust, untrust] {
+        cli.arg(mut spec, command, "language_or_path", .One, .{
+            role: .Positional {}, help: "Configured language identifier or path to its native grammar shared library"
+        })
+    }
+    let check = cli.sub(
+        mut spec, language, "check-indent",
+        "Check portable indentation fixtures using the effective language configuration"
+    )
+    let _ = cli.arg(mut spec, check, "fixtures", .One, .{
+        role: .Positional {}, help: "JSON fixture file. Native grammars must already be explicitly trusted"
+    })
+}
+
+priv fn add_tools_command(mut spec: cli.Spec, language: cli.CmdId) {
+    let tools = cli.sub(
+        mut spec, language, "tools", "Inspect optional language servers and formatters, or change a selected tool"
+    )
+    cli.arg(mut spec, tools, "language", .Maybe, .{ role: .Positional {}, help: "Language ID, for example k1" })
+    cli.arg(mut spec, tools, "file", .Maybe, .{
+        help: "Use this file's project to inspect or save a project-specific selection"
+    })
+    cli.arg(mut spec, tools, "role", .Maybe, .{ help: "Select one kind of tool", choices: ROLES.to_vec() })
+    cli.arg(mut spec, tools, "json", .Flag, .{ help: "Print a JSON array of tool reports" })
+    cli.arg(mut spec, tools, "profile", .Maybe, .{
+        help: "Choose an LSP profile and review its prerequisites",
+        opts: .{ require: ["language"], conflicts: ["locate", "forget", "rollback"] }
+    })
+    cli.arg(mut spec, tools, "optional", .Many, .{
+        role: .Option { value_name: "ID" },
+        help: "Select an optional prerequisite or companion. Repeat for more than one",
+        opts: .{ require: ["profile"], conflicts: ["no_optional"] }
+    })
+    cli.arg(mut spec, tools, "no_optional", .Flag, .{
+        help: "Deselect all optional components of the chosen profile", opts: .{ require: ["profile"] }
+    })
+    cli.arg(mut spec, tools, "check_updates", .Flag, .{
+        help: "Query the supplier for the latest stable release",
+        opts: .{ conflicts: ["install", "update", "locate", "forget", "rollback", "profile"] }
+    })
+    cli.arg(mut spec, tools, "install", .Flag, .{
+        help: "Install an isolated copy of the version recommended by the pack", opts: change_option("install")
+    })
+    cli.arg(mut spec, tools, "update", .Flag, .{
+        help: "Upgrade to the version recommended by the pack", opts: change_option("update")
+    })
+    cli.arg(mut spec, tools, "latest_compatible", .Flag, .{
+        help: "Select the newest compatible release offered by the pack",
+        opts: .{ conflicts: ["locate", "forget", "rollback"] }
+    })
+    cli.arg(mut spec, tools, "locate", .Maybe, .{
+        role: .Option { value_name: "PATH" }, help: "Use an existing executable, including one outside PATH",
+        opts: change_option("locate")
+    })
+    cli.arg(mut spec, tools, "forget", .Flag, .{
+        help: "Remove the saved selection without deleting the executable", opts: change_option("forget")
+    })
+    cli.arg(mut spec, tools, "rollback", .Flag, .{
+        help: "Restore the previous selection", opts: change_option("rollback")
+    })
+    let _ = cli.arg(mut spec, tools, "yes", .Flag, .{ help: "Authorize this tool change without prompting" })
+}
+
+/// One change at a time, and only for a named language.
+priv fn change_option(name: str) -> cli.ArgOptions {
+    cli.ArgOptions { require: ["language"], conflicts: [other.clone() for other in CHANGES if other != name] }
+}
+
+/// command is the one that add_commands named language.
+pub fn parse(parsed: cli.Matches, command: cli.CmdId) -> LanguageCommand fails { red.editor.Error } {
+    let chosen = cli.chosen(parsed, command)
+    check_words(parsed, chosen)?
+    match parsed.spec.command_name(chosen) {
+        "detect" => {
+            let files = cli.texts(parsed, chosen, "files")
+            if files.is_empty() { fail missing(parsed, chosen, "<FILES>...") }
+            .Detect(LanguageDetectArgs {
+                files, name: option_text(parsed, chosen, "name"), json: has_flag(parsed, chosen, "json")
+            })
+        },
+        "tools" => .Tools(tools_options(parsed, chosen)?),
+        "trust" => .Trust(option_text(parsed, chosen, "language_or_path") ?? fail missing(parsed, chosen, "<LANGUAGE_OR_PATH>")),
+        "untrust" => .Untrust(option_text(parsed, chosen, "language_or_path") ?? fail missing(parsed, chosen, "<LANGUAGE_OR_PATH>")),
+        _ => .CheckIndent(option_text(parsed, chosen, "fixtures") ?? fail missing(parsed, chosen, "<FIXTURES>")),
+    }
+}
+
+priv fn check_words(parsed: cli.Matches, command: cli.CmdId) fails { red.editor.Error } {
+    for (field, shown) in SINGLE {
+        if cli.count_hits(parsed, command, field) > 1 {
+            fail red.cli.usage_error("the argument '$shown' cannot be used multiple times", cli.usage(parsed.spec, command))
+        }
+    }
+    for (field, shown) in PATHS {
+        if cli.texts(parsed, command, field).contains("") { fail red.cli.missing_value(shown) }
+    }
+}
+
+priv fn tools_options(parsed: cli.Matches, command: cli.CmdId) -> LanguageToolsArgs fails { red.editor.Error } {
+    let change: Option<ChangeKind> = if option_text(parsed, command, "locate") is .Some(path) { .Some(.Locate(path)) }
+        else if has_flag(parsed, command, "install") { .Some(.Install) }
+        else if has_flag(parsed, command, "update") { .Some(.Update) }
+        else if has_flag(parsed, command, "forget") { .Some(.Forget) }
+        else if has_flag(parsed, command, "rollback") { .Some(.Rollback) }
+        else { .None }
+    let profile: Option<ProfileArgs> = if option_text(parsed, command, "profile") is .Some(name) {
+        .Some(ProfileArgs {
+            name, optional: cli.texts(parsed, command, "optional"),
+            no_optional: has_flag(parsed, command, "no_optional")
+        })
+    } else { .None }
+    let latest = has_flag(parsed, command, "latest_compatible")
+    if latest && change.is_none() { fail missing(parsed, command, "<--install|--update|--locate <PATH>|--forget|--rollback>") }
+    let yes = has_flag(parsed, command, "yes")
+    if yes && change.is_none() && profile.is_none() {
+        fail missing(parsed, command, "<--install|--update|--locate <PATH>|--forget|--rollback|--profile <PROFILE>>")
+    }
+    let role = option_text(parsed, command, "role")
+    if role is .Some(name) && !(name is "lsp" | "formatter") { fail red.cli.invalid_value(name, "--role <ROLE>", ROLES) }
+    LanguageToolsArgs {
+        language: option_text(parsed, command, "language"), file: option_text(parsed, command, "file"),
+        role, json: has_flag(parsed, command, "json"),
+        check_updates: has_flag(parsed, command, "check_updates"),
+        change, profile, latest_compatible: latest, yes
+    }
+}
+
+priv fn option_text(parsed: cli.Matches, command: cli.CmdId, field: str) -> Option<str> {
+    let values = cli.texts(parsed, command, field)
+    (try values.pop()).ok()
+}
+
+priv fn has_flag(parsed: cli.Matches, command: cli.CmdId, field: str) -> bool {
+    cli.count_hits(parsed, command, field) > 0
+}
+
+priv fn missing(parsed: cli.Matches, command: cli.CmdId, argument: str) -> red.editor.Error {
+    red.cli.usage_error("the following required arguments were not provided:\n  $argument", cli.usage(parsed.spec, command))
+}
+
+priv fn problem(move message: str) -> red.editor.Error {
+    red.editor.Error { message }
+}
+
+pub fn run(command: LanguageCommand, overrides: [str]) needs { Host } fails { red.editor.Error } {
+    run_command(command, overrides) catch {
+        red.editor.Error { message } => fail problem(message),
+        red.config.Error { message, .. } => fail problem(message),
+        red.language.ToolError { message } => fail problem(message),
+        red.syntax.highlighter.Error { details, .. } => fail problem(details),
+        red.lsp.grammar.Error { details, .. } => fail problem(details),
+        red.system.publication.Error { message } => fail problem(message),
+        red.system.utils.PathError { message } => fail problem(message),
+        std.sys.IoError { path: "<stdout>", kind: .BrokenPipe, .. } => fail problem(red.cli.BROKEN_STDOUT.clone()),
+        std.sys.IoError { path, kind, .. } => fail problem("$path: ${kind.message()}"),
+    }
+}
+
+priv fn run_command(command: LanguageCommand, overrides: [str]) needs { Host } fails {
+    red.editor.Error, red.config.Error, red.language.ToolError, red.syntax.highlighter.Error, red.lsp.grammar.Error,
+    red.system.publication.Error, red.system.utils.PathError, std.sys.IoError
+} {
+    let color = red.cli.style.color_enabled(1)
+    match command {
+        .Detect(options) => detect_filetypes(options, overrides)?,
+        .Tools(options) => run_tools(options, overrides)?,
+        .Trust(name) => {
+            let path = grammar_path(name, overrides)?
+            let digest = red.lsp.grammar.GrammarTrustStore.new(red.assets.config_dir()).trust_path(path)?
+            let detail = red.cli.style.paint(red.cli.style.DIM, "($digest)", color)
+            say("Trusted native grammar ${bold(path, color)} $detail", color)?
+        },
+        .Untrust(name) => {
+            let path = grammar_path(name, overrides)?
+            red.lsp.grammar.GrammarTrustStore.new(red.assets.config_dir()).revoke_path(path)?
+            say("Revoked native grammar trust for ${bold(path, color)}", color)?
+        },
+        .CheckIndent(file) => {
+            let loaded = language_config(overrides)?
+            let store = red.language.language_store(loaded.config, red.assets.config_dir())?
+            defer red.syntax.highlighter.LanguageStore.close(move store)
+            let count = red.syntax.syntax_indent.check_fixtures(std.path.OsPath.from_str(file), store)?
+            say("Passed $count indentation fixtures", color)?
+        },
+    }
+}
+
+priv fn say(message: str, color: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${red.cli.style.success(message, color)}\n")?
+}
+
+priv fn bold(path: std.path.OsPath, color: bool) -> str {
+    red.cli.style.paint(red.cli.style.BOLD, path.to_str_lossy(), color)
+}
+
+priv fn user_config(
+    overrides: [str]
+) -> red.config.LoadedConfig needs { std.sys.Env, std.sys.Fs, red.assets.Data } fails { red.config.Error } {
+    let bundled = red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail red.config.Error { message: "invalid embedded runtime index" }
+    }
+    red.config.Config.load_user_file(
+        mut bundled, red.assets.Roots.from_env(), red.config.Config.path("config.toml"), overrides
+    )?
+}
+
+/// The languages of the installed packages count too.
+priv fn language_config(overrides: [str]) -> red.config.LoadedConfig needs { Inspecting } fails { red.config.Error } {
+    let loaded = user_config(overrides)?
+    red.language.finalize_language_configuration(mut loaded, red.assets.config_dir())?
+    loaded
+}
+
+/// Your own settings come before the packages. Any other name is a path.
+priv fn grammar_path(name: str, overrides: [str]) -> std.path.OsPath needs { Inspecting } fails {
+    red.config.Error, red.system.publication.Error, red.system.utils.PathError
+} {
+    let loaded = user_config(overrides)?
+    let directory = red.assets.config_dir()
+    if loaded.config.languages.get_view(name) is .Some(language) && language.grammar is .Some(grammar)
+        && grammar.path is .Some(path) {
+        let expanded = red.system.utils.expand_user_path(path)?
+        return if expanded.is_absolute() { expanded } else { directory.join_path(expanded) }
+    }
+    for package in red.plugin.PluginPackageManager.new(directory).active_packages()? {
+        let .Some(language) = package.manifest.languages.get_view(name) else { continue }
+        if package.manifest.grammar_path(package.root, name, language) is .Some(path) { return path }
+    }
+    red.system.utils.expand_user_path(name)?
+}
+
+priv fn detect_filetypes(options: LanguageDetectArgs, overrides: [str]) needs { Host } fails {
+    red.editor.Error, red.config.Error, red.syntax.highlighter.Error, std.sys.IoError
+} {
+    let streams = std.Vec.count(options.files, { file => file == "-" })
+    if streams > 1 { fail problem("standard input can only be read once") }
+    if options.name.is_some() && streams == 0 { fail problem("--name requires '-' for standard input") }
+    let loaded = language_config(overrides)?
+    for diagnostic in loaded.diagnostics {
+        if diagnostic.path.starts_with("filetypes") { fail problem(diagnostic.format()) }
+    }
+    let store = red.language.language_store(loaded.config, red.assets.config_dir())?
+    defer red.syntax.highlighter.LanguageStore.close(move store)
+    let work = red.filetype.Work.new()
+    for file in options.files {
+        let name: Option<view str> = if file != "-" { .Some(file) }
+            else if options.name is .Some(given) { .Some(given) }
+            else { .None }
+        let text = document_text(file)?
+        let detected = store.registry().detect_filetype(mut work, name, text)
+        std.sys.Stdio.write_out("${detection_line(store.registry(), name, detected, options.json)}\n")?
+    }
+}
+
+priv fn document_text(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { red.editor.Error, std.sys.IoError } {
+    if file == "-" {
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+        return std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+            std.Malformed { .. } => fail problem("stream did not contain valid UTF-8")
+        }
+    }
+    std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind, .. } => fail problem("could not read $file: ${red.assets.read_error_message(kind)}"),
+        std.Malformed { .. } => fail problem("could not read $file: stream did not contain valid UTF-8"),
+    }
+}
+
+priv fn detection_line(
+    registry: red.syntax.highlighter.LanguageRegistry,
+    name: Option<view str>,
+    detected: red.filetype.Detection,
+    json: bool
+) -> str {
+    let syntax: Option<str> = if detected.syntax.is_some() { detected.syntax.clone() } else { detected.filetype.clone() }
+    let highlighter: Option<str> = .None
+    if syntax is .Some(id) && registry.provider_for(id) is .Some(provider) && registry.has_highlighter(provider) {
+        highlighter = .Some(provider.to_owned())
+    }
+    let origin = std.text.ascii_lower_str(red.text.variant_name.variant_name(detected.origin))
+    if !json {
+        let shown = red.cli.ask.escaped(name ?? "-")
+        return "$shown  ${detected.filetype ?? "unknown"} ($origin)  highlighter ${highlighter ?? "none"}"
+    }
+    let result = std.json.object()
+    result.push("dialect", dialect_value(detected.dialect))
+    result.push("fallback", .Bool(detected.fallback))
+    result.push("filetype", text_value(detected.filetype))
+    result.push("highlighter", text_value(highlighter))
+    result.push("origin", .Str(origin))
+    result.push("path", if name is .Some(path) { .Str(path.to_owned()) } else { .Null })
+    result.push("pending", .Bool(detected.pending))
+    result.push("syntax", text_value(detected.syntax))
+    result.finish().encode()
+}
+
+priv fn text_value(text: Option<str>) -> std.json.Value {
+    if text is .Some(value) { .Str(value.clone()) } else { .Null }
+}
+
+/// As serde writes the enum: a name, or the name with what belongs to it.
+priv fn dialect_value(dialect: red.filetype.Dialect) -> std.json.Value {
+    let (name, content): (str, std.json.Value) = match dialect {
+        .None => return .Str("none"),
+        .MetaFun => return .Str("meta_fun"),
+        .Shell(kind) => ("shell", .Str(kind.clone())),
+        .Assembly(kind) => ("assembly", .Str(kind.clone())),
+        .Make(kind) => ("make", .Str(kind.clone())),
+        .PrintCap(kind) => ("print_cap", .Str(kind.clone())),
+        .Fvwm(version) => ("fvwm", number_value(version)),
+        .Xfree86(version) => ("xfree86", number_value(version)),
+        .Modula2 { dialect: kind, extension } => {
+            let fields = std.json.object()
+            fields.push("dialect", .Str(kind.clone()))
+            fields.push("extension", .Str(extension.clone()))
+            ("modula2", fields.finish())
+        },
+        .DocBook { format, version } => {
+            let fields = std.json.object()
+            fields.push("format", .Str(format.clone()))
+            fields.push("version", number_value(version))
+            ("doc_book", fields.finish())
+        },
+    }
+    let result = std.json.object()
+    result.push(name, content)
+    result.finish()
+}
+
+priv fn number_value(number: u8) -> std.json.Value {
+    std.json.Value.from_u64(number.to_u64())
+}
+
+/// What a freshly installed package offers. Looking for tools must not turn the installation into a failure.
+pub fn suggest_tools(package: str) needs { Inspecting } {
+    let tools = inspect([], .None) catch {
+        red.config.Error { message, .. } => return could_not_inspect(message),
+        red.language.ToolError { message } => return could_not_inspect(message),
+    }
+    for tool in tools {
+        if tool.package != package { continue }
+        let summary = red.cli.ask.printable(tool.summary())
+        std.sys.Stdio.eprintln("$summary · red language tools ${tool.language} --role ${tool.role}")
+    }
+}
+
+priv fn could_not_inspect(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Could not inspect optional tools: $message")
+}
+
+priv fn inspect(overrides: [str], file: Option<str>) -> Vec<red.language.Tool> needs { Inspecting } fails {
+    red.config.Error, red.language.ToolError
+} {
+    let loaded = language_config(overrides)?
+    let path: Option<std.path.OsPath> = if file is .Some(name) { .Some(std.path.OsPath.from_str(name)) } else { .None }
+    let project: Option<view std.path.OsPath> = if path is .Some(place) { .Some(place) } else { .None }
+    red.language.inspect_scoped(red.assets.config_dir(), loaded.config, project)?
+}
+
+priv fn selected_tools(options: LanguageToolsArgs, overrides: [str]) -> Vec<red.language.Tool> needs { Inspecting } fails {
+    red.config.Error, red.language.ToolError
+} {
+    let selected: Vec<red.language.Tool> = []
+    for tool in move inspect(overrides, options.file)? {
+        if options.profile.is_some() && tool.role != "lsp" { continue }
+        if options.language is .Some(id) && id != tool.language { continue }
+        if options.role is .Some(role) && role != tool.role { continue }
+        selected.push(move tool)
+    }
+    selected
+}
+
+/// Only looks at files, unless an option asks for a change or for updates.
+priv fn run_tools(options: LanguageToolsArgs, overrides: [str]) needs { Host } fails {
+    red.editor.Error, red.config.Error, red.language.ToolError, std.sys.IoError
+} {
+    if options.profile.is_some() && options.role is .Some(role) && role == "formatter" {
+        fail problem("--profile selects the language server. Use --role formatter to change its formatter independently.")
+    }
+    let tools = selected_tools(options, overrides)?
+    if options.change.is_some() || options.profile.is_some() {
+        if tools.len() != 1 {
+            fail problem("Select one installed tool with LANGUAGE and --role lsp or --role formatter")
+        }
+        let action = tool_change(options, tools[0])?
+        review_change(tools[0], action, options.yes)?
+        ToolChanges.apply(tools[0], action)?
+        tools = selected_tools(options, overrides)?
+    }
+    if options.check_updates {
+        for tool in mut tools {
+            red.language.check_updates(mut tool) catch {
+                error => std.sys.Stdio.eprintln(
+                    "${red.cli.ask.printable(tool.command)}: ${red.cli.ask.printable(error.message)}"
+                )
+            }
+        }
+    }
+    std.sys.Stdio.write_out(if options.json { tools_json(tools) } else { tools_text(tools) })?
+}
+
+priv fn tool_change(
+    options: LanguageToolsArgs,
+    tool: red.language.Tool
+) -> red.language.Change fails { red.editor.Error } {
+    let update = false
+    match options.change {
+        .Some(.Forget) => return .Forget,
+        .Some(.Rollback) => return .Rollback,
+        .Some(.Locate(path)) => return .Locate(std.path.OsPath.from_str(path)),
+        .Some(.Update) => update = true,
+        .Some(.Install) | .None => {},
+    }
+    if options.profile.is_none() && tool.profiles.is_empty() { return .Install(options.latest_compatible) }
+
+    let name = if options.profile is .Some(chosen) { chosen.name.clone() }
+        else { tool.active_profile.clone() ?? fail problem("Choose an LSP profile with --profile NAME") }
+    for profile in tool.profiles {
+        if profile.name != name { continue }
+        let optional = profile.enabled.clone()
+        if options.profile is .Some(chosen) && (chosen.no_optional || !chosen.optional.is_empty()) {
+            optional = chosen.optional.clone()
+        }
+        return .Profile { name, optional, update, latest: options.latest_compatible }
+    }
+    let shown = red.text.debug_string(name)
+    fail problem("Unknown profile $shown. List profiles with red language tools ${tool.language}.")
+}
+
+/// Shows what would happen. Without a terminal, only --yes agrees to it.
+priv fn review_change(tool: red.language.Tool, action: red.language.Change, yes: bool) needs { Host } fails {
+    red.editor.Error, red.language.ToolError, std.sys.IoError
+} {
+    let summary = if action is .Profile { .. } { tool.profile_review(action)? }
+        else { tool.change_summary(action) ?? fail problem("Action unavailable. ${tool.summary()}") }
+    std.sys.Stdio.eprintln(red.cli.ask.printable(summary))
+    if yes { return }
+    if !red.cli.ask.interactive() { fail problem("Review the change and pass --yes for non-interactive use") }
+    if !red.cli.ask.confirm("Apply this change?")? { fail problem("Cancelled") }
+}
+
+priv fn tools_json(tools: [red.language.Tool]) -> str {
+    let reports = std.buf.new<std.json.Value>()
+    for tool in tools { reports.push(tool.report()) }
+    "${std.json.Value.List(move reports).encode()}\n"
+}
+
+priv fn tools_text(tools: [red.language.Tool]) -> str {
+    if tools.is_empty() { return "No language pack tools selected.\n" }
+    let text = ""
+    for tool in tools {
+        text.push("${red.cli.ask.printable(tool.summary())}\n")
+        if tool.instructions is .Some(instructions) { text.push("${red.cli.ask.printable(instructions)}\n") }
+        for profile in tool.profiles {
+            let marker = if tool.active_profile is .Some(active) && active == profile.name { "*" } else { " " }
+            let name = red.cli.ask.printable(profile.name)
+            text.push("$marker --profile $name · ${red.cli.ask.printable(profile.summary())}\n")
+            for id in profile.optional {
+                let state = if profile.enabled.contains(id) { "enabled" } else { "optional" }
+                text.push("    --optional ${red.cli.ask.printable(id)} · $state\n")
+            }
+        }
+        for path in tool.candidates { text.push("  --locate ${red.cli.ask.escaped(path.to_str_lossy())}\n") }
+    }
+    text
+}

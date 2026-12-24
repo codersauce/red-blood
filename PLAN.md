@@ -225,6 +225,10 @@ Overflow or a bad index ends a Blood program with exit status 101, and none of o
   - **A record doesn't fit.** The same `--resume` opens the snapshot without the journal.
   - **red crashes or hangs.** The next `--resume` opens the snapshot without the journal. It knows because the first one left a marker in the session's folder before it began. That marker only goes away once the screen is drawn and a new snapshot is saved, so it also helps when the restored text crashes the drawing.
   - **The journal is kept either way.** It moves to `failed-journals/` in red's own folder, along with a copy of the snapshot it builds on, because it can't be repeated without that. red never deletes anything there. A message that stays until you close it says which snapshot you see, that later edits are missing, and where the journal is.
+- **If the first snapshot can't be written,** because the disk is full, red's folder can't be written to, or the text is too large, red opens the files all the same and warns, as Rust red does:
+  - It tries again after 5 seconds, then 10, up to every 5 minutes. Text that's too large only gets another attempt once it's shorter. Until one works there is no journal either, because it would have no snapshot to start from.
+  - After `--resume` with edits from the journal, it doesn't try again. The old snapshot and journal stay as they are, and the next `--resume` finds the same edits. Rust red would go on trying, but it has no journal to protect.
+- **If Rust red went on with a session of the port,** `--resume` opens Rust red's snapshot, because it's newer. The port's journal belongs to an older one, so both move to `failed-journals/`, and a message says so. That only works as long as Rust red has saved the session once. From its second save on, the port's snapshot is gone, and the journal can't be repeated any more. It's still kept.
 - **Unsaved work.** Edits in the journal that never reached their file count as unsaved work, even if the last snapshot doesn't have them. Both `--resume`, when it picks a session, and the clean-up go by that.
 - **Old sessions** get deleted in the background after each start, by `red/session/old_sessions` (proposal 5). This protects the ones in use:
   - A running editor holds a lock on its session's folder, whether a terminal is attached or not. The system frees the lock when the editor ends, even by a crash, and even if a language server it started goes on (checked).
@@ -757,6 +761,11 @@ Each phase adds what it finds.
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - Downloads need `curl`.
+- At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).
+- A file type rule with a pattern of more than 4,096 bytes, or with something repeated more than 4,096 times, is refused, and with it all of `[filetypes]` (B18).
+- After `kill -TSTP` from another terminal, the shell also shows "red stopped unexpectedly", though red is only paused. `Ctrl-Z` doesn't (B10). Blood writes the registered text for every signal that stops the program.
+- `:w` of a new file in a folder that you may write to but not list says "Permission denied", because the port syncs the folder too. `:w!` saves it (B20).
+- Where macOS says "Operation not permitted", for example for a locked file, the port says "Permission denied". Blood has one kind of error for both (B21).
 - `require` stops with an error inside a `table.sort` or `string.gsub` function of a plugin. In Rust red it works there.
 - Searching the workspace uses no index. It finds the same.
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
@@ -799,13 +808,17 @@ From phase 5:
 - While you type inside a comment or a string, code with a syntax error elsewhere on the screen can change its colors. Rust red keeps the old ones until something makes it parse again.
 - If a language's color query fails, the text is shown without colors, and a message says why. In Rust red, the error ends the editor's current action.
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
-- `red plugin install` doesn't suggest optional language tools afterwards. That comes in phase 6, with the language tools.
+- `red language check-indent` doesn't accept a fixture that's written as a list without names. serde_json does, although nobody writes them like that.
+- `red language` names the general usage after a mistake in the arguments. Rust red leaves out the options that don't matter for it.
+- `red language` refuses arguments that aren't UTF-8, as every other command does. Rust red takes them as file names.
+- On a Mac, a language server hears the folder of a project as it was typed, such as `~/CODE/red`. Rust red takes upper and lower case from the disk.
 - Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
 
 From phase 6:
 
 - The problems of the last session show a moment after the first frame, because a worker reads them. If you type before that, they wait for the server. When red quits, the worker writes them while the servers say goodbye. Each version throws away what the other one kept, because they store a server's settings in another form.
 - **Files that other programs change:** one worker watches the projects of all servers, where Rust red has a thread for each. A renamed file is reported as deleted under its old name and created under its new one, where Rust red calls both changed. A file that's deleted and written again within a moment can be called created instead of changed. The same goes for a file on Linux that another program replaces by renaming a new one into its place, unless it's in the folder of an open file or red has reported it as created before. On Linux, starting the watch walks through all folders of a project. red waits for that if you quit in just that time, and Rust red doesn't.
+- **`:explore`:** one worker reads projects and another one long files, where Rust red starts a thread for each. red doesn't wait for a project when it quits, only for the parse of a long file. A click on a file whose language server is gone shows a warning, where Rust red passes the error on. A long file without a grammar shows its note at once, not after a parse in the background. The trail and the index look the same.
 - A rename or a code action is refused if one of its files was closed, or closed and opened again, since red asked. Rust red puts the edit into whatever text is there now (BUGS.md).
 - When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
 - `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
@@ -1086,7 +1099,7 @@ The files are inside `red/editor/`. This table goes by function and type, becaus
 | `editor/agent_lsp.rs` | 1,369 | `red/editor/agent/lsp/` | `types` 1, `start` and `queries` 227, `messages` 616, `plan`\* 925, `rename`\* 1236 | 10 | 2, 16 |
 | `editor/agent_pane.rs` | 896 | `red/editor/agent/pane/` | `types` 1, `lifecycle` 194, `restore` 564 | 10 | 27 |
 | `editor/display_layout.rs` | 1,425 | `red/editor/display_layout/` | `inline_comments` 1 (phase 10), `options` 99, `images` 171 and 930, `concealment` 221, `segment` 372, `layout` 678, `lines` 984, `wrap` 1160 | 3 | 8 |
-| `editor/explore_ui.rs` | 1,478 | `red/editor/explore_ui/` | `commands` 1, `paint` 159 and 670, `sync` 216, `index` 399, `palette` 835, `sidebar` 969, `breadcrumb` 1249, `rows` 1342 | 5 | 15 |
+| `editor/explore_ui.rs` | 1,478 | `red/editor/explore_ui/` | `commands` 64, `view` 159 and 637, `sync` 216, `worker`, `index` 399, `paint` 670, 969 and 1249, `palette` 835, `rows` 1077 | 5 | 15 |
 | `editor/file_watch.rs` | 553 | `red/editor/file_watch/` | `watcher`\* 1, `conflicts`\* 316 | 3 | 2 |
 | `editor/inline_actions.rs` | 755 | `red/editor/inline/actions/` | `dispatch`, `submit` and `review` 1 | 10 | 26 |
 | `editor/inline_agent_outcomes.rs` | 615 | `red/editor/inline/agent_outcomes/` | `outcomes` 1, `views` 362 | 10 | 28 |
