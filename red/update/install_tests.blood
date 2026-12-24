@@ -1,0 +1,243 @@
+// Managed installation and candidate tests from src/update.rs.
+// Only HTTPS responses are scripted. The locks, executable and child runner are real.
+namespace red.update
+
+priv bundle TestHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys,
+    red.system.children.Native, red.system.executable.Native, red.session.ipc.EndpointNative,
+    minisign.Monocypher
+}
+
+priv const API: str = "https://test.invalid/latest"
+priv const DOWNLOADS: str = "https://test.invalid/downloads"
+
+priv struct Routes {
+    priv metadata: str
+    priv checksums: Vec<u8>
+    priv signature: Vec<u8>
+    priv archive: Vec<u8>
+    priv name: str
+}
+
+@derive(Eq, Show)
+priv struct Snapshot {
+    priv bytes: Vec<u8>
+    priv mode: u16
+    priv files: Vec<str>
+}
+
+priv layer FixtureDownloads(routes: Routes, fault: str, root: str): Network needs { std.sys.Fs } {
+    fn bytes(request: red.system.download.Request, limit: u64, message: str) -> Vec<u8> fails { Error } {
+        let url: view str = request.url
+        let base = "$DOWNLOADS/v9.9.9"
+        if url == API && fault != "metadata download" { return std.bytes.of_str(routes.metadata) }
+        if url == "$base/$CHECKSUM_ASSET" && fault != "checksum download" { return routes.checksums.clone() }
+        if url == "$base/$SIGNATURE_ASSET" && fault != "signature download" { return routes.signature.clone() }
+        if url == "$base/${routes.name}" && fault != "archive download" {
+            if fault == "late owner" {
+                std.sys.Fs.rename("$root/run/hidden", "$root/run/owner.pid") catch { error => fail io_error(error) }
+            }
+            if fault == "identity" {
+                std.sys.Fs.rename("$root/twin", "$root/bin/red") catch { error => fail io_error(error) }
+            }
+            return routes.archive.clone()
+        }
+        fail problem("unavailable fixture: $url")
+    }
+}
+
+priv fn release_routes(fixture: str) -> Routes fails { Error, std.Malformed } {
+    let name = archive_name()?
+    let checksums = std.bytes.of_str(fixture_checksums(fixture)?)
+    let signature = std.bytes.of_str(fixture_signature(fixture)?)
+    let payload = match fixture {
+        "checksum" | "missing" | "replay" | "untrusted" => "good",
+        _ => fixture,
+    }
+    let archive = std.enc.base64_decode_vec(fixture_archive(payload)?, .Standard)?
+    let release = LatestRelease {
+        tag_name: "v9.9.9", draft: false, prerelease: false,
+        assets: [
+            ReleaseAsset { name: name.clone(), size: archive.len() },
+            ReleaseAsset { name: CHECKSUM_ASSET, size: checksums.len() },
+            ReleaseAsset { name: SIGNATURE_ASSET, size: signature.len() }
+        ]
+    }
+    Routes { metadata: std.json.encode(release), checksums, signature, archive, name }
+}
+
+priv fn script(version: str) -> str {
+    "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'red $version' ;;\n  --self-check) echo 'red self-check ok' ;;\n  *) exit 1 ;;\nesac\n"
+}
+
+priv fn write_script(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+    std.sys.set_file_mode(file, 0o755)?
+}
+
+priv fn write_managed_install(
+    directory: str,
+    version: str
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory)?
+    let executable = std.path.join(directory, "red")
+    write_script(executable, script(version))?
+    std.sys.write_text(std.path.join(directory, LOCK_NAME), "")?
+    let target = release_target()?
+    let receipt = "schema_version = 1\nsource = \"standalone\"\ntarget = \"$target\"\n"
+    std.sys.write_text(std.path.join(directory, RECEIPT_NAME), receipt)?
+    std.path.OsPath.from_str(executable)
+}
+
+priv fn snapshot(path: std.path.OsPath) -> Snapshot needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let directory = installation_directory(path)?
+    let entries = std.sys.Fs.list(directory.to_str_lossy())?
+    let files = [entry.name.clone() for entry in entries]
+    files.sort()
+    Snapshot { files, mode: std.sys.Fs.stat_os(path)?.mode, bytes: std.sys.Fs.read(path.to_str_lossy())? }
+}
+
+priv fn install_fixture(fixture: str, fault: str, expected: str)
+    needs { TestHost } fails { Error, std.sys.IoError, red.system.children.Error, red.session.ipc.Error, std.Malformed } {
+    let service = red.system.children.Service.open()?
+    defer red.system.children.Service.close(move service)?
+    exercise_install(service, fixture, fault, expected)?
+}
+
+priv fn exercise_install(
+    runner: red.system.children.Service,
+    fixture: str,
+    fault: str,
+    expected: str
+) needs { TestHost } fails { Error, std.sys.IoError, red.session.ipc.Error, std.Malformed } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let dir = std.r#test.TempDir.new_in(cwd, "update")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    // Unix socket paths have a short byte limit.
+    let root = std.path.relative(cwd, dir.path())
+    let path = write_managed_install(std.path.join(root, "bin"), VERSION)?
+    let run = std.path.OsPath.from_str(std.path.join(root, "run"))
+    let owner = fixture_owner(fault, run)?
+    defer close_owner(move owner)?
+    let routes = release_routes(fixture)?
+    prepare_failure(fault, root, mut routes)?
+    if fixture == "good" && fault.is_empty() {
+        // Distinguish the installed permissions from the archive header's 0755.
+        let file = std.sys.Fs.open_os(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o751)?
+    }
+    let before = snapshot(path)?
+    let source = ReleaseSource {
+        repository: "test/red", api: API, downloads: DOWNLOADS,
+        public_keys: [KEY_1]
+    }
+    provide { red.system.children.Programs.Alone(runner), FixtureDownloads(routes, fault, root) } {
+        let running = running_version()?
+        let result = provide { FailingFiles(fault) } { try install_from(path, running, source, run) }
+        let after = snapshot(path)?
+        if fixture == "good" && fault.is_empty() {
+            let .Ok(message) = result else { assert false; return }
+            assert message.starts_with("Updated Red")
+            assert before.bytes != after.bytes
+            assert after.mode == before.mode && after.files == before.files
+            assert executable_version(path)?.to_str() == "9.9.9"
+        } else {
+            assert before == after
+            let .Err(error) = result else { assert false; return }
+            assert !error.message.is_empty()
+            if !expected.is_empty() { assert error.message.contains(expected) }
+            if fault == "owner" || fault == "late owner" { assert error.deferred }
+        }
+    }
+}
+
+// Failures after verification must use intact inputs, even when the expected
+// error has no Rust recording and the assertion compares only the installation.
+test "failure fixtures authenticate up to the intended fault" {
+    provide { minisign.Monocypher } {
+        for fixture in ["good", "duplicate", "link", "path", "version", "self_check", "replay", "checksum", "missing"] {
+            let routes = release_routes(fixture)?
+            let tag = if fixture == "replay" { "v9.9.8" } else { "v9.9.9" }
+            verify_checksums(routes.checksums, routes.signature, tag, [KEY_1])?
+            if fixture == "missing" {
+                assert (try checksum_for(routes.checksums, routes.name)).is_err()
+            } else {
+                let digest = checksum_for(routes.checksums, routes.name)?
+                let actual = red.system.publication.hex_digest(routes.archive)
+                if fixture == "checksum" { assert digest != actual } else { assert digest == actual }
+            }
+        }
+    }
+}
+
+test "managed install downloads validates and replaces" {
+    provide { TestHost } { install_fixture("good", "", "")? }
+}
+
+test "checksum failure preserves the installed binary" {
+    provide { TestHost } { install_fixture("checksum", "", "checksum mismatch")? }
+}
+
+test "untrusted signature preserves the installed binary" {
+    provide { TestHost } {
+        let routes = release_routes("untrusted")?
+        let signer = KEY_2
+        verify_checksums(routes.checksums, routes.signature, "v9.9.9", [signer])?
+        install_fixture("untrusted", "", "not signed by a trusted Red release key")?
+    }
+}
+
+test "signature for another tag preserves the installed binary" {
+    provide { TestHost } { install_fixture("replay", "", "belongs to a different release")? }
+}
+
+test "tar extraction rejects duplicate binary entries" {
+    provide { TestHost } { install_fixture("duplicate", "", "duplicate red binaries")? }
+}
+
+test "candidate reports the selected version and passes self check" {
+    provide { TestHost } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "candidate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "red candidate")
+        write_script(path, script("9.9.9"))?
+        let candidate = std.path.OsPath.from_str(path)
+        let service = red.system.children.Service.open()?
+        defer red.system.children.Service.close(move service)?
+        check_script(service, candidate)?
+    }
+}
+
+priv fn check_script(runner: red.system.children.Service, candidate: std.path.OsPath)
+    needs { TestHost } fails { Error, semver.Error } {
+    provide { red.system.children.Programs.Alone(runner) } {
+        validate_candidate(candidate, semver.Version.parse("9.9.9")?)?
+        let other = semver.Version.parse("9.9.8")?
+        assert (try validate_candidate(candidate, other)).is_err()
+    }
+}
+
+test "no official feed checks or installs a Rust release" {
+    provide { TestHost } {
+        let service = red.system.children.Service.open()?
+        defer red.system.children.Service.close(move service)?
+        check_disabled(service)?
+    }
+}
+
+priv fn check_disabled(runner: red.system.children.Service)
+    needs { TestHost } fails { Error } {
+    provide { red.system.children.Programs.Alone(runner) } {
+        assert check()? == NO_RELEASES
+        assert install()? == NO_RELEASES
+        assert automatic()? == NO_RELEASES
+        // Exercise the production transport's HTTPS refusal without starting curl.
+        provide { ReleaseDownloads } {
+            let request = red.system.download.Request { url: "http://test.invalid/latest" }
+            assert (try Network.bytes(request, MAX_METADATA_BYTES, "oversize")).is_err()
+        }
+    }
+}

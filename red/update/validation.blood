@@ -1,0 +1,105 @@
+// Bounded version and self-check subprocesses from src/update.rs.
+namespace red.update
+
+// Each pipe gets its own budget. A noisy stderr must not displace version output.
+priv const MAX_COMMAND_OUTPUT_BYTES: u64 = 256 * 1024
+priv const COMMAND_TIMEOUT_NS: u64 = 30_000_000_000
+// POSIX ETXTBSY on Linux and Darwin.
+priv const EXECUTABLE_BUSY: i32 = 26
+priv const SPAWN_ATTEMPTS: u64 = 6
+
+priv bundle Validation = { red.system.children.Programs, std.sys.Clock }
+
+priv struct CommandOutput {
+    priv stdout: Vec<u8>
+    priv stderr: Vec<u8>
+    priv status: std.sys.Exit
+}
+
+priv fn validate_candidate(
+    path: std.path.OsPath,
+    expected: semver.Version
+) needs { Validation } fails { Error } {
+    let version = executable_version(path)?
+    if version != expected {
+        fail problem("downloaded Red reported version ${version.to_str()}, expected ${expected.to_str()}")
+    }
+    let output = run_bounded(path, "--self-check")?
+    if output.status != .Code(0) {
+        fail problem("downloaded Red failed its self-check: ${command_failure(output)}")
+    }
+    let text = std.text.from_utf8_lossy(output.stdout)
+    let lines = red.text.unicode_utils.text_lines(text)
+    if lines.is_empty() || lines[lines.len() - 1] != "red self-check ok" {
+        fail problem("downloaded Red returned unexpected self-check output")
+    }
+}
+
+priv fn executable_version(path: std.path.OsPath) -> semver.Version needs { Validation } fails { Error } {
+    let output = run_bounded(path, "--version")?
+    if output.status != .Code(0) { fail problem("could not read installed Red version: ${command_failure(output)}") }
+    let text = std.text.from_utf8(output.stdout) catch { _ => fail problem("Red version output was not UTF-8") }
+    let first = red.text.unicode_utils.trim_text_start(text)
+    let second = red.text.unicode_utils.trim_text_start(first[first_space(first)..])
+    if second.is_empty() { fail problem("Red version output was invalid") }
+    semver.Version.parse_bytes(second[..first_space(second)]) catch {
+        _ => fail problem("Red version output was not SemVer")
+    }
+}
+
+/// Linux can return ETXTBSY for a moment after the staged write handle closes.
+priv fn run_bounded(
+    path: std.path.OsPath,
+    argument: str
+) -> CommandOutput needs { Validation } fails { Error } {
+    let delay: i64 = 20
+    for _ in 0..SPAWN_ATTEMPTS {
+        let result = run_once(path, argument)?
+        if result is .Some(output) { return move output }
+        std.sys.Clock.sleep(std.time.millis(delay))
+        delay = std.num.min(delay * 2, 320)
+    }
+    fail problem("could not run ${path.to_str_lossy()}")
+}
+
+priv fn run_once(
+    path: std.path.OsPath,
+    argument: str
+) -> Option<CommandOutput> needs { red.system.children.Programs } fails { Error } {
+    let program = std.bytes.Bytes.new()
+    program.push_bytes(path.view_of())
+    let spec = red.system.children.Spec {
+        argv: [move program, std.bytes.Bytes.from_vec(std.bytes.of_str(argument))],
+        timeout_ns: .Some(COMMAND_TIMEOUT_NS)
+    }
+    let stdout: Vec<u8> = []
+    let stderr: Vec<u8> = []
+    let exceeded = false
+    let report = red.system.children.Programs.run(move spec, b"", { stream, bytes =>
+        let accepted = match stream {
+            .Stdout => append_output(mut stdout, bytes),
+            .Stderr => append_output(mut stderr, bytes),
+        }
+        if !accepted { exceeded = true }
+        accepted
+    }) catch { _ => fail problem("could not run ${path.to_str_lossy()}") }
+    if exceeded { fail problem("Red validation output exceeded its size limit") }
+    if report.error is .Some(.Spawn(EXECUTABLE_BUSY)) { return .None }
+    if report.error is .Some(.TimedOut) { fail problem("${path.to_str_lossy()} timed out") }
+    if report.error.is_some() || report.cleanup != .Reaped { fail problem("could not run ${path.to_str_lossy()}") }
+    if report.stdout_error.is_some() { fail problem("child stdout was unavailable") }
+    if report.stderr_error.is_some() { fail problem("child stderr was unavailable") }
+    .Some(CommandOutput { stdout, stderr, status: report.status ?? .Unknown })
+}
+
+priv fn append_output(mut output: Vec<u8>, bytes: [u8]) -> bool {
+    if bytes.len() > MAX_COMMAND_OUTPUT_BYTES - output.len() { return false }
+    output.push_bytes(bytes)
+    true
+}
+
+priv fn command_failure(output: CommandOutput) -> str {
+    let text = std.text.from_utf8_lossy(output.stderr)
+    let stderr = red.text.unicode_utils.trim_text(text)
+    if stderr.is_empty() { red.system.exit_status(output.status) } else { stderr.to_owned() }
+}
