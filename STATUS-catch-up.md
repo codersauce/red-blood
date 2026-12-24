@@ -4,7 +4,11 @@ On branch `catch-up` in `~/code/red-port.catch-up`. The first session owns `STAT
 
 **Ready to merge:** nothing yet. N1 needs the new pin at the same time, see "Before the merge".
 
-**Now:** N1 to N9 of `CATCHUP.md` are done. The audit's points for the core come first, agreed with the adviser, on branches of their own from `main`. **PR 4** (`audit-core`) has B4 and A3. The next branch gets `:w ~bob/x`, B12, B13 and the completions for PowerShell and Elvish, then come B14, B2, A4, B15, B16 and B17.
+**Now:** N1 to N9 of `CATCHUP.md` are done. The audit's points for the core come first, agreed with the adviser, on branches of their own from `main`:
+
+- **PR 4** (B4, A3) is on `main`.
+- **PR 6** (`audit-core-2`) has `:w ~bob/x` and Ctrl-P without the starting folder, A4, B2, B12, B13, B14 and the completions for PowerShell and Elvish.
+- **`audit-core-3`** has B15, B16 and B17, and becomes a PR once PR 6 is in.
 
 **Next:** the W rows, as their owners merge, and the new pin.
 
@@ -29,6 +33,7 @@ Before each area I read the same list in the other four status files.
 
 - **The pin changes together with N1.** `next.patch` holds everything that changes in `tools/recorder`, and the `next` folders under `fixtures` hold the newer answers. At the change, the patch gets applied, the files in `next` replace the older ones, and `setup-next`, `next.patch` and `vimlet-lines.patch` go. The new `red-lines.patch` is in `next.patch`. `changes_tests.blood` then needs no replacement for `copy_on_select`, if W16 is in.
 - **Until then, one test fails here on purpose:** "random sequences agree with the Rust recordings", only for `random 44`. vimlet 0.2.2 gives the port's answer there.
+- **Replayed on 2026-12-24, after merging `main`:** `multi_cursor` and `markdown` pass completely. `lib` only fails for Helix mode, Mermaid and inline comments. In `structure` and `editing`, two recordings each expect the older red's cursor after a paste (`paste_over_a_block`, `samples_yaml_yaml`, `rust_paste_rebases_existing_clipboard_indentation`, `rust_whole_file_paste_dedents_code…`). Recorded with the newer red, 81 of the 86 in `structure` pass, both of these among them. The other five wait for W8.
 - **W8 belongs to N1.** When red indents pasted lines again, it also has to move the cursor. That's in `red/editor/file_vim/apply.blood`, which the plugin session lists.
 
 ## What I need from the others
@@ -50,10 +55,3 @@ The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session c
 ## For the user
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
-
-## Differences found while recording Markdown under a window's bar
-
-Neither depends on the bar. `bars.jsonl` leaves them out, and nobody has decided about them yet.
-
-- After `G` onto a last line that wraps, red tells plugins `viewport_top` from before its last scroll, the port the final one.
-- With hidden markup, five rows of text and `scrolloff` 3, red keeps `skipcol` 55 after `}` in one session, the port 0. The screen is the same.
