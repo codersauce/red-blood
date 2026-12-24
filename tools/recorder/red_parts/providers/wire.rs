@@ -25,9 +25,6 @@ impl Wire {
     pub fn new(folder: &Path, version: &str) -> anyhow::Result<Self> {
         fs::create_dir_all(folder)?;
         let place = |name: &str| folder.join(name);
-        for pipe in ["to_red", "from_red"] {
-            nix::unistd::mkfifo(&place(pipe), nix::sys::stat::Mode::S_IRWXU)?;
-        }
         fs::write(place("status"), "0")?;
         fs::write(place("complaint"), "")?;
         let here = folder.display();
@@ -41,10 +38,26 @@ impl Wire {
              cat '{here}/complaint' >&2\nexit \"$(cat '{here}/status')\"\n",
         ))?;
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        let (to_red, from_red) = Self::pipes(folder)?;
+        Ok(Self { program, folder: folder.into(), to_red: Some(to_red), from_red })
+    }
+
+    /// Red can start the program again. Only after red has noticed the end of the one before.
+    pub fn renew(&mut self) -> anyhow::Result<()> {
+        for pipe in ["to_red", "from_red"] { fs::remove_file(self.folder.join(pipe))? }
+        let (to_red, from_red) = Self::pipes(&self.folder)?;
+        (self.to_red, self.from_red) = (Some(to_red), from_red);
+        Ok(())
+    }
+
+    fn pipes(folder: &Path) -> anyhow::Result<(File, UnboundedReceiver<Value>)> {
+        for pipe in ["to_red", "from_red"] {
+            nix::unistd::mkfifo(&folder.join(pipe), nix::sys::stat::Mode::S_IRWXU)?;
+        }
         // Open for both ways, so that opening doesn't wait for the program.
-        let to_red = OpenOptions::new().read(true).write(true).open(place("to_red"))?;
+        let to_red = OpenOptions::new().read(true).write(true).open(folder.join("to_red"))?;
         let (sender, from_red) = unbounded_channel();
-        let pipe = place("from_red");
+        let pipe = folder.join("from_red");
         std::thread::spawn(move || {
             let Ok(file) = File::open(pipe) else { return };
             for line in BufReader::new(file).lines() {
@@ -52,7 +65,7 @@ impl Wire {
                 if sender.send(serde_json::from_str(&line).unwrap_or(Value::String(line))).is_err() { return }
             }
         });
-        Ok(Self { program, folder: folder.into(), to_red: Some(to_red), from_red })
+        Ok((to_red, from_red))
     }
 
     pub fn send(&mut self, message: &Value) -> anyhow::Result<()> { self.send_text(&format!("{message}\n")) }

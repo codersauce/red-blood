@@ -4,7 +4,7 @@ mod claude;
 mod codex;
 mod facade;
 mod told;
-mod wire;
+pub mod wire;
 
 use std::path::Path;
 

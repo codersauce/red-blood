@@ -16,6 +16,9 @@ use crate::theme::Theme;
 use crate::undo::{TextPosition, TextRange};
 use crate::recorder::{lines, Random};
 
+mod talks;
+pub use talks::hear;
+
 pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_events.jsonl"), lines(events()))?;
     std::fs::write(folder.join("agent_conversations.jsonl"), lines(conversations()?))?;
@@ -27,6 +30,9 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_panes.jsonl"), lines(panes()))?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     std::fs::write(folder.join("agent_calls.jsonl"), lines(runtime.block_on(calls())?))?;
+    // The wire to the program needs a thread that may wait.
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    std::fs::write(folder.join("agent_talks.jsonl"), lines(runtime.block_on(talks::talks())?))?;
     Ok(())
 }
 
@@ -494,6 +500,9 @@ async fn calls() -> anyhow::Result<Vec<Value>> {
         // A path like "../x" leads outside the workspace, and the answer names it.
         let outside = root.parent().unwrap().to_string_lossy().into_owned();
         let text = json!(steps).to_string().replace(&*root.to_string_lossy(), "ROOT").replace(&outside, "OUTSIDE");
+        // Breadcrumbs name each folder on its own.
+        let folders: Vec<_> = root.iter().map(|part| json!(part.to_string_lossy()).to_string()).collect();
+        let text = text.replace(&folders.join(","), "\"ROOT\"");
         rows.push(serde_json::from_str(&text)?);
         std::fs::remove_dir_all(&home)?;
     }

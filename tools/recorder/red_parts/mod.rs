@@ -15,7 +15,7 @@ mod markdown;
 mod onboarding;
 mod palette;
 pub(crate) mod plugins;
-mod providers;
+pub mod providers;
 mod rendered;
 pub mod samples;
 pub mod structure;
