@@ -1,0 +1,314 @@
+// The app-server's rules for time, loss and full pipes, which a recording can't show. The program is a script here.
+namespace red.providers
+
+priv struct ScriptedCodex {
+    /// Next event first.
+    events: std.VecDeque<red.system.json_rpc.ProgramEvent> = std.VecDeque.new()
+    written: Vec<std.json.Value> = []
+    /// The pipe has no room.
+    full: bool = false
+    finishing: bool = false
+    released: bool = false
+}
+
+priv layer CodexScript(script: Mutex<ScriptedCodex>): red.system.json_rpc.MessagePrograms {
+    fn start(
+        move _spec: red.system.children.Spec, _protocol: red.system.json_rpc.Options
+    ) -> red.system.json_rpc.Program fails { red.system.children.Error } { .Recorded(1) }
+
+    fn write(_program: red.system.json_rpc.Program, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let full = script.with { state =>
+            if !state.full && (try std.json.Value.parse_bytes(bytes)) is .Ok(frame) { state.written.push(frame) }
+            state.full
+        }
+        if full { fail .Full }
+        1
+    }
+
+    fn next(
+        _program: red.system.json_rpc.Program
+    ) -> Option<red.system.json_rpc.ProgramEvent> fails { red.system.children.Error } {
+        script.with { state => state.events.pop_front() }
+    }
+
+    fn stop(_program: red.system.json_rpc.Program, _how: red.system.children.Stop) {
+        script.with { state => state.finishing = true }
+    }
+
+    fn release(_program: red.system.json_rpc.Program) { script.with { state => state.released = true } }
+}
+
+priv fn says(script: Mutex<ScriptedCodex>, json: str) {
+    let answer = red.system.json_rpc.Message.Answer { id: .Null, envelope: parsed(json) }
+    said(script, .Message(.Ok(.Some(move answer))))
+}
+
+priv fn said(script: Mutex<ScriptedCodex>, move event: red.system.json_rpc.ProgramEvent) {
+    let next = Option.Some(move event)
+    script.with { state => if next.take() is .Some(known) { state.events.push_back(move known) } }
+}
+
+priv fn does(script: Mutex<ScriptedCodex>, move event: red.system.children.Event) {
+    said(script, .Other(move event))
+}
+
+priv fn ends(script: Mutex<ScriptedCodex>, status: Option<std.sys.Exit>) {
+    does(script, .Finished(red.system.children.Completion {
+        status, error: .None, input_error: .None, stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+    }))
+}
+
+/// The methods of what red wrote since the last time.
+priv fn methods(script: Mutex<ScriptedCodex>) -> Vec<str> {
+    let names: Vec<str> = []
+    for frame in script.with({ state => std.mem.take(mut state.written) }) {
+        names.push(text_at(frame, "method") ?? "answer")
+    }
+    names
+}
+
+/// Any program that's there. The script never runs it.
+priv fn scripted_backend() -> CodexBackend {
+    CodexBackend.new(CodexLaunch { command: "/bin/sh", version: "0", policy: CodexPolicy {} })
+}
+
+priv fn wanted_session() -> red.agent.Command { .NewSession { cwd: std.path.OsPath.from_str("/w"), model: .None } }
+
+/// Codex accepted red, and red has nothing to say.
+priv fn ready_backend(script: Mutex<ScriptedCodex>) -> CodexBackend needs {
+    CodexStart, std.r#test.Asserts
+} fails { red.agent.AgentError } {
+    let backend = scripted_backend()
+    backend.run(.Ensure { root: std.path.OsPath.from_str("/w") }, 0)?
+    does(script, .Started)
+    says(script, "{'id':'red-initialize','result':{}}")
+    says(script, "{'id':'red-account','result':{'account':{}}}")
+    let _ = backend.advance(0)
+    assert methods(script) == ["initialize", "initialized", "account/read"]
+    backend
+}
+
+priv fn lost_message(mut backend: CodexBackend) -> Option<str> needs { CodexNeeds } {
+    let .Some(.Lost(lost)) = backend.next_event() else { return .None }
+    .Some(lost.message.clone())
+}
+
+/// Why the command didn't get to Codex.
+priv fn refusal(mut backend: CodexBackend, move command: red.agent.Command) -> Option<red.agent.AgentError> needs {
+    CodexStart
+} { (try backend.run(move command, 0)).err() }
+
+priv fn with_script(play: ScriptedPlay) needs { std.sys.Host, std.r#test.Asserts } fails { red.agent.AgentError } {
+    let script = Mutex.new(ScriptedCodex {})
+    defer { let _ = Mutex.into_inner(move script) }
+    play_script(script, play)?
+}
+
+/// Closures can't use services, so the tests only name what happens.
+@derive(Copy)
+priv enum ScriptedPlay { Queue, SetupTimeout, Full, Unread, Killed, Quiet, Lost, Long, Root, Finish, FinishBadly }
+
+priv fn play_script(
+    script: Mutex<ScriptedCodex>, play: ScriptedPlay
+) needs { std.sys.Host, std.r#test.Asserts } fails { red.agent.AgentError } {
+    provide { CodexScript(script), ProjectsNever } {
+        match play {
+            .Queue => commands_wait(script)?,
+            .SetupTimeout => setup_takes_too_long(script)?,
+            .Full => pipe_is_full(script)?,
+            .Unread => codex_stops_reading(script)?,
+            .Killed => codex_had_to_be_killed(script)?,
+            .Quiet => commands_after_the_end(script)?,
+            .Lost => events_come_before_the_loss(script)?,
+            .Long => long_failure(script)?,
+            .Root => one_program_for_one_folder(script)?,
+            .Finish => red_ends_codex(script, .Code(0), .None)?,
+            .FinishBadly => red_ends_codex(
+                script, .Code(4), .Some("Codex app-server shutdown failed: Codex app-server exited with exit status: 4")
+            )?,
+        }
+    }
+}
+
+priv bundle ScriptNeeds = { CodexStart, std.r#test.Asserts }
+
+test "commands wait until Codex is ready" { provide { std.sys.Host } { with_script(.Queue)? } }
+
+priv fn commands_wait(script: Mutex<ScriptedCodex>) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_backend()
+    backend.run(wanted_session(), 0)?
+    let _ = backend.advance(0)
+    assert methods(script).is_empty()
+    does(script, .Started)
+    let _ = backend.advance(0)
+    assert methods(script) == ["initialize"]
+    says(script, "{'id':'red-initialize','result':{}}")
+    says(script, "{'id':'red-account','result':{'account':{}}}")
+    let _ = backend.advance(0)
+    assert methods(script) == ["initialized", "account/read", "config/read"]
+    backend.shutdown()
+    assert script.with({ state => state.released })
+}
+
+test "the setup gets 30 seconds for each answer" { provide { std.sys.Host } { with_script(.SetupTimeout)? } }
+
+priv fn setup_takes_too_long(script: Mutex<ScriptedCodex>) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_backend()
+    backend.run(wanted_session(), 0)?
+    does(script, .Started)
+    let _ = backend.advance(0)
+    assert backend.deadline() == .Some(30 * SECOND)
+    let _ = backend.advance(30 * SECOND)
+    assert script.with({ state => state.finishing })
+    assert backend.next_event().is_none()
+    ends(script, .Some(.Signal(9)))
+    let _ = backend.advance(32 * SECOND)
+    // The program was killed, so its status says nothing about the problem.
+    let problem = "Codex app-server initialization failed: Codex app-server setup timed out: deadline has elapsed"
+    assert lost_message(mut backend) == .Some("Codex app-server failed: $problem")
+    assert !backend.is_running()
+}
+
+test "a frame waits for room in the pipe" { provide { std.sys.Host } { with_script(.Full)? } }
+
+priv fn pipe_is_full(script: Mutex<ScriptedCodex>) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = ready_backend(script)?
+    script.with { state => state.full = true }
+    backend.run(.Ask { id: red.agent.QueryId { number: 1 }, query: .ListModels }, 0)?
+    backend.run(wanted_session(), 0)?
+    let _ = backend.advance(0)
+    assert methods(script).is_empty()
+    script.with { state => state.full = false }
+    does(script, .Written(3))
+    let _ = backend.advance(0)
+    assert methods(script) == ["model/list", "config/read"]
+}
+
+test "Codex is lost once it doesn't read anymore" { provide { std.sys.Host } { with_script(.Unread)? } }
+
+priv fn codex_stops_reading(script: Mutex<ScriptedCodex>) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = ready_backend(script)?
+    does(script, .InputFailed(.Io(std.os.EPIPE)))
+    let _ = backend.advance(0)
+    assert !script.with({ state => state.finishing })
+    let deadline = backend.deadline() ?? 0
+    assert deadline > 0
+    let _ = backend.advance(deadline)
+    assert script.with({ state => state.finishing })
+    ends(script, .Some(.Code(0)))
+    let _ = backend.advance(deadline)
+    assert lost_message(mut backend) == .Some("Codex app-server failed: Broken pipe (os error 32)")
+}
+
+test "a Codex that ends by a signal says so" { provide { std.sys.Host } { with_script(.Killed)? } }
+
+priv fn codex_had_to_be_killed(script: Mutex<ScriptedCodex>) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = ready_backend(script)?
+    does(script, .Closed { stream: .Stdout, error: .None, leader: .None })
+    ends(script, .Some(.Signal(9)))
+    let _ = backend.advance(SECOND)
+    let message = "Codex app-server failed: Codex app-server stopped; Codex exited with signal: 9 (SIGKILL)"
+    assert lost_message(mut backend) == .Some(message)
+    let note = "Codex app-server task failed: Codex app-server stopped; Codex exited with signal: 9 (SIGKILL)"
+    assert backend.next_note() == .Some(note)
+}
+
+test "a command after the end is refused with the reason" { provide { std.sys.Host } { with_script(.Quiet)? } }
+
+priv fn commands_after_the_end(script: Mutex<ScriptedCodex>) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let idle = scripted_backend()
+    let ask = red.agent.Command.Ask { id: red.agent.QueryId { number: 1 }, query: .ListModels }
+    assert refusal(mut idle, ask.clone()) == .Some(.Gone("No Codex app-server session is running"))
+    assert idle.next_event().is_none()
+
+    let backend = ready_backend(script)?
+    ends(script, .Some(.Code(2)))
+    let _ = backend.advance(0)
+    assert backend.has_ended()
+    let reason = "Codex app-server failed: Codex app-server stopped; Codex exited with exit status: 2"
+    assert refusal(mut backend, ask.clone()) == .Some(.Gone(move reason))
+    // The answer was the news. No event repeats it.
+    assert !backend.is_running() && backend.next_event().is_none()
+    // A conversation may start Codex again.
+    backend.run(wanted_session(), 0)?
+    assert backend.is_running()
+}
+
+test "what Codex said comes before the news of its end" { provide { std.sys.Host } { with_script(.Lost)? } }
+
+priv fn events_come_before_the_loss(
+    script: Mutex<ScriptedCodex>
+) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = ready_backend(script)?
+    backend.run(.Ask { id: red.agent.QueryId { number: 1 }, query: .ListModels }, 0)?
+    let _ = backend.advance(0)
+    says(script, "{'id':'red-1','error':{'message':'no'}}")
+    does(script, .Closed { stream: .Stdout, error: .None, leader: .None })
+    ends(script, .Some(.Code(0)))
+    let _ = backend.advance(0)
+    assert backend.next_event() == .Some(.Reply {
+        id: red.agent.QueryId { number: 1 }, kind: .ListModels, result: .Err("no")
+    })
+    assert lost_message(mut backend) == .Some("Codex app-server failed: Codex app-server stopped")
+    assert backend.next_event().is_none()
+}
+
+test "a long failure is cut" { provide { std.sys.Host } { with_script(.Long)? } }
+
+priv fn long_failure(script: Mutex<ScriptedCodex>) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_backend()
+    backend.run(wanted_session(), 0)?
+    does(script, .Started)
+    says(script, "{'id':'red-initialize','error':{'message':'${"é".repeat(3000)}'}}")
+    ends(script, .Some(.Code(0)))
+    let _ = backend.advance(0)
+    let message = lost_message(mut backend) ?? ""
+    let ending = "… (full details are in the Red log)"
+    assert message.ends_with("é$ending")
+    assert red.text.unicode_utils.truncate_chars(message, 2048).len() + ending.len() == message.len()
+}
+
+test "one Codex serves one folder" { provide { std.sys.Host } { with_script(.Root)? } }
+
+priv fn one_program_for_one_folder(
+    script: Mutex<ScriptedCodex>
+) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = ready_backend(script)?
+    backend.run(.Ensure { root: std.path.OsPath.from_str("/x/../w/.") }, 0)?
+    let reason = "Codex session root `/x` does not match the active agent workspace `/w`"
+    assert refusal(mut backend, .Ensure { root: std.path.OsPath.from_str("/x") }) == .Some(.Unavailable(move reason))
+    // A new conversation may have another folder. Only `Ensure` checks it.
+    backend.run(.NewSession { cwd: std.path.OsPath.from_str("/x"), model: .None }, 0)?
+
+    let missing = CodexBackend.new(CodexLaunch { command: "/no/codex", version: "0", policy: CodexPolicy {} })
+    let hint = "Codex CLI was not found; install Codex, run `codex login`, and try again"
+    assert refusal(mut missing, wanted_session()) == .Some(.Unavailable(move hint))
+    assert !missing.is_running()
+}
+
+test "red lets Codex end by itself" {
+    provide { std.sys.Host } {
+        with_script(.Finish)?
+        with_script(.FinishBadly)?
+    }
+}
+
+/// `note` is what the log says about it.
+priv fn red_ends_codex(
+    script: Mutex<ScriptedCodex>, status: std.sys.Exit, move note: Option<str>
+) needs { ScriptNeeds } fails { red.agent.AgentError } {
+    let backend = ready_backend(script)?
+    let session = red.agent.SessionId { raw: "s" }
+    backend.run(.Ask { id: red.agent.QueryId { number: 1 }, query: .PreviewSession {
+        cwd: std.path.OsPath.from_str("/w"), session: move session
+    } }, 0)?
+    backend.finish(0)
+    // What the editor asked for before still gets there.
+    assert methods(script).len() == 1
+    assert script.with({ state => state.finishing }) && !backend.has_ended()
+    ends(script, .Some(status))
+    let _ = backend.advance(0)
+    assert backend.has_ended()
+    backend.shutdown()
+    assert backend.next_note() == note
+}

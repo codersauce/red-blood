@@ -1,0 +1,64 @@
+// The worker that lists and searches files, with real threads.
+namespace red.providers
+
+priv const WAIT_NS: u64 = 20_000_000_000
+
+test "the worker searches, and nobody hears of a cancelled job" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("red-project")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        make_work_folders(root)?
+        search_and_cancel(root)
+    }
+}
+
+priv fn search_and_cancel(root: str) needs {
+    ProjectReader, std.sys.Env, std.tasks.Tasks, std.r#test.Asserts
+} {
+    let queue = ProjectQueue.new()
+    defer ProjectQueue.close(move queue)
+    let wake = std.sync.Channel.new<bool>(4)
+    defer std.sync.Channel.release(move wake)
+    let found: Option<Result<std.json.Value, str>> = .None
+    let cancelled_answered = false
+    // The worker starts last, so that the first job is cancelled before it runs.
+    let (cancelled, wanted) = queue_jobs(queue, std.path.join(root, "w"))
+    let engine = red.search.WorkspaceSearch.from_env()
+    scope {
+        let worker = fork { serve_project(queue, engine, wake) }
+        defer std.tasks.Task.join_ok(move worker)
+        defer queue.shutdown()
+        let _ = wake.recv_timeout(WAIT_NS)
+        found = take_project(queue, wanted)
+        cancelled_answered = take_project(queue, cancelled).is_some()
+    }
+    assert !cancelled_answered
+    let assert .Some(.Ok(answer)) = move found
+    assert answer.encode().contains("one.rs") && !answer.encode().contains(".env")
+    // After the end a job gets no answer, but nothing hangs either.
+    let (_, late) = queue_jobs(queue, root)
+    assert take_project(queue, late).is_none()
+}
+
+priv fn serve_project(
+    queue: ProjectQueue, engine: red.search.WorkspaceSearch, wake: std.sync.Channel<bool>
+) needs { ProjectReader } {
+    queue.serve(engine, { => { let _ = wake.try_send(true) } })
+}
+
+/// One that's cancelled at once, and one that isn't.
+priv fn queue_jobs(queue: ProjectQueue, root: str) -> (ProjectJobId, ProjectJobId) {
+    provide { ProjectFiles.Queue(queue) } {
+        let search = parsed("{'query':'needle'}")
+        let assert .Ok(tool) = try red.agent.AgentTool.parse("search_files", search)
+        let job = ProjectJob { root: std.path.OsPath.from_str(root), allow_sensitive_paths: false, tool: move tool }
+        let first = ProjectFiles.start(job.clone())
+        ProjectFiles.cancel(first)
+        (first, ProjectFiles.start(move job))
+    }
+}
+
+priv fn take_project(queue: ProjectQueue, id: ProjectJobId) -> Option<Result<std.json.Value, str>> {
+    provide { ProjectFiles.Queue(queue) } { ProjectFiles.take(id) }
+}
