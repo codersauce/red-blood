@@ -8,6 +8,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
+
+- **Where:** `focus_panel` and `restore_panel_focus` in `src/plugin/panel.rs:4055` and `:4071`. They lay out the pane for a terminal of `usize::MAX` columns. Panes on the left and right have a width of their own, but one at the top or bottom gets the full width, and the frame around a message of yours is `"▄".repeat(width)`: `capacity overflow`.
+- **What happens:** dock a conversation at the bottom with `Ctrl-w J`, move the focus from the input to the messages, hide the pane, and show it again (`AgentToggle`). red ends at once. What you changed since the last snapshot of the session is lost. Any plugin that calls `red.ui.focus_panel` for such a pane does the same.
+- **Shortest test:** a plugin with a text panel that has a block of kind `user`, moved to the bottom, then `red.ui.set_panel_visible(id, false)`, `(id, true)` and `red.ui.restore_panel_focus(id)`.
+- **Status:** confirmed with the release build and such a plugin. On the right side, or without a message of yours, nothing happens. Not tried with a real agent.
+- **Fix:** give both functions the terminal's real width, as all the others get it.
+- **The port** will do that. Found by the recorder for panels.
+
 ### red 0.17.0: `o`, an arrow key and Escape crash the editor
 
 - **Where:** `cleanup_generated_indent` in `src/editor.rs:18177`, called when Insert mode ends. It removes the indentation of a line that stayed empty. An arrow key has already ended the undo step by then, and `replace_observing` in `src/buffer/history.rs:41` panics if text changes outside one. It's an `assert!`, so release builds have it too.

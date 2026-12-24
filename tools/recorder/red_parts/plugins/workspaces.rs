@@ -12,8 +12,8 @@ use crate::{
     ui::render_buffer::RenderBuffer,
 };
 
-const WALKS: u64 = 60;
-const STEPS: usize = 70;
+const WALKS: u64 = 48;
+const STEPS: usize = 50;
 const ACTIONS: &[&str] = &[
     "up", "down", "down", "down", "half_page_up", "half_page_down", "page_up", "page_down", "first", "last", "g", "[", "]", "h", "h", "l", "0", "$", "W", "H", "M", "v", "ctrl_w", "ctrl_w", "w", "z", "o",
     "<", ">", "p", "c", "toggle", "toggle", "back_toggle", "activate", "escape", "/", "C", "?", "F1", "s", "u", "enter", "filter_text:a", "filter_text:世", "filter_accept", "filter_cancel", "filter_backspace",
@@ -43,21 +43,29 @@ fn walk(seed: u64, theme: &Theme) -> anyhow::Result<Value> {
     let mut screens = Screens::default();
     let mut steps = Vec::new();
     for number in 0..STEPS {
-        let mut done = match if number < 2 { number } else { random.below(24) } {
-            0 => {
+        // A workspace that's gone or hidden comes back soon.
+        let next = match (manager.is_active(), manager.is_suspended()) {
+            _ if number < 2 => number,
+            (false, true) if random.below(3) != 0 => 24,
+            (false, _) if random.below(3) != 0 => 0,
+            _ => random.below(24),
+        };
+        let mut done = match next {
+            24 => json!({"do": "resume", "answer": manager.resume()}),
+            0 if number == 0 || !manager.is_active() || random.below(3) == 0 => {
                 let config = json!({"title": (["Git", "A title 世界"][random.below(2)]), "detail_ratio": ([55, 30, 90, 0][random.below(4)]), "min_two_pane_width": ([100, 60][random.below(2)]),
                     "min_stacked_height": ([16, 8][random.below(2)]), "detail_wrap": random.below(2) == 0, "detail_diff_highlights": (["lines", "smart_words"][random.below(2)])});
                 manager.open("git".into(), serde_json::from_value::<WorkspaceConfig>(config.clone())?);
                 json!({"do": "open", "with": config})
             }
-            1..=3 => {
+            0..=3 => {
                 let model = model(random);
                 json!({"do": "update", "with": model, "answer": manager.update("git", serde_json::from_value::<WorkspaceModel>(model.clone())?, theme)})
             }
             4 => match random.below(8) {
                 0 => json!({"do": "close", "answer": manager.close("git")}),
                 1 => { manager.suspend(); json!({"do": "suspend"}) }
-                2 | 3 => json!({"do": "resume", "answer": manager.resume()}),
+                2 | 3 => { manager.suspend(); json!({"do": "suspend"}) }
                 4 => { manager.toggle_zoom(); json!({"do": "zoom"}) }
                 5 => { manager.update_theme(theme); json!({"do": "theme"}) }
                 6 => json!({"do": "update_other", "answer": manager.update("other", WorkspaceModel::default(), theme)}),

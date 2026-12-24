@@ -71,6 +71,7 @@ struct Walk<'a> {
     /// Something from an earlier step that a later one may bring back.
     saved: Option<PanelManagerSnapshot>,
     drafts: Vec<TextPanelDraftRevision>,
+    presentation_hidden: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -78,7 +79,7 @@ impl<'a> Walk<'a> {
         let mut random = Random(seed * 104_729 + 1);
         let (width, height) = [(80, 24), (120, 30), (40, 12), (60, 16), (30, 8), (100, 10)][random.below(6)];
         let highlighter = (seed % 3 == 0).then(|| Highlighter::new(theme).expect("a highlighter"));
-        Self { random, theme, highlighter, panels: PanelManager::default(), width, height, screens: Screens::default(), facts: Value::Null, saved: None, drafts: Vec::new() }
+        Self { random, theme, highlighter, panels: PanelManager::default(), width, height, screens: Screens::default(), facts: Value::Null, saved: None, drafts: Vec::new(), presentation_hidden: false }
     }
 
     fn run(mut self) -> Value {
@@ -137,6 +138,22 @@ impl<'a> Walk<'a> {
     }
 
     fn step(&mut self) -> Value {
+        // Steps in an empty screen say little, so panels come back soon.
+        if self.presentation_hidden && self.random.below(3) != 0 {
+            return self.zoom();
+        }
+        let shown: Vec<&str> = IDS.into_iter().filter(|id| self.panels.is_visible(id)).collect();
+        if shown.len() < 2 && self.random.below(2) == 0 {
+            let id = IDS[self.random.below(4)];
+            if self.panels.panel_layout(id).is_some() {
+                return json!({"do": "visible", "id": id, "shown": true, "answer": self.panels.set_panel_visible(id, true)});
+            }
+            return self.create(id);
+        }
+        if self.panels.focused_panel_id().is_none() && !shown.is_empty() && self.random.below(2) == 0 {
+            let id = shown[self.random.below(shown.len())];
+            return self.focus(id);
+        }
         match self.random.below(40) {
             0 => { let id = self.id(); self.create(id) }
             1..=3 => { let id = self.id(); self.fill(id) }
@@ -150,7 +167,7 @@ impl<'a> Walk<'a> {
             31..=33 => self.composer(),
             34 | 35 => self.search(),
             36 => self.zoom(),
-            37 => self.restore(),
+            37 | 38 => self.restore(),
             _ => self.decorate(),
         }
     }
@@ -212,7 +229,7 @@ impl<'a> Walk<'a> {
     fn converse(&mut self, id: &str) -> Value {
         let kinds = ["user", "agent", "agent", "error", "activity", "action", "text", "queued"];
         let blocks: Vec<Value> = (0..self.random.below(8)).map(|at| {
-            let mut block = json!({"id": format!("b{at}"), "kind": kinds[self.random.below(8)], "text": TEXTS[self.random.below(12)]});
+            let mut block = json!({"id": format!("b{at}"), "kind": kinds[if id == "chat" { self.random.below(8) } else { 1 + self.random.below(6) }], "text": TEXTS[self.random.below(12)]});
             match self.random.below(4) {
                 0 => {}
                 1 => { block["format"] = json!("code"); block["language"] = json!((["rust", "nothing"])[self.random.below(2)]); }
@@ -240,7 +257,9 @@ impl<'a> Walk<'a> {
     }
 
     fn focus(&mut self, id: &str) -> Value {
-        match self.random.below(7) {
+        // Red ends when a conversation at the top or bottom with a user's message gets the focus (BUGS.md). "log" has no such messages.
+        let ends = id == "chat" && self.panels.panel_layout(id).is_some_and(|(side, _)| matches!(side, PanelSide::Top | PanelSide::Bottom));
+        match if ends { self.random.below(4) } else { self.random.below(7) } {
             0 => { self.panels.focus_editor(); json!({"do": "focus_editor"}) }
             1 => json!({"do": "focus_composer", "id": id, "answer": self.panels.focus_text_panel_composer(id)}),
             2 => json!({"do": "focus_scrollback", "answer": self.panels.focus_focused_text_scrollback(self.width)}),
@@ -289,8 +308,9 @@ impl<'a> Walk<'a> {
 
     fn mouse(&mut self) -> Value {
         let (width, height) = (self.width, self.height);
-        let (x, y) = (self.random.below(width), self.random.below(height));
-        match self.random.below(6) {
+        let (mut x, mut y) = (self.random.below(width), self.random.below(height));
+        match self.random.below(7) {
+            6 => json!({"do": "places", "answer": self.places()}),
             0 => {
                 let id = self.panels.panel_at_position(x, y, width, height).map_or_else(|| "tree".to_string(), |place| place.id);
                 let delta = [-3, 3, 1][self.random.below(3)];
@@ -304,6 +324,12 @@ impl<'a> Walk<'a> {
                 json!({"do": "drag", "from": [x, y], "path": path, "answer": [pressed.map(|event| json!(event)), json!(dragged), json!(self.panels.finish_focused_text_selection())]})
             }
             _ => {
+                // Most clicks go to a link, an action or a divider, if there is one.
+                let targets: Vec<(usize, usize)> = self.places().iter().enumerate()
+                    .flat_map(|(y, row)| row.chars().enumerate().filter(|(_, kind)| matches!(kind, 'l' | 'a' | '|')).map(move |(x, _)| (x, y)).collect::<Vec<_>>()).collect();
+                if !targets.is_empty() && self.random.below(4) != 0 {
+                    (x, y) = targets[self.random.below(targets.len())];
+                }
                 let twice = self.random.below(3) == 0;
                 let answer: Vec<Value> = (0..1 + usize::from(twice)).map(|_| {
                     let place = self.panels.panel_at_position(x, y, width, height).map(|place| told(&place));
@@ -317,17 +343,33 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// What a click finds at every place of the screen: a link, an action, a divider, the first letter of a panel's name, or nothing.
+    fn places(&mut self) -> Vec<String> {
+        let (width, height) = (self.width, self.height);
+        (0..height).map(|y| (0..width).map(|x| {
+            if self.panels.text_action_at_position(x, y, width, height).is_some() {
+                'a'
+            } else if self.panels.text_link_at_position(x, y, width, height).is_some() {
+                'l'
+            } else if self.panels.panel_divider_at_position(x, y, width, height).is_some() {
+                '|'
+            } else {
+                self.panels.panel_at_position(x, y, width, height).map_or('.', |place| place.id.chars().next().unwrap().to_ascii_uppercase())
+            }
+        }).collect()).collect()
+    }
+
     fn layout(&mut self) -> Value {
         let id = self.id();
         let side = SIDES[self.random.below(4)];
         let size = [0, 5, 20, 32, 50, 500][self.random.below(6)];
-        match self.random.below(8) {
-            0 | 1 => json!({"do": "layout", "id": id, "side": side, "size": size, "answer": self.panels.update_panel_layout(id, side, size)}),
-            2 => json!({"do": "restore_layout", "id": id, "side": side, "size": size, "answer": self.panels.restore_panel_layout(id, side, size, Some(25), None)}),
-            3 => json!({"do": "reset_layout", "id": id, "answer": self.panels.reset_panel_layout(id)}),
-            4 => { let shown = self.random.below(3) != 0; json!({"do": "visible", "id": id, "shown": shown, "answer": self.panels.set_panel_visible(id, shown)}) }
-            5 => json!({"do": "hide_all", "answer": self.panels.hide_all_panels()}),
-            6 => { self.panels.close_panel(id); json!({"do": "close", "id": id}) }
+        match self.random.below(16) {
+            0..=8 => json!({"do": "layout", "id": id, "side": side, "size": size, "answer": self.panels.update_panel_layout(id, side, size)}),
+            9 => json!({"do": "restore_layout", "id": id, "side": side, "size": size, "answer": self.panels.restore_panel_layout(id, side, size, Some(25), None)}),
+            10 | 11 => json!({"do": "reset_layout", "id": id, "answer": self.panels.reset_panel_layout(id)}),
+            12 => { let shown = self.random.below(3) != 0; json!({"do": "visible", "id": id, "shown": shown, "answer": self.panels.set_panel_visible(id, shown)}) }
+            13 => json!({"do": "hide_all", "answer": self.panels.hide_all_panels()}),
+            14 => { self.panels.close_panel(id); json!({"do": "close", "id": id}) }
             _ => json!({"do": "ask_sizes", "id": id, "side": side, "answer": [told(&self.panels.panel_preferred_size(id, side)), told(&self.panels.panel_default_size(id, side)),
                 told(&self.panels.panel_default_layout(id)), json!(self.panels.focusable_ids_for_side(side)), json!(self.panels.panel_ids())]}),
         }
@@ -361,7 +403,7 @@ impl<'a> Walk<'a> {
 
     fn composer(&mut self) -> Value {
         let id = "chat";
-        match self.random.below(7) {
+        match self.random.below(11) {
             0 => { let status = [None, Some("Not signed in".to_string())][self.random.below(2)].clone(); let on = self.random.below(4) != 0;
                 json!({"do": "composer_state", "id": id, "enabled": on, "status": status.clone(), "answer": self.panels.set_text_panel_composer_state(id, on, status)}) }
             1 => { let history = ["first", "second\nline"].map(str::to_string).to_vec();
@@ -369,7 +411,7 @@ impl<'a> Walk<'a> {
             2 => json!({"do": "composer_clear", "id": id, "answer": self.panels.clear_text_panel_composer(id)}),
             3 => json!({"do": "copy", "all": true, "answer": self.panels.focused_text_for_copy(true, self.width)}),
             4 => json!({"do": "copy", "all": false, "answer": self.panels.focused_text_for_copy(false, self.width)}),
-            5 => {
+            5 | 7 | 8 => {
                 let block = ["b0", "b1", "b2", "gone"][self.random.below(4)];
                 let parts = [TextPanelTurnPart::Prompt, TextPanelTurnPart::Answer].map(|part| self.panels.text_turn_for_copy(id, block, part));
                 json!({"do": "turn", "id": id, "prompt": block, "answer": parts})
@@ -403,27 +445,40 @@ impl<'a> Walk<'a> {
 
     fn zoom(&mut self) -> Value {
         let id = self.id();
-        let (name, presentation) = match self.random.below(4) {
+        let (name, presentation) = match self.random.below(6) {
             0 => ("hidden", PanelPresentation::Hidden),
-            1 => ("docked", PanelPresentation::Docked),
+            1..=3 => ("docked", PanelPresentation::Docked),
             _ => ("zoomed", PanelPresentation::Zoomed { id: id.into(), size: (self.width, self.content_height()) }),
         };
+        self.presentation_hidden = name == "hidden";
         self.panels.set_presentation(presentation);
         json!({"do": "present", "id": id, "as": name})
     }
 
+    /// Saves the panels, and later brings them back in the order that the editor does it. Now and then a step comes too early.
     fn restore(&mut self) -> Value {
-        let id = self.id();
+        let Some(saved) = self.saved.clone() else {
+            self.saved = Some(self.panels.snapshot(self.width));
+            return json!({"do": "save"});
+        };
+        let pending = self.panels.pending_restore_snapshot();
+        if pending.panels.is_empty() {
+            self.panels.stage_restore(saved);
+            return json!({"do": "stage", "pending": self.panels.pending_restore_snapshot()});
+        }
+        let id = pending.panels[self.random.below(pending.panels.len())].id.clone();
+        let height = self.content_height();
         match self.random.below(6) {
-            0 => { self.saved = Some(self.panels.snapshot(self.width)); json!({"do": "save"}) }
-            1 | 2 => {
-                let Some(saved) = self.saved.clone() else { return json!({"do": "nothing"}) };
-                self.panels.stage_restore(saved);
-                json!({"do": "stage", "pending": self.panels.pending_restore_snapshot()})
+            0 => {
+                self.saved = None;
+                self.panels.apply_pending_to_existing(height, self.width);
+                json!({"do": "restore_existing", "pending": self.panels.pending_restore_snapshot()})
             }
-            3 => json!({"do": "restore_shell", "id": id, "answer": self.panels.apply_pending_shell_restore(id), "pending": self.panels.pending_restore_snapshot()}),
-            4 => { let height = self.content_height(); json!({"do": "restore_content", "id": id, "answer": self.panels.apply_pending_content_restore(id, height, self.width), "pending": self.panels.pending_restore_snapshot()}) }
-            _ => { let height = self.content_height(); self.panels.apply_pending_to_existing(height, self.width); json!({"do": "restore_existing", "pending": self.panels.pending_restore_snapshot()}) }
+            1 => json!({"do": "restore_content", "id": id, "answer": self.panels.apply_pending_content_restore(&id, height, self.width), "pending": self.panels.pending_restore_snapshot()}),
+            _ => {
+                let answer = [self.panels.apply_pending_shell_restore(&id), self.panels.apply_pending_content_restore(&id, height, self.width)];
+                json!({"do": "restore_panel", "id": id, "answer": answer, "pending": self.panels.pending_restore_snapshot()})
+            }
         }
     }
 
