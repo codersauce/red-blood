@@ -46,6 +46,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("key_hints.jsonl"), lines((0..60).map(|seed| key_hints(seed, &themes))))?;
     std::fs::write(folder.join("shortcuts.jsonl"), lines((0..60).map(|seed| shortcuts(seed, &themes))))?;
     std::fs::write(folder.join("diagnostic_infos.jsonl"), lines((0..90).map(|seed| diagnostic_info(seed, &themes))))?;
+    std::fs::write(folder.join("composers.jsonl"), lines((0..150).map(|seed| composer(seed, &themes))))?;
     std::fs::write(folder.join("completions.jsonl"), lines((0..170).map(|seed| completion(seed, &themes))))?;
     std::fs::write(folder.join("hover_infos.jsonl"), lines((0..200).map(|seed| hover_info(seed, &themes))))?;
     std::fs::write(folder.join("signature_helps.jsonl"), lines((0..400).map(|seed| signature_help(seed, &themes))))?;
@@ -407,6 +408,26 @@ fn prompt(seed: u64) -> Value {
         }
     }
     json!({"text": text, "history": history, "policy": name, "width": width, "start": first, "steps": steps})
+}
+
+/// The floating prompt for an agent, for plugins that answer by event and for those that pass a callback.
+fn composer(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let view = SurfaceView { theme: &themes[0], width: size.0, height: size.1 };
+    let long = "a prompt that is longer than the dialog is wide, so its words go on in the next row, and 世界 too ".repeat(12);
+    let queries = ["", "", " \n\t", "inspect the workspace", "first\tline\r\n  second\rthird\n", "e\u{301}x 👨‍👩‍👧 family", long.as_str()];
+    let (title, query) = (some(random, 2, word), queries[random.below(queries.len())].to_string());
+    let history: Vec<String> = ["fix the test", "explain this\r\nin two lines", "世界"].into_iter().take(random.below(4)).map(String::from).collect();
+    let handle = some(random, 2, |_| 9);
+    let with = json!({"title": title, "query": query, "history": history, "handle": handle});
+    let mut composer = match handle {
+        Some(handle) => AgentComposer::new_callback(&view, title, query, history, crate::plugin_contract::dialogs::ComposerHandle::from_raw(handle)),
+        None => AgentComposer::new(&view, title, 802, query, history, "agent".to_string()),
+    };
+    let letters: Vec<char> = "ihlwbexdcyra0$^GgjkvVpPuoOA /n 世\u{301}".chars().collect();
+    let played = session(random, &mut composer, size, themes, &letters, |_, _| None);
+    json!({"with": with, "size": [size.0, size.1], "played": played})
 }
 
 fn key_hints(seed: u64, themes: &[Theme; 2]) -> Value {
