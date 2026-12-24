@@ -246,6 +246,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/textobjects.rs:698` | In a query of your own, a pattern without parentheses, such as `_ @call.outer`, is ignored without a message. |
 | `src/ui/diagnostic_info.rs:285` | If the code of a problem, such as `E0308`, wraps to the next row of the popup, it gets the color of the message instead of its own. The port does the same. |
 | `src/editor.rs:12932` | A server reports problems for a file that isn't open. When you open it with `:e`, the messages show up without the signs next to the line numbers, until the next report. Neovim shows the signs at once, and so does the port. |
+| `src/editor/diagnostics.rs:285` | If a server writes a range backwards, with the end before the start, an edit in front of it can compute a column below zero. A debug build panics there, and the installed red gets a huge number instead. Found by reading the code, not tried. The port moves both ends together. |
 | `src/lsp/manager.rs:1504` | After a report that makes no sense, red says "Language server … stopped", but the server runs on. Red ignores what it says and repeats the message with every other bad report. The port stops the server. |
 | `src/plugin/package.rs:357` | For a name that a plugin manifest sets twice inside braces, such as `a={b=0,b=1}`, the message points at the first one instead of the second. |
 | `src/clipboard.rs:320` | "text kept in Red's register" appears twice for a detached copy of more than 1 MB. |
