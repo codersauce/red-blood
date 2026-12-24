@@ -2,13 +2,16 @@
 
 On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** not yet. The checks on this Mac run on a850039a, on top of `main` at e8b910ff with Blood 0.0.22. Then I push `phase-7` and open a PR. Hover and code actions of the second session go first. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, packages that load at startup, plugins that are programs of their own, keys that wait for them, and two fixes for detached sessions.
+**Ready to merge:** PR #2, once its run passes. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, keys that wait for them, and two fixes for detached sessions.
+
+- **It fixes five of the seven tests that fail on `main`:** the four in `red/plugin` that need the plugin editor, and the one about ages. The two in `red/system/children` that only fail on Linux stay, Port syntax has their fix.
+- **On this Mac,** on top of `main` at e8b910ff: check, lint, the release build, `tools/check-editor`, `tools/check-sessions` and all 115 tests of `red/editor/plugins` pass. Seven of the nine tests that replay recordings ran into their time limit at a load of 50 to 90. No recorded screen differed, and the PR's run repeats them.
 
 **Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
 
 **Now:** the screens of the package manager, on the branch `phase-7-packages` until `phase-7` is merged. 15 of their 47 recordings pass so far. Many of the others reload the languages at the end, which comes with the second session's `phase-6-reload`. Until then such a change says that the reload failed.
 
-**Next:** the editor without a terminal for `red plugin test` and `try`. The four tests in `red/plugin` that fail on `main` wait for it.
+**Next:** the package manager's reload of languages once `phase-6-reload` is on `main`, then what plugins ask of language servers.
 
 ## Files I'm changing
 
