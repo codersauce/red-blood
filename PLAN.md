@@ -398,16 +398,16 @@ That's about 640 porting jobs, 623 of them after the pilot.
 
 ### Forecast
 
-Updated on 2026-12-23 with what steps 3a and 3b really took. They stand for 45,400 lines of Rust, and what's left has 151,600, 3.3 times as many. The low number assumes the same effort per line, and the high one doubles it, because later phases need more checks against real programs (language servers, agents) and more work where a mistake is expensive. Neither is a promise. The next update comes after phase 3.
+Updated on 2026-12-24 with what all of phase 3 really took. It stands for 53,700 lines of Rust. Phases 4 to 11 without phase 5, which another session has nearly finished, have 131,800, 2.5 times as many. The low number assumes the same effort per line as phase 3, and the high one doubles it, because later phases need more checks against real programs (language servers, agents) and more work where a mistake is expensive. Neither is a promise.
 
-| Steps 3c to 11 | Based on | Time | Output tokens | Input tokens |
+| Phases 4 to 11, without 5 | Based on phase 3 | Time | Output tokens | Input tokens |
 |---|---|---|---|---|
-| Codex: signatures, code, tests, reviews | 70 attempts for 3a and 3b: 7.6 h, 1.62 million output and 620 million input tokens | 25 to 51 h | 5.4 to 11 million | 2.1 to 4.1 billion |
-| Claude: checks, tasks, reviews, merges, fixes | 3.1 h, 0.46 million output and 113 million input tokens | 10 to 21 h | 1.5 to 3.1 million | 0.4 to 0.8 billion |
+| Codex: signatures, code, tests, reviews | 99 attempts: 11.2 h, 2.26 million output and 885 million input tokens | 27 to 55 h | 5.5 to 11 million | 2.2 to 4.3 billion |
+| Claude: checks, tasks, reviews, merges, fixes | 8.1 h, 1.07 million output and 264 million input tokens | 20 to 40 h | 2.6 to 5.3 million | 0.6 to 1.3 billion |
 
-- **Compared with the forecast after phase 2** (Codex 50 to 101 h, Claude 31 to 61 h), Codex needs about two thirds of the time and output tokens per line, now with reviews included. Claude needs less than half the time, partly because most of the editor's recordings existed already.
+- **3c and 3d alone** took 29 attempts and 3.6 h of Codex, and 5 h of Claude for 8,300 lines of Rust plus the journal. That's more of Claude's time per line than 3a and 3b, because crash safety needed new test tools and OpenAI refused six of Ada's reviews. The merges of phase 5 and the program service are in those 5 h too.
 - **Codex** counts the time of each job. Up to six run at once, so it isn't what we wait for. 97% of its input tokens came from the cache.
-- **Claude is the slow part.** Almost all of its input comes from the cache too.
+- **Claude is the slow part.** Since 2026-12-24 up to three sessions share the work, so the hours no longer add up to waiting time.
 - **Your limits.** I can't see how much your two accounts allow per day or week, so I can't turn this into dates.
 
 ### 0. Groundwork
@@ -598,6 +598,8 @@ The slowest search keys take twice as long as in Rust red, but stay under the li
 - **Keep, with a check first:** 14, 19 and 23 change when something happens, like number 7. Their recordings and random keys come before the code.
 - **Decide again before phase 10:** 26 and 27 save little for their size (15%), and they touch work that isn't saved.
 
+**Result of 3c and 3d (2026-12-24).** The editor edits, saves, notices changes on disk, and brings unsaved work back after a crash. `STATUS.md` has the results next to Rust red: crashes, recordings, random keys and speed.
+
 ### 4. Everyday editing
 
 The command palette, pickers, substitute, macros, multiple cursors, comments, mouse, pane resizing, theme browser, shell commands, directory lists with Git status, the notification browser and key hints.
@@ -767,6 +769,9 @@ From steps 3c and 3d:
 - Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
 - If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
 - A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
+- After Insert mode, an arrow key and Escape on an indented line that's still empty, the indentation stays. Rust red crashes there (`BUGS.md`, top).
+- After changing a selected word at the end of a line with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the line break, and `d` then joins two lines (`BUGS.md`).
+- A few view and cursor differences after random editing keys are listed in `STATUS.md`. They get fixed at the start of phase 4.
 
 From phase 5:
 

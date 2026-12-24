@@ -1,6 +1,7 @@
 # Questions for the next stop
 
-None at the moment.
+1. May I list the 23 recordings of 3c that wait for syntax trees, comments, a macro and Markdown in `later.tsv`, each with its reason? `STATUS.md` has the details.
+2. A second push to the public repo, once there's more to fix than the newer checkout action?
 
 ## Decided
 
