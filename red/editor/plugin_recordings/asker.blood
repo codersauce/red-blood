@@ -1,0 +1,299 @@
+// Stands in for tools/recorder/plugins/rpc_probe/asker.py, the test program that speaks JSON-RPC.
+// It answers each message at once, so a replay needs no process and no waiting. Both have to do the same.
+namespace red.editor
+
+priv const ASKER_GREETING: str = r#"{"protocol_version": 1, "events": ["file:opened", "file:saved"], "commands": [
+    {"name": "Ask", "metadata": {"title": "Ask", "arguments": true}}, {"name": "Other"}
+]}"#
+
+/// Whether a program has said something that the editor hasn't heard yet.
+priv service ReplayedPrograms {
+    fn are_heard() -> bool
+}
+
+priv struct AskerPrograms { priv all: Vec<Asker> = [] }
+
+priv struct Asker {
+    /// What the editor hasn't heard yet.
+    priv events: Vec<red.system.children.Event>
+    priv writes: u64 = 0
+    priv gone: bool = false
+    /// Messages that came while a command waited for an answer.
+    priv later: Vec<std.json.Value> = []
+    priv command: Option<AskerCommand> = .None
+    priv stored: u64 = 0
+    /// Parts of earlier answers. "$name" in a request stands for one of them.
+    priv last: Map<str, std.json.Value> = Map.new()
+    /// IDs of changes are random, so they get a number.
+    priv numbered: Map<str, u64> = Map.new()
+}
+
+/// A command that still has requests to make.
+priv struct AskerCommand {
+    priv id: std.json.Value
+    priv calls: Vec<std.json.Value>
+    priv next: u64 = 0
+    priv asked: str = ""
+    /// `result` or `error`, with its value.
+    priv answer: (str, std.json.Value)
+}
+
+priv layer HeardAskers(programs: view Mutex<AskerPrograms>): ReplayedPrograms {
+    fn are_heard() -> bool {
+        programs.with { state =>
+            for program in state.all { if !program.gone && !program.events.is_empty() { return false } }
+            true
+        }
+    }
+}
+
+priv layer ReplayedAskers(programs: view Mutex<AskerPrograms>): red.plugin.PluginPrograms {
+    fn start(move spec: red.system.children.Spec) -> red.plugin.PluginProgram {
+        let _ = move spec
+        programs.with { state =>
+            state.all.push(Asker { events: [.Started] })
+            red.plugin.PluginProgram.Recorded(state.all.len() - 1)
+        }
+    }
+
+    fn write(program: red.plugin.PluginProgram, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let assert .Recorded(id) = program
+        let assert .Ok(message) = try std.json.Value.parse_bytes(bytes)
+        programs.with_try { state =>
+            if state.all[id].gone { fail red.system.children.Error.Gone }
+            state.all[id].writes += 1
+            state.all[id].events.push(.Written(state.all[id].writes))
+            asker_receive(mut state.all[id], move message)
+            state.all[id].writes
+        }
+    }
+
+    fn close_input(program: red.plugin.PluginProgram) {
+        let assert .Recorded(id) = program
+        programs.with { state => asker_ends(mut state.all[id], .Code { code: 0 }) }
+    }
+
+    fn next(program: red.plugin.PluginProgram) -> Option<red.system.children.Event>
+        fails { red.system.children.Error } {
+        let assert .Recorded(id) = program
+        programs.with_try { state =>
+            if state.all[id].gone { fail red.system.children.Error.Gone }
+            let event = (try state.all[id].events.remove(0)).ok()
+            if event is .Some(.Finished(_)) { state.all[id].gone = true }
+            move event
+        }
+    }
+
+    fn stop(program: red.plugin.PluginProgram) {
+        let assert .Recorded(id) = program
+        programs.with { state => asker_ends(mut state.all[id], .Signal { number: 9 }) }
+    }
+
+    fn release(program: red.plugin.PluginProgram) {
+        let assert .Recorded(id) = program
+        programs.with { state => state.all[id].gone = true }
+    }
+}
+
+priv fn asker_ends(mut asker: Asker, status: std.sys.Exit) {
+    for event in asker.events { if event is .Finished(_) { return } }
+    asker.command = .None
+    asker.later.clear()
+    // Rust red hears of the closed output and of the exit from two tasks. In the recordings the output is first.
+    asker.events.push(.Closed { stream: .Stdout, error: .None, leader: .None })
+    asker.events.push(.Finished(red.system.children.Completion {
+        status: .Some(status), cleanup: .Reaped,
+        error: .None, input_error: .None, stdout_error: .None, stderr_error: .None
+    }))
+}
+
+priv fn asker_receive(mut asker: Asker, move message: std.json.Value) {
+    if asker.command.is_none() {
+        asker_handle(mut asker, move message)
+    } else if message.get_view("method").is_some() {
+        asker.later.push(move message)
+        return
+    } else if asker_text(message, "id") == "ask" {
+        asker_hears_answer(mut asker, message)
+    }
+    while asker.command.is_none() && !asker.later.is_empty() {
+        let assert .Ok(next) = try asker.later.remove(0)
+        asker_handle(mut asker, move next)
+    }
+}
+
+priv fn asker_handle(mut asker: Asker, move message: std.json.Value) {
+    let method = asker_text(message, "method")
+    match method {
+        // The answer to something that it stored.
+        "" | "initialized" => {},
+        "initialize" => asker_send(mut asker, [
+            ("id", asker_part(message, "id")), ("result", asker_json(ASKER_GREETING))
+        ]),
+        "command/execute" => {
+            let text = asker_text(asker_part(message, "params"), "raw_args")
+            let calls = std.text.strip_prefix(text, "calls=") ?? text.clone()
+            asker.command = .Some(AskerCommand {
+                id: asker_part(message, "id"), calls: asker_items(asker_json(if calls.is_empty() { "[]" } else { calls })),
+                answer: ("result", .Null)
+            })
+            asker_continue(mut asker)
+        },
+        "shutdown" => asker_send(mut asker, [("id", asker_part(message, "id")), ("result", .Null)]),
+        "exit" => asker_ends(mut asker, .Code { code: 0 }),
+        _ => asker_store(mut asker, method, asker_part(message, "params"), "heard"),
+    }
+}
+
+/// Make the next request of the command, or answer the command after its last one.
+priv fn asker_continue(mut asker: Asker) {
+    let .Some(command) = asker.command.take() else { return }
+    while command.next < command.calls.len() {
+        let call = command.calls[command.next].clone()
+        command.next += 1
+        let assert .Some(.Str(name)) = call.at_view(0)
+        let asked = call.at(1) ?? .Null
+        if name == "answer" {
+            let assert .Object { keys, values } = asked
+            command.answer = (keys[0].clone(), values[0].clone())
+        } else if name == "exit" {
+            asker_ends(mut asker, .Code { code: 3 })
+            return
+        } else {
+            command.asked = name.clone()
+            let params = asker_argument(asker, asked)
+            asker_send(mut asker, [("id", .Str("ask")), ("method", .Str(name.clone())), ("params", move params)])
+            asker.command = .Some(move command)
+            return
+        }
+    }
+    let (key, value) = command.answer.clone()
+    asker_send(mut asker, [("id", command.id.clone()), (move key, move value)])
+}
+
+priv fn asker_hears_answer(mut asker: Asker, message: std.json.Value) {
+    let assert .Some(command) = asker.command
+    let asked = command.asked.clone()
+    let object = std.json.object()
+    if message.get_view("error") is .Some(error) {
+        object.push("error", error.clone())
+    } else {
+        let result = asker_part(message, "result")
+        if result is .Object { keys, values } {
+            for i in 0..keys.len() { asker.last.insert(keys[i].clone(), values[i].clone()) }
+        }
+        object.push("result", result)
+    }
+    asker_store(mut asker, asked, object.finish(), "store")
+    asker_continue(mut asker)
+}
+
+/// The recorder can see what's in the storage.
+priv fn asker_store(mut asker: Asker, name: str, value: std.json.Value, why: str) {
+    asker.stored += 1
+    let number = "${asker.stored}"
+    let params = std.json.object()
+    params.push("key", .Str("${"0".repeat(4 - number.len())}$number $name"))
+    params.push("value", asker_shorten(mut asker, value))
+    asker_send(mut asker, [
+        ("id", .Str("$why $number")), ("method", .Str("red/StorageSet")), ("params", params.finish())
+    ])
+}
+
+priv fn asker_send(mut asker: Asker, move parts: Vec<(str, std.json.Value)>) {
+    let message = std.json.object()
+    message.push("jsonrpc", .Str("2.0"))
+    for (key, value) in move parts { message.push(key, value) }
+    let bytes = std.bytes.of_str("${message.finish().encode()}\n")
+    asker.events.push(.Output { stream: .Stdout, message: red.system.children.Message { bytes, boundary: .Complete } })
+}
+
+priv fn asker_argument(asker: Asker, value: std.json.Value) -> std.json.Value {
+    match value {
+        .Str(text) if text.starts_with("$") => {
+            let name = std.text.strip_prefix(text, "$") ?? ""
+            asker.last.lookup(name) ?? value.clone()
+        },
+        .Object { keys, values } => {
+            let object = std.json.object()
+            for i in 0..keys.len() { object.push(keys[i], asker_argument(asker, values[i])) }
+            object.finish()
+        },
+        .List { items } => {
+            let all: Vec<std.json.Value> = []
+            for i in 0..items.len() { all.push(asker_argument(asker, items[i])) }
+            .List(all.items)
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn asker_shorten(mut asker: Asker, value: std.json.Value) -> std.json.Value {
+    match value {
+        .Str(text) => .Str(asker_number_ids(mut asker, text)),
+        .Object { keys, values } => {
+            let object = std.json.object()
+            for i in 0..keys.len() { object.push(keys[i], asker_shorten(mut asker, values[i])) }
+            object.finish()
+        },
+        .List { items } => {
+            let all: Vec<std.json.Value> = []
+            for i in 0..items.len() { all.push(asker_shorten(mut asker, items[i])) }
+            .List(all.items)
+        },
+        _ => value.clone(),
+    }
+}
+
+/// An ID is five groups of hex digits with `-` between them.
+priv fn asker_number_ids(mut asker: Asker, text: str) -> str {
+    let result = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = asker_id_end(text, at)
+        if end > at {
+            let id = "${text[at..end]}"
+            let number = asker.numbered.lookup(id) ?? asker.numbered.len() + 1
+            asker.numbered.insert(move id, number)
+            result.push("id $number")
+            at = end
+        } else {
+            let next = at + 1
+            while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+            result.push(text[at..next])
+            at = next
+        }
+    }
+    result
+}
+
+/// Where the ID at this place ends, or the place itself if there's none.
+priv fn asker_id_end(text: str, start: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let at = start
+    for group in 0..5 {
+        if group > 0 {
+            if at >= bytes.len() || bytes[at] != '-' { return start }
+            at += 1
+        }
+        let first = at
+        while at < bytes.len() && ((bytes[at] >= '0' && bytes[at] <= '9') || (bytes[at] >= 'a' && bytes[at] <= 'f')) { at += 1 }
+        if at == first { return start }
+    }
+    at
+}
+
+priv fn asker_json(text: str) -> std.json.Value {
+    let assert .Ok(value) = try std.json.Value.parse(text)
+    move value
+}
+
+priv fn asker_items(value: std.json.Value) -> Vec<std.json.Value> {
+    [value.at(i) ?? .Null for i in 0..value.len()]
+}
+
+priv fn asker_part(message: std.json.Value, key: str) -> std.json.Value { message.get(key) ?? .Null }
+
+priv fn asker_text(message: std.json.Value, key: str) -> str {
+    if message.get_view(key) is .Some(.Str(text)) { text.clone() } else { "" }
+}
