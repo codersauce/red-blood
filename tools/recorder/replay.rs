@@ -5,10 +5,14 @@
 #[allow(dead_code)]
 mod mock_lsp;
 
-use red::buffer::Buffer;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use red::buffer::{load_startup_buffers, Buffer};
 use red::config::Config;
-use red::editor::recorder::Recording;
+use red::editor::recorder::{use_scripted_servers, Recording};
 use red::editor::Editor;
+use red::lsp::{LspClient, LspManager};
 use red::theme::Theme;
 
 /// Rust red's biggest functions need a lot of stack in debug builds.
@@ -33,8 +37,47 @@ fn main() {
     std::process::exit(failed.into());
 }
 
+/// Where the files of a recording are. A given folder is emptied, and other processes wait until it's free.
+enum Folder {
+    Temporary(tempfile::TempDir),
+    Given(PathBuf, #[allow(dead_code)] File),
+}
+
+impl Folder {
+    fn new(given: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(path) = given else {
+            return Ok(Self::Temporary(tempfile::tempdir()?));
+        };
+        // It gets deleted, so nothing else will do.
+        let right = path.parent() == Some(Path::new("/private/tmp/red")) && path.file_name().is_some();
+        anyhow::ensure!(right, "not a folder for recordings");
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let lock = File::create(path.with_extension("lock"))?;
+        lock.lock()?;
+        let _ = std::fs::remove_dir_all(path);
+        std::fs::create_dir_all(path)?;
+        Ok(Self::Given(path.to_path_buf(), lock))
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temporary(folder) => folder.path(),
+            Self::Given(path, _) => path,
+        }
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if let Self::Given(path, _) = self {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 async fn replay(text: &str) -> anyhow::Result<()> {
-    let folder = tempfile::tempdir()?;
+    let given = serde_json::from_str::<Recording>(text)?.start.folder;
+    let folder = Folder::new(given.as_deref())?;
     let program = std::env::current_exe()?;
     let text = text
         .replace("{program}", &program.to_string_lossy())
@@ -46,7 +89,14 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, text)?;
     }
-    let buffers = start.buffers.iter().map(|(file, text)| Buffer::new(file.clone(), text.clone())).collect();
+    let buffers = if start.folder.is_some() {
+        // Like a user who starts red with these files. The recordings of one process are played one after the other.
+        std::env::set_current_dir(folder.path())?;
+        let files: Vec<_> = start.buffers.iter().filter_map(|(file, _)| file.clone()).collect();
+        load_startup_buffers(&files).await?
+    } else {
+        start.buffers.iter().map(|(file, text)| Buffer::new(file.clone(), text.clone())).collect()
+    };
     let mut config = start.config.clone().map(serde_json::from_value).transpose()?.unwrap_or_else(Config::default);
     if let Some(servers) = start.config.as_ref().and_then(|config| config["lsp"]["servers"].as_object()) {
         // Reading a config adds the built-in servers again, also those that the test left out.
@@ -58,7 +108,13 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         None => Theme::default(),
     };
     let (width, height) = (start.size.0.into(), start.size.1.into());
-    let mut editor = Editor::test_with_size(Box::new(mock_lsp::MockLsp), width, height, config, theme, buffers)?;
+    let lsp: Box<dyn LspClient> = if start.folder.is_some() {
+        use_scripted_servers();
+        Box::new(LspManager::new(config.lsp.clone()))
+    } else {
+        Box::new(mock_lsp::MockLsp)
+    };
+    let mut editor = Editor::test_with_size(lsp, width, height, config, theme, buffers)?;
     editor.test_disable_terminal_output();
     editor.replay_set(&start.state)?;
     for step in &recording.steps {

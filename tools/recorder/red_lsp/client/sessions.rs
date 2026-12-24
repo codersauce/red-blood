@@ -139,36 +139,8 @@ impl Session {
         Ok(())
     }
 
-    /// What red sent since the last look.
     fn sent(&mut self) -> anyhow::Result<Vec<Value>> {
-        let mut all = Vec::new();
-        while let Ok(message) = self.sent.try_recv() {
-            all.push(match message {
-                OutboundMessage::Request(request) => {
-                    json!({"id": request.id, "jsonrpc": "2.0", "method": request.method, "params": request.params})
-                }
-                OutboundMessage::Notification(message) => serde_json::from_slice(&notification_body(&message)?)?,
-                OutboundMessage::Response(ServerResponse { id, error: Some(error), .. }) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
-                OutboundMessage::Response(ServerResponse { id, result, .. }) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            });
-        }
-        let is_check = |message: &Value| message["method"] == "textDocument/diagnostic";
-        for run in all.chunk_by_mut(|left, right| is_check(left) && is_check(right)) {
-            run.sort_by_key(|message| message["params"]["textDocument"]["uri"].to_string());
-        }
-        for message in &mut all {
-            if message.get("method").is_some() && message.get("id").is_some() {
-                self.requests.push(message["id"].as_i64().unwrap_or(0));
-                message["id"] = json!(self.requests.len());
-            }
-            if message["method"] == "$/cancelRequest" {
-                message["params"]["id"] = self.number(message["params"]["id"].as_i64());
-            }
-            if message["method"] == "initialize" {
-                message["params"] = json!("see first_messages.jsonl");
-            }
-        }
-        Ok(all)
+        read_sent(&mut self.sent, &mut self.requests)
     }
 
     /// What red's editor gets, until there's nothing left.
@@ -207,10 +179,46 @@ impl Session {
         Ok(all)
     }
 
-    /// Requests that were never sent have no number. Neither has an answer to nothing.
     fn number(&self, id: Option<i64>) -> Value {
-        json!(self.requests.iter().position(|other| Some(*other) == id).map(|at| at + 1))
+        number(&self.requests, id)
     }
+}
+
+/// Requests that were never sent have no number. Neither has an answer to nothing.
+fn number(requests: &[i64], id: Option<i64>) -> Value {
+    json!(requests.iter().position(|other| Some(*other) == id).map(|at| at + 1))
+}
+
+/// What red sent since the last look.
+pub(super) fn read_sent(from: &mut mpsc::Receiver<OutboundMessage>, requests: &mut Vec<i64>) -> anyhow::Result<Vec<Value>> {
+    let mut all = Vec::new();
+    while let Ok(message) = from.try_recv() {
+        all.push(match message {
+            OutboundMessage::Request(request) => {
+                json!({"id": request.id, "jsonrpc": "2.0", "method": request.method, "params": request.params})
+            }
+            OutboundMessage::Notification(message) => serde_json::from_slice(&notification_body(&message)?)?,
+            OutboundMessage::Response(ServerResponse { id, error: Some(error), .. }) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+            OutboundMessage::Response(ServerResponse { id, result, .. }) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        });
+    }
+    let is_check = |message: &Value| message["method"] == "textDocument/diagnostic";
+    for run in all.chunk_by_mut(|left, right| is_check(left) && is_check(right)) {
+        run.sort_by_key(|message| message["params"]["textDocument"]["uri"].to_string());
+    }
+    for message in &mut all {
+        if message.get("method").is_some() && message.get("id").is_some() {
+            requests.push(message["id"].as_i64().unwrap_or(0));
+            message["id"] = json!(requests.len());
+        }
+        if message["method"] == "$/cancelRequest" {
+            message["params"]["id"] = number(requests, message["params"]["id"].as_i64());
+        }
+        if message["method"] == "initialize" {
+            message["params"] = json!("see first_messages.jsonl");
+        }
+    }
+    Ok(all)
 }
 
 fn features(value: Value) -> Value {
