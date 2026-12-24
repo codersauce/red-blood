@@ -81,10 +81,11 @@ def run(pids, name, value):
         signal.signal(int(value), signal.SIG_DFL) if int(value) != signal.SIGKILL else None
         os.kill(os.getpid(), int(value))
     elif name == "print-signals":
-        # Python itself ignores SIGPIPE and SIGXFSZ, so ask a program that doesn't touch them.
+        # Python itself ignores SIGPIPE and SIGXFSZ. SIGHUP and the real-time signals can be ignored before red starts,
+        # by nohup or a container, and programs inherit that. red changes neither.
         blocked = sorted(int(number) for number in signal.pthread_sigmask(signal.SIG_BLOCK, []))
-        ignored = [int(n) for n in signal.valid_signals() if signal.getsignal(n) == signal.SIG_IGN]
-        write(1, f"blocked {blocked} ignored {sorted(set(ignored) - {signal.SIGPIPE, signal.SIGXFSZ})}\n".encode())
+        ignored = [int(n) for n in signal.valid_signals() if n < 32 and signal.getsignal(n) == signal.SIG_IGN]
+        write(1, f"blocked {blocked} ignored {sorted(set(ignored) - {signal.SIGPIPE, signal.SIGXFSZ, signal.SIGHUP})}\n".encode())
     elif name == "print-files":
         write(1, " ".join(str(number) for number in range(256) if is_open(number)).encode())
     elif name == "print-group":

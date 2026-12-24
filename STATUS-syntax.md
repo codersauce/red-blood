@@ -35,7 +35,7 @@ It gets handed over on its own as soon as S5 is done.
 | G. Installing servers | `language_tools/`, with its Python installer | `red/language/language_tools/` | S |
 | H. Copilot | `copilot.rs` | `red/lsp/copilot/` | S, B |
 
-PLAN.md puts E in `red/editor/lsp/`. It goes to `red/lsp/` instead, because it needs nothing from the editor, and the caller says what a request is for with a type of its own.
+E goes to `red/lsp/` instead, because it needs nothing from the editor, and the caller says what a request is for with a type of its own.
 
 ### Recordings
 
