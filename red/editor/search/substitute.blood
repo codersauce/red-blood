@@ -1,7 +1,8 @@
 // Ex substitution planning and deferred decisions from src/editor.rs.
+// Each decision returns to the event loop. Only the final one opens an undo transaction.
 namespace red.editor
 
-@derive(Eq, Show)
+@derive(Eq, Show, Default)
 priv struct PlannedSubstitution {
     priv start_char: u64
     priv range: red.text.undo.TextRange
@@ -22,7 +23,42 @@ priv fn parse_substitute_command(
     current_line: u64,
     command: red.commands.colon.Invocation
 ) -> red.config.SubstituteCommand fails { Error } {
-    fail todo.port<Error>("src/editor.rs:15595 parse_substitute_command")
+    let tail = ex_argument(command)
+    if tail.is_empty() { fail Error { message: "substitute is missing a delimiter" } }
+    let delimiter = std.text.decode_char(tail, 0)
+    let body: view str = tail[delimiter.len..]
+    let (pattern, next) = parse_substitute_segment(body, delimiter.c)?
+    let remainder: view str = body[next..]
+    let (replacement, end) = parse_substitute_segment(remainder, delimiter.c)?
+    let flags: view str = remainder[end..]
+    if pattern.is_empty() { fail Error { message: "substitute pattern cannot be empty" } }
+    for flag in flags.chars() {
+        if !(flag is 'g' | 'i' | 'c' | 'e') {
+            fail Error { message: "unsupported substitute flags: $flags" }
+        }
+    }
+
+    let range = if command.range.is_empty() {
+        ExLineRange { start_line: current_line, end_line: current_line }
+    } else {
+        resolve_ex_line_range(documents, marks, command.range, "substitute")?
+    }
+    red.config.SubstituteCommand {
+        start_line: range.start_line, end_line: range.end_line,
+        pattern: move pattern, replacement: decode_substitute_replacement(replacement),
+        replace_all: flags.contains("g"), case_insensitive: flags.contains("i"),
+        confirm: flags.contains("c"), suppress_errors: flags.contains("e")
+    }
+}
+
+/// A valid :s stays inside a macro's edit batch (src/editor/edit_batch.rs:358).
+priv fn action_is_local_substitute_command(editor: Editor, command: str) -> bool {
+    if !ex_trim_start(command[ex_range_end(command)..]).starts_with("s") { return false }
+    let .Run(invocation) = resolve_command_line(command) else { return false }
+    if invocation.command != .Substitute { return false }
+    (try parse_substitute_command(
+        editor.documents, editor.marks, buffer_line(editor.screen), invocation
+    )).is_ok()
 }
 
 /// Use ordered regex matches per line. Expand captures after adapting the line ending.
@@ -31,7 +67,93 @@ priv fn plan_substitutions(
     buffer: red.text.buffer.Buffer,
     command: red.config.SubstituteCommand
 ) -> Vec<PlannedSubstitution> fails { Error } {
-    fail todo.port<Error>("src/editor.rs:16308 plan_substitutions")
+    let last = buffer.last_navigable_line()
+    if command.start_line > last {
+        fail Error { message: "substitute range starts past the end of the buffer" }
+    }
+    let end = std.num.min(last, command.end_line)
+    let pattern = compile_editor_regex(command.pattern, command.case_insensitive, "substitute")?
+    let work = pattern.regex.work()
+    let snapshot = buffer.contents_snapshot()
+    let first = snapshot.line(0)
+    let length = first.len_chars()
+    let default_ending = if length >= 2
+        && red.text.unicode_utils.line_ending_len(first.char(length - 2), first.char(length - 1)) == 2 {
+        "\r\n"
+    } else { "\n" }
+
+    let substitutions: Vec<PlannedSubstitution> = []
+    let line_start = snapshot.line_to_char(command.start_line)
+    let lines = snapshot.lines_at(command.start_line)
+    // A direct action can bypass Ex range validation. Rust release wraps the count
+    // in lines_at(...).take(end - start + 1), but always stops at the last rope line.
+    let count = end.wrapping_sub(command.start_line).wrapping_add(1)
+    for offset in 0..count {
+        let .Some(part) = lines.next() else { break }
+        let index = command.start_line + offset
+        let contents: red.text.unicode_utils.Text = if part.as_str() is .Some(text) {
+            .Borrowed(text)
+        } else { .Owned(part.to_str()) }
+        let text = contents.as_str()
+        let line = red.text.unicode_utils.trim_line_ending(text)
+        let ending: view str = if line.len() == text.len() { default_ending } else { text[line.len()..] }
+        let adapted = substitute_replacement_with_line_ending(command.replacement, ending)
+        let replacement = substitute_template(adapted, command.replacement)
+        plan_line_substitutions(mut substitutions, pattern.regex, mut work, line, index,
+            line_start, replacement, command.replace_all)
+        line_start += part.len_chars()
+    }
+    move substitutions
+}
+
+priv fn substitute_template(adapted: Option<str>, original: str) -> view str from { adapted, original } {
+    if adapted is .Some(value) { return value }
+    original
+}
+
+priv fn plan_line_substitutions(
+    mut substitutions: Vec<PlannedSubstitution>,
+    pattern: regex.Pike,
+    mut work: regex.PikeWork,
+    line: str,
+    index: u64,
+    line_start: u64,
+    replacement: str,
+    replace_all: bool
+) {
+    let expand = replacement.contains("$")
+    let from: u64 = 0
+    let previous_byte: u64 = 0
+    let previous_character: u64 = 0
+    while from <= line.len() {
+        let (span, text) = if expand {
+            let .Some(groups) = regex.captures_bytes(pattern, mut work, line, from) else { break }
+            let assert .Some(full) = groups.get(0)
+            let expanded = regex.expand_template(replacement, line, groups)
+            let assert .Ok(value) = try expanded.to_str()
+            (full, move value)
+        } else {
+            let .Some(found) = regex.find_first_bytes(pattern, mut work, line, from) else { break }
+            (found, replacement.clone())
+        }
+        from = span.hi
+        if span.lo == span.hi {
+            // Rust skips an empty match adjoining the preceding match and advances one scalar.
+            if from < line.len() { from += std.text.decode_char(line, from).len } else { from += 1 }
+            if span.lo == previous_byte && previous_byte > 0 { continue }
+        }
+
+        // Only count intervening scalars, even for many matches on a long line.
+        let start = previous_character + line[previous_byte..span.lo].char_count()
+        let end = start + line[span.lo..span.hi].char_count()
+        let range = red.text.undo.TextRange.new(
+            red.text.undo.TextPosition.new(index, start), red.text.undo.TextPosition.new(index, end)
+        )
+        substitutions.push(PlannedSubstitution { start_char: line_start + start, range, replacement: move text })
+        if !replace_all { break }
+        previous_byte = span.hi
+        previous_character = end
+    }
 }
 
 /// Improvement 7. Plan once. Report errors, apply immediately or store the pending question in Search.
@@ -48,7 +170,25 @@ priv fn execute_substitute(
     command: red.config.SubstituteCommand,
     mut step: ActionStep
 ) -> ActionOutcome needs { LanguageLookup, TransactionServices } {
-    todo.port("improvement 7 src/editor.rs:19577 execute_substitute")
+    let substitutions = plan_substitutions(current_buffer(documents), command) catch {
+        Error { message } => {
+            set_legacy_message(mut notifications, .Some(move message), now)
+            step.damage = .Cursor
+            return .Return(false)
+        },
+    }
+    if substitutions.is_empty() && command.suppress_errors {
+        step.damage = .Cursor
+    } else if command.confirm && !substitutions.is_empty() {
+        let confirmation = SubstituteConfirmation { substitutions: move substitutions, current: 0, accepted: [] }
+        ask_substitute(documents, settings, mut syntax, mut layout, mut screen, mut search,
+            mut notifications, now, move confirmation, mut step)
+    } else {
+        let index = active_index(documents)
+        apply_substitutions(mut documents.buffers[index], mut marks, mut screen, mut notifications,
+            now, move substitutions, mut step)
+    }
+    .Continue
 }
 
 /// Improvement 7. Take the pending plan. Reinstall it for the next key or apply the accepted edits together.
@@ -65,13 +205,81 @@ priv fn confirm_substitute(
     decision: red.config.SubstituteDecision,
     mut step: ActionStep
 ) -> ActionOutcome needs { LanguageLookup, TransactionServices } {
-    todo.port("improvement 7 src/editor.rs:19601 confirm_substitute")
+    step.add_to_history = false
+    let .Some(pending) = search.substitute_confirmation.take() else {
+        set_legacy_message(mut notifications, .Some("no substitute confirmation is active"), now)
+        step.damage = .Cursor
+        return .Return(false)
+    }
+    let confirmation = move pending
+    match decision {
+        .Yes | .Last => accept_substitution(mut confirmation),
+        .No => confirmation.current += 1,
+        .All => {
+            while confirmation.current < confirmation.substitutions.len() {
+                accept_substitution(mut confirmation)
+            }
+        },
+        .Quit => {},
+    }
+    if !(decision is .Quit | .Last) && confirmation.current < confirmation.substitutions.len() {
+        ask_substitute(documents, settings, mut syntax, mut layout, mut screen, mut search,
+            mut notifications, now, move confirmation, mut step)
+    } else if confirmation.accepted.is_empty() {
+        set_legacy_message(mut notifications, .Some("0 substitutions"), now)
+        step.damage = .Cursor
+    } else {
+        let index = active_index(documents)
+        apply_substitutions(mut documents.buffers[index], mut marks, mut screen, mut notifications,
+            now, move confirmation.accepted, mut step)
+    }
+    .Continue
+}
+
+// The current match is never revisited. Transfer its expanded text without copying it.
+priv fn accept_substitution(mut confirmation: SubstituteConfirmation) {
+    let index = confirmation.current
+    let item = std.mem.take(mut confirmation.substitutions[index])
+    confirmation.accepted.push(move item)
+    confirmation.current += 1
 }
 
 /// While pending, consume unrelated input as Some(KeyAction.None). Replay feeds
 /// this same handler recorded decisions without a nested terminal read.
 priv fn handle_substitute_confirmation_event(event: tty.Event) -> Option<red.config.KeyAction> {
-    todo.port("src/editor.rs:16444 handle_substitute_confirmation_event")
+    let .Key(key) = event else { return .Some(.None) }
+    if !key.modifiers.is_empty() || !(key.kind is .Press | .Repeat) { return .Some(.None) }
+    let decision: red.config.SubstituteDecision = match key.code {
+        .Char('y') => .Yes,
+        .Char('n') => .No,
+        .Char('a') => .All,
+        .Char('q') | .Esc => .Quit,
+        .Char('l') => .Last,
+        _ => return .Some(.None),
+    }
+    .Some(.Single(.Search(.ConfirmSubstitute(decision))))
+}
+
+priv fn ask_substitute(
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax,
+    mut layout: Layout,
+    mut screen: Screen,
+    mut search: Search,
+    mut notifications: Notifications,
+    now: u64,
+    move confirmation: SubstituteConfirmation,
+    mut step: ActionStep
+) needs { LanguageLookup } {
+    let options = action_break_indent(documents, settings, mut syntax)
+    let context = MotionContext {
+        documents, settings, mode: step.before.mode, break_indent: options,
+        inline_comments: false, expanded_markdown: false, tables_or_blocks: false
+    }
+    show_substitute_confirmation(context, mut layout.line_rows, mut screen, mut notifications,
+        now, confirmation, mut step)
+    search.substitute_confirmation = .Some(move confirmation)
 }
 
 priv fn show_substitute_confirmation(
@@ -83,7 +291,12 @@ priv fn show_substitute_confirmation(
     confirmation: SubstituteConfirmation,
     mut step: ActionStep
 ) {
-    todo.port("src/editor.rs:16406 show_substitute_confirmation")
+    let .Some(item) = confirmation.substitutions.get_view(confirmation.current) else { return }
+    move_to_text_position(context, mut cache, mut screen, item.range.start)
+    refresh_cursor_goal(context.documents, mut screen, context.break_indent.tab_width)
+    let message = "replace with ${ex_debug_string(item.replacement)}? (y/n/a/q/l)"
+    set_legacy_message(mut notifications, .Some(move message), now)
+    step.damage = .Cursor
 }
 
 /// Apply in reverse scalar order through replace_range. Finish publishes the transaction.
@@ -96,7 +309,17 @@ priv fn apply_substitutions(
     move substitutions: Vec<PlannedSubstitution>,
     mut step: ActionStep
 ) needs { TransactionServices } {
-    todo.port("src/editor.rs:16423 apply_substitutions")
+    step.damage = .Cursor
+    if substitutions.is_empty() {
+        set_legacy_message(mut notifications, .Some("pattern not found"), now)
+        return
+    }
+    substitutions.sort_by { a, b => a.start_char.cmp(b.start_char) }
+    begin_transaction(mut buffer, screen, "substitute")
+    while (try substitutions.pop()).ok() is .Some(item) {
+        let _ = replace_range(mut buffer, mut marks, mut screen, item.range, item.replacement)
+    }
+    let _ = commit_transaction(mut buffer, cursor_snapshot(screen))
 }
 
 /// Return the decoded segment and byte offset of the remainder. See ex_range_end.
@@ -104,14 +327,46 @@ priv fn parse_substitute_segment(
     input: str,
     delimiter: std.text.Char
 ) -> (str, u64) fails { Error } {
-    fail todo.port<Error>("src/editor.rs:861 parse_substitute_segment")
+    let value = ""
+    let escaped = false
+    for (offset, character) in input.char_indices() {
+        if escaped {
+            if character != delimiter { value.push("\\") }
+            value.push_char(character)
+            escaped = false
+        } else if character == '\\' {
+            escaped = true
+        } else if character == delimiter {
+            return (move value, offset + std.text.scalar_len(input.byte(offset)))
+        } else {
+            value.push_char(character)
+        }
+    }
+    fail Error { message: "substitute is missing a closing ${std.text.from_scalar(delimiter)}" }
 }
 
 priv fn decode_substitute_replacement(input: str) -> str {
-    todo.port("src/editor.rs:886 decode_substitute_replacement")
+    let decoded = std.text.with_capacity(input.len())
+    let characters = input.chars()
+    while characters.next() is .Some(character) {
+        if character != '\\' {
+            decoded.push_char(character)
+            continue
+        }
+        match characters.next() {
+            .Some('r') => decoded.push("\n"),
+            .Some('\\') | .None => decoded.push("\\"),
+            .Some(other) => {
+                decoded.push("\\")
+                decoded.push_char(other)
+            },
+        }
+    }
+    move decoded
 }
 
 /// None means borrow the original replacement, as with Cow::Borrowed.
 priv fn substitute_replacement_with_line_ending(replacement: str, line_ending: str) -> Option<str> {
-    todo.port("src/editor.rs:908 substitute_replacement_with_line_ending")
+    if line_ending == "\n" || !replacement.contains("\n") { return .None }
+    .Some(replacement.replace("\n", line_ending))
 }
