@@ -123,10 +123,17 @@ impl Walk<'_> {
 
     fn seen(&mut self, done: Value, runtime: &mut Runtime, registry: &PluginRegistry) -> Value {
         let mut asked: Vec<Value> = std::iter::from_fn(|| runtime.try_recv_request()).map(|request| told(&request)).collect();
-        // Red closes the dialogs of a plugin in no fixed order.
+        // Red closes the dialogs of a plugin, and lists those of a broken one, in no fixed order.
         for name in ["ClosePicker", "CloseComposer"] {
             for closed in asked.chunk_by_mut(|a, b| a.get(name).is_some() && b.get(name).is_some()) {
                 closed.sort_by_key(|request| request.get(name).map(Value::to_string));
+            }
+        }
+        for request in &mut asked {
+            for name in ["pickers", "composers"] {
+                if let Some(Value::Array(open)) = request.pointer_mut(&format!("/PluginQuarantined/{name}")) {
+                    open.sort_by_key(Value::as_i64);
+                }
             }
         }
         for request in &asked {
