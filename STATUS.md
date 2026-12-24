@@ -6,12 +6,13 @@ For a session that starts fresh. Last updated 2026-12-24, in the night. Update i
 
 Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
 
-- `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
-- **In `red/editor`, several jobs at the same time.** Each owns its files and connects them with a few lines in shared ones, mostly in `events/`, `rendering/`, `input/`, `actions/dispatch.blood` and `service_background.blood`:
-  - `theme_browser.blood`
-  - merged: pickers, the command palette and the status line's layout, message history and problems in the settings, shell commands, folder listings, Git counts and opening links, diagnostics from Port syntax, macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
+**Phase 8, "Markdown and images", since the morning of 2026-12-24.** Phase 4 is merged, so everything else in `red/editor` is free.
 
-  Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
+- `red/editor/markdown/` (new), `red/editor/display_layout/`, `red/editor/scroll/`, and in `red/editor/geometry/` the files `window_layout` and `coordinates`
+- **A few lines each** in `state/{later,editor,screen,settings}.blood`, `rendering/`, `actions/{dispatch,scrolling,motions}.blood`, `input/keymap_hints.blood`, `prompt/ex_commands.blood`, `service_background.blood`, `run_loop.blood`, `terminal_state.blood` and `mouse/`
+- `tools/recorder/`: `record-markdown` and `graphics.rs` (new), and their lines in `red.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/` (new)
+
+Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
 
 ## Decided overnight
 
@@ -26,6 +27,13 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **When the message history is full, the port still warns that crash recovery isn't being saved,** in the status line. Rust red shows nothing then, and someone could lose work without knowing. Commit 994155e.
 - **`tools/crash-red` also accepts the port's own text after Down or Up from a new line.** The port differs from Rust red there on purpose, see above. Only when those keys were typed, only if the port had exactly that text before the crash, and the last line counts these runs.
 
+- **After phase 4 I go on with phase 8.** Phases 5 to 7 belong to the other two sessions, and phase 8 needs nothing that isn't finished. It also doesn't touch their files.
+- **While a theme gets saved, the editor waits,** as Rust red does. The first version kept drawing meanwhile, but the main loop, macros and key sequences had to stop and continue for that. Commit 887202f.
+- **The recording player finds the Git branch like the editor does.** It showed `main` for every file, also for those outside the repo. Six recordings get past their start now, and none got worse. Commit 2fdd983.
+- **The check of a Codex job may use 16 GB of memory instead of 8.** The tests of `red/editor` need 13 now, because Blood compiles them together. This Mac has 128. Commit 887202f.
+- **If the threads behind the pickers have stopped, an open picker closes with a message.** Rust red has nothing like it, because its pickers can't lose their threads. Commit c02e40b.
+- **Pictures are decoded by Blood's `image` package, as planned, but a few pixels round differently.** For 8-bit PNG and GIF they're the same as Rust red's. For 16-bit PNG they're off by at most 1 of 255, and for JPEG by at most 4. Nobody can see that, but the recordings do: 51 sessions show the two pictures. They stay in and count as differences until you've looked at it. Shrinking isn't affected, because the port gets Rust's own filters for that.
+
 ## Questions for you
 
 They also wait in `QUESTIONS.md`.
@@ -38,7 +46,7 @@ They also wait in `QUESTIONS.md`.
 
 ## In short
 
-- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is running.**
+- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running.**
 - **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 
@@ -50,13 +58,14 @@ The first two rows and the recordings of 3c are from phase 4, at the commit name
 
 | Check | Result |
 |---|---|
-| Tests on macOS | `red` with formatting and the program's workers: 3,067 of 3,072. One waits for question 1, four plugin tests fail on purpose until `red plugin test` and `try` work. Everything at 15a1aa7: red 2,879 of 2,883, vimlet 19, tty 20, langpack 5, grammars 1, 1 skipped. Four plugin tests fail on purpose until `red plugin test` and `try` work. |
+| Tests on macOS | `red` with all of phase 4 (7c17525): 3,079 of 3,084. One waits for question 1, four plugin tests fail on purpose until `red plugin test` and `try` work. Everything at 15a1aa7: red 2,879 of 2,883, vimlet 19, tty 20, langpack 5, grammars 1, 1 skipped. Four plugin tests fail on purpose until `red plugin test` and `try` work. |
 | Linux arm64 (5f53cab) | All packages passed, now with `red/editor` and `red/ui` |
+| All recordings of phases 3 to 6 so far (2fdd983) | 1,447 of 1,532. The other 85 belong to later phases (Helix mode, Markdown, completion, the tutorial), except for the four in question 1. |
 | Recordings of 3a and 3b | 285 of 285 |
 | Recordings of 3c (d91dae1) | 961 of 963, with the new ones of dialogs and the prompt. The other two draw Markdown tables, which comes in phase 8. |
-| Killing the editor while someone types (phase 4, with the child programs) | 400 of 400 runs brought everything back, 166 of them after a trap, and 12 from the last snapshot because the first `--resume` was killed too |
+| Killing the editor while someone types (phase 4, with the child programs) | 550 of 550 runs brought everything back, 231 of them after a trap, and 17 from the last snapshot because the first `--resume` was killed too |
 | The other crash tests in `PLAN.md` | All passed: a record that crashes the replay, one of an unknown kind, one that doesn't fit the text, and old sessions that have to stay. Two of them also with a settings folder that is a link. |
-| The finished editor in a terminal, `tools/check-editor` | All 8 passed: `:!`, a filter, Ctrl-C, quitting with a program still running, the file picker, an idle editor that needs no processor time, too few file handles, and a start that fails halfway |
+| The finished editor in a terminal, `tools/check-editor` | All 9 passed: `:!`, a filter, Ctrl-C, quitting with a program still running, the file picker, choosing a theme, an idle editor that needs no processor time, too few file handles, and a start that fails halfway |
 | Session files next to Rust red's | 200 of 200 agree. Rust red runs without plugins there, because with them it scrolls one row further in two runs. |
 | Random editing keys next to Rust red | 600 runs with 88,604 keys: no difference in text, registers or undo. 24 runs stop at something else, listed below. |
 

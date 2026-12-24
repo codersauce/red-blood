@@ -1,0 +1,163 @@
+// Committed theme preferences from src/editor/theme_browser.rs and src/config.rs.
+namespace red.editor
+
+priv enum ThemeEdit {
+    // Keep a third full theme out of every editor when no choice is pending.
+    Choice { name: str, slot: Option<red.theme.ThemeMode>, prepared: Box<PreparedTheme> }
+    Fixed(str)
+    Automatic(red.config.AppearanceConfig)
+}
+
+/// Prepare before submitting the config edit. Install only after acknowledgment
+/// and only for a fixed choice or the reported slot. Return whether applied.
+priv fn save_theme_choice(
+    mut editor: Editor,
+    services: Services,
+    name: str,
+    slot: Option<red.theme.ThemeMode>
+) -> bool needs { ThemeAssets } fails { Error } {
+    let prepared = prepare_theme(mut editor.themes, editor.syntax, name) catch {
+        red.theme.Error { message } => fail Error { message },
+    }
+    let edit = ThemeEdit.Choice { name: name.clone(), slot, prepared: Box.new(move prepared) }
+    save_theme_edit(mut editor, services, move edit)?
+}
+
+priv fn toggle_theme_switching(
+    mut editor: Editor,
+    services: Services
+) needs { ThemeAssets } fails { Error } {
+    if editor.settings.config.appearance.mode == .Terminal {
+        let fixed = editor.themes.committed_theme.clone()
+        let _ = save_theme_edit(mut editor, services, .Fixed(move fixed))?
+        return
+    }
+
+    let pair = proposed_theme_pair(editor.settings, editor.themes)
+    for slot in [red.theme.ThemeMode.Light, red.theme.ThemeMode.Dark] {
+        let assert .Some(name) = preference(pair, slot)
+        let _ = prepare_theme(mut editor.themes, editor.syntax, name.to_owned()) catch {
+            red.theme.Error { message } => fail Error {
+                message: "Could not load ${slot.label().ascii_lower_str()} theme $name: $message"
+            },
+        }
+    }
+    pair.mode = .Terminal
+    let _ = save_theme_edit(mut editor, services, .Automatic(move pair))?
+}
+
+// Waits for the writer, as Rust red does and as the status line's layout does here.
+priv fn save_theme_edit(
+    mut editor: Editor,
+    services: Services,
+    move edit: ThemeEdit
+) -> bool fails { Error } {
+    persist_dialog_setting(services, editor.settings.config_path, theme_setting(edit))?
+    commit_theme_edit(mut editor, move edit)
+}
+
+priv fn theme_setting(edit: ThemeEdit) -> DialogSetting {
+    match edit {
+        .Choice { name, slot, .. } => .Appearance {
+            theme: if slot.is_none() { .Some(name.clone()) } else { .None },
+            mode: .None,
+            light_theme: if slot is .Some(.Light) { .Some(name.clone()) } else { .None },
+            dark_theme: if slot is .Some(.Dark) { .Some(name.clone()) } else { .None }
+        },
+        .Fixed(name) => .Appearance {
+            theme: .Some(name.clone()), mode: .Some(.Fixed), light_theme: .None, dark_theme: .None
+        },
+        .Automatic(pair) => .Appearance {
+            theme: .None, mode: .Some(.Terminal),
+            light_theme: pair.light_theme.clone(), dark_theme: pair.dark_theme.clone()
+        },
+    }
+}
+
+priv fn commit_theme_edit(mut editor: Editor, move edit: ThemeEdit) -> bool {
+    match move edit {
+        .Fixed(name) => {
+            editor.settings.config.theme = move name
+            editor.settings.config.appearance.mode = .Fixed
+            clear_theme_error(mut editor, .Light)
+            clear_theme_error(mut editor, .Dark)
+        },
+        .Automatic(pair) => { editor.settings.config.appearance = move pair },
+        .Choice { name, slot, prepared } => {
+            let saved = move prepared
+            return commit_theme_choice(mut editor, name, slot, saved.take())
+        },
+    }
+    false
+}
+
+priv fn commit_theme_choice(
+    mut editor: Editor,
+    name: str,
+    slot: Option<red.theme.ThemeMode>,
+    move prepared: PreparedTheme
+) -> bool {
+    match slot {
+        .None => { editor.settings.config.theme = name.clone() },
+        .Some(.Light) => { editor.settings.config.appearance.light_theme = .Some(name.clone()) },
+        .Some(.Dark) => { editor.settings.config.appearance.dark_theme = .Some(name.clone()) },
+    }
+    if slot is .Some(mode) { clear_theme_error(mut editor, mode) }
+    if slot.is_some() && slot != editor.themes.terminal_appearance { return false }
+
+    editor.themes.theme_preview_base = .None
+    editor.themes.committed_theme = name.clone()
+    install_theme(mut editor.themes, mut editor.screen, mut editor.dialogs, mut editor.changes, move prepared)
+    true
+}
+
+priv fn clear_theme_error(mut editor: Editor, slot: red.theme.ThemeMode) {
+    let (index, key) = terminal_theme_issue(slot)
+    clear_terminal_theme_issue(mut editor.themes, mut editor.notifications, index, key)
+}
+
+priv fn update_appearance_config(
+    contents: str,
+    theme: Option<str>,
+    mode: Option<red.config.AppearanceMode>,
+    light_theme: Option<str>,
+    dark_theme: Option<str>
+) -> str fails { red.system.save.MergeError } {
+    let edits: Vec<toml.EditOp> = []
+    let text = if theme is .Some(name) {
+        update_fixed_theme(contents, name)?
+    } else { contents.clone() }
+    if mode is .Some(value) {
+        edits.push(.Set { path: "appearance.mode", raw_value: std.json.encode(value), as_string: false })
+    }
+    if light_theme is .Some(name) {
+        edits.push(.Set { path: "appearance.light_theme", raw_value: name.clone(), as_string: true })
+    }
+    if dark_theme is .Some(name) {
+        edits.push(.Set { path: "appearance.dark_theme", raw_value: name.clone(), as_string: true })
+    }
+    if edits.is_empty() { return text }
+    toml.edit_with(text, edits, .V1_0) catch {
+        error => fail red.system.save.MergeError { message: "could not update config.toml: $error" },
+    }
+}
+
+// toml_edit inserts the first top-level value before the first table's
+// leading comments, with no extra blank line between the two.
+priv fn update_fixed_theme(contents: str, name: str) -> str fails { red.system.save.MergeError } {
+    let doc = toml.parse_cst_bytes_with(contents, .V1_0) catch {
+        error => fail red.system.save.MergeError { message: "could not update config.toml: $error" },
+    }
+    for section in doc.sections {
+        if !section.addr.is_empty() && section.addr[0].key == "theme" {
+            fail red.system.save.MergeError { message: "theme is not a value" }
+        }
+    }
+    let has_root_values = doc.sections[0].items.any { item => item is .Entry(_) }
+    let base: view str = if has_root_values { contents } else { "" }
+    let updated = toml.set_string_with(base, "theme", name, .V1_0) catch {
+        error => fail red.system.save.MergeError { message: "could not update config.toml: $error" },
+    }
+    if !has_root_values { updated.push(contents) }
+    move updated
+}
