@@ -292,6 +292,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/filesystem.rs` | Between the check of a path and the change itself, another program could swap a folder for a link that leads out of the project. Read in the code, and only something hostile would do it. The port keeps the same order of checks. |
 | `src/plugin/runtime.rs` (reload) | When a plugin's reload fails, red goes back to the old version. What the old version's `state_export` changed in its own memory stays changed. Read in the code. The port does the same. |
 | `src/plugin/runtime.rs` (`CloseWindowBar`) | A plugin that clears a bar without naming a window closes the whole bar, but still counts as its owner. Read in the code. The port does the same. |
+| `src/ui/text_link.rs:201` | `a:0:1` in a text becomes a link to line 1 of a file called `a:0`. A position on line 0 should be no link at all. |
+| `src/plugin/filesystem.rs:579` | Creating files from a pattern may make a few more than the limit of 256, because names without braces aren't counted: `{{0..255},x}` gives 257. |
+| `src/plugin/process.rs:327` | Unloading a plugin stops its programs, but the last event of one can still reach the plugin that's loaded next under that name. The port drops it, which improvement 3 calls for. |
+| `src/plugin/timer_stats.rs` | `:dt` always lists no timers, because nothing calls the functions that count them. Only a tool for debugging. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 

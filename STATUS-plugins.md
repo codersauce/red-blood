@@ -36,14 +36,14 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 |---|---|---|---|---|
 | A. Host calls | 16,782 calls | done | done | running |
 | B. The Lua host | with D | done | running | tasks written |
-| C. Sources, metadata | Rust's tests | done | done | task written |
-| D. Registry | 120 walks | done | task written | task written |
+| C. Sources, metadata | Rust's tests | done | done | running |
+| D. Registry | 120 walks | done | running | task written |
 | E. Small models, tree | walks | done | done | done |
-| F. File operations | 866 operations | done | done | running |
-| G. Programs | Rust's tests | done | done | running |
+| F. File operations | 866 operations | done | done | done |
+| G. Programs | Rust's tests | done | done | done |
 | I. Panels | 96 walks | wait for the prompt field (phase 4) | - | - |
-| Markdown view and links in text | 4,064 links, 2,009 renderings | running | running | - |
-| J. Workspaces | 48 walks | done | running | - |
+| Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | running, in three jobs |
+| J. Workspaces | 48 walks | done | done | running, in three jobs |
 | H, K | messages of H | - | - | - |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all six fixtures again. A run with the release build and two with the quick one gave the same files.
