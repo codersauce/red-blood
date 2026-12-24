@@ -19,7 +19,7 @@ priv struct TextPanelPromptCard {
     priv queued: bool
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct TextPanelLayoutRow {
     priv block_index: u64
     /// None denotes the separator after this block.
@@ -27,12 +27,27 @@ priv struct TextPanelLayoutRow {
     priv first: u64
 }
 
+/// Index lengths just before this block, before any streaming or tail trimming.
+@derive(Copy, Default)
+priv struct TextPanelPrefix {
+    priv rows: u64
+    priv cards: u64
+    priv searchable: u64
+    priv len: u64
+}
+
 @derive(Default)
 priv struct TextPanelLayout {
     priv blocks: Vec<TextPanelCachedBlock>
+    priv first_by_id: std.BTreeMap<str, u64>
+    priv highlighted: bool
+    /// Width, picker mode and first block to rejoin after a delta.
+    priv resume: Option<(u64, bool, u64)>
     priv rows: Vec<TextPanelLayoutRow>
     priv separator: Option<TextPanelLayoutLine>
     priv streaming_row: Option<TextPanelLayoutLine>
+    /// The visible tail can precede an empty picker heading.
+    priv streaming_block: u64
     priv prompt_cards: Vec<TextPanelPromptCard>
     priv searchable_rows: Vec<TextPanelRange>
     priv len: u64
@@ -46,11 +61,15 @@ priv fn text_panel_layout(
     mut panel: TextPanel,
     width: u64
 ) needs { red.syntax.highlighter.Queries } {
-    todo.port("src/plugin/panel.rs:2292 layout")
+    let metrics = text_panel_content_metrics(panel, std.num.max(width, 1))
+    let picker = panel.temporary_context.is_some()
+    let stream = panel.current.status is .Some(status) && status.stream
+    assemble_text_panel_layout(mut panel.current.layout, panel.id, metrics.list_width, picker, stream)
 }
 
 /// Keep the per-block cache. Clear the assembly key and the search results together.
 priv fn invalidate_text_panel_layout(mut layout: TextPanelLayout) {
+    layout.resume = .None
     layout.assembled = .None
     layout.search_cache = .None
 }
@@ -63,18 +82,76 @@ priv fn assemble_text_panel_layout(
     picker: bool,
     stream: bool
 ) needs { red.syntax.highlighter.Queries } {
-    todo.port("src/plugin/panel.rs:1787 build_rendered_lines")
+    let key = (width, picker, stream)
+    if layout.assembled == .Some(key) { return }
+    let first = resume_text_panel_index(mut layout, width, picker)
+    for index in first..layout.blocks.len() {
+        let cached = layout.blocks[index].rendered is .Some(rendered)
+            && rendered.width == width && rendered.picker == picker
+        if !cached {
+            let rendered = build_rendered_lines(panel_id, layout.blocks[index], width, picker)
+            layout.blocks[index].rendered = .Some(move rendered)
+        }
+        index_text_panel_block(mut layout, index, picker)
+    }
+    finish_text_panel_layout(mut layout, stream)
+    layout.assembled = .Some(key)
 }
 
 /// Index global rows and graphemes, cards, User/Agent search ranges and conditional separators.
 priv fn index_text_panel_block(mut layout: TextPanelLayout, block_index: u64, picker: bool) {
-    todo.port("src/plugin/panel.rs:1787 build_rendered_lines")
+    let start = layout.rows.len()
+    layout.blocks[block_index].prefix = TextPanelPrefix {
+        rows: start, cards: layout.prompt_cards.len(),
+        searchable: layout.searchable_rows.len(), len: layout.len
+    }
+    let assert .Some(rendered) = layout.blocks[block_index].rendered
+    for index in 0..rendered.lines.len() {
+        layout.rows.push(TextPanelLayoutRow {
+            block_index, local_row: .Some(index),
+            first: layout.len.saturating_add(rendered.lines[index].first)
+        })
+    }
+    layout.len = layout.len.saturating_add(rendered.len)
+
+    let rows = TextPanelRange { start, end: layout.rows.len() }
+    let kind = layout.blocks[block_index].source.kind
+    if kind is .User | .Queued {
+        layout.prompt_cards.push(TextPanelPromptCard { block_index, rows, queued: kind == .Queued })
+    }
+    if kind is .User | .Agent { layout.searchable_rows.push(rows) }
+
+    if picker && layout.blocks[block_index].source.id.starts_with("session-browser:group:") { return }
+    if !picker && kind == .Action && block_index + 1 < layout.blocks.len()
+        && layout.blocks[block_index + 1].source.kind == .Action { return }
+    if layout.separator.is_none() {
+        let empty = red.ui.markdown.RenderedTextLine.plain("", .Text)
+        layout.separator = .Some(text_panel_layout_line(move empty, 0))
+    }
+    layout.rows.push(TextPanelLayoutRow { block_index, local_row: .None, first: layout.len })
 }
 
 /// Trim the last empty line and apply streaming chrome without mutating a cached block.
 /// Rust also removes a final selectable ▌ from the cell index while streaming.
 priv fn finish_text_panel_layout(mut layout: TextPanelLayout, stream: bool) {
-    todo.port("src/plugin/panel.rs:2292 layout")
+    // Trim just one line, even for a picker heading that suppressed its separator.
+    if !layout.rows.is_empty() {
+        let last = layout.rows.len() - 1
+        if cached_text_panel_line(layout, last).rendered.is_empty() { layout.rows.truncate(last) }
+    }
+    if !stream || layout.rows.is_empty() {
+        layout.streaming_row = .None
+        return
+    }
+
+    let last = layout.rows.len() - 1
+    let block = layout.rows[last].block_index
+    if layout.streaming_row.is_none() || layout.streaming_block != block {
+        layout.streaming_block = block
+        let line = decorate_text_panel_stream(cached_text_panel_line(layout, last))
+        layout.streaming_row = .Some(move line)
+    }
+    layout.len = layout.rows[last].first.saturating_add(text_layout_line(layout, last).cells.len())
 }
 
 /// Resolve separators and the streaming row here. Use rows[row].first for global offsets.
@@ -82,10 +159,74 @@ priv fn text_layout_line(
     layout: TextPanelLayout,
     row: u64
 ) -> view TextPanelLayoutLine from { layout } {
-    todo.port<view TextPanelLayoutLine>("src/plugin/panel.rs:1968 new")
+    if row + 1 == layout.rows.len() && layout.streaming_row is .Some(line) { return line }
+    cached_text_panel_line(layout, row)
 }
 
 /// Apply the same namespace to rendered spans and selectable cells, even after reordering.
 priv fn text_panel_link_id(block_index: u64, local_id: u64) -> u64 {
     local_id | (block_index.saturating_add(1) << 32)
+}
+
+priv fn cached_text_panel_line(
+    layout: TextPanelLayout,
+    row: u64
+) -> view TextPanelLayoutLine from { layout } {
+    let entry = layout.rows[row]
+    if entry.local_row is .Some(index) {
+        let assert .Some(rendered) = layout.blocks[entry.block_index].rendered
+        rendered.lines[index]
+    } else {
+        let assert .Some(separator) = layout.separator
+        separator
+    }
+}
+
+// A delta cannot affect earlier separators unless it adds a block after the
+// formerly trimmed tail. Keep the decorated row when editing before it.
+priv fn invalidate_text_panel_suffix(mut layout: TextPanelLayout, first: u64) {
+    if layout.assembled is .Some(key) {
+        layout.resume = .Some((key.0, key.1, first))
+    } else if layout.resume is .Some(key) {
+        layout.resume = .Some((key.0, key.1, std.num.min(key.2, first)))
+    }
+    if layout.streaming_block == first { layout.streaming_row = .None }
+    layout.assembled = .None
+    layout.search_cache = .None
+}
+
+priv fn resume_text_panel_index(mut layout: TextPanelLayout, width: u64, picker: bool) -> u64 {
+    let first: u64 = 0
+    let prefix = TextPanelPrefix.default()
+    if layout.resume is .Some(key) && key.0 == width && key.1 == picker {
+        first = key.2
+        prefix = layout.blocks[first].prefix
+    } else {
+        layout.streaming_row = .None
+    }
+    layout.resume = .None
+    layout.search_cache = .None
+    layout.rows.truncate(prefix.rows)
+    layout.prompt_cards.truncate(prefix.cards)
+    layout.searchable_rows.truncate(prefix.searchable)
+    layout.len = prefix.len
+    first
+}
+
+priv fn decorate_text_panel_stream(source: TextPanelLayoutLine) -> TextPanelLayoutLine {
+    let line = source.clone()
+    line.rendered.spans.push(red.ui.markdown.RenderedTextSpan {
+        text: "▌", style: .User, selection: .Chrome
+    })
+    if !line.cells.is_empty() {
+        let last = line.cells.len() - 1
+        // Rust adds the chrome before the virtual space, then pops a literal
+        // trailing marker without recomputing the line's selectable flag.
+        if line.cells[last].virtual_space {
+            line.cells[last].column = line.cells[last].column.saturating_add(1)
+        } else if line.cells[last].text == "▌" {
+            line.cells.truncate(last)
+        }
+    }
+    move line
 }
