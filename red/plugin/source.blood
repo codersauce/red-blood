@@ -1,5 +1,6 @@
 // Bundled and on-disk entry points and reload inputs from src/plugin/source.rs.
-// The host activates the returned Lua source and merges module probes even on failure.
+// The host activates the returned source and merges probes even on failure.
+// File diagnostics include package.json read and parse errors from src/plugin/metadata.rs.
 namespace red.plugin
 
 /// Paths that can affect the current plugin, including failed module probes.
@@ -33,7 +34,13 @@ pub fn plugin_source(
     path: std.path.OsPath
 ) -> str needs { SourceFiles } fails { Error } {
     require_lua_entry(path)?
-    todo.port("src/plugin/source.rs:6 plugin_source")
+    if (try path.to_str()) is .Ok(spec) && red.assets.is_bundled_plugin_specifier(spec) {
+        let .Some(text) = red.assets.bundled_plugin_contents(mut bundled, spec) else {
+            fail Error { message: "bundled plugin `$spec` was not found" }
+        }
+        return text.to_owned()
+    }
+    read_entry(path)?
 }
 
 /// Prepare a standalone entry with fresh observations.
@@ -55,7 +62,19 @@ pub fn load_entry(
     mut inputs: PluginInputs
 ) -> PluginEntry needs { SourceFiles } fails { Error } {
     require_lua_entry(path)?
-    todo.port("src/plugin/source.rs:44 load_entry")
+    let spec = path.to_str_lossy()
+    if path.is_valid_utf8() && red.assets.is_bundled_plugin_specifier(spec) {
+        if red.assets.bundled_plugin_manifest(mut bundled, spec) is .Some(text) {
+            let manifest = PluginPackageManifest.from_toml(text) catch {
+                error => fail Error { message: error.message }
+            }
+            validate_script(manifest, path) catch { error => fail Error { message: error.message } }
+        }
+    } else {
+        observe_entry(path, mut inputs)?
+    }
+    let source = plugin_source(mut bundled, path)?
+    PluginEntry { name: name.clone(), path: path.clone(), source }
 }
 
 pub fn plugin_display_path(plugin: str) -> str {
@@ -63,17 +82,43 @@ pub fn plugin_display_path(plugin: str) -> str {
 }
 
 /// Keep the first observation, including absence.
-pub fn PluginInputs.observe(mut inputs: PluginInputs, path: std.path.OsPath) needs { red.assets.plugin_manifest.Files } {
-    todo.port("src/plugin/source.rs:113 observe")
+pub fn PluginInputs.observe(
+    mut inputs: PluginInputs,
+    path: std.path.OsPath
+) needs { red.assets.plugin_manifest.Files } {
+    if !inputs.paths.contains(path) { inputs.paths.insert(path.clone(), FileStamp.read(path)) }
 }
 
 /// Earlier observations win when paths overlap.
 pub fn PluginInputs.extend(mut inputs: PluginInputs, move other: PluginInputs) {
-    todo.port("src/plugin/source.rs:119 extend")
+    while other.paths.pop_first() is .Some((path, stamp)) {
+        if !inputs.paths.contains(path) { inputs.paths.insert(move path, stamp) }
+    }
 }
 
 pub fn PluginInputs.changed(inputs: PluginInputs) -> bool needs { red.assets.plugin_manifest.Files } {
-    todo.port("src/plugin/source.rs:125 changed")
+    for (path, previous) in inputs.paths.entries_cloned() {
+        if FileStamp.read(path) != previous { return true }
+    }
+    false
+}
+
+// The manifest callbacks cannot use Fs. Keep their probes even if validation fails.
+priv fn observe_entry(
+    path: std.path.OsPath,
+    mut inputs: PluginInputs
+) needs { red.assets.plugin_manifest.Files } fails { Error } {
+    inputs.observe(path)
+    let probes: Vec<std.path.OsPath> = []
+    defer {
+        for i in 0..probes.len() { inputs.observe(probes[i]) }
+    }
+    let package = external_plugin_package(path.to_str_lossy(), { probe => probes.push(probe.clone()) }) catch {
+        error => fail Error { message: error.message }
+    }
+    if package.is_some() { return }
+    let metadata = red.assets.plugin_manifest.json_metadata(path, { probe => probes.push(probe.clone()) })
+    if metadata is .Some(file) { let _ = PluginMetadata.from_file(file)? }
 }
 
 priv fn require_lua_entry(path: std.path.OsPath) fails { Error } {
@@ -81,6 +126,99 @@ priv fn require_lua_entry(path: std.path.OsPath) fails { Error } {
 }
 
 /// For links use target metadata when available, otherwise the link's own stamp.
-priv fn FileStamp.read(path: std.path.OsPath) -> Option<FileStamp> needs { red.assets.plugin_manifest.Files } {
-    todo.port("src/plugin/source.rs:86 read")
+priv fn FileStamp.read(
+    path: std.path.OsPath
+) -> Option<FileStamp> needs { red.assets.plugin_manifest.Files } {
+    let metadata = (try std.sys.Fs.stat_os(path)).ok()?
+    let symlink = metadata.kind == .Symlink
+    if symlink { metadata = std.sys.Fs.stat_follow_os(path) ?? metadata }
+    let changed = std.sys.file_time_to_timespec(.At(metadata.changed))
+    .Some(FileStamp {
+        symlink, identity: (metadata.dev, metadata.inode, changed.sec, changed.nsec),
+        modified: .Some(metadata.modified), length: metadata.len
+    })
+}
+
+priv fn read_package_json(path: std.path.OsPath) -> str needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_text_os(path) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: red.assets.read_error_message(kind) },
+        std.Malformed { .. } => fail Error { message: "stream did not contain valid UTF-8" },
+    }
+}
+
+// At EOF serde_json's byte column stops at the last byte consumed.
+priv fn metadata_error(content: str, bad: std.json.Bad) -> Error {
+    let place = bad.location(content)
+    let column = if bad.at == content.len() { place.column - 1 } else { place.column }
+    let reason = if bad.expected == "the end of the input" { "trailing characters" } else { bad.expected }
+    Error { message: "$reason at line ${place.line} column $column" }
+}
+
+// Blood points at the start of a rejected token. Only on failure, locate
+// the offending byte within the token for the file diagnostic.
+priv fn metadata_string_error(bytes: [u8], start: u64) -> std.json.Bad {
+    let at = start + 1
+    while at < bytes.len() {
+        if bytes[at] < ' ' {
+            return std.json.Bad {
+                at, expected: "control character (\\u0000-\\u001F) found while parsing a string", found: .Other
+            }
+        }
+        if bytes[at] == '\\' {
+            if std.json.decode_escape_at(bytes, at, .Reject) is .Some(escape) {
+                at = escape.next
+                continue
+            }
+            at += 1
+            if at == bytes.len() { break }
+            if bytes[at] == 'u' { return metadata_unicode_error(bytes, at + 1) }
+            return std.json.Bad { at, expected: "invalid escape", found: .Other }
+        }
+        at += 1
+    }
+    std.json.Bad { at, expected: "EOF while parsing a string", found: .End }
+}
+
+priv fn metadata_unicode_error(bytes: [u8], start: u64) -> std.json.Bad {
+    let last = start + 3
+    if last >= bytes.len() {
+        return std.json.Bad { at: bytes.len(), expected: "EOF while parsing a string", found: .End }
+    }
+    let .Some(unit) = std.json.decode_hex4(bytes, start) else {
+        return std.json.Bad { at: last, expected: "invalid escape", found: .Other }
+    }
+    let lone = "lone leading surrogate in hex escape"
+    if unit >= 0xdc00 { return std.json.Bad { at: last, expected: lone, found: .Other } }
+    if !bytes[last + 1..].starts_with(b"\\u") {
+        return std.json.Bad { at: last, expected: "unexpected end of hex escape", found: .Other }
+    }
+    if last + 6 >= bytes.len() {
+        return std.json.Bad { at: bytes.len(), expected: "EOF while parsing a string", found: .End }
+    }
+    let reason = if std.json.decode_hex4(bytes, last + 3).is_none() { "invalid escape" } else { lone }
+    std.json.Bad { at: last + 6, expected: reason, found: .Other }
+}
+
+priv fn metadata_number_error(bytes: [u8], start: u64) -> std.json.Bad {
+    let at = start
+    if bytes[at] == '-' { at += 1 }
+    if at < bytes.len() && bytes[at] == '0' {
+        at += 1
+        if at < bytes.len() && std.text.is_ascii_digit(bytes[at]) {
+            return std.json.Bad { at, expected: "invalid number", found: .Number }
+        }
+    }
+    while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+    if at < bytes.len() && bytes[at] == '.' {
+        at += 1
+        while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+    }
+    if at < bytes.len() && bytes[at] is 'e' | 'E' {
+        at += 1
+        if at < bytes.len() && bytes[at] is '+' | '-' { at += 1 }
+    }
+    if at == bytes.len() {
+        return std.json.Bad { at, expected: "EOF while parsing a value", found: .End }
+    }
+    std.json.Bad { at, expected: "invalid number", found: .Number }
 }
