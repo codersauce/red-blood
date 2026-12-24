@@ -1,0 +1,283 @@
+// Controlled services for the author worker from src/plugin/lua/fixture.rs.
+// Commands, views, buffers, transactions and input still run through the editor.
+namespace red.plugin
+
+// Applies across all turns and reloads in a scenario.
+priv const FIXTURE_CALL_LIMIT: u64 = 4096
+
+priv struct FixtureServices {
+    priv processes: Vec<str>
+    priv active: std.BTreeMap<str, str> = std.BTreeMap.new()
+    priv next_process: u64 = 0
+    priv deferred: Set<str> = Set.new()
+    priv pending: std.BTreeMap<i64, str> = std.BTreeMap.new()
+    priv calls: Vec<str> = []
+    priv result: Option<std.json.Value> = .None
+    priv now: u64 = 0
+    priv timers: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv next_timer: u64 = 0
+}
+
+pub fn Runtime.start_fixture(
+    mut runtime: Runtime,
+    deferred: [str],
+    move processes: Vec<str>
+) fails { Error } {
+    let fixture = FixtureServices { processes: move processes }
+    for request in deferred {
+        for call in HOST_CALLS {
+            if call.kind is .Request && (call.name == request || call.lua == request) {
+                let _ = fixture.deferred.insert(call.name.clone())
+                break
+            }
+        } else { fail Error { message: "unknown request $request" } }
+    }
+    runtime.host.fixture = .Some(move fixture)
+}
+
+/// Drafts have no configured metadata, so PluginRegistry.statuses omits them.
+pub fn Runtime.check_fixture_status(runtime: Runtime) fails { Error } {
+    for slot in runtime.registry.records {
+        if slot is .Some(record) && record.status is .Quarantined { diagnostic, .. } {
+            fail Error { message: "${record.name}: $diagnostic" }
+        }
+    }
+}
+
+pub fn Runtime.fixture_report(runtime: Runtime) -> std.json.Value {
+    let assert .Some(fixture) = runtime.host.fixture
+    let pending = std.json.object()
+    fixture.pending.for_each { id, name => pending.push("$id", .Str(name.clone())) }
+    let report = std.json.object()
+    report.push("calls", data_to_json(string_array(fixture.calls)))
+    report.push("finished", .Bool(fixture.result.is_some()))
+    report.push("pending", pending.finish())
+    report.push("result", fixture.result.clone() ?? .Null)
+    report.push("timers", std.json.Value.from_u64(fixture.timers.len()))
+    report.finish()
+}
+
+/// Scripted events go directly to Runtime::notify, stopping on the first error.
+/// Only events raised by the editor use registry isolation and quarantine.
+pub fn Runtime.fixture_notify(
+    mut runtime: Runtime,
+    event: str,
+    payload: std.json.Value
+) needs { PluginHost } fails { Error } {
+    let errors = deliver_event(mut runtime, .None, event, payload, true)
+    if !errors.is_empty() { fail callback_diagnostic(errors[0].1) }
+}
+
+pub fn Runtime.fixture_process_event(
+    mut runtime: Runtime,
+    program: str,
+    move value: std.json.Value
+) needs { PluginHost } fails { Error } {
+    let id = fixture_process_id(mut runtime.host, program, value)?
+    let assert .Object { keys, values } = move value
+    for i in 0..keys.len() {
+        if keys.get(i) == "process_id" {
+            values.set(i, .Str(id.clone()))
+            break
+        }
+    } else {
+        keys.push("process_id")
+        values.push(.Str(id.clone()))
+    }
+    runtime.fixture_notify("process:$id", .Object { keys: move keys, values: move values })?
+}
+
+/// Index counts only outstanding requests of this kind, in request ID order.
+pub fn Runtime.reply_id(mut runtime: Runtime, request: str, index: u64) -> RequestId fails { Error } {
+    let assert .Some(fixture) = runtime.host.fixture.take()
+    defer { runtime.host.fixture = .Some(move fixture) }
+    let name = for call in HOST_CALLS {
+        if call.lua == request { break call.name.clone() }
+    } else { request.clone() }
+    if index < 1 { fail Error { message: "reply index starts at 1" } }
+    let remaining = index
+    let found: Option<i64> = .None
+    fixture.pending.for_each { id, action =>
+        if remaining > 0 && action == name {
+            remaining -= 1
+            if remaining == 0 { found = .Some(id) }
+        }
+    }
+    let .Some(id) = found else { fail Error { message: "no deferred $name #$index" } }
+    let _ = fixture.pending.remove(id)
+    RequestId.from_raw(id)
+}
+
+/// As with scripted events, reply errors go straight to the author.
+pub fn Runtime.fixture_reply(
+    mut runtime: Runtime,
+    id: RequestId,
+    value: std.json.Value
+) needs { PluginHost } fails { Error } {
+    let _ = answer_request(mut runtime, id, value) catch { error => fail callback_diagnostic(error) }
+}
+
+/// Even zero-delay timers wait for an explicit advance. Ties use the textual ID.
+pub fn Runtime.advance(mut runtime: Runtime, ms: u64) {
+    let assert .Some(fixture) = runtime.host.fixture.take()
+    fixture.now = fixture.now.saturating_add(ms)
+    let due: Vec<(u64, str)> = []
+    fixture.timers.for_each { id, when =>
+        if when <= fixture.now { due.push((when, id.clone())) }
+    }
+    due.sort()
+    for (_, id) in move due {
+        let _ = fixture.timers.remove(id)
+        runtime.send_request(.TimeoutCallback(move id))
+    }
+    runtime.host.fixture = .Some(move fixture)
+}
+
+/// Use the exact registered name. A command error fails the scenario directly.
+pub fn Runtime.try_command(
+    mut runtime: Runtime,
+    cmd: str,
+    args: std.json.Value
+) needs { PluginHost } fails { Error } {
+    let .Some(registered) = find_command(runtime.registry, cmd, .Lua) else {
+        if find_command(runtime.registry, cmd, .JsonRpc).is_some() {
+            fail Error { message: "expected Lua command" }
+        }
+        fail Error { message: "unknown command $cmd" }
+    }
+    let callback = registered.callback.clone()
+    let .Some(slot) = lua_slot(runtime.registry, callback.owner) else { fail Error { message: "unknown owner" } }
+    let assert .Some(record) = runtime.registry.records[slot]
+    let .Some(plugin) = record.plugin else { fail Error { message: "unknown owner" } }
+    let assert .Some(i) = plugin.commands.find_index { item => item.name == cmd }
+    let command: view Command = plugin.commands[i]
+    let payload = if command.args.is_empty() && command.metadata.arguments {
+        let .Str(raw) = args else { fail Error { message: "expected raw command arguments" } }
+        command_invocation_payload(cmd, raw)
+    } else { data_from_json(command.arguments(args)?) }
+    let _ = call_plugin_callback(mut runtime, callback, [move payload]) catch {
+        error => fail callback_diagnostic(error)
+    }
+}
+
+priv fn fixture_process_id(mut host: RedHost, program: str, event: std.json.Value) -> str fails { Error } {
+    let assert .Some(fixture) = host.fixture.take()
+    defer { host.fixture = .Some(move fixture) }
+    // A program can have several active instances. Rust takes the first lexical ID.
+    let found: Option<str> = .None
+    fixture.active.for_each { id, name =>
+        if found.is_none() && name == program { found = .Some(id.clone()) }
+    }
+    let .Some(id) = found else { fail Error { message: "process is not active" } }
+    match json_text_field(event, "type") {
+        .Some("stdout" | "stderr" | "error") => {},
+        .Some("exit") => { let _ = fixture.active.remove(id) },
+        _ => fail Error { message: "invalid process event" },
+    }
+    move id
+}
+
+priv fn fixture_guard(
+    mut host: RedHost,
+    mut state: lua.State,
+    kind: str,
+    action: str,
+    args: [lua.Value]
+) needs { lua.Vm, std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(fixture) = host.fixture.take() else { return }
+    defer { host.fixture = .Some(move fixture) }
+    if fixture.calls.len() >= FIXTURE_CALL_LIMIT {
+        fail Error { message: "fixture exceeded $FIXTURE_CALL_LIMIT calls" }
+    }
+    fixture.calls.push(action.clone())
+    if kind is "listen" | "latest" | "helper" | "result" { return }
+    if (kind is "request" | "start") && fixture.deferred.contains(action) { return }
+    // The fixture column in HOST_CALLS is independent of live permissions.
+    if !(host_call(action) is .Some(spec) && spec.fixture) {
+        fail Error { message: "$action requires a live service. For a request, list it in the fixture's defer array and supply a reply step" }
+    }
+    if (action is "OpenPicker" | "UpdatePickerItems") && args.len() > 1 && args[1] is .Table(items) {
+        fixture_previews(mut state, items)?
+    }
+}
+
+priv fn fixture_previews(
+    mut state: lua.State,
+    items: lua.Handle
+) needs { lua.Vm, std.sys.Env, std.sys.Fs } fails { Error } {
+    let index: i64 = 1
+    loop {
+        let value = state.get(items, .Data(.Int(index)), .Raw) catch { error => fail lua_error(error) }
+        defer release_value(mut state, value)
+        if value is .Data(.Nil) { break }
+        let .Table(item) = value else {
+            fail Error { message: "error converting Lua ${lua_type(value)} to table" }
+        }
+        index += 1
+        let preview = lua_field(mut state, item, "preview")?
+        defer release_value(mut state, preview)
+        let .Table(table) = preview else { continue }
+        let field = lua_field(mut state, table, "path")?
+        defer release_value(mut state, field)
+        if field is .Data(.Nil) { continue }
+        let path = lua_checked_string(mut state, field)?
+        try {
+            let cwd = std.sys.Fs.resolve(".")?
+            let file = red.system.utils.normalized_file_path(path)?.to_str_lossy()
+            if cwd != "/" && file != cwd && !file.starts_with("$cwd/") {
+                fail Error { message: "preview is outside the fixture workspace" }
+            }
+        } catch {
+            red.system.utils.PathError { message } => fail Error { message },
+            std.sys.IoError { kind, .. } => fail Error { message: red.assets.read_error_message(kind) },
+            _ => ?,
+        }
+    }
+}
+
+priv fn fixture_defer_request(mut host: RedHost, id: RequestId, name: str) -> bool {
+    let .Some(fixture) = host.fixture.take() else { return false }
+    defer { host.fixture = .Some(move fixture) }
+    if !fixture.deferred.contains(name) { return false }
+    fixture.pending.insert(id.get(), name.clone())
+    true
+}
+
+priv fn fixture_execute(
+    mut host: RedHost,
+    action: str,
+    args: [lua.Data]
+) -> Option<lua.Data> fails { Error } {
+    let .Some(fixture) = host.fixture.take() else { return .None }
+    defer { host.fixture = .Some(move fixture) }
+    match action {
+        "SpawnProcess" => {
+            let options = decode_process_options(require_arg(args, 0, "missing process options")?)?
+            if !fixture.processes.contains(options.command) {
+                let program = red.text.debug_string(options.command)
+                fail Error { message: "add $program to the fixture processes list" }
+            }
+            fixture.next_process += 1
+            let id = "mock-${fixture.next_process}"
+            fixture.active.insert(id.clone(), move options.command)
+            .Some(.String(move id))
+        },
+        "KillProcess" => {
+            if string_arg(args, 0) is .Some(id) { let _ = fixture.active.remove(id) }
+            .Some(.Nil)
+        },
+        "MonotonicTime" => .Some(.Int(fixture.now.to_i64())),
+        "SetTimeout" => {
+            fixture.next_timer += 1
+            let id = "fixture-${fixture.next_timer}"
+            let .Some(ms) = u64_arg(args, 0) else { fail Error { message: "invalid timeout" } }
+            fixture.timers.insert(id.clone(), fixture.now.saturating_add(ms))
+            .Some(.String(move id))
+        },
+        "CancelTimeout" => {
+            if string_arg(args, 0) is .Some(id) { let _ = fixture.timers.remove(id) }
+            .Some(.Nil)
+        },
+        _ => .None,
+    }
+}
