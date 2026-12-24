@@ -6,18 +6,45 @@ pub bundle PluginTurn = { ActionServices, red.plugin.PluginHost }
 
 /// Use configured permissions, typecheck policy and bundled assets.
 /// The caller defers Runtime.close immediately, before initialization can fail.
-pub fn create_plugin_runtime(editor: Editor) -> red.plugin.Runtime fails { Error } {
-    fail todo.port<Error>("src/editor.rs:9427 create_plugin_runtime")
+pub fn create_plugin_runtime(editor: Editor) -> red.plugin.Runtime needs { red.assets.Data } fails { Error } {
+    // prepare_startup applies the typecheck switch only to Husk. Lua always
+    // loads through its interpreter, and RPC starts a separate process.
+    // Open a fresh lazy cache instead of copying the editor's loaded assets.
+    let bundled = red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail Error { message: "invalid bundled asset index" }
+    }
+    red.plugin.Runtime.new(editor.settings.config.plugin_permissions.clone(), move bundled)
 }
 
 /// Attach and store all snapshots before loading enabled and disabled paths.
 /// Initialize, sync, send editor:ready, then restore agent and pane intents when available.
 pub fn initialize_plugins(
     mut editor: Editor,
+    mut plugins: Plugins,
     mut runtime: red.plugin.Runtime,
     services: Services
 ) needs { PluginTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:9434 initialize_plugins")
+    sync_plugin_facts(mut plugins, runtime)
+    plugins.cwd = (try std.sys.Fs.resolve(".")).ok()
+    if red.system.utils.home_dir() is .Some(home) {
+        plugins.home = .Some(home.to_str_lossy())
+    }
+    refresh_plugin_snapshots(mut editor, ALL_PLUGIN_SNAPSHOTS)
+    deliver_plugin_notes(mut editor, mut plugins, mut runtime, services)?
+    for (name, path) in editor.settings.config.plugins.entries_cloned() {
+        let resolved = red.config.Config.resolve_plugin_path(mut editor.themes.bundled, editor.themes.roots, path)
+        runtime.add(name, resolved)
+    }
+    for (name, path) in editor.settings.config.disabled_plugin_paths.entries_cloned() {
+        let resolved = red.config.Config.resolve_plugin_path(mut editor.themes.bundled, editor.themes.roots, path)
+        runtime.add_disabled(name, resolved)
+    }
+    let started = try runtime.initialize()
+    sync_plugin_facts(mut plugins, runtime)
+    if started is .Err(error) { fail Error { message: error.message.clone() } }
+    queue_plugin_callback(mut plugins, .Ready)
+    deliver_plugin_notes(mut editor, mut plugins, mut runtime, services)?
+    // Agent state and pane restore intents follow editor:ready.
 }
 
 /// Run before_exit with a fresh state, even on failed startup or input. Drain only
@@ -27,58 +54,93 @@ pub fn before_plugin_exit(
     mut runtime: red.plugin.Runtime,
     services: Services
 ) needs { PluginTurn } {
-    todo.port<()>("src/editor.rs:9642 before_plugin_exit")
+    let snapshot = editor_state_snapshot(mut editor, services)
+    if (try runtime.before_exit(snapshot)) is .Err(error) {
+        runtime.log("Plugin beforeExit failed: ${error.message}")
+    }
+    if (try flush_plugin_storage(mut editor, mut runtime)) is .Err(error) {
+        runtime.log("Plugin storage flush failed: ${error.message}")
+    }
 }
 
 /// After session persistence, run every deactivation, log failures and detach.
 /// The interactive, fixture and replay owners each defer Runtime.close at creation.
 pub fn deactivate_plugins(
     mut editor: Editor,
+    mut plugins: Plugins,
     mut runtime: red.plugin.Runtime
 ) needs { red.plugin.PluginHost } {
-    todo.port<()>("src/editor.rs:9680 deactivate_plugins")
+    if (try runtime.deactivate_all()) is .Err(error) {
+        runtime.log("Plugin deactivate failed: ${error.message}")
+    }
+    plugins = Plugins.default()
 }
 
 /// Improvement 7. Drain in order, including effects noted before an action failed.
 /// Sync facts after each callback and at the boundary. Do not drain requests here.
 pub fn deliver_plugin_notes(
     mut editor: Editor,
+    mut plugins: Plugins,
     mut runtime: red.plugin.Runtime,
     services: Services
 ) needs { red.plugin.PluginHost } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:7653 deliver_plugin_notes")
+    let notes = take_plugin_notes(mut plugins)
+    sync_plugin_facts(mut plugins, runtime)
+    let first: Option<Error> = .None
+    for note in move notes {
+        let result = try deliver_plugin_note(mut editor, mut plugins, mut runtime, move note, services)
+        sync_plugin_facts(mut plugins, runtime)
+        if move result is .Err(error) && first.is_none() { first = .Some(move error) }
+    }
+    if move first is .Some(error) { fail error }
 }
 
 /// Improvement 7. Own key resolution, lazy panel preflight and subaction checkpoints.
 /// Deliver before the next key, including resize and early returns, without painting.
 pub fn process_plugin_input(
     mut editor: Editor,
+    mut plugins: Plugins,
     mut runtime: red.plugin.Runtime,
     event: tty.Event,
     services: Services
 ) -> ProcessedEvent needs { PluginTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:11858 process_plugin_input")
+    let processed = try editor.process_editor_event(event, services)
+    let delivered = try deliver_plugin_notes(mut editor, mut plugins, mut runtime, services)
+    let result = (move processed)?
+    (move delivered)?
+    if plugins.background_before_next_input {
+        service_plugin_background(mut editor, mut plugins, mut runtime, services)?
+    }
+    result
 }
 
 /// Improvement 7. Run one editor action and deliver its notes even on error.
 /// Use between compound actions before another command lookup or replay yield.
 pub fn execute_plugin_input(
     mut editor: Editor,
+    mut plugins: Plugins,
     mut runtime: red.plugin.Runtime,
     action: red.config.Action,
     services: Services
 ) -> bool needs { PluginTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:20237 execute_plugin_input")
+    let result = try editor.execute(action, services)
+    let delivered = try deliver_plugin_notes(mut editor, mut plugins, mut runtime, services)
+    let quit = (move result)?
+    (move delivered)?
+    quit
 }
 
 /// Improvement 7. Flush deferred events, deliver and run one background turn
 /// before the owner paints the final navigation frame.
 priv fn finish_plugin_navigation(
     mut editor: Editor,
+    mut plugins: Plugins,
     mut runtime: red.plugin.Runtime,
     services: Services
 ) needs { PluginTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:12184 finish_plugin_navigation")
+    flush_deferred_plugin_event(mut editor, .CheckForChanges)
+    deliver_plugin_notes(mut editor, mut plugins, mut runtime, services)?
+    service_plugin_background(mut editor, mut plugins, mut runtime, services)?
 }
 
 /// Improvement 7. Drive compound and repeated keys outside Editor. Keep recipe
@@ -86,12 +148,18 @@ priv fn finish_plugin_navigation(
 /// navigation events or running background requests early.
 priv fn dispatch_plugin_keys(
     mut editor: Editor,
+    mut plugins: Plugins,
     mut runtime: red.plugin.Runtime,
     event: tty.Event,
     action: red.config.KeyAction,
     services: Services
 ) -> bool needs { PluginTurn } fails { Error } {
-    fail todo.port<Error>("src/editor/rpc_commands.rs:305 dispatch_plugin_keys")
+    // The macro owner retains counted edits, suspend tails and replay cancellation.
+    let result = try dispatch_macro_binding(mut editor, event, action, services)
+    let delivered = try deliver_plugin_notes(mut editor, mut plugins, mut runtime, services)
+    let quit = (move result)?
+    (move delivered)?
+    quit
 }
 
 /// Improvement 7. After batch publication deliver notes at the replay yield.
@@ -103,4 +171,19 @@ priv fn publish_plugin_replay_slice(
     services: Services
 ) needs { PluginTurn } fails { Error } {
     fail todo.port<Error>("src/editor/edit_batch.rs:302 publish_plugin_replay_slice")
+}
+
+priv fn deliver_plugin_note(
+    mut editor: Editor,
+    mut plugins: Plugins,
+    mut runtime: red.plugin.Runtime,
+    move note: PluginNote,
+    services: Services
+) needs { red.plugin.PluginHost } fails { Error } {
+    match move note {
+        .Snapshot(publication) => store_plugin_snapshot(mut runtime, move publication),
+        .Event(event) => deliver_plugin_event(mut runtime, move event)?,
+        .Command { invocation, document } =>
+            deliver_plugin_command(mut editor, mut plugins, mut runtime, invocation, document, services)?,
+    }
 }
