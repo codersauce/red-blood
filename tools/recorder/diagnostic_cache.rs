@@ -1,4 +1,4 @@
-//! Writes down what red keeps of reported problems for its next start, for `red/fixtures/diagnostic_cache.jsonl`. Part of
+//! Writes down what red keeps of reported problems for its next start, for `red/editor/fixtures/diagnostic_cache.jsonl`. Part of
 //! `tools/recorder`, not of red. `setup` puts it at `src/editor/recorder/diagnostic_cache.rs`.
 use std::path::Path;
 
