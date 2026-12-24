@@ -20,7 +20,7 @@ priv const TERMINAL_SIZE_RECONCILE_INTERVAL: u64 = 100_000_000
 pub fn Editor.run(
     mut editor: Editor,
     mut services: Services
-) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter } fails { Error } {
+) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.PickerWorker } fails { Error } {
     editor.run_logged(mut services, move red.system.logger.Logger.disabled())?
 }
 
@@ -29,12 +29,12 @@ pub fn Editor.run_logged(
     mut editor: Editor,
     mut services: Services,
     move logger: red.system.logger.Logger
-) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter } fails { Error } {
+) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.PickerWorker } fails { Error } {
     let trace = new_trace(move logger)
     defer close_trace(move trace)
     let session = red.system.perf.PerfSession.start(trace.perf)
     trace.startup = start_span(trace, "startup:interactive")
-    let result = try run_interactive(mut editor, mut services, mut trace)
+    let result = try run_picker_loop(mut editor, mut services, mut trace)
     let startup = trace.startup.take()
     finish_span(trace, move startup)
     finish_events(mut trace)
@@ -54,12 +54,15 @@ priv fn run_interactive(
     mut editor: Editor,
     mut services: Services,
     mut trace: Trace
-) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter } fails { Error } {
+) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.FilterWorkers } fails { Error } {
     reenter_terminal(mut editor.screen, mut editor.themes, mut editor.changes)?
     services.now = InputSource.now()
     let (width, height) = Terminal.size()?
     editor.cancel_mouse_capture()
-    resize_terminal_surface(editor.documents, mut editor.screen, mut editor.dialogs, mut editor.changes, width, height)
+    resize_terminal_surface(
+        editor.documents, mut editor.screen, mut editor.dialogs, mut editor.changes, width, height,
+        mut editor.prompt.preferences, services.pickers
+    )
     let _ = settle_editor_view(mut editor)
     let frame = Frame.new(services.now)
     let painter = Painter.new(width.to_u64(), height.to_u64())
@@ -151,7 +154,7 @@ priv fn drain_input(
     mut pending: std.VecDeque<tty.Event>,
     mut services: Services,
     mut trace: Trace
-) -> bool needs { ActionServices, InputSource } fails { Error } {
+) -> bool needs { ActionServices, InputSource, red.ui.FilterWorkers } fails { Error } {
     let started = InputSource.now().monotonic
     for _ in 0..KEY_EVENTS_PER_BATCH {
         let .Some(event) = read_ready_event(mut pending)? else { break }
@@ -167,7 +170,7 @@ priv fn drain_input(
             publish(mut trace, "navigation:publish")
             return quit
         }
-        let processed = dispatch_event(mut editor, event, services, mut trace, "CoalescedNavigation")?
+        let processed = dispatch_scheduled_event(mut editor, event, services, mut trace, "CoalescedNavigation")?
         if processed.quit { return true }
         if editor.input.macro_playback.is_some() || editor.screen.output.suspend_requested { break }
         if processed.navigation {
@@ -195,13 +198,25 @@ priv fn dispatch_event(
     mut trace: Trace,
     mode: str
 ) -> ProcessedEvent needs { ActionServices } fails { Error } {
+    provide { std.tasks.Tasks.Deterministic } {
+        dispatch_scheduled_event(mut editor, event, services, mut trace, mode)?
+    }
+}
+
+priv fn dispatch_scheduled_event(
+    mut editor: Editor,
+    event: tty.Event,
+    services: Services,
+    mut trace: Trace,
+    mode: str
+) -> ProcessedEvent needs { red.ui.FilterWorkers, ActionServices } fails { Error } {
     trace_dispatch(mut trace, editor, event, mode)
     if event is .Resize(_, _) {
         publish(mut trace, "resize:publish")
     }
     editor.input.live_macro_input = true
     defer { editor.input.live_macro_input = false }
-    editor.process_editor_event(event, services)?
+    process_scheduled_event(mut editor, event, services)?
 }
 
 /// The next round services background work and paints. This span lasts until then.
@@ -237,6 +252,8 @@ pub fn Editor.shutdown(
     mut editor: Editor,
     services: Services
 ) needs { Workers, PreferencesWriter, SessionStorage } {
+    if services.picker_colors is .Some(colors) { colors.requests.close() }
+    if services.pickers is .Some(host) { editor.shutdown_pickers(host) }
     flush_command_history(mut editor.prompt.preferences)
     submit_preferences(mut editor)
     if editor.sessions.is_some() { finish_session_writes(mut editor, services) }
@@ -262,6 +279,8 @@ priv fn publish_resize(
     services: Services
 ) needs { ActionServices } fails { Error } {
     invalidate_terminal_render_state(mut editor.screen, mut editor.changes)
+    // NotifyPlugins also ends Vimlet's insert transaction before dispatch.
+    if file_inserting(editor.input.file_vim) { leave_file_insert(mut editor.input) }
     // Rust tells the plugins with an action. Each starts by clearing these two, and ends with a bounds check.
     editor.screen.half_page_keeps_screen_row = false
     set_legacy_message(mut editor.notifications, .None, services.now.monotonic)
