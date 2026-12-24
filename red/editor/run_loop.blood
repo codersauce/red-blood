@@ -48,8 +48,8 @@ pub fn Editor.run_logged(
 /// checks the terminal's size, services due timers and paints at most once.
 /// Then it sends new work to the workers, waits for input until the nearest
 /// deadline, and handles one bounded batch of it. Without an event it starts
-/// over, because a worker or a timer woke it. Block and macro replay join
-/// this boundary with edit publication in 3c and macro playback in phase 4.
+/// over, because a worker or a timer woke it. Macro slices take priority
+/// over physical input until the stack drains or Ctrl-C interrupts it.
 priv fn run_interactive(
     mut editor: Editor,
     mut services: Services,
@@ -58,6 +58,7 @@ priv fn run_interactive(
     reenter_terminal(mut editor.screen, mut editor.themes, mut editor.changes)?
     services.now = InputSource.now()
     let (width, height) = Terminal.size()?
+    editor.cancel_mouse_capture()
     resize_terminal_surface(editor.documents, mut editor.screen, mut editor.dialogs, mut editor.changes, width, height)
     let _ = settle_editor_view(mut editor)
     let frame = Frame.new(services.now)
@@ -81,6 +82,12 @@ priv fn run_interactive(
             suspend_interactive(mut editor, mut services, mut trace)?
             last_size_check = services.now.monotonic
             if execute_key_actions(mut editor, rest, services)? { return }
+            continue
+        }
+        if editor.input.macro_playback.is_some() {
+            if replay_macro_turn(mut editor, mut pending, mut services, mut frame, mut painter, mut trace)? {
+                return
+            }
             continue
         }
         let more = receive_filetypes(mut editor.syntax, mut services)?
@@ -161,7 +168,7 @@ priv fn drain_input(
         }
         let processed = dispatch_event(mut editor, event, services, mut trace, "CoalescedNavigation")?
         if processed.quit { return true }
-        if editor.screen.output.suspend_requested { break }
+        if editor.input.macro_playback.is_some() || editor.screen.output.suspend_requested { break }
         if processed.navigation {
             if processed.repeat_signature is .Some(signature) {
                 red.system.perf.increment(trace.perf, "repeated_motion_batches", 1)
@@ -191,6 +198,8 @@ priv fn dispatch_event(
     if event is .Resize(_, _) {
         publish(mut trace, "resize:publish")
     }
+    editor.input.live_macro_input = true
+    defer { editor.input.live_macro_input = false }
     editor.process_editor_event(event, services)?
 }
 
@@ -278,4 +287,77 @@ priv fn suspend_interactive(
     if !reconcile_observed_terminal_size(mut editor, Terminal.size()?, services, mut trace)? {
         publish_resize(mut editor, services)?
     }
+}
+
+/// The first turn starts after the invoking key's action scope unwinds.
+/// Keep the scope across progress frames and unwind it even on a failed write.
+priv fn replay_macro_turn(
+    mut editor: Editor,
+    mut pending: std.VecDeque<tty.Event>,
+    mut services: Services,
+    mut frame: Frame,
+    mut painter: Painter,
+    mut trace: Trace
+) -> bool needs { ActionServices, InputSource, Terminal } fails { Error } {
+    if editor.changes.replay is .Idle {
+        editor.changes.replay = .Active(ReplaySlice { started: services.now.monotonic })
+    }
+    let result = try {
+        let more = run_macro_slice(mut editor, mut pending, mut services)?
+        if more {
+            red.system.perf.increment(trace.perf, "edit:replay_slices", 1)
+            publish_macro_slice(mut editor, services)?
+            present_frame(mut editor, mut frame, mut painter, services.now, mut trace)?
+        }
+        more
+    }
+    if result is .Ok(true) { return false }
+    let cancelled = editor.changes.replay is .Active(slice) && slice.cancelled
+    let cleanup = try close_macro(mut editor, result.is_err(), services)
+    let rest = editor.input.after_macro.take()
+    settle_batch(mut editor)
+    let _ = finish_replay_scope(mut editor, .Idle, move result, services)?
+    (move cleanup)?
+    if !cancelled && move rest is .Some(mapping) {
+        if resume_macro_mapping(mut editor, move mapping, services)? { return true }
+    }
+    if editor.input.macro_playback.is_none() {
+        finish_semantic_change_event(editor.documents, mut editor.input, editor.marks)
+    }
+    false
+}
+
+priv fn run_macro_slice(
+    mut editor: Editor,
+    mut pending: std.VecDeque<tty.Event>,
+    mut services: Services
+) -> bool needs { ActionServices, InputSource } fails { Error } {
+    // Report command failures at the terminal and keep retained input.
+    // Reader and paint failures still unwind the interactive session.
+    while true {
+        let played = replay_macro_key(mut editor, services) catch {
+            Error { message } => {
+                stop_macro(mut editor, move message, services.now.monotonic)
+                return false
+            },
+        }
+        if !played { break }
+        services.now = InputSource.now()
+        match macro_checkpoint(mut editor.changes, services.now.monotonic) {
+            .Continue => {},
+            .Cancelled => return false,
+            .Yield => {
+                let assert .Active(slice) = editor.changes.replay
+                // Read the source directly. Already retained input must stay
+                // ahead of new keys and cannot be polled a second time.
+                for _ in 0..KEY_EVENTS_PER_BATCH {
+                    let .Some(event) = InputSource.read(0)? else { break }
+                    if retain_replay_input(mut slice, mut pending, move event) { break }
+                }
+                editor.changes.replay = .Active(slice)
+                return !slice.cancelled
+            },
+        }
+    }
+    false
 }

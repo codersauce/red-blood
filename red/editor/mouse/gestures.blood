@@ -41,7 +41,58 @@ priv fn route_mouse_event(
     runtime: Option<view Services>,
     now: red.config.NotificationTime
 ) -> Option<red.config.KeyAction> needs { LanguageLookup } fails { Error } {
-    fail todo.port<Error>("improvement 7 src/editor.rs:14401 route_mouse_event")
+    let input = tty.Event.Mouse(event)
+    let time = if runtime is .Some(host) { host.now } else { now }
+    for route in MOUSE_ROUTES {
+        match route {
+            .Hover if event.kind is .Moved => {
+                if editor.input.waiting_key_action.is_some() { return .None }
+                return dialog_input(mut editor.dialogs, input, time.monotonic)
+            },
+            .Reactivation => {
+                if consume_reactivation_click(mut editor.screen, input) { return .None }
+            },
+            .SubstituteConfirmation if editor.search.substitute_confirmation.is_some() =>
+                return handle_substitute_confirmation_event(input),
+            .Preview | .InlineCompletion | .ServerSetup | .Messages => {
+                if mouse_notice(mut editor, route, input) is .Some(action) { return .Some(move action) }
+            },
+            .WaitingKey if editor.input.waiting_key_action.is_some() => return .None,
+            .PaneResize if editor.screen.pane_resize_mode.is_some() =>
+                return .Some(.Single(.Windows(.ExitPaneResizeMode))),
+            .Dialog if editor.dialogs.current_dialog.is_some() => {
+                let action = dialog_input(mut editor.dialogs, input, time.monotonic)
+                if action.is_some() || !dialog_accepts_passthrough(editor.dialogs) { return move action }
+            },
+            .Command if is_command(editor.input.mode) =>
+                return handle_command_event(mut editor.prompt, input, mut editor.notifications, time.monotonic),
+            .Workspace if workspace_active(editor) => return todo.port("src/editor.rs:14605 handle_workspace_event"),
+            .Search if is_search(editor.input.mode) => return handle_search_event(mut editor, input, time.monotonic),
+            .CapturedSelection => {
+                if handle_captured_mouse_selection(mut editor.selection.mouse_selection, event) is .Some(action) {
+                    return .Some(move action)
+                }
+            },
+            .Divider => {
+                if route_split_mouse(mut editor.screen, event) is .Some(action) { return .Some(move action) }
+            },
+            .FocusedPanel if has_focused_panel(editor) => {
+                if handle_panel_mouse_event(mut editor, event, time.monotonic) is .Some(action) {
+                    return .Some(move action)
+                }
+                if event.kind is .Down(.Left) { todo.port<()>("src/editor.rs:14561 focus_editor") }
+                else if !(event.kind is .ScrollUp | .ScrollDown) { return .None }
+            },
+            .Panel => {
+                if handle_panel_mouse_event(mut editor, event, time.monotonic) is .Some(action) {
+                    return .Some(move action)
+                }
+            },
+            .File => return resolve_file_event(mut editor, input, time)?,
+            _ => {},
+        }
+    }
+    .None
 }
 
 priv fn execute_mouse_press(
@@ -52,7 +103,57 @@ priv fn execute_mouse_press(
     services: Services,
     mut step: ActionStep
 ) needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor/mouse.rs:270 execute_mouse_press")
+    editor.selection.mouse_selection.gesture = .None
+    let pointer = red.editing.window.Point.new(column.to_u64(), row.to_u64())
+    let .Some(hit) = editor.screen.window_manager.window_at_position(pointer.x, pointer.y) else { return }
+    let index = hit.0
+    // Switching focus can change the geometry. Use the window as it was painted.
+    let target = hit.1.to_owned()
+    let same = editor.screen.window_manager.active_stable_window_id() == .Some(target.id)
+    let shift = modifiers.contains(tty.KeyModifiers.SHIFT)
+    let alt = modifiers.contains(tty.KeyModifiers.ALT)
+    let previous_mode = editor.input.mode
+    let previous_anchor = if shift && same {
+        let clicked = mouse_buffer_point(
+            editor.documents, editor.settings, previous_mode, mut editor.syntax, mut editor.layout, target, pointer
+        )
+        mouse_extension_anchor(editor.documents, editor.screen, editor.selection, clicked)
+    } else { mouse_cursor(editor.screen) }
+
+    if is_visual(previous_mode) {
+        let _ = execute_enter_mode(mut editor, .Normal, services, mut step)?
+        let _ = settle_editor_view(mut editor)
+    }
+    let _ = set_active_window(mut editor.documents, mut editor.screen, index)
+    editor.selection.mouse_selection.return_to_insert = .None
+    step.damage = .Everything
+    let top = target.position.y + window_content_top(editor.documents, target)
+    if pointer.y < top { return }
+    let painted = layout_for_window(
+        editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout, target
+    )
+    let source_row = painted.row(pointer.y - top).is_some()
+    let point = mouse_buffer_point(
+        editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout, target, pointer
+    )
+    clear_multi_cursor(mut editor.multi_cursor)
+    let _ = editor.execute(.Motions(.SetCursor(point.x, point.y)), services)?
+    let owner = MouseSelectionOwner { window: target.id, buffer: current_buffer(editor.documents).id() }
+    let count = mouse_click_count(
+        mut editor.selection.mouse_selection, owner, pointer, modifiers, services.now.monotonic
+    )
+    if count == 2 && source_row && directory_open_action(editor.documents, editor.screen) is .Some(action) {
+        editor.selection.mouse_selection.last_click = .None
+        let _ = editor.execute(action, services)?
+        return
+    }
+
+    let unit = mouse_press_unit(alt, shift && same, previous_mode, count)
+    let extends = shift || alt
+    let activate = extends || count > 1
+    let anchor = if extends && same { previous_anchor } else { mouse_cursor(editor.screen) }
+    capture_mouse_press(mut editor, owner, anchor, pointer, unit, activate)
+    if activate { execute_mouse_drag(mut editor, column, row, false, services, mut step)? }
 }
 
 priv fn execute_mouse_drag(
@@ -63,7 +164,37 @@ priv fn execute_mouse_drag(
     services: Services,
     mut step: ActionStep
 ) needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor/mouse.rs:478 execute_mouse_drag")
+    validate_editor_mouse(mut editor)
+    let .Some(gesture) = editor.selection.mouse_selection.gesture.take() else { return }
+    let drag = move gesture
+    let pointer = red.editing.window.Point.new(column.to_u64(), row.to_u64())
+    if !drag.started && !drag.activate_on_press && pointer == drag.pointer {
+        if !finish { editor.selection.mouse_selection.gesture = .Some(move drag) }
+        return
+    }
+
+    if !drag.started { start_mouse_drag(mut editor, mut drag, services, mut step)? }
+    drag.pointer = pointer
+    if !drag.activate_on_press { editor.selection.mouse_selection.last_click = .None }
+    if !finish && services.now.monotonic >= mouse_next_scroll(drag) {
+        scroll_drag_view(mut editor, pointer)
+        drag.last_scroll = .Some(services.now.monotonic)
+    }
+    let .Some(active) = editor.screen.window_manager.active_window() else { return }
+    let point = mouse_buffer_point(
+        editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout, active, pointer
+    )
+    let (anchor, end) = mouse_drag_range(editor.documents, editor.settings, mut editor.syntax, drag, point)
+    window_mut(mut editor.screen) { focused =>
+        focused.cx = end.x
+        focused.cy = end.y.saturating_sub(focused.vtop)
+    }
+    let _ = check_editor_bounds(mut editor)
+    editor.selection.selection_start = .Some(anchor)
+    update_selection_end(mut editor.selection, mouse_cursor(editor.screen))
+    refresh_action_goal(mut editor)
+    if !finish { editor.selection.mouse_selection.gesture = .Some(move drag) }
+    step.damage = .Everything
 }
 
 /// Phase 7. Test panel actions and links before focusing the panel.
@@ -85,4 +216,129 @@ priv fn rendered_link_click(
 ) -> Option<red.config.KeyAction> {
     if red.config.disabled(.Markdown) { return .None }
     todo.port("improvement 7 src/editor.rs:15059 rendered_link_click")
+}
+
+priv fn mouse_notice(
+    mut editor: Editor,
+    route: MouseRoute,
+    event: tty.Event
+) -> Option<red.config.KeyAction> {
+    match route {
+        .Preview if !red.config.disabled(.Agents) => todo.port("src/editor/agent_follow.rs:111 handle_preview_mouse"),
+        .InlineCompletion if !red.config.disabled(.Agents) =>
+            todo.port("src/editor/inline_notifications.rs:219 inline_completion_click"),
+        .ServerSetup if !red.config.disabled(.LanguageServers) =>
+            todo.port("src/editor/server_setup.rs:153 server_setup_click"),
+        .Messages if message_click(editor, event) => {
+            clear_key_sequence(mut editor.input)
+            .Some(.Single(.Messages(.OpenMessages)))
+        },
+        _ => .None,
+    }
+}
+
+priv fn mouse_click_count(
+    mut mouse: MouseSelectionState,
+    owner: MouseSelectionOwner,
+    pointer: red.editing.window.Point,
+    modifiers: tty.KeyModifiers,
+    now: u64
+) -> u8 {
+    let previous = mouse.last_click.take()
+    if !modifiers.is_empty() { return 1 }
+    let count: u8 = if previous is .Some(click) && click.owner == owner && click.pointer == pointer
+        && now.saturating_sub(click.at) < MULTICLICK_INTERVAL {
+        click.count % 4 + 1
+    } else { 1 }
+    mouse.last_click = .Some(MouseClick { owner, pointer, at: now, count })
+    count
+}
+
+priv fn mouse_press_unit(
+    alt: bool,
+    extend: bool,
+    previous: red.editing.Mode,
+    count: u8
+) -> SelectionUnit {
+    if alt { return .Block }
+    if extend {
+        return match previous {
+            .VisualLine => .Line,
+            .VisualBlock => .Block,
+            _ => .Character,
+        }
+    }
+    match count {
+        2 => .Word,
+        3 => .Line,
+        4 => .Block,
+        _ => .Character,
+    }
+}
+
+priv fn capture_mouse_press(
+    mut editor: Editor,
+    owner: MouseSelectionOwner,
+    pressed: red.editing.window.Point,
+    pointer: red.editing.window.Point,
+    unit: SelectionUnit,
+    activate_on_press: bool
+) needs { LanguageLookup } {
+    let (anchor, anchor_end, reverse_initial) = if unit == .Word {
+        mouse_word_span(editor.documents, editor.settings, mut editor.syntax, pressed)
+    } else { (pressed, pressed, false) }
+    editor.selection.mouse_selection.gesture = .Some(MouseGesture {
+        owner, revision: current_buffer(editor.documents).revision(),
+        anchor, anchor_end, pointer, started: false, activate_on_press,
+        press_pointer: pointer, reverse_initial, from_insert: is_insert(editor.input.mode),
+        unit, last_scroll: .None
+    })
+}
+
+priv fn start_mouse_drag(
+    mut editor: Editor,
+    mut drag: MouseGesture,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    if is_insert(editor.input.mode) {
+        let _ = execute_enter_mode(mut editor, .Normal, services, mut step)?
+        let _ = settle_editor_view(mut editor)
+    }
+    editor.selection.mouse_selection.visual_owner = .Some(drag.owner)
+    let _ = execute_enter_mode(mut editor, mouse_selection_mode(drag.unit), services, mut step)?
+    let _ = settle_editor_view(mut editor)
+    let _ = editor.execute(.Motions(.SetCursor(drag.anchor.x, drag.anchor.y)), services)?
+    drag.anchor = mouse_cursor(editor.screen)
+    drag.revision = current_buffer(editor.documents).revision()
+    drag.started = true
+    if drag.from_insert { editor.selection.mouse_selection.return_to_insert = .Some(drag.owner) }
+}
+
+priv fn scroll_drag_view(
+    mut editor: Editor,
+    pointer: red.editing.window.Point
+) needs { LanguageLookup } {
+    let options = action_break_indent(editor.documents, editor.settings, mut editor.syntax)
+    let context = MotionContext {
+        documents: editor.documents, settings: editor.settings, mode: editor.input.mode, break_indent: options,
+        inline_comments: has_inline_comments(editor, current_buffer(editor.documents).id()),
+        expanded_markdown: expanded_markdown_active(editor),
+        tables_or_blocks: markdown_tables_or_blocks_active(editor)
+    }
+    scroll_mouse_selection(context, mut editor.layout.line_rows, mut editor.screen, pointer)
+}
+
+priv fn mouse_drag_range(
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax,
+    drag: MouseGesture,
+    point: red.editing.window.Point
+) -> (red.editing.window.Point, red.editing.window.Point) needs { LanguageLookup } {
+    if drag.unit != .Word { return (drag.anchor, point) }
+    let (start, end, _) = mouse_word_span(documents, settings, mut syntax, point)
+    if drag.reverse_initial && drag.pointer == drag.press_pointer { return (drag.anchor_end, drag.anchor) }
+    if point < drag.anchor { return (drag.anchor_end, start) }
+    (drag.anchor, end)
 }

@@ -1,0 +1,328 @@
+// Macro sessions recorded from tests/editing.rs and src/editor/edit_batch.rs.
+namespace red.editor
+
+// A terminal with a deterministic replay clock. The first progress
+// frame gets through. The second poll has ordinary input followed by Ctrl-C.
+priv layer MacroTerminal(interrupt: bool): Terminal, InputSource {
+    let clock: Atomic<u64> = Atomic.new(REPLAY_BUDGET)
+    let polls: Atomic<u64> = Atomic.new(1)
+
+    fn size() -> (u16, u16) { (80, 24) }
+    fn enter() -> red.editing.keyboard.KeyboardProtocol fails { Error } {
+        fail Error { message: "unexpected terminal entry" }
+    }
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) fails { Error } {
+        fail Error { message: "unexpected terminal exit" }
+    }
+    fn write(bytes: [u8]) {}
+    fn now() -> red.config.NotificationTime {
+        let tick = if interrupt { clock.fetch_add(REPLAY_BUDGET, .Relaxed) } else { 0 }
+        red.config.NotificationTime { monotonic: tick, wall: std.time.Timestamp { ns: 0 } }
+    }
+    fn read(timeout_ns: u64) -> Option<tty.Event> {
+        assert timeout_ns == 0
+        let reads = polls.fetch_add(1, .Relaxed)
+        if !interrupt || reads == 1 { return .None }
+        if reads == 2 { return .Some(input_key(.Char(std.text.Char('j')))) }
+        .Some(.Key(tty.KeyEvent.new(.Char(std.text.Char('c')), tty.KeyModifiers.CONTROL)))
+    }
+}
+
+test "counted_macro_playback_runs_the_register_repeatedly" {
+    provide { RecordingHost } {
+        check_macro_recording("editing", "counted_macro_playback_runs_the_register_repeatedly", 1)?
+    }
+}
+
+test "macro_records_and_replays_normal_insert_and_motion_events" {
+    provide { RecordingHost } {
+        check_macro_recording("editing", "macro_records_and_replays_normal_insert_and_motion_events", 1)?
+    }
+}
+
+test "macro_records_literal_q_input_before_the_normal_mode_stop" {
+    provide { RecordingHost } {
+        check_macro_recording("editing", "macro_records_literal_q_input_before_the_normal_mode_stop", 2)?
+    }
+}
+
+test "macro_register_notation_can_be_inspected_and_edited" {
+    provide { RecordingHost } {
+        check_macro_recording("editing", "macro_register_notation_can_be_inspected_and_edited", 1)?
+    }
+}
+
+test "recursive_macro_stops_at_the_deterministic_depth_limit" {
+    provide { RecordingHost } {
+        check_macro_recording("editing", "recursive_macro_stops_at_the_deterministic_depth_limit", 1)?
+    }
+}
+
+test "failed_replay_restores_publication_state" {
+    provide { RecordingHost } {
+        check_macro_recording("lib", "failed_replay_restores_publication_state", 1)?
+    }
+    // The recording checks the error and subsequent keys. The Rust test
+    // also checks internal state immediately after the failure.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "value\n")?
+        set_macro_register(mut editor, std.text.Char('a'), "ix<Esc>:q!<CR>", 0)
+        let result = try editor.execute(.Edits(.PlayMacro(std.text.Char('a'))), services)
+        assert result.is_err()
+        assert editor.input.macro_playback.is_none()
+        assert editor.changes.replay is .Idle
+        assert editor.changes.publication.changed.is_empty()
+    }
+}
+
+test "interruption_keeps_ordinary_input_and_commits_partial_insert" {
+    provide { InputTestHost, MacroTerminal(true) } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "value\n")?
+        let frame = Frame.new(services.now)
+        let painter = Painter.new(80, 24)
+        let trace = new_trace(move red.system.logger.Logger.disabled())
+        defer close_trace(move trace)
+        let pending = std.VecDeque.new<tty.Event>()
+        // Keep the partial insertion from the Rust test in a single paste.
+        editor.input.file_vim.session.registers_mut { bank =>
+            let keys: Vec<vimlet.Key> = [.Char(std.text.Char('i')), .Text("partial"), .Escape]
+            bank.set(std.text.Char('a'), vimlet.Register.from_keys(move keys))
+        }
+        type_macro_keys(mut editor, "@", services)?
+        let _ = dispatch_event(mut editor, input_key(.Char(std.text.Char('a'))),
+            services, mut trace, "CoalescedNavigation")?
+        replay_macro_turn(mut editor, mut pending, mut services, mut frame, mut painter, mut trace)?
+        assert editor.screen().is_some()
+        replay_macro_turn(mut editor, mut pending, mut services, mut frame, mut painter, mut trace)?
+        assert editor.input.macro_playback.is_none()
+        assert is_normal(editor.input.mode) && editor.changes.replay is .Idle
+        assert !is_waiting_for_key_sequence(editor.input, editor.marks)
+        assert !transaction_active(current_buffer(editor.documents))
+        assert pending.pop_front() == .Some(input_key(.Char(std.text.Char('j'))))
+        let _ = editor.process_editor_event(input_key(.Char(std.text.Char('u'))), services)?
+        assert current_buffer(editor.documents).contents() == "value\n"
+    }
+}
+
+// The Rust interruption test also stages an unfinished operator and a
+// count after inserting. Neither may consume the next physical key.
+test "interruption clears an unfinished change and count" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "value\n")?
+        editor.changes.replay = .Active(ReplaySlice { started: services.now.monotonic })
+        let _ = editor.execute(.App(.EnterMode(.Insert)), services)?
+        let _ = editor.execute(.Edits(.InsertString("partial")), services)?
+        start_file_operator(editor.documents, mut editor.input, .Change, 1, "c")
+        editor.input.repeater = .Some(12)
+        let assert .Active(slice) = editor.changes.replay
+        let pending = std.VecDeque.new<tty.Event>()
+        let cancel = tty.KeyEvent.new(.Char(std.text.Char('c')), tty.KeyModifiers.CONTROL)
+        assert retain_replay_input(mut slice, mut pending, .Key(cancel))
+        editor.changes.replay = .Active(slice)
+        assert macro_checkpoint(mut editor.changes, services.now.monotonic) is .Cancelled
+        let _ = finish_replay_scope(mut editor, .Idle, .Ok(false), services)?
+        assert is_normal(editor.input.mode) && editor.changes.replay is .Idle
+        assert !is_waiting_for_key_sequence(editor.input, editor.marks)
+        assert !transaction_active(current_buffer(editor.documents))
+        type_macro_keys(mut editor, "u", services)?
+        assert current_buffer(editor.documents).contents() == "value\n"
+    }
+}
+
+test "macro_replayed_counted_relative_line_motion_renders_only_the_final_frame" {
+    provide { InputTestHost, MacroTerminal(false) } {
+        let services = input_services()
+        let config = red.config.Config.default()
+        config.relative_line_numbers = .Some(true)
+        config.keys.normal.insert("j", .Single(.Motions(.MoveDown)))
+        let lines: Vec<str> = []
+        for i in 1..=30u64 { lines.push("line $i") }
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .None, std.text.join(lines, "\n"))
+        let editor = Editor.test_with_size(services, 40, 20, move config, red.theme.Theme.default(), [move buffer])?
+        editor.screen.output.terminal_output_enabled = true
+        let frame = Frame.new(services.now)
+        let painter = Painter.new(40, 20)
+        set_macro_register(mut editor, std.text.Char('a'), "10j", 0)
+        editor.prepare_frame(mut frame, services.now)
+        editor.paint(frame, mut painter)?
+        let generation = editor.screen.output.terminal_flush_generation
+        let _ = editor.execute(.Edits(.PlayMacro(std.text.Char('a'))), services)?
+        editor.prepare_frame(mut frame, services.now)
+        editor.paint(frame, mut painter)?
+        assert buffer_line(editor.screen) == 10
+        assert editor.screen.output.terminal_flush_generation == generation + 1
+    }
+}
+
+test "dot_macro_and_counted_delete_publish_once" {
+    provide { InputTestHost, MacroTerminal(false) } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "one\ntwo\nthree\n")?
+        editor.screen.output.terminal_output_enabled = true
+        let frame = Frame.new(services.now)
+        let painter = Painter.new(80, 24)
+        let text = "x".repeat(64)
+        type_macro_keys(mut editor, "i$text<Esc>j", services)?
+        editor.prepare_frame(mut frame, services.now)
+        editor.paint(frame, mut painter)?
+
+        let before = editor.screen.output.terminal_flush_generation
+        type_macro_keys(mut editor, ".", services)?
+        assert current_buffer(editor.documents).contents().lines()[1].contains(text)
+        check_macro_publication(mut editor, mut frame, mut painter, before, services)?
+
+        set_macro_register(mut editor, std.text.Char('a'), "i${"y".repeat(64)}<Esc>", 0)
+        let generation = editor.screen.output.terminal_flush_generation
+        let _ = editor.execute(.Edits(.PlayMacro(std.text.Char('a'))), services)?
+        check_macro_publication(mut editor, mut frame, mut painter, generation, services)?
+
+        type_macro_keys(mut editor, "64", services)?
+        let previous = editor.screen.output.terminal_flush_generation
+        type_macro_keys(mut editor, "x", services)?
+        check_macro_publication(mut editor, mut frame, mut painter, previous, services)?
+    }
+}
+
+test "counted_operator_survives_dot_and_macro_replay" {
+    provide { RecordingHost } {
+        check_macro_recording("editing", "counted_operator_survives_dot_and_macro_replay", 2)?
+    }
+}
+
+test "join_lines_survives_macro_replay_and_eof" {
+    provide { RecordingHost } {
+        check_macro_recording("editing", "join_lines_survives_macro_replay_and_eof", 1)?
+    }
+}
+
+// vimlet/tests/contracts.rs. Completing a register is different from
+// interrupting one. The next physical key can still belong to the insert.
+test "macro_ending_in_insert_keeps_subsequent_typing_in_its_undo_group" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "abc")?
+        set_macro_register(mut editor, std.text.Char('a'), "iY", 0)
+        type_macro_keys(mut editor, "@aZ<Esc>", services)?
+        assert current_buffer(editor.documents).contents() == "YZabc"
+        assert current_buffer(editor.documents).undo_history().node_count() == 1
+        type_macro_keys(mut editor, "u", services)?
+        assert current_buffer(editor.documents).contents() == "abc"
+    }
+}
+
+// tests/editing.rs, standard_buffer_navigation_aliases_switch_existing_buffers.
+// Deliver the same commands through macro input, including the key after enew.
+test "macro replay continues in the newly selected buffer" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "first\n")?
+        set_macro_register(mut editor, std.text.Char('a'), ":enew<CR>:bprevious<CR>", 0)
+        type_macro_keys(mut editor, "@a", services)?
+        assert active_index(editor.documents) == 0
+        set_macro_register(mut editor, std.text.Char('a'), ":bnext<CR>", 0)
+        type_macro_keys(mut editor, "@a", services)?
+        assert active_index(editor.documents) == 1
+    }
+}
+
+// Exercise the loop-owned stack against the same Rust cases as the
+// synchronous recording harness. The fixed clock keeps these short runs
+// within one slice.
+test "live counted macro and its history match tests/editing.rs" {
+    provide { InputTestHost, MacroTerminal(false) } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "abc\ndef\nghi")?
+        play_live_macro_keys(mut editor, "qaxjq2@a", mut services)?
+        assert current_buffer(editor.documents).contents() == "bc\nef\nhi"
+        // One step for the `x` while recording, one for both plays.
+        assert current_buffer(editor.documents).undo_history().node_count() == 2
+        type_macro_keys(mut editor, "u", services)?
+        assert current_buffer(editor.documents).contents() == "bc\ndef\nghi"
+        type_macro_keys(mut editor, "<C-r>", services)?
+        assert current_buffer(editor.documents).contents() == "bc\nef\nhi"
+    }
+}
+
+test "live failed replay restores publication state and accepts the next edit" {
+    provide { InputTestHost, MacroTerminal(false) } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "value\n")?
+        set_macro_register(mut editor, std.text.Char('a'), "ix<Esc>:q!<CR>", 0)
+        play_live_macro_keys(mut editor, "@a", mut services)?
+        assert editor.notifications.last_error == .Some("macro attempted to quit the editor")
+        assert editor.changes.replay is .Idle && editor.changes.publication.changed.is_empty()
+        type_macro_keys(mut editor, "iY<Esc>", services)?
+        assert current_buffer(editor.documents).contents().starts_with("Yx")
+    }
+}
+
+priv fn play_live_macro_keys(
+    mut editor: Editor,
+    notation: str,
+    mut services: Services
+) needs { ActionServices, InputSource, Terminal, std.r#test.Asserts } fails { Error } {
+    let trace = new_trace(move red.system.logger.Logger.disabled())
+    defer close_trace(move trace)
+    let events: Vec<tty.Event> = []
+    macro_events_from_notation(mut events, notation)?
+    for event in events {
+        let processed = dispatch_event(mut editor, event, services, mut trace, "CoalescedNavigation")?
+        assert !processed.quit
+    }
+    assert editor.input.macro_playback.is_some()
+    let frame = Frame.new(services.now)
+    let painter = Painter.new(80, 24)
+    let pending = std.VecDeque.new<tty.Event>()
+    let quit = replay_macro_turn(mut editor, mut pending, mut services, mut frame, mut painter, mut trace)?
+    assert !quit && editor.input.macro_playback.is_none()
+}
+
+priv fn check_macro_recording(
+    file: str,
+    name: str,
+    count: u64
+) needs { RecordingHost, std.r#test.Asserts } fails { Error } {
+    let report = play_recordings(RecordingFilter { file: .Some(file.clone()), name: name.clone(), all: true })?
+    for failure in report.failures { std.sys.Stdio.eprintln(failure) }
+    std.r#test.assert_msg(report.failures.is_empty(), report.summary())
+    assert report.played == count && report.completed_steps == report.steps
+}
+
+priv fn macro_test_editor(services: Services, text: str) -> Editor needs { ActionServices } fails { Error } {
+    let bundled = red.assets.Bundled.open() catch { error => fail Error { message: "$error" } }
+    let defaults = red.assets.default_config(mut bundled).to_owned()
+    let config = red.config.Config.from_toml_with_overrides(mut bundled, defaults, []) catch {
+        error => fail Error { message: "$error" }
+    }
+    config.lsp.enabled = false
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .Some("fixture.rs"), text.clone())
+    Editor.test_with_size(services, 80, 24, move config, red.theme.Theme.default(), [move buffer])?
+}
+
+priv fn type_macro_keys(mut editor: Editor, notation: str, services: Services) needs { ActionServices } fails { Error } {
+    let events: Vec<tty.Event> = []
+    macro_events_from_notation(mut events, notation)?
+    for event in events { let _ = editor.process_editor_event(event, services)? }
+}
+
+priv fn check_macro_publication(
+    mut editor: Editor,
+    mut frame: Frame,
+    mut painter: Painter,
+    before: u64,
+    services: Services
+) needs { ActionServices, InputSource, Terminal, std.r#test.Asserts } fails { Error } {
+    assert editor.changes.replay is .Idle && editor.changes.publication.changed.is_empty()
+    let buffer = current_buffer(editor.documents)
+    assert editor.changes.publication.notified.lookup(buffer.id()) == .Some(buffer.revision())
+    editor.prepare_frame(mut frame, services.now)
+    editor.paint(frame, mut painter)?
+    assert editor.screen.output.terminal_flush_generation == before + 1
+    let full = red.ui.RenderBuffer.new(80, 24, red.theme.Style.default())
+    let _ = editor.render(frame, mut full)
+    let assert .Some(partial) = editor.screen()
+    assert partial.cells == full.cells
+}
