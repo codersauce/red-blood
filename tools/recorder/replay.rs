@@ -20,7 +20,10 @@ const STACK: usize = 64 << 20;
 
 fn main() {
     let mut failed = false;
+    let started_in = std::env::current_dir().expect("a current folder");
     for path in std::env::args().skip(1) {
+        // The last recording may have moved to a folder that's gone now. Red can't draw without one.
+        std::env::set_current_dir(&started_in).expect("the folder this started in");
         let text = std::fs::read_to_string(&path).expect("a recording");
         // The recorder names its file after the thread.
         let name = std::path::Path::new(&path).file_stem().unwrap().to_string_lossy().into_owned();
