@@ -26,7 +26,8 @@ The grace ends with the leader. Then kill any survivors before reaping. A deadli
 requests Kill. A framing limit follows the stream's policy.
 Release discards events and stops a running job, even during launch.
 Quit stops all running jobs. Only a naturally ended, still-owned keep group
-is spared on quit. An earlier explicit stop wins. Redirect background output
+is spared on quit. A job that's released or quit while it starts is stopped
+with everything it started, even if it ended by itself in the meantime. An earlier explicit stop wins. Redirect background output
 if the job needs to write after red closes its pipes.
 Quit allows two seconds of grace and two for cleanup across all jobs.
 A stalled native spawn can delay the scope's join.
