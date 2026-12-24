@@ -1,0 +1,174 @@
+// Recipes, versions and hashes of language tools, as Rust red answers them.
+// From tools/recorder/red_lsp/language_tools.rs.
+namespace red.language
+
+test "language tools: recipes are read or refused, and the right release gets picked" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let host = red.syntax.highlighter.host_target()
+        for line in std.sys.Fs.read_text("red/language/fixtures/tool_recipes.jsonl")?.lines() {
+            let recorded = std.json.Value.parse(line.replace("HOST", host))?
+            std.sys.write_text(dir.join("red-tools.toml")?, padded(text_field(recorded, "text")))?
+            let expected = field(recorded, "answer")
+            let wrong = if expected.get_view("short") is .Some(.Str(message)) {
+                let refused = std.json.object()
+                refused.push("error", .Str(message.clone()))
+                first_difference("", refused.finish(), read_recipe(root))
+            } else { first_difference("", expected, read_recipe(root)) }
+            std.r#test.assert_msg(wrong.is_empty(), "$wrong\nin ${text_field(recorded, "text")}")
+        }
+    }
+}
+
+test "language tools: versions are compared by their scheme" {
+    provide { std.sys.Host } {
+        for line in std.sys.Fs.read_text("red/language/fixtures/tool_versions.jsonl")?.lines() {
+            let recorded = std.json.Value.parse(line)?
+            let recipe = Recipe {
+                method: "", version_scheme: text_field(recorded, "scheme"), instructions: .None, upstream: .None,
+                components: [], releases: [], recommended: Release { version: "", targets: std.BTreeMap.new(), package: "", integrity: "", plugins: [] }
+            }
+            let others = field(recorded, "than")
+            let row = ""
+            for i in 0..others.len() {
+                let .Some(.Str(other)) = others.at_view(i) else { continue }
+                row.push(match compare_versions(recipe, text_field(recorded, "a"), other) {
+                    .None => "?",
+                    .Some(.Less) => "<",
+                    .Some(.Equal) => "=",
+                    .Some(.Greater) => ">",
+                })
+            }
+            std.r#test.assert_msg(row == text_field(recorded, "answer"), "$line got $row")
+        }
+    }
+}
+
+test "language tools: saved choices and artifacts have the same hashes" {
+    provide { std.sys.Host } {
+        let host = red.syntax.highlighter.host_target()
+        let recorded = std.json.Value.parse(std.sys.Fs.read_text("red/language/fixtures/tool_hashes.json")?.replace("HOST", host))?
+        // The texts for the roles of a pack come before the pack itself.
+        let texts = field(recorded, "packages")
+        let first: u64 = 0
+        for i in 0..texts.len() {
+            let .Some(entry) = texts.at_view(i) else { continue }
+            if entry.get_view("manifest").is_none() { continue }
+            let package = red.plugin.ActivePackage {
+                root: std.path.OsPath.from_str("/packs/one"),
+                source: told_source(field(entry, "source"))?,
+                manifest: red.plugin.PluginPackageManifest.from_toml(text_field(entry, "manifest"))?
+            }
+            assert tool_origin(package) == text_field(entry, "origin")
+            for j in first..i {
+                let .Some(role) = texts.at_view(j) else { continue }
+                std.r#test.assert_msg(tool_key(package, text_field(role, "id"), text_field(role, "role")) == text_hash(role), role.encode())
+            }
+            first = i + 1
+        }
+
+        let .Table(meta) = toml.parse(text_field(recorded, "recipe"))? else { fail NotFound {} }
+        let recipe = parse_recipe(meta, "sample", "lsp")?.get()?
+        let artifacts = field(recorded, "artifacts")
+        assert artifacts.len() == 3
+        for i in 0..artifacts.len() {
+            let .Some(entry) = artifacts.at_view(i) else { continue }
+            let release: view Release = if i == 0 { recipe.recommended } else { recipe.releases[i - 1] }
+            let tool = bare_tool("server", std.json.decode<Vec<str>>(field(entry, "arguments").encode())?)
+            assert release.version == text_field(entry, "version")
+            assert artifact_key(tool, release) == text_hash(entry)
+        }
+    }
+}
+
+test "the embedded profiles and installer are red's own" {
+    provide { std.sys.Host } {
+        assert RUST == std.sys.Fs.read_text("red/language/language_tools/rust.toml")?
+        assert TOOL_INSTALLER == std.sys.Fs.read_text("red/language/language_tools/tool_installer.py")?
+    }
+}
+
+/// `PADDING(9)` at the end stands for nine letters.
+priv fn padded(text: str) -> str fails { std.Malformed, std.Overflow } {
+    let .Ok(at) = try std.text.find(text, "PADDING(") else { return text.clone() }
+    let count = std.num.parse_u64_radix(text[at + 8..text.len() - 1], 10)?
+    "${text[..at]}${std.text.repeat("x", count)}"
+}
+
+priv fn read_recipe(root: std.path.OsPath) -> std.json.Value needs { std.sys.Fs } {
+    let found = try read_recipe_in(root)
+    match move found {
+        .Ok(recipe) => {
+            let answer = std.json.object()
+            answer.push("recipe", if recipe is .Some(known) { told_recipe(known) } else { std.json.Value.Null })
+            if recipe is .Some(known) {
+                answer.push("recommended", told_release(select_release(known, false)))
+                answer.push("latest", told_release(select_release(known, true)))
+            }
+            answer.finish()
+        },
+        .Err(error) => refusal(error.message),
+    }
+}
+
+priv fn read_recipe_in(root: std.path.OsPath) -> Option<Recipe> needs { std.sys.Fs } fails { ToolError } {
+    let .Some(meta) = metadata(root)? else { return .None }
+    parse_recipe(meta, "sample", "lsp")?
+}
+
+priv fn told_recipe(recipe: Recipe) -> std.json.Value {
+    let told = std.json.object()
+    told.push("method", .Str(recipe.method.clone()))
+    told.push("version_scheme", .Str(recipe.version_scheme.clone()))
+    told.push("instructions", optional_text(recipe.instructions))
+    if recipe.upstream is .Some(upstream) {
+        let github = std.json.object()
+        github.push("github", .Str(upstream.github.clone()))
+        told.push("upstream", github.finish())
+    } else { told.push("upstream", .Null) }
+    told.push("components", texts(recipe.components))
+    let versions = std.buf.new<std.json.Value>()
+    visit_versions(recipe) { release => versions.push(release_value(release)) }
+    told.push("versions", .List(move versions))
+    told.finish()
+}
+
+priv fn told_release(release: Option<view Release>) -> std.json.Value {
+    if release is .Some(known) { return release_value(known) }
+    .Null
+}
+
+priv fn told_source(told: std.json.Value) -> red.plugin.PluginInstallSource fails { NotFound, red.assets.Error, semver.Error } {
+    match text_field(told, "kind") {
+        "path" => .Path { path: std.path.OsPath.from_str(text_field(told, "path")) },
+        "git_hub" => .GitHub { repository: text_field(told, "repository"), requested_version: field(told, "requested_version").as_str() },
+        "catalog" => .Catalog {
+            catalog_url: text_field(told, "catalog_url"),
+            package: red.assets.plugin_contract.PluginId.parse(text_field(told, "package"))?,
+            version: semver.Version.parse(text_field(told, "version"))?,
+            resolved_commit: text_field(told, "resolved_commit"),
+            artifact_url: text_field(told, "artifact_url"),
+            artifact_sha256: text_field(told, "artifact_sha256"),
+        },
+        _ => fail NotFound {},
+    }
+}
+
+priv fn text_hash(entry: std.json.Value) -> str {
+    red.system.publication.hex_digest(std.bytes.of_str(text_field(entry, "text")))
+}
+
+/// A tool for its hash, which only depends on the command, the role and the arguments.
+priv fn bare_tool(command: str, move args: Vec<str>) -> Tool {
+    Tool {
+        package: "", active_profile: .None, profiles: [], language: "", role: "lsp", command: command.clone(), status: "", source: "",
+        origin: "", project: .None, path: .None, installed: .None, recommended: .None, compatible: .None, latest: .None,
+        upstream_checked_at: .None, instructions: .None, candidates: [], has_upstream: false, warnings: false,
+        can_locate: false, can_forget: false, can_rollback: false,
+        context: Box.new(Context {
+            dir: std.path.OsPath.from_str(""), key: "", snapshot: "", args: move args, choice: .None, recipe: .None, builtin: false, group: .None
+        })
+    }
+}

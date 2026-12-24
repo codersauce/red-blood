@@ -2,20 +2,22 @@
 
 On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-24, morning.
 
-**Ready to merge:** the last commit of branch `phase-6-servers`: language servers and Copilot, without the installer. The Blood code is all new files below `red/lsp` and `red/system/json_rpc`, and nothing calls them yet. It also brings `tools/real-servers`, recorder parts, task files and notes.
+**Ready to merge: 9b3c3d1** (branch `phase-6`, on top of `main` at d8a9b8f): the part that installs language servers.
 
-- **Checked:** all 2,009 tests on macOS and everything `tools/check-linux` runs. `tools/play-recordings` has 283 passed and 0 failed. `tools/real-servers` works with rust-analyzer and with the TypeScript server.
-- **Timeouts:** `rust indents after edits` on both systems and `lua indents after edits` on Linux hit the 30 seconds in the full runs, and passed alone.
-- **Current `main`:** `dd613d7` is merged in, and `BUGS.md` was the only conflict.
+- **Checked:** `blood check`, lint, all 2,057 tests on macOS, all packages on Linux, `tools/play-recordings` with 283 of 283. Two tests of indentation reached the 30 seconds while the Mac was busy. They're split now, and the longest part takes 15 s at a load of 14. The installer's tests failed on Linux at first, because one recorded name depends on the kind of computer. After the fix, `red/language` passes there with 45 of 45. The merge with `main` was checked with check, lint and the tests of `red/language`, `red/system` and `red/syntax`.
+- **The slow test "edits of several files agree with recordings":** two thirds of its time were its own setup, which synced every small file to disk. Without that and in twelve parts instead of six, each part takes 3 to 4 s. The port's share was about 20 ms for each recording, mostly because it syncs every file it saves, like Rust red. All 659 recordings are still played, with the same limit.
+- **No difference from Rust red** except the ones under "Decided overnight".
 
-Merged into `main` already: the program service with the JSON-RPC connection (a215104), and downloads (1d0350a).
+**Next:** the colors in the window and indentation by syntax, on the branch `phase-5-colors`. All 42 recorded color runs pass, and 11 of the 24 open recordings of 3c.
+
+Merged into `main` already: language servers and Copilot (849051f), the program service with the JSON-RPC connection (a215104), and downloads (1d0350a).
 
 ## Files I'm changing
 
 Before each area I read the same list at the top of the first session's `STATUS.md`.
 
-- `red/lsp/`, `red/language/`, `tools/recorder/red_lsp/`, `tools/real-servers`
-- Nothing in `red/editor` yet
+- `red/lsp/`, `red/language/`, `red/syntax/`, `red/system/children/`, `tools/recorder/red_lsp/`, `tools/real-servers`
+- For the colors in the window: `red/editor/rendering/frame.blood` and `content.blood`, a new `red/editor/rendering/colors.blood`, `red/editor/state/services.blood`, `themes.blood`, `languages/`, `edit/indent.blood`, the `.Syntax` command in `prompt/ex_commands.blood`, one arm in `actions/dispatch.blood`, `recordings/play.blood` and `suite.blood`, `red/config/later.blood`, `red/program.blood` and `red/startup.blood`. Tests in `red/editor` get one more service.
 
 ## Decided overnight
 
@@ -23,11 +25,14 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - **A test expects another answer on Linux than on macOS.** Renaming `a` to `A` was recorded on a Mac, where Rust red refuses it because the name is taken. On Linux that name is free, so the test expects Rust's recorded answer for any other free name there. The recording is unchanged. Commit e719d84.
 
+- **A new choice of language tool counts once it's visible.** If the folder can't be synced afterwards, the port still reports success, as Rust red does, which never tries to sync it. The first version reported an error and deleted the files that the new choice names. Commit a8f21ff.
+- **The lock of a failed install may have any hash on Linux.** The hash covers the kind of computer, and the recording comes from a Mac. On a Mac the test still compares it exactly. The recording is unchanged. Commit d844057.
+- **K1 versions:** Rust red looks at the first 64 entries of a K1 folder in whatever order the disk lists them. The port takes the first 64 by name. That only differs with more than 64 versions installed.
+- **A language tool with a path that isn't UTF-8** isn't offered. Rust red offers it and then fails to save the choice. Commit a8f21ff.
+
 ## The order from here
 
-1. Hand over the language servers and Copilot (`phase-6-servers`).
-2. Finish the installer of language servers and hand it over.
-3. In `red/editor`, one area at a time and on top of the current `main`, once the first session's last commits of 3d are in it: the colors in the window, syntax motions and text objects, indentation, diagnostics, completion, hover, and the rest of phases 5 and 6.
+1. In `red/editor`, one area at a time and on top of the current `main`, once the first session's last commits of 3d are in it: the colors in the window, syntax motions and text objects, indentation, diagnostics, completion, hover, and the rest of phases 5 and 6.
 
 # Phase 6, "Language servers", and the program service
 
@@ -62,7 +67,7 @@ All five steps are done.
 
 E is in `red/lsp/`, not in `red/editor/lsp/`, because it needs nothing from the editor, and the caller says what a request is for with a type of its own.
 
-**Where they stand:** A to F and H are done, and so is step 5 below. G is in work: its recordings and tests are there, two Codex jobs write the code.
+**Where they stand:** A to F and H are done, and so is step 5 below. G is done too.
 
 ### Recordings
 

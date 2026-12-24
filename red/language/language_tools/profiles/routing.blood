@@ -1,0 +1,172 @@
+// Apply reviewed profile bindings to the effective configuration. From src/language_tools/profiles/routing.rs.
+namespace red.language
+
+priv fn apply_profiles(
+    mut config: red.config.Config,
+    packages: [red.plugin.ActivePackage],
+    store: Store
+) needs { std.sys.Fs, std.sys.Env } {
+    if store.groups.is_empty() { return }
+    let seen = Set.new<str>()
+    for package in packages {
+        let .Ok(.Some(meta)) = try metadata(package.root) else { continue }
+        if !(member(meta, "schema_version") is .Some(.Int(2))) { continue }
+        package.manifest.languages.for_each { id, language =>
+            if !config.package_language_ids.contains(id) || !config.languages.contains(id)
+                || !seen.insert(id.clone()) { return }
+            let .Some(lsp) = language.lsp else { return }
+            let .Ok(catalog) = try load_catalog(meta, id, .Some(lsp)) else { return }
+            route(mut config, id, lsp.server ?? id.clone(), tool_key(package, id, "lsp"), catalog, store)
+        }
+    }
+    if config.languages.get_view("rust") is .Some(language) && language.lsp.is_some() { return }
+    let meta = rust_metadata()
+    let .Ok(catalog) = try load_catalog(meta, "rust", .None) else {
+        assert false
+        return
+    }
+    route(mut config, "rust", "rust", BUILTIN, catalog, store)
+}
+
+priv fn rust_metadata() -> Vec<toml.Entry> {
+    let .Ok(.Table(meta)) = try toml.parse(RUST) else {
+        assert false
+        return []
+    }
+    move meta
+}
+
+priv fn route(
+    mut config: red.config.Config,
+    id: str,
+    name: str,
+    base: str,
+    catalog: Catalog,
+    store: Store
+) needs { std.sys.Fs, std.sys.Env } {
+    if config.package_tools.explicit.contains(name) { return }
+    let .Some(template) = config.lsp.servers.get_cloned(name) else { return }
+    for key in matching_keys(store.groups, base) {
+        let .Some(saved) = store.groups.get_view(key) else { continue }
+        let root = scope_path(key)
+        let project: Option<view std.path.OsPath> = if key.contains(":") { .Some(root) } else { .None }
+        let route_key = scoped(name, project)
+        let group: view Group = saved.active
+        let .Some(spec) = catalog.definition.profiles.get_view(group.name) else {
+            config.lsp.profile_servers.insert(move route_key, [])
+            continue
+        }
+        let damaged = Set.new<str>()
+        group.files.for_each { tool, file =>
+            if !valid_installation(file) { let _added = damaged.insert(tool.clone()) }
+        }
+        if group.binding != binding(catalog, spec) || spec.primary.is_empty() {
+            config.lsp.profile_servers.insert(move route_key, [])
+            continue
+        }
+        let servers = profile_servers(mut config, id, name, project, template, catalog, group, spec, damaged)
+        config.lsp.profile_servers.insert(move route_key, move servers)
+        if spec.formatter is .Some(formatter) && !damaged.contains(formatter)
+            && catalog.launches.get_view(formatter) is .Some(launch) {
+            profile_formatter(mut config, id, root, template, formatter, launch, group)
+        }
+    }
+}
+
+priv fn profile_servers(
+    mut config: red.config.Config,
+    id: str,
+    name: str,
+    project: Option<view std.path.OsPath>,
+    template: red.config.LanguageServerConfig,
+    catalog: Catalog,
+    group: Group,
+    spec: Spec,
+    damaged: Set<str>
+) -> Vec<str> needs { std.sys.Env } {
+    let servers: Vec<str> = []
+    let selected: Vec<str> = [spec.primary.clone()]
+    for companion in spec.companions {
+        if group.optional.contains(companion) { selected.push(companion.clone()) }
+    }
+    for server in selected {
+        let .Some(launch) = catalog.launches.get_view(server) else { continue }
+        let deps: Vec<str> = []
+        let visiting = Set.new<str>()
+        let extras: Option<[str]> = .Some(group.optional.view_of())
+        if (try visit_requirement(catalog, server, extras, mut visiting, mut deps)).is_err() { continue }
+        if deps.any({ dep => damaged.contains(dep) }) {
+            if server == spec.primary { break }
+            continue
+        }
+        let paths: Vec<std.path.OsPath> = []
+        for dep in deps {
+            if dep != server && group.files.get_view(dep) is .Some(file)
+                && parent_path(std.path.OsPath.from_str(file.path)) is .Some(path) {
+                paths.push(move path)
+            }
+        }
+        let definition = template.clone()
+        launch_command(mut definition, launch, group.files.get_view(server), paths)
+        let server_name = if server == spec.primary { name.clone() } else {
+            definition.file_extensions.clear()
+            definition.filenames.clear()
+            definition.documents.clear()
+            "profile/$id/$server"
+        }
+        if project is .Some(root) {
+            config.lsp.project_servers.insert(red.lsp.workspace_key(server_name, root), move definition)
+        } else {
+            config.lsp.servers.insert(server_name.clone(), move definition)
+        }
+        servers.push(move server_name)
+    }
+    move servers
+}
+
+priv fn profile_formatter(
+    mut config: red.config.Config,
+    id: str,
+    root: std.path.OsPath,
+    template: red.config.LanguageServerConfig,
+    name: str,
+    launch: Launch,
+    group: Group
+) {
+    let .Some(lang) = config.languages.get_view(id) else { return }
+    let format = lang.formatter.clone() ?? red.config.LanguageFormatterConfig {
+        name: "", command: "", root_markers: template.root_markers.clone()
+    }
+    format.command = launch.command.clone()
+    format.args = launch.args.clone()
+    format.name = name.clone()
+    if group.files.get_view(name) is .Some(selected) { format = installed_formatter(selected, format) }
+    put_formatter(mut config, id, root, move format, false)
+}
+
+priv fn launch_command(
+    mut config: red.config.LanguageServerConfig,
+    item: Launch,
+    file: Option<view Installation>,
+    deps: [std.path.OsPath]
+) needs { std.sys.Env } {
+    if config.command != item.command || config.args != item.args {
+        // Options for the default server (e.g. rust-analyzer) are not portable.
+        config.initialization_options = .None
+        config.settings = .None
+    }
+    config.command = item.command.clone()
+    config.args = item.args.clone()
+    if file is .Some(selected) { use_installation(mut config, selected) }
+    if deps.is_empty() { return }
+    let path = config.env.get_cloned("PATH") ?? std.sys.Env.var("PATH") ?? ""
+    let combined = ""
+    for dep in deps {
+        let directory = dep.to_str_lossy()
+        // join_paths refuses a path containing the platform separator.
+        if directory.contains(":") { return }
+        combined.push("$directory:")
+    }
+    combined.push(path)
+    config.env.insert("PATH", move combined)
+}

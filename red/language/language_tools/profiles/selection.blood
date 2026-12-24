@@ -1,0 +1,190 @@
+// Review and publication of a complete dependency group. From src/language_tools/profiles/selection.rs.
+namespace red.language
+
+/// Requirement indices in the plan identify borrowed paths and components.
+priv enum Step {
+    Keep
+    Locate(std.path.OsPath)
+    Component
+    Download { tool: Box<Tool>, latest: bool }
+    Skip(str)
+}
+
+/// Required edges come first, in stable dependency order.
+priv struct Plan {
+    priv profile: u64
+    priv steps: Vec<(u64, Step)>
+}
+
+/// Local plan only. An enable prompt authorizes an existing executable.
+/// A profile needing downloads requires full group review.
+pub fn Tool.can_enable_directly(
+    tool: Tool,
+    path: std.path.OsPath
+) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if tool.profiles.is_empty() { return true }
+    let .Ok(plan) = try profile_plan(tool, .Locate(path.clone())) else { return false }
+    plan.steps.all { step => step.1 is .Locate(_) | .Keep }
+}
+
+/// Describe the local plan without running components or installers.
+pub fn Tool.profile_review(
+    tool: Tool,
+    action: Change
+) -> str needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let language = clean(tool.language)
+    let scope_name = tool_scope(tool)
+    if action is .Forget && tool.can_forget {
+        return "Forget the $language profile selection for $scope_name"
+    }
+    if action is .Rollback && tool.can_rollback {
+        if tool.context.view().group is .Some(saved) && saved.previous is .Some(previous) {
+            return "Restore ${clean(previous.name)} for $language ($scope_name)"
+        }
+        fail problem("No previous profile")
+    }
+
+    let plan = profile_plan(tool, action)?
+    let profile: view Profile = tool.profiles[plan.profile]
+    let lines: Vec<str> = ["Use ${profile.name} for $language (${clean(tool.origin)}, $scope_name)"]
+    for step in plan.steps {
+        let item: view Requirement = profile.requirements[step.0]
+        let detail = step_detail(item, step.1)?
+        lines.push("${item.id} · $detail")
+        if !item.launch.args.is_empty() {
+            let args = [red.text.debug_string(arg) for arg in item.launch.args]
+            lines.push(clean("Arguments: [${std.text.join(args, ", ")}]"))
+        }
+    }
+    if tool.source == "user" { lines.push("Your explicit launch and settings stay unchanged.") }
+    std.text.join(lines, "\n")
+}
+
+priv fn requirement_tool(item: Requirement, parent: Tool) -> Tool {
+    let context = Context {
+        dir: parent.context.view().dir.clone(), recipe: item.recipe.clone(), args: item.launch.args.clone(),
+        ..Context.default()
+    }
+    Tool {
+        command: item.launch.command.clone(), role: item.role.clone(),
+        installed: item.version.clone(), status: item.status.clone(),
+        package: parent.package.clone(), project: parent.project.clone(),
+        origin: parent.origin.clone(), language: parent.language.clone(),
+        can_locate: true, context: Box.new(move context), ..Tool.default()
+    }
+}
+
+priv fn profile_plan(
+    tool: Tool,
+    action: Change
+) -> Plan needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let (name, update, latest) = match action {
+        .Profile { name, update, latest, .. } => (name.clone(), update, latest)
+        .Locate(_) => {
+            let .Some(active) = tool.active_profile else { fail problem("No active profile") }
+            (active.clone(), false, false)
+        }
+        _ => fail problem("Choose a profile")
+    }
+    let .Some(index) = tool.profiles.find_index({ p => p.name == name }) else { fail problem("Unknown profile") }
+    let profile: view Profile = tool.profiles[index]
+    let extras = if action is .Profile { optional, .. } { optional.clone() } else { profile.enabled.clone() }
+    if tool.source == "user" && !extras.is_empty() {
+        fail problem("Optional tools cannot extend an explicitly configured language server")
+    }
+    let selected = selected_requirements(profile, extras)?
+    let unavailable = Set.new<str>()
+    let plan = Plan { profile: index, steps: [] }
+    // Required edges are transitive. Preserve dependency order within each pass.
+    for required in [true, false] {
+        for i in selected {
+            let item: view Requirement = profile.requirements[i]
+            if item.required != required { continue }
+            let step = planned_step(tool, item, profile, action, update, latest, unavailable) catch {
+                error => {
+                    if required { fail error }
+                    unavailable.insert(item.id.clone())
+                    Step.Skip(clean(error.message))
+                }
+            }
+            plan.steps.push((i, move step))
+        }
+    }
+    if !unavailable.is_empty() {
+        // Omit prerequisites reachable only through a skipped extra.
+        let enabled = [id.clone() for id in extras if !unavailable.contains(id)]
+        let needed = selected_requirements(profile, enabled)?
+        plan.steps.retain { step => needed.contains(step.0) || step.1 is .Skip(_) }
+    }
+    move plan
+}
+
+priv fn planned_step(
+    tool: Tool,
+    item: Requirement,
+    profile: Profile,
+    action: Change,
+    update: bool,
+    latest: bool,
+    unavailable: Set<str>
+) -> Step needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
+    for dep in item.launch.r#requires {
+        if unavailable.contains(dep) { fail problem("Missing dependency $dep") }
+    }
+    profile_step(tool, item, profile, action, update, latest)?
+}
+
+priv fn profile_step(
+    tool: Tool,
+    item: Requirement,
+    profile: Profile,
+    action: Change,
+    update: bool,
+    latest: bool
+) -> Step needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
+    let protected = item.id == profile.primary && tool.source == "user"
+    if action is .Locate(path) && item.id == profile.primary {
+        if !tool.can_locate { fail problem("Explicit server takes precedence") }
+        return .Locate(absolute_path(path)?)
+    }
+    if protected && item.path.is_none() && item.component.is_none() {
+        fail problem("Explicit command ${tool.command} is missing. Correct it in your configuration.")
+    }
+    if item.path.is_none() && item.component.is_some() {
+        let _review = component_review(item)?
+        return .Component
+    }
+    if !protected && (item.path.is_none() || item.status == "altered" || update) {
+        let dependency = requirement_tool(item, tool)
+        if dependency.offer(latest).is_some() { return .Download { tool: Box.new(move dependency), latest } }
+    }
+    if item.status == "altered" { fail problem("${item.id} has changed; review its executable again") }
+    if item.path.is_none() {
+        let reason = if item.recipe is .Some(recipe) && recipe.instructions is .Some(text) {
+            text.clone()
+        } else { "Install it or locate its toolchain first." }
+        fail problem(clean("Missing ${item.id}. $reason"))
+    }
+    .Keep
+}
+
+priv fn component_review(item: Requirement) -> str fails { ToolError } {
+    let .Some(component) = item.component else { fail problem("Unavailable") }
+    component.review() catch { error => fail problem(move error.message) }
+}
+
+priv fn step_detail(item: Requirement, step: Step) -> str needs { std.sys.Env } fails { ToolError } {
+    match step {
+        .Keep => {
+            let .Some(path) = item.path else { fail problem("Unavailable") }
+            "Keep ${clean(path.to_str_lossy())}"
+        }
+        .Locate(path) => "Use ${clean(path.to_str_lossy())}"
+        .Component => clean(component_review(item)?)
+        .Download { tool, latest } => {
+            let .Some(offer) = tool.view().offer(latest) else { fail problem("Unavailable") }
+            move offer
+        }
+        .Skip(reason) => "Skip optional tool. $reason"
+    }
+}

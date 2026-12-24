@@ -1,0 +1,239 @@
+// Optional pack tools. Reviewed offers bind changes to a package snapshot. From src/language_tools/mod.rs.
+namespace red.language
+
+/// Preserve the full diagnostic from review, staging or publication.
+pub struct ToolError {
+    pub message: str
+}
+
+/// A single reviewed change. Optional components require explicit selection.
+@derive(Eq)
+pub enum Change {
+    Install(bool)
+    Profile { name: str, optional: Vec<str>, update: bool, latest: bool }
+    Locate(std.path.OsPath)
+    Forget
+    Rollback
+}
+
+/// Private evidence used to revalidate an offer before publication.
+@derive(Default)
+priv struct Context {
+    priv dir: std.path.OsPath
+    priv key: str
+    priv snapshot: str
+    priv args: Vec<str>
+    priv choice: Option<Choice>
+    priv recipe: Option<Recipe>
+    priv builtin: bool
+    priv group: Option<Saved>
+}
+
+/// Offline diagnosis for one pack, language, role and scope.
+@derive(Default)
+pub struct Tool {
+    pub package: str
+    pub active_profile: Option<str>
+    pub profiles: Vec<Profile>
+    pub language: str
+    pub role: str
+    pub command: str
+    pub status: str
+    pub source: str
+    pub origin: str
+    pub project: Option<std.path.OsPath>
+    pub path: Option<std.path.OsPath>
+    pub installed: Option<str>
+    pub recommended: Option<str>
+    pub compatible: Option<str>
+    pub latest: Option<str>
+    pub upstream_checked_at: Option<u64>
+    pub instructions: Option<str>
+    pub candidates: Vec<std.path.OsPath>
+    pub has_upstream: bool
+    pub warnings: bool
+    pub can_locate: bool
+    pub can_forget: bool
+    pub can_rollback: bool
+    priv context: Box<Context> = empty_context()
+}
+
+/// Format the saved report only.
+pub fn Tool.summary(tool: Tool) -> str {
+    let text = "${tool.language} ${tool.role} · ${tool.command} · ${tool.status.replace("_", " ")} (${tool.source})"
+    if tool.path is .Some(path) { text.push(" · ${path.to_str_lossy()}") }
+    if tool.installed is .Some(version) { text.push(" · installed $version") }
+    if tool.recommended is .Some(version) { text.push(" · pack $version") }
+    if tool.compatible is .Some(version) && tool.compatible != tool.recommended {
+        text.push(" · latest compatible $version")
+    }
+    if tool.latest is .Some(latest) && tool.context.view().recipe is .Some(recipe) {
+        text.push(" · upstream $latest")
+        let known = false
+        visit_versions(recipe) { release =>
+            if compare_versions(recipe, release.version, latest) is .Some(.Equal) { known = true }
+        }
+        if !known { text.push(" (not in pack)") }
+        if tool.upstream_checked_at is .Some(seconds) && checked_time(seconds.to_i64()) is .Some(date) {
+            text.push(" · checked $date UTC")
+        }
+    }
+    if tool.active_profile is .Some(profile) { text.push(" · profile $profile") }
+    if tool.project.is_some() { text.push(" · ${tool_scope(tool)}") }
+    clean(text)
+}
+
+/// Describe a compatible release without downloading or executing anything.
+pub fn Tool.offer(tool: Tool, latest: bool) -> Option<str> needs { std.sys.Env } {
+    if !tool.profiles.is_empty() || !tool.can_locate { return .None }
+    let .Some(recipe) = borrowed(tool.context.view().recipe) else { return .None }
+    let .Some(release) = select_release(recipe, latest) else { return .None }
+    let order = if tool.installed is .Some(v) { compare_versions(recipe, v, release.version) }
+        else { Option<Ordering>.None }
+    let operation = if tool.status is "altered" | "component_missing" { "Repair" }
+        else { match order {
+            .Some(.Equal) => return .None
+            .Some(.Less) => "Upgrade"
+            .Some(.Greater) => "Switch to older version"
+            .None => "Install"
+        } }
+    let source = offer_source(recipe, release)?
+    let installed = if tool.installed is .Some(v) { clean(v) } else { "unknown" }
+    let text = "$operation ${clean(tool.command)} $installed → ${clean(release.version)} for ${clean(tool.package)}"
+    text.push(" (${clean(tool.origin)}, ${tool_scope(tool)})\n${clean(source)}")
+    text.push("\nDestination: ${clean(tool_directory(tool).to_str_lossy())}")
+    text.push("\nRed will run the tool to test it. External installations stay unchanged.")
+    .Some(move text)
+}
+
+/// Review only local choices and paths. Installation is separate.
+pub fn Tool.change_summary(
+    tool: Tool,
+    action: Change
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !tool.profiles.is_empty() { return (try tool.profile_review(action)).ok() }
+    let description = match action {
+        .Install(latest) => return tool.offer(latest)
+        .Forget if tool.can_forget => "Forget the saved tool selection"
+        .Rollback if tool.can_rollback => {
+            let .Some(choice) = borrowed(tool.context.view().choice) else { return .None }
+            let .Some(previous) = borrowed(choice.previous) else { return .None }
+            "Use previous installation ${previous.version ?? ""} at ${previous.path}"
+        }
+        .Locate(path) if tool.can_locate => "Use ${(try absolute_path(path)).ok()?.to_str_lossy()}"
+        _ => return .None
+    }
+    .Some(clean("$description for ${tool.language} ${tool.role} (${tool.origin}, ${tool_scope(tool)})"))
+}
+
+/// Build the upstream request in memory. No network access.
+pub fn Tool.check_source(tool: Tool) -> Option<std.json.Value> {
+    let .Some(recipe) = borrowed(tool.context.view().recipe) else { return .None }
+    let result = std.json.object()
+    if recipe.upstream is .Some(remote) {
+        result.push("github", .Str(remote.github.clone()))
+    } else if recipe.method == "npm" {
+        result.push("package", .Str(recipe.recommended.package.clone()))
+    } else { return .None }
+    .Some(result.finish())
+}
+
+/// Produce the CLI report locally. Omit private context and skipped fields.
+pub fn Tool.report(tool: Tool) -> std.json.Value {
+    let result = std.json.object()
+    result.push("package", .Str(tool.package.clone()))
+    if tool.active_profile.is_some() { result.push("active_profile", json_text(tool.active_profile)) }
+    if !tool.profiles.is_empty() {
+        result.push("profiles", json_list([profile_value(profile) for profile in tool.profiles]))
+    }
+    result.push("language", .Str(tool.language.clone()))
+    result.push("role", .Str(tool.role.clone()))
+    result.push("command", .Str(tool.command.clone()))
+    result.push("status", .Str(tool.status.clone()))
+    result.push("source", .Str(tool.source.clone()))
+    result.push("origin", .Str(tool.origin.clone()))
+    result.push("project", json_path(tool.project))
+    result.push("path", json_path(tool.path))
+    result.push("installed", json_text(tool.installed))
+    result.push("recommended", json_text(tool.recommended))
+    result.push("compatible", json_text(tool.compatible))
+    result.push("latest", json_text(tool.latest))
+    if tool.upstream_checked_at is .Some(seconds) {
+        result.push("upstream_checked_at", std.json.Value.from_u64(seconds))
+    } else { result.push("upstream_checked_at", .Null) }
+    result.push("instructions", json_text(tool.instructions))
+    let paths = [path.to_str_lossy() for path in tool.candidates]
+    result.push("candidates", json_strings(paths))
+    result.push("has_upstream", .Bool(tool.has_upstream))
+    result.push("can_locate", .Bool(tool.can_locate))
+    result.push("can_forget", .Bool(tool.can_forget))
+    result.push("can_rollback", .Bool(tool.can_rollback))
+    result.finish()
+}
+
+priv fn profile_value(profile: Profile) -> std.json.Value {
+    let result = std.json.object()
+    result.push("name", .Str(profile.name.clone()))
+    result.push("primary", .Str(profile.primary.clone()))
+    result.push("optional", json_strings(profile.optional))
+    result.push("enabled", json_strings(profile.enabled))
+    result.push("selectable", .Bool(profile.selectable))
+    let requirements = std.buf.new<std.json.Value>()
+    for item in profile.requirements {
+        let entry = std.json.object()
+        entry.push("id", .Str(item.id.clone()))
+        entry.push("status", .Str(item.status.clone()))
+        entry.push("path", json_path(item.path))
+        entry.push("version", json_text(item.version))
+        entry.push("recommended", json_text(item.recommended))
+        entry.push("role", .Str(item.role.clone()))
+        entry.push("required", .Bool(item.required))
+        entry.push("toolchain", json_text(item.toolchain))
+        requirements.push(entry.finish())
+    }
+    result.push("requirements", .List(move requirements))
+    result.finish()
+}
+
+priv fn empty_context() -> Box<Context> { Box.new(Context.default()) }
+
+priv fn json_path(path: Option<std.path.OsPath>) -> std.json.Value {
+    if path is .Some(value) { return .Str(value.to_str_lossy()) }
+    .Null
+}
+
+priv fn clean(text: str) -> str { red.system.utils.clean(text) }
+
+priv fn tool_scope(tool: Tool) -> str {
+    if tool.project is .Some(project) { return "project ${clean(project.to_str_lossy())}" }
+    "this profile"
+}
+
+priv fn offer_source(recipe: Recipe, release: Release) -> Option<str> needs { std.sys.Env } {
+    if recipe.method == "archive" {
+        let .Some(target) = release_target(release) else { return .None }
+        return .Some("${target.url} · SHA-256 ${target.sha256} · ${target.executable}")
+    }
+    let packages: Vec<str> = ["${release.package}@${release.version}"]
+    for plugin in release.plugins { packages.push("${plugin.package}@${plugin.version}") }
+    let registry = if std.sys.Env.var_bytes("RED_NPM_REGISTRY").is_some() {
+        "npm mirror (RED_NPM_REGISTRY)"
+    } else { "registry.npmjs.org" }
+    .Some("$registry · ${std.text.join(packages, ", ")} · lifecycle scripts disabled")
+}
+
+// chrono accepts a wider range than nanosecond timestamps. Split at midnight first.
+priv fn checked_time(seconds: i64) -> Option<str> {
+    let days = seconds / 86400
+    let rest = seconds % 86400
+    if rest < 0 {
+        days -= 1
+        rest += 86400
+    }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { return .None }
+    let date = std.time.civil_from_days(days)
+    if date.year < -262143 || date.year > 262142 { return .None }
+    let time = std.time.utc(std.time.Timestamp { ns: rest * 1_000_000_000 }).time
+    let sign = if date.year > 9999 { "+" } else { "" }
+    .Some("$sign${std.time.format_civil(std.time.DateTime { date, time }, "%Y-%m-%d %H:%M")}")
+}
