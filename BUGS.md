@@ -326,7 +326,7 @@ None of them loses work, and the port does the same unless noted.
 
 - **Where:** `src/event/source/unix/mio.rs`. It then reads from `/dev/tty`, which macOS's kqueue refuses.
 - **What happens:** the first read ends with "Failed to initialize input reader". So something like `git diff | red` can't work on a Mac.
-- **Status:** confirmed with crossterm alone. Not tried in red.
+- **Status:** confirmed with crossterm alone, and with red 0.17.0: started with stdin from `/dev/null`, it ends with that message.
 - **The port** reads the keys, because it waits with `poll` and not with kqueue. Checked on this Mac with stdin from `/dev/null`: raw mode, letters and arrow keys work.
 
 ### trash 5.2.6: moving to a trash on another file system can lose changes

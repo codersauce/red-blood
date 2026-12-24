@@ -40,7 +40,7 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 - **What that shows:** 200 runs with 24 at once, including the same three seeds, passed. In 53 of them, 1,578 typed keys hadn't been started, and 1,506 bytes of them still waited in the terminal. The other 660 runs, with 8 to 32 at once, show the same. One of those lost an edit through a mistake in dot, which is fixed, and one ended late, see below.
 - **What was wrong before:** the old check expected every key typed more than 0.25 seconds before the kill. A Mac that runs 24 editors is slower than that.
 - **What I can't show:** the journals of the three original runs weren't kept. In a repeat of them with the old check, the text that came back was always at least as new as the last screen that red had drawn.
-- **Still open:** seed 20091 once didn't quit within four seconds after `:q!`. It didn't happen again in 24 tries. The tool now prints the exit status.
+- **Seeds 20091 and 41041** were reported as not ending within four seconds. The tool didn't really wait that long: once the terminal had closed, its 200 waits took about 30 ms, and red needs up to 65 ms to end on a busy Mac. It waits up to ten seconds now. 300 more runs with 16 at once passed. The two original runs can't be checked any more.
 
 ## How to check everything
 
