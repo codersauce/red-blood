@@ -1,0 +1,126 @@
+// Lazy command dispatch and stopped-command explanations from src/plugin/registry.rs.
+namespace red.plugin
+
+pub fn Runtime.has_command(runtime: Runtime, command: str) -> bool {
+    runtime.registry.command_scope(command).is_some() || runtime.has_pending_command(command)
+}
+
+/// Key dispatch still recognizes a stopped command so execution can explain
+/// its failure. An active registration always takes precedence.
+pub fn PluginRegistry.command_scope(registry: PluginRegistry, command: str) -> Option<CommandScope> {
+    if resolve_command(registry, command) is .Some((_, registered, _)) {
+        return .Some(registered.metadata.r#scope)
+    }
+    let (_, reach) = quarantined_command(registry, command)?
+    .Some(reach)
+}
+
+/// Activates the pending plugin that declares command, if any.
+pub fn Runtime.ensure_command_registered(mut runtime: Runtime, command: str) needs { PluginHost } {
+    if runtime.command_plugin(command).is_some() { return }
+    let .Some(slot) = pending_command(runtime.registry, command) else { return }
+    let assert .Some(record) = runtime.registry.records[slot]
+    if record.rpc_activation.is_some() { return }
+    let name = record.name.clone()
+    let path = record.path.clone()
+    activate_one(mut runtime, name, path)
+}
+
+pub fn Runtime.has_pending_command(runtime: Runtime, command: str) -> bool {
+    pending_command(runtime.registry, command).is_some()
+}
+
+pub fn Runtime.execute(mut runtime: Runtime, command: str) needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    let pending = pending_command(runtime.registry, command)
+    runtime.ensure_command_registered(command)
+    let .Some(owner) = runtime.command_plugin(command) else {
+        if pending is .Some(i) && runtime.registry.records[i] is .Some(record) && record.rpc_activation.is_some() {
+            let name = record.name.clone()
+            let _ = start_pending_rpc_command(mut runtime, name, "$command", .None)?
+            return
+        }
+        let warning = command_explanation(runtime.registry, command, pending)
+            ?? "unknown plugin command `$command`"
+        runtime.send_request(.Action(.Messages(.PrintWarning(move warning))))
+        return
+    }
+    if lua_slot(runtime.registry, owner) is .Some(i)
+        && runtime.registry.records[i] is .Some(record) && record.kind is .JsonRpc {
+        let assert .Some((name, _, raw)) = resolve_command(runtime.registry, command)
+        execute_rpc_command(mut runtime, owner, name, raw)
+        return
+    }
+    let result = try call_command(mut runtime, command)
+    if result is .Err(error) {
+        let diagnostic = callback_diagnostic(error)
+        runtime.host.logger.log_with_level(.Info, "Plugin command `$command` failed: ${diagnostic.message}")
+        let path = configured_path(runtime.registry, owner)
+        quarantine(mut runtime, owner, path, "runtime", diagnostic)
+    }
+}
+
+/// Explain a quarantined command only if no active plugin provides it.
+pub fn PluginRegistry.quarantined_command_warning(
+    registry: PluginRegistry,
+    command: str
+) -> Option<str> {
+    if resolve_command(registry, command).is_some() { return .None }
+    command_explanation(registry, command, .None)
+}
+
+priv fn invocation_name(command: str) -> view str from { command } {
+    for (at, c) in command.char_indices() {
+        if std.text.is_whitespace(c) { return command[..at] }
+    }
+    command
+}
+
+priv fn pending_command(registry: PluginRegistry, command: str) -> Option<u64> {
+    if registry.pending_plugins == 0 { return .None }
+    if pending_command_plugin(registry, command) is .Some(slot) { return .Some(slot) }
+    pending_command_plugin(registry, invocation_name(command))
+}
+
+priv fn pending_command_plugin(registry: PluginRegistry, command: str) -> Option<u64> {
+    let trigger = "onCommand:$command"
+    let best: Option<u64> = .None
+    for i in 0..registry.records.len() {
+        let .Some(record) = registry.records[i] else { continue }
+        if !(record.status is .Pending) { continue }
+        let .Some(metadata) = record.metadata else { continue }
+        if !metadata.activation_events.contains(trigger) { continue }
+        if best is .Some(previous) && registry.records[previous] is .Some(other) {
+            if other.kind == record.kind && other.name <= record.name { continue }
+            if other.kind is .Lua && record.kind is .JsonRpc { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Exact names win over prefixes. The last quarantine owns a shared name.
+priv fn quarantined_command(registry: PluginRegistry, command: str) -> Option<(u64, CommandScope)> {
+    let name = stopped_name(registry, command)
+    let slot = registry.stopped_commands.get_view(name)?.to_owned()
+    let .Some(record) = registry.records[slot] else { return .None }
+    if !(record.status is .Quarantined { .. }) { return .None }
+    let reach = record.quarantined_commands.get_view(name)?
+    .Some((slot, reach.to_owned()))
+}
+
+priv fn stopped_name(registry: PluginRegistry, command: str) -> view str from { command } {
+    if registry.stopped_commands.contains(command) { command } else { invocation_name(command) }
+}
+
+priv fn command_explanation(
+    registry: PluginRegistry,
+    command: str,
+    pending: Option<u64>
+) -> Option<str> {
+    let slot = if pending is .Some(i) { i } else { (quarantined_command(registry, command)?).0 }
+    let .Some(record) = registry.records[slot] else { return .None }
+    let .Quarantined { diagnostic, .. } = record.status else { return .None }
+    let name = stopped_name(registry, command)
+    .Some("`$name` is unavailable because plugin `${record.name}` was stopped: ${quarantine_reason(diagnostic)}")
+}

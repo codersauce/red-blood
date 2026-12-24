@@ -1,0 +1,268 @@
+// Model replacement, row selection and event snapshots. From src/plugin/workspace.rs.
+namespace red.plugin
+
+pub struct PluginWorkspace {
+    priv id: str
+    priv config: WorkspaceConfig
+    priv model: WorkspaceModel
+    priv selected: u64
+    priv scroll: u64
+    priv focus: WorkspaceFocus
+    priv zoomed: Option<WorkspaceFocus>
+    priv detail_cursor: u64
+    priv detail_scroll: u64
+    priv detail_horizontal: u64
+    priv detail_wrap: bool
+    priv detail_diff_highlights: DiffHighlightMode
+    priv detail_selection_anchor: Option<u64>
+    priv detail_layout: DetailLayout
+    priv detail_side: DetailSide
+    priv detail_pairs: Vec<PairedRow>
+    priv key_prefix: Option<str>
+    priv detail_highlights: Vec<Vec<red.syntax.highlighter.StyleInfo>>
+    priv detail_word_changes: Vec<Vec<red.syntax.document.ByteRange>>
+    priv detail_visible: Vec<u64>
+    priv show_metadata: bool
+    priv action_menu: red.ui.ActionMenu
+    priv rows_visible: Vec<u64>
+    priv collapsed_sections: std.BTreeSet<str>
+    priv filter: str
+    priv filtering: bool
+    priv rows_hidden: bool
+    priv rows_width: Option<u64>
+    priv dragging_separator: bool
+}
+
+priv fn new_workspace(move id: str, move config: WorkspaceConfig) -> PluginWorkspace {
+    let detail_wrap = config.detail_wrap
+    let detail_diff_highlights = config.detail_diff_highlights
+    PluginWorkspace {
+        id: move id, config: move config, model: WorkspaceModel.default(),
+        selected: 0, scroll: 0, focus: .Rows, zoomed: .None,
+        detail_cursor: 0, detail_scroll: 0, detail_horizontal: 0,
+        detail_wrap, detail_diff_highlights, detail_selection_anchor: .None,
+        detail_layout: .Unified, detail_side: .After, detail_pairs: [],
+        key_prefix: .None, detail_highlights: [], detail_word_changes: [],
+        detail_visible: [], show_metadata: false, action_menu: red.ui.ActionMenu.default(),
+        rows_visible: [], collapsed_sections: std.BTreeSet.new(), filter: "",
+        filtering: false, rows_hidden: false, rows_width: .None, dragging_separator: false
+    }
+}
+
+priv fn update_workspace(
+    mut workspace: PluginWorkspace,
+    move model: WorkspaceModel,
+    mut highlighter: red.syntax.highlighter.Highlighter,
+    store: red.syntax.highlighter.LanguageStore,
+    mut work: red.filetype.Work
+) needs { WorkspaceHighlighting } {
+    if model.detail_document.is_none() {
+        workspace.focus = .Rows
+        if workspace.zoomed == .Some(.Detail) { workspace.zoomed = .None }
+        workspace.detail_selection_anchor = .None
+    }
+    let selected = restored_row(workspace, model)
+    let cursor = restored_detail(workspace, model)
+    let changed = workspace.model.detail_document != model.detail_document
+    if changed { workspace.detail_selection_anchor = .None }
+    if model.paired_columns && !workspace.model.paired_columns {
+        workspace.detail_layout = .Paired
+        workspace.detail_selection_anchor = .None
+    } else if !model.paired_columns {
+        workspace.detail_layout = .Unified
+    }
+    workspace.detail_cursor = cursor
+    if changed {
+        workspace.detail_highlights = highlight_document(model.detail_document, mut highlighter, store, mut work)
+        workspace.detail_word_changes = if workspace.detail_diff_highlights == .SmartWords {
+            word_changes(model.detail_document)
+        } else { [] }
+    }
+
+    workspace.model = move model
+    rebuild_detail_visible(mut workspace)
+    workspace.selected = selected
+    rebuild_rows(mut workspace)
+    workspace.scroll = std.num.min(workspace.scroll, workspace.selected)
+    workspace.detail_scroll = std.num.min(workspace.detail_scroll, workspace.detail_cursor)
+    if workspace.detail_layout == .Paired && workspace.model.paired_columns {
+        snap_side_to_cursor(mut workspace)
+    }
+}
+
+priv fn move_selection(mut workspace: PluginWorkspace, delta: i64, visible_rows: u64) {
+    if workspace.rows_visible.is_empty() { return }
+    let next = workspace.rows_visible.binary_search(workspace.selected) ?? 0
+    loop {
+        let candidate = shifted_index(next, delta, workspace.rows_visible.len())
+        if candidate == next { break }
+        next = candidate
+        if row_selectable(workspace, workspace.rows_visible[next]) {
+            workspace.selected = workspace.rows_visible[next]
+            break
+        }
+    }
+    workspace.scroll = scroll_to_index(workspace.scroll, next, visible_rows)
+}
+
+priv fn row_selectable(workspace: PluginWorkspace, index: u64) -> bool {
+    let .Some(row) = workspace.model.rows.get_view(index) else { return false }
+    row.selectable || (!workspace.model.actions.is_empty() && row.id.starts_with("section:"))
+}
+
+priv fn rebuild_rows(mut workspace: PluginWorkspace) {
+    let query = red.text.buffer.lowercase_name(workspace.filter)
+    let collapsed = false
+    let pending_heading: Option<u64> = .None
+    let visible = std.mem.take(mut workspace.rows_visible)
+    visible.clear()
+    for i in 0..workspace.model.rows.len() {
+        let row: view WorkspaceRow = workspace.model.rows[i]
+        if row.id.starts_with("section:") {
+            if query.is_empty() {
+                collapsed = workspace.collapsed_sections.contains(row.id)
+                visible.push(i)
+            } else {
+                pending_heading = .Some(i)
+            }
+            continue
+        }
+        if collapsed || !workspace_row_matches(row, query) { continue }
+        if pending_heading.take() is .Some(heading) { visible.push(heading) }
+        visible.push(i)
+    }
+    if (try visible.binary_search(workspace.selected)).is_err() {
+        workspace.selected = visible.get_cloned(0) ?? 0
+        for index in visible {
+            if workspace.model.rows[index].selectable {
+                workspace.selected = index
+                break
+            }
+        }
+    }
+    workspace.scroll = std.num.min(workspace.scroll, visible.len().saturating_sub(1))
+    workspace.rows_visible = move visible
+}
+
+priv fn toggle_section(mut workspace: PluginWorkspace) {
+    let i = std.num.min(workspace.selected + 1, workspace.model.rows.len())
+    while i > 0 {
+        i -= 1
+        if !workspace.model.rows[i].id.starts_with("section:") { continue }
+        let section = workspace.model.rows[i].id.clone()
+        workspace.selected = workspace.model.rows.find_index({ row => row.id == section }) ?? i
+        if !workspace.collapsed_sections.remove(section) {
+            let _ = workspace.collapsed_sections.insert(move section)
+        }
+        rebuild_rows(mut workspace)
+        return
+    }
+}
+
+priv fn workspace_event(
+    workspace: PluginWorkspace,
+    move action: WorkspaceCommand
+) -> WorkspaceEvent {
+    let cursor = workspace.detail_cursor
+    let selection: Option<[u64; 2]> = if workspace.detail_selection_anchor is .Some(anchor) {
+        .Some([std.num.min(anchor, cursor), std.num.max(anchor, cursor)])
+    } else { .None }
+    let notify = workspace.config.notify_detail_navigation || !is_core_detail_interaction(workspace.focus, action)
+    WorkspaceEvent {
+        workspace_id: workspace.id.clone(), action: workspace_command_name(move action),
+        selected_index: workspace.selected,
+        row: if selected_workspace_row(workspace) is .Some(row) { .Some(row.to_owned()) } else { .None },
+        focus: workspace.focus, detail_index: cursor,
+        detail_line: if workspace_line(workspace, cursor) is .Some(line) { .Some(line.to_owned()) } else { .None },
+        detail_selection: selection, detail_wrap: workspace.detail_wrap,
+        detail_diff_highlights: workspace.detail_diff_highlights, detail_layout: workspace.detail_layout,
+        detail_side: reported_side(workspace), notify_plugin: notify
+    }
+}
+
+priv fn reported_side(workspace: PluginWorkspace) -> DetailSide {
+    if workspace.detail_layout == .Paired && workspace.model.paired_columns { return workspace.detail_side }
+    if current_line_removed(workspace) { .Before } else { .After }
+}
+
+priv fn current_line_removed(workspace: PluginWorkspace) -> bool {
+    workspace_line(workspace, workspace.detail_cursor) is .Some(line) && line.kind == "removed"
+}
+
+priv fn shows_paired_width(workspace: PluginWorkspace, detail_width: u64) -> bool {
+    workspace.detail_layout == .Paired && workspace.model.paired_columns
+        && paired_pane_widths(detail_width).is_some()
+}
+
+priv fn shows_paired_layout(workspace: PluginWorkspace, height: u64, width: u64) -> bool {
+    let layout = workspace_layout(workspace, height, width)
+    layout.detail is .Some(rect) && shows_paired_width(workspace, rect.width)
+}
+
+priv fn detail_len(workspace: PluginWorkspace) -> u64 {
+    if workspace.model.detail_document is .Some(document) { document.lines.len() } else { 0 }
+}
+
+priv fn selected_workspace_row(workspace: PluginWorkspace) -> Option<view WorkspaceRow> from { workspace } {
+    if (try workspace.rows_visible.binary_search(workspace.selected)).is_err() { return .None }
+    workspace.model.rows.get_view(workspace.selected)
+}
+
+priv fn workspace_line(
+    workspace: PluginWorkspace,
+    index: u64
+) -> Option<view WorkspaceDocumentLine> from { workspace } {
+    let .Some(document) = workspace.model.detail_document else { return .None }
+    document.lines.get_view(index)
+}
+
+priv fn restored_row(workspace: PluginWorkspace, model: WorkspaceModel) -> u64 {
+    if workspace.model.rows.get_view(workspace.selected) is .Some(previous) {
+        for i in 0..model.rows.len() {
+            if model.rows[i].id == previous.id { return i }
+        }
+        if previous.path.is_some() {
+            for i in 0..model.rows.len() {
+                if model.rows[i].path == previous.path { return i }
+            }
+        }
+    }
+    model.rows.find_index({ row => row.selectable }) ?? 0
+}
+
+priv fn restored_detail(workspace: PluginWorkspace, model: WorkspaceModel) -> u64 {
+    let .Some(next) = model.detail_document else { return 0 }
+    if workspace.model.detail_document is .Some(old) && old.path == next.path {
+        if old.lines.get_view(workspace.detail_cursor) is .Some(previous) {
+            for i in 0..next.lines.len() {
+                let line: view WorkspaceDocumentLine = next.lines[i]
+                if line.kind == previous.kind && line.text == previous.text
+                    && (line.old_line == previous.old_line || line.new_line == previous.new_line) {
+                    return i
+                }
+            }
+        }
+    }
+    next.lines.find_index({ line => line.kind is "added" | "removed" })
+        ?? std.num.min(workspace.detail_cursor, next.lines.len().saturating_sub(1))
+}
+
+priv fn workspace_row_matches(row: WorkspaceRow, query: str) -> bool {
+    if query.is_empty() { return true }
+    if row.path is .Some(path) && red.text.buffer.lowercase_name(path).contains(query) { return true }
+    !row.selectable && row.segments.any({ segment => red.text.buffer.lowercase_name(segment.text).contains(query) })
+}
+
+priv fn shifted_index(index: u64, delta: i64, length: u64) -> u64 {
+    let next = if delta < 0 { index.saturating_sub(delta.unsigned_abs()) }
+        else { index.saturating_add(delta.to_u64()) }
+    std.num.min(next, length - 1)
+}
+
+priv fn scroll_to_index(scroll: u64, index: u64, visible: u64) -> u64 {
+    if index < scroll { return index }
+    if index - scroll >= std.num.max(visible, 1) {
+        return index.saturating_sub(visible.saturating_sub(1))
+    }
+    scroll
+}

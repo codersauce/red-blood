@@ -1,0 +1,266 @@
+// Replay src/plugin/workspace.rs through tools/recorder/red_parts/plugins/workspaces.rs
+// and screens.rs. Lua input and Rust's serialized plugin event have different shapes.
+namespace red.plugin
+
+priv struct WorkspaceWalk {
+    priv manager: WorkspaceManager
+    priv highlighter: red.syntax.highlighter.Highlighter
+    priv work: red.filetype.Work
+    priv size: red.ui.Point
+}
+
+priv struct WorkspaceScreen {
+    priv styles: Vec<red.theme.Style>
+    priv rows: Vec<WorkspaceScreenRow>
+}
+
+priv struct WorkspaceScreenRow {
+    priv text: str = ""
+    priv styles: Vec<red.theme.Style> = []
+}
+
+priv fn replay_workspace_step(
+    mut walk: WorkspaceWalk,
+    mut screen: WorkspaceScreen,
+    step: std.json.Value,
+    theme: red.theme.Theme,
+    store: red.syntax.highlighter.LanguageStore
+) needs { WorkspaceHighlighting } fails { Error, std.json.Bad, NotFound } {
+    let answer = apply_workspace_step(mut walk, step, store)?
+    if answer.is_empty() {
+        if step.get_view("answer").is_some() { fail Error { message: "unexpected recorded answer" } }
+    } else {
+        compare_workspace_value(
+            "answer", surface_field(step, "answer")?, std.json.Value.parse_bytes(answer.view_of())?
+        )?
+    }
+
+    let buffer = red.ui.RenderBuffer.new(walk.size.x, walk.size.y, theme.style)
+    walk.manager.render(mut buffer, theme, red.theme.PickerIconsConfig.default())
+    apply_workspace_rows(mut screen, surface_field(step, "rows")?, walk.size.x)?
+    compare_workspace_screen(screen, buffer)?
+    compare_workspace_value("now", surface_field(step, "now")?, workspace_now(walk.manager)?)?
+}
+
+priv fn apply_workspace_step(
+    mut walk: WorkspaceWalk,
+    step: std.json.Value,
+    store: red.syntax.highlighter.LanguageStore
+) -> std.json.Writer needs { WorkspaceHighlighting } fails { Error, std.json.Bad } {
+    let out = std.json.Writer.new()
+    let kind = surface_argument<str>(step, "do")?
+    let width = walk.size.x
+    let height = walk.size.y
+    match kind {
+        "open" => walk.manager.open("git", read_workspace_config(surface_field(step, "with")?.encode())?),
+        "update" | "update_other" => {
+            let id = if kind == "update" { "git" } else { "other" }
+            let model = if kind == "update" {
+                read_workspace_model(surface_field(step, "with")?.encode())?
+            } else { WorkspaceModel.default() }
+            out.bool(walk.manager.update(id, move model, mut walk.highlighter, store, mut walk.work))
+        },
+        "close" => out.bool(walk.manager.close("git")),
+        "close_other" => out.bool(walk.manager.close("other")),
+        "suspend" => walk.manager.suspend(),
+        "resume" => out.bool(walk.manager.resume()),
+        "zoom" => walk.manager.toggle_zoom(),
+        "theme" => walk.manager.update_theme(mut walk.highlighter, store, mut walk.work),
+        "mouse" => {
+            let action = surface_argument<str>(step, "action")?
+            let at = surface_pair(surface_field(step, "at")?, "at")?
+            write_workspace_event(mut out, walk.manager.handle_mouse(action, at.x, at.y, height, width))
+        },
+        "actions" => {
+            out.begin_array()
+            for action in surface_argument<Vec<str>>(step, "actions")? {
+                write_workspace_event(mut out, walk.manager.handle_action(action, height, width))
+            }
+            out.end_array()
+        },
+        _ => fail Error { message: "unknown operation $kind" },
+    }
+    out
+}
+
+priv fn workspace_now(manager: WorkspaceManager) -> std.json.Value fails { std.json.Bad } {
+    let (context, actions) = manager.shortcut_actions()
+    let out = std.json.Writer.new()
+    out.begin_array()
+    out.bool(manager.is_active())
+    out.bool(manager.is_suspended())
+    out.bool(manager.is_filtering())
+    out.bool(manager.accepts_command_mode())
+    out.str(context)
+    out.begin_array()
+    for action in actions { out.str(action.id) }
+    out.end_array()
+    out.end_array()
+    std.json.Value.parse_bytes(out.view_of())?
+}
+
+// Rust sorts object keys. Check both field sets and keep array order, including
+// the positions of null replies within a group of keyboard actions.
+priv fn compare_workspace_value(
+    path: str,
+    expected: std.json.Value,
+    actual: std.json.Value
+) fails { Error } {
+    if expected is .Object { keys, values } && actual.is_object() {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let .Some(value) = actual.get_view(key) else {
+                fail Error { message: "$path.$key missing, expected ${values.get(i).encode()}" }
+            }
+            compare_workspace_value("$path.$key", values.get(i), value)?
+        }
+        if actual is .Object { keys: found, .. } {
+            for i in 0..found.len() {
+                let key = found.get(i)
+                if expected.get_view(key).is_none() { fail Error { message: "unexpected $path.$key" } }
+            }
+        }
+        if expected.len() == actual.len() { return }
+    } else if expected is .List(want) && actual is .List(got) {
+        for i in 0..std.num.min(want.len(), got.len()) {
+            compare_workspace_value("$path[$i]", want.get(i), got.get(i))?
+        }
+        if want.len() != got.len() {
+            fail Error { message: "$path length got ${got.len()}, expected ${want.len()}" }
+        }
+        return
+    } else if expected == actual { return }
+    fail Error { message: "$path got ${actual.encode()}, expected ${expected.encode()}" }
+}
+
+// screens.rs omits unchanged rows. Keep a separate expected frame so a stray
+// change by the renderer on any of those rows still fails on this very step.
+priv fn apply_workspace_rows(
+    mut screen: WorkspaceScreen,
+    changes: std.json.Value,
+    width: u64
+) fails { Error, NotFound } {
+    if !changes.is_array() { fail Error { message: "rows expected a list" } }
+    for i in 0..changes.len() {
+        let row = changes.at_view(i).get()?
+        let y = row.at_view(0).get()?.as_u64().get()?
+        if row.len() != 3 || y >= screen.rows.len() {
+            fail Error { message: "invalid recorded row $y" }
+        }
+        let text = row.at_view(1).get()?.as_str().get()?
+        let runs = row.at_view(2).get()?
+        let styles: Vec<red.theme.Style> = []
+        for j in 0..runs.len() {
+            let pair = runs.at_view(j).get()?
+            let run = surface_pair(pair, "row $y run $j")?
+            if run.x == 0 || run.x > width - styles.len() || run.y >= screen.styles.len() {
+                fail Error { message: "invalid recorded style run $j on row $y" }
+            }
+            let style = screen.styles[run.y]
+            for _ in 0..run.x { styles.push(style) }
+        }
+        if styles.len() != width {
+            fail Error { message: "row $y has ${styles.len()} recorded styles for $width columns" }
+        }
+        screen.rows[y] = WorkspaceScreenRow { text: move text, styles: move styles }
+    }
+}
+
+priv fn compare_workspace_screen(screen: WorkspaceScreen, buffer: red.ui.RenderBuffer) fails { Error } {
+    if screen.rows.len() != buffer.height || buffer.cells.len() != buffer.width * buffer.height {
+        fail Error { message: "unexpected render buffer dimensions" }
+    }
+    for y in 0..buffer.height {
+        let cells = buffer.cells[y * buffer.width..(y + 1) * buffer.width]
+        let row: view WorkspaceScreenRow = screen.rows[y]
+        if row.styles.len() != cells.len() {
+            fail Error { message: "row $y got ${cells.len()} cells, expected ${row.styles.len()}" }
+        }
+        let text = ""
+        for cell in cells {
+            if cell.text.char_count() == 1 { text.push(cell.text) }
+            else { text.push("\x01${cell.text}\x01") }
+        }
+        if text != row.text {
+            fail Error { message: "row $y text got ${std.json.encode(text)}, expected ${std.json.encode(row.text)}" }
+        }
+        for x in 0..cells.len() {
+            if cells[x].style != row.styles[x] {
+                fail Error { message: "row $y column $x style got ${cells[x].style}, expected ${row.styles[x]}" }
+            }
+        }
+    }
+}
+
+// Match the plugin payload, including null lines and selections. The delivery
+// flag belongs only to the editor. An absent path is omitted even on a present row.
+priv fn write_workspace_event(mut out: std.json.Writer, event: Option<WorkspaceEvent>) {
+    let .Some(value) = event else {
+        out.null()
+        return
+    }
+    out.begin_object()
+    out.field_str("workspace_id", value.workspace_id)
+    out.field_str("action", value.action)
+    out.field_u64("selected_index", value.selected_index)
+    out.key("row")
+    if value.row is .Some(row) { write_workspace_row(mut out, row) } else { out.null() }
+    out.field_str("focus", match value.focus { .Rows => "rows", .Detail => "detail" })
+    out.field_u64("detail_index", value.detail_index)
+    out.key("detail_line")
+    if value.detail_line is .Some(line) { write_workspace_line(mut out, line) } else { out.null() }
+    out.key("detail_selection")
+    if value.detail_selection is .Some(selection) {
+        out.begin_array()
+        out.u64(selection[0])
+        out.u64(selection[1])
+        out.end_array()
+    } else { out.null() }
+    out.field_bool("detail_wrap", value.detail_wrap)
+    out.field_str("detail_diff_highlights", match value.detail_diff_highlights {
+        .Lines => "lines", .SmartWords => "smart_words"
+    })
+    out.field_str("detail_layout", match value.detail_layout {
+        .Unified => "unified", .Paired => "paired"
+    })
+    out.field_str("detail_side", match value.detail_side { .Before => "before", .After => "after" })
+    out.end_object()
+}
+
+priv fn write_workspace_row(mut out: std.json.Writer, row: WorkspaceRow) {
+    out.begin_object()
+    out.field_str("id", row.id)
+    out.field_bool("selectable", row.selectable)
+    out.field_u64("depth", row.depth)
+    out.field_opt("path", row.path)
+    out.key("segments")
+    write_workspace_segments(mut out, row.segments)
+    out.key("right_segments")
+    write_workspace_segments(mut out, row.right_segments)
+    out.field("data", row.data)
+    out.end_object()
+}
+
+priv fn write_workspace_segments(mut out: std.json.Writer, segments: [PanelSegment]) {
+    out.begin_array()
+    for segment in segments {
+        out.begin_object()
+        out.field_str("text", segment.text)
+        out.field("style", segment.style)
+        out.field("semantic", segment.semantic)
+        out.end_object()
+    }
+    out.end_array()
+}
+
+priv fn write_workspace_line(mut out: std.json.Writer, line: WorkspaceDocumentLine) {
+    out.begin_object()
+    out.field_str("id", line.id)
+    out.field_str("text", line.text)
+    out.field_str("kind", line.kind)
+    out.field("old_line", line.old_line)
+    out.field("new_line", line.new_line)
+    out.field("hunk_id", line.hunk_id)
+    out.field("data", line.data)
+    out.end_object()
+}

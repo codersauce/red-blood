@@ -1,0 +1,88 @@
+// Dependency-ordered startup from src/plugin/registry.rs.
+// Prepare Lua on the activation thread, preserving Rust's sorted passes.
+namespace red.plugin
+
+/// Activates plugins in dependency order and quarantines independent failures.
+pub fn Runtime.initialize(mut runtime: Runtime) needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    initialize_pending(mut runtime, false)
+}
+
+pub fn Runtime.initialize_all(mut runtime: Runtime) needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    initialize_pending(mut runtime, true)
+}
+
+priv fn initialize_pending(mut runtime: Runtime, eager: bool) needs { PluginHost } {
+    if !runtime.registry.initialized {
+        // Runtime.new has no clock service. Start the poll interval on the first turn.
+        if runtime.registry.last_hot_reload_poll == 0 {
+            runtime.registry.last_hot_reload_poll = std.sys.Clock.now()
+        }
+        report_metadata_quarantines(mut runtime)
+    }
+    let pending = configured_names(runtime.registry)
+    pending.sort()
+    initialize_registry_names(mut runtime, move pending, eager)
+    runtime.registry.initialized = true
+}
+
+priv fn initialize_registry_names(mut runtime: Runtime, move pending: Vec<str>, eager: bool) needs { PluginHost } {
+    while !pending.is_empty() {
+        let deferred: Vec<str> = []
+        for name in pending {
+            if !initialize_one(mut runtime, name, eager) { deferred.push(name.clone()) }
+        }
+        if deferred.len() == pending.len() {
+            if rpc_startup_dependency(runtime.registry, deferred) is .Some(i) {
+                defer_rpc_startup(mut runtime.registry, i, move deferred, eager)
+                break
+            }
+            for name in deferred { quarantine_cycle(mut runtime, name) }
+            break
+        }
+        pending = move deferred
+    }
+}
+
+priv fn configured_names(registry: PluginRegistry) -> Vec<str> {
+    let names: Vec<str> = []
+    for slot in registry.records {
+        if slot is .Some(record) && record.metadata.is_some() { names.push(record.name.clone()) }
+    }
+    names
+}
+
+/// A dependency activated earlier in this pass already counts as ready.
+priv fn initialize_one(mut runtime: Runtime, name: str, eager: bool) -> bool needs { PluginHost } {
+    let assert .Some(slot) = lua_slot(runtime.registry, name)
+    let assert .Some(record) = runtime.registry.records[slot]
+    if record.status is .Quarantined { .. } | .Disabled { return true }
+    if record.rpc_activation.is_some() { return true }
+    let assert .Some(metadata) = record.metadata
+    for dependency in metadata.dependencies.keys_cloned() {
+        let .Some(i) = lua_slot(runtime.registry, dependency) else { continue }
+        if runtime.registry.records[i] is .Some(other) && other.status is .Pending { return false }
+    }
+    let path = record.path.clone()
+    let lazy = is_lazy(metadata)
+    let rpc = record.kind is .JsonRpc
+    if activation_error(runtime.registry, metadata) is .Some((stage, message)) {
+        quarantine(mut runtime, name, path, stage, Error { message })
+    } else if eager || !lazy {
+        if rpc && activate_initial_rpc(mut runtime, name, path) { return true }
+        activate_lua(mut runtime, name, path)
+    }
+    true
+}
+
+priv fn quarantine_cycle(mut runtime: Runtime, name: str) needs { PluginHost } {
+    let path = configured_path(runtime.registry, name)
+    quarantine(mut runtime, name, path, "dependency", Error { message: "dependency cycle prevents activation" })
+}
+
+priv fn configured_path(registry: PluginRegistry, name: str) -> str {
+    let .Some(slot) = lua_slot(registry, name) else { return "" }
+    let assert .Some(record) = registry.records[slot]
+    record.path.clone()
+}

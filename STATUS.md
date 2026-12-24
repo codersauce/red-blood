@@ -8,16 +8,14 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
 - **In `red/editor`, several jobs at the same time.** Each owns its files and connects them with a few lines in shared ones, mostly in `events/`, `rendering/`, `input/`, `actions/dispatch.blood` and `service_background.blood`:
-  - `actions/pickers.blood`, `state/{pickers,dialog_settings}.blood`, and how events and drawing reach a dialog
-  - `keyboard_shortcuts.blood`, `input/keymap_hints.blood`
-  - `prompt/{completion,picker_history}.blood`
+  - `actions/pickers.blood`, `state/{pickers,dialog_settings}.blood`, and how events and drawing reach a dialog. **This one gets merged first, because both other sessions need it.**
   - `directory/`, `external_url.blood`
-  - `state/children.blood`, the one owner of child programs, and its part of the main loop
-  - `workspace_search.blood`, `state/workspace_search.blood`
-  - next: `theme_browser.blood`, `actions/messages.blood`, `notifications/{browser,persistent}.blood`, `config_problems.blood`, `shell_command/`
-  - merged: macros, comments, the mouse, multiple cursors, `:s`, resizing panes
+  - `shell_command/`, then `red/program.blood`, which starts the child programs
+  - `actions/messages.blood`, `notifications/{browser,persistent}.blood`, `config_problems.blood`
+  - next: `theme_browser.blood`
+  - merged: macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
 
-  Port syntax may keep working in `actions/` and `file_vim/`. I resolve the conflicts when I merge.
+  Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
 
 ## Decided overnight
 

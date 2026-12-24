@@ -1,0 +1,140 @@
+// Staged gutter signs and hunk navigation from src/plugin/runtime.rs.
+namespace red.plugin
+
+priv fn check_git_signs(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    let file = repository.join("tracked.txt")?
+    let second = repository.join("second.txt")?
+    git_run(root, ["init", "-q"])?
+    let before = ""
+    let after = ""
+    for line in 0u64..600 {
+        before.push("before $line\n")
+        after.push("after $line\n")
+    }
+    std.sys.write_text(file, before)?
+    std.sys.write_text(second, "before\n")?
+    git_run(root, ["add", "."])?
+    git_initial_commit(root, "initial")?
+    std.sys.write_text(file, after)?
+    std.sys.write_text(second, "after\n")?
+    git_run(root, ["add", "."])?
+    let runtime = git_runtime()?
+    defer Runtime.close(move runtime)
+    load_bundled(mut runtime, "git")?
+    configure_git_options(mut runtime, root, """
+        {"value":{"executable":"red","plugin_config":{"git":{"staged_signs":{"change":"old"},
+        "signs_staged":{"change":"!"}}}}}
+        """)?
+    call_command(mut runtime, "GitRefresh")?
+    let windows = """
+        {"windows":[{"buffer_path":${std.json.encode(file)},"buffer_index":7,"active":true},
+        {"buffer_path":${std.json.encode(file)},"buffer_index":7,"active":false},
+        {"buffer_path":${std.json.encode(second)},"buffer_index":8,"active":false}]}
+        """
+    check_staged_windows(mut runtime, wake, windows)?
+}
+
+priv fn check_staged_windows(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    windows: str
+) needs { GitTest } fails { Error, std.json.Bad } {
+    let count: u64 = 0
+    let second = false
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        while runtime.try_recv_request() is .Some(request) {
+            match request {
+                .Call { call: .GetWindows, reply: .Result(id), .. } => resolve(mut runtime, id, windows)?,
+                .Call { call: .SetGutterSigns { signs, .. }, .. } => {
+                    count = 0
+                    second = false
+                    for sign in signs {
+                        if sign.text != "!" || sign.priority != 5 { continue }
+                        if sign.buffer_index == 7 { count += 1 }
+                        if sign.buffer_index == 8 { second = true }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if count > 0 && second && runtime.processes.active_process_count("git") == 0 {
+            assert count == 200
+            return
+        }
+        git_wake(wake)?
+    }
+    fail Error { message: "configured staged gutter sign was not emitted" }
+}
+
+priv fn check_hunk_navigation(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    let file = repository.join("tracked.txt")?
+    git_run(root, ["init", "-q"])?
+    let original = ""
+    for line in 1u64..=30 { original.push("line $line\n") }
+    std.sys.write_text(file, original)?
+    git_run(root, ["add", "tracked.txt"])?
+    git_initial_commit(root, "initial")?
+    let modified = original.replace("line 14\n", "changed 14\n").replace("line 26\n", "changed 26\n")
+    std.sys.write_text(file, modified)?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    let boundary = "warning:No more Git hunks to move to"
+    let missing = "warning:No Git hunk under cursor"
+    let cases: Vec<(str, i64, Result<(u64, u64), str>)> = [
+        ("GitHunkNext", 0, .Ok((0, 13))), ("GitHunkPrevious", 29, .Ok((0, 25))),
+        ("GitHunkNext", -1, .Err(boundary.clone())), ("GitHunkNext", 25, .Err(boundary.clone())),
+        ("GitHunkPrevious", 13, .Err(move boundary)), ("GitHunkStage", 0, .Err(missing.clone())),
+        ("GitHunkUnstage", 0, .Err(missing.clone())), ("GitHunkReset", 0, .Err(move missing))
+    ]
+    for entry in cases {
+        call_command(mut runtime, entry.0)?
+        let path: view str = if entry.1 < 0 { "" } else { file }
+        let result = hunk_result(mut runtime, wake, path, modified, entry.1)?
+        assert result == entry.2
+    }
+}
+
+priv fn hunk_result(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    path: str,
+    modified: str,
+    line: i64
+) -> Result<(u64, u64), str> needs { GitTest } fails { Error, std.json.Bad } {
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        let result: Option<Result<(u64, u64), str>> = .None
+        while runtime.try_recv_request() is .Some(request) {
+            match request {
+                .Call { call: .GetWindows, reply: .Result(id), .. } => resolve(mut runtime, id, """
+                    {"windows":[{"buffer_path":${std.json.encode(path)},"buffer_index":7,"active":true}]}
+                    """)?,
+                .Call { call: .GetSelection, reply: .Result(id), .. } => resolve(mut runtime, id, "null")?,
+                .Call { call: .GetBufferText { .. }, reply: .Result(id), .. } =>
+                    resolve(mut runtime, id, "{\"text\":${std.json.encode(modified)}}")?,
+                .Call { call: .GetCursorPosition, reply: .Result(id), .. } =>
+                    resolve(mut runtime, id, "{\"x\":0,\"y\":$line}")?,
+                .Call { call: .SetCursorPosition { x, y, jump }, .. } => {
+                    assert jump
+                    result = .Some(.Ok((x, y)))
+                },
+                .Action(.Messages(.PrintWarning(message))) => result = .Some(.Err("warning:$message")),
+                .Action(.Messages(.Print(message))) => result = .Some(.Err(message.clone())),
+                _ => {},
+            }
+        }
+        if move result is .Some(answer) { return move answer }
+        git_wake(wake)?
+    }
+    fail Error { message: "hunk action did not complete" }
+}

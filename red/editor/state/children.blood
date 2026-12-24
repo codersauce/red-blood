@@ -8,7 +8,9 @@ priv bundle ChildAdmission = { std.sys.Clock }
 /// One per running editor, even while a detached client is disconnected.
 /// The host forks serve and run_shell_workers in its scope. On stop,
 /// shutdown before joining both, report pending IDs and errors, then close.
-pub linear struct ChildHost {
+/// The linear fields enforce consumption. An explicit linear marker
+/// would also prevent borrowing the host from a scoped worker.
+pub struct ChildHost {
     priv service: red.system.children.Service
     priv requests: std.sync.Channel<ShellRequest>
     priv replies: std.sync.Channel<ShellEvent>
@@ -28,7 +30,14 @@ priv struct ShellCommandState {
 
 /// Improvement 3. Open the service and bounded queues before forking.
 pub fn ChildHost.open() -> ChildHost needs { red.system.children.Setup } fails { red.system.children.Error } {
-    fail todo.port<red.system.children.Error>("improvement 3 ChildHost.open")
+    let service = red.system.children.Service.open()?
+    ChildHost {
+        service: move service,
+        requests: std.sync.Channel.new(red.system.children.MAX_CHILDREN),
+        replies: std.sync.Channel.new(SHELL_EVENT_CAPACITY),
+        cache: Mutex.new(GitStatusCache.default()),
+        pending_git_status: Mutex.new(Vec.new_linear<PendingGitStatus>())
+    }
 }
 
 /// Improvement 3. Lend the same endpoint for start/next and Programs.Shared.
@@ -48,7 +57,18 @@ pub fn ChildHost.serve(
     host: ChildHost,
     waker: tty.Waker
 ) -> Vec<red.system.children.Id> needs { red.system.children.Worker, tty.WakeSys } fails { red.system.children.Error } {
-    fail todo.port<red.system.children.Error>("improvement 3 ChildHost.serve")
+    // One token suffices. A full queue means an earlier wake is still
+    // owed. Remove the token before waking so a racing publication can
+    // always queue the next one.
+    let wakes = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wakes)
+    scope {
+        let relay = fork {
+            while (try wakes.recv()).is_ok() { waker.wake() }
+        }
+        defer std.tasks.Task.join_ok(move relay)
+        serve_notifying(host, wakes)?
+    }
 }
 
 /// Improvement 3. Unblock senders and receivers before joining. Let the
@@ -56,7 +76,9 @@ pub fn ChildHost.serve(
 pub fn ChildHost.shutdown(host: ChildHost) {
     host.service.shutdown()
     close_shell_channels(host)
-    cancel_git_requests(host)
+    if host.pending_git_status.with({ pending => !pending.is_empty() }) {
+        cancel_git_requests(host)
+    }
 }
 
 /// Improvement 3. Consume the queues and cache even if closing the poller fails.
@@ -66,17 +88,93 @@ pub fn ChildHost.close(move host: ChildHost) needs { std.sys.Poll } fails { red.
     red.system.children.Service.close(move service)?
 }
 
+/// Foreground lifetime only. Detached clients share an already running host.
+/// run_logged restores the terminal and finishes recovery before shutdown.
+pub fn Editor.run_with_children(
+    mut editor: Editor,
+    mut services: Services,
+    waker: tty.Waker,
+    logger: Option<red.system.logger.Logger>
+) needs {
+    ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter,
+    ShellWorkers, std.sys.Stdio
+} fails { Error } {
+    assert services.children.is_none()
+    let host = ChildHost.open() catch { error => {
+        let trace = new_trace(move red.system.logger.Logger.disabled())
+        defer close_trace(move trace)
+        finish_interactive(mut editor, services, trace)?
+        fail Error { message: "Could not open child service ($error)" }
+    } }
+    services.children = .Some(host)
+    let result = scope {
+        let driver = fork { try host.serve(waker) }
+        let shell = fork { run_shell_workers(host, waker) }
+        let ran = try {
+            if logger is .Some(handle) {
+                editor.run_logged(mut services, move handle.share())?
+            } else {
+                editor.run(mut services)?
+            }
+        }
+        std.tasks.Task.join_ok(move shell)
+        let ended = std.tasks.Task.join_ok(move driver)
+        report_child_cleanup(ended)
+        move ran
+    }
+    services.children = .None
+    if (try ChildHost.close(move host)) is .Err(error) {
+        std.sys.Stdio.eprintln("Could not close child service ($error)")
+    }
+    (move result)?
+}
+
+/// Detaching a client leaves jobs and the session running (editor.rs:2547).
+/// The frontend owns its clipboard attachment.
+pub fn Editor.client_disconnected(mut editor: Editor) {
+    if editor.themes.terminal_appearance.is_some() {
+        set_terminal_appearance(mut editor.themes, mut editor.dialogs, .None)
+    }
+    editor.cancel_mouse_capture()
+    editor.notifications.notification_client_attached = false
+    editor.notifications.notification_exposure = .None
+}
+
 /// Improvements 3 and 7. Drain shell replies, status-line and link IDs.
 /// Note damage without painting. Schedule another immediate turn if a
 /// per-turn budget ran out, since reader wakes coalesce.
 priv fn service_children(mut editor: Editor, services: Services) needs { ActionServices } {
-    todo.port("improvement 7 service_children")
+    let .Some(host) = services.children else { return }
+    let now = services.now.monotonic
+    let changed = false
+    if editor.shell_commands.more_events || !editor.shell_commands.jobs.is_empty() || host.replies.len() > 0 {
+        changed = service_shell_commands(mut editor, services)
+    }
+
+    let load_changes = configured_section(editor.settings.config.statusline, .GitChanges)
+    if load_changes || editor.git.pending_changes.is_some() || editor.git.changes_loaded {
+        if git_changes_from_status(mut editor.git, host, load_changes, now) { changed = true }
+    }
+    if editor.git.pending_changes.is_some() && service_git_changes(mut editor.git, host) { changed = true }
+    if !editor.link_openers.is_empty() &&
+        service_link_openers(mut editor.link_openers, mut editor.notifications, host, now) {
+        changed = true
+    }
+    if changed { note_change(mut editor.changes, .Everything) }
 }
 
 /// Improvement 7. Include an immediate deadline after a budgeted drain.
 priv fn child_events_pending(editor: Editor) -> bool {
     editor.shell_commands.more_events ||
         (editor.git.pending_changes is .Some(pending) && pending.more_events)
+}
+
+priv fn serve_notifying(
+    host: ChildHost,
+    wakes: std.sync.Channel<bool>
+) -> Vec<red.system.children.Id> needs { red.system.children.Worker } fails { red.system.children.Error } {
+    defer wakes.close()
+    host.service.serve({ => let _ = wakes.try_send(true) })?
 }
 
 priv fn close_shell_channels(host: ChildHost) {
@@ -99,4 +197,15 @@ priv fn release_git_state(move cache: Mutex<GitStatusCache>, move pending: Mutex
     let _ = Mutex.into_inner(move cache)
     let requests = Mutex.into_inner(move pending)
     Vec.drain_with(move requests) { move request => close_pending_git_status(move request) }
+}
+
+priv fn report_child_cleanup(
+    result: Result<Vec<red.system.children.Id>, red.system.children.Error>
+) needs { std.sys.Stdio } {
+    match result {
+        .Err(error) => std.sys.Stdio.eprintln("Child service failed ($error)"),
+        .Ok(ids) => {
+            for id in ids { std.sys.Stdio.eprintln("Could not stop child $id") }
+        },
+    }
 }

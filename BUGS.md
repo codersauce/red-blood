@@ -8,6 +8,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
+
+- **Where:** `focus_panel` and `restore_panel_focus` in `src/plugin/panel.rs:4055` and `:4071`. They lay out the pane for a terminal of `usize::MAX` columns. Panes on the left and right have a width of their own, but one at the top or bottom gets the full width, and the frame around a message of yours is `"▄".repeat(width)`: `capacity overflow`.
+- **What happens:** dock a conversation at the bottom with `Ctrl-w J`, move the focus from the input to the messages, hide the pane, and show it again (`AgentToggle`). red ends at once. What you changed since the last snapshot of the session is lost. Any plugin that calls `red.ui.focus_panel` for such a pane does the same.
+- **Shortest test:** a plugin with a text panel that has a block of kind `user`, moved to the bottom, then `red.ui.set_panel_visible(id, false)`, `(id, true)` and `red.ui.restore_panel_focus(id)`.
+- **Status:** confirmed with the release build and such a plugin. On the right side, or without a message of yours, nothing happens. Not tried with a real agent.
+- **Fix:** give both functions the terminal's real width, as all the others get it.
+- **The port** will do that. Found by the recorder for panels.
+
 ### red 0.17.0: `o`, an arrow key and Escape crash the editor
 
 - **Where:** `cleanup_generated_indent` in `src/editor.rs:18177`, called when Insert mode ends. It removes the indentation of a line that stayed empty. An arrow key has already ended the undo step by then, and `replace_observing` in `src/buffer/history.rs:41` panics if text changes outside one. It's an `assert!`, so release builds have it too.
@@ -224,6 +233,14 @@ None of them loses work, and the port does the same unless noted.
 | `src/explore/index.rs:448` | Code exploring overlooks a changed file whose name starts or ends with a space, because it trims the names that `git diff` prints. |
 | `src/explore/mod.rs:786` | A name that you follow while exploring is remembered without its file. In another file with the same function at the same place, the same name counts as followed too. |
 | `src/plugin/package.rs:1960` | A package from the catalog installs even if the end of its archive is missing or damaged, because unpacking stops at the first empty block. The checksum of the whole file is checked before, so it takes a wrong entry in the catalog. |
+| `src/plugin/runtime.rs:3585` | A plugin that asks for the brightness of a color such as `#€€` ends the editor, because red cuts the text in the middle of a character. The same goes for `red.color.blend`. The port answers as for any other text that isn't a color. Not tested. |
+| `src/plugin/runtime.rs:1774`, `lua/resources.rs:127` | `red.ui.close_window_bar("a", nil)` closes the whole bar, but red still counts it as the plugin's, because it looks at the number of arguments. Another plugin can't use the name `a` until this one is unloaded. |
+| `src/plugin/runtime.rs:1416`, `lua/resources.rs:52` | A plugin that clears decorations or gutter signs without a name clears those called `default`, even if they belong to another plugin. With the name written out, red refuses. |
+| `src/plugin/workspace/diff.rs:33` | A changed line whose text starts with `-` or `+` shows no changed words, because red takes `--a` for a file header. The same goes for a change next to `\ No newline at end of file`. |
+| `src/plugin/workspace.rs:542` | In the Git status, select the second of two equal added lines and refresh. The selection jumps to the first. |
+| `src/plugin/workspace.rs:840` | Below a hunk that's followed by folded metadata, a click selects the hidden line. |
+| `src/plugin/workspace.rs:1942` | With a preview that can't get the focus next to the files, a click on the preview selects the file at the same height. |
+| `src/ui/markdown.rs:953,824` | A carriage return at the very end of a file is missing in a diff. If a file holds one in the middle, a diff in a conversation can show a line twice, because red counts its lines in two ways. |
 | `src/editor.rs:6150` | The last line of a file has no colors if the file doesn't end with a line feed, because red counts only finished lines there. A JSON file with just `0` shows it. |
 | `src/textobjects.rs:290` | Swapping parameters can swap values of two unrelated tuples, as in `(1,);(2,);`, because a tuple doesn't count as a list of its own. |
 | `src/textobjects.rs:698` | In a query of your own, a pattern without parentheses, such as `_ @call.outer`, is ignored without a message. |
@@ -299,6 +316,46 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. |
 | `src/editor.rs`, marks of a selection | After `Vrf`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one. Confirmed. The port changes one. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
+| `src/plugin/tree.rs:453` | In a plugin's tree, a folder with files and a notice, such as "Cannot read", draws two rows as the last branch (`└`). Read in the code. The port does the same. |
+| `src/plugin/tree.rs:65,615` | A file without a name in a plugin's tree counts as a row but isn't drawn. The bundled file tree always sends names. Read in the code. The port does the same. |
+| `src/plugin/tree.rs:588` | The file tree has no title when red's folder is `/`. Read in the code. The port does the same. |
+| `src/plugin/decoration.rs:104` | If two plugins put the same decoration on a line, and one of them removes its own, the other one's can change its place. Read in the code. The port does the same. |
+| `src/plugin/overlay.rs:246` | A plugin's overlay that's one column wide still draws a spinner of two columns. Read in the code. The port does the same. |
+| `src/plugin/window_bar.rs:332,351` | In a window that's too narrow for a wide character, the bar above it skips that character and shows the text after it. Read in the code. The port does the same. |
+| `src/plugin/workspace.rs:1889` | In the Git status with two columns, a click on the preview without a document can select a file in the same screen row. A click below a diff can select its hidden last line. Read in the code. The port does the same. |
+| `src/plugin/companion.rs`, `process.rs` | If a plugin gets reloaded while its program is still sending, the new version can receive the old one's last output. Read in the code. The port drops that output, because it belongs to improvement 3. |
+| `src/plugin/filesystem.rs` | Between the check of a path and the change itself, another program could swap a folder for a link that leads out of the project. Read in the code, and only something hostile would do it. The port keeps the same order of checks. |
+| `src/plugin/runtime.rs` (reload) | When a plugin's reload fails, red goes back to the old version. What the old version's `state_export` changed in its own memory stays changed. Read in the code. The port does the same. |
+| `src/plugin/runtime.rs:1085` | A timer that a plugin starts while it exports its state for a reload still fires afterwards, although nobody owns it any more. Reported by a worker, read in the code. The port does the same. |
+| `src/plugin/runtime.rs` (`CloseWindowBar`) | A plugin that clears a bar without naming a window closes the whole bar, but still counts as its owner. Read in the code. The port does the same. |
+| `src/ui/text_link.rs:201` | `a:0:1` in a text becomes a link to line 1 of a file called `a:0`. A position on line 0 should be no link at all. |
+| `src/plugin/filesystem.rs:579` | Creating files from a pattern may make a few more than the limit of 256, because names without braces aren't counted: `{{0..255},x}` gives 257. |
+| `src/plugin/process.rs:327` | Unloading a plugin stops its programs, but the last event of one can still reach the plugin that's loaded next under that name. The port drops it, which improvement 3 calls for. |
+| `src/plugin/timer_stats.rs` | `:dt` always lists no timers, because nothing calls the functions that count them. Only a tool for debugging. |
+| `src/plugin/runtime.rs:3656` | A plugin that stops watching a folder with the number `-1.0` stops number 1 instead, while `-1` means number -1. A decimal number below zero counts as missing. The port does the same. |
+| `src/plugin/lua/source.rs:62` | A plugin named as just `init.lua`, without a folder, can't load the modules next to it, because the empty folder name counts as "not there". `./init.lua` works. The port does the same. |
+| `src/ui/text_link.rs:58` | In Markdown, a link to `Mailto:` with a capital M counts as a file. The port does the same. |
+| `src/ui/markdown.rs:1122,1186` | In a pane one column wide, a control character right before a wide one, such as `界`, gets lost. The port does the same. |
+| `src/ui/markdown.rs:1447` | A table with only a header, such as `|a` followed by `|-`, isn't shown at all in a pane five columns wide. Reported by a worker, read in the code. The port does the same. |
+| `src/ui/markdown.rs:259` | In a pane one column wide, the bar in front of a quote (`>---`) is wider than the pane. Reported by a worker, read in the code. The port does the same. |
+| `src/plugin/workspace.rs:3050` | Showing a diff in a column too narrow for a wide character such as `界` treats the rest of the line as visible, although nothing is drawn. No effect was found. Reported by a worker, read in the code. The port does the same. |
+| `src/plugin/registry.rs:1716`, `src/editor/rpc_commands.rs:86` | A plugin in another language can answer a command and ask for an edit right after it. If red sees the answer first, it no longer knows which document the command belonged to, so the check that the edit goes to the same document is skipped. Suspected by a worker, not tested. |
+| `src/plugin/panel.rs:3508` | If plugins create their panels in another order than before, their saved stacking gets mixed up: `A, B, C` comes back as `A, C, B`. The port does the same. |
+| `src/plugin/panel.rs:3565,2597` | When red restores a conversation whose cursor is below the first visible row, its first focus can move the cursor there. The port does the same. |
+| `src/plugin/panel.rs:1213,1262` | A picker replaces the code colors of the conversation behind it. After closing it, code there has wrong or no colors until the next change. The port keeps them. |
+| `src/plugin/panel.rs:2318` | While an answer streams in, a real `▌` at its end can't be selected or copied. The port does the same. |
+| `src/plugin/panel.rs:1946` | In a picker, an empty message from an agent with the ID `session-browser:group:` leaves a search range past the end. Nothing in red makes one. The port does the same. |
+| `src/plugin/panel.rs:6345,6423,7681` | In panels one column wide or one row high, a search prefix, the line under the title or the text of the prompt is drawn into the neighboring window. The port only does the first. |
+| `src/plugin/panel.rs:2853,4800` | In a conversation, `tb` and then `;` on `abb` doesn't move, because the search finds the `b` that it stands in front of. Vim goes on to the next one. The port does the same as red. |
+| `src/plugin/panel.rs:2913` | In a conversation, `w` on `a` with `b c` on the next line skips the `b`, because line ends don't separate words there. The port does the same. |
+| `src/plugin/panel.rs:5547` | The search in a panel with rows can have its own prefix. With one that's wider than a cell, such as `>>`, the cursor stands too far left. The port does the same. |
+| `src/plugin/panel.rs:5713` | A click into the session picker's search counts cells as characters. After a wide character such as `界` the cursor lands too far right. The port does the same. |
+| `src/plugin/panel.rs:5007,5587,5776,5877` | In a conversation with a row of shortcuts, a session picker or a preview, clicks, drags and the cursor count rows in another way than drawing, so they land on a different row. The port uses what's drawn (improvement 24), and so does the recorder's copy of red. |
+| `src/plugin/panel.rs:5948` | After dragging a selection at the end of a conversation, the view still follows new messages and moves the text away. The port stays where you dragged, and so does the recorder's copy of red. |
+| `src/plugin/registry.rs:875` | A plugin that loads at the start and needs one that loads on demand is stopped with "dependency cycle prevents activation", although there's no cycle. Read in the code. The port does the same. |
+| `src/plugin/author/cli.rs:316` | In the results of `red plugin check`, the path of a file can keep the tab from the start of a traceback line. Reported by a worker, read in the code. The port does the same. |
+| `src/plugin/rpc.rs:892` | A JSON-RPC plugin may call a method whose name is only spaces, while red refuses to send one itself (line 487). The port does the same. |
+| `src/editor.rs:9837`, `src/plugin/registry.rs:1716`, `src/plugin/rpc_commands.rs:86` | A JSON-RPC plugin starts a command in file A, and you switch to file B, which has the same revision number. If the plugin's edit without a target and the command's result arrive together, B can get the edit. Read in the code, not tried. The port keeps the order. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
@@ -367,6 +424,13 @@ None of them loses work, and the port does the same unless noted.
 - **What happens:** `~` on `ŉ` gives `ʼN` with the cursor on the `N`, not after it. On `İ` it asks for a place in the middle of a character. red corrects that, so nothing crashes.
 - **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
 - **The port** keeps it. Found by Astra in the job `vimlet-edits-operator`.
+
+### red: three small ones in plugins, read in the code
+
+- **`src/plugin/registry.rs:1630`:** the first use of a lazy command named `A B` splits the name at the space. Once the plugin is active, only the whole name matches. The port does the same.
+- **`src/plugin/registry.rs:2533` to `:2545`:** reload an active JSON-RPC plugin, and again with a missing dependency before the first new program has answered. The first program can still become active, and the error of the second reload disappears. The port does the same.
+- **`src/plugin/author/templates.rs:53` and `:95`:** `red plugin new a` can replace an empty folder `a` that another program creates at the same moment. The port refuses.
+- **Status:** suspected. The workers noticed them while porting, and no test shows them yet.
 
 ## Rust libraries
 

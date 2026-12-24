@@ -1,0 +1,202 @@
+// Resource claims and retirement from src/plugin/lua/resources.rs.
+namespace red.plugin
+
+/// Issue IDs are owner-qualified. Other keys are shared across plugins.
+@derive(Eq, Ord)
+pub struct ResourceKey {
+    priv close: ResourceKind
+    priv id: str
+}
+
+/// Validate the raw ID before reading arguments. Commit only on success.
+/// A bar closed with extra arguments retains its claim.
+pub struct Resource {
+    priv key: ResourceKey
+    priv handle: lua.Data
+    priv creates: bool
+}
+
+priv fn resource_for_action(owner: str, spec: CallSpec, args: [lua.Data]) -> Option<Resource> {
+    let close = match spec.owns {
+        .Create(kind) | .Use(kind) | .Release(kind) => kind,
+        _ => return .None,
+    }
+    if args.len() <= spec.id_arg { return .None }
+    let handle = args[spec.id_arg]
+    let id = value_to_string(handle)
+    if close is .ResolveIssue { id = "$owner/$id" }
+    .Some(Resource {
+        key: ResourceKey { close, id }, handle: handle.clone(), creates: spec.owns is .Create(_)
+    })
+}
+
+priv fn validate_resource(
+    resource: Resource,
+    registry: PluginRegistry,
+    record: PluginRecord
+) fails { Error } {
+    if record.registrations.resources.contains(resource.key) { return }
+    let count = record.registrations.resources.len()
+    for slot in registry.records {
+        let .Some(other) = slot else { continue }
+        if other.name == record.name { continue }
+        if other.registrations.resources.contains(resource.key) {
+            fail Error { message: "resource ${resource.key.id} belongs to ${other.name}" }
+        }
+        count += other.registrations.resources.len()
+    }
+    if resource.creates && count >= MAX_REGISTRATIONS { fail Error { message: "too many live resources" } }
+}
+
+priv fn execute_lua(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    spec: CallSpec,
+    args: [lua.Data],
+    move handlers: Option<DialogHandlers>
+) -> lua.Data needs { PluginHost } fails { Error } {
+    let resource = resource_for_action(record.name, spec, args)
+    if resource is .Some(claim) { validate_resource(claim, runtime.registry, record)? }
+    if spec.owns is .UpdatePicker | .ClosePicker {
+        ensure_picker_owner(runtime.registry, record, i32_arg(args, 0) ?? 1, spec.name)?
+    }
+    if runtime.host.stage.is_some() && spec.permission is .Process {
+        fail Error { message: "${spec.name} is not allowed while a plugin reload is being staged" }
+    }
+    let release = spec.owns is .Release(_) | .ClosePicker | .CancelRequest
+    let generation: Option<u64> = if release { .None } else { .Some(record.generation) }
+    let call = if handlers is .Some(callbacks) { read_call(spec, args, .Some(callbacks))? }
+        else { read_call(spec, args, .None)? }
+    let result = execute_call(mut runtime, mut record, move call, move handlers, generation)?
+    if spec.owns is .Create(.CancelTimeout) {
+        resource = resource_for_action(record.name, spec, [result.clone()])
+    }
+    if move resource is .Some(claim) {
+        if release {
+            if !(claim.key.close is .CloseWindowBar) || args.len() == 1 {
+                let _ = record.registrations.resources.remove(claim.key)
+            }
+            if claim.key.close is .UnwatchDirectory {
+                forget_topic(mut record, "filesystem:changed:${claim.key.id}")
+            }
+        } else if claim.creates {
+            record.registrations.resources.insert(move claim.key, move claim.handle)
+        }
+    }
+    result
+}
+
+/// Release resources even if deactivate fails. Detached closes outlive the generation.
+priv fn dispose(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin
+) needs { PluginHost } fails { Error } {
+    let result = try lifecycle(mut runtime, mut record, mut plugin, "deactivate", .None)
+    let resources = std.mem.take(mut record.registrations.resources)
+    while resources.pop_first() is .Some((key, id)) {
+        let spec = required_call(key.close.label())?
+        // Cleanup is best-effort. Only the hook error is returned by dispose.
+        let _ = execute_lua(mut runtime, mut record, spec, [move id], .None) ?? .Nil
+    }
+    for handle in record.registrations.pickers.keys_view() {
+        runtime.send_request(.Call { owner: record.name.clone(), call: .ClosePicker(handle.value), reply: .None })
+    }
+    for handle in record.registrations.composers.keys_view() {
+        runtime.send_request(.CloseComposer(handle))
+    }
+    if move result is .Err(error) { fail error }
+}
+
+priv fn supersede(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin,
+    key: str
+) -> u64 needs { PluginHost } fails { Error } {
+    if plugin.latest.len() >= MAX_REGISTRATIONS { fail Error { message: "too many latest tasks" } }
+    plugin.next_task += 1
+    let .Some(old) = plugin.latest.replace(key.clone(), plugin.next_task) else { return plugin.next_task }
+    let pending: Vec<(RequestId, str)> = []
+    record.registrations.pending_requests.for_each { id, request =>
+        if request.callback.target is .Task { key: .Some((name, sequence)), .. } && name == key && sequence == old {
+            pending.push((id, request.request.clone()))
+        }
+    }
+    for (id, name) in pending {
+        let spec = required_call(name)?
+        if spec.cancel is .Some(action) {
+            let cancel = read_call(required_call(action)?, [.Int(id.get())], .None)?
+            let _ = execute_call(mut runtime, mut record, move cancel, .None, .Some(record.generation))?
+        } else {
+            retire_request(mut record, id)
+        }
+    }
+    plugin.next_task
+}
+
+priv fn forget_topic(mut record: PluginRecord, topic: str) {
+    let listeners = std.mem.take(mut record.registrations.listeners)
+    listeners.retain { listener =>
+        if !listener.callback.dynamic || listener.event != topic { return true }
+        record.retired_roots.push(handler_root(listener.callback))
+        false
+    }
+    record.registrations.listeners = move listeners
+}
+
+/// Capture registration order before forgetting dynamic listeners for a terminal event.
+priv fn event_handlers(
+    mut runtime: Runtime,
+    event: str,
+    args: std.json.Value
+) -> Vec<Handler> needs { lua.Vm } {
+    let process = event.starts_with("process:")
+    let owner: Option<str> = if process { json_text_field(args, "plugin_name") } else { .None }
+    let exit = process && json_text_field(args, "type") == .Some("exit")
+    let timer: Option<str> = if event == "timeout:callback" { json_text_field(args, "timer_id") } else { .None }
+    let ordered: Vec<(u64, Handler)> = []
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        if owner.is_none() || (owner is .Some(name) && name == record.name) {
+            for listener in record.registrations.listeners {
+                if listener.event == event { ordered.push((listener.order, listener.callback.clone())) }
+            }
+        }
+        if exit || timer.is_some() {
+            finish_event(mut runtime.registry.records[i], event, exit, timer)
+        }
+    }
+    ordered.sort_by { a, b => a.0.cmp(b.0) }
+    let handlers: Vec<Handler> = []
+    for pair in move ordered { handlers.push(move pair.1) }
+    handlers
+}
+
+priv fn ensure_picker_owner(
+    registry: PluginRegistry,
+    record: PluginRecord,
+    id: i32,
+    action: str
+) fails { Error } {
+    let .Some(i) = reply_slot(registry, .Picker(red.config.PickerHandle { value: id })) else { return }
+    let .Some(owner) = registry.records[i] else { return }
+    if owner.name != record.name {
+        fail Error { message: "`$action` cannot mutate picker $id owned by plugin `${owner.name}`" }
+    }
+}
+
+priv fn json_text_field(value: std.json.Value, field: str) -> Option<str> {
+    let item = value.get_view(field)?
+    item.as_str()
+}
+
+priv fn finish_event(mut slot: Option<PluginRecord>, event: str, exit: bool, timer: Option<str>) needs { lua.Vm } {
+    let .Some(record) = slot.take() else { return }
+    if exit { forget_topic(mut record, event) }
+    if timer is .Some(id) {
+        let _ = record.registrations.resources.remove(ResourceKey { close: .CancelTimeout, id: id.clone() })
+    }
+    let old = std.mem.replace(mut slot, move .Some(move record))
+    close_record(move old)
+}

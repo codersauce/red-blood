@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::lsp::client::recorder::scripted;
 
+pub mod rpc;
 pub mod viewport;
 
 /// Recordings stay small enough to read. Tests with more than this measure speed.

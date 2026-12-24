@@ -1,0 +1,147 @@
+// Lazy event activation and isolated callbacks from src/plugin/registry.rs.
+namespace red.plugin
+
+/// Broadcast an event while isolating and quarantining per-plugin failures.
+pub fn Runtime.notify(
+    mut runtime: Runtime,
+    event: str,
+    args: std.json.Value
+) needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    if event.starts_with("panel:event:") {
+        let id: view str = event["panel:event:".len()..]
+        if has_rpc_sessions(runtime.registry) && notify_rpc_text_panel(mut runtime, id, args) { return }
+        if id.starts_with("rpc-text-panel-") && is_rpc_text_panel_host_id(id) { return }
+    }
+    if runtime.registry.pending_plugins != 0 { activate_for_event(mut runtime, event, args) }
+    let failures = run_listeners(mut runtime, event, args)
+    for (name, error) in failures { quarantine_callback(mut runtime, name, error) }
+    if has_rpc_sessions(runtime.registry) { notify_rpc_plugins(mut runtime, event, args) }
+}
+
+pub fn Runtime.notify_plugin(
+    mut runtime: Runtime,
+    plugin: str,
+    event: str,
+    args: std.json.Value
+) needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    // Blood otherwise treats the caller's borrowed name as escaping through activation.
+    let owner = "$plugin"
+    if lua_slot(runtime.registry, owner) is .Some(i)
+        && runtime.registry.records[i] is .Some(record) && record.status is .Pending {
+        let path = record.path.clone()
+        activate_one(mut runtime, owner, path)
+    }
+    let failures = run_plugin_listeners(mut runtime, owner, event, args)
+    for (name, error) in failures { quarantine_callback(mut runtime, name, error) }
+}
+
+pub fn Runtime.notify_picker(
+    mut runtime: Runtime,
+    handle: red.config.PickerHandle,
+    event: red.config.PickerCallback
+) -> bool needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    if rpc_owns_picker(runtime.registry, handle) { return notify_rpc_picker(mut runtime, handle, event)? }
+    let owner = runtime.picker_plugin(handle)
+    let result = try call_picker(mut runtime, handle, event)
+    settle_callback(mut runtime, owner, "plugin_picker_callback_failed", "picker_handle", handle.value.to_i64(), result)
+}
+
+/// Terminal submissions cannot be replayed, even after a failure.
+pub fn Runtime.notify_composer(
+    mut runtime: Runtime,
+    handle: red.config.ComposerHandle,
+    event: red.config.ComposerCallback
+) -> bool needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    let owner = runtime.composer_plugin(handle)
+    let result = try call_composer(mut runtime, handle, event)
+    settle_callback(mut runtime, owner, "plugin_composer_callback_failed", "composer_handle", handle.value.to_i64(), result)
+}
+
+/// A failing callback still consumes the ID and returns true.
+pub fn Runtime.resolve_request(
+    mut runtime: Runtime,
+    request_id: RequestId,
+    payload: std.json.Value
+) -> bool needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    let owner = runtime.request_plugin(request_id)
+    let result = try answer_request(mut runtime, request_id, payload)
+    settle_callback(mut runtime, owner, "plugin_request_callback_failed", "request_id", request_id.get(), result)
+}
+
+priv fn rpc_owns_picker(registry: PluginRegistry, handle: red.config.PickerHandle) -> bool {
+    for slot in registry.records {
+        if slot is .Some(record) && record.rpc is .Some(active)
+            && active.view().resources.pickers.contains(handle) { return true }
+    }
+    false
+}
+
+priv fn activate_for_event(mut runtime: Runtime, event: str, args: std.json.Value) needs { PluginHost } {
+    let trigger = "onEvent:$event"
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        if !(record.status is .Pending) { continue }
+        let .Some(metadata) = record.metadata else { continue }
+        if !metadata.activation_events.contains(event) && !metadata.activation_events.contains(trigger) {
+            continue
+        }
+        let name = record.name.clone()
+        let path = record.path.clone()
+        if record.rpc_activation.is_none() { activate_one(mut runtime, name, path) }
+        if runtime.registry.records[i] is .Some(current) && current.rpc_activation.is_some() {
+            if (try queue_rpc_notification(mut runtime, name, event, args.clone())) is .Err(error) {
+                quarantine_callback(mut runtime, name, error)
+            }
+        }
+    }
+}
+
+priv fn settle_callback(
+    mut runtime: Runtime,
+    owner: Option<str>,
+    event: str,
+    key: str,
+    id: i64,
+    result: Result<bool, Error>
+) -> bool needs { PluginHost } {
+    match result {
+        .Ok(resolved) => resolved,
+        .Err(error) => {
+            let failure = std.json.object()
+            failure.push("error", .Str(error.message.clone()))
+            failure.push("event", .Str(event.clone()))
+            failure.push(key, std.json.Value.from_i64(id))
+            failure.push("plugin", if owner is .Some(name) { .Str(name.clone()) } else { .Null })
+            runtime.host.logger.log_with_level(.Info, failure.finish().encode())
+            if owner is .Some(name) { quarantine_callback(mut runtime, name, error) }
+            true
+        },
+    }
+}
+
+priv fn quarantine_callback(mut runtime: Runtime, name: str, error: Error) needs { PluginHost } {
+    let path = configured_path(runtime.registry, name)
+    quarantine(mut runtime, name, path, "runtime", callback_diagnostic(error))
+}
+
+// The command wrapper in src/plugin/lua/mod.rs:392 has a leading blank
+// line. Blood loads the same wrapper as @red/command.lua without that line.
+// Translate only its outermost traceback frame, never the plugin's message.
+priv fn callback_diagnostic(error: Error) -> Error {
+    let marker = "\n\tred/command.lua:"
+    let suffix = ": in function <red/command.lua:3>"
+    if !error.message.ends_with(suffix) || !error.message.contains("\nstack traceback:") {
+        return error.clone()
+    }
+    let end = error.message.len() - suffix.len()
+    let .Ok(at) = try error.message.rfind(marker) else { return error.clone() }
+    let line = std.num.parse_u64(error.message[at + marker.len()..end]) ?? 0
+    if line < 3 || line > 6 { return error.clone() }
+    let chunk = "src/plugin/lua/mod.rs:392"
+    Error { message: "${error.message[..at]}\n\t$chunk:${line + 1}: in function <$chunk:4>" }
+}

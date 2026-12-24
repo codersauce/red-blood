@@ -1,0 +1,148 @@
+// Deletion, system trash and restore from src/plugin/filesystem.rs.
+namespace red.plugin.filesystem
+
+pub bundle Removals = { Paths, Trash }
+
+/// Trash the batch or delete in order until the first error. Preserve partial
+/// removals and advertise undo only after a successful trash operation.
+priv fn remove(
+    root: std.path.OsPath,
+    operation: std.json.Value,
+    to_trash: bool,
+    open: [Entry]
+) -> FileOperationOutcome needs { Removals } fails { Error } {
+    let outcome = remove_selection(root, operation, open, to_trash)?
+    if to_trash {
+        if outcome.payload.get_view("error") is .Some(.Str(message)) {
+            outcome.payload = failed(Error { message: "could not move item to trash: $message" }).payload
+        } else {
+            let payload = success()
+            if outcome.payload.get_view("removed") is .Some(removed) { payload.push("removed", removed) }
+            payload.push("undo_supported", .Bool(Trash.undo_supported()))
+            outcome.payload = payload.finish()
+        }
+    }
+    outcome
+}
+
+/// Resolve, refuse roots and require every target before snapshotting affected
+/// documents. After mutation fails return an error payload WITH vanished targets
+/// and previously existing documents now missing, including aliases. Never roll back.
+priv fn remove_selection(
+    root: std.path.OsPath,
+    operation: std.json.Value,
+    open: [Entry],
+    to_trash: bool
+) -> FileOperationOutcome needs { Removals } fails { Error } {
+    let targets = resolve_targets(root, operation)?
+    let paths: Vec<std.path.OsPath> = []
+    for entry in targets {
+        refuse_root(root, entry.path)?
+        require_existing(entry.resolved)?
+        paths.push(entry.resolved.clone())
+    }
+    let affected = affected_documents(open, targets)
+    let result = try apply_removal(paths, to_trash)
+    let complete = result.is_ok()
+    let removals: Vec<std.path.OsPath> = []
+    for entry in move targets {
+        if complete || absent(entry.resolved) { removals.push(move entry.path) }
+    }
+
+    // Only selected names go in the payload. Aliases are for the editor.
+    let payload = match result {
+        .Ok(_) => {
+            let object = success()
+            object.push("removed", path_list(relative_paths(root, removals)))
+            object.finish()
+        },
+        .Err(error) => failed(error).payload,
+    }
+    for (index, existed) in affected {
+        let doc: view Entry = open[index]
+        if complete || (existed && absent(doc.path)) {
+            if !removals.any({ path => path_under(doc.path, path) }) { removals.push(doc.path.clone()) }
+        }
+    }
+    FileOperationOutcome { payload: move payload, removals: move removals }
+}
+
+/// Refuse unsupported restore before parsing paths. Resolve targets, list
+/// trash and select the newest matching item for every resolved path before
+/// restoring in resolved path order. A failed batch can leave earlier restores.
+priv fn restore_paths(
+    root: std.path.OsPath,
+    operation: std.json.Value
+) -> FileOperationOutcome needs { Removals } fails { Error } {
+    if !Trash.undo_supported() { fail Error { message: RESTORE_UNSUPPORTED } }
+    let wanted = resolve_targets(root, operation)?
+    wanted.sort_by { a, b => path_order(a.resolved, b.resolved) }
+    let latest = latest_items(wanted)?
+    let selected: Vec<trash.Item> = []
+    let restored: Vec<str> = []
+    for entry in wanted {
+        let path = display_relative(root, entry.path)
+        let .Some(item) = latest.remove(entry.resolved) else {
+            fail Error { message: "no matching trash item for $path" }
+        }
+        selected.push(move item)
+        restored.push(move path)
+    }
+    Trash.restore_all(selected) catch {
+        Error { message } => fail Error { message: "could not restore trash item: $message" }
+    }
+    let payload = success()
+    payload.push("restored", path_list(move restored))
+    FileOperationOutcome { payload: payload.finish() }
+}
+
+/// Unlink symlinks themselves. A failed recursive delete can leave a partial tree.
+priv fn remove_path(path: std.path.OsPath) needs { Paths } fails { Error } {
+    let metadata = std.sys.Fs.stat_os(path) catch { e => fail file_error(e.kind) }
+    if metadata.kind == .Dir {
+        let text = path_text(path)?
+        std.sys.Fs.remove_tree(text) catch { e => fail file_error(e.kind) }
+    } else {
+        std.sys.Fs.remove_os(path) catch { e => fail file_error(e.kind) }
+    }
+}
+
+priv fn affected_documents(open: [Entry], targets: Vec<Entry>) -> Vec<(u64, bool)> needs { Paths } {
+    let affected: Vec<(u64, bool)> = []
+    for i in 0..open.len() {
+        if targets.any({ target => within(open[i], target).is_some() }) {
+            affected.push((i, (try std.sys.Fs.stat_os(open[i].path)).is_ok()))
+        }
+    }
+    affected
+}
+
+priv fn apply_removal(paths: [std.path.OsPath], to_trash: bool) needs { Removals } fails { Error } {
+    if to_trash {
+        Trash.delete_all(paths)?
+    } else {
+        for path in paths { remove_path(path)? }
+    }
+}
+
+priv fn latest_items(wanted: [Entry]) -> Map<std.path.OsPath, trash.Item> needs { Removals } fails { Error } {
+    let names: Set<std.path.OsPath> = []
+    let keys: Set<std.path.OsPath> = []
+    for entry in wanted {
+        if entry.resolved.file_name() is .Some(name) { names.insert(std.path.OsPath.from_bytes(name)) }
+        keys.insert(entry.resolved.clone())
+    }
+    let listed = Trash.list() catch {
+        Error { message } => fail Error { message: "could not inspect trash: $message" }
+    }
+    listed.sort_by { a, b => a.time_deleted.cmp(b.time_deleted) }
+    let latest: Map<std.path.OsPath, trash.Item> = []
+    for item in move listed {
+        let original = item.original_path()
+        let .Some(name) = original.file_name() else { continue }
+        if !names.contains(std.path.OsPath.from_bytes(name)) { continue }
+        let .Ok(entry) = try new_entry(move original) else { continue }
+        if keys.contains(entry.resolved) { latest.insert(move entry.resolved, move item) }
+    }
+    latest
+}

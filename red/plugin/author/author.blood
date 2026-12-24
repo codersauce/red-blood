@@ -1,0 +1,270 @@
+// Offline author tools from src/plugin/author/mod.rs. The same binary supplies
+// the interpreter, reference and examples and supervises each draft in an isolated editor process.
+namespace red.plugin
+
+priv struct AuthorPackage {
+    priv id: str
+    priv path: str
+    priv source: str
+    priv manifest: Option<PluginPackageManifest>
+}
+
+// Bound both the number and combined source size of local tests.
+priv const MAX_AUTHOR_TEST_FILES: u64 = 128
+priv const MAX_AUTHOR_TEST_BYTES: u64 = 4 * 1024 * 1024
+
+pub fn author_help(
+    catalog: red.assets.lua_catalog.Catalog,
+    mut bundled: red.assets.Bundled,
+    query: str
+) -> std.json.Value needs { red.assets.Data } {
+    let result = std.json.object()
+    if query.starts_with("skill ") {
+        if (try author_show_guide(mut bundled, query[6..])) is .Ok(guide) {
+            result.push("guide", .Str(guide.to_owned()))
+        } else { result.push("guide", .Null) }
+    } else if query.starts_with("example ") {
+        match move (try author_find_template(mut bundled, query[8..])) {
+            .Ok(template) => {
+                result.push("source", .Str(move template.code))
+                result.push("test", .Str(move template.r#test))
+            },
+            .Err(error) => result.push("error", .Str(move error.message)),
+        }
+    } else if query.starts_with("events ") {
+        return catalog.events(query[7..])
+    } else if catalog.describe_event(query) is .Some(event) {
+        return move event
+    } else if (try catalog.lookup(query)) is .Ok(symbol) {
+        let example: std.json.Value = .Null
+        if symbol.recipe is .Some(id) && (try author_find_template(mut bundled, id)) is .Ok(template) {
+            example = .Str(move template.code)
+        }
+        result.push("example", example)
+        result.push("signature", .Str(symbol.signature()))
+        result.push("symbol", author_sorted(recorded_scalar(symbol)))
+    } else {
+        result.push("matches", author_sorted(recorded_scalar(catalog.search(query))))
+    }
+    result.finish()
+}
+
+priv fn author_bundled(bundled: red.assets.Bundled, name: str) -> str fails { Error } {
+    if name.is_empty() { fail Error { message: "invalid bundle name" } }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '_' | '-') {
+            fail Error { message: "invalid bundle name" }
+        }
+    }
+    red.assets.bundled_plugin_specifier(bundled, "$name.lua")
+        ?? fail Error { message: "no bundled Lua plugin $name" }
+}
+
+priv fn author_load(
+    mut bundled: red.assets.Bundled,
+    path: str
+) -> AuthorPackage needs { SourceFiles } fails { Error } {
+    if path.starts_with("@") {
+        let id = path[1..].clone()
+        let entry = author_bundled(bundled, id)?
+        let .Some(text) = red.assets.bundled_plugin_contents(mut bundled, entry) else {
+            fail Error { message: "no bundled Lua plugin $id" }
+        }
+        let source = text.to_owned()
+        return AuthorPackage { id, path: move entry, source, manifest: .None }
+    }
+
+    let target = std.path.OsPath.from_str(path)
+    let directory = if author_directory(target) {
+        // Rust Path equality ignores a trailing separator on a package directory.
+        let end = std.path.trim_slashes(path)
+        if end != 0 && end < path.len() { target = std.path.OsPath.from_str(path[..end]) }
+        target.clone()
+    } else {
+        let parent = target.parent() ?? fail Error { message: "no package directory" }
+        std.path.OsPath.from_bytes(parent)
+    }
+    // module_package starts at the parent of its argument.
+    if module_package(directory.join_str(red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE)) is .Some(root) {
+        return author_package_entry(target, root)?
+    }
+    let entry = author_loose_entry(target)
+    if !is_entry(entry) { fail Error { message: "expected a Lua entry or package directory" } }
+    let name = if entry.file_name() is .Some(file) && file.eq("init.lua") {
+        directory.file_name()
+    } else { entry.file_stem() }
+    let .Some(bytes) = name else { fail Error { message: "missing plugin name" } }
+    let id = std.text.from_utf8_lossy(bytes)
+    AuthorPackage { id, path: entry.to_str_lossy(), source: author_read_entry(entry)?, manifest: .None }
+}
+
+priv fn author_tests(
+    package: AuthorPackage,
+    mut bundled: red.assets.Bundled
+) -> Vec<(str, str)> needs { SourceFiles } fails { Error } {
+    if red.assets.is_bundled_plugin_specifier(package.path) {
+        return red.assets.lua_tests(mut bundled, package.id)
+    }
+    let tests = module_root(std.path.OsPath.from_str(package.path)).join_str("tests")
+    if !author_directory(tests) { return [] }
+    if author_symlink(tests.to_str_lossy()) {
+        fail Error { message: "test directory must be inside the plugin" }
+    }
+    let files = author_test_files(tests)?
+    let sources: Vec<(str, str)> = []
+    let total: u64 = 0
+    for file in files {
+        let source = author_read_entry(file)?
+        total += source.len()
+        if total > MAX_AUTHOR_TEST_BYTES { fail Error { message: "test sources exceed 4 MiB" } }
+        sources.push((file.to_str_lossy(), move source))
+    }
+    move sources
+}
+
+priv fn author_absolute(path: str) -> str needs { AuthorPaths } fails { Error } {
+    if path.starts_with("@") { return path.clone() }
+    if path.is_empty() { fail Error { message: "cannot make an empty path absolute" } }
+    // std::path::absolute drops redundant separators and dots but preserves
+    // parent components, which may cross a symlink when opened in the worker.
+    let result = if path.starts_with("/") {
+        if path.starts_with("//") && !path.starts_with("///") { "//" } else { "/" }
+    } else { std.sys.Fs.resolve(".") catch { error => fail author_io(error.kind) } }
+    for part in path.split_views("/") {
+        if part.is_empty() || part == "." { continue }
+        if !result.ends_with("/") { result.push("/") }
+        result.push(part)
+    }
+    if path.ends_with("/") && !result.ends_with("/") { result.push("/") }
+    move result
+}
+
+priv fn author_io(kind: std.sys.IoKind) -> Error {
+    Error { message: red.assets.read_error_message(kind) }
+}
+
+priv fn author_directory(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(stat) && stat.kind == .Dir
+}
+
+priv fn author_package_entry(
+    target: std.path.OsPath,
+    root: std.path.OsPath
+) -> AuthorPackage needs { SourceFiles } fails { Error } {
+    let expected = "expected entry = \"init.lua\" in red-plugin.toml"
+    let manifest = PluginPackageManifest.load(root) catch {
+        error => {
+            // The port's manifest validator rejects Husk before the author's Lua check.
+            if error.message == UNSUPPORTED_HUSK { fail Error { message: expected } }
+            fail Error { message: error.message }
+        }
+    }
+    if !manifest.uses_lua() { fail Error { message: expected } }
+    let entry = manifest.script_entry(root) ?? fail Error { message: "missing plugin name" }
+    if target != root && target != entry && target != root.join_str(red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE) {
+        fail Error { message: "check the package directory or its declared entry" }
+    }
+    AuthorPackage {
+        id: manifest.plugin.id.as_str().to_owned(), path: entry.to_str_lossy(),
+        source: author_read_entry(entry)?, manifest: .Some(move manifest)
+    }
+}
+
+priv fn author_loose_entry(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } {
+    if !author_directory(path) { return path.clone() }
+    if path.with_extension_str("lua") is .Some(adjacent) && package_file(adjacent) {
+        return move adjacent
+    }
+    path.join_str("init.lua")
+}
+
+priv fn author_test_files(
+    tests: std.path.OsPath
+) -> Vec<std.path.OsPath> needs { std.sys.Fs } fails { Error } {
+    let listing = std.sys.Fs.list_lossless(tests.to_str_lossy()) catch {
+        error => fail author_io(error.kind)
+    }
+    let files: Vec<std.path.OsPath> = []
+    for entry in listing.entries {
+        author_add_test(mut files, tests.join_str(entry.name))?
+    }
+    for raw in listing.invalid { author_add_test(mut files, tests.join(raw))? }
+    files.sort()
+    move files
+}
+
+priv fn author_add_test(
+    mut files: Vec<std.path.OsPath>,
+    move file: std.path.OsPath
+) needs { std.sys.Fs } fails { Error } {
+    if !is_entry(file) { return }
+    if files.len() >= MAX_AUTHOR_TEST_FILES { fail Error { message: "invalid test source" } }
+    let stat = std.sys.Fs.stat_os(file) catch { error => fail author_io(error.kind) }
+    if stat.kind != .File { fail Error { message: "invalid test source" } }
+    files.push(move file)
+}
+
+// create_dir_all tries the leaf first. A file at the leaf yields EEXIST,
+// while a file in an ancestor yields ENOTDIR.
+priv fn author_create_directories(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    std.sys.Fs.create_dir(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => std.sys.Fs.make_dir_all(path)?,
+        error => {
+            if !author_directory(std.path.OsPath.from_str(path)) { fail error }
+        },
+    }
+}
+
+// ModuleFiles exposes only the outer context used by the registry. The CLI
+// prints the cause too. Inspect metadata on failure, never reopen the source.
+priv fn author_read_entry(path: std.path.OsPath) -> str needs { SourceFiles } fails { Error } {
+    read_entry(path) catch {
+        error => {
+            let context = error.message
+            if !context.starts_with("read Lua source ") && !context.starts_with("open module root ") {
+                fail error
+            }
+            let stat = std.sys.Fs.stat_os(path) catch {
+                cause => fail Error { message: "$context: ${red.assets.read_error_message(cause.kind)}" }
+            }
+            if stat.kind == .Symlink && author_link_escapes(path) {
+                fail Error { message: "$context: a path led outside of the filesystem" }
+            }
+            fail error
+        }
+    }
+}
+
+priv fn author_link_escapes(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    let target = std.sys.Fs.read_link(path.to_str_lossy()) ?? return false
+    if target.starts_with("/") { return true }
+    let depth: u64 = 0
+    if module_package(path) is .Some(root) {
+        let relative = std.text.from_utf8_lossy(path.view_of()[root.len()..])
+        for component in relative.split_views("/") {
+            if !component.is_empty() { depth += 1 }
+        }
+        depth = depth.saturating_sub(1)
+    }
+    for part in target.split_views("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if depth == 0 { return true }
+            depth -= 1
+        } else { depth += 1 }
+    }
+    false
+}
+
+priv fn author_symlink(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)) is .Ok(stat) && stat.kind == .Symlink
+}
+
+priv fn author_write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o666)?
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, text)?
+}

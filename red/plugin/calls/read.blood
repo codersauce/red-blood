@@ -1,0 +1,197 @@
+// Argument dispatch and coercions from src/plugin/runtime.rs.
+// Preserve the argument count. InlayHints() omits the range, but nil must decode as null.
+namespace red.plugin
+
+/// Dispatch by reader after the ownership and staging checks.
+pub fn read_call(
+    spec: CallSpec,
+    args: [lua.Data],
+    handlers: Option<view DialogHandlers>
+) -> HostCall fails { Error } {
+    match spec.reader {
+        .Editor => read_editor_call(spec.name, args)?,
+        .Agent => read_agent_call(spec.name, args)?,
+        .Request => read_request_call(spec.name, args)?,
+        .Dialog => read_dialog_call(spec.name, args, handlers)?,
+        .Surface => read_surface_call(spec.name, args)?,
+        .Panel => read_panel_call(spec.name, args)?,
+    }
+}
+
+/// A supplied null still counts as an argument.
+priv fn require_arg(
+    args: [lua.Data],
+    index: u64,
+    message: str
+) -> view lua.Data from { args } fails { Error } {
+    if index >= args.len() { fail Error { message: message.clone() } }
+    args[index]
+}
+
+priv fn required_string(args: [lua.Data], index: u64, action: str) -> str fails { Error } {
+    require_string_arg(args, index, "`$action` argument $index must be a string")?
+}
+
+priv fn required_value_array(
+    args: [lua.Data],
+    index: u64,
+    action: str
+) -> [lua.Data] from { args } fails { Error } {
+    if index < args.len() && args[index] is .Array(items) { return items.view_of() }
+    fail Error { message: "`$action` argument $index must be an array" }
+}
+
+priv fn require_string_arg(args: [lua.Data], index: u64, message: str) -> str fails { Error } {
+    let .Some(text) = string_arg(args, index) else { fail Error { message: message.clone() } }
+    move text
+}
+
+/// Value::as_str accepts only strings, including the empty string.
+priv fn string_arg(args: [lua.Data], index: u64) -> Option<str> {
+    if index < args.len() && args[index] is .String(text) { return .Some(text.clone()) }
+    .None
+}
+
+priv fn nonempty(move text: Option<str>) -> Option<str> {
+    if text is .Some(s) && s.is_empty() { return .None }
+    move text
+}
+
+priv fn field_string(value: lua.Data, name: str) -> Option<str> {
+    .Some(value_field_string(value, name)?.to_owned())
+}
+
+priv fn argument_field(args: [lua.Data], index: u64, name: str) -> Option<str> {
+    if index >= args.len() { return .None }
+    field_string(args[index], name)
+}
+
+/// Unlike string_arg, format non-strings for display.
+priv fn text_arg(args: [lua.Data], index: u64) -> str {
+    if index < args.len() { value_to_string(args[index]) } else { "" }
+}
+
+priv fn bool_arg(args: [lua.Data], index: u64, fallback: bool) -> bool {
+    if index < args.len() && args[index] is .Bool(flag) { return flag }
+    fallback
+}
+
+priv fn u64_arg(args: [lua.Data], index: u64) -> Option<u64> {
+    if index < args.len() { value_to_u64(args[index]) } else { .None }
+}
+
+priv fn i32_arg(args: [lua.Data], index: u64) -> Option<i32> {
+    if index < args.len() { value_to_i32(args[index]) } else { .None }
+}
+
+/// Both cancellation actions convert through an unsigned integer before RequestId.
+priv fn cancellation_id(args: [lua.Data], action: str) -> RequestId fails { Error } {
+    if u64_arg(args, 0) is .Some(id) && id <= std.i64.MAX.to_u64() {
+        return RequestId.from_raw(id.to_i64())
+    }
+    fail Error { message: "$action requires a request id" }
+}
+
+priv fn first_json(args: [lua.Data]) -> std.json.Value fails { Error } {
+    host_json(require_arg(args, 0, "host action expected a JSON event payload")?)
+}
+
+priv fn json_arg(args: [lua.Data], index: u64) -> std.json.Value {
+    if index < args.len() { host_json(args[index]) } else { .Null }
+}
+
+/// Only opaque payloads need a JSON tree. Lua has already sorted object keys.
+priv fn host_json(value: lua.Data) -> std.json.Value {
+    match value {
+        .Nil | .Null => .Null,
+        .Bool(flag) => .Bool(flag),
+        .Int(n) => std.json.Value.from_i64(n),
+        .Float(n) => .Number(std.json.Number { text: json_float(n) }),
+        .String(text) => .Str(text.clone()),
+        .Array(items) => {
+            let values: buf<std.json.Value> = std.buf.new()
+            for item in items { values.push(host_json(item)) }
+            .List(move values)
+        },
+        .Object(fields) => {
+            let keys: buf<str> = std.buf.new()
+            let values: buf<std.json.Value> = std.buf.new()
+            for field in fields {
+                keys.push(field.name.clone())
+                values.push(host_json(field.value))
+            }
+            .Object { keys: move keys, values: move values }
+        },
+    }
+}
+
+priv fn value_to_string(value: lua.Data) -> str {
+    match value {
+        .Null | .Nil => "",
+        .String(text) => text.clone(),
+        .Bool(flag) => "$flag",
+        .Int(n) => "$n",
+        .Float(n) => display_float(n),
+        .Array(_) | .Object(_) => host_json(value).encode(),
+    }
+}
+
+/// serde_json keeps integral floats distinct and signs positive exponents.
+priv fn json_float(n: f64) -> str {
+    let text = ""
+    text.push_f64_shortest(n)
+    if text.contains("e") && !text.contains("e-") { return text.replace("e", "e+") }
+    text
+}
+
+/// Rust Display expands the shortest decimal without an exponent or trailing .0.
+priv fn display_float(n: f64) -> str {
+    let text = ""
+    text.push_f64_shortest_compact(n)
+    let .Ok(at) = try text.find("e") else { return text }
+
+    let start: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let mantissa: view str = text[start..at]
+    let digits = ""
+    for c in mantissa.chars() {
+        if c != '.' { digits.push_char(c) }
+    }
+    // The exponent was emitted by push_f64_shortest_compact for a finite f64.
+    let .Some(exponent) = (try std.num.parse_i64(text[at + 1..])).ok() else {
+        assert false
+        return text
+    }
+    let result = if start == 1 { "-" } else { "" }
+    if exponent < 0 {
+        result.push("0.")
+        for i in 1..(-exponent).to_u64() { result.push("0") }
+        result.push(digits)
+    } else {
+        result.push(digits)
+        for i in digits.len()..exponent.to_u64() + 1 { result.push("0") }
+    }
+    result
+}
+
+/// Accept integers, nonnegative floats and decimal strings.
+priv fn value_to_u64(value: lua.Data) -> Option<u64> {
+    match value {
+        .Int(n) if n >= 0 => .Some(n.to_u64()),
+        .Float(n) if n >= 0.0 => .Some(n.to_u64()),
+        .String(text) => (try std.num.parse_u64(text)).ok(),
+        _ => .None,
+    }
+}
+
+/// Negative integers and strings are allowed. Negative floats are refused.
+priv fn value_to_i32(value: lua.Data) -> Option<i32> {
+    match value {
+        .Int(n) if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() => .Some(n.to_i32()),
+        .Float(n) => {
+            if n >= 0.0 && n <= std.i32.MAX.to_f64() { return .Some(n.to_i32()) }
+            .None
+        },
+        .String(text) => (try std.num.parse_i32(text)).ok(),
+        _ => .None,
+    }
+}

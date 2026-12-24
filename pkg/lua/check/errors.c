@@ -60,6 +60,11 @@ static void metamethods(void) {
     assert(run_script("local a <close> = t; error('unwind')", RED_CALL) == RED_ERROR);
     assert(run_script("error(t)", RED_START) == RED_ERROR);
     assert(run_script("error(t)", RED_CALL) == RED_ERROR);
+    assert(run_script("return 1", RED_START_ENTRY) == RED_OK);
+    assert(run_script("error(t)", RED_START_ENTRY) == RED_ERROR);
+    assert(run_script("local a = missing.field", RED_START_ENTRY) == RED_ERROR);
+    assert(run_script("local a <close> = t; error('unwind')", RED_START_ENTRY) == RED_ERROR);
+    assert(run_script("local a <close> = t; coroutine.yield()", RED_START_ENTRY) == RED_OK);
     assert(run_script("setmetatable({}, {__gc=function() error('gc') end}); collectgarbage()",
                       RED_CALL) == RED_OK);
     assert(run_script(

@@ -1,0 +1,255 @@
+// Transcript queries, match offsets, highlights and the search bar. From src/plugin/panel.rs.
+namespace red.plugin
+
+@derive(Copy, Eq)
+priv enum TextPanelSearchDirection {
+    Forward
+    Backward
+}
+
+priv struct TextPanelSearchQuery {
+    priv text: str
+    priv direction: TextPanelSearchDirection
+}
+
+@derive(Copy)
+priv struct TextPanelSearchOrigin {
+    priv cursor: u64
+    priv initialized: bool
+    priv preferred_column: Option<u64>
+    priv viewport: red.ui.FollowTailViewport
+    priv selected_link: Option<u64>
+}
+
+priv struct TextPanelSearchSession {
+    priv input: red.ui.PromptBuffer
+    priv query: TextPanelSearchQuery
+    priv origin: TextPanelSearchOrigin
+}
+
+@derive(Default)
+priv struct TextPanelSearch {
+    priv active: Option<TextPanelSearchSession>
+    priv last: Option<TextPanelSearchQuery>
+    priv visible: bool
+}
+
+/// Owned by one assembled layout and cleared whenever its row index changes.
+priv struct TextPanelSearchCache {
+    priv query: str
+    priv matches: Vec<TextPanelRange>
+}
+
+@derive(Copy)
+priv struct TextPanelSearchCell {
+    priv bytes: TextPanelRange
+    priv offset: u64
+}
+
+@derive(Copy)
+priv struct TextPanelSearchHighlights {
+    priv matches: [TextPanelRange]
+    priv current: Option<u64>
+    priv normal_style: red.theme.Style
+    priv current_style: red.theme.Style
+}
+
+/// The query and counter share one existing chrome row. Long queries scroll to
+/// keep their input cursor visible without changing transcript geometry.
+priv struct TextPanelSearchBar {
+    priv prefix: str
+    priv text: str
+    priv suffix: str
+    priv suffix_column: u64
+    priv cursor_column: Option<u64>
+}
+
+// Reserve the prefix, three query columns and a gap before showing the counter.
+priv const SEARCH_BAR_MIN_QUERY_COLUMNS: u64 = 5
+
+priv fn reverse_panel_search(direction: TextPanelSearchDirection) -> TextPanelSearchDirection {
+    match direction {
+        .Forward => .Backward
+        .Backward => .Forward
+    }
+}
+
+priv fn panel_search_prefix(direction: TextPanelSearchDirection) -> str {
+    match direction {
+        .Forward => "/"
+        .Backward => "?"
+    }
+}
+
+priv fn text_panel_search_query(
+    search: TextPanelSearch
+) -> Option<view TextPanelSearchQuery> from { search } {
+    let active: view Option<TextPanelSearchSession> = search.active
+    if active is .Some(session) { return .Some(session.query) }
+    if search.visible && search.last is .Some(query) { return .Some(query) }
+    .None
+}
+
+priv fn text_panel_search_match(
+    matches: [TextPanelRange],
+    cursor: u64,
+    direction: TextPanelSearchDirection,
+    count: u64
+) -> Option<u64> {
+    let length = matches.len()
+    if length == 0 { return .None }
+    let step = count.saturating_sub(1) % length
+    match direction {
+        .Forward => {
+            let after = matches.partition_point { found => found.start <= cursor }
+            .Some((after + step) % length)
+        }
+        .Backward => {
+            let after = matches.partition_point { found => found.start < cursor }
+            .Some((after + length - 1 - step) % length)
+        }
+    }
+}
+
+priv fn current_text_panel_search_match(matches: [TextPanelRange], cursor: u64) -> Option<u64> {
+    let index = matches.partition_point { found => found.end <= cursor }
+    if index < matches.len() && matches[index].start <= cursor { return .Some(index) }
+    .None
+}
+
+/// Matches literal visible text, retaining grapheme offsets for cursor movement
+/// and highlighting. Soft-wrapped rows join without introducing fake newlines.
+priv fn text_layout_find_search_matches(
+    layout: TextPanelLayout,
+    query: str
+) -> Vec<TextPanelRange> {
+    let matches: Vec<TextPanelRange> = []
+    if query.is_empty() { return move matches }
+    for rows in layout.searchable_rows {
+        let text = ""
+        let cells: Vec<TextPanelSearchCell> = []
+        let hard_break = false
+        for row in rows.start..rows.end {
+            if row >= layout.rows.len() { continue }
+            let line = text_layout_line(layout, row)
+            if line.chrome_only { continue }
+            if hard_break { text.push("\n") }
+            for index in 0..line.cells.len() {
+                let cell: view TextPanelLayoutCell = line.cells[index]
+                text.push(cell.copy_prefix)
+                let start = text.len()
+                text.push(cell.text)
+                cells.push(TextPanelSearchCell {
+                    bytes: TextPanelRange { start, end: text.len() },
+                    offset: layout.rows[row].first + index
+                })
+            }
+            hard_break = line.break_after == .Hard
+        }
+        append_text_panel_search_matches(mut matches, text, cells, query)
+    }
+    move matches
+}
+
+priv fn prepare_text_panel_matches(mut layout: TextPanelLayout, query: str) {
+    if layout.search_cache is .Some(cache) && cache.query == query { return }
+    let matches = text_layout_find_search_matches(layout, query)
+    layout.search_cache = .Some(TextPanelSearchCache { query: query.clone(), matches: move matches })
+}
+
+/// Borrow after prepare_text_panel_matches, including for an empty query.
+priv fn text_panel_search_matches(layout: TextPanelLayout) -> [TextPanelRange] from { layout } {
+    let assert .Some(cache) = layout.search_cache
+    cache.matches.view_of()
+}
+
+priv fn text_panel_search_highlights(
+    matches: [TextPanelRange],
+    cursor: u64,
+    theme: red.theme.Theme,
+    palette: red.theme.SurfacePalette
+) -> TextPanelSearchHighlights from { matches } {
+    let background = tint_color(
+        palette.accent.fg ?? red.theme.Color.default(),
+        palette.surface.bg ?? red.theme.Color.default(),
+        90
+    )
+    let fallback = red.theme.Style { bg: .Some(background), ..red.theme.Style.default() }
+    TextPanelSearchHighlights {
+        matches,
+        current: current_text_panel_search_match(matches, cursor),
+        normal_style: theme.find_match_highlight_style ?? theme.find_match_style ?? fallback,
+        current_style: theme.find_match_style ?? theme.list_selection_style()
+    }
+}
+
+priv fn text_panel_search_style_at(
+    highlights: TextPanelSearchHighlights,
+    offset: u64
+) -> Option<red.theme.Style> {
+    let index = current_text_panel_search_match(highlights.matches, offset)?
+    if highlights.current == .Some(index) { return .Some(highlights.current_style) }
+    .Some(highlights.normal_style)
+}
+
+priv fn text_panel_search_bar(
+    search: TextPanelSearch,
+    matches: [TextPanelRange],
+    cursor: u64,
+    width: u64
+) -> Option<TextPanelSearchBar> {
+    let query = text_panel_search_query(search)?
+    let current = if current_text_panel_search_match(matches, cursor) is .Some(index) {
+        index + 1
+    } else { 0 }
+    let suffix = if search.active.is_some() {
+        "$current/${matches.len()}"
+    } else {
+        "n/N · $current/${matches.len()}"
+    }
+    let suffix_width = red.text.unicode_utils.display_width(suffix)
+    let show_suffix = width >= suffix_width.saturating_add(SEARCH_BAR_MIN_QUERY_COLUMNS)
+    let suffix_column = if show_suffix { width - suffix_width } else { width }
+    let query_width = suffix_column.saturating_sub(if show_suffix { 2 } else { 1 })
+
+    let start: u64 = 0
+    let cursor_column: Option<u64> = .None
+    if search.active is .Some(session) {
+        let cursor_byte = red.text.unicode_utils.grapheme_to_byte(query.text, session.input.cursor())
+        let before = red.text.unicode_utils.truncate_display_width_from_end(
+            query.text[..cursor_byte], query_width.saturating_sub(1)
+        )
+        start = cursor_byte - before.len()
+        let column = 1 + red.text.unicode_utils.display_width(before)
+        cursor_column = .Some(std.num.min(column, width.saturating_sub(1)))
+    }
+    .Some(TextPanelSearchBar {
+        prefix: panel_search_prefix(query.direction),
+        text: red.text.unicode_utils.truncate_display_width(query.text[start..], query_width),
+        suffix: if show_suffix { move suffix } else { "" },
+        suffix_column,
+        cursor_column
+    })
+}
+
+// Prefixes and hard breaks are searchable bytes but have no cursor offsets.
+// A match must touch a cell to be visible and uses the whole grapheme at either end.
+priv fn append_text_panel_search_matches(
+    mut matches: Vec<TextPanelRange>,
+    text: str,
+    cells: [TextPanelSearchCell],
+    query: str
+) {
+    let from: u64 = 0
+    while (try text.find_from(query, from)).ok() is .Some(start) {
+        let end = start + query.len()
+        let first = cells.partition_point { cell => cell.bytes.end <= start }
+        let after = cells.partition_point { cell => cell.bytes.start < end }
+        if first < after {
+            matches.push(TextPanelRange {
+                start: cells[first].offset, end: cells[after - 1].offset + 1
+            })
+        }
+        from = end
+    }
+}

@@ -1,0 +1,182 @@
+// Owner isolation, one-shot handlers and stale dialogs from src/plugin/runtime.rs.
+// Lua retirement queues explicit closes, as in src/plugin/lua/tests.rs and lifecycle.jsonl.
+namespace red.plugin
+
+test "Callback pickers are owner isolated and cleaned up" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "first", owner_picker("FirstPicker", "first"))?
+        load_test_plugin(mut runtime, "second", owner_picker("SecondPicker", "second"))?
+        call_command(mut runtime, "FirstPicker")?
+        let (first, first_item) = expect_picker(mut runtime)
+        call_command(mut runtime, "SecondPicker")?
+        let (second, second_item) = expect_picker(mut runtime)
+        assert first != second
+        call_picker(mut runtime, second, .Selected(second_item))?
+        expect_print(mut runtime, "second:one")
+        call_picker(mut runtime, first, .Selected(first_item))?
+        expect_print(mut runtime, "first:one")
+        call_command(mut runtime, "FirstPicker")?
+        let (stale, _) = expect_picker(mut runtime)
+        runtime.unload_plugin("first")?
+        assert !call_picker(mut runtime, stale, .Cancelled)?
+    }
+}
+
+test "Callback composers are typed one shot and cleaned up" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "owner", """
+            red.command{name="ScopedComposer", run=function()
+                red.ui.open_composer("Prompt", "draft", {"recent"}, {
+                    submitted=function(prompt) red.ui.message("submitted:" .. prompt) end,
+                    cancelled=function() red.ui.message("cancelled") end
+                })
+            end}
+            """)?
+        let submitted = open_scoped_composer(mut runtime)?
+        assert call_composer(mut runtime, submitted, .Submitted("exact"))?
+        expect_print(mut runtime, "submitted:exact")
+        assert !call_composer(mut runtime, submitted, .Cancelled)?
+        let cancelled = open_scoped_composer(mut runtime)?
+        assert call_composer(mut runtime, cancelled, .Cancelled)?
+        expect_print(mut runtime, "cancelled")
+        let stale = open_scoped_composer(mut runtime)?
+        runtime.unload_plugin("owner")?
+        assert !call_composer(mut runtime, stale, .Cancelled)?
+    }
+}
+
+test "Composer submission is delivered only to the plugin that opened it" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "owner", """
+            red.command{name="OpenComposer", run=function()
+                red.ui.open_agent_composer("Private prompt", 919, "draft", {"recent"})
+            end}
+            red.on("composer:submitted:919", function(_, prompt) red.ui.message("owner:" .. prompt) end)
+            """)?
+        load_test_plugin(mut runtime, "observer", """
+            red.on("composer:submitted:919", function(_, prompt) red.ui.message("observer:" .. prompt) end)
+            """)?
+        call_command(mut runtime, "OpenComposer")?
+        let assert .Call { owner, call: .OpenAgentComposer { title, id, query, history }, .. } = next_effect(mut runtime)?
+        assert title == .Some("Private prompt")
+        assert id == 919
+        assert query == "draft"
+        assert history == ["recent"]
+        assert owner == "owner"
+        let prompt = std.json.Value.Str("private prompt\n  with whitespace  ")
+        assert run_plugin_listeners(mut runtime, owner, "composer:submitted:919", prompt).is_empty()
+        expect_print(mut runtime, "owner:private prompt\n  with whitespace  ")
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "A retained picker closure survives only a failed reload" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let source = """
+            local label = "original"
+            red.command{name="Pick", run=function()
+                red.ui.open_picker("Items", {{id="row", label="Row", data={}}}, {},
+                    {cancelled=function() red.ui.message(label) end})
+            end}
+            """
+        load_test_plugin(mut runtime, "owner", source)?
+        let outcomes: Vec<bool> = [false, true]
+        for succeeds in outcomes {
+            call_command(mut runtime, "Pick")?
+            let (handle, _) = expect_picker(mut runtime)
+            let broken = "red.lifecycle('activate', function() red.ui.message('partial') error('broken') end)"
+            let replacement: view str = if succeeds { source } else { broken }
+            assert (try load_test_plugin(mut runtime, "owner", replacement)).is_ok() == succeeds
+            if succeeds { expect_picker_close(mut runtime, handle) }
+            assert runtime.try_recv_request().is_none()
+            assert call_picker(mut runtime, handle, .Cancelled)? == !succeeds
+            if !succeeds { expect_print(mut runtime, "original") }
+        }
+    }
+}
+
+test "Callback picker handles from an old plugin generation are stale" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let source = """
+            red.command{name="OpenGenerationPicker", run=function()
+                red.ui.open_picker("Items", {{id="one", label="One", data={}}}, {},
+                    {cancelled=function() red.ui.message("cancelled") end})
+            end}
+            """
+        load_test_plugin(mut runtime, "owner", source)?
+        call_command(mut runtime, "OpenGenerationPicker")?
+        let (stale, _) = expect_picker(mut runtime)
+        load_test_plugin(mut runtime, "owner", source)?
+        expect_picker_close(mut runtime, stale)
+        assert !call_picker(mut runtime, stale, .Cancelled)?
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Callback picker rejects non function handlers before publishing dialog" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let source = """
+            red.lifecycle("activate", function()
+                red.ui.open_picker("Items", {{id="one", label="One", data={}}}, {},
+                    {selected="not a callback"})
+            end)
+            """
+        // OpenPicker with a string selected handler in fixtures/calls.jsonl.
+        let error = (try load_test_plugin(mut runtime, "invalid-picker", source)).err().get()?
+        assert error.message.contains("error converting Lua string to function")
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Terminal picker handler is consumed before callback failure" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "failing-picker", """
+            red.command{name="FailingPicker", run=function()
+                red.ui.open_picker("Items", {{id="one", label="One", data={}}}, {},
+                    {selected=function() error("broken") end})
+            end}
+            """)?
+        call_command(mut runtime, "FailingPicker")?
+        let (handle, item) = expect_picker(mut runtime)
+        let event = red.config.PickerCallback.Selected(item)
+        assert (try call_picker(mut runtime, handle, event)).is_err()
+        assert !call_picker(mut runtime, handle, event)?
+    }
+}
+
+priv fn owner_picker(command: str, prefix: str) -> str {
+    """
+    red.command{name="$command", run=function()
+        red.ui.open_picker("Items", {{id="one", label="One", data={}}}, {},
+            {selected=function(item) red.ui.message("$prefix:" .. item.id) end})
+    end}
+    """
+}
+
+priv fn open_scoped_composer(
+    mut runtime: Runtime
+) -> red.config.ComposerHandle needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound } {
+    call_command(mut runtime, "ScopedComposer")?
+    let assert .Call {
+        owner, call: .OpenComposer { title, query, history }, reply: .Composer(handle)
+    } = next_effect(mut runtime)?
+    assert owner == "owner"
+    assert title == "Prompt"
+    assert query == "draft"
+    assert history == ["recent"]
+    handle
+}

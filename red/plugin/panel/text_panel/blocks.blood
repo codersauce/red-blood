@@ -1,0 +1,218 @@
+// Source replacement, streaming deltas and syntax colors. From src/plugin/panel.rs.
+// Each occurrence owns its cache, even if a plugin repeats a block ID.
+namespace red.plugin
+
+/// Drop rendered when source (including id, role, format or language) or
+/// syntax captures change. Width and picker mode are checked on demand.
+priv struct TextPanelCachedBlock {
+    priv prefix: TextPanelPrefix = TextPanelPrefix { rows: 0, cards: 0, searchable: 0, len: 0 }
+    priv source: TextPanelBlock
+    priv styles: Vec<red.syntax.highlighter.StyleInfo>
+    priv rendered: Option<TextPanelRendered>
+}
+
+priv fn text_panel_update_blocks(
+    mut panel: TextPanel,
+    move blocks: Vec<TextPanelBlock>,
+    panel_height: u64,
+    panel_width: u64
+) needs { red.syntax.highlighter.Queries } {
+    replace_text_panel_blocks(mut panel.current.layout, move blocks)
+    clear_text_panel_block_styles(mut panel.current.layout)
+    settle_text_panel_update(mut panel, panel_height, panel_width, true)
+}
+
+priv fn text_panel_append_delta(
+    mut panel: TextPanel,
+    block_id: str,
+    delta: str,
+    panel_height: u64,
+    panel_width: u64
+) needs { red.syntax.highlighter.Queries } {
+    let _ = append_text_panel_delta(mut panel.current.layout, block_id, delta)
+    clear_text_panel_block_styles(mut panel.current.layout)
+    settle_text_panel_update(mut panel, panel_height, panel_width, false)
+}
+
+priv fn text_panel_update_blocks_with_highlighter(
+    mut panel: TextPanel,
+    move blocks: Vec<TextPanelBlock>,
+    mut highlighter: red.syntax.highlighter.Highlighter,
+    store: red.syntax.highlighter.LanguageStore,
+    panel_height: u64,
+    panel_width: u64
+) needs { red.syntax.highlighter.Queries } {
+    replace_text_panel_blocks(mut panel.current.layout, move blocks)
+    text_panel_refresh_block_styles(mut panel.current.layout, mut highlighter, store)
+    settle_text_panel_update(mut panel, panel_height, panel_width, true)
+}
+
+priv fn text_panel_append_delta_with_highlighter(
+    mut panel: TextPanel,
+    block_id: str,
+    delta: str,
+    mut highlighter: red.syntax.highlighter.Highlighter,
+    store: red.syntax.highlighter.LanguageStore,
+    panel_height: u64,
+    panel_width: u64
+) needs { red.syntax.highlighter.Queries } {
+    let index = append_text_panel_delta(mut panel.current.layout, block_id, delta)
+    if panel.current.layout.highlighted {
+        highlight_text_panel_block(mut panel.current.layout.blocks[index], mut highlighter, store)
+    } else {
+        // Switching from uncolored updates also restores colors in earlier code blocks.
+        text_panel_refresh_block_styles(mut panel.current.layout, mut highlighter, store)
+    }
+    settle_text_panel_update(mut panel, panel_height, panel_width, false)
+}
+
+/// Retain equal occurrences across replacement. An ID alone cannot identify unchanged content.
+priv fn replace_text_panel_blocks(mut layout: TextPanelLayout, move blocks: Vec<TextPanelBlock>) {
+    invalidate_text_panel_layout(mut layout)
+    let previous = std.mem.take(mut layout.blocks)
+    let by_id: std.BTreeMap<str, Vec<TextPanelCachedBlock>> = std.BTreeMap.new()
+    for cached in move previous {
+        let id = cached.source.id.clone()
+        let occurrences = by_id.remove(id) ?? []
+        occurrences.push(move cached)
+        by_id.insert(move id, move occurrences)
+    }
+
+    layout.first_by_id.clear()
+    layout.blocks = Vec.with_capacity(blocks.len())
+    for block in move blocks {
+        if !layout.first_by_id.contains(block.id) {
+            layout.first_by_id.insert(block.id.clone(), layout.blocks.len())
+        }
+        let cached = reuse_text_panel_occurrence(mut by_id, move block)
+        layout.blocks.push(move cached)
+    }
+}
+
+/// Invalidate the first matching block or append an Agent/Markdown block. Return its index.
+priv fn append_text_panel_delta(mut layout: TextPanelLayout, block_id: str, delta: str) -> u64 {
+    if layout.first_by_id.get_cloned(block_id) is .Some(index) {
+        layout.blocks[index].source.text.push(delta)
+        layout.blocks[index].rendered = .None
+        invalidate_text_panel_suffix(mut layout, index)
+        return index
+    }
+
+    let index = layout.blocks.len()
+    let source = TextPanelBlock {
+        id: block_id.clone(), kind: .Agent, format: .Markdown, text: delta.clone()
+    }
+    layout.first_by_id.insert(block_id.clone(), index)
+    layout.blocks.push(TextPanelCachedBlock { source, styles: [], rendered: .None })
+    invalidate_text_panel_suffix(mut layout, index.saturating_sub(1))
+    index
+}
+
+/// Resolve the code language by name. Missing languages and highlight failures have no captures.
+priv fn highlight_text_panel_block(
+    mut block: TextPanelCachedBlock,
+    mut highlighter: red.syntax.highlighter.Highlighter,
+    store: red.syntax.highlighter.LanguageStore
+) needs { red.syntax.highlighter.Queries } {
+    let styles: Vec<red.syntax.highlighter.StyleInfo> = []
+    if block.source.format is .Code(.Some(name)) {
+        if store.registry().language_id_for_name(name) is .Some(id) {
+            styles = highlighter.highlight(store, id, block.source.text) ?? []
+        }
+    }
+    if !same_text_panel_styles(block.styles, styles) {
+        block.styles = move styles
+        block.rendered = .None
+    }
+}
+
+/// Refresh code colors after changes to the language store or theme.
+/// Invalidate each changed projection and the joined row and search index.
+priv fn text_panel_refresh_block_styles(
+    mut layout: TextPanelLayout,
+    mut highlighter: red.syntax.highlighter.Highlighter,
+    store: red.syntax.highlighter.LanguageStore
+) needs { red.syntax.highlighter.Queries } {
+    for block in mut layout.blocks {
+        highlight_text_panel_block(mut block, mut highlighter, store)
+    }
+    layout.highlighted = true
+    invalidate_text_panel_layout(mut layout)
+}
+
+/// An uncolored update also clears old code colors outside the changed block.
+priv fn clear_text_panel_block_styles(mut layout: TextPanelLayout) {
+    if !layout.highlighted { return }
+    for block in mut layout.blocks {
+        if !block.styles.is_empty() {
+            block.styles.clear()
+            block.rendered = .None
+        }
+    }
+    layout.highlighted = false
+    invalidate_text_panel_layout(mut layout)
+}
+
+/// Only full replacement resets an empty transcript and synchronizes picker selection.
+priv fn settle_text_panel_update(
+    mut panel: TextPanel,
+    panel_height: u64,
+    panel_width: u64,
+    replaced: bool
+) needs { red.syntax.highlighter.Queries } {
+    if replaced && panel.current.layout.blocks.is_empty() {
+        panel.current.viewport.reset()
+        // A picker starting over, as for a new scope or query, selects its first row.
+        if panel.temporary_context.take() is .Some(context) {
+            let context = move context
+            context.selected_action = .None
+            context.selected_index = 0
+            context.restore_scroll = .None
+            panel.temporary_context = .Some(move context)
+        }
+    }
+    if replaced && panel.temporary_context.is_some() {
+        let offset = panel.current.viewport.offset()
+        panel.current.viewport.restore(offset, false)
+    }
+    if panel.current.viewport.is_following() {
+        text_panel_scroll_to_bottom(mut panel, panel_height, panel_width)
+    } else {
+        text_panel_clamp_scroll(mut panel, panel_height, panel_width)
+    }
+    text_panel_layout(mut panel, panel_width)
+    panel.current.scrollback.cursor = text_layout_clamp(panel.current.layout, panel.current.scrollback.cursor)
+    if replaced {
+        if panel.current.layout.len == 0 { panel.current.scrollback.initialized = false }
+        text_panel_sync_picker_selection(mut panel, panel_height, panel_width)
+    }
+}
+
+priv fn reuse_text_panel_occurrence(
+    mut by_id: std.BTreeMap<str, Vec<TextPanelCachedBlock>>,
+    move source: TextPanelBlock
+) -> TextPanelCachedBlock {
+    if by_id.remove(source.id) is .Some(previous) {
+        let occurrences = move previous
+        let index = occurrences.find_index { block => block.source == source }
+        if index is .Some(found) {
+            let assert .Ok(cached) = try occurrences.swap_remove(found)
+            if !occurrences.is_empty() { by_id.insert(source.id.clone(), move occurrences) }
+            return move cached
+        }
+        by_id.insert(source.id.clone(), move occurrences)
+    }
+    TextPanelCachedBlock { source, styles: [], rendered: .None }
+}
+
+priv fn same_text_panel_styles(
+    left: [red.syntax.highlighter.StyleInfo],
+    right: [red.syntax.highlighter.StyleInfo]
+) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i].start != right[i].start || left[i].end != right[i].end
+            || left[i].style != right[i].style { return false }
+    }
+    true
+}

@@ -1,0 +1,349 @@
+// Depth-first indexing and on-demand panel rows from src/plugin/tree.rs.
+namespace red.plugin
+
+priv enum TreeEntries {
+    Filesystem(Vec<Option<TreeEntry>>)
+    Rows(Vec<PanelRow>)
+}
+
+priv struct TreeEntry {
+    priv path: str
+    priv directory: bool
+    // A missing name prevents decoration, but the path still has a position.
+    priv name: Option<str>
+}
+
+@derive(Copy)
+priv struct TreeFrame {
+    priv directory: u64
+    priv parent: u64
+    priv next: u64 = 0
+}
+
+pub fn TreePanelModel.len(model: TreePanelModel) -> u64 {
+    model.rows.len()
+}
+
+pub fn TreePanelModel.is_empty(model: TreePanelModel) -> bool {
+    model.rows.is_empty()
+}
+
+pub fn TreePanelModel.position(mut model: TreePanelModel, id: str) -> Option<u64> {
+    if model.last_position is .Some(index) && index < model.rows.len()
+        && row_id_matches(model, model.rows[index], id) {
+        return .Some(index)
+    }
+    let position = model.rows.find_index { row => row_id_matches(model, row, id) }
+    model.last_position = position
+    position
+}
+
+pub fn TreePanelModel.row(model: TreePanelModel, index: u64) -> Option<PanelRow> {
+    let row = model.rows.get_cloned(index)?
+    match row.source {
+        .Root => .Some(root_row(model, row.expanded)),
+        .Notice(directory) => notice_row(model, index, row.parent?, directory),
+        .Entry { directory, entry } => {
+            let listing = model.directories.get_view(directory.to_u64())?
+            match listing.entries {
+                .Filesystem(entries) => {
+                    let .Some(file) = entries.get_view(entry.to_u64())? else { return .None }
+                    entry_row(model, index, row, file)
+                },
+                .Rows(rows) => {
+                    let result = rows.get_cloned(entry.to_u64())?
+                    let segments: Vec<PanelSegment> = []
+                    append_branch_segments(model, index, mut segments)
+                    segments.append_move(std.mem.take(mut result.segments))
+                    result.segments = move segments
+                    result.expanded = .Some(row.expanded)
+                    .Some(move result)
+                },
+            }
+        },
+    }
+}
+
+priv fn root_id(model: TreePanelModel) -> view str from { model } {
+    if model.root is .Some(root) { return root.id }
+    "."
+}
+
+priv fn index_children(
+    mut model: TreePanelModel,
+    directory_indices: std.BTreeMap<str, u64>,
+    expanded: std.BTreeMap<str, ()>
+) fails { Error } {
+    if !model.rows[0].expanded { return }
+    if directory_indices.get_cloned(root_id(model)) is .Some(root) {
+        append_directory(mut model.rows, model.directories, root, directory_indices, expanded)?
+    } else {
+        append_notice(mut model.rows, 0, .None)?
+    }
+}
+
+priv fn append_directory(
+    mut rows: Vec<TreeRow>,
+    directories: [TreeDirectory],
+    root: u64,
+    directory_indices: std.BTreeMap<str, u64>,
+    expanded: std.BTreeMap<str, ()>
+) fails { Error } {
+    // A deep tree must not exhaust the native stack. Visited branches stay
+    // marked after popping, since siblings cannot share a subtree either.
+    let visited: Set<u64> = []
+    let _ = visited.insert(root)
+    let stack: Vec<TreeFrame> = [TreeFrame { directory: root, parent: 0 }]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let frame = stack[top]
+        let directory: view TreeDirectory = directories[frame.directory]
+        let count = directory.entries.len()
+        if frame.next == count {
+            stack.truncate(top)
+            if !directory.notice.is_empty() {
+                append_notice(mut rows, frame.parent, .Some(frame.directory))?
+            }
+            continue
+        }
+        stack[top].next += 1
+        let .Some((path, is_directory)) = directory.entries.entry(frame.next) else { continue }
+        let open = is_directory && expanded.contains(path)
+        let child: Option<u64> = if open { directory_indices.get_cloned(path) } else { .None }
+        let row_index = rows.len()
+        append_tree_entry(mut rows, directory.entries, frame, open)?
+        if !open { continue }
+        if child is .Some(index) {
+            if !visited.insert(index) {
+                fail Error { message: "tree contains a cycle or repeated branch" }
+            }
+            stack.push(TreeFrame { directory: index, parent: row_index })
+        } else {
+            append_notice(mut rows, row_index, .None)?
+        }
+    }
+}
+
+priv fn TreeEntries.len(entries: TreeEntries) -> u64 {
+    match entries {
+        .Filesystem(files) => files.len(),
+        .Rows(rows) => rows.len(),
+    }
+}
+
+priv fn TreeEntries.entry(
+    entries: TreeEntries,
+    index: u64
+) -> Option<(view str, bool)> from { entries } {
+    match entries {
+        .Filesystem(files) => {
+            let .Some(file) = files.get_view(index)? else { return .None }
+            .Some((file.path, file.directory))
+        },
+        .Rows(rows) => {
+            let row = rows.get_view(index)?
+            .Some((row.id, row.kind == .Directory))
+        },
+    }
+}
+
+priv fn append_tree_entry(
+    mut rows: Vec<TreeRow>,
+    entries: TreeEntries,
+    frame: TreeFrame,
+    open: bool
+) fails { Error } {
+    if frame.directory > std.u32.MAX { fail Error { message: "tree directory index exceeds u32" } }
+    if frame.next > std.u32.MAX { fail Error { message: "tree directory entry index exceeds u32" } }
+    if frame.parent > std.u32.MAX { fail Error { message: "tree parent index exceeds u32" } }
+
+    // Invalid entries take up a source coordinate but do not get a branch.
+    let last = for index in frame.next + 1..entries.len() {
+        if entries.entry(index).is_some() { break false }
+    } else { true }
+    rows.push(TreeRow {
+        source: .Entry { directory: frame.directory.to_u32(), entry: frame.next.to_u32() },
+        parent: .Some(frame.parent.to_u32()),
+        last,
+        expanded: open,
+    })
+}
+
+priv fn append_notice(
+    mut rows: Vec<TreeRow>,
+    parent: u64,
+    directory: Option<u64>
+) fails { Error } {
+    if (directory ?? 0) > std.u32.MAX || parent > std.u32.MAX {
+        fail Error { message: "out of range integral type conversion attempted" }
+    }
+    let source: Option<u32> = if directory is .Some(index) { .Some(index.to_u32()) } else { .None }
+    rows.push(TreeRow {
+        source: .Notice(source),
+        parent: .Some(parent.to_u32()),
+        last: true,
+        expanded: false,
+    })
+}
+
+priv fn row_id_matches(model: TreePanelModel, row: TreeRow, id: str) -> bool {
+    match row.source {
+        .Root => id == root_id(model),
+        .Notice(_) => false,
+        .Entry { directory, entry } => {
+            let entries: view TreeEntries = model.directories[directory].entries
+            entries.entry(entry.to_u64()) is .Some((path, _)) && path == id
+        },
+    }
+}
+
+priv fn notice_row(
+    model: TreePanelModel,
+    index: u64,
+    parent: u32,
+    directory: Option<u32>
+) -> Option<PanelRow> {
+    let (parent_id, path) = notice_parent(model, model.rows[parent])?
+    let text = if directory is .Some(at) { model.directories[at].notice.clone() } else { "Loading…" }
+    let segments: Vec<PanelSegment> = []
+    append_branch_segments(model, index, mut segments)
+    segments.push(segment(move text, indent_style(), false))
+    .Some(PanelRow {
+        id: "notice:$parent_id",
+        path: move path,
+        kind: .Directory,
+        expanded: .Some(false),
+        segments: move segments,
+    })
+}
+
+priv fn notice_parent(
+    model: TreePanelModel,
+    parent: TreeRow
+) -> Option<(view str, Option<str>)> from { model } {
+    match parent.source {
+        .Root => {
+            let path: Option<str> = if model.root is .Some(root) { root.path.clone() } else { .Some(".") }
+            .Some((root_id(model), move path))
+        },
+        .Entry { directory, entry } => {
+            let entries: view TreeEntries = model.directories[directory].entries
+            let (id, _) = entries.entry(entry.to_u64())?
+            let path: Option<str> = match entries {
+                .Filesystem(_) => .Some(id.to_owned()),
+                .Rows(rows) => rows[entry].path.clone(),
+            }
+            .Some((id, move path))
+        },
+        .Notice(_) => .None,
+    }
+}
+
+priv fn root_row(model: TreePanelModel, expanded: bool) -> PanelRow {
+    if model.root is .Some(original) {
+        let root = original.clone()
+        root.expanded = .Some(expanded)
+        return move root
+    }
+    let start = if (try model.cwd.rfind("/")) is .Ok(slash) { slash + 1 } else { 0 }
+    let name = model.cwd[start..].clone()
+    let status = status_for_path(model, ".")
+    PanelRow {
+        id: ".",
+        path: .Some("."),
+        expanded: .Some(expanded),
+        kind: .Directory,
+        segments: [
+            segment(" ", [], false),
+            segment(" ", folder_style(), false),
+            segment(move name, [
+                "sideBarTitle.foreground",
+                "symbolIcon.folderForeground",
+                "list.highlightForeground",
+                "scope:entity.name.type",
+                "editor.foreground",
+            ], true),
+        ],
+        right_segments: visible_status_segments(status, true, expanded),
+    }
+}
+
+priv fn entry_row(
+    model: TreePanelModel,
+    index: u64,
+    row: TreeRow,
+    entry: TreeEntry
+) -> Option<PanelRow> {
+    let .Some(name) = entry.name else { return .None }
+    let status = status_for_path(model, entry.path)
+    let segments: Vec<PanelSegment> = [
+        segment(selection_marker(model, entry.path), ["list.highlightForeground"], true)
+    ]
+    append_branch_segments(model, index, mut segments)
+    let icon = entry_icon(name, entry.directory, row.expanded)
+    segments.push(segment("$icon ", entry_icon_style(name, status, entry.directory), false))
+    append_name_segments(
+        name,
+        model.matches.get_view(entry.path),
+        entry_name_style(status, entry.directory),
+        mut segments
+    )
+    .Some(PanelRow {
+        id: entry.path.clone(),
+        path: .Some(entry.path.clone()),
+        expanded: .Some(row.expanded),
+        kind: if entry.directory { .Directory } else { .File },
+        segments: move segments,
+        right_segments: visible_status_segments(status, entry.directory, row.expanded),
+    })
+}
+
+priv fn append_branch_segments(
+    model: TreePanelModel,
+    index: u64,
+    mut segments: Vec<PanelSegment>
+) {
+    let .Some(row) = model.rows.get_cloned(index) else { return }
+    let ancestors: Vec<bool> = []
+    let parent = row.parent
+    while parent is .Some(parent_index) {
+        let .Some(ancestor) = model.rows.get_cloned(parent_index.to_u64()) else { break }
+        if ancestor.source is .Root { break }
+        ancestors.push(ancestor.last)
+        parent = ancestor.parent
+    }
+    ancestors.reverse()
+    if ancestors.is_empty() {
+        segments.push(segment("  ", indent_style(), false))
+        return
+    }
+    for depth in 0..ancestors.len() {
+        let guide = if depth > 0 && !ancestors[depth] { "│ " } else { "  " }
+        segments.push(segment(move guide, indent_style(), false))
+    }
+    let branch = if row.last { "└ " } else { "├ " }
+    segments.push(segment(move branch, indent_style(), false))
+}
+
+priv fn selection_marker(model: TreePanelModel, path: str) -> str {
+    if model.selected.contains(path) { return "✓ " }
+    match model.clipboard.get_cloned(path) {
+        .Some(.Move) => "✂ ",
+        .Some(.Copy) => "⧉ ",
+        .None => "  ",
+    }
+}
+
+priv fn status_for_path(model: TreePanelModel, path: str) -> GitStatus {
+    if model.status_root.is_empty() { return .Unknown }
+    let start: u64 = if path.starts_with("./") { 2 } else { 0 }
+    let relative: view str = path[start..]
+    let absolute = if relative.is_empty() || relative == "." {
+        model.status_root.clone()
+    } else if model.status_root == "/" {
+        "/$relative"
+    } else {
+        "${model.status_root}/$relative"
+    }
+    model.statuses.get_cloned(absolute) ?? .Unknown
+}

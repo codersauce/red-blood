@@ -9,6 +9,8 @@ mod explore;
 pub(crate) mod lsp;
 mod markdown;
 mod palette;
+pub(crate) mod plugins;
+mod rendered;
 pub mod samples;
 pub mod structure;
 mod syntax;
@@ -19,8 +21,9 @@ mod walks;
 use std::path::Path;
 
 /// Writes the fixtures below the port's root. RED_ONLY=lsp only asks about language servers, RED_ONLY=tools about
-/// installing them, RED_ONLY=dialogs about pickers and panels,
-/// RED_ONLY=palette about commands and shortcuts, and RED_ONLY=everyday about comments, reflow, selections and project paths.
+/// installing them, RED_ONLY=dialogs about pickers and panels, RED_ONLY=palette about commands and shortcuts,
+/// RED_ONLY=plugins about plugins, RED_ONLY=rendered about Markdown, code and diffs in panels,
+/// and RED_ONLY=everyday about comments, reflow, selections and project paths.
 pub fn run(root: &Path) -> anyhow::Result<()> {
     // Some questions end red, which is an answer too.
     if std::env::var_os("RED_SHOW_PANICS").is_none() {
@@ -40,6 +43,13 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "tools") {
         return lsp::tools(root);
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "plugins") {
+        plugins::run(&root.join("red/plugin/fixtures"))?;
+        return plugins::files(&root.join("red/plugin/fixtures"));
+    }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "rendered") {
+        return rendered::run(root);
+    }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "dialogs") {
         return dialogs::run(&root.join("red/ui/fixtures"));
     }
@@ -56,13 +66,16 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         editing::run(&root.join("red/editing/fixtures"))?;
         ui::run(&root.join("red/ui/fixtures"))?;
         dialogs::run(&root.join("red/ui/fixtures"))?;
+        rendered::run(root)?;
         everyday::run(root)?;
         palette::run(root)?;
         syntax::run(&root.join("red/syntax/fixtures"))?;
         config::run(&root.join("red/config/fixtures"))?;
         lsp::run(root)?;
+        plugins::run(&root.join("red/plugin/fixtures"))?;
         languages.join().unwrap_or_else(|_| anyhow::bail!("the recorder of the languages ended early"))
     })?;
+    plugins::files(&root.join("red/plugin/fixtures"))?;
     lsp::tools(root)
 }
 

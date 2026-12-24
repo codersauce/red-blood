@@ -1,0 +1,268 @@
+// Display-only word highlights in original patch bytes. From src/plugin/workspace/diff.rs.
+namespace red.plugin
+
+// Limit work on the UI thread before diffing blocks and individual pairs.
+priv const MAX_BLOCK_LINES: u64 = 128
+priv const MAX_BLOCK_BYTES: u64 = 32 * 1024
+priv const MAX_PAIR_BYTES: u64 = 8192
+priv const MAX_TOKEN_COMPARISONS: u64 = 256 * 1024
+// A pair needs this percentage of matching tokens and a shared word.
+priv const MIN_SIMILARITY: u64 = 65
+// Bridge short gaps of spaces and tabs between edits.
+priv const MAX_PHRASE_GAP: u64 = 3
+
+// Token views borrow the patch. Each line ends where the next one starts.
+priv struct BlockTokens {
+    priv words: Vec<DiffToken> = []
+    priv starts: Vec<u64> = [0]
+}
+
+/// Patch text and line indices stay untouched so staging and discarding use the original diff.
+priv fn word_changes(
+    document: Option<WorkspaceDocument>
+) -> Vec<Vec<red.syntax.document.ByteRange>> {
+    let .Some(patch) = document else { return [] }
+    let lines = patch.lines.view_of()
+    let result: Vec<Vec<red.syntax.document.ByteRange>> = Vec.filled(lines.len(), [])
+    let index: u64 = 0
+    while index < lines.len() {
+        if lines[index].kind != "removed" {
+            index += 1
+            continue
+        }
+        let old_start = index
+        while index < lines.len() && lines[index].kind == "removed" { index += 1 }
+        let new_start = index
+        while index < lines.len() && lines[index].kind == "added" { index += 1 }
+        let old = lines[old_start..new_start]
+        let new = lines[new_start..index]
+        if new.is_empty() || std.num.max(old.len(), new.len()) > MAX_BLOCK_LINES { continue }
+        let bytes: u64 = 0
+        for line in lines[old_start..index] { bytes += line.text.len() }
+        if bytes > MAX_BLOCK_BYTES { continue }
+
+        mark_replacements(old, new, old_start, new_start, mut result)
+    }
+    result
+}
+
+// Anchor on matching code before considering replacements. Inserting a
+// blank line or changing a block's indentation must not shift every pair.
+priv fn mark_replacements(
+    old: [WorkspaceDocumentLine],
+    new: [WorkspaceDocumentLine],
+    old_start: u64,
+    new_start: u64,
+    mut result: Vec<Vec<red.syntax.document.ByteRange>>
+) {
+    let old_text = [DiffToken { text: diff_trim(patch_text(old, i)) } for i in 0..old.len()]
+    let new_text = [DiffToken { text: diff_trim(patch_text(new, i)) } for i in 0..new.len()]
+    for op in diff_slices(old_text, new_text) {
+        if op.equal || op.old.start == op.old.end || op.new.start == op.new.end { continue }
+        let pairs = align_replacements(old[op.old.start..op.old.end], new[op.new.start..op.new.end])
+        for (old_offset, new_offset) in pairs {
+            let i = op.old.start + old_offset
+            let j = op.new.start + new_offset
+            let (removed, added) = changed_words(old[i].text, new[j].text)
+            result[old_start + i] = move removed
+            result[new_start + j] = move added
+        }
+    }
+}
+
+// Rust trims Unicode whitespace. Keep the start byte for the original patch.
+priv fn diff_trim_start(text: str) -> u64 {
+    for (at, c) in text.char_indices() {
+        if !std.text.is_whitespace(c) { return at }
+    }
+    text.len()
+}
+
+priv fn diff_trim(text: str) -> view str from { text } {
+    let start = diff_trim_start(text)
+    let end = text.len()
+    while end > start {
+        let previous = text.char_start_before(end)
+        if !std.text.is_whitespace(text.decode_char(previous).c) { break }
+        end = previous
+    }
+    text[start..end]
+}
+
+// Tie the borrow to the whole block so a token can outlive a loop iteration.
+priv fn patch_text(lines: [WorkspaceDocumentLine], i: u64) -> view str from { lines } {
+    lines[i].text
+}
+
+priv fn block_tokens(lines: [WorkspaceDocumentLine]) -> BlockTokens from { lines } {
+    let block = BlockTokens {}
+    for i in 0..lines.len() {
+        let words = split_word_bounds(patch_text(lines, i))
+        for word in move words {
+            if !diff_whitespace(word.text) { block.words.push(word) }
+        }
+        let end = block.words.len()
+        block.starts.push(end)
+    }
+    block
+}
+
+priv fn BlockTokens.line(block: BlockTokens, i: u64) -> [DiffToken] from { block } {
+    block.words[block.starts[i]..block.starts[i + 1]]
+}
+
+priv fn diff_whitespace(text: str) -> bool {
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn similarity(old: [DiffToken], new: [DiffToken]) -> u64 {
+    if old.is_empty() || new.is_empty() { return 0 }
+    let equal: u64 = 0
+    let shares_word = false
+    for op in diff_slices(old, new) {
+        if !op.equal { continue }
+        equal += op.old.end - op.old.start
+        for word in old[op.old.start..op.old.end] {
+            if shares_word { break }
+            for c in word.text.chars() {
+                if unicode.is_alphanumeric(c) {
+                    shares_word = true
+                    break
+                }
+            }
+        }
+    }
+    let score = 200 * equal / (old.len() + new.len())
+    if shares_word && score >= MIN_SIMILARITY { score } else { 0 }
+}
+
+/// Find the highest-scoring order-preserving pairs, allowing either side to
+/// contain unmatched lines. Work is bounded because this runs on the UI thread.
+priv fn align_replacements(
+    old: [WorkspaceDocumentLine],
+    new: [WorkspaceDocumentLine]
+) -> Vec<(u64, u64)> {
+    let old_tokens = block_tokens(old)
+    let new_tokens = block_tokens(new)
+    if old_tokens.words.len().saturating_mul(new_tokens.words.len()) > MAX_TOKEN_COMPARISONS {
+        return []
+    }
+
+    let columns = new.len() + 1
+    let scores: Vec<u64> = Vec.filled(old.len() * new.len(), 0)
+    let best: Vec<u64> = Vec.filled((old.len() + 1) * columns, 0)
+    let i = old.len()
+    while i > 0 {
+        i -= 1
+        let j = new.len()
+        while j > 0 {
+            j -= 1
+            let bytes = old[i].text.len().saturating_add(new[j].text.len())
+            let score: u64 = if bytes <= MAX_PAIR_BYTES {
+                similarity(old_tokens.line(i), new_tokens.line(j))
+            } else { 0 }
+            scores[i * new.len() + j] = score
+            let at = i * columns + j
+            let skip = std.num.max(best[at + columns], best[at + 1])
+            best[at] = std.num.max(skip, score + best[at + columns + 1])
+        }
+    }
+    replacement_pairs(old.len(), new.len(), scores, best)
+}
+
+// Ties favor a positive match, then skipping a removed line.
+priv fn replacement_pairs(
+    old_len: u64,
+    new_len: u64,
+    scores: [u64],
+    best: [u64]
+) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    let columns = new_len + 1
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old_len && j < new_len {
+        let score = scores[i * new_len + j]
+        let at = i * columns + j
+        if score > 0 && best[at] == score + best[at + columns + 1] {
+            pairs.push((i, j))
+            i += 1
+            j += 1
+        } else if best[at + columns] >= best[at + 1] {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    pairs
+}
+
+priv fn changed_words(
+    old: str,
+    new: str
+) -> (Vec<red.syntax.document.ByteRange>, Vec<red.syntax.document.ByteRange>) {
+    let old_words = split_word_bounds(diff_trim(old))
+    let new_words = split_word_bounds(diff_trim(new))
+    let old_byte = diff_trim_start(old)
+    let new_byte = diff_trim_start(new)
+    let removed: Vec<red.syntax.document.ByteRange> = []
+    let added: Vec<red.syntax.document.ByteRange> = []
+    for op in diff_slices(old_words, new_words) {
+        // iter_all_changes reads equal tokens from the old side.
+        for word in old_words[op.old.start..op.old.end] {
+            let end = old_byte + word.text.len()
+            if op.equal {
+                new_byte += word.text.len()
+            } else {
+                push_range(mut removed, old, red.syntax.document.ByteRange { start: old_byte, end })
+            }
+            old_byte = end
+        }
+        if op.equal { continue }
+        for word in new_words[op.new.start..op.new.end] {
+            let end = new_byte + word.text.len()
+            push_range(mut added, new, red.syntax.document.ByteRange { start: new_byte, end })
+            new_byte = end
+        }
+    }
+    (move removed, move added)
+}
+
+/// Join adjacent edits and tiny whitespace gaps into one readable phrase.
+priv fn push_range(
+    mut ranges: Vec<red.syntax.document.ByteRange>,
+    text: str,
+    next: red.syntax.document.ByteRange
+) {
+    if !ranges.is_empty() {
+        let last = ranges.len() - 1
+        let gap: view str = text[ranges[last].end..next.start]
+        if gap.len() <= MAX_PHRASE_GAP && phrase_gap(gap) {
+            ranges[last].end = next.end
+            return
+        }
+    }
+    ranges.push(next)
+}
+
+priv fn phrase_gap(gap: str) -> bool {
+    for i in 0..gap.len() {
+        if !(gap.byte(i) is ' ' | '\t') { return false }
+    }
+    true
+}
+
+// Keep all separators here. Similarity removes whitespace, but changed_words
+// needs the exact bytes between words to recover offsets after the diff.
+priv fn split_word_bounds(text: view str) -> Vec<DiffToken> from { text } {
+    let words: Vec<DiffToken> = []
+    let start: u64 = 0
+    for end in unicode.word_ends(text) {
+        words.push(DiffToken { text: text[start..end] })
+        start = end
+    }
+    words
+}
