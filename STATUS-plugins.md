@@ -2,13 +2,13 @@
 
 On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, in the night.
 
-**Ready to merge:** nothing yet.
+**Ready to merge:** a05ddaf. Nothing in `red/plugin` stops at `todo.port` any more. Four tests there fail on purpose until the editor without a screen is ported (`red plugin test` and `try`).
 
 ## Files I'm changing
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- `red/plugin/`, and `red/assets/lua_catalog.blood`
+- `red/plugin/`, `pkg/lua`, and `red/assets/lua_catalog.blood`
 - `tools/recorder/red_parts/plugins.rs` and `plugins/` (new), their lines in `red_parts/mod.rs`, the plugin host's lines in `red.patch`, and `red-panels.patch` (new) with its lines in `setup` and `save-patch`. Also `tools/recorder/record-parts` (`RED_QUICK=1` records with a faster build, and an interrupted run cleans up)
 - `red/ui/markdown/` and `red/ui/text_link.blood` (new), agreed with the second session, which builds hover and completion on them. Also their recorder, `tools/recorder/red_parts/rendered.rs`
 - `pkg/unicode` (new: `words.blood`, its tables and recordings), `tools/recorder/crates` and `record-crates`
@@ -37,6 +37,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **I corrected five translated tests of the registry.** Rust's versions use Husk plugins. We had turned them into Lua and still expected what red does with Husk. The recordings show what it does with Lua plugins in the same cases. Commit e299cfe.
 - **On a Linux disk, 35 of the 866 recorded file operations are left out of the comparison,** along with the sizes of folders. They use names that differ only by case, such as `a.txt` and `A.TXT`, and on the Mac that made the recordings those are the same file. A test keeps count of them, and on a Mac everything is still compared. Commit 77172a6 had 26 of them, the Linux run showed the other nine.
 
+- **`red plugin check` and failing plugins show Lua's own traceback.** I first added the line that Rust red has at its top as fixed text. That was wrong for some errors, because Lua names it after what failed. A plugin's entry now runs under an error handler, as in Rust red. 125 more recorded commands show it, in two added lines. No recorded line changed. Commits f3f8470 and 9c1cca6.
+
 ## Questions for you
 
 - None that hold me up.
@@ -49,19 +51,19 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | A. Host calls | 17,630 calls | done | done | done, all calls pass |
 | B. The Lua host | with D | done | done | done |
 | C. Sources, metadata | Rust's tests | done | done | done |
-| D. Registry | 120 walks | done | done | done for Lua plugins, 2 tests wait for K |
+| D. Registry | 120 walks | done | done | done |
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
 | G. Programs | Rust's tests | done | done | done |
 | I. Panels | 96 walks | done | done | done, all walks pass |
 | Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | done, all renderings pass |
 | J. Workspaces | 48 walks | done | done | done, all walks pass |
-| H. JSON-RPC plugins | 2,235 requests | done | done | the connection is done, the registry's part is running |
-| K. Tools for authors | 2,017 commands | done | done | running |
+| H. JSON-RPC plugins | 2,235 requests | done | done | done |
+| K. Tools for authors | 2,142 commands | done | done | done but `test` and `try`, which need the editor without a screen |
 | Bundled plugins | Rust's tests | - | done | all 96 tests pass, 20 of them with a real Git |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.
-- Full checks on b00ddc1: 2,210 of 2,369 tests in `red` pass, and the other 159 stop at `todo.port` in `red/plugin`. All other packages pass. `tools/play-recordings` couldn't build, because test helpers were in files that a normal build includes. Fixed since. The same checks run again on 0edf1ad, this time with Linux.
+- Full checks on a05ddaf, on top of `main` at fa739a3, on macOS and Linux: check, lint and build pass, and 2,869 of 2,876 tests in `red` (one more only runs on Linux). In `red/plugin` 668 of 672 pass. The other four run `red plugin test` or `try` and need the editor without a screen. In `red/editor` two tests count the recordings and don't know the new ones of dialogs and the prompt yet. The same recordings stop `tools/play-recordings` at 41 of 348, on `main` as well, because their code is being written. All other packages pass.
 - **What the editor has to do for panels:** measure the time of `panel:paint` around drawing, as `editor.rs` does with the others. The panels have no access to its trace.
 - **Not recorded:** a plugin whose state can't be exported after it changed its own tables, and copied files' times and attributes. Folders with names that aren't UTF-8 can't be deleted with their contents, and modules behind links with such names are refused.
 
