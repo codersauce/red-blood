@@ -2,6 +2,14 @@
 // parent components, including during creation. Never normalize away a link.
 namespace red.session
 
+@derive(Copy)
+priv struct SessionComponent {
+    priv start: u64
+    priv end: u64
+    priv depth: u64
+    priv future_minimum: u64
+}
+
 @derive(Copy, Eq)
 priv enum Walk {
     CreateDirectory
@@ -14,8 +22,7 @@ priv enum Walk {
 priv fn open_or_create_session_directory(
     path: std.path.OsPath
 ) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:1670 open_or_create_session_directory")
-    open_or_create_session_directory(path)?
+    open_or_create_session_directory_with_component_hook(path, { _, _ => () })?
 }
 
 /// Report parent traversal and pinned descriptor count before each step.
@@ -23,8 +30,10 @@ priv fn open_or_create_session_directory_with_component_hook(
     path: std.path.OsPath,
     before_component: (bool, u64) -> ()
 ) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:1675 open_or_create_session_directory_with_component_hook")
-    open_or_create_session_directory_with_component_hook(path, before_component)?
+    let .Some(dir) = walk_session_path(path, .CreateDirectory, before_component)? else {
+        fail .Io(std.sys.io(.NotFound, path.to_str_lossy()))
+    }
+    move dir
 }
 
 /// Use file_io.open_or_create_child with 0700. Sync new directory entries
@@ -33,8 +42,17 @@ priv fn open_or_create_session_child(
     parent: std.os.Fd,
     name: [u8]
 ) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:1684 open_or_create_session_child")
-    open_or_create_session_child(parent, name)?
+    let (child, created) = red.system.file_io.open_or_create_child(parent, name, 0o700, { => () }) catch {
+        std.os.Errno { code } => fail directory_error(code, name)
+    }
+    errdefer std.sys.Fs.close_quiet(move child)
+    if created {
+        require_owner(child, std.text.from_utf8_lossy(name))?
+        std.sys.set_file_mode(child, 0o700) catch { error => fail .Io(error) }
+        std.sys.Fs.sync(child, .Stable) catch { error => fail .Io(error) }
+        std.sys.Fs.sync(parent, .Stable) catch { error => fail .Io(error) }
+    }
+    move child
 }
 
 /// Walk from the filesystem root using file_io.open_at. Retain precisely
@@ -44,8 +62,38 @@ priv fn walk_session_path(
     intent: Walk,
     before_component: (bool, u64) -> ()
 ) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:1853 walk_session_path")
-    walk_session_path(path, intent, before_component)?
+    let absolute = normalized_session_disk_path(path)?
+    let parts = session_components(absolute.view_of())
+    if parts.is_empty() && intent == .ReadFile {
+        fail .Io(std.sys.io(.Invalid, "session disk base must be a regular file below the filesystem root"))
+    }
+    let root = red.system.file_io.open_at(.None, b"/", .Directory) catch {
+        std.os.Errno { code } => fail .Io(std.sys.io_of(code, "/"))
+    }
+    let directories = Vec.new_linear<std.os.Fd>()
+    directories.push_linear(move root)
+    defer close_ancestors(move directories)
+
+    for index in 0..parts.len() {
+        let part = parts[index]
+        let leaf = intent == .ReadFile && index + 1 == parts.len()
+        let name = absolute.view_of()[part.start..part.end]
+        let parent = name.eq(b"..")
+        if parent && leaf { fail .Invalid("session disk base must be a regular file") }
+
+        let held = directories.len_linear()
+        before_component(parent, held)
+        if parent {
+            if held > 1 { std.sys.Fs.close_quiet(move pop_directory(mut directories)) }
+        } else {
+            let .Some(child) = session_child(directories.view_linear()[held - 1], name, intent, leaf)? else {
+                return .None
+            }
+            directories.push_linear(move child)
+        }
+        retain_required_session_directories(mut directories, part.depth, part.future_minimum)
+    }
+    .Some(pop_directory(mut directories))
 }
 
 /// Close unused ancestor descriptors even on very deep paths.
@@ -54,8 +102,24 @@ priv fn retain_required_session_directories(
     current_depth: u64,
     future_minimum_depth: u64
 ) needs { std.sys.Fs } {
-    todo.port<()>("src/session.rs:1936 retain_required_session_directories")
-    retain_required_session_directories(mut directories, current_depth, future_minimum_depth)
+    let keep = current_depth.saturating_sub(future_minimum_depth).saturating_add(1)
+    let discard = directories.len_linear().saturating_sub(keep)
+    if discard == 0 { return }
+
+    // A straight descent reuses the stack's allocation.
+    if keep == 1 {
+        let last = pop_directory(mut directories)
+        for _ in 0..discard { std.sys.Fs.close_quiet(move pop_directory(mut directories)) }
+        directories.push_linear(move last)
+        return
+    }
+    let old = std.mem.replace(mut directories, move Vec.new_linear<std.os.Fd>())
+    let index: u64 = 0
+    for dir in move old {
+        if index < discard { std.sys.Fs.close_quiet(move dir) }
+        else { directories.push_linear(move dir) }
+        index += 1
+    }
 }
 
 /// Make relative paths absolute and use physical_workspace_root for macOS
@@ -63,6 +127,107 @@ priv fn retain_required_session_directories(
 priv fn normalized_session_disk_path(
     path: std.path.OsPath
 ) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/session.rs:1949 normalized_session_disk_path")
-    normalized_session_disk_path(path)?
+    if path.is_absolute() { return red.system.workspace_access.physical_workspace_root(path) }
+    let cwd = std.sys.Fs.resolve(".") catch { error => fail .Io(error) }
+    red.system.workspace_access.physical_workspace_root(std.path.OsPath.from_str(cwd).join_path(path))
+}
+
+priv fn pop_directory(mut directories: Vec<std.os.Fd>) -> std.os.Fd {
+    let assert .Ok(file) = try directories.pop_linear()
+    move file
+}
+
+priv fn session_components(bytes: [u8]) -> Vec<SessionComponent> {
+    let parts: Vec<SessionComponent> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    while start < bytes.len() {
+        let end = bytes.find_byte(start, bytes.len(), '/')
+        let name = bytes[start..end]
+        if end > start && !name.eq(b".") {
+            depth = if name.eq(b"..") { depth.saturating_sub(1) } else { depth.saturating_add(1) }
+            parts.push(SessionComponent { start, end, depth, future_minimum: depth })
+        }
+        start = end + 1
+    }
+    // The shallowest later step determines which ancestors must stay pinned.
+    let index = parts.len()
+    while index > 0 {
+        index -= 1
+        parts[index].future_minimum = depth
+        depth = std.num.min(depth, parts[index].depth)
+    }
+    parts
+}
+
+priv fn session_child(
+    parent: std.os.Fd,
+    name: [u8],
+    intent: Walk,
+    leaf: bool
+) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if intent == .CreateDirectory { return .Some(open_or_create_session_child(parent, name)?) }
+    let how: red.system.file_io.Open = if leaf { .Read } else { .Directory }
+    match move (try red.system.file_io.open_at(.Some(parent), name, how)) {
+        .Ok(child) => .Some(move child),
+        .Err(error) => {
+            if error.code == std.os.ENOENT { return .None }
+            if intent == .ReadDirectory { fail directory_error(error.code, name) }
+            fail .Io(std.sys.io_of(error.code, std.text.from_utf8_lossy(name)))
+        },
+    }
+}
+
+priv fn directory_error(code: i32, name: [u8]) -> Error {
+    if code == std.os.ELOOP || code == std.os.ENOTDIR {
+        return .Invalid("session snapshot directory must not be a symlink or contain a non-directory component")
+    }
+    .Io(std.sys.io_of(code, std.text.from_utf8_lossy(name)))
+}
+
+priv fn close_ancestors(move directories: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    for dir in move directories { std.sys.Fs.close_quiet(move dir) }
+}
+
+priv fn pin_store(
+    store: SessionStore,
+    create_missing: bool,
+    protect: bool
+) -> SnapshotWriteDirectory needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if store.namespace_root.is_some() {
+        let .Some((root, name)) = store_namespace(store)? else { fail .Invalid("missing namespace") }
+        return pin_session_directory(root, .Some(name), create_missing, protect)?
+    }
+    pin_session_directory(store.directory, .None, create_missing, protect)?
+}
+
+priv fn pin_session_directory(
+    path: std.path.OsPath,
+    child: Option<view std.path.OsPath>,
+    create_missing: bool,
+    protect: bool
+) -> SnapshotWriteDirectory needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let intent: Walk = if create_missing { .CreateDirectory } else { .ReadDirectory }
+    let .Some(root) = walk_session_path(path, intent, { _, _ => () })? else {
+        fail .Io(std.sys.io(.NotFound, path.to_str_lossy()))
+    }
+    errdefer std.sys.Fs.close_quiet(move root)
+    protect_directory(root, path, protect)?
+    let .Some(name) = child else { return SnapshotWriteDirectory { directory: move root } }
+    let .Some(leaf) = session_child(root, name.view_of(), intent, false)? else {
+        fail .Io(std.sys.io(.NotFound, name.to_str_lossy()))
+    }
+    errdefer std.sys.Fs.close_quiet(move leaf)
+    protect_directory(leaf, name, protect)?
+    std.sys.Fs.close_quiet(move root)
+    SnapshotWriteDirectory { directory: move leaf }
+}
+
+priv fn protect_directory(
+    dir: std.os.Fd,
+    name: std.path.OsPath,
+    protect: bool
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    require_owner(dir, name.to_str_lossy())?
+    if protect { std.sys.set_file_mode(dir, 0o700) catch { error => fail .Io(error) } }
 }
