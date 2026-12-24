@@ -159,6 +159,7 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/lsp/mod.rs:144,199` | Printing a request to a language server panics if its parameters are longer than 100 bytes and byte 100 is inside a character. Nothing in red prints one today. The port leaves the function out. |
 | `src/ui/action_bar.rs:947,979` | In a window of eight by five cells, a menu has no room for its actions and shows an empty box, but Enter still runs the selected one, even if that's "Delete". The port does the same, which was tested. |
 | `src/ui/action_bar.rs:562,871` | An action bar one cell wide can write into the cell next to it: with an empty label, which still gets a separator, and with the Arabic ligature `لا`, which counts as one cell but gets drawn on two. |
 | `src/editor/rendering.rs:1767` | After `j`, a wrapped line that the cursor leaves may stay highlighted on its second row. |
@@ -206,7 +207,6 @@ None of them loses work, and the port does the same unless noted.
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
-- Printing a request to a language server with more than 100 bytes of parameters panics if byte 100 is inside a character (`src/lsp/mod.rs:144, 199`). Nothing in red prints one, so it can't happen today. The port leaves the function out. Found by Ada.
 - **Where:** `o!` on the first line of `x\r\ny`. The text becomes `x\n!\r\ny`, so the first line loses its `\r`.
 - **Status:** seen in vimlet while recording, not checked in red. Neovim doesn't have the problem, because it takes the `\r` out of such a file while it's open.
 - **The port** keeps it.
