@@ -1,0 +1,170 @@
+// Shell process, file watching and session ownership from tests/editing.rs and tests/detach.rs.
+namespace red.editor
+
+test "shell_command_reports_stdout_stderr_and_exit_status" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "")?
+        let command = "!sh -c 'printf standard; printf problem >&2; exit 7'"
+        let record = run_test_shell(mut editor, mut services, command, .Wait)?
+        assert record.state == .Finished(.Failed)
+        assert record.content.summary.contains("7")
+        let assert .Some(details) = record.content.details
+        assert details.contains("standard")
+        assert details.contains("problem")
+    }
+}
+
+test "shell_command_repeats_previous_command_with_double_bang" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "")?
+        let first = run_test_shell(mut editor, mut services, "!printf repeated", .Wait)?
+        let second = run_test_shell(mut editor, mut services, "!!", .Wait)?
+        assert first.id != second.id
+        assert second.state == .Finished(.Succeeded)
+        assert second.content.details is .Some(text) && text.contains("repeated")
+    }
+}
+
+test "shell_command_expands_current_and_alternate_file_names" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = watch_editor_with_buffers(services, [
+            red.text.buffer.Buffer.new(services.buffer_ids, .Some("first file.rs"), "first"),
+            red.text.buffer.Buffer.new(services.buffer_ids, .Some("second file.rs"), "second")
+        ])?
+        let _ = editor.execute(.Files(.NextBuffer), services)?
+        let record = run_test_shell(mut editor, mut services, "!echo '%' '#'", .Wait)?
+        assert record.content.details is .Some(text) && text.contains("second file.rs first file.rs")
+    }
+}
+
+test "shell_command_uses_the_editor_working_directory" {
+    provide { ShellTestHost } {
+        let directory = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let services = save_test_services()
+        let editor = core_editor(services, "")?
+        editor.git.working_directory = std.path.OsPath.from_str(directory.path())
+        let record = run_test_shell(mut editor, mut services, "!pwd", .Wait)?
+        let assert .Some(details) = record.content.details
+        let lines = details.lines()
+        assert std.sys.Fs.resolve(lines[lines.len() - 1])? == std.sys.Fs.resolve(directory.path())?
+    }
+}
+
+test "shell_command_bounds_output_and_repairs_invalid_utf8" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "")?
+        let command = r#"!python3 -c 'import sys; sys.stdout.buffer.write(b"x"*70000+b"TAIL"+bytes([255]))'"#
+        let record = run_test_shell(mut editor, mut services, command, .Wait)?
+        let assert .Some(details) = record.content.details
+        assert details.len() <= 64 * 1024
+        assert details.contains("[Earlier output truncated by Red]")
+        assert details.ends_with("TAIL�")
+    }
+}
+
+test "shell_command_does_not_inherit_interactive_stdin" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "")?
+        let command = "!sh -c 'if read value; then printf unexpected; else printf stdin-closed; fi'"
+        let record = run_test_shell(mut editor, mut services, command, .Wait)?
+        assert record.content.details is .Some(text) && text.ends_with("stdin-closed")
+    }
+}
+
+test "shell_command_reconciles_external_edits_without_overwriting_dirty_buffers" {
+    provide { ShellTestHost } {
+        for dirty in [false, true] {
+            let directory = watch_test_dir()?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let path = directory.join("watched.txt")?
+            let services = watch_test_services()
+            let editor = watched_editor(services, path)?
+            poll_editor(mut editor, mut services)?
+            if dirty { let _ = editor.execute(.Edits(.InsertCharAtCursorPos(std.text.Char('!'))), services)? }
+            let command = r#"!sh -c 'printf outside > "%"'"#
+            let record = run_test_shell(mut editor, mut services, command, .Wait)?
+            assert record.state == .Finished(.Succeeded)
+            poll_editor(mut editor, mut services)?
+            let buffer = current_buffer(editor.documents)
+            if dirty {
+                assert buffer.has_external_file_conflict()
+                assert buffer.contents() == "!before\n"
+                assert std.sys.Fs.read_text(path)? == "outside"
+            } else {
+                assert buffer.contents() == "outside"
+                assert !buffer.is_dirty()
+            }
+        }
+    }
+}
+
+test "shell_actions_cannot_be_deserialized_from_external_action_configuration" {
+    let names = red.config.action_names()
+    for text in [
+        r#"{"RunShell":"echo unsafe"}"#,
+        r#"{"RunShellFilter":{"command":"cat","start_line":0,"end_line":0}}"#,
+        r#""CancelShellCommand""#,
+    ] {
+        let value = std.json.Value.parse(text)?
+        assert (try red.config.Action.from_json(value, names)).is_err()
+    }
+}
+
+// tests/detach.rs:518 and :545. Exercise the owner across a client loss.
+// The frontend owns the socket. Reopen :jobs and inspect the rendered grid.
+test "shell_command_survives_disconnect_without_blocking_detach_ipc" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "owner remains alive\n")?
+        let directory = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let marker = directory.join("shell-completed")?
+        let command = "!printf completed > '$marker'"
+        let record = run_test_shell(mut editor, mut services, command, .Disconnect)?
+        assert std.sys.Fs.read_text(marker)? == "completed"
+        assert record.content.summary.contains("Shell finished")
+        check_jobs_screen(mut editor, services)?
+    }
+}
+
+test "shell_filter_applies_to_its_buffer_after_client_disconnects" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let directory = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = directory.join("filter.txt")?
+        let marker = directory.join("filter-completed")?
+        std.sys.write_text(path, "bravo\nalpha\n")?
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some(path.clone()), "bravo\nalpha\n")
+        let editor = watch_editor_with_buffers(services, [move buffer])?
+        let command = "%!sort; printf done > '$marker'"
+        let record = run_test_shell(mut editor, mut services, command, .Disconnect)?
+        assert std.sys.Fs.exists(marker)?
+        assert record.content.summary.contains("Shell finished")
+        check_jobs_screen(mut editor, services)?
+        let _ = editor.process_editor_event(input_key(.Esc), services)?
+        let _ = editor.execute(.App(.Command("w")), services)?
+        assert std.sys.Fs.read_text(path)? == "alpha\nbravo\n"
+    }
+}
+
+priv fn check_jobs_screen(
+    mut editor: Editor,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let _ = editor.process_editor_event(input_key(.Esc), services)?
+    let _ = editor.execute(.App(.Command("jobs")), services)?
+    let frame = Frame.new(services.now)
+    editor.prepare_frame(mut frame, services.now)
+    let buffer = red.ui.RenderBuffer.new(80, 24, red.theme.Style.default())
+    let _ = editor.render(frame, mut buffer)
+    let text = ""
+    for cell in buffer.cells { text.push(cell.text) }
+    assert text.contains("Shell finished")
+}

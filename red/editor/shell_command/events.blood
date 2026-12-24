@@ -1,0 +1,141 @@
+// Job progress from src/editor/shell_command.rs.
+namespace red.editor
+
+/// Consume at most SHELL_EVENTS_PER_TICK replies. Open progress on Started.
+/// Finish notifications and edits here. Report damage and retain a wake if
+/// another turn is needed. Never paint or wait.
+priv fn service_shell_commands(
+    mut editor: Editor,
+    services: Services
+) -> bool needs { ActionServices } {
+    let .Some(host) = services.children else { return false }
+    let changed = false
+    editor.shell_commands.more_events = false
+    for _ in 0..SHELL_EVENTS_PER_TICK {
+        let .Ok(event) = host.replies.try_recv() else { break }
+        if handle_shell_event(mut editor, move event, services) { changed = true }
+    }
+    editor.shell_commands.more_events = host.replies.len() > 0
+    if changed && editor.notifications.message_browser is .Some(browser) && browser.tasks {
+        refresh_message_browser(mut editor, services.now.monotonic)
+    }
+    changed
+}
+
+priv fn handle_shell_event(
+    mut editor: Editor,
+    move event: ShellEvent,
+    services: Services
+) -> bool needs { TextEditServices } {
+    let now = services.now
+    match move event {
+        .Started { job_id, child } => {
+            let .Some(job) = editor.shell_commands.jobs.remove(job_id) else { return false }
+            let id = begin_shell_progress(mut editor.notifications, job_id, job.command, now) catch {
+                error => {
+                    if services.children is .Some(host) { cancel_child(host, child) }
+                    set_foreground_message(mut editor.notifications, .Error, .Some(error.message()), now.monotonic)
+                    return true
+                },
+            }
+            job.notification_id = .Some(id)
+            job.cancellation = .Some(child)
+            editor.shell_commands.jobs.insert(job_id, move job)
+            open_message_notification(mut editor, id, now.monotonic)
+        },
+        .Output { job_id, stream, bytes } => {
+            let .Some(job) = editor.shell_commands.jobs.remove(job_id) else { return false }
+            append_output(mut job, stream, bytes)
+            if job.notification_id is .Some(id) {
+                let content = shell_job_content(job, "Shell running: ${job.command}")
+                let _ = editor.notifications.notifications.update_progress(id, move content, .None, now) ?? false
+            }
+            editor.shell_commands.jobs.insert(job_id, move job)
+        },
+        .Finished { job_id, status, cancelled, filter_output } => {
+            let .Some(job) = editor.shell_commands.jobs.remove(job_id) else { return false }
+            let .Some(id) = job.notification_id else {
+                let reason = if status is .Err(error) { error.clone() } else { "could not start shell" }
+                set_foreground_message(mut editor.notifications, .Error, .Some(move reason), now.monotonic)
+                return true
+            }
+            let (outcome, summary) = shell_result(
+                mut editor, job, status, cancelled, move filter_output, services
+            )
+            let content = shell_job_content(job, summary.clone())
+            let _ = editor.notifications.notifications.finish_progress(id, outcome, move content, now) ?? ()
+            editor.notifications.last_error = if outcome == .Failed { .Some(move summary) } else { .None }
+        },
+    }
+    true
+}
+
+priv fn begin_shell_progress(
+    mut notifications: Notifications,
+    job_id: u64,
+    command: str,
+    now: red.config.NotificationTime
+) -> red.config.NotificationId fails { red.config.NotificationError } {
+    let content = red.config.MessageContent.new("Shell running: $command").with_details("$ $command\n")
+    notifications.notifications.begin_progress(
+        .Editor, .Text("shell-command-$job_id"), move content, .UserInitiated, now
+    )?
+}
+
+priv fn shell_result(
+    mut editor: Editor,
+    job: ShellJob,
+    status: Result<std.sys.Exit, str>,
+    cancelled: bool,
+    move filter_output: Option<Result<Vec<u8>, str>>,
+    services: Services
+) -> (red.config.ProgressOutcome, str) needs { TextEditServices } {
+    if cancelled { return (.Cancelled, "Shell cancelled: ${job.command}") }
+    let reason = match status {
+        .Err(error) => error.clone(),
+        .Ok(.Code(0)) => {
+            if job.filter is .Some(target) {
+                match move filter_output {
+                    .Some(.Ok(bytes)) => {
+                        let result = try apply_shell_filter(mut editor, target, move bytes, services)
+                        if result is .Err(error) {
+                            return (.Failed, "Shell failed (${error.message}): ${job.command}")
+                        }
+                    },
+                    .Some(.Err(error)) => return (.Failed, "Shell failed ($error): ${job.command}"),
+                    .None => return (.Failed, "Shell failed (shell filter did not capture command output): ${job.command}"),
+                }
+            }
+            return (.Succeeded, "Shell finished: ${job.command}")
+        },
+        .Ok(exit) => shell_exit(exit),
+    }
+    (.Failed, "Shell failed ($reason): ${job.command}")
+}
+
+priv fn shell_exit(status: std.sys.Exit) -> str {
+    match status {
+        .Code(code) => "exit status: $code",
+        .Signal(number) => {
+            if number == 0 || number >= SHELL_MAC_SIGNALS.len() { return "signal: $number" }
+            let name = if std.os.macos() { SHELL_MAC_SIGNALS[number] } else { SHELL_LINUX_SIGNALS[number] }
+            "signal: $number ($name)"
+        },
+        .Unknown => "unknown exit status",
+    }
+}
+
+// ExitStatus displays Unix signal names. Signal numbers differ by platform.
+priv const SHELL_MAC_SIGNALS: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT",
+    "SIGFPE", "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM",
+    "SIGURG", "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO",
+    "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGINFO", "SIGUSR1", "SIGUSR2"
+]
+
+priv const SHELL_LINUX_SIGNALS: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS",
+    "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM",
+    "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG",
+    "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"
+]
