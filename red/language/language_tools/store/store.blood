@@ -133,14 +133,15 @@ priv fn modify_store(
     tool: Tool,
     move update: StoreUpdate
 ) needs { Publication, std.sys.Env } fails { ToolError } {
-    let error = todo.port<ToolError>("src/language_tools/store.rs:149 modify")
     let dir: view std.path.OsPath = tool.context.view().dir
     let lock = lock_store(dir)?
     defer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
     let store = load_store(dir)?
-    let bytes = reviewed_bytes(tool, store, move update)?
-    let _written = try red.system.private_storage.replace_contents(dir.join_str("language-tools.json"), bytes)
-    fail error
+    let bytes = reviewed_bytes(tool, move store, move update)?
+    if std.tasks.scope_cancelled() { fail problem("Installation cancelled") }
+    red.system.private_storage.replace_contents(dir.join_str("language-tools.json"), bytes) catch {
+        error => fail problem(storage_message(.Write(move error)))
+    }
 }
 
 priv fn visit_launches(
@@ -278,22 +279,105 @@ priv fn installed_formatter(
 
 priv fn reviewed_bytes(
     tool: Tool,
-    store: Store,
+    move store: Store,
     move update: StoreUpdate
 ) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
-    if update is .Choice { next: .Some(file), .. } {
-        let _valid = valid_installation(file)
+    if !(update is .Upstream { .. }) { unchanged(tool)? }
+    let context = tool.context.view()
+    match move update {
+        .Upstream { key, version, checked_at } => {
+            store.upstream.insert(move key, Upstream { latest: move version, checked_at })
+        }
+        .Choice { next, latest } => {
+            let old = store.choices.remove(context.key)
+            if old != context.choice { fail problem("Tool selection changed. Review it again.") }
+            if move next is .Some(active) {
+                if !valid_installation(active) { fail problem("Selected tool is missing or changed") }
+                let previous = old.map { move choice => move choice.active }
+                store.choices.insert(context.key.clone(), Choice { active, previous, latest })
+            }
+        }
+        .Profile { next, notices } => {
+            let old = store.groups.remove(context.key)
+            if old != context.group { fail problem("Profile changed. Review again.") }
+            if move next is .Some(active) {
+                if !tool.profiles.any({ p => p.name == active.name && p.binding == active.binding }) {
+                    fail problem("Profile definition changed")
+                }
+                for file in active.files.values_view() {
+                    if !valid_installation(file) { fail problem("An executable changed during installation") }
+                }
+                let previous = old.map { move saved => move saved.active }
+                store.groups.insert(context.key.clone(), Saved { active, previous, notices })
+            }
+        }
     }
-    fail todo.port<ToolError>("src/language_tools/store.rs:390 publish")
+
+    order_records(mut store.choices)
+    order_records(mut store.groups)
+    order_records(mut store.upstream)
+    let bytes = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(store, std.json.PrettyOptions {}, mut bytes)
+    if bytes.len() > TOOL_STORE_LIMIT { fail problem("Tool selection file is full") }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// Match BTreeMap iteration on disk, even after removal swaps two entries.
+priv fn order_records<T: Storable>(mut records: Map<str, T>) {
+    if records.len() < 2 { return }
+    let entries = Map.into_entries(std.mem.take(mut records))
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    for (key, value) in move entries { records.insert(move key, move value) }
 }
 
 priv fn lock_store(
     dir: std.path.OsPath
 ) -> red.system.private_storage.WorkspaceLock needs { std.sys.Fs, std.os.Libc } fails { ToolError } {
-    let path: std.path.OsPath = todo.port("src/language_tools/store.rs:149 modify")
-    red.system.private_storage.WorkspaceLock.acquire(path) catch { error =>
-        fail todo.port<ToolError>("src/language_tools/store.rs:151 modify")
+    if !tool_directory_exists(dir) {
+        let path = dir.to_str() catch { std.Malformed { .. } => fail problem("path contains invalid UTF-8 characters") }
+        std.sys.Fs.make_dir_all(path) catch { error => fail io_failure(error) }
     }
+    let path = dir.join_str(".language-tools.lock")
+    red.system.private_storage.WorkspaceLock.acquire(path) catch { error => fail io_failure(error) }
+}
+
+// Store records live in language.blood. Like Rust's BTreeMap, equality ignores
+// the order in which a JSON object happened to list its keys.
+impl Eq for Choice {
+    fn eq(a: Choice, b: Choice) -> bool {
+        a.active == b.active && a.previous == b.previous && a.latest == b.latest
+    }
+}
+
+impl Eq for Saved {
+    fn eq(a: Saved, b: Saved) -> bool {
+        a.active == b.active && a.previous == b.previous && a.notices == b.notices
+    }
+}
+
+impl Eq for Group {
+    fn eq(a: Group, b: Group) -> bool {
+        a.name == b.name && a.binding == b.binding && a.optional == b.optional
+            && a.latest == b.latest && same_entries(a.files, b.files)
+    }
+}
+
+impl Eq for Installation {
+    fn eq(a: Installation, b: Installation) -> bool {
+        a.path == b.path && a.version == b.version && a.artifact == b.artifact
+            && a.sha256 == b.sha256 && a.k1_home == b.k1_home && a.required == b.required
+            && same_entries(a.plugins, b.plugins) && same_entries(a.hashes, b.hashes)
+    }
+}
+
+priv fn same_entries<T: Eq>(a: Map<str, T>, b: Map<str, T>) -> bool {
+    if a.len() != b.len() { return false }
+    for key in a.keys_view() {
+        let .Some(left) = a.get_view(key) else { return false }
+        let .Some(right) = b.get_view(key) else { return false }
+        if left != right { return false }
+    }
+    true
 }
 
 priv fn borrowed<T>(value: Option<T>) -> Option<view T> from { value } {

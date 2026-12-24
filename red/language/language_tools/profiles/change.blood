@@ -1,0 +1,177 @@
+// Stage dependencies and publish one profile from src/language_tools/profiles/selection.rs.
+// Each prepared directory stays paired with its requirement until publication.
+namespace red.language
+
+priv linear struct StagedRequirement {
+    priv id: str
+    priv prepared: Prepared
+}
+
+priv struct ProfileProgress {
+    priv files: Map<str, Installation> = Map.new()
+    priv unavailable: Set<str> = Set.new()
+    priv notices: Vec<str> = []
+    priv external: Vec<str> = []
+}
+
+// Optional failures become saved notices. Limit the diagnostic to Unicode scalars.
+priv const OPTIONAL_REASON_CHARS: u64 = 512
+
+/// Worker only. Keep all staging locks until group publication or rollback.
+priv fn change_profile(
+    tool: Tool,
+    action: Change,
+    reviewed: Option<view Installation>
+) needs { Install } fails { ToolError } {
+    let stages: Vec<StagedRequirement> = Vec.new_linear()
+    let published = false
+    defer finish_stages(move stages, published)
+
+    let progress = ProfileProgress {}
+    try {
+        let next = stage_profile(tool, action, reviewed, mut progress, mut stages)?
+        let notices = std.mem.take(mut progress.notices)
+        modify_store(tool, .Profile { next, notices })?
+        published = true
+    } catch {
+        ToolError { message } => {
+            if !progress.external.is_empty() {
+                fail problem("Rustup already installed ${std.text.join(progress.external, ", ")}: $message")
+            }
+            fail problem(move message)
+        }
+    }
+}
+
+/// Stage only needed dependencies. Report already installed rustup components
+/// separately since external installations cannot be rolled back.
+priv fn stage_profile(
+    tool: Tool,
+    action: Change,
+    reviewed: Option<view Installation>,
+    mut progress: ProfileProgress,
+    mut stages: Vec<StagedRequirement>
+) -> Option<Group> needs { Install } fails { ToolError } {
+    if action is .Forget { return .None }
+    if action is .Rollback {
+        if tool.context.view().group is .Some(old) && old.previous is .Some(previous) {
+            return .Some(previous.clone())
+        }
+        fail problem("No previous profile")
+    }
+
+    let plan = profile_plan(tool, action)?
+    let profile: view Profile = tool.profiles[plan.profile]
+    let (optional, latest) = match action {
+        .Profile { optional, latest, .. } => (optional.clone(), latest)
+        _ => (profile.enabled.clone(), false)
+    }
+    for (index, step) in plan.steps {
+        unchanged(tool)?
+        let item: view Requirement = profile.requirements[index]
+        let missing = item.launch.r#requires.find_index({ id => progress.unavailable.contains(id) })
+        let outcome: Result<(), ToolError> = if missing is .Some(at) {
+            .Err(problem("Missing dependency ${item.launch.r#requires[at]}"))
+        } else { try stage_requirement(item, step, reviewed, mut progress, mut stages) }
+        if outcome is .Err(error) {
+            if item.required { fail error }
+            let updating = step is .Download { .. } && item.status != "altered" && missing.is_none()
+            optional_failure(mut progress, item, updating, error.message)
+        }
+    }
+
+    if !progress.unavailable.is_empty() {
+        prune_requirements(profile, mut optional, mut progress, mut stages)?
+    }
+    if !progress.external.is_empty() {
+        progress.notices.push("Rustup installed ${std.text.join(progress.external, ", ")}.")
+    }
+    order_records(mut progress.files)
+    .Some(Group {
+        name: profile.name.clone(), binding: profile.binding.clone(), optional, latest,
+        files: std.mem.take(mut progress.files)
+    })
+}
+
+priv fn stage_requirement(
+    item: Requirement,
+    step: Step,
+    reviewed: Option<view Installation>,
+    mut progress: ProfileProgress,
+    mut stages: Vec<StagedRequirement>
+) needs { Install } fails { ToolError } {
+    match step {
+        .Skip(reason) => fail problem(reason.clone())
+        .Keep => {
+            if !(item.path is .Some(path) && is_tool_file(path)) {
+                fail problem("${item.id} disappeared, review again")
+            }
+            if item.selected is .Some(file) {
+                if !valid_installation(file) { fail problem("${item.id} changed during installation") }
+                progress.files.insert(item.id.clone(), file.clone())
+            }
+        }
+        .Component => {
+            let .Some(component) = item.component else { fail problem("Unavailable") }
+            component.install() catch { error => fail problem(move error.message) }
+            progress.external.push("${component.name} for ${component.toolchain}")
+        }
+        .Locate(path) => {
+            let file = if reviewed is .Some(snapshot) { snapshot.to_owned() }
+                else { external_installation(path, item.launch.command)? }
+            progress.files.insert(item.id.clone(), move file)
+        }
+        .Download { tool, latest } => {
+            let prepared = prepare(tool.view(), latest)?
+            progress.files.insert(item.id.clone(), prepared.installation.clone())
+            stages.push_linear(StagedRequirement { id: item.id.clone(), prepared: move prepared })
+        }
+    }
+}
+
+priv fn optional_failure(
+    mut progress: ProfileProgress,
+    item: Requirement,
+    updating: bool,
+    message: str
+) needs { std.sys.Fs, std.sys.Env } {
+    let cleaned = clean(message)
+    let reason = red.text.unicode_utils.truncate_chars(cleaned, OPTIONAL_REASON_CHARS)
+    if updating && item.path is .Some(path) && is_tool_file(path)
+        && !(item.selected is .Some(file) && !valid_installation(file)) {
+        if item.selected is .Some(old) { progress.files.insert(item.id.clone(), old.clone()) }
+        progress.notices.push("Kept optional ${item.id} after failed update. $reason")
+        return
+    }
+    progress.unavailable.insert(item.id.clone())
+    progress.notices.push("Skipped optional ${item.id}. $reason")
+}
+
+// A dependency might have been installed solely for a failed optional tool.
+priv fn prune_requirements(
+    profile: Profile,
+    mut optional: Vec<str>,
+    mut progress: ProfileProgress,
+    mut stages: Vec<StagedRequirement>
+) needs { std.sys.Fs } fails { ToolError } {
+    optional.retain { id => !progress.unavailable.contains(id) }
+    let needed = Set.new<str>()
+    for index in selected_requirements(profile, optional)? {
+        needed.insert(profile.requirements[index].id.clone())
+    }
+    progress.files.retain { id, _ => needed.contains(id) }
+    let pending = std.mem.replace(mut stages, move Vec.new_linear())
+    Vec.drain_with(move pending) { move entry =>
+        if needed.contains(entry.id) { stages.push_linear(move entry) }
+        else { finish_requirement(move entry, false) }
+    }
+}
+
+priv fn finish_stages(move stages: Vec<StagedRequirement>, published: bool) needs { std.sys.Fs } {
+    Vec.drain_with(move stages) { move entry => finish_requirement(move entry, published) }
+}
+
+priv fn finish_requirement(move entry: StagedRequirement, published: bool) needs { std.sys.Fs } {
+    let StagedRequirement { prepared, .. } = move entry
+    finish_prepared(move prepared, published)
+}

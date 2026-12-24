@@ -15,37 +15,43 @@ priv linear struct Prepared {
 
 /// Worker or CLI only. Publish the returned version and wall-clock check time.
 pub fn check_updates(mut tool: Tool) needs { Install, std.sys.Clock } fails { ToolError } {
-    let error = todo.port<ToolError>("src/language_tools/store.rs:326 check_updates")
-    let request = update_request(tool)
-    let response = worker(request)?
-    let update = upstream_result(tool, response, std.sys.Clock.wall())?
-    modify_store(tool, move update)?
-    fail error
+    let .Some(source) = tool.check_source() else { return }
+    let key = tool_hash(source)
+    let response = worker(update_request(source))?
+    let .Some(.Str(version)) = response.get_view("version") else { fail problem("No upstream version") }
+    let time = std.sys.Clock.wall()
+    if time.ns < 0 { fail problem("second time provided was later than self") }
+    let checked_at = time.ns.to_u64() / 1_000_000_000
+    modify_store(tool, .Upstream { key, version: version.clone(), checked_at })?
+    tool.latest = .Some(version.clone())
+    tool.upstream_checked_at = .Some(checked_at)
 }
 
 /// Worker or CLI only. Revalidate the offer before changing a selection.
 /// The editor cancels the worker scope and receives completion asynchronously.
 pub fn change(tool: Tool, action: Change) needs { Install } fails { ToolError } {
+    if tool.change_summary(action).is_none() { fail problem("Tool action is unavailable") }
+    unchanged(tool)?
     if !tool.profiles.is_empty() { return change_profile(tool, action, .None)? }
-    fail todo.port<ToolError>("src/language_tools/store.rs:540 change")
-}
 
-/// Run python3 or python with -I -c and the embedded source. Seal stdin after one JSON request.
-priv fn worker(
-    request: std.json.Value
-) -> std.json.Value needs { std.sys.Fs, std.sys.Env, red.system.children.Programs } fails { ToolError } {
-    let error = todo.port<ToolError>("src/language_tools/store.rs:295 worker")
-    let python = red.system.utils.find_executable("python3")
-    if python.is_none() { python = red.system.utils.find_executable("python") }
-    if python is .Some(path) {
-        let spec = installer_spec(path, TOOL_INSTALLER)
-        let _output = try red.system.children.run_captured(move spec, std.json.encode(request), WORKER_OUTPUT_BYTES)
+    match action {
+        .Profile { .. } => fail problem("No language profiles")
+        .Install(latest) => {
+            let prepared = prepare(tool, latest)?
+            let published = false
+            defer finish_prepared(move prepared, published)
+            publish(tool, .Some(prepared.installation.clone()), latest)?
+            published = true
+        }
+        .Forget => publish(tool, .None, false)?
+        .Rollback => {
+            if tool.context.view().choice is .Some(choice) && choice.previous is .Some(previous) {
+                return publish(tool, .Some(previous.clone()), false)?
+            }
+            fail problem("No previous installation")
+        }
+        .Locate(path) => publish(tool, .Some(external_installation(path, tool.command)?), false)?
     }
-    fail error
-}
-
-priv fn installer_spec(python: std.path.OsPath, source: str) -> red.system.children.Spec {
-    todo.port("src/language_tools/store.rs:295 worker")
 }
 
 priv fn tool_directory(tool: Tool) -> std.path.OsPath needs { std.sys.Env } {
@@ -57,8 +63,31 @@ priv fn tool_directory(tool: Tool) -> std.path.OsPath needs { std.sys.Env } {
 }
 
 priv fn unchanged(tool: Tool) needs { std.sys.Fs } fails { ToolError } {
-    let _current = try red.plugin.PluginPackageManager.new(tool.context.view().dir).active_packages()
-    fail todo.port<ToolError>("src/language_tools/store.rs:357 unchanged")
+    let context = tool.context.view()
+    if context.builtin {
+        if builtin_snapshot(context.dir) != context.snapshot {
+            fail problem("Rust configuration changed. Review again.")
+        }
+        return
+    }
+
+    let packages = red.plugin.PluginPackageManager.new(context.dir).active_packages() catch {
+        error => fail problem(move error.message)
+    }
+    for package in packages {
+        if package.manifest.plugin.id.as_str() != tool.package { continue }
+        let meta = try metadata(package.root)
+        let stamp = if meta is .Ok(.Some(entries)) {
+            snapshot(package, context.dir, .Some(entries.view_of()))
+        } else { snapshot(package, context.dir, .None) }
+        if !package.manifest.languages.contains(tool.language)
+            || scoped(tool_key(package, tool.language, tool.role), borrowed(tool.project)) != context.key
+            || stamp != context.snapshot {
+            fail problem("Package or configuration changed. Review the tool again.")
+        }
+        return
+    }
+    fail problem("Package no longer active")
 }
 
 priv fn publish(
@@ -78,12 +107,77 @@ priv fn prepare(
     tool: Tool,
     latest: bool
 ) -> Prepared needs { std.sys.Fs, std.sys.Env, std.os.Libc, red.system.children.Programs } fails { ToolError } {
-    let error = todo.port<ToolError>("src/language_tools/store.rs:424 prepare")
-    let base = tool_directory(tool)
-    let _directory = try red.system.private_storage.ensure_private_directory(base, "language tools")
-    let request = installation_request(tool, latest, base)?
-    let _response = worker(request)?
-    fail error
+    let .Some(recipe) = borrowed(tool.context.view().recipe) else { fail problem("No tool recipe") }
+    let .Some(release) = select_release(recipe, latest) else { fail problem("No compatible artifact") }
+    let id = artifact_key(tool, release)
+    let base = absolute_path(tool_directory(tool))?
+    red.system.private_storage.ensure_private_directory(base, "language tools") catch {
+        error => fail problem(storage_message(error))
+    }
+    let claim = red.system.private_storage.WorkspaceLock.try_acquire(base.join_str("$id.lock")) catch {
+        error => fail io_failure(error)
+    }
+    let .Some(lock) = move claim else { fail problem("Another installation of this artifact is running") }
+    errdefer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
+
+    let store = load_store(tool.context.view().dir)?
+    if reusable_installation(store, id) is .Some(installation) {
+        return Prepared { installation, stage: .None, lock: move lock }
+    }
+
+    // The JSON request and remove_tree both need the exact directory name.
+    if !base.is_valid_utf8() { fail problem("path contains invalid UTF-8 characters") }
+    let stage = new_stage(base)?
+    errdefer remove_stage(stage)
+    let response = worker(installation_request(tool, recipe, release, stage))?
+    let installation = installer_receipt(response, stage, release, id)?
+    Prepared { installation, stage: .Some(move stage), lock: move lock }
+}
+
+priv fn reusable_installation(
+    store: Store,
+    id: str
+) -> Option<Installation> needs { std.sys.Fs, std.sys.Env } {
+    for key in matching_keys(store.choices, "") {
+        let .Some(choice) = store.choices.get_view(key) else { continue }
+        if matches_artifact(choice.active, id) { return .Some(choice.active.clone()) }
+        if choice.previous is .Some(file) && matches_artifact(file, id) { return .Some(file.clone()) }
+    }
+    for key in matching_keys(store.groups, "") {
+        let .Some(saved) = store.groups.get_view(key) else { continue }
+        let found: Option<Installation> = .None
+        visit_installations(saved) { file =>
+            if found.is_none() && matches_artifact(file, id) { found = .Some(file.clone()) }
+        }
+        if found.is_some() { return move found }
+    }
+    .None
+}
+
+priv fn matches_artifact(file: Installation, id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    file.artifact is .Some(key) && key == id && valid_installation(file)
+}
+
+// Use the same exclusive mkdir and retry budget as std.os.temp_dir, with
+// the install- prefix used to identify tool directories.
+priv const STAGE_ATTEMPTS: u64 = 64
+
+priv fn new_stage(base: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } fails { ToolError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("install-")
+    for i in 0..STAGE_ATTEMPTS {
+        let path = base.join_str("install-$pid-$nonce-$i")
+        match (try std.sys.Fs.create_dir_os(path)) {
+            .Ok(_) => return move path
+            .Err(error) if error.kind == .Exists => continue
+            .Err(error) => fail io_failure(error)
+        }
+    }
+    fail io_failure(std.sys.io_of(std.os.EEXIST, base.to_str_lossy()))
+}
+
+priv fn remove_stage(stage: std.path.OsPath) needs { std.sys.Fs } {
+    // TempDir::drop preserves the original installation failure on cleanup errors.
+    let _ = (try std.sys.Fs.remove_tree(stage.to_str_lossy())).is_ok()
 }
 
 /// Remove an uncommitted stage before releasing its lock, including on failure.
@@ -91,9 +185,9 @@ priv fn finish_prepared(
     move prepared: Prepared,
     keep: bool
 ) needs { std.sys.Fs } {
-    let Prepared { lock, .. } = move prepared
+    let Prepared { lock, stage, .. } = move prepared
     defer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
-    todo.port<()>("src/language_tools/store.rs:523 keep")
+    if !keep && stage is .Some(path) { remove_stage(path) }
 }
 
 priv fn snapshot(
@@ -109,24 +203,4 @@ priv fn snapshot(
     }
     tool_hash(json_list([.Str("${package.source}"), .Str(package.root.to_str_lossy()), .Str(move manifest),
         sidecar.finish(), json_text((try digest(dir.join_str("config.toml"))).ok())]))
-}
-
-priv fn update_request(tool: Tool) -> std.json.Value {
-    todo.port("src/language_tools/store.rs:326 check_updates")
-}
-
-priv fn upstream_result(
-    tool: Tool,
-    response: std.json.Value,
-    time: std.time.Timestamp
-) -> StoreUpdate fails { ToolError } {
-    fail todo.port<ToolError>("src/language_tools/store.rs:332 check_updates")
-}
-
-priv fn installation_request(
-    tool: Tool,
-    latest: bool,
-    stage: std.path.OsPath
-) -> std.json.Value fails { ToolError } {
-    fail todo.port<ToolError>("src/language_tools/store.rs:452 prepare")
 }
