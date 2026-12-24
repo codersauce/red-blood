@@ -2,9 +2,9 @@
 
 On branch `phase-10-editor` in `~/code/red-port.agents`, on top of `main` with phase 11. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24, 18:35.
 
-**Ready to merge:** part 9, once PR_NUMBER has a run without new failures.
+**Ready to merge:** part 9, once the PR of the branch `phase-10-editor` has a run without new failures.
 
-**Part 9, the PR named "Agents in the editor, part 1":**
+**Part 9, "Agents in the editor, part 1":**
 
 - What plugins hear from an agent, the receipts of its edits, and the preview that follows them.
 - What the agent hears about the editor, pages of files, revisions of files on disk, and the prompt for a commit message.
