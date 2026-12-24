@@ -6,6 +6,8 @@
 use super::*;
 use crate::recorder::Random;
 
+pub(crate) mod scripted;
+
 pub fn sessions() -> Result<Vec<Value>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let mut all = scripts();

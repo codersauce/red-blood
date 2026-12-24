@@ -533,6 +533,7 @@ impl Editor {
                 if let Some(manager) = self.scripted_manager() {
                     crate::lsp::manager::recorder::postpone(manager, Duration::from_millis(time), false);
                     plugins::wait(time);
+                    scripted::time_passes();
                 }
                 self.background_after(input).await
             }
