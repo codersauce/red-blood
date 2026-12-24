@@ -1,0 +1,173 @@
+// Command dispatch, discovery and request fields from src/plugin/runtime.rs.
+namespace red.plugin
+
+test "Runtimes own independent request queues" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let second = test_runtime()?
+        defer Runtime.close(move second)
+        runtime.send_request(.Action(.Messages(.Print("first"))))
+        second.send_request(.Action(.Messages(.Print("second"))))
+        expect_print(mut runtime, "first")
+        expect_print(mut second, "second")
+        assert runtime.try_recv_request().is_none()
+        assert second.try_recv_request().is_none()
+    }
+}
+
+test "Executes Lua command through host" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "test", """
+            red.command{name="Hello", run=function() red.ui.message("hello from husk") end}
+            """)?
+        call_command(mut runtime, "Hello")?
+        expect_print(mut runtime, "hello from husk")
+    }
+}
+
+test "Registered commands include owner and discovery metadata" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "navigation", """
+            red.command{name="ProjectSearch", run=function() end, title="Search project",
+                category="Search", aliases={"ripgrep"}, scope="global"}
+            red.command{name="BufferPicker", run=function() end}
+            """)?
+        let commands = runtime.registered_commands()
+        assert commands.len() == 2
+        assert commands[0].name == "BufferPicker"
+        assert commands[1].name == "ProjectSearch"
+        assert commands[1].plugin == "navigation"
+        assert commands[1].metadata.title == .Some("Search project")
+        assert commands[1].metadata.category == .Some("Search")
+        assert commands[1].metadata.aliases == ["ripgrep"]
+        assert commands[0].metadata.r#scope == .Editor
+        assert commands[1].metadata.r#scope == .Global
+        assert runtime.command_scope("BufferPicker") == .Some(.Editor)
+        assert runtime.command_scope("ProjectSearch") == .Some(.Global)
+    }
+}
+
+test "Command arguments dispatch typed payloads and keep legacy commands" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_argument_commands(mut runtime, """
+            local red = require("red")
+            red.command{name="Service", arguments=true, scope="global",
+                completions={{"enable","disable"},{"local","workspace"}},
+                run=function(_, command)
+                    red.ui.message(command.name .. "|" .. #command.args .. "|" .. command.raw_args)
+                end}
+            red.command{name="Imperative", arguments=true, completions={{"status"}},
+                run=function(_, command) red.ui.message(command.args[1]) end}
+            local function legacy() red.ui.message("legacy") end
+            red.command{name="Legacy", run=legacy}
+            red.command{name="Exact", run=legacy}
+            """)?
+        let commands = runtime.registered_commands()
+        let service_index = commands.find_index({ command => command.name == "Service" }).get()?
+        assert commands[service_index].metadata.arguments
+        assert commands[service_index].metadata.completions == [["enable", "disable"], ["local", "workspace"]]
+        assert runtime.command_scope("Service enable") == .Some(.Global)
+        let cases: Vec<(str, str)> = [
+            ("Service", "Service|0|"),
+            ("Service  enable   workspace", "Service|2|enable   workspace"),
+            ("Imperative status", "status"),
+            ("Legacy", "legacy"),
+            ("Service exact", "legacy")
+        ]
+        for entry in cases {
+            call_command(mut runtime, entry.0)?
+            expect_print(mut runtime, entry.1)
+        }
+        assert (try call_command(mut runtime, "Legacy extra")).is_err()
+        assert runtime.command_plugin("Legacy extra").is_none()
+        assert runtime.command_plugin("Legacy").is_some()
+    }
+}
+
+test "Command arguments reject invalid metadata before activation" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let cases: Vec<str> = [
+            "completions={{'one'}}",
+            "arguments=true, completions={{'two words'}}",
+            "arguments=true, completions={{''}}"
+        ]
+        for metadata in cases {
+            let runtime = test_runtime()?
+            defer Runtime.close(move runtime)
+            let source = "red.command{name='Bad', run=function() end, $metadata}"
+            assert (try load_test_plugin(mut runtime, "invalid_command_arguments", source)).is_err()
+            assert runtime.command_plugin("Bad").is_none()
+        }
+    }
+}
+
+test "Annotated commands and events register before activation" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "annotated", """
+            red.lifecycle("activate", function() red.state.ready = true end)
+            red.command{name="OpenSymbols", title="Open symbols", category="LSP",
+                description="Browse document symbols", aliases={"outline","symbols"}, scope="global",
+                run=function() red.ui.message("command") end}
+            local function changed() red.ui.message("event") end
+            red.on("editor:changed", changed)
+            red.on("timeout:callback", changed)
+            """)?
+        assert runtime.command_plugin("OpenSymbols") == .Some("annotated")
+        let commands = runtime.registered_commands()
+        assert commands[0].name == "OpenSymbols"
+        assert commands[0].metadata.title == .Some("Open symbols")
+        assert commands[0].metadata.category == .Some("LSP")
+        assert commands[0].metadata.description == .Some("Browse document symbols")
+        assert commands[0].metadata.aliases == ["outline", "symbols"]
+        assert commands[0].metadata.r#scope == .Global
+        call_command(mut runtime, "OpenSymbols")?
+        expect_print(mut runtime, "command")
+        let events: Vec<str> = ["editor:changed", "timeout:callback"]
+        for event in events {
+            assert run_listeners(mut runtime, event, std.json.Value.parse("{}")?).is_empty()
+            expect_print(mut runtime, "event")
+        }
+    }
+}
+
+test "Annotated command collisions preserve the existing owner" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "first", """
+            red.command{name="Shared", run=function() red.ui.message("first") end}
+            """)?
+        let source = """
+            red.command{name="Shared", run=function() red.ui.message("second") end}
+            red.lifecycle("activate", function() red.ui.message("leaked") end)
+            """
+        let error = (try load_test_plugin(mut runtime, "second", source)).err().get()?
+        // Lua uses the collision diagnostic from lua/mod.rs, also in lifecycle.jsonl.
+        assert error.message.contains("command Shared already registered by first")
+        assert runtime.try_recv_request().is_none()
+        assert runtime.command_plugin("Shared") == .Some("first")
+        call_command(mut runtime, "Shared")?
+        expect_print(mut runtime, "first")
+    }
+}
+
+// Lua declarations forbid whitespace. Rename the prepared declaration to
+// exercise exact legacy names at the host boundary, before it builds its index.
+priv fn load_argument_commands(mut runtime: Runtime, source: str) needs { PluginHost } fails { Error } {
+    let inputs = PluginInputs {}
+    let plugin = LuaPlugin.prepare("command_arguments", "command_arguments.lua", source, mut inputs)?
+    for command in mut plugin.commands {
+        if command.name == "Exact" { command.name = "Service exact" }
+    }
+    let record = PluginRecord.prepared("command_arguments", "command_arguments.lua", move inputs, move plugin)
+    runtime.activate_prepared_lua(move record)?
+}
