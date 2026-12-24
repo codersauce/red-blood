@@ -1,0 +1,309 @@
+// Walk operations from tools/recorder/red_parts/plugins/panels.rs.
+// Keep the highlighter and buffer IDs beside the manager, as the Blood editor does.
+namespace red.plugin
+
+priv struct PanelWalk {
+    priv manager: PanelManager
+    priv ids: red.text.buffer.BufferIds
+    priv size: red.ui.Point
+    priv content_height: u64
+    priv colored: bool
+    priv highlighter: red.syntax.highlighter.Highlighter
+    priv drafts: Vec<red.config.TextPanelDraftRevision> = []
+    priv saved: Option<PanelManagerSnapshot> = .None
+}
+
+priv bundle PanelWalkServices = { red.editing.AreaEditServices, red.syntax.highlighter.Queries }
+
+priv fn apply_panel_step(
+    mut walk: PanelWalk,
+    step: std.json.Value,
+    kind: str,
+    store: red.syntax.highlighter.LanguageStore,
+    mut out: std.json.Writer
+) needs { PanelWalkServices } fails { Error, NotFound } {
+    let id = match kind {
+        "focus_editor" | "focus_scrollback" | "toggle_region" | "keys" | "move" | "drag" | "click"
+        | "places" | "hide_all" | "save" | "stage" | "restore_existing" | "copy" | "header_key"
+        | "surface_action" => "",
+        _ => surface_argument<str>(step, "id")?,
+    }
+    let width = walk.size.x
+    let height = walk.content_height
+    match kind {
+        "create" | "rows" | "tree" | "blocks" | "plain_blocks" | "append" =>
+            panel_walk_update(mut walk, step, kind, id, store)?,
+        "focus_editor" => walk.manager.focus_editor(),
+        "focus_composer" => out.bool(walk.manager.focus_text_panel_composer(id)),
+        "focus_scrollback" => out.bool(walk.manager.focus_focused_text_scrollback(width)),
+        "toggle_region" => out.bool(walk.manager.toggle_focused_text_region(width)),
+        "restore_focus" => out.bool(walk.manager.restore_panel_focus(id, width)),
+        "focus" => out.bool(walk.manager.focus_panel(id, width)),
+        "keys" => panel_walk_keys(mut walk, step, mut out)?,
+        "move" => {
+            let action = surface_argument<str>(step, "action")?
+            let margin = surface_argument<u64>(step, "scrolloff")?
+            panel_walk_reply(mut out, walk.manager.handle_focused_key(action, height, width, margin))
+        },
+        "wheel" => {
+            let delta = surface_argument<i64>(step, "delta")?
+            panel_walk_reply(mut out, walk.manager.handle_mouse_scroll(id, delta, height, width, 3))
+        },
+        "drag" => panel_walk_drag(mut walk.manager, walk.size, step, mut out)?,
+        "click" => panel_walk_click(mut walk.manager, walk.size, step, mut out)?,
+        "places" => out.value(panel_walk_places(mut walk.manager, walk.size)),
+        "layout" | "restore_layout" | "reset_layout" | "visible" | "hide_all" | "close"
+        | "ask_sizes" | "present" => panel_walk_dock(mut walk, step, kind, id, mut out)?,
+        "save" | "stage" | "restore_existing" | "restore_content" | "restore_panel" =>
+            panel_walk_restore(mut walk, kind, id, mut out)?,
+        "enter_context" | "enter_plain_context" | "exit_context" | "preview" | "composer_state"
+        | "composer_history" | "composer_clear" | "copy" | "turn" | "load_draft" | "reuse" =>
+            panel_walk_composer(mut walk, step, kind, id, mut out)?,
+        _ => panel_walk_controls(mut walk, step, kind, id, mut out)?,
+    }
+}
+
+priv fn panel_walk_input(step: std.json.Value) -> lua.Data fails { Error } {
+    table_from_json(surface_field(step, "with")?)?
+}
+
+priv fn panel_walk_update(
+    mut walk: PanelWalk,
+    step: std.json.Value,
+    kind: str,
+    id: str,
+    store: red.syntax.highlighter.LanguageStore
+) needs { red.syntax.highlighter.Queries } fails { Error } {
+    let width = walk.size.x
+    let height = walk.content_height
+    match kind {
+        "create" => {
+            let config = decode_panel_config(panel_walk_input(step)?)?
+            if id is "chat" | "log" { walk.manager.create_text_panel(id.clone(), move config, walk.ids) }
+            else { walk.manager.create_panel(id.clone(), move config) }
+        },
+        "rows" => walk.manager.update_panel(id, decode_list(panel_walk_input(step)?, decode_panel_row)?),
+        "tree" => {
+            let spec = decode_tree_spec(panel_walk_input(step)?)?
+            walk.manager.update_tree_panel(id, TreePanelModel.new(move spec)?)
+        },
+        "blocks" | "plain_blocks" => {
+            let blocks = decode_list(panel_walk_input(step)?, decode_text_panel_block)?
+            if kind == "blocks" && walk.colored {
+                walk.manager.update_text_panel_with_highlighter(
+                    id, move blocks, mut walk.highlighter, store, height, width
+                )
+            } else { walk.manager.update_text_panel(id, move blocks, height, width) }
+        },
+        "append" => {
+            let block = surface_argument<str>(step, "block")?
+            let delta = surface_argument<str>(step, "delta")?
+            if walk.colored {
+                walk.manager.append_text_panel_with_highlighter(
+                    id, block, delta, mut walk.highlighter, store, height, width
+                )
+            } else { walk.manager.append_text_panel(id, block, delta, height, width) }
+        },
+        _ => fail Error { message: "unknown panel update $kind" },
+    }
+}
+
+priv fn panel_walk_dock(
+    mut walk: PanelWalk,
+    step: std.json.Value,
+    kind: str,
+    id: str,
+    mut out: std.json.Writer
+) needs { red.syntax.highlighter.Queries } fails { Error } {
+    match kind {
+        "close" => walk.manager.close_panel(id),
+        "visible" => out.bool(walk.manager.set_panel_visible(id, surface_argument<bool>(step, "shown")?)),
+        "hide_all" => out.value(walk.manager.hide_all_panels()),
+        "reset_layout" => out.bool(walk.manager.reset_panel_layout(id)),
+        "present" => {
+            let name = surface_argument<str>(step, "as")?
+            let presentation: PanelPresentation = match name {
+                "hidden" => .Hidden,
+                "docked" => .Docked,
+                "zoomed" => .Zoomed { id: id.clone(), size: (walk.size.x, walk.content_height) },
+                _ => fail Error { message: "unknown presentation $name" },
+            }
+            walk.manager.set_presentation(move presentation)
+        },
+        "ask_sizes" => {
+            let side = surface_argument<red.onboarding.preferences.PanelSide>(step, "side")?
+            out.begin_array()
+            out.value(walk.manager.panel_preferred_size(id, side))
+            out.value(walk.manager.panel_default_size(id, side))
+            panel_walk_layout(mut out, walk.manager.panel_default_layout(id))
+            out.value(walk.manager.focusable_ids_for_side(side))
+            out.value(walk.manager.panel_ids())
+            out.end_array()
+        },
+        "layout" | "restore_layout" => {
+            let side = surface_argument<red.onboarding.preferences.PanelSide>(step, "side")?
+            let size = surface_argument<u64>(step, "size")?
+            if kind == "layout" { out.bool(walk.manager.update_panel_layout(id, side, size)) }
+            else { out.bool(walk.manager.restore_panel_layout(id, side, size, .Some(25), .None)) }
+        },
+        _ => fail Error { message: "unknown layout operation $kind" },
+    }
+}
+
+priv fn panel_walk_restore(
+    mut walk: PanelWalk,
+    kind: str,
+    id: str,
+    mut out: std.json.Writer
+) needs { PanelWalkServices } fails { Error } {
+    let height = walk.content_height
+    let width = walk.size.x
+    match kind {
+        "save" => walk.saved = .Some(walk.manager.snapshot(width)),
+        "stage" => {
+            let .Some(saved) = walk.saved else { fail Error { message: "stage before save" } }
+            walk.manager.stage_restore(saved.clone())
+        },
+        "restore_existing" => {
+            walk.saved = .None
+            walk.manager.apply_pending_to_existing(height, width)
+        },
+        "restore_content" => out.bool(walk.manager.apply_pending_content_restore(id, height, width)),
+        "restore_panel" => {
+            out.begin_array()
+            out.bool(walk.manager.apply_pending_shell_restore(id))
+            out.bool(walk.manager.apply_pending_content_restore(id, height, width))
+            out.end_array()
+        },
+        _ => fail Error { message: "unknown restore operation $kind" },
+    }
+}
+
+priv fn panel_walk_composer(
+    mut walk: PanelWalk,
+    step: std.json.Value,
+    kind: str,
+    id: str,
+    mut out: std.json.Writer
+) needs { PanelWalkServices } fails { Error, NotFound } {
+    match kind {
+        "enter_context" => {
+            let options = decode_context_options(panel_walk_input(step)?)?
+            out.bool(walk.manager.enter_text_panel_context_with_options(
+                id, "Search sessions", move options, walk.ids
+            ))
+        },
+        "enter_plain_context" => out.bool(walk.manager.enter_text_panel_context(id, "Filter", walk.ids)),
+        "exit_context" => out.bool(walk.manager.exit_text_panel_context(id)),
+        "preview" => {
+            let input = panel_walk_input(step)?
+            let preview: Option<TextPanelPreview> = if input is .Null { .None } else {
+                .Some(decode_text_panel_preview(input)?)
+            }
+            out.bool(walk.manager.set_text_panel_preview(
+                id, move preview, walk.content_height, walk.size.x
+            ))
+        },
+        "composer_state" => {
+            let enabled = surface_argument<bool>(step, "enabled")?
+            let status = surface_argument<Option<str>>(step, "status")?
+            out.bool(walk.manager.set_text_panel_composer_state(id, enabled, move status))
+        },
+        "composer_history" => {
+            let history = surface_argument<Vec<str>>(step, "with")?
+            out.bool(walk.manager.set_text_panel_composer_history(id, move history))
+        },
+        "composer_clear" => out.bool(walk.manager.clear_text_panel_composer(id, walk.ids)),
+        "copy" => {
+            let all = surface_argument<bool>(step, "all")?
+            out.value(walk.manager.focused_text_for_copy(all, walk.size.x))
+        },
+        "turn" => {
+            let prompt = surface_argument<str>(step, "prompt")?
+            out.begin_array()
+            out.value(walk.manager.text_turn_for_copy(id, prompt, .Prompt))
+            out.value(walk.manager.text_turn_for_copy(id, prompt, .Answer))
+            out.end_array()
+        },
+        "load_draft" | "reuse" => panel_walk_draft(mut walk, step, kind, id, mut out)?,
+        _ => fail Error { message: "unknown composer operation $kind" },
+    }
+}
+
+priv fn panel_walk_draft(
+    mut walk: PanelWalk,
+    step: std.json.Value,
+    kind: str,
+    id: str,
+    mut out: std.json.Writer
+) needs { red.editing.AreaEditServices } fails { Error, NotFound } {
+    let prompt = surface_argument<str>(step, "prompt")?
+    let confirmed = surface_argument<bool>(step, "confirmed")?
+    let revision: Option<red.config.TextPanelDraftRevision> = if confirmed {
+        .Some(walk.drafts.pop()?)
+    } else { .None }
+    let result = try {
+        if kind == "load_draft" { walk.manager.load_text_panel_draft(id, "a loaded draft", revision)? }
+        else { walk.manager.reuse_text_panel_prompt(id, prompt, revision)? }
+    } catch {
+        TextPanelDraftError { message } => {
+            out.begin_object()
+            out.field_str("error", message)
+            out.end_object()
+            return
+        }
+    }
+    match result {
+        .Loaded => out.str("loaded"),
+        .Confirm(draft) => {
+            walk.drafts.push(draft)
+            out.str("confirm")
+        },
+    }
+}
+
+priv fn panel_walk_controls(
+    mut walk: PanelWalk,
+    step: std.json.Value,
+    kind: str,
+    id: str,
+    mut out: std.json.Writer
+) fails { Error } {
+    match kind {
+        "search_open" => {
+            let initial = surface_argument<str>(step, "initial")?
+            out.bool(walk.manager.open_panel_search(id, initial, "/", walk.ids))
+        },
+        "search_update" => out.bool(walk.manager.update_panel_search(id, "3 of 7")),
+        "search_keep" => out.bool(walk.manager.keep_panel_search(id)),
+        "search_close" => out.bool(walk.manager.close_panel_search(id)),
+        "status_line" => {
+            let status = surface_argument<str>(step, "with")?
+            out.bool(walk.manager.set_panel_status(id, move status))
+        },
+        "detail" => {
+            let input = panel_walk_input(step)?
+            let detail: Option<TextPanelHeaderDetail> = if input is .Null { .None } else {
+                .Some(decode_header_detail(input)?)
+            }
+            out.bool(walk.manager.set_text_panel_header_detail(id, move detail))
+        },
+        "actions" => {
+            let actions = decode_list(panel_walk_input(step)?, decode_header_action)?
+            out.bool(walk.manager.set_text_panel_actions(id, move actions))
+        },
+        "rename_action" => walk.manager.set_header_action_label(id, "new", "Renamed"),
+        "header_key" => {
+            let key = surface_argument<str>(step, "key")?
+            panel_walk_reply(mut out, walk.manager.header_shortcut_event(key))
+        },
+        "surface_action" => {
+            let action = surface_argument<str>(step, "action")?
+            out.begin_array()
+            out.bool(walk.manager.owns_surface_action(action))
+            panel_walk_reply(mut out, walk.manager.activate_surface_action(action))
+            out.end_array()
+        },
+        _ => fail Error { message: "unknown panel operation $kind" },
+    }
+}

@@ -1,0 +1,234 @@
+// Replay tools/recorder/red_parts/plugins/panels.rs. Walk and step numbers
+// start at one so the walk number is the line number in panels.jsonl.
+namespace red.plugin
+
+priv bundle PanelWalkFiles = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, ComposerTestServices
+}
+
+// The initial create/fill pairs vary. Counts include those and the initial focus.
+test "Panel walks 1 through 12 match Rust after every step" {
+    provide { PanelWalkFiles } {
+        check_panel_walks(0, 12, 800)?
+    }
+}
+
+test "Panel walks 13 through 24 match Rust after every step" {
+    provide { PanelWalkFiles } {
+        check_panel_walks(12, 24, 808)?
+    }
+}
+
+test "Panel walks 25 through 36 match Rust after every step" {
+    provide { PanelWalkFiles } {
+        check_panel_walks(24, 36, 806)?
+    }
+}
+
+test "Panel walks 37 through 48 match Rust after every step" {
+    provide { PanelWalkFiles } {
+        check_panel_walks(36, 48, 806)?
+    }
+}
+
+test "Panel walks 49 through 60 match Rust after every step" {
+    provide { PanelWalkFiles } {
+        check_panel_walks(48, 60, 798)?
+    }
+}
+
+test "Panel walks 61 through 72 match Rust after every step" {
+    provide { PanelWalkFiles } {
+        check_panel_walks(60, 72, 806)?
+    }
+}
+
+test "Panel walks 73 through 84 match Rust after every step" {
+    provide { PanelWalkFiles } {
+        check_panel_walks(72, 84, 808)?
+    }
+}
+
+test "Panel walks 85 through 96 match Rust after every step" {
+    provide { PanelWalkFiles } {
+        check_panel_walks(84, 96, 810)?
+    }
+}
+
+priv fn check_panel_walks(
+    start: u64,
+    end: u64,
+    expected_steps: u64
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, PanelWalkServices, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, Error, red.theme.Error, NotFound } {
+    let input = std.sys.Fs.read_text("red/plugin/fixtures/panels.jsonl")?
+    let lines = input.lines_views()
+    // The last record contains busy frames instead of a walk.
+    assert lines.len() == 97
+    let store = red.syntax.highlighter.LanguageStore.bundled()
+    defer red.syntax.highlighter.LanguageStore.close(move store)
+    let mocha = workspace_test_theme("mocha.json")?
+    let default_theme = red.theme.Theme.default()
+    // Report only after all twelve walks have played, including steps after the first mismatch.
+    let compared: u64 = 0
+    let failures: Vec<str> = []
+    for i in start..end {
+        let record = std.json.Value.parse(lines[i])?
+        let name = surface_argument<str>(record, "theme")?
+        let theme: view red.theme.Theme = match name {
+            "default" => default_theme,
+            "mocha" => mocha,
+            _ => fail Error { message: "walk ${i + 1} unknown theme $name" },
+        }
+        compared += check_panel_walk(i + 1, record, theme, store, mut failures)?
+    }
+    assert compared == expected_steps
+    if !failures.is_empty() { std.r#test.fail_msg(std.text.join(failures, "\n")) }
+}
+
+priv fn check_panel_walk(
+    number: u64,
+    record: std.json.Value,
+    theme: red.theme.Theme,
+    store: red.syntax.highlighter.LanguageStore,
+    mut failures: Vec<str>
+) -> u64 needs { PanelWalkServices, std.sys.Stdio } fails { Error, NotFound } {
+    let size = surface_pair(surface_field(record, "size")?, "size")?
+    let walk = PanelWalk {
+        manager: PanelManager.default(), ids: red.text.buffer.BufferIds.new(),
+        size, content_height: size.y.saturating_sub(PANEL_FOOTER_ROWS),
+        colored: surface_argument<bool>(record, "colored")?,
+        highlighter: red.syntax.highlighter.Highlighter.new(theme)
+    }
+    let expected = PanelRecording { screen: workspace_screen(record, size.y)? }
+    let steps = surface_field(record, "steps")?
+    let compared: u64 = 0
+    let start: u64 = 0
+    let mismatches: u64 = 0
+    let last_difference: u64 = 0
+    for i in 0..steps.len() {
+        let step = steps.at_view(i).get()?
+        let kind = surface_argument<str>(step, "do")?
+        if kind is "create" | "restore_existing" | "restore_panel" | "restore_content" { start = i }
+        let difference = panel_walk_difference(mut walk, mut expected, step, kind, theme, store)
+        compared += 1
+        if difference.is_empty() { continue }
+
+        mismatches += 1
+        last_difference = i + 1
+        if mismatches == 1 {
+            let label = "walk $number step ${i + 1} $kind $difference"
+            let history = panel_walk_history(steps, start, i)?
+            std.sys.Stdio.eprintln("$label\n${size.x}x${size.y}\n$history")
+            failures.push(move label)
+        }
+    }
+    if mismatches > 0 {
+        std.sys.Stdio.eprintln(
+            "walk $number differed at $mismatches of $compared steps, last at $last_difference"
+        )
+    }
+    compared
+}
+
+// Even a different answer must advance both frames. The next step starts
+// from the state left by render and the cursor, link, turn and snapshot queries.
+priv fn panel_walk_difference(
+    mut walk: PanelWalk,
+    mut expected: PanelRecording,
+    step: std.json.Value,
+    kind: str,
+    theme: red.theme.Theme,
+    store: red.syntax.highlighter.LanguageStore
+) -> str needs { PanelWalkServices } {
+    try {
+        let answer = std.json.Writer.new()
+        apply_panel_step(mut walk, step, kind, store, mut answer)?
+        let pending = std.json.Writer.new()
+        if kind is "stage" | "restore_existing" | "restore_panel" | "restore_content" {
+            panel_walk_snapshot(mut pending, walk.manager.pending_restore_snapshot())
+        }
+        let reply_error = panel_walk_compare(step, "answer", answer)?
+        let pending_error = panel_walk_compare(step, "pending", pending)?
+        let frame_error = try {
+            check_panel_frame(mut expected, mut walk.manager, step, walk.size, theme)?
+            ""
+        } catch {
+            Error { message } => message,
+            _ => ?
+        }
+        if reply_error is .Some(problem) { return problem.message.clone() }
+        if pending_error is .Some(problem) { return problem.message.clone() }
+        frame_error
+    } catch {
+        Error { message } => message,
+        NotFound {} => "missing recorded value",
+        std.json.Bad { at, expected: wanted, field, .. } => "$field expected $wanted at byte $at"
+    }
+}
+
+priv fn panel_walk_compare(
+    step: std.json.Value,
+    key: str,
+    out: std.json.Writer
+) -> Option<Error> fails { std.json.Bad } {
+    if out.is_empty() {
+        if step.get_view(key).is_some() { return .Some(Error { message: "unexpected recorded $key" }) }
+        return .None
+    }
+    let .Some(expected) = step.get_view(key) else {
+        return .Some(Error { message: "unexpected $key from the port" })
+    }
+    let actual = std.json.Value.parse_bytes(out.view_of())?
+    (try compare_workspace_value(key, expected, actual)).err()
+}
+
+// Keep long pastes and model updates to one short line per step.
+priv const PANEL_HISTORY_BYTES: u64 = 96
+
+priv fn panel_walk_history(
+    steps: std.json.Value,
+    start: u64,
+    last: u64
+) -> str fails { NotFound } {
+    let history = ""
+    for i in start..=last {
+        let step = steps.at_view(i).get()?
+        let kind = step.get_view("do").get()?.as_str_view().get()?
+        history.push("${i + 1} $kind")
+        if step is .Object { keys, values } {
+            for j in 0..keys.len() {
+                let key = keys[j]
+                if key is "do" | "answer" | "pending" | "rows" | "now" { continue }
+                history.push(" $key=${panel_walk_summary(kind, key, values[j])?}")
+            }
+        }
+        history.push("\n")
+    }
+    history
+}
+
+priv fn panel_walk_summary(kind: str, key: str, input: std.json.Value) -> str fails { NotFound } {
+    if key == "with" && kind == "create" {
+        let side = input.get_view("side").get()?.as_str_view().get()?
+        let width = input.get_view("width").get()?.as_u64().get()?
+        let actions = input.get_view("header_actions").get()?.len()
+        let composer = input.get_view("composer").get()?.encode()
+        return "$side $width, $actions actions, composer=$composer"
+    }
+    if key == "with" && input.is_array() {
+        let names: Vec<str> = []
+        for i in 0..input.len() {
+            let entry = input.at_view(i).get()?
+            if entry.get_view("kind") is .Some(name) { names.push(name.as_str().get()?) }
+            else { names.push(entry.encode()) }
+        }
+        return panel_walk_shorten(std.text.join(names, ","))
+    }
+    panel_walk_shorten(input.encode())
+}
+
+priv fn panel_walk_shorten(move text: str) -> str {
+    if text.len() <= PANEL_HISTORY_BYTES { return move text }
+    "${text[..text.floor_char_boundary(PANEL_HISTORY_BYTES)]}…"
+}
