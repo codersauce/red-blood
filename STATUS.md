@@ -8,9 +8,9 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
 - **In `red/editor`, several jobs at the same time.** Each owns its new files and connects them with a few lines in shared ones:
-  - `search/substitute.blood`, `panes/resize.blood`: a few lines each in `actions/`, `events/`, `file_vim/{apply,targets,bindings}.blood`, `input/`, `prompt/`, `buffer/do.blood` and `rendering/`
+  - `panes/resize.blood`: a few lines each in `actions/`, `events/`, `file_vim/{apply,targets,bindings}.blood`, `input/`, `prompt/`, `buffer/do.blood` and `rendering/`
   - signatures only, in new files and with new fields in `state/`: `shell_command/`, `directory/`, `notifications/{persistent,browser}.blood`, `prompt/{picker_history,completion}.blood`, `input/keymap_hints.blood`, `actions/{pickers,messages}.blood`, `keyboard_shortcuts.blood`, `theme_browser.blood`, `workspace_search.blood`, `config_problems.blood`, `external_url.blood`
-  - macros, comments, the mouse and multiple cursors are merged
+  - macros, comments, the mouse, multiple cursors and `:s` are merged
 
   Port syntax may keep working in `actions/` and `file_vim/`. I resolve the conflicts when I merge.
 

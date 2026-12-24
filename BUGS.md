@@ -291,6 +291,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/command_palette.rs:1598` | A binding that repeats a command, such as `2` times `Save`, isn't shown next to that command if the action is wrapped once more. Read in the code, not tested. |
 | `src/ui/picker.rs:1671` | In a picker three cells wide, the icon gets drawn over the frame. The port does the same. |
 | `src/editor/multi_cursor.rs:118` | With several cursors in one split, a change in another file on the screen can hide them, because red compares the wrong file's version. Read in the code, not tested. The port does the same. |
+| `src/editor.rs:16335` | A binding with the action `Substitute` whose last line comes before the first replaces up to the end of the file, because the number of lines wraps around. `:s` checks its range first. The port does the same. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
