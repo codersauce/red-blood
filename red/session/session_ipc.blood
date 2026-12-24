@@ -1,0 +1,366 @@
+// Detachable terminal protocol shared by editor, client and owner. From src/session_ipc.rs.
+namespace red.session.ipc
+
+/// Current wire version of Red's detachable-core IPC protocol.
+pub const IPC_PROTOCOL_VERSION: u32 = 5
+
+/// Includes LF. Bound reads before appending and reject partial EOF.
+pub const MAX_FRAME_BYTES: u64 = 2 * 1024 * 1024
+
+/// Maximum aggregate size accepted for a chunked paste operation.
+///
+/// The owner rejects the paste once accumulated UTF-8 bytes exceed this
+/// boundary and clears the pending paste state.
+pub const MAX_PENDING_PASTE_BYTES: u64 = 16 * 1024 * 1024
+
+// Nanoseconds. Partial reads and writes never restart a deadline.
+pub const CLIENT_HEARTBEAT_LEASE: u64 = 15_000_000_000
+pub const CLIENT_HANDSHAKE_TIMEOUT: u64 = 5_000_000_000
+pub const CLIENT_WRITE_TIMEOUT: u64 = 5_000_000_000
+pub const CLIENT_RESPONSE_TIMEOUT: u64 = 15_000_000_000
+
+// Check both nonzero dimensions and their widened product before allocating a surface.
+pub const MAX_TERMINAL_COLUMNS: u16 = 4096
+pub const MAX_TERMINAL_ROWS: u16 = 4096
+pub const MAX_TERMINAL_CELLS: u64 = 12 * 1024
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+// Match serde_json escaping, including lowercase hex for control bytes without
+// a short escape. Validate character strings as exactly one Unicode scalar.
+// Encode compact UTF-8 in declaration order. Messages start with "type", events
+// with "kind", both snake_case. Code uses "back_tab", {"character":"é"} (one
+// scalar), or {"function":1}. Omit Press, absent Input.clipboard and absent
+// cursor_state. Connect.last_revision is present even when null. Default missing
+// reconnect_token only on Connect. Missing spans mean [], but always emit spans.
+// Crossterm keeps "Dark"/"Light" and mouse kind {"Down":"Left"} or "ScrollUp".
+// Mouse fields are kind,column,row,modifiers. Transparent bitflags serialize as
+// "" or "SHIFT | CONTROL | ALT" in flag order, with unknown bits in hex.
+// Result uses {"Ok":null}, {"Ok":"text"} or {"Err":"message"}. Cursor is [x,y].
+// Reuse CursorState and Style Json. Style writes fg,bg,bold,italic, then underline
+// only when true. Colors are null or externally tagged Rgb/Rgba channel records.
+// Decode ClipboardConfig through deserialize_max_bytes before using its policy.
+
+/// Terminal-independent input sent by an attached client.
+@derive(Eq, Show)
+pub enum InputEvent {
+    /// Appearance reported by the terminal attached to this connection.
+    TerminalAppearance {
+        appearance: tty.TerminalAppearance
+    }
+    /// A normalized keyboard event.
+    Key {
+        /// Key identity independent of the terminal backend.
+        code: KeyCode
+        /// Active modifiers; order has no semantic meaning.
+        modifiers: Vec<KeyModifier>
+        /// Press or repeat; omitted by older clients, which sent presses only.
+        key_kind: KeyKind = .Press
+    }
+    /// A complete paste payload.
+    Paste {
+        /// UTF-8 text to insert.
+        text: str
+    }
+    /// One frame of a paste split across protocol messages.
+    PasteChunk {
+        /// UTF-8 fragment to append to the pending paste.
+        text: str
+        /// Whether this fragment completes and applies the paste.
+        final_chunk: bool
+    }
+    /// A terminal mouse event represented by Crossterm's portable DTO.
+    Mouse {
+        /// Mouse kind, location, and modifiers.
+        event: tty.MouseEvent
+    }
+}
+
+/// Terminal-independent key identity used by [`InputEvent::Key`].
+@derive(Copy, Eq, Show)
+pub enum KeyCode {
+    /// Unicode character input.
+    Character(std.text.Char)
+    /// Enter or Return.
+    Enter
+    /// Delete the preceding character.
+    Backspace
+    /// Escape.
+    Escape
+    /// Forward tab.
+    Tab
+    /// Reverse tab.
+    BackTab
+    /// Numbered function key.
+    Function(u8)
+    /// Delete the character at the cursor.
+    Delete
+    /// Move left.
+    Left
+    /// Move right.
+    Right
+    /// Move up.
+    Up
+    /// Move down.
+    Down
+    /// Move to the beginning of a line or region.
+    Home
+    /// Move to the end of a line or region.
+    End
+    /// Move one viewport page upward.
+    PageUp
+    /// Move one viewport page downward.
+    PageDown
+}
+
+/// Keyboard modifier transmitted with a normalized key event.
+@derive(Copy, std.Json, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum KeyModifier {
+    /// Control modifier.
+    Control
+    /// Alt or Option modifier.
+    Alt
+    /// Shift modifier.
+    Shift
+}
+
+/// Key lifecycle preserved across attachment IPC so repeats cannot resend prompts.
+@derive(Copy, Default, std.Json, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum KeyKind {
+    @std.Default(default)
+    Press
+    Repeat
+}
+
+/// Client-to-owner protocol messages.
+@derive(Eq, Show)
+pub enum ClientMessage {
+    /// Authenticate and attach a rendering client.
+    Connect {
+        /// Protocol version understood by the client.
+        protocol_version: u32
+        /// Secret read from the owner-created token file.
+        reconnect_token: str = ""
+        /// Last rendered owner revision, used to avoid redundant line patches.
+        last_revision: Option<u64> = .None
+        /// Client viewport width.
+        columns: u16 = default_columns()
+        /// Client viewport height.
+        rows: u16 = default_rows()
+        /// Whether this client currently owns interactive focus.
+        focused: bool = default_focused()
+    }
+    /// Authenticate a control-only request to stop the owner process.
+    StopControl {
+        /// Protocol version understood by the controller.
+        protocol_version: u32
+        /// Secret read from the owner-created token file.
+        reconnect_token: str
+    }
+    /// Apply one ordered input event.
+    Input {
+        /// Client sequence used to correlate the returned render.
+        sequence: u64
+        /// Normalized input payload.
+        event: InputEvent
+        /// Older clients omit this field and receive legacy system clipboard effects.
+        clipboard: Option<red.system.clipboard.ClipboardCapabilities> = .None
+    }
+    /// Result of an input-scoped clipboard request. Successful writes return no text.
+    ClipboardReadResult {
+        result: Result<Option<str>, str>
+    }
+    /// Delivery feedback from this terminal; clipboard contents are never part of the message.
+    ClipboardResult { message: str }
+    /// Update the client's viewport dimensions.
+    Resize {
+        /// Viewport width.
+        columns: u16
+        /// Viewport height.
+        rows: u16
+    }
+    /// Update whether this attachment owns interactive focus.
+    Focus {
+        /// New focus state.
+        focused: bool
+    }
+    /// Renew the client's owner lease without changing editor state.
+    Heartbeat
+    /// Close this attachment while leaving the owner alive.
+    Detach
+    /// Stop the owner after authenticating through an attached connection.
+    Stop
+}
+
+/// A complete logical line replacement in the next client frame.
+@derive(std.Json, Eq, Show)
+pub struct LinePatch {
+    /// Zero-based screen row replaced by this patch.
+    pub row: u64
+    /// Plain-text fallback for clients that do not consume styled spans.
+    pub text: str
+    /// Run-length encoded cells. `text` remains as a plain fallback for older clients.
+    pub spans: Vec<StyledSpan> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StyledSpan {
+    /// Text cells sharing the accompanying style.
+    pub text: str
+    /// Resolved display style for this run.
+    pub style: red.theme.Style
+}
+
+/// Minimal render delta returned by the headless owner.
+@derive(Eq, Show)
+pub struct RenderDelta {
+    /// Monotonic owner render revision represented by this frame.
+    pub revision: u64
+    /// Complete replacements for changed logical screen rows.
+    pub lines: Vec<LinePatch>
+    /// Cursor as `(character column, zero-based row)`.
+    pub cursor: (u64, u64)
+    /// Native cursor visibility and appearance; absent on older owners.
+    pub cursor_state: Option<red.ui.CursorState> = .None
+}
+
+/// Owner-to-client protocol messages.
+@derive(Eq, Show)
+pub enum ServerMessage {
+    /// Successful handshake and initial render state.
+    Connected {
+        /// Protocol version spoken by the owner.
+        protocol_version: u32
+        /// Initial full or revision-aware render.
+        render: RenderDelta
+        /// Owner's clipboard policy, interpreted using the current attachment's environment.
+        clipboard: red.system.clipboard.ClipboardConfig
+    }
+    /// Read only in response to an explicit paste action; no polling or reconnect reads.
+    ClipboardRead
+    /// These requests are sent only during an input that advertised a primary selection.
+    PrimaryRead
+    /// Base64 keeps even 1 MiB of control characters within the bounded JSON frame.
+    RegisterWrite {
+        target: red.system.clipboard.ClipboardTarget
+        base64: str
+    }
+    /// Transient input effect, sent before its Render response and never included in snapshots.
+    ClipboardWrite { text: str, final_chunk: bool }
+    /// Render response correlated with an input sequence.
+    Render {
+        /// Sequence from the triggering [`ClientMessage::Input`].
+        sequence: u64
+        /// Resulting render state.
+        delta: RenderDelta
+    }
+    /// Confirmation that the connection detached cleanly.
+    Detached
+    /// Confirmation that the owner accepted a stop request.
+    Stopped
+    /// Protocol or editor error safe to report to the client.
+    Error {
+        /// Human-readable failure detail.
+        message: str
+    }
+}
+
+/// Retain read-ahead across handshakes, inputs and clipboard replies.
+pub struct FrameReader {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// WouldBlock preserves the partial line and deadline. EOF inside a line fails.
+pub enum FrameRead {
+    Pending
+    Eof
+    Line(std.bytes.Bytes)
+}
+
+pub bundle Transport = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+pub fn FrameReader.new() -> FrameReader {
+    FrameReader {}
+}
+
+/// Return a bounded JSON line including LF.
+pub fn encode_client(message: ClientMessage) -> std.bytes.Bytes fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:327 write_frame")
+}
+
+pub fn decode_client(line: [u8]) -> ClientMessage fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:284 read_frame")
+}
+
+/// Return a bounded JSON line including LF.
+pub fn encode_server(message: ServerMessage) -> std.bytes.Bytes fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:327 write_frame")
+}
+
+pub fn decode_server(line: [u8]) -> ServerMessage fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:284 read_frame")
+}
+
+/// Shared by timed reads and the owner's poll loop. Drain read-ahead before waiting.
+/// At exactly the limit without LF, distinguish EOF from an extra byte (framing.rs).
+pub fn read_ready(
+    mut reader: FrameReader,
+    stream: std.os.Fd
+) -> FrameRead needs { Transport } fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:284 read_frame")
+}
+
+/// Advance the offset without waiting. True means the entire line was sent.
+pub fn write_ready(
+    stream: std.os.Fd,
+    line: std.bytes.Bytes,
+    mut written: u64
+) -> bool needs { Transport } fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:327 write_frame")
+}
+
+pub fn read_frame(
+    mut reader: FrameReader,
+    stream: std.os.Fd
+) -> Option<std.bytes.Bytes> needs { Transport } fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:284 read_frame")
+}
+
+pub fn read_frame_with_timeout(
+    mut reader: FrameReader,
+    stream: std.os.Fd,
+    duration: u64,
+    message: str
+) -> Option<std.bytes.Bytes> needs { Transport } fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:299 read_frame_with_timeout")
+}
+
+/// Use nonblocking send_from and one absolute deadline for all partial writes.
+pub fn write_frame(stream: std.os.Fd, line: std.bytes.Bytes) needs { Transport } fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:327 write_frame")
+}
+
+pub fn validate_terminal_size(columns: u16, rows: u16) fails { Error } {
+    fail todo.port<Error>("src/session_ipc.rs:313 validate_terminal_size")
+}
+
+pub fn KeyKind.is_press(kind: KeyKind) -> bool {
+    kind == .Press
+}
+
+priv fn default_columns() -> u16 {
+    80
+}
+
+priv fn default_rows() -> u16 {
+    24
+}
+
+priv fn default_focused() -> bool {
+    true
+}
