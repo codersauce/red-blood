@@ -1,16 +1,16 @@
 // The popup with completions, from src/ui/completion.rs, and its sessions in completions.jsonl.
 namespace red.ui
 
-priv fn completion_items(given: std.json.Value) -> Vec<red.lsp.CompletionResponseItem> fails { std.json.Bad } {
+priv fn completion_items(given: view std.json.Value) -> Vec<red.lsp.CompletionResponseItem> fails { std.json.Bad } {
     std.json.decode(given.encode())?
 }
 
 // What the editor asks the popup about: its place, the selected item, whether anything matches and whether its keys work.
 priv fn check_completion(
     path: str,
-    expected: std.json.Value,
+    expected: view std.json.Value,
     popup: CompletionPopup
-) needs { std.r#test.Asserts } fails { NotFound } {
+) needs { std.r#test.Asserts } fails { NotFound, std.json.Bad } {
     let bounds: Option<Vec<u64>> = if popup.bounds() is .Some(at) {
         .Some([at.x, at.y, at.width, at.height])
     } else {
@@ -32,10 +32,12 @@ test "completion popups agree with every Rust recording" {
             let row = std.json.Value.parse(lines[i])?
             let given = row.get_view("with").get()?
             let bounded = given.get_view("bounded").get()?.as_bool().get()?
+            let place = given.get_view("anchor").get()?
+            let anchor = ui_pair(place)?
             let popup = CompletionPopup.new(
                 completion_items(given.get_view("items").get()?)?,
                 given.get_view("filter").get()?.as_str().get()?,
-                ui_pair(given.get_view("anchor").get()?)?,
+                anchor,
                 if bounded { .Some(session_size(row)?) } else { .None }
             )
             check_completion(label, row.get_view("shown").get()?, popup)?
@@ -43,5 +45,406 @@ test "completion popups agree with every Rust recording" {
             steps += row.get_view("played").get()?.get_view("steps").get()?.len()
         }
         assert steps == 2550
+    }
+}
+
+priv fn completion_test_item(
+    move label: str,
+    kind: Option<red.lsp.CompletionItemKind>
+) -> red.lsp.CompletionResponseItem {
+    red.lsp.CompletionResponseItem { label: move label, kind, ..red.lsp.CompletionResponseItem.default() }
+}
+
+priv fn completion_test_candidates() -> Vec<red.lsp.CompletionResponseItem> {
+    [
+        completion_test_item("needle", .None),
+        completion_test_item("nearby", .None),
+        completion_test_item("other", .None),
+    ]
+}
+
+test "completion restores recent matches and clears history on replacement" {
+    provide { std.tasks.PoolTasks } {
+        let popup = CompletionPopup.new(completion_test_candidates(), "", (0, 0), .None)
+        popup.set_filter("ne")
+        let broad_matches = popup.items.visible.clone()
+        popup.set_filter("need")
+        assert popup.items.filtered_history.any { entry => entry.0 == "ne" && entry.1 == broad_matches }
+
+        popup.set_filter("ne")
+        assert popup.items.visible == broad_matches
+        assert popup.items.filtered_history.any { entry => entry.0 == "need" }
+
+        popup.update_items([completion_test_item("newcomer", .None)], "ne")
+        assert popup.items.filtered_history.is_empty()
+        assert popup.selected_item().get()?.label == "newcomer"
+    }
+}
+
+// The oversized case in src/ui/picker.rs exercises the same history limit.
+test "completion history drops oversized results" {
+    provide { std.tasks.PoolTasks } {
+        let count = MAX_FILTER_HISTORY_ITEMS_PER_ENTRY + 1
+        assert count <= 16_385
+        let items = [completion_test_item("alpha", .None) for _ in 0..count]
+        let popup = CompletionPopup.new(move items, "", (0, 0), .None)
+        popup.set_filter("a")
+        assert popup.items.indices().len() == count
+        popup.set_filter("al")
+        assert popup.items.filtered_history.all { entry => entry.0 != "a" }
+    }
+}
+
+test "parallel completion filtering preserves server order and visible highlights" {
+    provide { std.tasks.PoolTasks } {
+        let count = PARALLEL_FILTER_MIN_ITEMS * 2
+        assert count <= 2_048
+        let items: Vec<red.lsp.CompletionResponseItem> = []
+        for index in 0..count {
+            let label = "needle_"
+            label.push_u64_pad_start(index, 4, std.text.Char('0'))
+            let item = completion_test_item(move label, .None)
+            item.sort_text = .Some("${9_999 - index}")
+            items.push(move item)
+        }
+
+        let popup = CompletionPopup.new(move items, "", (0, 0), .None)
+        popup.set_filter("needle")
+        assert popup.items.indices().len() == count
+        assert popup.selected_item().get()?.label == "needle_2047"
+        let rows = render_completion(popup, red.theme.Theme.default())
+        assert rows.any { row => row.text == "needle" && row.style.bold }
+    }
+}
+
+// Blood has no str::as_ptr. Check that ranking makes no buffer copies,
+// including temporary copies of the payload.
+@budget(max_buffer_copies: 0)
+priv fn completion_filter_payload(mut popup: CompletionPopup) needs { FilterWorkers } {
+    popup.set_filter("🎯value")
+}
+
+test "completion matches mixed case after emoji and keeps the payload in place" {
+    provide { std.tasks.PoolTasks } {
+        let target = completion_test_item("target", .Some(.Function))
+        target.filter_text = .Some("prefix🎯VALUE")
+        target.detail = .Some("large completion payload".repeat(64))
+        let items: Vec<red.lsp.CompletionResponseItem> = [completion_test_item("other", .None), move target]
+        let popup = CompletionPopup.new(move items, "", (0, 0), .None)
+        let payload = popup.all_items[1].detail.clone()
+
+        completion_filter_payload(mut popup)
+        assert popup.items.visible == [1]
+        assert popup.selected_item().get()?.label == "target"
+        assert popup.all_items[1].detail == payload
+    }
+}
+
+test "completion uses filter text in place of the label and ignores sort and insert text" {
+    provide { std.tasks.PoolTasks } {
+        let sort_only = completion_test_item("BaseException", .Some(.Class))
+        sort_only.sort_text = .Some("xb")
+        sort_only.insert_text = .Some("xb")
+        let alias = completion_test_item("xb_alias", .Some(.Variable))
+        alias.filter_text = .Some("alias")
+        let exact = completion_test_item("xb", .Some(.Variable))
+        let popup = CompletionPopup.new([move sort_only, move alias, move exact], "", (0, 0), .None)
+
+        popup.set_filter("xb")
+        assert popup.items.indices().len() == 1
+        assert popup.selected_item().get()?.label == "xb"
+    }
+}
+
+test "broadening the completion filter restores previous nonmatches" {
+    provide { std.tasks.PoolTasks } {
+        let popup = CompletionPopup.new(completion_test_candidates(), "", (0, 0), .None)
+        popup.set_filter("need")
+        assert popup.items.indices().len() == 1
+        popup.set_filter("ne")
+        assert popup.items.indices().len() == 2
+    }
+}
+
+test "replacing completion items invalidates the previous candidates during refinement" {
+    provide { std.tasks.PoolTasks } {
+        let popup = CompletionPopup.new([
+            completion_test_item("needle_old", .None),
+            completion_test_item("other", .None),
+        ], "", (0, 0), .None)
+        popup.set_filter("need")
+        popup.update_items([
+            completion_test_item("needle_new", .None),
+            completion_test_item("other", .None),
+        ], "needl")
+        assert popup.selected_item().get()?.label == "needle_new"
+    }
+}
+
+test "completion typing passes through and puts prefix matches first" {
+    provide { std.tasks.PoolTasks } {
+        let names: Vec<str> = ["ancestors", "as_mut_os_str", "as_os_str", "canonicalize", "components"]
+        let items = [completion_test_item(name.clone(), .Some(.Function)) for name in names]
+        let popup = CompletionPopup.new(move items, "", (0, 0), .None)
+        assert Component.allows_event_passthrough(popup)
+        assert popup.handle_input(ui_key(.Char(std.text.Char('a')))) is .Unhandled
+        assert popup.handle_input(ui_key(.Char(std.text.Char('s')))) is .Unhandled
+
+        let labels = completion_test_labels(popup)
+        assert labels.len() == 3
+        assert labels[0] == "as_mut_os_str" || labels[1] == "as_mut_os_str"
+        assert labels[0] == "as_os_str" || labels[1] == "as_os_str"
+    }
+}
+
+test "completion backspace restores matches in ranked order" {
+    provide { std.tasks.PoolTasks } {
+        let names: Vec<str> = ["add_extension", "ancestors", "exists"]
+        let items = [completion_test_item(name.clone(), .Some(.Function)) for name in names]
+        let popup = CompletionPopup.new(move items, "", (0, 0), .None)
+        let _ = popup.handle_input(ui_key(.Char(std.text.Char('e'))))
+        let _ = popup.handle_input(ui_key(.Char(std.text.Char('x'))))
+        assert completion_test_labels(popup) == ["exists", "add_extension"]
+
+        let _ = popup.handle_input(ui_key(.Backspace))
+        assert completion_test_labels(popup) == ["exists", "add_extension", "ancestors"]
+    }
+}
+
+priv fn completion_test_labels(popup: CompletionPopup) -> Vec<str> {
+    [popup.all_items[i].label.clone() for i in popup.items.indices()]
+}
+
+test "completion update replaces an automatic buffer selection with the highest match" {
+    provide { std.tasks.PoolTasks } {
+        let buffer_item = completion_test_item("printable_buffer", .Some(.Text))
+        buffer_item.sort_text = .Some("~buffer:printable_buffer")
+        let popup = CompletionPopup.new([buffer_item.clone()], "", (20, 0), .None)
+        popup.set_filter("pri")
+        assert popup.selected_item().get()?.label == "printable_buffer"
+
+        let server = completion_test_item("print", .Some(.Function))
+        server.sort_text = .Some("00")
+        popup.update_items([move buffer_item, move server], "pri")
+        assert popup.selected_item().get()?.label == "print"
+    }
+}
+
+test "completion update honors server preselection over the highest match" {
+    provide { std.tasks.PoolTasks } {
+        let buffer_item = completion_test_item("printable_buffer", .Some(.Text))
+        buffer_item.sort_text = .Some("~buffer:printable_buffer")
+        let popup = CompletionPopup.new([buffer_item.clone()], "", (20, 0), .None)
+        popup.set_filter("pri")
+
+        let preferred = completion_test_item("priority", .Some(.Variable))
+        preferred.sort_text = .Some("99")
+        preferred.preselect = .Some(true)
+        let top = completion_test_item("print", .Some(.Function))
+        top.sort_text = .Some("00")
+        popup.update_items([move buffer_item, move top, move preferred], "pri")
+        assert popup.selected_item().get()?.label == "priority"
+    }
+}
+
+test "completion update preserves a manual selection over server preselection" {
+    let first = completion_test_item("alpha", .Some(.Text))
+    let second = completion_test_item("beta", .Some(.Text))
+    let popup = CompletionPopup.new([first.clone(), second.clone()], "", (20, 0), .None)
+    popup.move_selection(1)
+    assert popup.selected_item().get()?.label == "beta"
+
+    let preferred = completion_test_item("aardvark", .Some(.Function))
+    preferred.preselect = .Some(true)
+    popup.update_items([move first, move second, move preferred], "")
+    assert popup.selected_item().get()?.label == "beta"
+}
+
+test "completion update preserves the selected label when the sort text changes" {
+    provide { std.tasks.PoolTasks } {
+        let popup = CompletionPopup.new([
+            completion_test_item("manual_seed", .Some(.Text)),
+            completion_test_item("many", .Some(.Text)),
+        ], "", (20, 0), .None)
+        popup.set_filter("man")
+        if popup.selected_item().get()?.label != "manual_seed" { popup.move_selection(1) }
+        assert popup.selected_item().get()?.label == "manual_seed"
+
+        let server = completion_test_item("manual_seed", .Some(.Function))
+        server.sort_text = .Some("00")
+        popup.update_items([
+            completion_test_item("match", .Some(.Snippet)),
+            move server,
+            completion_test_item("many", .Some(.Text)),
+        ], "man")
+        assert popup.selected_item().get()?.label == "manual_seed"
+    }
+}
+
+test "typing and backspace release the manual completion selection before an update" {
+    provide { std.tasks.PoolTasks } {
+        let edits: Vec<(str, tty.KeyCode)> = [("pr", .Char(std.text.Char('i'))), ("prin", .Backspace)]
+        for (filter, code) in edits {
+            let first = completion_test_item("printable_buffer", .Some(.Text))
+            let second = completion_test_item("printer_buffer", .Some(.Text))
+            let popup = CompletionPopup.new([first.clone(), second.clone()], "", (20, 0), .None)
+            popup.set_filter(filter)
+            popup.move_selection(1)
+            let _ = popup.handle_input(ui_key(code))
+
+            let preferred = completion_test_item("print", .Some(.Function))
+            preferred.preselect = .Some(true)
+            popup.update_items([move first, move second, move preferred], "pri")
+            assert popup.selected_item().get()?.label == "print"
+        }
+    }
+}
+
+test "completion width shrinks to the matching label and aligns with the prefix" {
+    provide { std.tasks.PoolTasks } {
+        let surface = SurfaceView { width: 80, height: 24 }
+        let popup = CompletionPopup.new([
+            completion_test_item("a_very_long_completion_candidate", .Some(.Text)),
+            completion_test_item("many", .Some(.Function)),
+        ], "", (40, 5), .Some(surface))
+        let width = popup.rect.width
+        popup.set_filter("many")
+        assert popup.rect.width < width
+        assert popup.rect.x + 1 + LEFT_PADDING + ICON_COLUMN_WIDTH == 40 - 4
+        assert popup.rect.width == MIN_INNER_WIDTH + 2
+    }
+}
+
+test "completion label stays anchored through typing and backspace" {
+    provide { std.tasks.PoolTasks } {
+        let surface = SurfaceView { width: 80, height: 24 }
+        let item = completion_test_item("manual_seed", .Some(.Function))
+        let popup = CompletionPopup.new([move item], "", (40, 5), .Some(surface))
+        popup.set_filter("m")
+        let label_x = popup.rect.x + 1 + LEFT_PADDING + ICON_COLUMN_WIDTH
+        let keys: Vec<tty.KeyCode> = [.Char(std.text.Char('a')), .Char(std.text.Char('n')), .Backspace]
+        for key in keys {
+            assert popup.handle_input(ui_key(key)) is .Unhandled
+            assert popup.rect.x + 1 + LEFT_PADDING + ICON_COLUMN_WIDTH == label_x
+        }
+    }
+}
+
+test "completion bolds only the fuzzy matched characters of the label" {
+    provide { std.tasks.PoolTasks } {
+        let item = completion_test_item("manual_seed", .Some(.Function))
+        let popup = CompletionPopup.new([move item], "", (20, 0), .None)
+        popup.set_filter("mns")
+
+        let bold = ""
+        for row in render_completion(popup, red.theme.Theme.default()) {
+            if row.style.bold { bold.push(row.text) }
+        }
+        assert bold == "mns"
+    }
+}
+
+test "completion renders the label description and leaves documentation out" {
+    let item = completion_test_item("hello", .Some(.Text))
+    item.label_details = .Some(red.lsp.CompletionItemLabelDetails {
+        detail: .None, description: .Some("typing 👋")
+    })
+    item.detail = .Some("returns 世界")
+    let popup = CompletionPopup.new([move item], "", (0, 0), .None)
+    let rows = render_completion(popup, red.theme.Theme.default())
+
+    assert rows.any { row => row.text.contains("typing 👋") }
+    assert !rows.any { row => row.text.contains("returns 世界") }
+    assert_completion_segments(popup, rows)
+}
+
+test "completion keeps wide labels inside the popup" {
+    let item = completion_test_item("function_with_emoji_👋_and_cjk_世界_that_must_truncate", .Some(.Function))
+    let popup = CompletionPopup.new([move item], "", (0, 0), .None)
+    let rows = render_completion(popup, red.theme.Theme.default())
+    assert_completion_segments(popup, rows)
+}
+
+priv fn assert_completion_segments(popup: CompletionPopup, rows: [CompletionSegment]) {
+    for row in rows {
+        assert row.x >= popup.rect.x
+        assert row.x + display_width(row.text) <= popup.rect.x + popup.rect.width
+        assert row.text.is_char_boundary(row.text.len())
+    }
+}
+
+test "completion detail does not open an automatic preview" {
+    let item = completion_test_item("alpha", .Some(.Function))
+    item.detail = .Some("fn alpha()")
+    let surface = SurfaceView { width: 80, height: 16 }
+    let popup = CompletionPopup.new([move item], "", (0, 0), .Some(surface))
+    let rows = render_completion(popup, red.theme.Theme.default())
+
+    assert rows.any { row => row.text.contains("alpha") }
+    assert !rows.any { row => row.text.contains("fn alpha()") }
+    assert popup.bounds().get()?.height == 3
+    let last: u64 = 0
+    for row in rows { last = std.num.max(last, row.y) }
+    assert last == 2
+}
+
+test "completion selection uses the theme item style" {
+    let theme = red.theme.Theme.default()
+    theme.ui_style.picker_selected_item = red.theme.Style {
+        fg: .Some(.Rgb { r: 31, g: 32, b: 33 }),
+        bg: .Some(.Rgb { r: 34, g: 35, b: 36 }),
+        ..red.theme.Style.default()
+    }
+    let item = completion_test_item("hello", .Some(.Text))
+    let popup = CompletionPopup.new([move item], "", (0, 0), .None)
+    let rows = render_completion(popup, theme)
+    let selected = theme.selected_style(
+        theme.ui_style.picker_item, theme.ui_style.picker_selected_item, .Selection
+    )
+    assert rows.any { row => row.text.contains("hello") && row.style == selected }
+}
+
+test "completion selection leaves the border style intact" {
+    let theme = red.theme.Theme.default()
+    theme.ui_style.popup_border = red.theme.Style {
+        fg: .Some(.Rgb { r: 1, g: 2, b: 3 }),
+        bg: .Some(.Rgb { r: 4, g: 5, b: 6 }),
+        ..red.theme.Style.default()
+    }
+    theme.ui_style.picker_selected_item = red.theme.Style {
+        fg: .Some(.Rgb { r: 7, g: 8, b: 9 }),
+        bg: .Some(.Rgb { r: 10, g: 11, b: 12 }),
+        ..red.theme.Style.default()
+    }
+    let selected = theme.selected_style(
+        theme.ui_style.picker_item, theme.ui_style.picker_selected_item, .Selection
+    )
+    let item = completion_test_item("hello", .Some(.Text))
+    let popup = CompletionPopup.new([move item], "", (0, 0), .None)
+    let buffer = RenderBuffer.new(40, 5, red.theme.Style.default())
+    Component.draw(popup, mut buffer, theme)
+
+    let start = (popup.rect.y + 1) * buffer.width + popup.rect.x
+    let row = buffer.cells[start..start + popup.rect.width]
+    let last = popup.rect.width - 1
+    assert row[0].text == "│"
+    assert row[last].text == "│"
+    assert row[0].style == theme.ui_style.popup_border
+    assert row[last].style == theme.ui_style.popup_border
+    for cell in row[1..last] { assert cell.style.bg == selected.bg }
+}
+
+test "Ctrl+n and Ctrl+p move the completion selection down and back up" {
+    provide { std.tasks.PoolTasks } {
+        let popup = CompletionPopup.new([
+            completion_test_item("alpha", .Some(.Text)),
+            completion_test_item("beta", .Some(.Text)),
+            completion_test_item("gamma", .Some(.Text)),
+        ], "", (0, 0), .None)
+        let control = tty.KeyModifiers.CONTROL
+        let _ = popup.handle_input(.Key(tty.KeyEvent.new(.Char(std.text.Char('n')), control)))
+        assert popup.selected_item().get()?.label == "beta"
+        let _ = popup.handle_input(.Key(tty.KeyEvent.new(.Char(std.text.Char('p')), control)))
+        assert popup.selected_item().get()?.label == "alpha"
     }
 }
