@@ -98,16 +98,17 @@ pub fn Service.serve(
     scope {
         let worker = fork { try drive_children(service, editor) }
         let events: Vec<std.sys.PollEvent> = []
-        loop {
-            let done = editor.done.load(.Acquire)
+        while !editor.done.load(.Acquire) {
             if editor.pending.swap(false, .AcqRel) { notify() }
-            if done { break }
+            // Without this poller nobody can tell the editor anything, so end all programs and join.
             let _ = std.sys.Poll.wait(mut poller, mut events, .None) catch { error => {
                 fail_worker(service, .Poll(error.kind))
-                0u64
+                break
             } }
         }
-        match move std.tasks.Task.join_ok(move worker) {
+        let ended = std.tasks.Task.join_ok(move worker)
+        if editor.pending.swap(false, .AcqRel) { notify() }
+        match move ended {
             .Ok(ids) => move ids
             .Err(error) => fail error
         }
@@ -193,7 +194,7 @@ priv fn launch_dispatched(service: Service) -> Result<Pipes, Error> needs { Host
         take_dispatch(mut state, now)
     }
     service.wake.wake()
-    let result: Result<Pipes, Error> = if cancelled { .Err(.Cancelled) } else { try launch(service, spec) }
+    let result: Result<Pipes, Error> = if cancelled { .Err(.Cancelled) } else { try launch(service, id, spec) }
     service.state.with { state =>
         let index = slot_number(state, id)
         state.slots[index].launch_ready = true
@@ -237,7 +238,11 @@ priv fn adopt_launch(
     service.state.with { state =>
         let i = slot_number(state, id)
         state.slots[i].launch_ready = false
-        if outcome is .Ok(_) { publish(mut state.slots[i], .Started) }
+        if outcome is .Ok(_) {
+            publish(mut state.slots[i], .Started)
+            // The leader may have ended by now, but a release before this point covers what it left behind.
+            if state.slots[i].abandoned { commit_stop(mut state.slots[i], .Some(.Kill), .None) }
+        }
     }
     match move outcome {
         .Err(error) => {
@@ -245,7 +250,8 @@ priv fn adopt_launch(
             driver.children[index].report.cleanup = .NeverStarted
         }
         .Ok(pipes) => {
-            let Pipes { leader, input, output, errors } = move pipes
+            let Pipes { leader, watch, input, output, errors } = move pipes
+            install_pipe(mut driver.children[index].watch, move watch)
             install_pipe(mut driver.children[index].input, move input)
             install_pipe(mut driver.children[index].stdout.pipe, move output)
             install_pipe(mut driver.children[index].stderr.pipe, move errors)
@@ -269,6 +275,7 @@ priv fn turn(mut driver: Driver, service: Service) needs { Host } {
         driver.quit_deadline = .Some(now.saturating_add(QUIT_GRACE_NS + CLEANUP_NS))
     }
 
+    settle_queued(service, now)
     let count = driver.children.len()
     for n in 0..count {
         let i = (driver.first + n) % count
@@ -335,37 +342,6 @@ priv fn restore_poller(service: Service, move poller: std.sys.Poller) {
     assert queue.is_none()
 }
 
-priv fn fail_setup(service: Service, error: Error) {
-    service.state.with { state =>
-        state.quitting = true
-        for slot in mut state.slots {
-            let report = empty_report()
-            report.error = .Some(error)
-            let (failed, _) = fail_writes(mut slot, error)
-            if failed { report.input_error = .Some(error) }
-            slot.collected = true
-            publish(mut slot, .Finished(move report))
-        }
-        state.counts.programs = 0
-    }
-}
-
-priv fn fail_worker(service: Service, error: Error) {
-    service.state.with { state =>
-        state.quitting = true
-        for slot in mut state.slots {
-            commit_stop(mut slot, .Some(.Kill), .Some(error))
-        }
-    }
-}
-
-priv fn empty_report() -> Completion {
-    Completion {
-        status: .None, error: .None, input_error: .None, stdout_error: .None,
-        stderr_error: .None, cleanup: .NeverStarted
-    }
-}
-
 priv fn reserve_launch(mut state: State) -> Option<Child> {
     if state.dispatch.is_some() { return .None }
     for i in 0..state.slots.len() {
@@ -388,8 +364,7 @@ priv fn take_dispatch(mut state: State, now: u64) -> (Id, Spec, bool) {
     let .Some(id) = state.dispatch.take() else { return unreachable_dispatch() }
     let i = slot_number(state, id)
     let .Some(spec) = state.slots[i].launch.take() else { return unreachable_dispatch() }
-    let (stop, abandoned) = requested_stop(mut state.slots[i], now)
-    let cancelled = abandoned || state.quitting || stop is .Some(.Kill) | .Some(.Interrupt(_))
+    let cancelled = unwanted(mut state, i, now)
     (id, move spec, cancelled)
 }
 

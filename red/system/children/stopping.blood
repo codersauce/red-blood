@@ -6,28 +6,17 @@ priv const PIDFD_OPEN: i64 = 434
 priv const EVFILT_PROC: i16 = -5
 priv const NOTE_EXIT: u32 = 2147483648
 
-/// Hold WatchedSpawn through kqueue creation and FD_CLOEXEC on Darwin.
-/// Arm NOTE_EXIT or a close-on-exec pidfd, then probe immediately.
-/// Close failed watches, including ESRCH or denied pidfd, and retry unwatched
-/// leaders with waitid every PROBE_NS.
+/// Poll the exit watch that the launch armed, then probe immediately.
+/// Without a watch, or if polling it fails, probe with waitid every PROBE_NS.
 priv fn watch_leader(
     mut poller: std.sys.Poller,
     service: Service,
     mut child: Child
 ) needs { Host } {
-    let .Some(leader) = child.leader else { return }
-    let pid = leader.pid
-    let watch: Option<Descriptor> = try exit_watch(service, pid)
-    if watch is .Some(handle) {
+    if child.watch is .Some(handle) {
         let registered = try std.sys.Poll.register(mut poller, handle.raw,
             stream_token(child.id, EXIT), std.sys.Interest.of(.Readable))
-        if registered.is_ok() {
-            install_pipe(mut child.watch, move watch)
-        } else {
-            close_descriptor(service, move watch)
-        }
-    } else {
-        close_descriptor(service, move watch)
+        if registered.is_err() { close_descriptor(service, child.watch.take()) }
     }
     probe_leader(mut poller, service, mut child)
 }
@@ -145,10 +134,10 @@ priv fn advance_stop(
             error => child.report.error = .Some(error)
         }
     }
-    // The leader's end also ends the grace. What it left behind goes now, but unread output keeps its time.
+    // The leader's end also ends the grace, for what it left behind too.
     let ended = child.report.status.is_some() && !child.interrupt_pending
     if child.phase is .Grace(until) && (ended || now >= until) {
-        child.phase = .Killing(until.saturating_add(CLEANUP_NS))
+        child.phase = .Killing(std.num.min(now, until).saturating_add(CLEANUP_NS))
         close_input_pipe(mut poller, service, mut child, .Cancelled)
     }
     if child.launching || !(child.phase is .Killing(_) | .Pending) { return }
@@ -170,24 +159,31 @@ priv fn advance_stop(
     }
 }
 
-/// Signal -pid for Own and only pid for Shared while the token is waitable.
-/// Skip exited Shared leaders and treat ESRCH as gone.
-/// Never signal after a successful final kill or retirement.
+/// Signal the group for Own and only the leader for Shared, while the token is waitable.
+/// A final kill of an Own group also names the leader, which may have moved to another group.
+/// Skip exited leaders and treat ESRCH as gone. Never signal after a successful final kill or retirement.
 priv fn signal_child(mut child: Child, signal: i32) needs { Host } fails { Error } {
     if !child.signal_allowed { return }
     let .Some(token) = child.leader else { return }
-    let target = if child.group == .Own { -token.pid } else { token.pid }
-    if child.group == .Own || child.report.status.is_none() {
-        let _: i32 = std.sys.ProcSys.send_signal(target, signal) catch { error => {
-            // Darwin returns EPERM for a group containing just the waitable
-            // zombie. Restrict this case to a confirmed exit in our own group.
-            let empty_group = std.os.macos() && child.group == .Own &&
-                child.report.status.is_some() && error.code == std.os.EPERM
-            if error.code != std.os.ESRCH && !empty_group { fail .Io(error.code) }
-            0
-        } }
-    }
-    if signal == std.sys.SIGKILL { child.signal_allowed = false }
+    let kill = signal == std.sys.SIGKILL
+    let running = child.report.status.is_none()
+    let group: Result<(), Error> = if child.group == .Own {
+        try send_signal(-token.pid, signal, !running)
+    } else { .Ok(()) }
+    let leader: Result<(), Error> = if running && (kill || child.group == .Shared) {
+        try send_signal(token.pid, signal, false)
+    } else { .Ok(()) }
+    group?
+    leader?
+    if kill { child.signal_allowed = false }
+}
+
+// Darwin returns EPERM for a group with nothing but its zombie leader. `ended` says that it has ended.
+priv fn send_signal(target: i32, signal: i32, ended: bool) needs { Host } fails { Error } {
+    let _: i32 = std.sys.ProcSys.send_signal(target, signal) catch { error => {
+        if error.code == std.os.ESRCH || (ended && std.os.macos() && error.code == std.os.EPERM) { return }
+        fail .Io(error.code)
+    } }
 }
 
 /// Serialize retirement against stop under the mailbox lock before disabling signals.
@@ -265,6 +261,8 @@ priv fn cutoff(child: Child, now: u64) -> bool {
     child.phase is .Killing(until) && now >= until
 }
 
+/// Watch with a kqueue of its own or a pidfd. Both close on exec. Darwin holds
+/// WatchedSpawn until that is set, so only launch tasks may call this.
 priv fn exit_watch(service: Service, pid: i32) -> Descriptor needs { Host } fails { std.os.Errno } {
     if std.os.target() is .Linux {
         let raw = Native.pidfd(PIDFD_OPEN, pid.to_i64(), 0).to_i32()
@@ -309,6 +307,36 @@ priv fn sample_pipe(mut reader: Reader) needs { std.os.Libc } {
         return
     } }
     reader.remaining = .Some(value.load_u32_le(0).to_u64())
+}
+
+/// Finish programs that were stopped, released or out of time before their launch began.
+/// The one in dispatch belongs to its launch task.
+priv fn settle_queued(service: Service, now: u64) {
+    let settled: Vec<(Id, Spec)> = []
+    service.state.with { state =>
+        for i in 0..state.slots.len() {
+            if state.slots[i].launch.is_none() || state.dispatch == .Some(state.slots[i].id) { continue }
+            if !unwanted(mut state, i, now) { continue }
+            let .Some(spec) = state.slots[i].launch.take() else { continue }
+            settled.push((state.slots[i].id, move spec))
+            finish_unstarted(mut state.slots[i], state.slots[i].cause ?? .Cancelled)
+            state.counts.programs -= 1
+        }
+    }
+    for (id, _) in settled { forget_slot(service, id) }
+}
+
+/// Whether to give up on a launch, also between two places where the program could be.
+priv fn still_wanted(service: Service, id: Id) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    service.state.with { state =>
+        if slot_index(state, id) is .Some(i) { !unwanted(mut state, i, now) } else { true }
+    }
+}
+
+priv fn unwanted(mut state: State, index: u64, now: u64) -> bool {
+    let (stop, abandoned) = requested_stop(mut state.slots[index], now)
+    abandoned || state.quitting || stop is .Some(.Kill) | .Some(.Interrupt(_))
 }
 
 priv fn requested_stop(mut slot: Mailbox, now: u64) -> (Option<Stop>, bool) {

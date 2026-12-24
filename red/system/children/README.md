@@ -20,6 +20,7 @@ No reaper lives past serve. The OS takes over when red exits.
 
 Own makes a new group. Shared keeps terminal access in red's group.
 Stops target the whole new group or just the shared group's leader.
+Any program in the session can join a group, as in Rust red. It then gets stopped with it.
 Kill acts now. Interrupt sends SIGINT. Finish flushes writes and closes stdin.
 The grace ends with the leader. Then kill any survivors before reaping. A deadline or rejected sink
 requests Kill. A framing limit follows the stream's policy.

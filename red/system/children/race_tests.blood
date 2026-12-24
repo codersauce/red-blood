@@ -1,0 +1,184 @@
+// Things that go wrong between two steps, which a normal run hits only by bad luck. So these tests take the steps one
+// by one, or make the mistake themselves.
+namespace red.system.children
+
+test "releasing a program while it starts also stops the child it leaves behind" {
+    provide { Live } {
+        let dir = red.system.file_io.test_directory("children")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let room = Room { pids: dir.join("pids")? }
+        let service = Service.open()?
+        defer Service.close(move service)?
+        let driver = open_driver(service)?
+        defer { assert close_driver(service, move driver) == [] }
+        let id = service.start(stand_in(room, ["child", "exit=0"]), .None)?
+        assert dispatch_launch(mut driver, service) == .Some(id)
+        let now = std.sys.Clock.now()
+        let (_, spec, cancelled) = service.state.with { state => take_dispatch(mut state, now) }
+        assert !cancelled
+        // The program starts, leaves its child behind and ends, all before the worker hears of it.
+        let result = try launch(service, id, spec)
+        let started: Option<()> = try wait_for(room, 2)
+        pause(100)
+        service.release(id)
+        adopt_launch(mut driver, service, id, move result)
+        drive_to_end(mut driver, service)
+
+        assert started.is_some()
+        let left = living(room)?
+        stop_strays(room)?
+        assert left.is_empty()
+    }
+}
+
+test "a failure wakes the worker, so that everything ends" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["text=ready", "sleep"]), .None)?
+            wait_for_text(service, id, "ready")?
+            pause(50)
+            fail_worker(service, .Cancelled)
+            assert completion_of(follow(service, id)?).cleanup == .Reaped
+        })?
+    }
+}
+
+test "another start in this process doesn't hold up the worker" {
+    provide { Live } {
+        let service = Service.open()?
+        defer Service.close(move service)?
+        let driver = open_driver(service)?
+        defer { assert close_driver(service, move driver) == [] }
+        let spec = program(["true"])
+        spec.end = .Leader
+        let id = service.start(move spec, .None)?
+        assert dispatch_launch(mut driver, service) == .Some(id)
+        let result = launch_dispatched(service)
+        let locked = Atomic.new(0u64)
+        let state = scope {
+            let holder = fork { hold_spawns(locked) }
+            while locked.load(.Acquire) == 0 { pause(1) }
+            adopt_launch(mut driver, service, id, move result)
+            let state = locked.load(.Acquire)
+            std.tasks.Task.join_ok(move holder)
+            state
+        }
+        drive_to_end(mut driver, service)
+        assert completion_of(follow(service, id)?).cleanup == .Reaped
+        // 2 would mean that adopting waited for the lock.
+        assert state == 1
+    }
+}
+
+test "input that a program never got is an error" {
+    provide { Live } {
+        with_service({ service, room =>
+            let spec = stand_in(room, ["exit=0"])
+            spec.stdin = .Pipe { messages: 1, bytes: 1 }
+            let command = prepare_command(spec, b"x")?
+            let id = service.start(move spec, .None)?
+            wait_for_programs(service, 0)
+            let report = pump_command(service, id, mut command, b"x", { _, _ => true })
+            assert command.sent == 0
+            assert report is .Some(end) && end.status == .Some(.Code { code: 0 })
+                && end.input_error == .Some(.Io(std.os.EPIPE))
+        })?
+    }
+}
+
+test "a leader that moves to another group still gets killed" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["move-to-parent", "text=ready", "sleep"]), .None)?
+            wait_for_text(service, id, "ready")?
+            service.stop(id, .Some(.Kill))
+            assert completion_of(follow(service, id)?).status == .Some(.Signal { number: 9 })
+        })?
+    }
+}
+
+test "a limit in time also ends the search for the program" {
+    provide { Live } {
+        let spec = program(["no-such-program"])
+        let long_path = std.bytes.of_str(std.text.repeat(":", 20_000))
+        spec.env = .Replace([std.sys.EnvEntryBytes {
+            key: std.bytes.Bytes.from_vec(b"PATH".to_vec()), value: std.bytes.Bytes.from_vec(move long_path)
+        }])
+        spec.timeout_ns = .Some(20 * MS)
+        let report = run_alone(move spec, b"", { _, _ => true })?
+        assert report.error == .Some(.TimedOut)
+        assert report.cleanup == .NeverStarted
+    }
+}
+
+test "a program that ended politely gives up its place even if nobody reads its output" {
+    provide { Live } {
+        with_service({ service, room =>
+            let spec = stand_in(room, ["polite", "text=ready", "sleep"])
+            spec.events = 1
+            let id = service.start(move spec, .None)?
+            wait_for_text(service, id, "ready")?
+            service.stop(id, .Some(.Interrupt { grace_ns: 60_000 * MS }))
+            wait_for_programs(service, 0)
+            assert completion_of(follow(service, id)?).status == .Some(.Code { code: 7 })
+        })?
+    }
+}
+
+test "a limit in time also ends a program that still waits for its start" {
+    provide { Live } {
+        let service = Service.open()?
+        defer Service.close(move service)?
+        let driver = open_driver(service)?
+        defer { assert close_driver(service, move driver) == [] }
+        // The first one keeps the only place where programs start.
+        let first = service.start(program(["true"]), .None)?
+        assert dispatch_launch(mut driver, service) == .Some(first)
+        let spec = program(["true"])
+        spec.stdin = .Pipe { messages: 1, bytes: 1 }
+        spec.timeout_ns = .Some(MS)
+        let second = service.start(move spec, .None)?
+        let _ = service.write(second, b"x")?
+        pause(5)
+        turn(mut driver, service)
+        let end = completion_of(follow(service, second)?)
+        assert end.error == .Some(.TimedOut)
+        assert end.input_error == .Some(.TimedOut)
+        assert end.cleanup == .NeverStarted
+        let next = service.state.with { state => mailbox_deadline(state, .None) }
+        assert next == .None
+
+        adopt_launch(mut driver, service, first, launch_dispatched(service))
+        drive_to_end(mut driver, service)
+        assert completion_of(follow(service, first)?).cleanup == .Reaped
+    }
+}
+
+/// Holds the lock that Blood takes on macOS while it starts a program.
+priv fn hold_spawns(locked: Atomic<u64>) needs { std.sys.Clock } {
+    let held = std.sys.WatchedSpawn.hold()
+    locked.store(1, .Release)
+    let end = std.sys.Clock.now() + 300 * MS
+    while std.sys.Clock.now() < end {}
+    locked.store(2, .Release)
+    std.sys.WatchedSpawn.release(move held)
+}
+
+priv fn wait_for_programs(service: Service, count: u64) needs { Real } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while service.counts().programs != count {
+        assert std.sys.Clock.now() < end
+        pause(1)
+    }
+}
+
+/// Does the worker's steps right here, until no program is left.
+priv fn drive_to_end(mut driver: Driver, service: Service) needs { Real } {
+    let end = std.sys.Clock.now() + PATIENCE
+    loop {
+        turn(mut driver, service)
+        if service.counts().programs == 0 { return }
+        assert std.sys.Clock.now() < end
+        wait_for_children(mut driver, service)
+    }
+}

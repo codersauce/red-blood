@@ -19,6 +19,7 @@ It runs the steps in order and then ends with status 0. PIDS is a file that gets
     quiet-child     leave a child behind that holds nothing open
     stubborn-child  like child, but it ignores SIGINT and SIGTERM
     outsider        leave a child behind in a session of its own that holds the output open
+    move-to-parent  move to the process group of the parent
     wait=MS sleep   wait some milliseconds, or until somebody stops it
     exit=N kill=N   end with a status or a signal
     print-signals   print which signals are blocked or ignored
@@ -71,6 +72,8 @@ def run(pids, name, value):
         signal.signal(signal.SIGINT, lambda *_: (write(1, b"bye"), os._exit(7)))
     elif name in ("child", "quiet-child", "stubborn-child", "outsider"):
         leave_child(pids, name)
+    elif name == "move-to-parent":
+        os.setpgid(0, os.getpgid(os.getppid()))
     elif name == "wait":
         time.sleep(int(value) / 1000)
     elif name == "sleep":
