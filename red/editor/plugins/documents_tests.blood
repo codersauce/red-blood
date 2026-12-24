@@ -1,0 +1,322 @@
+// Document and host request tests from src/editor.rs and fixtures/plugins/requests.jsonl.
+namespace red.editor
+
+priv fn plugin_document_editor(
+    services: Services,
+    move text: str
+) -> Editor needs { ActionServices } fails { Error } {
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some("notes.txt"), move text)
+    Editor.test_with_size(services, 80, 24, red.config.Config.default(), red.theme.Theme.default(), [move buffer])?
+}
+
+priv fn plugin_replacement(start: u64, end: u64, move text: str) -> red.plugin.DocumentEdit {
+    let range = red.text.undo.TextRange.new(red.text.undo.TextPosition.new(0, start),
+        red.text.undo.TextPosition.new(0, end))
+    red.plugin.DocumentEdit { range, text: move text }
+}
+
+test "RPC plugin undo checks ownership and restores the clean document" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = plugin_document_editor(services, "hello")?
+        let edit = plugin_replacement(0, 5, "world")
+        edit.expected_text = .Some("hello")
+        let request = PluginDocumentTransaction {
+            owner: "rpc-test", target: .{}, focus: .Preserve(false), expected_revision: 0,
+            label: "plugin edit", edits: [move edit]
+        }
+        let commit = apply_plugin_document_transaction(mut editor, move request, services)?
+        assert current_buffer(editor.documents).contents() == "world"
+        assert commit.revision == current_buffer(editor.documents).revision()
+        let undo = PluginDocumentUndo {
+            owner: "other-plugin", target: .{}, focus: .Preserve(false), transaction_id: move commit.transaction_id
+        }
+        let assert .Err(error) = try undo_plugin_document_transaction(mut editor, undo, services)
+        assert error.problem == .Rejected
+        assert current_buffer(editor.documents).contents() == "world"
+        undo.owner = "rpc-test"
+        let revision = undo_plugin_document_transaction(mut editor, undo, services)?
+        assert current_buffer(editor.documents).contents() == "hello"
+        assert !current_buffer(editor.documents).is_dirty()
+        assert revision == current_buffer(editor.documents).revision()
+    }
+}
+
+test "RPC snapshot uses scalar ranges for current and saved visual selections" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = plugin_document_editor(services, "x😀é\r\nlast\n")?
+        let request = PluginDocumentRead { target: .{}, include_selection: true }
+        assert plugin_document_snapshot(editor, request)?.selection.is_none()
+        editor.input.mode = .Visual
+        editor.selection.selection = .Some(selection_rect(1, 0, 2, 0))
+        let current = plugin_document_snapshot(editor, request)?
+        let assert .Some(selected) = current.selection
+        assert selected.range.start == red.text.undo.TextPosition.new(0, 1)
+        assert selected.range.end == red.text.undo.TextPosition.new(0, 4)
+        assert selected.text == "😀é"
+
+        capture_last_visual_selection(editor.documents, editor.input.mode, editor.selection, mut editor.marks)
+        editor.input.mode = .Normal
+        editor.selection.selection = .None
+        let saved = plugin_document_snapshot(editor, request)?
+        let assert .Some(previous) = saved.selection
+        assert previous.range == selected.range
+        assert previous.text == selected.text
+
+        editor.input.mode = .VisualLine
+        editor.selection.selection = .Some(selection_rect(0, 0, 0, 0))
+        let line = plugin_document_snapshot(editor, request)?
+        let assert .Some(whole) = line.selection
+        assert whole.range.end == red.text.undo.TextPosition.new(1, 0)
+        assert whole.text == "x😀é\r\n"
+        editor.input.mode = .VisualBlock
+        let assert .Err(error) = try plugin_document_snapshot(editor, request)
+        assert error.problem == .Rejected
+        assert error.message.contains("block selections")
+    }
+}
+
+test "RPC inactive mutation requires opt-in and restores the inserting view" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = plugin_document_editor(services, "hello")?
+        let target = PluginDocumentTarget { document_id: .Some(current_buffer(editor.documents).id()) }
+        let other = red.text.buffer.Buffer.new(services.buffer_ids, .None, "query\n".repeat(30))
+        let active = other.id()
+        let index = editor.add_test_buffer(move other)
+        editor.input.mode = .Insert
+        window_mut(mut editor.screen) { pane =>
+            pane.cx = 1
+            pane.cy = 1
+            pane.vtop = 5
+        }
+        begin_transaction(mut editor.documents.buffers[index], editor.screen, "insert")
+        let before = cursor_snapshot(editor.screen)
+        let request = PluginDocumentTransaction {
+            owner: "rpc-test", target: target.clone(), focus: .Preserve(false), expected_revision: 0,
+            label: "plugin edit", edits: [plugin_replacement(0, 5, "world")]
+        }
+        let assert .Err(error) = try apply_plugin_document_transaction(mut editor, request.clone(), services)
+        assert error.problem == .Rejected
+        assert editor.documents.buffers[0].contents() == "hello"
+        request.focus = .Preserve(true)
+        let commit = apply_plugin_document_transaction(mut editor, move request, services)?
+        assert editor.documents.buffers[0].contents() == "world"
+        assert current_buffer(editor.documents).id() == active
+        assert cursor_snapshot(editor.screen) == before
+        assert transaction_active(current_buffer(editor.documents))
+        let undo = PluginDocumentUndo {
+            owner: "rpc-test", target: move target, focus: .Preserve(true), transaction_id: move commit.transaction_id
+        }
+        let _ = undo_plugin_document_transaction(mut editor, undo, services)?
+        assert editor.documents.buffers[0].contents() == "hello"
+        assert current_buffer(editor.documents).id() == active
+        assert cursor_snapshot(editor.screen) == before
+        assert transaction_active(current_buffer(editor.documents))
+    }
+}
+
+priv fn plugin_test_apply(
+    mut editor: Editor,
+    revision: u64,
+    move edits: Vec<red.plugin.DocumentEdit>,
+    services: Services
+) -> std.json.Value needs { ActionServices } {
+    plugin_document_request(mut editor, "probe", .DocumentApply {
+        path: .None, expected_revision: revision, label: "plugin edit", edits: move edits
+    }, services)
+}
+
+test "wrong_edits rejects stale, mismatched, overlapping and invalid ranges" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = plugin_document_editor(services, "local first = 1\n")?
+        let edit = plugin_replacement(0, 5, "x")
+        let stale = plugin_test_apply(mut editor, 99, [edit.clone()], services)
+        assert stale.get("error")?.as_str() == .Some("document revision changed: expected 99, found 0")
+        edit.expected_text = .Some("other")
+        let mismatch = plugin_test_apply(mut editor, 0, [edit.clone()], services)
+        assert mismatch.get("error")?.as_str() == .Some("document edit preimage no longer matches")
+        edit.expected_text = .Some("local")
+        let success = plugin_test_apply(mut editor, 0, [move edit], services)
+        assert success.get("revision")?.as_u64() == .Some(1)
+        let overlap = plugin_test_apply(mut editor, 1,
+            [plugin_replacement(0, 5, "x"), plugin_replacement(3, 8, "y")], services)
+        assert overlap.get("error")?.as_str() == .Some("document transaction contains overlapping edits")
+        let invalid = plugin_test_apply(mut editor, 1, [plugin_replacement(0, 99, "x")], services)
+        assert invalid.get("error")?.as_str() == .Some("document edit range is out of bounds")
+        let empty = plugin_test_apply(mut editor, 1, [], services)
+        assert empty.get("error")?.as_str() == .Some("document transaction contains no edits")
+        let reversed = plugin_test_apply(mut editor, 1, [plugin_replacement(5, 0, "x")], services)
+        assert reversed.get("error")?.as_str() == .Some("document edit range is reversed")
+        assert current_buffer(editor.documents).revision() == 1
+        assert current_buffer(editor.documents).contents() == "x first = 1\n"
+    }
+}
+
+test "edits_while_typing keeps the insertion cursor, repeat and subsequent undo" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "local first = 1\n")?
+        type_macro_keys(mut editor, "iab", services)?
+        let applied = plugin_test_apply(mut editor, 2, [plugin_replacement(0, 0, "( ")], services)
+        assert applied.get("revision")?.as_u64() == .Some(3)
+        assert window(editor.screen).cx == 2
+        type_macro_keys(mut editor, "c<Esc>.", services)?
+        assert current_buffer(editor.documents).contents() == "( abccablocal first = 1\n"
+        type_macro_keys(mut editor, "u", services)?
+        assert current_buffer(editor.documents).contents() == "( cablocal first = 1\n"
+        type_macro_keys(mut editor, "u", services)?
+        assert current_buffer(editor.documents).contents() == "( ablocal first = 1\n"
+    }
+}
+
+test "widths and texts read live lines and preserve missing-line coordinates" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = plugin_document_editor(services, "local first = 1\n\tindented with a tab\n    four spaces\n\nwide 日本語 and é\n")?
+        let id = red.plugin.RequestId.from_raw(1)
+        let width = plugin_read_request(mut editor, .GetTextDisplayWidth("👩‍💻"), id, services)?
+        assert width.get("width")?.as_u64() == .Some(2)
+        let column = plugin_read_request(mut editor, .CharIndexToDisplayColumn { x: 6, y: 4 }, id, services)?
+        assert column.get("column")?.as_u64() == .Some(7)
+        let index = plugin_read_request(mut editor, .DisplayColumnToCharIndex { column: 0, y: 1 }, id, services)?
+        assert index.get("index")?.as_u64() == .Some(1)
+        let missing = plugin_read_request(mut editor, .DisplayColumnToCharIndex { column: 2, y: 999 }, id, services)?
+        assert missing.get("index")?.as_u64() == .Some(2)
+        let call = red.plugin.HostCall.GetBufferText { start_line: .Some(2), end_line: .Some(4) }
+        let assert .Some(answer) = apply_plugin_call(mut editor, "probe", move call, .Result(id), services)?
+        assert answer.payload.get("text")?.as_str() == .Some("    four spaces\n\n")
+    }
+}
+
+priv fn plugin_recorded_start(
+    name: str
+) -> (red.config.Config, str) needs { std.sys.Fs, red.assets.Data } fails { Error, std.json.Bad, NotFound } {
+    let configs = std.json.Value.parse(expand_recording(read_fixture("plugins/configs.json")?))?
+    let records = read_fixture("plugins/requests.jsonl")?
+    for line in records.lines() {
+        if recording_name(line) != .Some(name.clone()) { continue }
+        let start = std.json.Value.parse(line)?.get("start")?
+        let buffer = start.get("buffers")?.at(0)?
+        let assert .Some(text) = buffer.at(1)?.as_str()
+        let config = recording_config(configs, start.get("config")?.as_str())?
+        return (move config, move text)
+    }
+    fail Error { message: "missing plugin recording $name" }
+}
+
+test "the_cursor settles direct moves and uses one-based lines for jumps" {
+    let (config, text) = provide { std.sys.Host, red.assets.Data } { plugin_recorded_start("the_cursor")? }
+    provide { InputTestHost } {
+        let services = input_services()
+        let notes = red.text.buffer.Buffer.new(services.buffer_ids, .Some("notes.txt"), move text)
+        let editor = Editor.test_with_size(services, 80, 24, move config, red.theme.Theme.default(), [move notes])?
+        set_plugin_cursor_position(mut editor, 3, 0, false, services)?
+        set_plugin_cursor_position(mut editor, 2, 30, false, services)?
+        assert window(editor.screen).vtop == 12
+        assert window(editor.screen).cy == 18
+        set_plugin_cursor_position(mut editor, 0, 1, false, services)?
+        set_plugin_cursor_position(mut editor, 99, 4, false, services)?
+        assert window(editor.screen).cx == 13
+        set_plugin_cursor_position(mut editor, 4, 20, true, services)?
+        assert cursor_snapshot(editor.screen) == red.text.undo.CursorSnapshot.new(4, 20, 9)
+        set_plugin_cursor_position(mut editor, 1, 999, false, services)?
+        assert cursor_snapshot(editor.screen) == red.text.undo.CursorSnapshot.new(0, 39, 39)
+    }
+}
+
+test "edits_in_two_windows follows the sibling and keeps the focused cursor line" {
+    let (config, text) = provide { std.sys.Host, red.assets.Data } { plugin_recorded_start("edits_in_two_windows")? }
+    provide { InputTestHost } {
+        let services = input_services()
+        let notes = red.text.buffer.Buffer.new(services.buffer_ids, .Some("notes.txt"), move text)
+        let editor = Editor.test_with_size(services, 80, 24, move config, red.theme.Theme.default(), [move notes])?
+        let _ = editor.execute(.Windows(.SplitHorizontal), services)?
+        let _ = editor.execute(.Motions(.MoveToBottom), services)?
+        let inserted = plugin_test_apply(mut editor, 0, [plugin_replacement(0, 0, "a\nb\nc\n")], services)
+        assert inserted.get("revision")?.as_u64() == .Some(1)
+        let _ = settle_editor_view(mut editor)
+        assert editor.windows().windows()[0].vtop == 3
+        assert cursor_snapshot(editor.screen) == red.text.undo.CursorSnapshot.new(0, 39, 32)
+        let edit = plugin_replacement(0, 0, "")
+        edit.range.end = red.text.undo.TextPosition.new(2, 0)
+        let deleted = plugin_test_apply(mut editor, 1, [move edit], services)
+        assert deleted.get("revision")?.as_u64() == .Some(2)
+        let _ = settle_editor_view(mut editor)
+        assert editor.windows().windows()[0].vtop == 1
+        assert cursor_snapshot(editor.screen) == red.text.undo.CursorSnapshot.new(0, 39, 32)
+    }
+}
+
+test "RPC snapshots reject conflicting selectors and a document at the byte limit" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = plugin_document_editor(services, "hello")?
+        let first = current_buffer(editor.documents).id()
+        let limit = PluginDocumentRead { target: .{}, max_bytes: .Some(5) }
+        let assert .Err(large) = try plugin_document_snapshot(editor, limit)
+        assert large.problem == .TooLarge
+        assert large.message.contains("RPC frame limit")
+        let second = red.text.buffer.Buffer.new(services.buffer_ids, .Some("second.txt"), "second")
+        let _ = editor.add_test_buffer(move second)
+        let request = PluginDocumentRead { target: .{ document_id: .Some(first), path: .Some("second.txt") } }
+        let assert .Err(conflict) = try plugin_document_snapshot(editor, request)
+        assert conflict.problem == .InvalidTarget
+    }
+}
+
+test "edits applies a multiline insertion and scalar deletion as one undo step" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "local first = 1\n\tindented with a tab\n    four spaces\n\nwide 日本語 and é\n"
+        let editor = macro_test_editor(services, text)?
+        let first = plugin_test_apply(mut editor, 0, [plugin_replacement(0, 5, "global")], services)
+        assert first.get("revision")?.as_u64() == .Some(1)
+        let history = plugin_read_request(mut editor, .EditHistory(.None), red.plugin.RequestId.from_raw(5), services)?
+        assert history.get("request_id")?.as_i64() == .Some(5)
+        assert history.get("scope")?.as_str() == .Some("buffer")
+        let entry = history.get("entries")?.at(0)?
+        assert entry.get("origin")?.get("name")?.as_str() == .Some("probe")
+        assert entry.get("label")?.as_str() == .Some("plugin edit")
+        type_macro_keys(mut editor, "u", services)?
+        assert current_buffer(editor.documents).contents() == text
+
+        let deletion = plugin_replacement(5, 8, "")
+        deletion.range.start.line = 4
+        deletion.range.end.line = 4
+        let applied = plugin_test_apply(mut editor, 2,
+            [plugin_replacement(0, 0, "one\ntwo\n"), move deletion], services)
+        assert applied.get("revision")?.as_u64() == .Some(4)
+        assert current_buffer(editor.documents).contents() ==
+            "one\ntwo\nlocal first = 1\n\tindented with a tab\n    four spaces\n\nwide  and é\n"
+        type_macro_keys(mut editor, "u", services)?
+        assert current_buffer(editor.documents).contents() == text
+    }
+}
+
+test "undone distinguishes an empty history from a newer change" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "local first = 1\n\tindented with a tab\n")?
+        let insert = plugin_replacement(0, 0, "new ")
+        insert.range.start.line = 1
+        insert.range.end.line = 1
+        let applied = plugin_test_apply(mut editor, 0, [insert.clone()], services)
+        let assert .Some(id) = applied.get("transaction_id")?.as_str()
+        let undo = red.plugin.HostCall.DocumentUndo { path: .None, transaction_id: move id }
+        let undone = plugin_document_request(mut editor, "probe", undo.clone(), services)
+        assert undone.get("revision")?.as_u64() == .Some(2)
+        let repeated = plugin_document_request(mut editor, "probe", move undo, services)
+        assert repeated.get("error")?.as_str() == .Some("document has no transaction to undo")
+
+        insert.text = "again "
+        let again = plugin_test_apply(mut editor, 2, [move insert], services)
+        let assert .Some(latest) = again.get("transaction_id")?.as_str()
+        type_macro_keys(mut editor, "x", services)?
+        let stale = plugin_document_request(mut editor, "probe",
+            .DocumentUndo { path: .None, transaction_id: move latest }, services)
+        assert stale.get("error")?.as_str() == .Some("plugin transaction is no longer the document's latest change")
+    }
+}

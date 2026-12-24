@@ -24,11 +24,33 @@ priv fn apply_plugin_call(
     reply: red.plugin.Reply,
     services: Services
 ) -> Option<PluginAnswer> needs { ActionServices } fails { Error } {
-    if plugin_call_area(call) is .Later {
-        report_later_plugin_call(mut editor, call.label(), services.now.monotonic)
-        return .None
+    let payload: Option<std.json.Value> = match plugin_call_area(call) {
+        .Read => {
+            let assert .Result(id) = reply
+            .Some(plugin_read_request(mut editor, move call, id, services)?)
+        }
+        .Settings => plugin_settings_request(mut editor, owner, move call, services)?,
+        .State => .Some(plugin_state_request(mut editor, move call, services)),
+        .Documents => .Some(plugin_document_request(mut editor, owner, move call, services)),
+        .Buffers => plugin_buffer_request(mut editor, move call, services)?,
+        .Cursor => {
+            let assert .SetCursorPosition { x, y, jump } = call
+            set_plugin_cursor_position(mut editor, x, y, jump, services)?
+            .None
+        }
+        .Drawing => {
+            plugin_drawing_request(mut editor, move call, services.now.monotonic / 1_000_000)
+            .None
+        }
+        .Later => {
+            report_later_plugin_call(mut editor, call.label(), services.now.monotonic)
+            .None
+        }
+        .Host => fail Error { message: "Unexpected host call in editor: ${call.label()}" }
     }
-    fail todo.port<Error>("src/editor.rs:10094 apply_plugin_call")
+    let .Result(id) = reply else { return .None }
+    let .Some(value) = move payload else { return .None }
+    .Some(PluginAnswer { owner: owner.clone(), id, payload: move value })
 }
 
 /// Improvement 20. Answer live text, selection, history, cursor, column and view reads.
@@ -39,7 +61,36 @@ priv fn plugin_read_request(
     id: red.plugin.RequestId,
     services: Services
 ) -> std.json.Value needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:10588 plugin_read_request")
+    let payload = match call {
+        .GetViewportLayout => plugin_viewport_layout_payload(plugin_viewport(mut editor)),
+        .GetEditorInfo => {
+            let cwd = editor.git.working_directory.to_str_lossy()
+            plugin_info_payload(plugin_editor_info(editor, plugin_request_cwd(cwd)))?
+        }
+        .EditHistory(scope) => {
+            let selected: EditHistoryScope = if scope == .Some("workspace") { .Workspace } else { .Buffer }
+            editor.edit_history_payload(selected, services.now)
+        }
+        .GetWindows => {
+            let windows = plugin_windows_in(editor, editor.git.working_directory.to_str_lossy())
+            return plugin_windows_payload(windows, .None)
+        }
+        .GetCursorPosition => return plugin_point_payload(window(editor.screen).cx, buffer_line(editor.screen)),
+        .GetCursorDisplayColumn => {
+            let tabs = active_tab_stops(editor.documents, editor.settings, mut editor.syntax)
+            let column = current_cursor_display_col(editor.documents, editor.screen, tabs)
+            return workspace_object([("column", std.json.Value.from_u64(column)),
+                ("y", std.json.Value.from_u64(buffer_line(editor.screen)))])
+        }
+        .GetSelection => return plugin_selection_payload(editor),
+        _ => return plugin_text_payload(current_buffer(editor.documents), call)
+    }
+    let assert .Object { keys, values } = move payload
+    let keys = move keys
+    let values = move values
+    keys.push("request_id")
+    values.push(std.json.Value.from_i64(id.get()))
+    .Object { keys: move keys, values: move values }
 }
 
 /// Jump executes MoveTo with one-based y. A direct move adjusts the viewport
@@ -51,7 +102,24 @@ priv fn set_plugin_cursor_position(
     jump: bool,
     services: Services
 ) needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:10616 set_plugin_cursor_position")
+    if jump {
+        let _ = editor.execute(.Motions(.MoveTo(x, y.saturating_add(1))), services)?
+    } else {
+        let height = std.num.max(editor.vheight(), 1)
+        window_mut(mut editor.screen) { active =>
+            active.cx = x
+            if y < active.vtop {
+                active.vtop = y
+            } else if y - active.vtop >= height {
+                active.vtop = y - (height - 1)
+            }
+            active.cy = y - active.vtop
+        }
+        let tabs = active_tab_stops(editor.documents, editor.settings, mut editor.syntax)
+        refresh_cursor_goal(editor.documents, mut editor.screen, tabs)
+        let _ = settle_editor_view(mut editor)
+    }
+    note_change(mut editor.changes, .Cursor)
 }
 
 /// Improvement 22. Translate Lua calls and results, including ok/error and numeric
@@ -62,7 +130,10 @@ priv fn plugin_document_request(
     move call: red.plugin.HostCall,
     services: Services
 ) -> std.json.Value needs { ActionServices } {
-    todo.port("src/editor.rs:11712 plugin_document_request")
+    if !(call is .DocumentSnapshot(_)) { note_change(mut editor.changes, .Everything) }
+    plugin_document_payload(mut editor, owner, move call, services) catch {
+        PluginDocumentError { message, .. } => workspace_object([("ok", .Bool(false)), ("error", .Str(move message))])
+    }
 }
 
 /// Improvement 7. Present quarantine or a dropped result, close affected dialogs
@@ -72,7 +143,22 @@ priv fn report_plugin_failure(
     request: red.plugin.PluginRequest,
     services: Services
 ) needs { ActionServices } {
-    todo.port<()>("src/editor.rs:10530 report_plugin_failure")
+    match request {
+        .PluginQuarantined { pickers, composers, .. } => {
+            if plugin_dialog_affected(editor.dialogs, pickers, composers) {
+                release_current_dialog_callbacks(mut editor, services)
+                editor.dialogs.current_dialog = .None
+            }
+            // The drain synchronizes command facts with Runtime before the next request.
+            publish_plugin_quarantine(mut editor.notifications, request, services.now)
+        }
+        .PluginResultDropped { plugin, request: name, needed, available } => {
+            publish_plugin_result_dropped(mut editor.notifications, plugin, name, needed, available,
+                services.now.monotonic)
+        }
+        _ => assert false
+    }
+    note_change(mut editor.changes, .Everything)
 }
 
 /// Improvement 20. Report the operation without its arguments and keep draining.
@@ -136,4 +222,133 @@ priv fn plugin_call_area(call: red.plugin.HostCall) -> PluginCallArea {
         | .ClearTextPanelComposer(_) | .SelectPanelRow { .. } | .FocusPanel(_)
         | .RestorePanelFocus(_) | .FocusEditor | .SetPanelVisible { .. } | .ClosePanel(_) => .Later,
     }
+}
+
+priv fn plugin_text_payload(buffer: red.text.buffer.Buffer, call: red.plugin.HostCall) -> std.json.Value {
+    match call {
+        .GetBufferText { start_line, end_line } => {
+            let text = if start_line.is_none() && end_line.is_none() {
+                buffer.contents()
+            } else {
+                buffer.line_range_contents(start_line ?? 0, end_line ?? std.u64.MAX)
+            }
+            workspace_object([("text", .Str(move text))])
+        }
+        .GetTextDisplayWidth(text) => {
+            let width = red.text.unicode_utils.display_width(text)
+            workspace_object([("width", std.json.Value.from_u64(width))])
+        }
+        .CharIndexToDisplayColumn { x, y } => {
+            let column = if buffer.line(y).is_some() { buffer.char_index_to_column(x, y) } else { x }
+            workspace_object([("column", std.json.Value.from_u64(column))])
+        }
+        .DisplayColumnToCharIndex { column, y } => {
+            let index = if buffer.line(y).is_some() { buffer.column_to_char_index(column, y) } else { column }
+            workspace_object([("index", std.json.Value.from_u64(index))])
+        }
+        _ => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn plugin_point_payload(x: u64, y: u64) -> std.json.Value {
+    workspace_object([("x", std.json.Value.from_u64(x)), ("y", std.json.Value.from_u64(y))])
+}
+
+priv fn plugin_selection_payload(editor: Editor) -> std.json.Value {
+    let .Some(rect) = editor.selection.selection else { return .Null }
+    workspace_object([
+        ("start", plugin_point_payload(rect.x0, rect.y0)),
+        ("end", plugin_point_payload(rect.x1, rect.y1)),
+        ("buffer_index", std.json.Value.from_u64(active_index(editor.documents))),
+        ("mode", .Str(red.text.variant_name.variant_name(editor.input.mode)))
+    ])
+}
+
+priv fn plugin_info_payload(info: red.plugin.EditorInfo) -> std.json.Value fails { Error } {
+    let theme = std.json.Value.parse(std.json.encode(info.theme)) catch {
+        std.json.Bad { .. } => fail Error { message: "invalid editor theme" }
+    }
+    let state: view red.plugin.EditorSnapshot = info.state
+    let buffers = [plugin_buffer_info_payload(buffer) for buffer in state.buffers]
+    let size: Vec<std.json.Value> = [std.json.Value.from_u64(state.size.0.to_u64()), std.json.Value.from_u64(state.size.1.to_u64())]
+    workspace_object([
+        ("buffers", .List(move buffers.items)), ("size", .List(move size.items)),
+        ("vtop", std.json.Value.from_u64(state.vtop)), ("vleft", std.json.Value.from_u64(state.vleft)),
+        ("skipcol", std.json.Value.from_u64(state.skipcol)), ("wrap", .Bool(state.wrap)),
+        ("cx", std.json.Value.from_u64(state.cx)), ("cy", std.json.Value.from_u64(state.cy)),
+        ("vx", std.json.Value.from_u64(state.vx)), ("theme", move theme)
+    ])
+}
+
+priv fn plugin_buffer_info_payload(buffer: red.plugin.BufferInfo) -> std.json.Value {
+    workspace_object([
+        ("id", std.json.Value.from_u64(buffer.id.as_u64())), ("name", .Str(buffer.name.clone())),
+        ("path", plugin_path_payload(buffer.path)), ("display_path", plugin_path_payload(buffer.display_path)),
+        ("dirty", .Bool(buffer.dirty)), ("conflict", .Bool(buffer.conflict)),
+        ("active", .Bool(buffer.active)), ("alternate", .Bool(buffer.alternate)),
+        ("line", std.json.Value.from_u64(buffer.line)), ("column", std.json.Value.from_u64(buffer.column))
+    ])
+}
+
+priv fn plugin_path_payload(path: Option<str>) -> std.json.Value {
+    if path is .Some(file) { .Str(file.clone()) } else { .Null }
+}
+
+priv fn plugin_document_payload(
+    mut editor: Editor,
+    owner: str,
+    move call: red.plugin.HostCall,
+    services: Services
+) -> std.json.Value needs { ActionServices } fails { PluginDocumentError } {
+    match move call {
+        .DocumentSnapshot(path) => {
+            let snapshot = plugin_document_snapshot(editor, PluginDocumentRead { target: .{ path: move path } })?
+            let document = move snapshot.document
+            let payload = workspace_object([
+                ("buffer_index", std.json.Value.from_u64(document.buffer_index)),
+                ("path", plugin_path_payload(document.path)), ("revision", std.json.Value.from_u64(document.revision)),
+                ("text", .Str(move document.text))
+            ])
+            workspace_object([("ok", .Bool(true)), ("document", move payload)])
+        }
+        .DocumentApply { path, expected_revision, label, edits } => {
+            let transaction = PluginDocumentTransaction {
+                owner: owner.clone(), target: .{ path: move path }, focus: .Select,
+                expected_revision, label: move label, edits: move edits
+            }
+            let commit = apply_plugin_document_transaction(mut editor, move transaction, services)?
+            workspace_object([("ok", .Bool(true)), ("revision", std.json.Value.from_u64(commit.revision)),
+                ("transaction_id", .Str(move commit.transaction_id))])
+        }
+        .DocumentUndo { path, transaction_id } => {
+            let request = PluginDocumentUndo {
+                owner: owner.clone(), target: .{ path: move path }, focus: .Select, transaction_id: move transaction_id
+            }
+            let revision = undo_plugin_document_transaction(mut editor, request, services)?
+            workspace_object([("ok", .Bool(true)), ("revision", std.json.Value.from_u64(revision))])
+        }
+        _ => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn plugin_dialog_affected(
+    dialogs: Dialogs,
+    pickers: Vec<red.config.PickerHandle>,
+    composers: Vec<red.config.ComposerHandle>
+) -> bool {
+    let .Some(dialog) = dialogs.current_dialog else { return false }
+    let id = match dialog {
+        .Picker(picker) => picker.picker_id(),
+        .ThemeBrowser(browser) => browser.picker_id(),
+        .ThemeSettings(settings) => settings.picker_id(),
+        .InputPrompt(prompt) => return prompt.composer_handle() is .Some(composer) && composers.contains(composer),
+        _ => return false
+    }
+    id is .Some(value) && pickers.contains(red.config.PickerHandle { value })
 }
