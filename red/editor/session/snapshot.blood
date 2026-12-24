@@ -137,6 +137,9 @@ priv fn persist_session_snapshot(
     show_own_view(mut editor)
     let result = try persist_shown_view(mut editor, services, reason)
     show_practice_again(mut editor)
+    if result is .Err(error) && editor.sessions is .Some(manager) && manager.first.is_some() {
+        go_on_without_snapshot(mut editor, services, error)
+    }
     (move result)?
 }
 
@@ -152,9 +155,15 @@ priv fn persist_shown_view(
 
     let assert .Some(manager) = editor.sessions
     let first = manager.first.is_some()
+    let late = first && manager.late.is_some()
+    let start = manager.position
     let restarted = !first && journal_lost_track(editor)
-    let position = if first {
-        manager.position
+    if first { claim_late_session(services)? }
+    let position = if late {
+        start_journal_over(mut editor, services, .None)?
+        start
+    } else if first {
+        start
     } else if restarted {
         restart_session_journal(mut editor, services)?
     } else {
@@ -176,7 +185,7 @@ priv fn persist_shown_view(
     if forced || first || restarted {
         receive_session_writer(mut editor, services, true)?
         if editor.sessions is .Some(done) && done.saved is .Some(ticket) && ticket.number == number {
-            if restarted { resume_session_journal(mut editor, services) }
+            if restarted || late { resume_session_journal(mut editor, services) }
             return
         }
         fail Error { message: SESSION_SNAPSHOT_WARNING }
@@ -208,10 +217,11 @@ priv fn finish_session_snapshot(
         .Failed(cause) => {
             let error = session_error(cause)
             session_snapshot_failed(mut editor, services, error)
-            if ticket.required {
-                judge_failed_start(services, cause)
-                fail error
+            if editor.sessions.take() is .Some(refused) {
+                refused.text_refused = cause.is_too_large()
+                editor.sessions = .Some(move refused)
             }
+            if ticket.required { fail error }
         },
         .Published { checkpoint, coverage } => {
             if editor.sessions is .Some(current) && current.first.is_some() {
@@ -260,23 +270,26 @@ priv fn receive_session_writer(
 
 /// After the first successful terminal write, submit and await the first
 /// snapshot (.Replayed for replay). Never wait five seconds or read input
-/// before the anchor. Abort startup on failure without a second rotation.
+/// before the anchor. If it fails, go on with a warning, as Rust red does. The
+/// text is on the screen, and a full disk is when somebody needs the editor.
 priv fn start_session_after_draw(
     mut editor: Editor,
     services: Services
-) needs { SessionStorage, red.syntax.highlighter.Queries } fails { Error } {
+) needs { SessionStorage, red.syntax.highlighter.Queries } {
     let .Some(manager) = editor.sessions else { return }
     let .Some(first) = manager.first else { return }
     let reason: red.session.Capture = if first is .Replayed { .Replayed } else { .Periodic }
-    persist_session_snapshot(mut editor, services, reason)?
+    if (try persist_session_snapshot(mut editor, services, reason)) is .Err(error) {
+        log_session_error(editor.settings, services.now, "session_started_without_snapshot", error.message)
+    }
     if reason == .Replayed { end_restored_steps(mut editor, services) }
 }
 
 /// After paint and publication call finish_replay or finish_set_aside with
 /// the returned generation. Only then open the journal at the returned
 /// checkpoint, adopt its bound stream, clear first and schedule cleanup.
-/// On acknowledgment or open failure stop startup. A failed cleanup is
-/// only a warning. Leave remaining markers and files untouched.
+/// On acknowledgment or open failure go on without crash recovery. A failed
+/// cleanup is only a warning. Leave remaining files untouched.
 priv fn finish_first_snapshot(
     mut editor: Editor,
     services: Services,
@@ -285,16 +298,24 @@ priv fn finish_first_snapshot(
     let assert .Some(host) = services.session
     let assert .Some(sessions) = editor.sessions
     let assert .Some(first) = sessions.first
-    let result = host.files.with { files => try open_session_journal(mut files, first, checkpoint) }
+    let unmarked = host.files.with { files => try finish_marked_start(mut files, first, checkpoint.generation) }
+    let result = if unmarked.is_err() { unmarked.clone() } else {
+        host.files.with { files => try open_session_journal(mut files, checkpoint) }
+    }
+    let assert .Some(active) = editor.sessions.take()
     if result is .Err(error) {
-        judge_failed_start(services, error)
+        // The stream belongs to the published snapshot already.
+        active.position = checkpoint.position
+        // Nothing older has to stay as it is any more, so a later snapshot may replace this one.
+        if unmarked.is_ok() { active.first = .Some(.Initial) }
+        editor.sessions = .Some(move active)
         fail session_error(error)
     }
-
-    let assert .Some(active) = editor.sessions.take()
     active.position = checkpoint.position
     active.revised_position = .Some(checkpoint.position)
     active.first = .None
+    active.late = .None
+    active.snapshot_interval = DEFAULT_SESSION_SNAPSHOT_INTERVAL
     let cleanup = WriterRequest.Cleanup {
         config_dir: active.config_dir.clone(), sessions_root: active.sessions_root.clone()
     }

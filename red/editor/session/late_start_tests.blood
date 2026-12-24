@@ -1,0 +1,186 @@
+// An editor that starts without a snapshot, and gets one later. Rust red warns and goes on too (src/editor.rs:28058),
+// but it has no journal that could miss something meanwhile.
+namespace red.editor
+
+priv fn session_text_after_crash(config: std.path.OsPath) -> str needs { RestartHost } fails { Error } {
+    let ids = red.text.buffer.BufferIds.new()
+    let (owner, base) = red.session.SessionStore.resume_for_editor(config.join_str("sessions")) catch {
+        error => fail session_error(error)
+    }
+    let recovered = try recover_session_journal(owner, config, ids, move base, { _ => () })
+    red.session.EditorClaim.release(move owner) catch { error => fail session_error(error) }
+    match move recovered {
+        .Ok((snapshot, _)) => snapshot.buffers[0].contents.clone(),
+        .Err(error) => fail session_error(error),
+    }
+}
+
+/// Answers the first snapshots with this error, and hands the later ones on.
+priv fn refuse_first(
+    requests: std.sync.Channel<WriterRequest>,
+    accepted: std.sync.Channel<WriterRequest>,
+    replies: std.sync.Sink<WriterReply>,
+    cause: red.session.Error,
+    count: u64
+) {
+    let left = count
+    while (try requests.recv()) is .Ok(request) {
+        if request is .Snapshot(job) && left > 0 {
+            left -= 1
+            let refused = SnapshotReply { ticket: job.ticket, outcome: .Failed(cause.clone()) }
+            if replies.send(.Snapshot(move refused)).is_err() { return }
+        } else if accepted.send(move request).is_err() { return }
+    }
+    accepted.close()
+}
+
+priv fn seconds(count: u64) -> u64 { count * 1_000_000_000 }
+
+/// Whether a snapshot was tried.
+priv fn try_at(mut editor: Editor, mut services: Services, time: u64) -> bool needs { RestartHost, std.r#test.Asserts } {
+    services.now.monotonic = time
+    let assert .Some(before) = editor.sessions
+    let ticket = before.next_ticket
+    service_session(mut editor, services)
+    let assert .Some(after) = editor.sessions
+    after.next_ticket != ticket
+}
+
+priv fn assert_goes_on_without(editor: Editor) needs { std.r#test.Asserts } {
+    let assert .Some(manager) = editor.sessions
+    assert manager.first.is_some() && manager.warning == .Some(SESSION_SNAPSHOT_WARNING)
+    let assert .Some(journal) = editor.documents.journal
+    // One warning is enough, and nothing piles up in memory.
+    assert journal.warning.is_none() && journal.waiting.is_empty() && journal.action.is_empty()
+}
+
+priv fn play_late_start(
+    host: SessionHost,
+    config: std.path.OsPath,
+    resumes: bool,
+    cause: red.session.Error
+) needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let editor = if resumes { resumed_editor(services, config, false)? } else { fresh_editor(services, config)? }
+    let accepted: std.sync.Channel<WriterRequest> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move accepted)
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let refusing = host.replies.sink()
+    defer std.sync.Sink.release(move refusing)
+    let writing = host.replies.sink()
+    defer std.sync.Sink.release(move writing)
+    host.start_writer()?
+    scope {
+        let gate = fork { refuse_first(requests, accepted, refusing, cause, 3) }
+        defer std.tasks.Task.join_ok(move gate)
+        let writer = fork { write_whole_snapshots(accepted, writing) }
+        defer std.tasks.Task.join_ok(move writer)
+        defer requests.close()
+
+        start_session_after_draw(mut editor, services)
+        assert_goes_on_without(editor)
+        insert_as_action(mut editor, services, "one ")
+        assert_goes_on_without(editor)
+        // The second attempt comes after 5 seconds, the third 10 later, and the fourth another 20 later.
+        assert !try_at(mut editor, mut services, seconds(4))
+        if !cause.is_too_large() {
+            assert session_deadline(editor) == seconds(5)
+            assert try_at(mut editor, mut services, seconds(5)) && session_deadline(editor) == seconds(15)
+            insert_as_action(mut editor, services, "two ")
+            assert !try_at(mut editor, mut services, seconds(14)) && try_at(mut editor, mut services, seconds(15))
+            assert_goes_on_without(editor)
+            assert session_deadline(editor) == seconds(35)
+            services.now.monotonic = seconds(35)
+        } else {
+            // A text that's too large isn't tried again before it gets shorter.
+            assert !try_at(mut editor, mut services, seconds(500)) && session_deadline(editor) == std.u64.MAX
+            editor.documents.buffers[0].remove_range(0, 0, 5, 0)
+            for time in [seconds(1_000), seconds(2_000)] {
+                assert try_at(mut editor, mut services, time)
+                assert !try_at(mut editor, mut services, time + seconds(900))
+                editor.documents.buffers[0].remove_range(0, 0, 1, 0)
+            }
+            services.now.monotonic = seconds(3_000)
+        }
+
+        let time = services.now.monotonic
+        assert try_at(mut editor, mut services, time)
+        let assert .Some(manager) = editor.sessions
+        assert manager.first.is_none() && manager.warning.is_none() && manager.late.is_none()
+        assert manager.snapshot_interval == DEFAULT_SESSION_SNAPSHOT_INTERVAL
+        // From here on, a crash costs nothing.
+        insert_as_action(mut editor, services, "three ")
+        let assert .Some(journal) = editor.documents.journal
+        assert journal.failure.is_none() && journal.waiting.is_empty()
+    }
+}
+
+test "session without a first snapshot goes on, and a crash after a later one costs nothing" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let full = red.session.Error.Io(std.sys.IoError { path: "latest.json", kind: .Other(std.os.ENOSPC) })
+        for (cause, resumes, text) in [
+            (full.clone(), false, "three two one value\n"), (move full, true, "three two one value\n"),
+            (red.session.snapshot_too_large(), false, "three ue\n")
+        ] {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(dir.path())
+            // The end of this session leaves nothing to replay.
+            if resumes { let _ = live_once(config, EditorLife { resumes: false })? }
+            let host = SessionHost.new()
+            let played = try play_late_start(host, config, resumes, cause)
+            SessionHost.close(move host)?
+            (move played)?
+            assert session_text_after_crash(config)? == text
+        }
+    }
+}
+
+/// A file is where the folder for sessions belongs, as if there were no space or permission to make it.
+priv fn play_without_folder(
+    host: SessionHost,
+    config: std.path.OsPath
+) needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let editor = input_editor(services)?
+    let root = config.join_str("sessions")
+    let store = red.session.SessionStore.for_owner(root, "editor-late") catch { error => fail session_error(error) }
+    std.sys.Fs.write_os(root, []) catch { error => fail Error { message: "$error" } }
+    editor.postpone_session_store(services, move store, config, root)?
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    host.start_writer()?
+    scope {
+        let task = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move task)
+        defer requests.close()
+        start_session_after_draw(mut editor, services)
+        assert_goes_on_without(editor)
+        insert_as_action(mut editor, services, "one ")
+        assert !try_at(mut editor, mut services, seconds(5))
+        assert_goes_on_without(editor)
+        std.sys.Fs.remove(root.to_str_lossy()) catch { error => fail Error { message: "$error" } }
+        assert try_at(mut editor, mut services, seconds(15))
+        let assert .Some(manager) = editor.sessions
+        assert manager.first.is_none() && manager.warning.is_none()
+        insert_as_action(mut editor, services, "two ")
+    }
+}
+
+test "session without a folder starts, and makes the folder as soon as it can" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let host = SessionHost.new()
+        let played = try play_without_folder(host, config)
+        SessionHost.close(move host)?
+        (move played)?
+        assert session_text_after_crash(config)? == "two one value\n"
+    }
+}

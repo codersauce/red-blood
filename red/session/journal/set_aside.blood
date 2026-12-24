@@ -6,6 +6,8 @@ namespace red.session
 priv const REPLAY_MARKER: str = "replaying.json"
 priv const FAILED_JOURNALS: str = "failed-journals"
 priv const ARCHIVED_BASE: str = "base.json"
+/// Only next to a base from Rust red: the snapshot before it, which can be the port's own one that the journal belongs to.
+priv const ARCHIVED_OLDER: str = "older.json"
 /// Fixed metadata and a single archive leaf. Never read an unbounded marker.
 priv const MAX_MARKER_BYTES: u64 = 4096
 
@@ -39,13 +41,15 @@ pub struct FailedJournal {
 }
 
 /// Check the marker first, even if the journal is gone. An existing marker
-/// means SetAside. No journal on a legacy or initial sequence-zero snapshot
-/// means SnapshotOnly. Never interpret a missing nonzero stream as empty.
+/// means SetAside, unless a newer snapshot exists. No journal on a legacy
+/// or initial sequence-zero snapshot means SnapshotOnly. Never interpret a missing nonzero stream as empty.
 /// A verified, fully covered journal with no live transaction also needs
 /// no replay. Otherwise publish a no-replace marker with Exact(0600)
 /// and sync the directory. Return SetAside on a framing error too.
 /// Missing or stale bindings cannot authorize replay or removal of a
-/// journal. Preserve the artifacts and report the uncertainty.
+/// journal. Preserve the artifacts and report the uncertainty. A snapshot
+/// without any binding comes from Rust red. SetAside keeps its journal too,
+/// with a marker that has no position.
 /// Use Fs.temp_seed for the archive leaf. Reject unsafe or foreign markers.
 pub fn begin_replay(
     claim: EditorClaim,
@@ -55,14 +59,29 @@ pub fn begin_replay(
     let lock = journal_lock(claim)?
     defer release_journal_lock(move lock)?
     let directory: view SnapshotWriteDirectory = claim.directory
-    if read_marker(directory)? is .Some(saved) { return .SetAside(saved.clone()) }
+    if read_marker(directory)? is .Some(saved) {
+        // Rust red can use the number again if the marked snapshot is damaged. Then no slot has the marked bytes.
+        let superseded = snapshot.generation > saved.generation || (snapshot.generation == saved.generation &&
+            (try replay_base(directory, saved)) is .Err(.Journal(_)))
+        if !superseded { return .SetAside(saved.clone()) }
+        // The marked replay or fallback was drawn and saved, or Rust red went on with the session. Going back to the
+        // marked snapshot would lose what came after it.
+        clear_marker(claim, saved, observe)?
+    }
     let binding = checked_checkpoint(snapshot)?
     if entry_metadata(directory, JOURNAL_NAME)?.is_none() {
         if binding is .Some(saved) && saved.position.sequence != 0 { fail .Journal("missing journal") }
         return .SnapshotOnly
     }
-    let .Some(saved) = binding else { fail .Journal("unbound journal") }
-    let marker = make_marker(directory, snapshot, saved.position)?
+    let .Some(saved) = binding else {
+        // Rust red went on with a session of the port. It leaves the journal alone, and its snapshot is newer.
+        let marker = make_marker(directory, snapshot, .None)?
+        errdefer { let _ = try clear_marker(claim, marker, observe) }
+        publish_marker(claim, marker, false, observe)?
+        verify_lock(directory, SNAPSHOT_LOCK, lock)?
+        return .SetAside(move marker)
+    }
+    let marker = make_marker(directory, snapshot, .Some(saved.position))?
     let file = private_file(directory, JOURNAL_NAME)?
     defer std.sys.Fs.close_quiet(move file)
     let before = session_metadata(file)?
@@ -122,6 +141,16 @@ pub fn abandon_replay(
     defer release_journal_lock(move lock)?
     if marker.archived_journal_sha256.is_some() { fail .Journal("journal already archived") }
     clear_marker(claim, marker, observe)?
+}
+
+/// Call when the editor ends, after abandon_replay has failed. It can have removed the marker before it failed.
+pub fn abandon_replay_again(
+    claim: EditorClaim,
+    marker: ReplayMarker
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if read_marker(claim.directory)?.is_some() { return abandon_replay(claim, marker, { _ => () })? }
+    sync_directory(claim.directory)?
+    verify_unmarked_claim(claim)?
 }
 
 /// On mismatch now, or an existing marker on restart, find the base by
@@ -213,9 +242,9 @@ priv fn read_marker(
     let bytes = std.bytes.Bytes.new()
     read_exact(file, 0, st.len, mut bytes)?
     let marker = std.json.decode_bytes<ReplayMarker>(bytes) ?? fail .Journal("invalid replay marker")
-    let .Some(base) = marker.position else { fail .Journal("unbound replay marker") }
-    if marker.version != JOURNAL_VERSION || base.stream.base_generation == 0 ||
-        marker.generation < base.stream.base_generation || !valid_digest(marker.base_sha256) ||
+    let unbound = marker.position is .Some(base) &&
+        (base.stream.base_generation == 0 || marker.generation < base.stream.base_generation)
+    if marker.version != JOURNAL_VERSION || unbound || !valid_digest(marker.base_sha256) ||
         (marker.archived_journal_sha256 is .Some(digest) && !valid_digest(digest)) {
         fail .Journal("invalid marker binding")
     }
@@ -224,6 +253,18 @@ priv fn read_marker(
     }
     check_private_entry(directory, REPLAY_MARKER, st)?
     .Some(move marker)
+}
+
+/// Whether a replay or fallback of this snapshot, or a newer one, hasn't finished. An older marker says nothing any more.
+priv fn is_interrupted(
+    directory: SnapshotWriteDirectory,
+    snapshot: SessionSnapshot
+) -> bool needs { std.sys.Fs, std.os.Libc } {
+    match try read_marker(directory) {
+        .Ok(.Some(marker)) => marker.generation >= snapshot.generation,
+        .Ok(.None) => false,
+        .Err(_) => true,
+    }
 }
 
 /// Locate the marked generation by digest even after rotation. Preserve
@@ -266,7 +307,7 @@ priv fn valid_digest(digest: str) -> bool {
 priv fn make_marker(
     directory: SnapshotWriteDirectory,
     snapshot: SessionSnapshot,
-    position: JournalPosition
+    position: Option<JournalPosition>
 ) -> ReplayMarker needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let .Some(base) = select(.Recover, directory)? else { fail .Journal("missing snapshot") }
     let name = if base.is_latest { LATEST } else { PREVIOUS }
@@ -276,7 +317,7 @@ priv fn make_marker(
         fail .Journal("snapshot changed before replay")
     }
     ReplayMarker {
-        version: JOURNAL_VERSION, generation: snapshot.generation, position: .Some(position),
+        version: JOURNAL_VERSION, generation: snapshot.generation, position,
         base_sha256: std.enc.hex_str(std.crypto.sha256(bytes)), archive_leaf: journal_temp_name("failed"),
         archived_journal_sha256: .None
     }
@@ -343,10 +384,10 @@ priv fn archive_pair(
     let source = private_file(claim.directory, JOURNAL_NAME)?
     defer std.sys.Fs.close_quiet(move source)
     let st = session_metadata(source)?
-    let .Some(position) = marker.position else { fail .Journal("missing base") }
-    reject_foreign_anchor(source, st.len, position)?
+    if marker.position is .Some(position) { reject_foreign_anchor(source, st.len, position)? }
     if entry_metadata(parent, marker.archive_leaf)?.is_none() {
-        stage_archive(root, parent, marker.archive_leaf, base, source, observe)?
+        let older: Option<Vec<u8>> = if marker.position.is_none() { replaced_snapshot(claim.directory)? } else { .None }
+        stage_archive(root, parent, marker.archive_leaf, base, source, older, observe)?
     }
     let archive = archive_directory(parent, marker.archive_leaf, false)?
     defer close_directory(move archive)
@@ -416,12 +457,25 @@ priv fn verify_archive_path(
     require_same_file(current.directory, archive.directory, "archive")?
 }
 
+/// The next rotation overwrites it.
+priv fn replaced_snapshot(
+    directory: SnapshotWriteDirectory
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let stamp = entry_stamp(directory, PREVIOUS)?
+    if stamp.is_none() { return .None }
+    // A damaged one is no reason to refuse the newer snapshot.
+    let bytes = try stamped_snapshot_bytes(directory, PREVIOUS, stamp)
+    if bytes is .Err(.Invalid(_)) { return .None }
+    .Some((move bytes)?)
+}
+
 priv fn stage_archive(
     root: SnapshotWriteDirectory,
     parent: SnapshotWriteDirectory,
     leaf: str,
     base: [u8],
     source: std.os.Fd,
+    older: Option<Vec<u8>>,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     if !std.sys.Fs.allow_native_child_mutations(root.directory) ||
@@ -438,6 +492,7 @@ priv fn stage_archive(
     observe(.Created)
     let original = stage_archive_file(staged, ARCHIVED_BASE, base, source, mut created, observe)?
     let copy = stage_archive_file(staged, JOURNAL_NAME, base, source, mut created, observe)?
+    if older is .Some(bytes) { let _ = stage_archive_file(staged, ARCHIVED_OLDER, bytes, source, mut created, observe)? }
     sync_directory(staged)?
     observe(.SyncedDirectory)
     check_private_entry(staged, ARCHIVED_BASE, original)?
@@ -464,8 +519,8 @@ priv fn stage_archive_file(
         errdefer std.sys.Fs.close_quiet(move file)
         created.push(file_identity(session_metadata(file)?)?)
         observe(.Created)
-        if part == ARCHIVED_BASE { write_journal_bytes(file, base, observe)? }
-        else { copy_journal_bytes(source, file, 0, regular_len(source)?, observe)? }
+        if part == JOURNAL_NAME { copy_journal_bytes(source, file, 0, regular_len(source)?, observe)? }
+        else { write_journal_bytes(file, base, observe)? }
         let written = session_metadata(file)?
         sync_file(file, observe)?
         written
@@ -486,6 +541,7 @@ priv fn discard_staging(
     if entry_metadata(root, name)? != .Some(session_metadata(staged.directory)?) { return }
     if created.len() > 0 { remove_if_exists(staged, ARCHIVED_BASE, created[0])? }
     if created.len() > 1 { remove_if_exists(staged, JOURNAL_NAME, created[1])? }
+    if created.len() > 2 { remove_if_exists(staged, ARCHIVED_OLDER, created[2])? }
     let dir = std.os.DirFd.from_raw(root.directory.borrow().raw_fd())
     defer { let _ = std.os.DirFd.into_raw(move dir) }
     dir.unlink_at_bytes(name, std.os.AT_REMOVEDIR) catch {
