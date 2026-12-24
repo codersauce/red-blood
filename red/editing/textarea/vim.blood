@@ -21,7 +21,34 @@ priv fn area_dispatch_event(
     event: tty.Event,
     layout: red.text.text_layout.LayoutOptions
 ) -> TextAreaOutcome needs { AreaEditServices } {
-    todo.port("src/editing/textarea/vim.rs:33 dispatch_event")
+    let key: vimlet.Key = match event {
+        .Key(key) if key.kind == .Release => return .Changed,
+        .Key(key) if area.search.is_some() => return area_search_key(mut area, key, layout),
+        .Key(key) if red.editing.keyboard.is_word_backspace(key) => {
+            let _ = area.delete_previous_word()
+            return .Changed
+        },
+        .Key(key) => {
+            let .Some(modal) = red.editing.keyboard.modal_key(key) else { return .Unhandled }
+            move modal
+        },
+        .Paste(text) if area.mode() == .Insert => {
+            let normalized = red.text.unicode_utils.normalize_newlines(text)
+            .Text(red.text.unicode_utils.Text.into_str(move normalized))
+        },
+        .Paste(text) if area.search.is_none() => {
+            area.session.lifecycle(mut area.engine, .CancelPending)
+            area.state.pending = false
+            return if area.insert(text) { .Changed } else { .Unhandled }
+        },
+        _ => return .Unhandled,
+    }
+    if key is .Escape && !area.engine.owns_escape() { return .Unhandled }
+
+    let inserted = area.mode() == .Insert && key is .Text(_) | .Char(_) | .Tab | .Enter
+    let revision = area.buffer.revision()
+    let outcome = area_drive(mut area, .Replay(vimlet.Input.key(move key)), layout)
+    if inserted && area.buffer.revision() == revision { .Unhandled } else { outcome }
 }
 
 priv fn area_drive(
@@ -29,7 +56,55 @@ priv fn area_drive(
     move step: vimlet.Step,
     layout: red.text.text_layout.LayoutOptions
 ) -> TextAreaOutcome needs { AreaEditServices } {
-    todo.port("src/editing/textarea/vim.rs:95 drive")
+    let geometry = vimlet.TerminalGeometry { tabstop: layout.tab_width }
+    let operator = false
+    let key: Option<vimlet.Key> = .None
+    area.register = .None
+    loop (current: vimlet.Step = move step) {
+        match move current {
+            .Replay(input) => {
+                let context = area.engine.binding_context()
+                operator = context == .OperatorPending
+                let input = move input
+                if context is .Normal | .Visual { area_bind_row(mut input) }
+                // Only navigation keys affect placement. Don't retain pasted text.
+                key = if input.key is .Text(_) | .Named(_) { .None } else { .Some(input.key.clone()) }
+                let source = MotionText { rope: area.buffer.contents_snapshot() }
+                let document = area_view(source, geometry, area_version(area), area.cursor_byte, area.selection)
+                continue(area.session.handle(mut area.engine, move input, document))
+            },
+            .HostOperation(op) => {
+                if op.kind is .Resolve { request: .Search { backward, repeat: false }, count }
+                    && op.is_current(area_version(area)) {
+                    area.search = .Some(AreaSearch {
+                        pattern: LineField.new(VIM_SEARCH_FIELD),
+                        backward, count, operator, operation: move op
+                    })
+                    area.state.mode = .Search
+                    area.state.pending = true
+                    return .Changed
+                }
+                let outcome = area_apply_operation(mut area, op, layout, key, operator)
+                continue(area_acknowledge(mut area, op, move outcome, geometry))
+            },
+            terminal => {
+                if terminal is .Consumed | .AwaitingInput && area.session.is_playing() {
+                    let version = area_version(area)
+                    continue(area.session.next_macro_input(area.engine, version))
+                }
+                area.state.mode = match area.engine.mode() {
+                    .Insert | .Replace => .Insert,
+                    .Normal => .Normal,
+                    .Visual => .Visual,
+                    .VisualLine => .VisualLine,
+                    .VisualBlock => .VisualBlock,
+                }
+                area.state.pending = area.engine.has_pending_input()
+                // Engine errors consume input too. This surface has no logging service.
+                return if terminal is .Unhandled { .Unhandled } else { .Changed }
+            },
+        }
+    }
 }
 
 priv fn area_acknowledge(
@@ -38,7 +113,17 @@ priv fn area_acknowledge(
     move outcome: vimlet.HostOutcome,
     geometry: vimlet.TerminalGeometry
 ) -> vimlet.Step {
-    todo.port("src/editing/textarea/vim.rs:176 acknowledge")
+    let source = MotionText { rope: area.buffer.contents_snapshot() }
+    let document = area_view(source, geometry, area_version(area), area.cursor_byte, area.selection)
+    let result = vimlet.HostResult {
+        operation: operation.id,
+        before: operation.expected,
+        after: document.version,
+        cursor: document.cursor,
+        selection: document.selection,
+        outcome: move outcome
+    }
+    area.session.resume(mut area.engine, move result, document)
 }
 
 priv fn area_apply_edits(
@@ -48,7 +133,43 @@ priv fn area_apply_edits(
     selection: Option<vimlet.Selection>,
     transaction: vimlet.Transaction
 ) -> vimlet.HostOutcome needs { AreaEditServices } {
-    todo.port("src/editing/textarea/vim.rs:372 apply_edits")
+    let .Some(edits) = area_preimages(area.buffer.contents_snapshot(), replacements)
+        else { return .Rejected }
+    let length = area.buffer.byte_len()
+    for edit in edits { length = length - edit.removed.len() + edit.inserted.len() }
+    let inserting = area.engine.mode() == .Insert && transaction is .Begin | .Continue
+    if length > area.max_bytes {
+        // Consume capacity failures so playback can still reach the following Escape.
+        if inserting { return .Applied { edits: [], changed: false } }
+        return .Rejected
+    }
+
+    let reference = (area.cursor_byte.value, area.cursor())
+    if edits.get_view(0) is .Some(first) {
+        let source = MotionText { rope: area.buffer.contents_snapshot() }
+        let byte = source.prev_grapheme(std.num.min(first.range.start.value, reference.0))
+        reference = (byte, area_index_from(source.rope, reference, byte))
+    }
+
+    // Fresh prompt input has its own undo entry. An explicit Vim insert or
+    // change already opened a transaction before issuing its first edit.
+    let active = area.buffer.undo_history().is_transaction_active()
+    let prompt_edit = inserting && !active
+    if !active && (!edits.is_empty() || transaction == .Begin) {
+        let before = area_cursor_snapshot(area)
+        area.buffer.begin_transaction("vim edit", before)
+    }
+    let changed = area_replace_edits(mut area.buffer, edits)
+    let destination = cursor
+    if transaction is .Atomic | .End {
+        let source = MotionText { rope: area.buffer.contents_snapshot() }
+        destination.value = vimlet.MotionResolver.new(source, cursor).normal_cursor(cursor.value)
+    }
+    area_place(mut area, reference, destination, selection)
+    if prompt_edit || transaction is .Atomic | .BreakInsert | .End {
+        area_close_transaction(mut area)
+    }
+    .Applied { edits: move edits, changed }
 }
 
 priv fn area_place(
@@ -57,7 +178,23 @@ priv fn area_place(
     cursor: vimlet.ByteOffset,
     selection: Option<vimlet.Selection>
 ) {
-    todo.port("src/editing/textarea/vim.rs:463 place")
+    let source = MotionText { rope: area.buffer.contents_snapshot() }
+    // An inserted scalar can join an existing grapheme, e.g. before a combining mark.
+    let byte = std.num.min(cursor.value, source.len_bytes())
+    if byte > 0 { byte = source.next_grapheme(source.prev_grapheme(byte)) }
+    area.cursor_byte = vimlet.ByteOffset { value: byte }
+    area.state.cursor = area_index_from(source.rope, reference, byte)
+    area.selection = .None
+    area.state.selection_anchor = .None
+    if selection is .Some(selected) {
+        area.selection = .Some(vimlet.Selection { cursor: area.cursor_byte, ..selected })
+        let anchor = area_index_from(source.rope, (byte, area.state.cursor), selected.anchor.value)
+        area.state.selection_anchor = .Some(anchor)
+    }
+    area.state.preferred_column = .None
+    let line = source.rope.byte_to_line(byte)
+    let column = area_index_from(source.rope, (source.rope.line_to_byte(line), 0), byte)
+    area.buffer.pos = (column, line)
 }
 
 priv fn area_search_key(
@@ -65,7 +202,44 @@ priv fn area_search_key(
     key: tty.KeyEvent,
     layout: red.text.text_layout.LayoutOptions
 ) -> TextAreaOutcome needs { AreaEditServices } {
-    todo.port("src/editing/textarea/vim.rs:488 search_key")
+    let assert .Some(search) = area.search.take()
+    let search = move search
+    let control = tty.KeyModifiers.CONTROL
+    let outcome: TextAreaOutcome = if red.editing.keyboard.is_word_backspace(key)
+        || (key.code is .Char('w') && key.modifiers.contains(control)) {
+        search.pattern.delete_previous_word()
+        .Changed
+    } else {
+        match key.code {
+            .Esc | .Enter => {
+                let result: vimlet.HostOutcome = if key.code == .Esc {
+                    .Rejected
+                } else {
+                    if !search.pattern.text().is_empty() {
+                        let pattern = LineField.into_text(move search.pattern)
+                        area.last_search = .Some((move pattern, search.backward))
+                    }
+                    if area.last_search is .Some(last) {
+                        area_search_target(area, last.0, search.backward, search.count, search.operator)
+                    } else { .Rejected }
+                }
+                let geometry = vimlet.TerminalGeometry { tabstop: layout.tab_width }
+                let next = area_acknowledge(mut area, search.operation, move result, geometry)
+                return area_drive(mut area, move next, layout)
+            },
+            .Backspace => {
+                let _ = search.pattern.backspace()
+                .Changed
+            },
+            .Char(c) if !key.modifiers.intersects(control.union(tty.KeyModifiers.ALT)) => {
+                let _ = search.pattern.insert(std.text.from_scalar(c))
+                .Changed
+            },
+            _ => .Unhandled,
+        }
+    }
+    area.search = .Some(move search)
+    outcome
 }
 
 priv fn area_search_target(
@@ -75,9 +249,108 @@ priv fn area_search_target(
     count: u64,
     operator: bool
 ) -> vimlet.HostOutcome {
-    todo.port("src/editing/textarea/vim.rs:541 search_target")
+    let source = MotionText { rope: area.buffer.contents_snapshot() }
+    let contents = source.slice(0, source.len_bytes())
+    let text = contents.as_str()
+    let pos = area.cursor_byte.value
+    for _ in 0..count {
+        let found = if backward {
+            let prefix: view str = text[..pos]
+            prefix.rfind(pattern) ?? (text.rfind(pattern) ?? std.u64.MAX)
+        } else {
+            let after = source.next_grapheme(pos)
+            text.find_from(pattern, after) ?? (text.find(pattern) ?? std.u64.MAX)
+        }
+        if found == std.u64.MAX { return .Rejected }
+        pos = found
+    }
+    if !operator { return .Target(vimlet.ResolvedRange.character(pos, pos)) }
+    let resolver = vimlet.MotionResolver.new(source, area.cursor_byte)
+    let .Some(range) = resolver.exclusive_range(vimlet.ByteOffset { value: pos })
+        else { return .Rejected }
+    .Target(move range)
 }
 
 priv fn area_index_from(rope: rope.Rope, reference: (u64, u64), target: u64) -> u64 {
-    todo.port("src/editing/textarea/vim.rs:576 index_from")
+    let (byte, index) = reference
+    if rope.len_bytes() == rope.len_chars() {
+        if target >= byte { return index + (target - byte) }
+        return index - (byte - target)
+    }
+    let source = MotionText { rope }
+    if byte < target {
+        while byte < target {
+            byte = source.next_grapheme(byte)
+            index += 1
+        }
+    } else {
+        while byte > target {
+            byte = source.prev_grapheme(byte)
+            index -= 1
+        }
+    }
+    index
+}
+
+priv fn area_version(area: TextArea) -> vimlet.DocumentVersion {
+    vimlet.DocumentVersion { id: area.buffer.id().as_u64(), revision: area.buffer.revision() }
+}
+
+priv fn area_view(
+    source: view MotionText,
+    geometry: view vimlet.TerminalGeometry,
+    version: vimlet.DocumentVersion,
+    cursor: vimlet.ByteOffset,
+    selection: Option<vimlet.Selection>
+) -> vimlet.DocumentView<MotionText, vimlet.TerminalGeometry> from { source, geometry } {
+    let document = vimlet.DocumentView.with_geometry(source, version, cursor, geometry)
+    document.selection = selection
+    document
+}
+
+priv fn area_bind_row(mut input: vimlet.Input) {
+    let id = match input.key {
+        .Up | .Char('k') => ROW_UP,
+        .Down | .Char('j') => ROW_DOWN,
+        _ => return,
+    }
+    input.binding = .Command(vimlet.Command.new(.Target(.Geometry(id)), 0))
+}
+
+// Check all endpoints and ordering against a single revision before opening history.
+priv fn area_preimages(
+    rope: rope.Rope,
+    replacements: [vimlet.Replacement]
+) -> Option<Vec<vimlet.AppliedEdit>> {
+    let edits: Vec<vimlet.AppliedEdit> = Vec.with_capacity(replacements.len())
+    let end: u64 = 0
+    for replacement in replacements {
+        let range = replacement.range
+        if range.start.value < end { return .None }
+        end = range.end.value
+        let old = rope.get_byte_slice(range.start.value, end)?
+        edits.push(vimlet.AppliedEdit { range, removed: old.to_str(), inserted: replacement.text.clone() })
+    }
+    .Some(move edits)
+}
+
+priv fn area_replace_edits(
+    mut buffer: red.text.buffer.Buffer,
+    edits: [vimlet.AppliedEdit]
+) -> bool {
+    let changed = false
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        let rope = buffer.contents_snapshot()
+        let first = rope.byte_to_char(edits[i].range.start.value)
+        let last = rope.byte_to_char(edits[i].range.end.value)
+        let (range, text) = buffer.scalar_replacement(first, last, edits[i].inserted)
+        let applied = match move text {
+            .Borrowed(_) => buffer.apply_transactional_replacement(range, edits[i].inserted),
+            .Owned(expanded) => buffer.apply_transactional_replacement(range, expanded),
+        }
+        if applied.is_some() { changed = true }
+    }
+    changed
 }

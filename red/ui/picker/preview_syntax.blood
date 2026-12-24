@@ -14,7 +14,15 @@ pub struct PreviewHighlighter {
 
 pub bundle PreviewDetection = { red.filetype.FileFacts, red.filetype.Callback }
 
+@derive(Copy)
+priv enum PreviewHighlightState {
+    Pending
+    Ready
+    Transient
+}
+
 priv struct CachedPreviewHighlights {
+    priv state: PreviewHighlightState
     priv language: str
     priv source: str
     priv source_start: u64
@@ -34,7 +42,16 @@ pub fn Picker.preview_highlight_spans(
     store_id: u64,
     theme_revision: u64
 ) -> Option<PreviewHighlighter> needs { PreviewDetection } {
-    todo.port("improvement 6 src/ui/picker.rs:2903 preview_highlight_spans")
+    let .Some(layout) = picker_layout(picker).preview else {
+        return schedule_preview_syntax(mut picker, .None)
+    }
+    if layout.rect.width == 0 || layout.rect.height == 0 {
+        return schedule_preview_syntax(mut picker, .None)
+    }
+    let candidate = preview_syntax_candidate(
+        mut picker, registry, mut work, store_id, theme_revision, layout.rect.height
+    )
+    schedule_preview_syntax(mut picker, move candidate)
 }
 
 /// Improvement 6. Use the editor's store and theme mapper off the key path.
@@ -54,7 +71,157 @@ pub fn Picker.apply_highlights(
     move request: PreviewHighlighter,
     move spans: Vec<red.syntax.highlighter.HighlightSpan>
 ) -> bool {
-    todo.port("improvement 6 src/ui/picker.rs:2947 apply_highlights")
+    if request.generation != picker.syntax_generation { return false }
+    let .Some(cache) = std.mem.take(mut picker.preview_highlight_cache) else { return false }
+    if !(cache.state is .Pending) || !preview_syntax_matches(cache, request) {
+        picker.preview_highlight_cache = .Some(move cache)
+        return false
+    }
+
+    for span in mut spans {
+        span.start += request.source_start
+        span.end += request.source_start
+    }
+    if spans.len() <= MAX_CACHED_PREVIEW_HIGHLIGHT_SPANS {
+        cache.spans = move spans
+        cache.state = .Ready
+    } else {
+        picker.transient_spans = move spans
+        cache.state = .Transient
+    }
+    picker.preview_highlight_cache = .Some(move cache)
+    true
+}
+
+priv fn preview_syntax_candidate(
+    mut picker: Picker,
+    registry: red.syntax.highlighter.LanguageRegistry,
+    mut work: red.filetype.Work,
+    store_id: u64,
+    theme_revision: u64,
+    height: u64
+) -> Option<PreviewHighlighter> needs { PreviewDetection } {
+    let current = picker_current_preview(picker)?
+    let scroll = picker.preview_scroll
+    match current_preview_value(current) {
+        .Text { text, language } => {
+            let .Some(name) = language else { return .None }
+            let id = registry.id_for_injection_name(name)?.to_owned()
+            let rows = text_preview_rows(text, scroll, height)
+            preview_syntax_window(text, rows.lines, move id, store_id, theme_revision)
+        },
+        .Location { path, line, .. } => {
+            let location = picker_location_preview(picker, path, line, scroll, height)?
+            let language = preview_location_language(picker, location, registry, mut work, store_id)
+            let request: Option<PreviewHighlighter> = if language is .Some(id) {
+                let rows = location_preview_rows(location, line, scroll, height)
+                preview_syntax_window(location.text, rows.lines, id.clone(), store_id, theme_revision)
+            } else { .None }
+            if location.language_store != .Some(store_id) {
+                let key = location.path.clone()
+                let stamp = preview_stamp(location)
+                for entry in mut picker.preview_text_cache {
+                    if entry.path == key && preview_stamp(entry) == stamp {
+                        entry.language = language.clone()
+                        entry.language_store = .Some(store_id)
+                    }
+                }
+            }
+            move request
+        },
+    }
+}
+
+priv fn preview_location_language(
+    picker: Picker,
+    location: CachedLocationPreview,
+    registry: red.syntax.highlighter.LanguageRegistry,
+    mut work: red.filetype.Work,
+    store_id: u64
+) -> Option<str> needs { PreviewDetection } {
+    if location.language_store == .Some(store_id) { return location.language.clone() }
+    if picker.location_preview_overrides.get_view(location.path) is .Some(contents) {
+        let snapshot = contents.slice(0, contents.len_chars())
+        return picker_language_for_location(
+            registry, mut work, location.path, .Rope(snapshot), .Foreground
+        )
+    }
+    if location.complete {
+        return picker_language_for_location(
+            registry, mut work, location.path, .String(location.text), .Complete
+        )
+    }
+    let .Some(prefix) = location.detection_prefix else { return .None }
+    picker_language_for_location(registry, mut work, location.path, .String(prefix), .Prefix)
+}
+
+priv fn preview_syntax_range(text: str, lines: [PreviewLine]) -> Option<(u64, u64)> {
+    if lines.is_empty() { return .None }
+    let start = lines[0].start
+    let limit = std.num.min(lines[lines.len() - 1].end, start.saturating_add(MAX_PREVIEW_HIGHLIGHT_BYTES))
+    let end = picker_floor_char_boundary(text, limit)
+    if start >= end { return .None }
+    .Some((start, end))
+}
+
+priv fn preview_syntax_window(
+    text: str,
+    lines: [PreviewLine],
+    move language: str,
+    store_id: u64,
+    theme_revision: u64
+) -> Option<PreviewHighlighter> {
+    let (start, end) = preview_syntax_range(text, lines)?
+    .Some(PreviewHighlighter {
+        generation: 0, language: move language, source: text[start..end].clone(),
+        source_start: start, store_id, theme_revision
+    })
+}
+
+priv fn preview_syntax_matches(cache: CachedPreviewHighlights, request: PreviewHighlighter) -> bool {
+    cache.store_id == request.store_id && cache.theme_revision == request.theme_revision
+        && cache.language == request.language && cache.source_start == request.source_start
+        && cache.source == request.source
+}
+
+priv fn schedule_preview_syntax(
+    mut picker: Picker,
+    move candidate: Option<PreviewHighlighter>
+) -> Option<PreviewHighlighter> {
+    let .Some(request) = move candidate else {
+        if picker.preview_highlight_cache.is_some() {
+            picker.syntax_generation = picker.syntax_generation.wrapping_add(1)
+            picker.preview_highlight_cache = .None
+            picker.transient_spans = []
+        }
+        return .None
+    }
+    if picker.preview_highlight_cache is .Some(cache) {
+        if preview_syntax_matches(cache, request) { return .None }
+    }
+
+    picker.syntax_generation = picker.syntax_generation.wrapping_add(1)
+    request.generation = picker.syntax_generation
+    picker.transient_spans = []
+    picker.preview_highlight_cache = .Some(CachedPreviewHighlights {
+        state: .Pending, language: request.language.clone(), source: request.source.clone(),
+        source_start: request.source_start, store_id: request.store_id,
+        theme_revision: request.theme_revision, spans: []
+    })
+    .Some(move request)
+}
+
+priv fn preview_spans(
+    picker: Picker,
+    text: str,
+    lines: [PreviewLine]
+) -> [red.syntax.highlighter.HighlightSpan] from { picker } {
+    let empty = picker.transient_spans[..0]
+    let .Some(cache) = picker.preview_highlight_cache else { return empty }
+    let .Some((start, end)) = preview_syntax_range(text, lines) else { return empty }
+    if cache.source_start != start || cache.source != text[start..end] { return empty }
+    if cache.state is .Transient { return picker.transient_spans.view_of() }
+    cache.spans.view_of()
 }
 
 priv fn picker_language_for_location(
@@ -82,7 +249,32 @@ priv fn picker_draw_preview_syntax(
     selected: bool,
     theme: red.theme.Theme
 ) {
-    todo.port("src/ui/picker.rs:2965 draw_preview_syntax")
+    if spans.is_empty() || line.start == line.end { return }
+    let body: view str = text[line.start..line.end]
+    let ascii = red.text.unicode_utils.is_printable_ascii(body)
+    let visible_end = if ascii {
+        std.num.min(body.len(), width)
+    } else { red.text.unicode_utils.truncate_display_width(body, width).len() }
+
+    for span in spans {
+        if span.end <= line.start || span.start >= line.end { continue }
+        let left = std.num.min(span.start.saturating_sub(line.start), visible_end)
+        let right = std.num.min(span.end - line.start, visible_end)
+        let start = picker_floor_char_boundary(body, left)
+        let end = picker_floor_char_boundary(body, right)
+        if start >= end { continue }
+        let column = if ascii { start } else { display_width(body[..start]) }
+        if column >= width { continue }
+
+        let style = merge_preview_style(line_style, span.style)
+        if selected { style = theme.ensure_text_contrast(style) }
+        if ascii {
+            buffer.set_printable_ascii(x + column, y, body[start..end], style)
+        } else {
+            let segment = red.text.unicode_utils.truncate_display_width(body[start..end], width - column)
+            buffer.set_text(x + column, y, segment, style)
+        }
+    }
 }
 
 priv fn picker_draw_preview_match_overlays(
@@ -95,7 +287,19 @@ priv fn picker_draw_preview_match_overlays(
     match_style: red.theme.Style,
     matches: [[u64; 2]]
 ) {
-    todo.port("src/ui/picker.rs:3028 draw_preview_match_overlays")
+    for pair in matches {
+        // Convert each byte pair as it is painted so a long list of matches
+        // needs no second allocation for character offsets.
+        let start = red.text.unicode_utils.byte_to_char(text, picker_floor_char_boundary(text, pair[0]))
+        let end = red.text.unicode_utils.byte_to_char(text, picker_floor_char_boundary(text, pair[1]))
+        if start >= end { continue }
+        let prefix = red.text.unicode_utils.char_slice(text, 0, start)
+        let column = display_width(prefix)
+        if column >= width { continue }
+        let segment = red.text.unicode_utils.char_slice(text, start, end)
+        let visible = red.text.unicode_utils.truncate_display_width(segment, width - column)
+        buffer.set_text(x + column, y, visible, match_style)
+    }
 }
 
 priv fn picker_preview_match_style(
@@ -103,9 +307,18 @@ priv fn picker_preview_match_style(
     base: red.theme.Style,
     theme: red.theme.Theme
 ) -> red.theme.Style {
-    todo.port("src/ui/picker.rs:3053 preview_match_style")
+    let themed = if theme.find_match_style.is_some() {
+        theme.find_match_style
+    } else { theme.find_match_highlight_style }
+    picker_match_style(picker, base, themed, "peekViewEditor.matchHighlightBackground", theme)
 }
 
 priv fn merge_preview_style(base: red.theme.Style, syntax: red.theme.Style) -> red.theme.Style {
-    todo.port("src/ui/picker.rs:3799 merge_preview_style")
+    red.theme.Style {
+        fg: if syntax.fg.is_some() { syntax.fg } else { base.fg },
+        bg: if syntax.bg.is_some() { syntax.bg } else { base.bg },
+        bold: base.bold || syntax.bold,
+        italic: base.italic || syntax.italic,
+        underline: base.underline || syntax.underline
+    }
 }

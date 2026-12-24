@@ -14,8 +14,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** in an indented line, press `o` or Enter in Insert mode, then Left or Up, then Escape. If the new line still has nothing but its automatic indentation, red ends at once. What you changed since the last snapshot of the session is lost.
 - **Shortest test:** a Python file with the line `    a = 1`. Go to that line and press `o`, Left, Escape.
 - **Status:** confirmed with the release build.
-- **Fix:** only clean up while an undo step is open (`self.transaction_active() && self.cleanup_generated_indent()`), as the end of `execute_action_inner_body` already does. The indentation then stays. Neovim keeps it after Left as well, and removes it after Up.
-- **The port** does that. Found with random editing keys (`tools/compare-keys --edit`).
+- **Fix:** only clean up while an undo step is open (`self.transaction_active() && self.cleanup_generated_indent()`), as the end of `execute_action_inner_body` already does. The indentation then stays. Neovim keeps it after Left as well, and removes it after Up or Down.
+- **The port** doesn't crash, and it treats the indentation as Neovim does. Found with random editing keys (`tools/compare-keys --edit`).
 
 ### red 0.17.0: joining a selection and pressing dot ends the editor
 
@@ -248,6 +248,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/keyboard_shortcuts.rs:161,344` | The search field of the shortcuts takes at most 4,096 bytes, but checks that before each character. A last accented one can go over by up to three bytes, which does no harm. The port does the same. |
 | `src/workspace_paths.rs:139` | On macOS and Linux, a file named `a\b` appears as `a/b`, a file `b` in a folder `a` that doesn't exist. The port does the same. |
 | `src/ui/file_picker.rs:417` | Ctrl-E in the file picker would also react to releasing the key and switch the hidden files off again. It can't happen today, because red never asks terminals to report releases (`src/keyboard.rs:105`). |
+| `src/ui/picker.rs:1342,4175` | A plugin's picker action on a capital letter, such as `Shift-A` or `A`, never runs. The binding is compared in lowercase, the pressed key isn't. The port does the same. |
+| `src/ui/picker.rs:1000` | If a plugin selects another row in its picker, the preview keeps the scroll position of the old row. All other ways to change the row reset it. |
+| `src/ui/file_picker/search.rs:187`, `src/ui/file_picker.rs:500` | Typing `a::` in the file picker finds files with `a`, but marks matches for `a:`. The line number at the end is cut off twice in one place and once in the other. |
+| `src/ui/statusline_layout.rs:190` | In the status line's layout, `x` on a field that isn't used jumps to the last field in that list and changes nothing. |
 | `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
 | `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
 | `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. |

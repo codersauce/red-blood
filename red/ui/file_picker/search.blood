@@ -26,6 +26,7 @@ priv struct ItemDelta {
 }
 
 priv struct SearchResult {
+    priv ends: Vec<u64>
     priv load_generation: u64
     priv generation: u64
     priv items: ItemDelta
@@ -56,6 +57,8 @@ priv struct SharedSearch {
 /// State retained across batches and refinements by the coordinator.
 @derive(Default)
 priv struct FileSearch {
+    priv load_generation: u64
+    priv deadline: Option<u64>
     priv previous_query: str
     priv previous_count: u64
     priv previous_generation: Option<u64>
@@ -65,6 +68,19 @@ priv struct FileSearch {
     priv published: Option<u64>
 }
 
+// Bound obsolete scoring work and reuse one scratch matrix per block.
+priv const SCORE_BLOCK: u64 = 256
+priv const SORT_CHECK: u64 = 4096
+
+@derive(Copy)
+priv struct SearchPass {
+    priv workers: view PickerWorkers
+    priv session_id: u64
+    priv request: view Request
+    priv query: view str
+    priv current: view IndexSnapshot
+}
+
 /// The old selection may have moved since the request was sent. Locate the
 /// displayed path by binary search across the installed base and new batches.
 priv fn file_search_selection(
@@ -72,7 +88,23 @@ priv fn file_search_selection(
     base: Option<view PickerItems>,
     path: str
 ) -> Option<u64> {
-    todo.port("src/ui/file_picker/search.rs:44 selection")
+    let matcher = skim.Matcher.new()
+    let item = prepare_file_picker_items([path.clone()])
+    let empty = result.query.is_empty()
+    let score: i64 = if empty { 0 } else { file_match_score(mut matcher, item[0], result.query)? }
+    let low: u64 = 0
+    let high = result.ranked.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let rank = result.ranked[mid]
+        let candidate = result_path(result, base, rank.index)
+        match file_compare_keys(rank.score, candidate, score, path, empty) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
 }
 
 /// Empty query sorts by path alone. Otherwise compare descending score,
@@ -84,19 +116,27 @@ priv fn file_compare_keys(
     right: str,
     empty: bool
 ) -> Ordering {
-    todo.port("src/ui/file_picker/search.rs:65 compare_keys")
+    if !empty {
+        if left_score != right_score { return right_score.cmp(left_score) }
+        if left.len() != right.len() { return left.len().cmp(right.len()) }
+    }
+    left.cmp(right)
 }
 
-priv fn file_search_new(lease: ScanLease) -> FileSearch {
-    todo.port("src/ui/file_picker/search.rs:101 new")
+priv fn file_search_new(_lease: ScanLease) -> FileSearch {
+    FileSearch.default()
 }
 
 priv fn file_search_request(mut shared: SharedSearch, query: str) -> u64 {
-    todo.port("src/ui/file_picker/search.rs:131 request")
+    if shared.request.query != query {
+        shared.request.query = query.clone()
+        shared.request.generation = shared.request.generation.wrapping_add(1)
+    }
+    shared.request.generation
 }
 
 priv fn file_search_take_result(mut shared: SharedSearch) -> Option<SearchResult> {
-    todo.port("src/ui/file_picker/search.rs:148 take_result")
+    shared.result.take()
 }
 
 /// One pass. Check cancellation and generation during scoring and again
@@ -109,7 +149,43 @@ priv fn run_search(
     fallback: Option<IndexSnapshot>,
     now_ns: u64
 ) needs { FilterWorkers } {
-    todo.port("src/ui/file_picker/search.rs:164 run_search")
+    search.deadline = .None
+    let .Some(request) = search_request(workers, session_id) else { return }
+    if request.load_generation != search.load_generation { return }
+    if search.previous_generation == .Some(request.generation) {
+        if search.previous_revision == .Some(live.revision) { return }
+        let due = (search.published ?? 0).saturating_add(SEARCH_PUBLISH_INTERVAL_NS)
+        if now_ns < due {
+            search.deadline = .Some(due)
+            return
+        }
+    }
+
+    let using_previous = fallback.is_some() && (!live.done || live.error.is_some())
+    let current: view IndexSnapshot = if fallback is .Some(old) && using_previous { old } else { live }
+    let query = file_picker_parse(request.query).path.to_owned()
+    let pass = SearchPass { workers, session_id, request, query, current }
+    let same_index = search.previous_fallback == using_previous
+        && search.previous_count <= current.items.len
+    let .Some(next) = rank_files(pass, search, same_index) else { return }
+    let .Some(delta) = search_delta(pass) else { return }
+    let error: Option<str> = if live.error is .Some(reason) { .Some(reason.to_owned()) } else { .None }
+    let result = SearchResult {
+        load_generation: request.load_generation, generation: request.generation,
+        items: move delta, ends: current.items.ends.clone(),
+        order: [rank.index for rank in next], done: live.done,
+        refreshing: using_previous && !live.done, discovered: live.items.len,
+        error, query: query.clone(), ranked: next.clone()
+    }
+    if !publish_search(workers, session_id, request, move result) { return }
+
+    search.previous_count = current.items.len
+    search.previous_query = move query
+    search.previous_generation = .Some(request.generation)
+    search.previous_revision = .Some(live.revision)
+    search.previous_fallback = using_previous
+    search.ranked = move next
+    search.published = .Some(now_ns)
 }
 
 priv fn merge_ranked(
@@ -117,5 +193,168 @@ priv fn merge_ranked(
     move right: Vec<RankedFile>,
     compare: (RankedFile, RankedFile) -> Ordering
 ) -> Vec<RankedFile> {
-    todo.port("src/ui/file_picker/search.rs:333 merge_ranked")
+    if left.is_empty() { return move right }
+    if right.is_empty() { return move left }
+    let merged: Vec<RankedFile> = Vec.with_capacity(left.len() + right.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() && j < right.len() {
+        if compare(left[i], right[j]) is .Greater {
+            merged.push(right[j])
+            j += 1
+        } else {
+            merged.push(left[i])
+            i += 1
+        }
+    }
+    for row in left[i..] { merged.push(row) }
+    for row in right[j..] { merged.push(row) }
+    merged
+}
+
+priv fn result_path(
+    result: SearchResult,
+    base: Option<view PickerItems>,
+    index: u64
+) -> view str from { result, base } {
+    let chunk = file_chunk(result.ends, index)
+    let start = if chunk == 0 { 0 } else { result.ends[chunk - 1] }
+    let installed = result.items.next.chunks - result.items.chunks.len()
+    if chunk < installed {
+        let assert .Some(items) = base
+        let row = scan_item(items, index)
+        return row.id
+    }
+    let assert .Some(batch) = result.items.chunks.get_view(chunk - installed)
+    let assert .Some(row) = batch.get_view(index - start)
+    row.id
+}
+
+priv fn search_request(workers: PickerWorkers, id: u64) -> Option<Request> {
+    Shared.with_mutex(workers.inbox) { inbox =>
+        if inbox.stopping { return .None }
+        let .Some(box) = inbox.sessions.get_view(id) else { return .None }
+        if box.search.cancelled { return .None }
+        .Some(box.search.request.clone())
+    }
+}
+
+priv fn search_current(inbox: PickerInbox, id: u64, request: Request) -> bool {
+    if inbox.stopping { return false }
+    let .Some(box) = inbox.sessions.get_view(id) else { return false }
+    !box.search.cancelled && box.search.request.load_generation == request.load_generation
+        && box.search.request.generation == request.generation
+        && box.search.request.installed == request.installed
+}
+
+priv fn search_stale(pass: SearchPass) -> bool {
+    Shared.with_mutex(pass.workers.inbox) { inbox => !search_current(inbox, pass.session_id, pass.request) }
+}
+
+priv fn search_delta(pass: SearchPass) -> Option<ItemDelta> {
+    let items: view PickerItems = pass.current.items
+    let next = IndexCursor { scan: pass.current.scan, chunks: items.chunks.len() }
+    let base: Option<IndexCursor> = .None
+    let start: u64 = 0
+    if pass.request.installed is .Some(cursor) && cursor.scan == next.scan {
+        base = .Some(cursor)
+        start = cursor.chunks
+    }
+    let chunks: Vec<Vec<red.config.PickerItem>> = Vec.with_capacity(next.chunks - start)
+    for i in start..next.chunks {
+        if search_stale(pass) { return .None }
+        chunks.push(items.chunks[i].clone())
+    }
+    .Some(ItemDelta { base, next, chunks })
+}
+
+priv fn publish_search(workers: PickerWorkers, id: u64, request: Request, move result: SearchResult) -> bool {
+    // Swap so the obsolete answer is destroyed after unlocking.
+    let pending: Option<SearchResult> = .Some(move result)
+    let accepted = Shared.with_mutex(workers.inbox) { inbox =>
+        exchange_search(mut inbox, id, request, mut pending)
+    }
+    // The poller remembers this wake even if the editor has not started waiting.
+    if accepted && pending.is_none() { workers.editor.wake() }
+    accepted
+}
+
+priv fn exchange_search(
+    mut inbox: PickerInbox,
+    id: u64,
+    request: Request,
+    mut pending: Option<SearchResult>
+) -> bool {
+    if !search_current(inbox, id, request) { return false }
+    let assert .Some(slot) = inbox.sessions.index_of_opt(id)
+    let boxes = inbox.sessions.values_view_mut()
+    std.mem.swap(mut boxes[slot].search.result, mut pending)
+    true
+}
+
+priv fn rank_files(
+    pass: SearchPass,
+    search: FileSearch,
+    same_index: bool
+) -> Option<Vec<RankedFile>> needs { FilterWorkers } {
+    if pass.current.empty_order is .Some(order) && pass.query.is_empty() {
+        return .Some([RankedFile { index, score: 0 } for index in order])
+    }
+    let same = same_index && search.previous_query == pass.query
+    let refining = same_index && !search.previous_query.is_empty()
+        && pass.query.starts_with(search.previous_query)
+    let start = if same || refining { search.previous_count } else { 0 }
+    let rescore: [RankedFile] = if refining && !same { search.ranked.view_of() } else { search.ranked[..0] }
+    let count = rescore.len() + pass.current.items.len - start
+    let blocks: Vec<u64> = []
+    let offset: u64 = 0
+    while offset < count {
+        blocks.push(offset)
+        offset += SCORE_BLOCK
+    }
+    let added: Vec<RankedFile> = []
+    if count >= PARALLEL_FILTER_MIN_ITEMS {
+        let batches = std.tasks.par_map_dynamic(blocks, 1) { first =>
+            score_block(pass, rescore, start, first, count)
+        }
+        for batch in move batches { added.append_move(move batch) }
+    } else {
+        for first in blocks { added.append_move(score_block(pass, rescore, start, first, count)) }
+    }
+    if search_stale(pass) { return .None }
+    let comparisons: u64 = 0
+    let sorted = try added.sort_by { left, right =>
+        comparisons += 1
+        if comparisons % SORT_CHECK == 0 && search_stale(pass) { fail NotFound {} }
+        compare_files(pass, left, right)
+    }
+    if sorted.is_err() { return .None }
+    if !same { return .Some(move added) }
+    .Some(merge_ranked(search.ranked.clone(), move added, { a, b => compare_files(pass, a, b) }))
+}
+
+priv fn compare_files(pass: SearchPass, a: RankedFile, b: RankedFile) -> Ordering {
+    let left = scan_item(pass.current.items, a.index)
+    let right = scan_item(pass.current.items, b.index)
+    file_compare_keys(a.score, left.id, b.score, right.id, pass.query.is_empty())
+}
+
+priv fn score_block(
+    pass: SearchPass,
+    rescore: [RankedFile],
+    start: u64,
+    first: u64,
+    count: u64
+) -> Vec<RankedFile> {
+    if search_stale(pass) { return [] }
+    let matcher = skim.Matcher.new()
+    let ranks: Vec<RankedFile> = []
+    for i in first..std.num.min(first + SCORE_BLOCK, count) {
+        let index = if i < rescore.len() { rescore[i].index } else { start + i - rescore.len() }
+        let item = scan_item(pass.current.items, index)
+        let score = if pass.query.is_empty() { Option.Some(0i64) }
+            else { file_match_score(mut matcher, item, pass.query) }
+        if score is .Some(value) { ranks.push(RankedFile { index, score: value }) }
+    }
+    ranks
 }
