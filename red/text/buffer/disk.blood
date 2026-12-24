@@ -248,8 +248,8 @@ priv fn save_conflict(path: std.path.OsPath, backing: Option<view BackingFileSna
 
 /// Missing baseline without force uses red.system.file_io.write_new_file.
 /// Otherwise open without truncation, take WorkspaceLock.try_lock_file and
-/// compare via read_bounded_bytes unless forced. Rewind, write, then set
-/// length through the same handle. Devices skip locking and truncation.
+/// compare via read_bounded_bytes unless forced. replace_contents then writes
+/// through the same handle. Devices skip locking and truncation.
 /// Preserve "File is locked: {:?}. Retry the save."
 priv fn write_buffer_contents(
     buffer: Buffer,
@@ -346,18 +346,92 @@ priv fn write_open_file(
     }
     defer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
     let file = lock.file()
+    let size = std.sys.Fs.size(file)?
     if !force && disk_image(buffer, backing) is .Some(expected) {
-        let actual = red.system.file_io.read_bounded_bytes(file, std.sys.Fs.size(file)?, expected.len())?
+        let actual = red.system.file_io.read_bounded_bytes(file, size, expected.len())?
         if disk_change(.Some(expected), disk_bytes(actual)).is_some() { fail save_conflict(path, backing) }
+        replace_contents(file, path, size, disk_bytes(actual), contents)?
+        return
     }
-    // Positional writes start at zero on the same locked descriptor after the read.
-    let at: u64 = 0
+    let before = overwritten_bytes(path, std.num.min(size, contents.len()))
+    replace_contents(file, path, size, disk_bytes(before), contents)?
+}
+
+// A forced save replaces a file that red never read, so keep what it
+// overwrites. None if the file can be written but not read.
+priv fn overwritten_bytes(path: std.path.OsPath, count: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open_os(path, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < count {
+        let at = bytes.len()
+        let .Ok(read) = try std.sys.Fs.read_at(fd, at, count - at, mut bytes) else { return .None }
+        if read == 0 { return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Replace a file in place, so that links and permissions survive. Rust red
+/// can cut the old file off here when the disk is full (BUGS.md). The port
+/// keeps it whole, or says so if even putting it back fails.
+priv fn replace_contents(
+    file: std.os.Fd,
+    path: std.path.OsPath,
+    size: u64,
+    before: Option<[u8]>,
+    contents: [u8]
+) needs { std.sys.Fs } fails { Error } {
+    let overwritten: u64 = 0
+    let .Err(error) = try overwrite(file, size, contents, mut overwritten) else { return }
+    let failure = buffer_io_error(error.kind)
+    if (try put_back(file, size, before, overwritten)).is_ok() { fail failure }
+    let name = escape_name(path.to_str_lossy(), true)
+    fail Error {
+        message: "${failure.message}. The file $name is damaged now. Keep this window open, make room and save again"
+    }
+}
+
+// Only the part beyond the old end needs new space. Written first, it can fill
+// the disk before anything old is touched.
+priv fn overwrite(
+    file: std.os.Fd,
+    size: u64,
+    contents: [u8],
+    mut overwritten: u64
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shared = std.num.min(size, contents.len())
+    let end = shared
+    write_from(file, contents, mut end)?
+    write_from(file, contents[..shared], mut overwritten)?
+    if contents.len() < size { std.sys.Fs.truncate(file, contents.len())? }
+}
+
+// Rewrite only what changed. Untouched blocks could need space of their own.
+priv fn put_back(
+    file: std.os.Fd,
+    size: u64,
+    before: Option<[u8]>,
+    overwritten: u64
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if overwritten > 0 {
+        let .Some(bytes) = before else { fail std.sys.io_of(std.os.EACCES, "") }
+        let at: u64 = 0
+        write_from(file, bytes[..overwritten], mut at)?
+    }
+    std.sys.Fs.truncate(file, size)?
+}
+
+// Positional writes on the locked descriptor. A device that takes nothing is full.
+priv fn write_from(
+    file: std.os.Fd,
+    contents: [u8],
+    mut at: u64
+) needs { std.sys.Fs } fails { std.sys.IoError } {
     while at < contents.len() {
         let written = std.sys.Fs.write_at(file, at, contents[at..])?
-        if written == 0 { fail Error { message: "failed to write whole buffer" } }
+        if written == 0 { fail std.sys.io_of(std.os.ENOSPC, "") }
         at += written
     }
-    std.sys.Fs.truncate(file, contents.len())?
 }
 
 priv fn buffer_io_error(kind: std.sys.IoKind) -> Error {

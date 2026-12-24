@@ -1,0 +1,141 @@
+// Saves that fail halfway. Rust red can cut the old file off (BUGS.md), and
+// the port has to leave it whole.
+namespace red.text.buffer
+
+priv bundle HalfwayFiles = { std.sys.SystemFs, std.os.Libc, red.system.file_io.TestFiles }
+
+/// Counts writes and truncations of the saved file from zero.
+@derive(Copy)
+priv enum Failure {
+    Never
+    Once(u64)
+    From(u64)
+    /// Writes that would make the file longer than this fail, as on a full disk.
+    Beyond(u64)
+}
+
+// Four bytes per write make many steps out of a short text.
+priv const WRITE_SIZE: u64 = 4
+priv const OLD_TEXT: str = "the old text of a file\n"
+priv const NEW_TEXTS: [str; 4] = [
+    "a longer text that needs new space on the disk\n", "short\n", "THE OLD TEXT OF A FILE\n", ""
+]
+
+priv fn allowed(failure: Failure, step: u64, end: u64) -> bool {
+    match failure {
+        .Never => true,
+        .Once(at) => step != at,
+        .From(at) => step < at,
+        .Beyond(space) => end <= space,
+    }
+}
+
+priv layer Fs.Failing(failure: Failure, steps: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let count = std.num.min(bytes.len(), WRITE_SIZE)
+        if !allowed(failure, steps.fetch_add(1, .Relaxed), at + count) { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.write_at(fd, at, bytes[..count])?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if !allowed(failure, steps.fetch_add(1, .Relaxed), 0) { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.truncate(fd, len)?
+    }
+    ..
+}
+
+priv fn save_with(
+    mut buffer: Buffer,
+    failure: Failure,
+    force: bool
+) -> Result<str, Error> needs { HalfwayFiles } {
+    provide { Fs.Failing(failure, Atomic.new(0)), std.sys.Env.Empty } { try buffer.write(.None, force) }
+}
+
+test "a save that fails once at any step leaves the old file whole" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        for text in NEW_TEXTS {
+            for force in [false, true] {
+                let step: u64 = 0
+                loop {
+                    std.sys.write_text(path, OLD_TEXT)?
+                    let buffer = named_buffer(path, OLD_TEXT)
+                    replace_all(mut buffer, text)
+                    let result = save_with(mut buffer, .Once(step), force)
+                    if result.is_ok() { break }
+                    let .Err(error) = result else { break }
+                    assert error.message == "No space left on device (os error 28)"
+                    assert std.sys.Fs.read_text(path)? == OLD_TEXT
+                    assert buffer.is_dirty()
+                    assert !buffer.has_external_file_conflict()
+
+                    // Saving again after making room needs no force.
+                    let _ = save_with(mut buffer, .Never, false)?
+                    assert std.sys.Fs.read_text(path)? == text
+                    assert !buffer.is_dirty()
+                    step += 1
+                }
+                assert step == expected_steps(text)
+                assert std.sys.Fs.read_text(path)? == text
+            }
+        }
+    }
+}
+
+priv fn expected_steps(text: str) -> u64 {
+    let shared = std.num.min(text.len(), OLD_TEXT.len())
+    let added = text.len() - shared
+    let writes = (shared + WRITE_SIZE - 1) / WRITE_SIZE + (added + WRITE_SIZE - 1) / WRITE_SIZE
+    if text.len() < OLD_TEXT.len() { writes + 1 } else { writes }
+}
+
+test "a full disk leaves the old file whole however much space is left" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        let text = NEW_TEXTS[0]
+        for space in OLD_TEXT.len()..text.len() {
+            for force in [false, true] {
+                std.sys.write_text(path, OLD_TEXT)?
+                let buffer = named_buffer(path, OLD_TEXT)
+                replace_all(mut buffer, text)
+                assert save_with(mut buffer, .Beyond(space), force).is_err()
+                assert std.sys.Fs.read_text(path)? == OLD_TEXT
+                assert buffer.is_dirty()
+            }
+        }
+    }
+}
+
+test "a save that can't be undone says that the file is damaged" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        let damaged: u64 = 0
+        for text in NEW_TEXTS {
+            let step: u64 = 0
+            loop {
+                std.sys.write_text(path, OLD_TEXT)?
+                let buffer = named_buffer(path, OLD_TEXT)
+                replace_all(mut buffer, text)
+                let .Err(error) = save_with(mut buffer, .From(step), false) else { break }
+                let disk = std.sys.Fs.read_text(path)?
+                if !error.message.contains("is damaged now") { assert disk == OLD_TEXT }
+                if disk != OLD_TEXT {
+                    assert error.message.contains("is damaged now")
+                    damaged += 1
+                }
+                assert buffer.is_dirty()
+                // The text is still there, so a later save repairs the file.
+                let _ = save_with(mut buffer, .Never, true)?
+                assert std.sys.Fs.read_text(path)? == text
+                step += 1
+            }
+        }
+        assert damaged > 0
+    }
+}
