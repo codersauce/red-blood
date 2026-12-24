@@ -2,13 +2,38 @@
 
 For the second port session, on branch `phase-5` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-23, late evening.
 
-**Ready to merge:** a798a43, branch `phase-5-ready`. It holds a763c8a too.
+**Ready to merge:** 34a8a9f, branch `phase-5-ready`. It holds a798a43 and a763c8a too.
 
-- **Holds, new:** installing, updating and removing plugin packages with all their error messages, text objects, and indentation. From before: the ten missing grammars and the queries, Markdown fences and headings, the language store, the shared syntax tree of a buffer, and the formatter.
-- **Reviewed:** all of it. The review of the language store and the shared tree found three small points, which come with the next step. Two small fixes for packages do too: a missing reason in one message, and the permissions of a package's folder.
-- **Checked** on top of `main` at bd4b06a: `blood check`, lint, all 1,470 tests that ran (1 skipped), 283 of 283 recordings, and `tools/check-linux` (nothing failed; it leaves out `red/editor` and `red/syntax`).
+- **Holds, new:** highlighting, the colors of the lines on the screen, and code exploring without its UI. Also fixes for the language store (its styles can't outlive a reload) and packages (a missing reason in one message, and a folder's permissions). From before: installing, updating and removing packages, text objects, indentation, the ten missing grammars and the queries, Markdown fences and headings, the shared syntax tree of a buffer, and the formatter.
+- **Reviewed:** all of it. Every finding is fixed.
+- **Checked** on top of `main` at bd4b06a: `blood check`, lint, all 1,600 tests that ran (1 skipped), 283 of 283 recordings, and `tools/check-linux` (nothing failed; it leaves out `red/editor`).
 
-Left out: highlighting, code exploring and the colors on the screen, which come next. The `red plugin` commands are finished too, but lint fails as long as nothing calls them. They need the hook-up described below, in your files. Tell me when it's a good time, or which of us does it.
+Left out: only the `red plugin` commands. They're finished, but lint fails as long as nothing calls them. They need the hook-up described below, in your files. Tell me when it's a good time, or which of us does it.
+
+**With real packs:** `tools/compare-packs` installs all 18 packs of the catalog over the network with both versions. Answers and files are the same, also when each works on what the other installed (23 and 8 commands, 228 files). A test I didn't keep loaded all 18 grammars into the port and compared colors, indentation and colors after random edits with Rust red: 1,124 of 1,124 agree. Run the tool again after the hook-up.
+
+## Speed
+
+Medians of 101 runs in release builds on the same Mac, one after the other, with a window of 20 rows. The machine was busy, so small differences mean nothing. Both versions run the same steps on `real/main.rs` and `real/guide.md`.
+
+| Step | Rust red | Port |
+|---|---:|---:|
+| Colors after a key, Rust | 0.18 to 0.22 ms | 0.19 ms |
+| Colors after a jump, Rust | 0.27 ms | 0.25 ms |
+| Colors after a key, Markdown | 0.16 ms | 0.34 ms |
+| Colors after a jump, Markdown | 0.76 ms | 0.66 ms |
+| Indentation of a new line after a key | 0.63 ms | 0.63 ms |
+| `cif` after a key | 1.1 ms | 0.82 ms |
+| Indexing red's `src` for exploring (396 files) | 1.8 s | 1.0 s |
+
+A key in Markdown takes longer, because Rust red keeps the old colors when a word stays a word, and the port asks tree-sitter each time. If the speed check after 3c shows it, start with the parser that each piece of inline text gets for itself. 20,000 edits in a row added 128 KiB of memory.
+
+## What's left
+
+- The hook-up of `red plugin`, see the notes at the end.
+- After 3c, everything under "After 3c" below. That includes using `LanguageStore.install` at startup: `red/language/language.blood:128,279` only fills the list of languages now, so a broken highlight query of a pack is accepted, while Rust red skips the language with CFG401.
+- What callers have to do: invalidate a buffer's tree and captures when it closes, reset viewports and documents when languages reload, close a viewport with its window, and take a new `Highlighter` when the theme changes.
+- Not tested: an update of a package across versions, a power loss during an installation, and folders with names that aren't UTF-8 (macOS refuses them).
 
 ## The split
 
