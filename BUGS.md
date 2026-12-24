@@ -212,6 +212,13 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/editor.rs` line 30634, `classify_git_status` | A file that was added to Git and then deleted from the folder counts as a conflict in the file tree. Git reports it as `AD`, which isn't one of its codes for conflicts. The port does the same. |
+| `src/editor/shell_command.rs` line 339, `cancel_child` | Suspected. Ctrl-C on `:!sleep 21 & sleep 20` leaves the program in the background running. red sends the interrupt to the whole group, but shells start such programs so that they ignore it, and red only kills the group if the shell itself doesn't end within a second. |
+| `src/editor/notifications.rs` line 939 | Suspected. `D` in `:jobs` also removes old notices, not just finished jobs, and counts them as jobs. |
+| `src/editor.rs` line 3488, `config_diagnostics_banner` | Suspected. After `:config-diagnostics`, red notes that the problems were seen but never uses that for the message about them. |
+| `src/editor/notifications.rs` line 577 | If the message history is full, the warning that red can't back up unsaved work doesn't show anywhere. The port shows it in the status line. |
+| `src/editor.rs` line 30285, `git_status_listing` | Suspected. red reads the state of the folder for its cache only after Git has ended. If a file appears in between, plugins get the list without it, for up to 250 ms. |
+| `src/editor.rs` line 16868, `complete_command_line` | Suspected. red ignores it when the command line refuses a completion. With files whose names contain a line break, pressing Tab twice after `:e a` then completes from a text that isn't there. |
 | `src/lsp/mod.rs:144,199` | Printing a request to a language server panics if its parameters are longer than 100 bytes and byte 100 is inside a character. Nothing in red prints one today. The port leaves the function out. |
 | `src/lsp/mod.rs:331` | A progress message whose parameters hold a list called `diagnostics` is taken for a diagnostics report, because red tries that form first whatever the method says. No server sends that. The port does the same. |
 | `src/copilot.rs:544` | Before Copilot has answered its first message, red keeps 32 commands and drops the rest without a word. Pressing sign-in or sign-out that often in a few seconds is unlikely. Not tested. |
