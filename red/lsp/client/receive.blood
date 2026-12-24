@@ -13,10 +13,33 @@ priv fn recv_response<C>(
     now: u64,
     mut turn: Turn
 ) needs { ServerPrograms } fails { LspError } {
-    if turn.remaining > 0 && client.launch.is_some() {
-        start_queued(mut client)?
+    if turn.remaining == 0 {
+        turn.again = true
+        return
     }
-    fail todo.port<LspError>("src/lsp/client.rs:1170 recv_response")
+    if client.state is .Closed { return }
+    if client.launch.is_none() && client.monitor.is_none() && !(client.state is .Failed(_)) {
+        fail .NotInitialized
+    }
+    if client.state is .Failed(_) {
+        drain_failure(mut client, mut requests, mut turn)
+        return
+    }
+    if client.launch.is_some() {
+        charge(mut turn)
+        start_queued(mut client) catch {
+            error => report_failure(mut client, mut requests, move error, false)
+        }
+        return
+    }
+    if client.state is .Closing(_) {
+        poll_shutdown(mut client, mut requests, now, mut turn)
+        return
+    }
+    let step = try poll_active(mut client, mut requests, documents, now, mut turn)
+    if step is .Err(error) {
+        report_failure(mut client, mut requests, move error, false)
+    }
 }
 
 priv fn client_event<C>(
@@ -26,7 +49,20 @@ priv fn client_event<C>(
     move event: ProgramEvent,
     now: u64
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1170 recv_response")
+    match move event {
+        .Message(decoded) => {
+            if inbound_message(move decoded)? is .Some(message) {
+                receive_message(mut client, mut requests, documents, move message, now)?
+            }
+        },
+        .Other(other) => {
+            let line = monitor_event(mut client, move other)
+            if poll_process_failure(mut client) is .Some(error) { fail move error }
+            if line is .Some(text) {
+                deliver(mut requests, client.source, .ServerStderr(move text))
+            }
+        },
+    }
 }
 
 /// Report requests that took too long. Without an answer to initialize, the whole server has failed.
@@ -36,7 +72,25 @@ priv fn expire_requests<C>(
     now: u64,
     mut turn: Turn
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1199 recv_response")
+    if client.timeout.take() is .Some((id, elapsed)) {
+        charge(mut turn)
+        complete_request(mut requests, client.source, id, .Timeout, .Some(.RequestTimeout(elapsed)))
+        return
+    }
+    if client.expired.is_empty() && client.next_timeout is .Some(time) && time <= now {
+        collect_deadlines(mut client, requests, now)
+    }
+    if client.expired.is_empty() { return }
+
+    let assert .Ok(id) = try client.expired.pop()
+    charge(mut turn)
+    let .Some(entry) = requests.table.get_view(id) else { return }
+    if entry.server != client.source { return }
+    let elapsed = if entry.origin.request is .Some(request) { now.saturating_sub(request.timestamp) }
+        else { 0 }
+    if entry.purpose is .Initialize { fail .RequestTimeout(elapsed) }
+    // The timer and its local outcome each use one credit.
+    client.timeout = .Some((id, elapsed))
 }
 
 /// Server request IDs must never consume a client reservation.
@@ -47,22 +101,72 @@ priv fn receive_message<C>(
     move message: InboundMessage,
     now: u64
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1245 recv_response")
+    match move message {
+        .Message(answer) => {
+            let id = answer.id
+            if !dispatched(requests, client.source, id) {
+                // Unknown and late replies retain their wire ID, with no request owner.
+                deliver(mut requests, client.source, .Message(move answer))
+                return
+            }
+            if client.state is .Initializing(expected) && expected == id {
+                initialized(mut client, answer.result) catch {
+                    error => {
+                        report_failure(mut client, mut requests, move error, true)
+                        return
+                    }
+                }
+            }
+            complete_request(mut requests, client.source, id, .Answer(move answer.result), .None)
+        },
+        .Error(error) => receive_error(mut client, mut requests, documents, move error, now),
+        .ServerRequest(request) => {
+            if !handle_server_request(mut client, documents, request, now)? {
+                let request = move request
+                request.source = .Some(client.source.clone())
+                deliver(mut requests, client.source, .ServerRequest(move request))
+            }
+        },
+        .ProcessingError(error) => report_failure(mut client, mut requests, move error, false),
+        other => deliver(mut requests, client.source, move other),
+    }
 }
 
 /// Keep capabilities as JSON. Queue initialized ahead of deferred messages.
 priv fn initialized(mut client: RealLspClient, result: std.json.Value) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1254 recv_response")
+    let capabilities = server_capabilities(result)?
+    if capabilities.get_view("textDocumentSync") is .Some(sync) {
+        if !valid_sync(sync) {
+            fail .ProtocolError("invalid initialize response: data did not match any variant of untagged enum TextDocumentSyncCapability")
+        }
+    }
+    client.server_capabilities = .Some(capabilities.to_owned())
+    let notification = Notification { method: "initialized", params: std.json.object().finish() }
+    send_notification(mut client, move notification, true)?
+    client.state = .Ready
 }
 
 /// Preserve order across turns. New non-forced traffic joins the tail until drained.
 priv fn drain_initialization<C>(
     mut client: RealLspClient,
     mut requests: Requests<C>,
-    now: u64,
+    _now: u64,
     mut turn: Turn
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1294 recv_response")
+    if !queue_empty(client.outgoing) || queue_empty(client.pending) { return }
+    charge(mut turn)
+    let (message, bytes) = pop_message(mut client.pending)
+    let message: QueuedMessage = match move message {
+        .Wire(.Notification(notification)) if notification.method == "textDocument/didSave" => {
+            let notification = move notification
+            if !prepare_did_save(mut notification.params, settings_value(client.server_capabilities)) { return }
+            .Wire(.Notification(move notification))
+        },
+        .Request(id) if unsent_request(requests, client.source, id).is_none() => return,
+        other => move other,
+    }
+    // An empty ready queue can always accommodate one previously admitted message.
+    if !admit_message(mut client.outgoing, move message, bytes) { fail queue_overflow() }
 }
 
 /// Acknowledge progress and refresh. Forward applyEdit and reject unknown methods with -32601.
@@ -72,14 +176,39 @@ priv fn handle_server_request(
     request: ServerRequest,
     now: u64
 ) -> bool fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1353 recv_response")
+    let outcome: Result<std.json.Value, std.json.Value> = match request.method {
+        "workspace/applyEdit" => return false,
+        "window/workDoneProgress/create" => .Ok(.Null),
+        "workspace/diagnostic/refresh" => {
+            schedule_workspace_diagnostics(mut client, documents, now)
+            .Ok(.Null)
+        },
+        "workspace/configuration" =>
+            .Ok(workspace_configuration(settings_value(client.config.settings), request.params)),
+        _ => {
+            let error = std.json.object()
+            error.push("code", std.json.Value.from_i64(-32601))
+            error.push("message", .Str("unsupported LSP request: ${request.method}"))
+            .Err(error.finish())
+        },
+    }
+    let response = ServerResponse { id: request.id.clone(), outcome: move outcome }
+    queue_wire(mut client, .Response(move response), true)?
+    true
 }
 
 priv fn workspace_configuration(
     settings: Option<view std.json.Value>,
     params: std.json.Value
 ) -> std.json.Value {
-    todo.port("src/lsp/client.rs:1378 recv_response")
+    let values = std.buf.new<std.json.Value>()
+    if params.get_view("items") is .Some(.List(items)) {
+        for item in items.view_of() {
+            let value: std.json.Value = if settings is .Some(root) { configuration_item(root, item) } else { .Null }
+            values.push(move value)
+        }
+    }
+    .List(move values)
 }
 
 priv fn respond_workspace_edit(
@@ -88,5 +217,220 @@ priv fn respond_workspace_edit(
     applied: bool,
     reason: Option<str>
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1755 respond_workspace_edit")
+    if client.state is .Failed(_) { return }
+    let result = std.json.object()
+    result.push("applied", .Bool(applied))
+    result.push("failureReason", if reason is .Some(text) { .Str(text.clone()) } else { .Null })
+    let response = ServerResponse { id: request.id.clone(), outcome: .Ok(result.finish()) }
+    queue_wire(mut client, .Response(move response), true)?
+}
+
+priv fn poll_active<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    documents: Documents,
+    now: u64,
+    mut turn: Turn
+) needs { ServerPrograms } fails { LspError } {
+    if client.incoming.is_some() {
+        // The event was charged last turn. Only its outcome can use a second credit.
+        // A handled server request may instead have queued a reply to write.
+        turn.again = true
+        return process_event(mut client, mut requests, documents, now, mut turn)?
+    }
+    let remaining = turn.remaining
+    // Retire elapsed pulls first so all due documents can be sent in URI order.
+    expire_requests(mut client, mut requests, now, mut turn) catch {
+        error => report_failure(mut client, mut requests, move error, true)
+    }
+    if turn.remaining != remaining { return }
+    let diagnostic_timer = poll_diagnostics(mut client, mut requests, now, mut turn)?
+    if turn.remaining != remaining { return }
+
+    if client.state is .Ready && !queue_empty(client.pending) && queue_empty(client.outgoing) {
+        drain_initialization(mut client, mut requests, now, mut turn)?
+        return
+    }
+    let exited = client.monitor is .Some(process) && process.leader.is_some()
+    let writable = !exited && !client.blocked && !queue_empty(client.outgoing)
+    if writable && !client.read_next {
+        client.read_next = true
+        charge(mut turn)
+        flush_request(mut client, mut requests, now)?
+        return
+    }
+    let event = read_server(mut client, mut turn)?
+    if event.is_none() {
+        if writable {
+            turn.again = true
+            return
+        }
+        // Only publish timers at idle. An event can cancel either timer.
+        if diagnostic_timer is .Some(time) { earlier(mut turn.deadline, time) }
+        idle_requests(mut client, requests, now, mut turn)
+        return
+    }
+
+    // Consume control events immediately, even if shutdown starts before the next turn.
+    // Only messages and stderr can also produce an editor outcome.
+    let may_deliver = event is .Some(.Message(_) | .Other(.Output { .. }))
+    client.incoming = move event
+    if turn.remaining > 0 || !may_deliver {
+        process_event(mut client, mut requests, documents, now, mut turn)?
+    }
+}
+
+priv fn read_server(
+    mut client: RealLspClient,
+    mut turn: Turn
+) -> Option<ProgramEvent> needs { ServerPrograms } fails { LspError } {
+    let .Some(monitor) = client.monitor else { return .None }
+    client.read_next = false
+    let event = ServerPrograms.next(monitor.program) catch {
+        error => {
+            charge(mut turn)
+            client.finished = true
+            fail program_error(error)
+        }
+    }
+    if event.is_some() { charge(mut turn) }
+    move event
+}
+
+priv fn idle_requests<C>(
+    mut client: RealLspClient,
+    requests: Requests<C>,
+    now: u64,
+    mut turn: Turn
+) {
+    // A cancellation and a new local push wait can leave the same table length.
+    // Look again before sleeping, never between consecutive writes.
+    if client.state is .Ready || client.observed_requests != requests.table.len() {
+        collect_deadlines(mut client, requests, now)
+    }
+    if !client.expired.is_empty() { turn.again = true }
+    if client.next_timeout is .Some(time) { earlier(mut turn.deadline, time) }
+}
+
+priv fn process_event<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    documents: Documents,
+    now: u64,
+    mut turn: Turn
+) fails { LspError } {
+    let assert .Some(event) = client.incoming.take()
+    let before = requests.outcomes.len()
+    client_event(mut client, mut requests, documents, move event, now)?
+    if requests.outcomes.len() != before { charge(mut turn) }
+}
+
+priv fn collect_deadlines<C>(mut client: RealLspClient, requests: Requests<C>, now: u64) {
+    let next: Option<u64> = .None
+    let expired = requests.table.matching { _, entry =>
+        if entry.server != client.source { return false }
+        let .Some(time) = deadline_time(entry.deadline) else { return false }
+        if time <= now { return true }
+        earlier(mut next, time)
+        false
+    }
+    // Oldest first, so a timed-out initialize settles the entire deferred queue.
+    expired.reverse()
+    client.expired = move expired
+    client.next_timeout = next
+    client.observed_requests = requests.table.len()
+}
+
+priv fn poll_diagnostics<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    now: u64,
+    mut turn: Turn
+) -> Option<u64> fails { LspError } {
+    if client.saved.pop_first() is .Some((uri, _)) {
+        schedule_diagnostics(mut client, uri, now)
+        charge(mut turn)
+        return .None
+    }
+    let next: Option<u64> = .None
+    let due: Option<str> = .None
+    client.pending_diagnostics.for_each { uri, time =>
+        if time > now {
+            earlier(mut next, time)
+        } else if due.is_none() && !has_pending_diagnostics(client, requests, uri) {
+            due = .Some(uri.clone())
+        }
+    }
+    let .Some(uri) = move due else { return next }
+    charge(mut turn)
+    let _ = client.pending_diagnostics.remove(uri)
+    if !can_request_diagnostics(client) { return .None }
+    let owner = Owner<C> { context: .None, purpose: .Diagnostics }
+    let _ = send_diagnostic_pull(mut client, mut requests, uri, owner, now)?
+    .None
+}
+
+priv fn dispatched<C>(requests: Requests<C>, source: LspRequestSource, id: i64) -> bool {
+    id > 0 && requests.table.get_view(id) is .Some(entry)
+        && entry.server == source && entry.origin.context.dispatched
+}
+
+priv fn deliver<C>(mut requests: Requests<C>, source: LspRequestSource, move message: InboundMessage) {
+    requests.outcomes.push(.Message { source: .Some(source.clone()), method: .None, message: move message })
+}
+
+priv fn receive_error<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    documents: Documents,
+    move error: ResponseError,
+    now: u64
+) {
+    let id = error.id ?? 0
+    if !dispatched(requests, client.source, id) {
+        deliver(mut requests, client.source, .Error(move error))
+        return
+    }
+    let assert .Some(entry) = requests.table.get_view(id)
+    if entry.purpose is .Initialize {
+        let rejected = LspError.ServerError("language server rejected initialization: ${error.message}")
+        report_failure(mut client, mut requests, move rejected, true)
+        return
+    }
+    if entry.purpose is .Diagnostics && entry.origin.context.context.is_none()
+        && entry.origin.request is .Some(request)
+        && handle_diagnostic_cancellation(mut client, documents, request, error, now) {
+        let _ = requests.table.finish(id, client.source, .Error(RequestFailure.Remote(move error)))
+        return
+    }
+    complete_request(mut requests, client.source, id, .Error(.Remote(move error)), .None)
+}
+
+// Unlike feature flags, the synchronization mode determines which document
+// representation is safe to send. Reject malformed modes during negotiation.
+priv fn valid_sync(sync: std.json.Value) -> bool {
+    if sync.is_null() || sync_kind(sync).is_some() { return true }
+    if !sync.is_object() { return false }
+    if sync.get_view("change") is .Some(kind) && !kind.is_null() && sync_kind(kind).is_none() {
+        return false
+    }
+    for key in ["openClose", "willSave", "willSaveWaitUntil"] {
+        if sync.get_view(key) is .Some(value) && !(value is .Null | .Bool(_)) { return false }
+    }
+    let .Some(save) = sync.get_view("save") else { return true }
+    if save is .Null | .Bool(_) { return true }
+    if !save.is_object() { return false }
+    !(save.get_view("includeText") is .Some(value) && !(value is .Null | .Bool(_)))
+}
+
+priv fn configuration_item(root: std.json.Value, item: std.json.Value) -> std.json.Value {
+    let .Some(.Str(section)) = item.get_view("section") else { return root.clone() }
+    let value: view std.json.Value = root
+    let section = section.clone()
+    let parts = section.split(".")
+    for part in parts {
+        let .Some(next) = value.get_view(part) else { return root.get(section) ?? .Null }
+        value = next
+    }
+    value.to_owned()
 }

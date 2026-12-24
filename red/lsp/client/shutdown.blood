@@ -19,7 +19,21 @@ priv fn begin_shutdown<C>(
     mut requests: Requests<C>,
     now: u64
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1774 shutdown")
+    if client.state is .Failed(_) | .Closed | .Closing(_) { return }
+    if client.monitor is .Some(monitor) && monitor.leader.is_some() {
+        client.state = .Closing(.Stopping)
+        return
+    }
+    let deadline = now.saturating_add(SHUTDOWN_RESPONSE_NS)
+    let owner = Owner<C> { purpose: .Shutdown, context: .None, deadline: .At(deadline) }
+    let call = Call { method: "shutdown", params: .Null, force: true }
+    let id = send_request(mut client, mut requests, move call, move owner, now)?
+    // Check for a program that has already ended before attempting shutdown.
+    client.read_next = true
+    client.incoming = .None
+    client.state = .Closing(.Response { id, deadline })
+    client.pending_diagnostics.clear()
+    client.saved.clear()
 }
 
 /// Failed or stalled exit uses Kill. Normal exit uses Finish with platform grace.
@@ -28,12 +42,144 @@ priv fn advance_shutdown(
     reply: Option<i64>,
     now: u64
 ) -> Option<red.system.children.Stop> {
-    todo.port("src/lsp/client.rs:1810 shutdown")
+    let .Closing(stage) = client.state else { return .None }
+    let grace = if std.os.windows() { WINDOWS_EXIT_GRACE_NS } else { PROCESS_EXIT_GRACE_NS }
+    match stage {
+        .Stopping => return .None,
+        .Response { id, deadline } => {
+            if reply != .Some(id) && now < deadline { return .None }
+            let exit = OutboundMessage.Notification(Notification { method: "exit", params: .Null })
+            let bytes = outbound_message_size(exit)
+            if admit_message(mut client.outgoing, .Wire(move exit), bytes) {
+                client.state = .Closing(.Exit(now.saturating_add(grace)))
+                return .None
+            }
+        },
+        .Exit(deadline) => {
+            if queue_empty(client.outgoing) {
+                client.state = .Closing(.Stopping)
+                return .Some(.Finish(grace))
+            }
+            if now < deadline { return .None }
+        },
+    }
+    client.state = .Closing(.Stopping)
+    .Some(.Kill)
 }
 
 /// Release exactly once after Finished or abandonment, including during launch.
 priv fn release_client(mut client: RealLspClient) needs { ServerPrograms } {
     if client.monitor.take() is .Some(monitor) { ServerPrograms.release(monitor.program) }
     client.launch = .None
-    client.state = .Closed
+    if !(client.state is .Failed(_)) { client.state = .Closed }
+}
+
+// A stopped program can still have output ahead of Finished. Discard it
+// without decoding or delivering it, and release in a separate mailbox step.
+priv fn reap_client(mut client: RealLspClient, mut turn: Turn) needs { ServerPrograms } {
+    let .Some(monitor) = client.monitor else { return }
+    if client.finished {
+        release_client(mut client)
+        charge(mut turn)
+        return
+    }
+    match (try ServerPrograms.next(monitor.program)) {
+        .Ok(.None) => return,
+        .Ok(.Some(.Other(.Finished(_)))) | .Err(_) => client.finished = true,
+        .Ok(.Some(_)) => (),
+    }
+    charge(mut turn)
+}
+
+priv fn poll_shutdown<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    now: u64,
+    mut turn: Turn
+) needs { ServerPrograms } {
+    let .Closing(stage) = client.state else { return }
+    if stage is .Stopping {
+        if !client.retiring { retire_client(mut client, requests) }
+        drain_retired(mut client, mut requests, mut turn)
+        return
+    }
+    if stage is .Response { id, deadline } && now >= deadline {
+        complete_request(mut requests, client.source, id, .Timeout, .None)
+        charge(mut turn)
+        let _ = advance_shutdown(mut client, .None, now)
+        return
+    }
+    if advance_shutdown(mut client, .None, now) is .Some(how) {
+        stop_client(mut client, how)
+        charge(mut turn)
+        return
+    }
+    if stage is .Response { .. } && queue_empty(client.outgoing)
+        && !queue_empty(client.pending) && client.server_capabilities.is_some() {
+        drain_initialization(mut client, mut requests, now, mut turn) catch {
+            error => report_failure(mut client, mut requests, move error, false)
+        }
+        return
+    }
+    if !client.blocked && !queue_empty(client.outgoing) && !client.read_next {
+        charge(mut turn)
+        client.read_next = true
+        flush_request(mut client, mut requests, now) catch {
+            error => report_failure(mut client, mut requests, move error, false)
+        }
+        return
+    }
+    shutdown_event(mut client, mut requests, now, mut turn)
+}
+
+priv fn shutdown_event<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    now: u64,
+    mut turn: Turn
+) needs { ServerPrograms } {
+    let event = read_server(mut client, mut turn) catch {
+        error => {
+            report_failure(mut client, mut requests, move error, false)
+            return
+        }
+    }
+    let .Some(event) = move event else {
+        if !client.blocked && !queue_empty(client.outgoing) { turn.again = true }
+        if client.state is .Closing(.Response { deadline, .. } | .Exit(deadline)) {
+            earlier(mut turn.deadline, deadline)
+        }
+        return
+    }
+    match move event {
+        .Other(other) => {
+            if other is .Finished(_) | .Closed { leader: .Some(_), .. } | .InputFailed(_) {
+                client.finished = other is .Finished(_)
+                client.state = .Closing(.Stopping)
+                return
+            }
+            if other is .Written(_) { client.blocked = false }
+        },
+        .Message(decoded) => {
+            let .Closing(.Response { id, .. }) = client.state else { return }
+            if !dispatched(requests, client.source, id) { return }
+            // Rust ends the wait on either a matching response or a processing error.
+            let message = try inbound_message(move decoded)
+            let outcome: red.system.json_rpc.Outcome<RequestFailure> = match move message {
+                .Ok(.Some(.Message(answer))) if answer.id == id => .Answer(move answer.result),
+                .Ok(.Some(.Error(error))) if error.id == .Some(id) => .Error(.Remote(move error)),
+                .Err(error) => .Error(.Local(move error)),
+                _ => return,
+            }
+            complete_request(mut requests, client.source, id, move outcome, .None)
+            let _ = advance_shutdown(mut client, .Some(id), now)
+        },
+    }
+}
+
+priv fn stop_client(mut client: RealLspClient, how: red.system.children.Stop) needs { ServerPrograms } {
+    if !client.stopped && !client.finished && client.monitor is .Some(monitor) {
+        ServerPrograms.stop(monitor.program, how)
+        client.stopped = true
+    }
 }

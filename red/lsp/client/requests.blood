@@ -10,7 +10,18 @@ priv fn initialize<C>(
     setup: Initialization,
     now: u64
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1454 initialize")
+    let name = if client.config.workspace_name is .Some(name) { name.clone() }
+        else if client.workspace_root.file_name() is .Some(bytes) { std.text.from_utf8_lossy(bytes) }
+        else { "workspace" }
+    let options = client.config.initialization_options.clone() ?? .Null
+    let params = get_client_capabilities_with_options(
+        setup.template, setup.process_id, client.workspace_uri, name, move options,
+        is_rust_analyzer(client.config) || is_rust_glancer(client.config)
+    )?
+    let call = Call { method: "initialize", params: move params, force: true }
+    let owner = Owner<C> { context: .None, purpose: .Initialize }
+    let id = send_request(mut client, mut requests, move call, move owner, now)?
+    client.state = .Initializing(id)
 }
 
 priv fn send_request<C>(
@@ -20,7 +31,24 @@ priv fn send_request<C>(
     move owner: Owner<C>,
     now: u64
 ) -> i64 fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1069 send_request")
+    if client.state is .Failed(reason) { fail .ProtocolError("language server unavailable: $reason") }
+    if client.state is .Closing(_) | .Closed { fail .NotInitialized }
+    let origin = Origin { context: move owner.context, deadline: owner.deadline, dispatched: false }
+    let assert .Some(id) = start_request(
+        mut requests.table, requests.sequence, .Some(client.source.clone()), call.method,
+        move call.params, now, owner.deadline, move origin, owner.purpose
+    )?
+    send_prepared_request(mut client, mut requests, id, call.force, now) catch {
+        error => {
+            // Admission failed synchronously. The caller never received this ID.
+            let _ = requests.table.finish(id, client.source, .Error(RequestFailure.Local(error.clone())))
+            fail move error
+        }
+    }
+    // This addition is already reflected in next_timeout. Any other change
+    // to the table still requires a scan before the next idle wait.
+    if client.observed_requests + 1 == requests.table.len() { client.observed_requests += 1 }
+    id
 }
 
 priv fn send_prepared_request<C>(
@@ -28,9 +56,14 @@ priv fn send_prepared_request<C>(
     mut requests: Requests<C>,
     id: i64,
     force: bool,
-    now: u64
+    _now: u64
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1034 send_prepared_request")
+    let .Some(entry) = requests.table.get_view(id) else { fail .NotInitialized }
+    if entry.server != client.source || entry.origin.context.dispatched { fail .NotInitialized }
+    let .Some(request) = entry.origin.request else { fail .NotInitialized }
+    let bytes = request.method.len().saturating_add(json_value_size(request.params)).saturating_add(64)
+    queue_pending(mut client, .Request(id), bytes, force)?
+    if deadline_time(entry.deadline) is .Some(time) { earlier(mut client.next_timeout, time) }
 }
 
 priv fn send_notification(
@@ -38,11 +71,15 @@ priv fn send_notification(
     move notification: Notification,
     force: bool
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1080 send_notification")
+    if client.state is .Failed(_) { return }
+    queue_wire(mut client, .Notification(move notification), force)?
 }
 
 priv fn cancel_request(mut client: RealLspClient, id: i64) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1707 cancel_request_for_file")
+    let params = std.json.object()
+    params.push("id", std.json.Value.from_i64(id))
+    let notification = Notification { method: "$$/cancelRequest", params: params.finish() }
+    send_notification(mut client, move notification, false)?
 }
 
 priv fn request_diagnostics<C>(
@@ -52,23 +89,50 @@ priv fn request_diagnostics<C>(
     move owner: Owner<C>,
     now: u64
 ) -> Option<i64> fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:1147 request_diagnostics")
+    if !can_request_diagnostics(client) { return .None }
+    if has_pending_diagnostics(client, requests, uri) {
+        schedule_diagnostics(mut client, uri, now)
+        return .None
+    }
+    let _ = client.pending_diagnostics.remove(uri)
+    let _ = client.saved.remove(uri)
+    .Some(send_diagnostic_pull(mut client, mut requests, uri, move owner, now)?)
+}
+
+priv fn send_diagnostic_pull<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    uri: str,
+    move owner: Owner<C>,
+    now: u64
+) -> i64 fails { LspError } {
+    let call = Call { method: "textDocument/diagnostic", params: document_params(uri, .None) }
+    send_request(mut client, mut requests, move call, move owner, now)?
 }
 
 priv fn can_request_diagnostics(client: RealLspClient) -> bool {
-    todo.port("src/lsp/client.rs:807 can_request_diagnostics")
+    client.state is .Ready && client.server_capabilities is .Some(server)
+        && supports_method(server, "textDocument/diagnostic")
 }
 
 priv fn has_pending_diagnostics<C>(client: RealLspClient, requests: Requests<C>, uri: str) -> bool {
-    todo.port("src/lsp/client.rs:814 has_pending_diagnostics")
+    let ids = requests.table.matching { _, entry =>
+        entry.server == client.source && entry.origin.request is .Some(request)
+            && diagnostic_request_uri(request) is .Some(target) && target == uri
+    }
+    !ids.is_empty()
 }
 
 priv fn schedule_diagnostics(mut client: RealLspClient, uri: str, now: u64) {
-    todo.port<()>("src/lsp/client.rs:820 schedule_diagnostics")
+    let next = now.saturating_add(DIAGNOSTICS_DEBOUNCE_NS)
+    let due = std.num.max(client.pending_diagnostics.get_cloned(uri) ?? 0, next)
+    client.pending_diagnostics.insert(uri.clone(), due)
 }
 
 priv fn schedule_workspace_diagnostics(mut client: RealLspClient, documents: Documents, now: u64) {
-    todo.port<()>("src/lsp/client.rs:828 schedule_workspace_diagnostics")
+    documents.open.for_each { uri, document =>
+        if document.servers.contains(client.source) { schedule_diagnostics(mut client, uri, now) }
+    }
 }
 
 priv fn publish_workspace_file_changes(
@@ -77,7 +141,22 @@ priv fn publish_workspace_file_changes(
     changes: [WorkspaceFileChange],
     now: u64
 ) fails { LspError } {
-    fail todo.port<LspError>("src/lsp/client.rs:835 publish_workspace_file_changes")
+    if client.state is .Failed(_) { return }
+    let watched = std.buf.new<std.json.Value>()
+    for change in changes {
+        // An open document's own change and save notifications are authoritative.
+        if is_client_document(documents, client.source, change.uri) { continue }
+        let value = std.json.object()
+        value.push("uri", .Str(change.uri.clone()))
+        value.push("type", std.json.Value.from_u64(change.kind.to_u64()))
+        watched.push(value.finish())
+    }
+    if watched.len() == 0 { return }
+    let params = std.json.object()
+    push_param(mut params, "changes", .List(move watched))
+    let notification = Notification { method: "workspace/didChangeWatchedFiles", params: params.finish() }
+    send_notification(mut client, move notification, false)?
+    schedule_workspace_diagnostics(mut client, documents, now)
 }
 
 /// Consume expected background cancellations without hiding user command failures.
@@ -88,7 +167,17 @@ priv fn handle_diagnostic_cancellation(
     error: ResponseError,
     now: u64
 ) -> bool {
-    todo.port("src/lsp/client.rs:866 handle_diagnostic_cancellation")
+    let .Some(uri) = diagnostic_request_uri(request) else { return false }
+    let retry = match error.code {
+        -32800 => false,
+        -32801 => true,
+        -32802 => !(error.data is .Some(data) && data.get_view("retriggerRequest") is .Some(.Bool(false))),
+        _ => return false,
+    }
+    if retry && is_client_document(documents, client.source, uri) {
+        schedule_diagnostics(mut client, uri.to_owned(), now)
+    }
+    true
 }
 
 /// Try one write. Keep the head on Full, remove it only on acceptance.
@@ -98,9 +187,108 @@ priv fn flush_request<C>(
     mut requests: Requests<C>,
     now: u64
 ) needs { ServerPrograms } fails { LspError } {
-    let frame: Vec<u8> = todo.port("src/lsp/client.rs:1034 send_prepared_request")
-    if client.monitor is .Some(monitor) {
-        let _ticket = try ServerPrograms.write(monitor.program, frame)
+    if client.blocked || client.finished || client.state is .Failed(_) | .Closed { return }
+    let .Some(monitor) = client.monitor else { fail .NotInitialized }
+    let head = client.outgoing.head
+    let assert .Some((message, _)) = client.outgoing.messages[head]
+    let id: Option<i64> = .None
+    let frame = match message {
+        .Wire(outbound) => encode_outbound(outbound)?,
+        .Request(number) => {
+            let .Some(request) = unsent_request(requests, client.source, number) else {
+                let _ = pop_message(mut client.outgoing)
+                return
+            }
+            id = .Some(number)
+            encode_request(request)?
+        },
     }
-    fail todo.port<LspError>("src/lsp/client.rs:1034 send_prepared_request")
+    let _ = ServerPrograms.write(monitor.program, frame) catch {
+        red.system.children.Error.Full => {
+            client.blocked = true
+            return
+        },
+        error => fail program_error(error),
+    }
+    let _ = pop_message(mut client.outgoing)
+    if id is .Some(number) {
+        let transport = now.saturating_add(REQUEST_TIMEOUT_NS)
+        mark_dispatched(mut requests, client.source, number, now, transport)
+        earlier(mut client.next_timeout, transport.saturating_add(1))
+    }
+}
+
+priv fn queue_wire(
+    mut client: RealLspClient,
+    move outbound: OutboundMessage,
+    force: bool
+) fails { LspError } {
+    let bytes = outbound_message_size(outbound)
+    queue_pending(mut client, .Wire(move outbound), bytes, force)?
+}
+
+priv fn is_client_document(documents: Documents, source: LspRequestSource, uri: str) -> bool {
+    documents.open.get_view(uri) is .Some(document) && document.servers.contains(source)
+}
+
+priv fn unsent_request<C>(
+    requests: Requests<C>,
+    source: LspRequestSource,
+    id: i64
+) -> Option<view Request> from { requests } {
+    let .Some(entry) = requests.table.get_view(id) else { return .None }
+    if entry.server != source || entry.origin.context.dispatched { return .None }
+    request_view(entry.origin.request)
+}
+
+priv fn request_view(request: Option<Request>) -> Option<view Request> from { request } {
+    match request { .Some(value) => .Some(value), .None => .None }
+}
+
+// Borrow the reservation directly. Wrapping it in OutboundMessage would copy the parameters twice.
+priv fn encode_request(request: Request) -> Vec<u8> fails { LspError } {
+    let envelope = std.json.object()
+    envelope.push("jsonrpc", .Str("2.0"))
+    envelope.push("id", std.json.Value.from_i64(request.id))
+    envelope.push("method", .Str(request.method.clone()))
+    envelope.push("params", request.params)
+    red.system.json_rpc.encode_frame(red.system.json_rpc.LSP, envelope.finish()) catch {
+        error => fail outbound_error(move error)
+    }
+}
+
+priv fn deadline_time(deadline: red.system.json_rpc.Deadline) -> Option<u64> {
+    match deadline {
+        .After(time) if time < std.u64.MAX => .Some(time + 1),
+        .After(_) => .None,
+        .At(time) => .Some(time),
+        .Never => .None,
+    }
+}
+
+priv fn mark_dispatched<C>(
+    mut requests: Requests<C>,
+    source: LspRequestSource,
+    number: i64,
+    now: u64,
+    transport: u64
+) {
+    // Blood 0.0.20 treats a clock captured by Waiting.update as a view stored in C.
+    // Move the entry out and back under its original ID, as in retarget_request.
+    let table = move requests.table
+    let assert .Some(done) = table.finish<i64, LspRequestSource, RequestOrigin<Origin<C>>, Purpose, RequestFailure>(
+        number, source, .Cancelled
+    )
+    let entry = move done.entry
+    entry.origin.context.dispatched = true
+    let assert .Some(request) = entry.origin.request.take()
+    let request = move request
+    request.timestamp = now
+    entry.origin.request = .Some(move request)
+    // An earlier caller deadline survives a long wait in the initialization queue.
+    if transport < (deadline_time(entry.origin.context.deadline) ?? std.u64.MAX) {
+        entry.deadline = .After(transport)
+    }
+    let assert .Ok(_) = try table.insert(number, move entry)
+    requests.table = move table
 }
