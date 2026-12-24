@@ -628,7 +628,7 @@ Highlighting, text objects, indentation, code exploring, and `red plugin install
 The client, completion, snippets, diagnostics, hover, signature help, rename, code actions, workspace edits, format on save, language tools and Copilot.
 
 - **Done when** a scripted server gets the same messages from both versions, a failed workspace edit leaves every file as it was, and rust-analyzer and a TypeScript server work in a real project.
-- **Don't forget:** Saving also removes spaces at the ends of lines without any language server, and that's on by default. Escape with open suggestions has to go through the Vim engine, or a count such as `3i` gets lost, as in Rust red (`BUGS.md`). Then `tools/compare-sessions` can leave both switched on.
+- **Don't forget:** Saving also removes spaces at the ends of lines without any language server, and that's on by default.
 - **Speed:** `interaction_bench.py signature`, which types while a stand-in server answers, and `edit_replay_bench.py --lsp incremental`.
 - **If we stop here,** you can write code in it every day, without plugins.
 
@@ -781,7 +781,6 @@ From steps 3c and 3d:
 - After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
 - A settings folder that is a link to a name that isn't UTF-8 (only possible on Linux) can't hold sessions, because Blood's `Fs` can't resolve such a link. Rust red can.
 - A few view and cursor differences after random editing keys are listed in `STATUS.md`. They get fixed at the start of phase 4.
-- Completion needs `pkg/skim` to ignore case even if the query has capitals. `pkg/skim` can't do that yet, so phase 6 adds it.
 
 From phase 5:
 
@@ -797,6 +796,9 @@ From phase 6:
 
 - Formatters outside of red, such as Prettier, don't run yet. Red finds the program and then says that they aren't ported. This comes with the language tools in this phase.
 - A server's edit that brings a command with it gets applied, but its command doesn't run. That comes with code actions.
+- Arrow keys and Delete keep working in Insert mode after a list was open, such as suggestions or the palette, and so does a count after suggestions. In Rust red, the keys do nothing until you leave Insert, and `2ob` adds only one line (`BUGS.md`). The recorder patches Rust red for that (`red-suggestions.patch`).
+- Accepting a word that's already complete doesn't tell the server about a change, because nothing changed.
+- A server that broke is gone. Rust red may report a second error of the same server.
 
 ## Which Blood files each big Rust file becomes
 

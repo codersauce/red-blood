@@ -116,14 +116,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
-### red 0.17.0: with suggestions open, a count before typed text gets lost
+### red 0.17.0: after a list was open, arrow keys and Delete do nothing until you leave Insert
 
-- **Where:** `src/ui/completion.rs:844`. While suggestions are open, Escape closes them and switches to Normal mode directly. The Vim engine, which would repeat the text, never sees the key, and `cancel_pending` throws the count away (`src/editor.rs:18331`).
-- **What happens:** `2o`, `b`, Escape should add two lines with `b`. If the file has a word that starts with `b`, suggestions open, and only one line appears. `3i`, `3a`, `3A` and `3O` behave the same. Without suggestions the count works, so it looks random.
-- **Shortest test:** a file with the line `alpha beta` and the keys `2ob`, Escape.
-- **Status:** confirmed with the release build. Neovim adds two lines, and so do red's own replayed keys, which have no suggestions.
-- **Fix:** close the suggestions, then hand Escape to the Vim engine like any other key.
-- **The port** has no suggestions before phase 6, which should do it that way. Found by `tools/compare-sessions`.
+- **Where:** `continue_file_vim` in `src/editor/file_vim.rs:171`. The Vim engine types the text in Insert mode. Opening or closing a list, such as suggestions, the file picker or the command palette, is an action that it doesn't know. So red ends the engine's Insert, although the editor stays in Insert mode.
+- **What happens:** from then on Left, Right, Up, Down, Home, End and Delete do nothing, because only the engine handles them (`src/editor.rs:17169`). They work again after Escape. And `2o`, `b`, Escape adds one line instead of two if suggestions were open. `3i`, `3a`, `3A` and `3O` behave the same.
+- **Shortest tests:** a file with the line `alpha beta`. `oal`, Tab, Left, `x` gives `alphax` instead of `alphxa`. `2ob`, Escape adds one line.
+- **Status:** the count is confirmed with the release build, the arrow keys with recordings of the unchanged editor: in 600 random sessions, Left and Home did nothing in 9 of 9 cases after an accepted suggestion. Seven older recordings in `dialogs.jsonl` show it after the palette and the pickers. Neovim moves the cursor and adds two lines.
+- **Fix:** `tools/recorder/red-suggestions.patch`. Opening and closing suggestions leaves the engine alone, and an arrow key or Delete gives Insert back to it. That's about 15 lines.
+- **The port** does the same as the patch. After an accepted suggestion, the count is still lost, as in Rust red. Found by `tools/compare-sessions` and random sessions with completions.
 
 ### red 0.17.0: `gv` selects one character too many after a change
 
@@ -263,6 +263,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/textobjects.rs:290` | Swapping parameters can swap values of two unrelated tuples, as in `(1,);(2,);`, because a tuple doesn't count as a list of its own. |
 | `src/textobjects.rs:698` | In a query of your own, a pattern without parentheses, such as `_ @call.outer`, is ignored without a message. |
 | `src/ui/diagnostic_info.rs:285` | If the code of a problem, such as `E0308`, wraps to the next row of the popup, it gets the color of the message instead of its own. The port does the same. |
+| `src/ui/completion.rs:159,852` | A character that accepts an item, such as `.`, counts for the whole list. If only `cow` names it, typing `c.` with `cat` selected inserts `cat.`. Confirmed with the recording `a_commit_character_of_another_item`. The port does the same. |
+| `src/editor/completion_resolve.rs:283,302,360` | If a server can't send the details of a picked item, such as its imports, red writes a message about it. The action that inserts the item clears the message before it's drawn, so you never see why the import is missing. |
+| `src/editor.rs:29100` | Accepting a word that's already complete tells the server about a change that changes nothing. The port stays silent. |
+| vimlet, repeated Insert | `2ob` below an indented line only indents the first new line. Neovim indents both. The recording `a_count_and_suggestions` shows it. The port does the same. |
 | `src/editor.rs:12932` | A server reports problems for a file that isn't open. When you open it with `:e`, the messages show up without the signs next to the line numbers, until the next report. Neovim shows the signs at once, and so does the port. |
 | `src/editor/diagnostics.rs:285` | If a server writes a range backwards, with the end before the start, an edit in front of it can compute a column below zero. A debug build panics there, and the installed red gets a huge number instead. Found by reading the code, not tried. The port moves both ends together. |
 | `src/lsp/manager.rs:1504` | After a report that makes no sense, red says "Language server … stopped", but the server runs on. Red ignores what it says and repeats the message with every other bad report. The port stops the server. |
