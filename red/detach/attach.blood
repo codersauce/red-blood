@@ -3,31 +3,131 @@ namespace red.detach
 
 // Keep escaped paste frames bounded and poll for owner changes even during input.
 priv const DETACHED_PASTE_CHUNK_BYTES: u64 = 128 * 1024
-priv const DETACHED_POLL_INTERVAL: u64 = 50_000_000
 priv const DETACHED_RENDER_POLL_INTERVAL: u64 = 100_000_000
 
+/// The normal editor's terminal does both ends: it enters raw mode and the alternate screen, and restores
+/// everything in the same order, also after a crash.
+pub bundle AttachedTerminal = { red.editor.Terminal, red.editor.InputSource }
+
 pub bundle Attachment = {
-    ClientTransport, ClientStdout, tty.InputServices, std.sys.Env
+    ClientTransport, ClientOutput, AttachedTerminal, std.sys.Stdio, red.session.ipc.Endpoint, std.sys.Env
 }
 
-priv linear struct DetachedTerminalGuard {
-    priv keyboard_protocol: red.editing.keyboard.KeyboardProtocol = .Legacy
+/// What a frame needs from the one before it.
+priv struct AttachedScreen {
+    priv rows: Vec<red.session.ipc.LinePatch> = []
+    priv revision: u64 = 0
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-impl Default for DetachedTerminalGuard {
-    fn default() -> DetachedTerminalGuard { DetachedTerminalGuard {} }
-}
-
-/// Defer restoration immediately after raw mode. Flush and discard retained output
-/// before restoring modes. The client never owns the journal or editor workers.
+/// Shows a session's editor in this terminal until somebody detaches or the owner ends. The terminal is only
+/// changed once the owner has answered. The client never owns the journal or editor workers.
 pub fn attach_session(session: str) needs { Attachment } fails { Error } {
-    fail todo.port<Error>("src/main.rs:842 attach_session")
+    let size = (try red.editor.Terminal.size()).ok() ?? (80, 24)
+    let client = connect_session(red.config.Config.path("run"), session, .None, size)?
+    defer { let _ = try HeadlessClient.close(move client) }
+    let clipboard = red.editor.clipboard_provider_for_config(client.clipboard_config)
+    defer red.system.clipboard.ClipboardProvider.close(move clipboard)
+
+    let protocol = red.editor.Terminal.enter() catch { error => fail editor_error(error) }
+    let result = try run_attachment(mut client, clipboard)
+    let restored = try red.editor.Terminal.leave(protocol)
+    (move result)?
+    if move restored is .Err(error) { fail editor_error(error) }
 }
 
-priv fn DetachedTerminalGuard.close(
-    move guard: DetachedTerminalGuard,
-    mut reader: tty.Reader
-) needs { Attachment } {
-    let DetachedTerminalGuard { keyboard_protocol: _ } = move guard
-    todo.port("src/main.rs:1052 drop")
+/// Quitting the editor ends the attachment too, and isn't an error.
+priv fn run_attachment(
+    mut client: HeadlessClient,
+    clipboard: red.system.clipboard.ClipboardProvider
+) needs { ClientOutput, AttachedTerminal } fails { Error } {
+    let result = try forward_events(mut client, clipboard)
+    if result.is_err() && client.session_ended() { return }
+    (move result)?
+}
+
+/// Input first, then a heartbeat every 100 ms, which also brings what changed without input.
+priv fn forward_events(
+    mut client: HeadlessClient,
+    clipboard: red.system.clipboard.ClipboardProvider
+) needs { ClientOutput, AttachedTerminal } fails { Error } {
+    let screen = AttachedScreen { revision: client.initial_render.revision }
+    paint_detached_delta(mut screen.output, mut screen.rows, client.initial_render)?
+    screen.flush()?
+    let last_heartbeat = std.sys.Clock.now()
+    let pending: std.VecDeque<tty.Event> = std.VecDeque.new()
+    loop {
+        if pending.is_empty() {
+            let left = (last_heartbeat + DETACHED_RENDER_POLL_INTERVAL).saturating_sub(std.sys.Clock.now())
+            let next = red.editor.InputSource.read(left) catch { error => fail editor_error(error) }
+            if move next is .Some(event) { pending.push_back(move event) }
+        }
+        let ready = red.editor.read_ready_event(mut pending) catch { error => fail editor_error(error) }
+        if move ready is .Some(event) {
+            if forward_event(mut client, clipboard, mut screen, move event)? { return }
+        }
+        if std.sys.Clock.now().saturating_sub(last_heartbeat) >= DETACHED_RENDER_POLL_INTERVAL {
+            // A closed terminal gives no more events, so ask for it.
+            let _ = red.editor.Terminal.size() catch { error => fail editor_error(error) }
+            let delta = deliver_detached_clipboard(mut client, clipboard, move client.heartbeat()?)?
+            screen.paint(delta)?
+            last_heartbeat = std.sys.Clock.now()
+        }
+    }
+}
+
+/// True after detaching.
+priv fn forward_event(
+    mut client: HeadlessClient,
+    clipboard: red.system.clipboard.ClipboardProvider,
+    mut screen: AttachedScreen,
+    move event: tty.Event
+) -> bool needs { ClientOutput, red.editor.Terminal } fails { Error } {
+    let delta = match move event {
+        .Key(key) => {
+            if is_detach_key(key) {
+                client.detach()?
+                return true
+            }
+            let .Some(input) = detached_key_input(key) else { return false }
+            send_detached_input(mut client, clipboard, move input)?
+        },
+        .Resize(columns, rows) => {
+            let delta = client.resize(columns, rows)?
+            paint_detached_resize(mut screen.output, mut screen.rows, delta, rows)?
+            screen.revision = delta.revision
+            screen.flush()?
+            return false
+        },
+        .TerminalAppearance(appearance) =>
+            send_detached_input(mut client, clipboard, .TerminalAppearance { appearance })?,
+        .FocusGained => {
+            red.editor.query_appearance(mut screen.output)
+            screen.flush()?
+            client.focus(true)?
+        },
+        .FocusLost => client.focus(false)?,
+        .Paste(text) => {
+            let delta = send_detached_paste(mut client, move text)?
+            deliver_detached_clipboard(mut client, clipboard, move delta)?
+        },
+        .Mouse(mouse) => send_detached_input(mut client, clipboard, .Mouse { event: mouse })?,
+    }
+    screen.paint(delta)?
+    false
+}
+
+pub fn AttachedScreen.paint(
+    mut screen: AttachedScreen,
+    delta: red.session.ipc.RenderDelta
+) needs { red.editor.Terminal } fails { Error } {
+    paint_detached_if_changed(mut screen.output, mut screen.rows, delta, mut screen.revision)?
+    screen.flush()?
+}
+
+/// Nothing is kept after a failed write, so that it can't appear once the terminal is restored.
+pub fn AttachedScreen.flush(mut screen: AttachedScreen) needs { red.editor.Terminal } fails { Error } {
+    if screen.output.is_empty() { return }
+    let bytes = std.mem.replace(mut screen.output, move std.bytes.Bytes.new())
+    red.editor.Terminal.write(bytes) catch { error => fail editor_error(error) }
 }

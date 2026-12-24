@@ -4,7 +4,7 @@ For a session that starts fresh. Last updated 2026-12-24, at noon. Update it at 
 
 ## Files I'm changing
 
-Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
+Current at every start of an area. The other sessions read this first, and I read theirs before I start one.
 
 **Phase 8, "Markdown and images".** Markdown rows and following links are merged. One job runs: showing pictures.
 
@@ -12,16 +12,16 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **Pictures, a few lines each:** `red/program_hosts.blood`, `service_background.blood`, `run_loop.blood`, `terminal_state.blood`, `state/services.blood`, `rendering/{frame,content}.blood`, `recordings/play.blood`
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
-**Phase 9, "Detach".** The protocol, the files of a session, the client, and what an attached terminal draws are merged. Two jobs run: attaching a terminal, and the editor without one.
+**Phase 9, "Detach".** `--attach` and `--stop` work, also with a session that Rust red keeps. The part that keeps the editor without a terminal is written and connected, but its core is still missing, so `--detach` fails for now. Ada writes the core.
 
 - `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
 - **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
 - In `red/syntax`, one word in the tests that compare trees (`Documents.without_time_limits()`), done
-- `red/cli.blood` has the options. Later a few lines in `red/program.blood`, `red/startup.blood` and `red/session/old_sessions.blood`
+- `red/cli.blood`, `red/program.blood`, `red/program_hosts.blood`, `red/program_sessions.blood` (new), `red/startup.blood` and `tools/check-sessions` (new). Later a few lines in `red/session/old_sessions.blood`
 
 The plugin session writes its own test editor for `red plugin test` and `try` in `red/editor/plugins/fixture.blood`. It doesn't wait for this.
 
-Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
+The other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
 
 ## Decided overnight
 
@@ -51,6 +51,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **A click in Visual mode finds the text that's on the screen, in all of Markdown.** Rust red does that only for tables. With tables off, it looks at the rows as they will be after Visual mode ends, and can hit another character.
 - **A detached session never waits for a special file.** Rust red hangs if a FIFO is in the place of a session's PID file. The port refuses anything but a regular file there.
 - **A detached session that ended with unsaved text keeps it when you start one with the same name.** The new session uses another folder, and `red --resume` brings the old text back. Rust red deletes it (`BUGS.md`, at the top).
+- **Quitting the editor inside an attached session ends without an error.** Rust red's client says `Broken pipe` and ends with status 1, because nobody tells it that the session is over. The port's owner does.
+- **Files given to `--detach` can't be mistaken for options.** Rust red passes them on as they are, so a file named `plugin` would start something else.
 
 ## New bugs in your installed red
 
@@ -183,12 +185,13 @@ From `IDEAS.md`, none of them built:
 ## The other sessions
 
 - **Port syntax** works in `~/code/red-port.syntax` on phases 5 and 6, and keeps its state in `STATUS-syntax.md`. The program service (`ca215f8`), downloads (`863c3e0`), language servers with Copilot, and installing language servers (`ce7941e`) are merged. Next it takes what's left of both phases in `red/editor`, one area at a time.
-- **Port plugins** works in `~/code/red-port.plugins` on phase 7, and keeps its state in `STATUS-plugins.md`. Its text panels wait for the signatures of `PromptBuffer`, which phase 4 merges first.
-- **This session owns `main`:** it reviews, checks and merges what the others finish, and pushes. It never changes their worktrees or branches.
+- **Port plugins** works in `~/code/red-port.plugins` on phase 7, and keeps its state in `STATUS-plugins.md`. Plugins load and run in the program. Panels and workspaces come next.
+- **Port agents** works in `~/code/red-port.agents` on phase 10, branch `phase-10`, and keeps its state in `STATUS-agents.md`. It writes most of it itself, first `red/agent` and `red/providers`, which don't need the editor. It hands over whole areas, and its jobs are called `agents-*`.
+- **This session owns `main`:** it reviews, checks and merges what the others finish, and pushes. It never changes their worktrees or branches, and reads their lists of files before it starts an area.
 - **Jobs:** the jail allows 20 at once. This session keeps to 6. Its pins and packages only change with the user's OK.
 - **The Mac is full.** One full test suite at a time, and no higher time limits.
 - **Changes here that could break their work,** in a shared file, get a line below:
-  - `red/syntax` is unchanged since its merge.
+  - `red/syntax`: tests that compare trees use `Documents.without_time_limits()` (f2f3e0a). No code changed.
 
 ## Open
 

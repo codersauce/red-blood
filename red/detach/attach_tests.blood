@@ -1,0 +1,234 @@
+// The attached terminal between a scripted keyboard and a scripted owner. From src/main.rs.
+namespace red.detach
+
+priv struct TerminalScript {
+    priv events: std.VecDeque<tty.Event> = std.VecDeque.new()
+    priv written: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv open: bool = true
+    /// Presses Ctrl-\ as soon as this text is on the screen.
+    priv detach_after: Option<str> = .None
+}
+
+/// Hands out one event per read and remembers what was written. Waits like a terminal when it has none.
+priv layer ScriptedTerminal(script: Mutex<TerminalScript>): red.editor.Terminal {
+    fn size() -> (u16, u16) fails { red.editor.Error } {
+        if !script.with({ state => state.open }) { fail red.editor.Error { message: "terminal closed" } }
+        (80, 24)
+    }
+    fn enter() -> red.editing.keyboard.KeyboardProtocol { .Legacy }
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) {}
+    fn write(bytes: [u8]) {
+        script.with { state =>
+            state.written.push_bytes(bytes)
+            if state.detach_after is .Some(text) && shows(state.written, text) {
+                state.events.push_back(detach_event())
+                state.detach_after = .None
+            }
+        }
+    }
+}
+
+priv layer ScriptedInput(script: Mutex<TerminalScript>): red.editor.InputSource needs { std.sys.Clock, std.tasks.Tasks } {
+    fn now() -> red.config.NotificationTime {
+        red.config.NotificationTime { monotonic: std.sys.Clock.now(), wall: std.sys.Clock.wall() }
+    }
+    fn read(timeout_ns: u64) -> Option<tty.Event> {
+        let next = script.with { state => state.events.pop_front() }
+        if next.is_none() { let _ = try std.tasks.sleep(std.time.nanos(timeout_ns)) }
+        next
+    }
+}
+
+priv fn pressed(code: tty.KeyCode, modifiers: tty.KeyModifiers) -> tty.Event {
+    .Key(tty.KeyEvent.new(code, modifiers))
+}
+
+priv fn detach_event() -> tty.Event { pressed(.Char(std.text.Char('\\')), tty.KeyModifiers.CONTROL) }
+
+priv fn painted_delta(revision: u64, text: str) -> red.session.ipc.RenderDelta {
+    red.session.ipc.RenderDelta {
+        revision, lines: [red.session.ipc.LinePatch { row: 1, text: text.clone() }], cursor: (0, 0)
+    }
+}
+
+/// Answers every message with a frame whose text is its number, and returns what the client sent. Heartbeats
+/// bring nothing new unless `news` is the number of messages before one of them.
+priv fn answer_all(
+    owner: std.os.Fd,
+    news: Option<u64>
+) -> Vec<red.session.ipc.ClientMessage> needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    let reader = red.session.ipc.FrameReader.new()
+    let received: Vec<red.session.ipc.ClientMessage> = []
+    let revision: u64 = 0
+    let pending = news
+    loop {
+        let message = owner_read(mut reader, owner)?
+        if message is .Detach {
+            owner_send(owner, .Detached)?
+            received.push(move message)
+            return received
+        }
+        if message is .Heartbeat && pending != .Some(received.len()) {
+            owner_send(owner, .Render { sequence: 0, delta: red.session.ipc.RenderDelta { revision, lines: [], cursor: (0, 0) } })?
+            continue
+        }
+        revision += 1
+        let sequence: u64 = if message is .Input { sequence, .. } { sequence } else { 0 }
+        owner_send(owner, .Render { sequence, delta: painted_delta(revision, "frame $revision") })?
+        if message is .Heartbeat { pending = .None } else { received.push(move message) }
+    }
+}
+
+/// Runs the loop until the client detaches or fails. Returns its result, what the owner got, and the output.
+priv fn attach_scripted(
+    move events: Vec<tty.Event>,
+    news: Option<u64>
+) -> (Result<(), Error>, Vec<red.session.ipc.ClientMessage>, str)
+    needs { ClientTest, std.tasks.Tasks }
+    fails { std.sys.IoError, Error, red.session.ipc.Error, std.Malformed } {
+    let (client, owner) = connected_pair()?
+    defer std.sys.Net.close_quiet(move owner)
+    let queue: std.VecDeque<tty.Event> = std.VecDeque.new()
+    for event in move events { queue.push_back(move event) }
+    let script = Mutex.new(TerminalScript { events: move queue })
+    let memory = red.system.clipboard.MemoryClipboardProvider.new()
+    let clipboard = red.system.clipboard.ClipboardProvider.from_memory(move memory)
+    defer red.system.clipboard.ClipboardProvider.close(move clipboard)
+    let (result, received) = scope {
+        let worker = fork { try answer_all(owner, news) }
+        let result = attach_result(mut client, clipboard, script)
+        // Closing the client ends the owner's script, also after a failure.
+        let _ = try HeadlessClient.close(move client)
+        let received = std.tasks.Task.join_ok(move worker)
+        (move result, (move received).ok() ?? [])
+    }
+    let TerminalScript { written, .. } = Mutex.into_inner(move script)
+    (move result, move received, written.to_str()?)
+}
+
+priv fn attach_result(
+    mut client: HeadlessClient,
+    clipboard: red.system.clipboard.ClipboardProvider,
+    script: Mutex<TerminalScript>
+) -> Result<(), Error> needs { ClientInput, std.tasks.Tasks } {
+    provide { ScriptedTerminal(script), ScriptedInput(script), DiscardClipboardOutput } {
+        try run_attachment(mut client, clipboard)
+    }
+}
+
+test "both shortcuts detach without reaching the editor" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        let characters: [u32; 2] = ['\\', '4']
+        for character in characters {
+            let key = pressed(.Char(std.text.Char(character)), tty.KeyModifiers.CONTROL)
+            let (result, received, _) = attach_scripted([move key], .None)?
+            assert result.is_ok()
+            assert received == [.Detach]
+        }
+    }
+}
+
+test "every kind of event reaches the owner in order, and each answer is painted" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        let release = tty.KeyEvent { kind: .Release, ..tty.KeyEvent.new(.Char(std.text.Char('x')), tty.KeyModifiers.NONE) }
+        let events: Vec<tty.Event> = [
+            pressed(.Char(std.text.Char('i')), tty.KeyModifiers.NONE), .Key(release), .FocusLost, .FocusGained,
+            .Paste("pasted"), .Resize(100, 30), .Resize(90, 20), detach_event(),
+        ]
+        let (result, received, output) = attach_scripted(move events, .None)?
+        assert result.is_ok()
+        assert received == [
+            .Input { sequence: 1, event: client_press('i'), clipboard: received_capabilities(received) },
+            .Focus { focused: false }, .Focus { focused: true },
+            .Input { sequence: 2, event: .Paste { text: "pasted" } },
+            .Resize { columns: 90, rows: 20 }, .Detach,
+        ]
+        for revision in 1u64..=5 { assert output.contains("frame $revision") }
+        // Gaining focus asks for the terminal's colors, and only a resize clears the screen.
+        assert output.contains("\x1b[?996n")
+        assert output.split("\x1b[2J").len() == 2
+    }
+}
+
+// The answer depends on the clipboard provider, which has tests of its own.
+priv fn received_capabilities(
+    received: [red.session.ipc.ClientMessage]
+) -> Option<red.system.clipboard.ClipboardCapabilities> {
+    if received.len() > 0 && received[0] is .Input { clipboard, .. } { clipboard } else { .None }
+}
+
+test "a heartbeat brings what changed without any input" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close_quiet(move owner)
+        let script = Mutex.new(TerminalScript { detach_after: .Some("frame 1") })
+        let clipboard = red.system.clipboard.ClipboardProvider.disabled()
+        defer red.system.clipboard.ClipboardProvider.close(move clipboard)
+        scope {
+            let worker = fork { try answer_all(owner, .Some(0)) }
+            let result = attach_result(mut client, clipboard, script)
+            let _ = try HeadlessClient.close(move client)
+            let received = std.tasks.Task.join_ok(move worker)
+            assert result.is_ok()
+            assert received.ok() == .Some([.Detach])
+        }
+        let _ = Mutex.into_inner(move script)
+    }
+}
+
+priv fn shows(output: std.bytes.Bytes, text: str) -> bool {
+    (try output.to_str()) is .Ok(shown) && shown.contains(text)
+}
+
+test "a lost owner and a closed terminal both end the attachment" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        for lost_owner in [true, false] {
+            let (client, owner) = connected_pair()?
+            defer std.sys.Net.close_quiet(move owner)
+            defer { let _ = try HeadlessClient.close(move client) }
+            let script = Mutex.new(TerminalScript { open: lost_owner })
+            defer { let _ = Mutex.into_inner(move script) }
+            let clipboard = red.system.clipboard.ClipboardProvider.disabled()
+            defer red.system.clipboard.ClipboardProvider.close(move clipboard)
+            if lost_owner {
+                std.sys.Net.send(owner, r#"{"type":"render","sequ"#)?
+                std.sys.Net.shutdown_write(owner)?
+            }
+            let result = attach_result(mut client, clipboard, script)
+            let message: view str = if lost_owner { "detach IPC frame ended before newline" } else { "terminal closed" }
+            assert result is .Err(error) && error.message == message
+        }
+    }
+}
+
+// Rust red's client ends with "Broken pipe" here.
+test "quitting the editor ends the attachment without an error, also when the owner is gone already" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        for answered in [true, false] {
+            let (client, owner) = connected_pair()?
+            defer { let _ = try HeadlessClient.close(move client) }
+            let script = Mutex.new(TerminalScript {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let clipboard = red.system.clipboard.ClipboardProvider.disabled()
+            defer red.system.clipboard.ClipboardProvider.close(move clipboard)
+            {
+                defer std.sys.Net.close_quiet(move owner)
+                // Either a frame answers the last request, or the editor quits between two of them.
+                if answered { owner_send(owner, .Render { sequence: 0, delta: painted_delta(1, "last") })? }
+                owner_send(owner, .Stopped)?
+            }
+            assert attach_result(mut client, clipboard, script).is_ok()
+        }
+    }
+}
+
+test "the owner gets the options in the order of Rust red, and files can't be taken for options" {
+    let plain: Vec<str> = []
+    assert owner_arguments("/bin/red", "work", .None, plain, plain) == ["/bin/red", "--core-session", "work"]
+    let overrides = ["scrolloff=4", "theme=onedark.json"]
+    let files = ["a.txt", "plugin", "-x"]
+    assert owner_arguments("/bin/red", "work", .Some("/tmp"), overrides, files) == [
+        "/bin/red", "--core-session", "work", "--root", "/tmp", "--config-override", "scrolloff=4",
+        "--config-override", "theme=onedark.json", "--", "a.txt", "plugin", "-x",
+    ]
+}

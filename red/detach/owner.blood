@@ -1,30 +1,102 @@
-// Launcher and control command. Borrow forwarded options to avoid depending on the CLI. From src/main.rs.
+// Starting and stopping the owner of a session. Borrow forwarded options to avoid depending on the CLI. From src/main.rs.
 namespace red.detach
 
 pub bundle LaunchOwner = {
-    red.session.ipc.Endpoint, std.sys.Env, std.sys.Process, std.sys.Clock
+    red.session.ipc.Endpoint, red.system.executable.Native, std.sys.Env, std.sys.ProcSys, std.sys.Clock,
+    std.tasks.Tasks
 }
-pub bundle NamedControl = { ClientTransport, std.sys.Env }
+pub bundle NamedControl = { ClientTransport, red.session.ipc.Endpoint, std.sys.Env }
 
 // Readiness requires the new PID and both rendezvous files.
 priv const OWNER_START_TIMEOUT: u64 = 5_000_000_000
 priv const OWNER_START_POLL_INTERVAL: u64 = 25_000_000
 
-/// Spawn the same executable with --core-session, null stdio and setsid before exec.
+/// Starts this same program with --core-session, without a terminal and in a session of its own. So it
+/// survives the end of the terminal and its hangup. Nobody waits for it: it outlives this program.
 pub fn start_detached_owner(
     session: str,
     root: Option<str>,
     config_overrides: [str],
-    no_typecheck: bool,
     files: [str]
-) -> u32 needs { LaunchOwner } fails { Error } {
-    fail todo.port<Error>("src/main.rs:762 start_detached_owner")
+) -> i32 needs { LaunchOwner } fails { Error } {
+    let active = red.session.ipc.session_is_active(red.config.Config.path("run"), session) catch {
+        e => fail client_error(e)
+    }
+    if active {
+        fail Error { message: "detach session `$session` is already running; use `red --attach $session`" }
+    }
+    let program = red.system.executable.path() catch { error => fail Error { message: "$error" } }
+    let path = program.to_str() catch { _ => fail Error { message: "the path of red isn't valid UTF-8" } }
+    launch_owner(path, owner_arguments(path, session, root, config_overrides, files))?
 }
 
-pub fn wait_for_detached_owner(session: str, owner_pid: u32) needs { LaunchOwner } fails { Error } {
-    fail todo.port<Error>("src/main.rs:806 wait_for_detached_owner")
+priv fn owner_arguments(
+    program: str,
+    session: str,
+    root: Option<str>,
+    config_overrides: [str],
+    files: [str]
+) -> Vec<str> {
+    let words: Vec<str> = [program.clone(), "--core-session", session.clone()]
+    if root is .Some(folder) {
+        words.push("--root")
+        words.push(folder.clone())
+    }
+    for value in config_overrides {
+        words.push("--config-override")
+        words.push(value.clone())
+    }
+    // Rust red leaves this out. A file named "plugin" or "--resume" then means something else to the owner.
+    if !files.is_empty() { words.push("--") }
+    for file in files { words.push(file.clone()) }
+    words
+}
+
+priv fn launch_owner(program: str, argv: Vec<str>) -> i32 needs { std.sys.ProcSys, std.sys.Env } fails { Error } {
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    check_launch(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    for fd in [0i32, 1i32, 2i32] {
+        let flags = if fd == 0 { std.os.O_RDONLY } else { std.os.O_WRONLY }
+        check_launch(std.sys.ProcSys.actions_open(mut actions, fd, "/dev/null", flags, 0))?
+    }
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    check_launch(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    // The owner starts with the usual signals, whatever this program has changed.
+    let mask = std.sys.SigSet { words: [0u64; 16] }
+    let defaults = mask
+    defaults.words[0] = 1u64 << (std.sys.SIGPIPE - 1).to_u64()
+    check_launch(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
+    check_launch(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+    let flags = std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    check_launch(std.sys.ProcSys.attrs_flags(mut attrs, flags))?
+
+    let environment = ["${entry.0}=${entry.1}" for entry in std.sys.Env.vars()]
+    let pid = std.sys.SpawnPid { value: 0 }
+    let code = std.sys.ProcSys.spawn_attrs(
+        mut pid, program, .Some(actions), .Some(attrs), argv, environment
+    ) catch { std.os.Errno { code } => code }
+    check_launch(code)?
+    pid.value
+}
+
+priv fn check_launch(code: i32) fails { Error } {
+    if code != 0 { fail Error { message: "could not start the detached owner: ${std.sys.io_of(code, "").kind.message()}" } }
+}
+
+/// The owner is ready once its own PID is in the PID file, next to a socket and a token.
+pub fn wait_for_detached_owner(session: str, owner_pid: i32) needs { LaunchOwner } fails { Error } {
+    let directory = red.config.Config.path("run")
+    let deadline = std.sys.Clock.now() + OWNER_START_TIMEOUT
+    while std.sys.Clock.now() < deadline {
+        let ready = red.session.ipc.owner_is_ready(directory, session, owner_pid) catch { e => fail client_error(e) }
+        if ready { return }
+        std.tasks.sleep(std.time.nanos(OWNER_START_POLL_INTERVAL)) catch { error => fail Error { message: "$error" } }
+    }
+    fail Error { message: "detached owner did not create its socket; run red --self-check" }
 }
 
 pub fn stop_named_session(session: str) needs { NamedControl } fails { Error } {
-    fail todo.port<Error>("src/main.rs:830 stop_session")
+    stop_session(red.config.Config.path("run"), session)?
 }
