@@ -51,14 +51,14 @@ They also wait in `QUESTIONS.md`.
 
 ### Checks
 
-Tests and recordings are from the current phase 4. The crash and random-key checks are from the end of phase 3.
+The first two rows and the recordings of 3c are from phase 4, at the commit named in each. The rest is from the end of phase 3.
 
 | Check | Result |
 |---|---|
-| Tests on macOS (5f53cab) | red 2,188, vimlet 19, tty 20, langpack 5, grammars 1, all passed, 1 skipped |
+| Tests on macOS (15a1aa7) | red 2,879 of 2,883, vimlet 19, tty 20, langpack 5, grammars 1, 1 skipped. Four plugin tests fail on purpose until `red plugin test` and `try` work. |
 | Linux arm64 (5f53cab) | All packages passed, now with `red/editor` and `red/ui` |
 | Recordings of 3a and 3b | 285 of 285 |
-| Recordings of 3c (df9e2e6) | 886 of 888. The other two draw Markdown tables, which comes in phase 8. |
+| Recordings of 3c (d91dae1) | 961 of 963, with the new ones of dialogs and the prompt. The other two draw Markdown tables, which comes in phase 8. |
 | Killing the editor while someone types | 200 of 200 runs brought everything back, 67 of them after a trap |
 | The other crash tests in `PLAN.md` | All passed: a record that crashes the replay, one of an unknown kind, one that doesn't fit the text, and old sessions that have to stay |
 | Session files next to Rust red's | 200 of 200 agree. Rust red runs without plugins there, because with them it scrolls one row further in two runs. |
