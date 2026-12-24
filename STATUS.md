@@ -186,6 +186,7 @@ From `IDEAS.md`, none of them built:
 1. **The public repo** `fcoury/red-blood-libs` has one commit, `91547cc`. [Its first run on Linux x86-64](https://github.com/fcoury/red-blood-libs/actions/runs/51500171102) passed. It covers the libraries as of `76b7862`. Later changes to them, and all of `red`, haven't run on x86-64. Every later push needs the user's OK. `tools/linux/workflow.yml` has the newer `actions/checkout@v7` for then.
 2. **13 finished job folders** in `.jobs` can't be cleaned, because workers left extra files in them. They take space but do no harm.
 3. **Two tests can hit the 30-second limit** on a very busy Mac: `resident memory stays bounded over 20000 edits and questions` and `rust indents after edits agree with Rust`. The full checks use `--timeout 120`.
+4. **One test in `red/syntax` failed once** (24 December, 10:15, while a full check was running next to it) and passed in five runs after that. I didn't keep its name. The tests in `programs_tests.blood` that give a child program one second to end are the most likely.
 
 ## Killing the editor while someone types
 
