@@ -4,29 +4,68 @@ namespace red.lsp
 /// New workspace files must be private (improvement 4).
 priv const WORKSPACE_FILE_MODE: u32 = 0o600
 
+/// Keep the staged inode alive until recovery finishes, even if someone unlinks it.
+priv linear struct StagedWorkspaceFile {
+    priv file: std.os.Fd
+    priv metadata: std.sys.Stat
+}
+
+/// Already created directories remain in place if a later step fails.
 /// Create missing directories without following links. Return only newly created workspace-relative paths.
 pub fn secure_create_workspace_directory(
     root: std.path.OsPath,
     path: std.path.OsPath
 ) -> Vec<std.path.OsPath> needs { std.sys.Fs, std.os.Libc } fails { LspError } {
-    let pinned = pin_workspace_root(root)?
+    provide { WorkspaceHost } { secure_create_workspace_directory_in(root, path)? }
+}
+
+priv fn secure_create_workspace_directory_in(
+    root: std.path.OsPath,
+    path: std.path.OsPath
+) -> Vec<std.path.OsPath> needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
+    let pinned = pin_workspace_root_in(root)?
     defer close_workspace_root(move pinned)
     secure_create_directories(pinned, path)?
 }
 
 /// Bound bytes before creating parents. Validate the path, create missing directories,
 /// recheck root identity and snapshot the leaf before publishing. A failed directory sync
-/// requires restoring the snapshot if the replacement is still ours.
+/// requires restoring the snapshot if the replacement is still ours. Recovery
+/// cannot restore the old inode, undo parent creation or guarantee durability
+/// after a second I/O failure. Rename and unlink cannot compare inodes atomically.
 pub fn secure_write_workspace_file(
     root: std.path.OsPath,
     path: std.path.OsPath,
     contents: [u8]
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
-    let pinned = pin_workspace_root(root)?
+    provide { WorkspaceHost } { secure_write_workspace_file_in(root, path, contents)? }
+}
+
+priv fn secure_write_workspace_file_in(
+    root: std.path.OsPath,
+    path: std.path.OsPath,
+    contents: [u8]
+) needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
+    if contents.len() > MAX_WORKSPACE_FILE_BYTES {
+        fail .ProtocolError("workspace file exceeds $MAX_WORKSPACE_FILE_BYTES bytes: ${path.to_str_lossy()}")
+    }
+    let pinned = pin_workspace_root_in(root)?
     defer close_workspace_root(move pinned)
-    let snapshot: FileSnapshot = todo.port("src/lsp/workspace_edit.rs:1026 secure_write_workspace_file")
-    let published = false
-    atomic_write_with_permissions(pinned, path, contents, snapshot.permissions, snapshot.fingerprint, mut published)?
+    let parts = safe_workspace_components(pinned.path, path)?
+    inspect_workspace_components(pinned.directory, pinned.path, parts)?
+    // Rust ignores a trailing "/." when taking a parent. Traversal has
+    // already been rejected, so normalizing here cannot hide a "..".
+    let normal = path.normalize()
+    let .Some(base) = normal.parent() else { fail .ProtocolError("workspace file has no parent") }
+    let _ = secure_create_directories(pinned, std.path.OsPath.from_bytes(base))?
+    verify_logical_workspace_root_in(pinned)?
+
+    let (parent, leaf) = secure_parent(pinned, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let snapshot = snapshot_workspace_leaf(parent, leaf, path)?
+    let staged = Mutex.new<Option<StagedWorkspaceFile>>(.None)
+    let result = tracked_workspace_write(parent, leaf, snapshot, contents, staged)
+    finish_workspace_write(parent, leaf, snapshot, contents, Mutex.into_inner(move staged), result)?
 }
 
 /// Validate all components and depth first. Verify the root before walking, before
@@ -34,10 +73,31 @@ pub fn secure_write_workspace_file(
 priv fn secure_create_directories(
     root: PinnedWorkspaceRoot,
     path: std.path.OsPath
-) -> Vec<std.path.OsPath> needs { std.sys.Fs, std.os.Libc } fails { LspError } {
-    ensure_safe_path(root.path, path)?
-    verify_logical_workspace_root(root)?
-    fail todo.port<LspError>("src/lsp/workspace_edit.rs:981 secure_create_directories")
+) -> Vec<std.path.OsPath> needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
+    let parts = safe_workspace_components(root.path, path)?
+    inspect_workspace_components(root.directory, root.path, parts)?
+    if parts.len() > MAX_WORKSPACE_DIRECTORY_DEPTH {
+        fail .ProtocolError("workspace directory exceeds $MAX_WORKSPACE_DIRECTORY_DEPTH components")
+    }
+    verify_logical_workspace_root_in(root)?
+    let directory = clone_workspace_directory(root.directory, path)?
+    defer std.sys.Fs.close_quiet(move directory)
+    let relative = std.path.OsPath.new()
+    let created: Vec<std.path.OsPath> = []
+    for part in parts {
+        relative.push_path(part)
+        let (child, added) = red.system.file_io.open_or_create_child(directory, part.view_of(), 0o777, { =>
+            verify_logical_workspace_root_in(root)?
+        }) catch {
+            std.os.Errno { code } => fail workspace_io(path, std.os.Errno { code }),
+            _ => ?
+        }
+        if added { created.push(relative.clone()) }
+        std.sys.Fs.close_quiet(move directory)
+        directory = move child
+    }
+    verify_logical_workspace_root_in(root)?
+    created
 }
 
 /// Use save.write_checked on the pinned parent and leaf. Preserve Exact mode for
@@ -53,12 +113,10 @@ priv fn atomic_write_with_permissions(
     expected: Option<red.system.file_io.FileFingerprint>,
     mut published: bool
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
+    published = false
     let (parent, leaf) = secure_parent(root, path)?
     defer std.sys.Fs.close_quiet(move parent)
-    let options: red.system.save.Options = todo.port("src/lsp/workspace_edit.rs:925 atomic_write_with_permissions")
-    red.system.save.write_checked(.Some(parent), leaf, contents, options, { directory =>
-        check_workspace_publication(directory, leaf, expected)
-    }) catch {
+    publish_workspace_leaf(parent, leaf, path, contents, permissions, expected) catch {
         error => {
             published = error.published()
             fail workspace_write_error(error)
@@ -67,18 +125,161 @@ priv fn atomic_write_with_permissions(
     published = true
 }
 
-/// Refuse a link or non-regular target using the supplied directory.
+priv fn publish_workspace_leaf(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath,
+    path: std.path.OsPath,
+    contents: [u8],
+    permissions: Option<u32>,
+    expected: Option<red.system.file_io.FileFingerprint>
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { red.system.save.Error } {
+    let mode: red.system.save.Permissions = match permissions {
+        .Some(bits) => .Exact(bits),
+        .None => .Create(WORKSPACE_FILE_MODE),
+    }
+    let options = red.system.save.Options { permissions: mode, replace: expected.is_some() }
+    red.system.save.write_checked(.Some(parent), leaf, contents, options, { directory =>
+        check_workspace_publication(directory, leaf, path, expected)
+    })?
+}
+
 priv fn check_workspace_publication(
     parent: std.os.Fd,
     leaf: std.path.OsPath,
+    path: std.path.OsPath,
     expected: Option<red.system.file_io.FileFingerprint>
 ) -> Result<(), red.system.save.Error> needs { std.os.Libc } {
-    let dir = std.os.DirFd.from_raw(parent.borrow().raw_fd())
-    defer { let _ = std.os.DirFd.into_raw(move dir) }
-    let _metadata = try dir.fstatat_bytes(leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)
-    todo.port("src/lsp/workspace_edit.rs:938 check_workspace_publication")
+    let cause: red.system.save.Cause = match (try workspace_stat(parent, leaf)) {
+        .Ok(metadata) if metadata.kind != .File =>
+            .Rejected("LSP workspace path is not a regular file: ${path.to_str_lossy()}"),
+        .Ok(metadata) if expected == .Some(red.system.file_io.FileFingerprint.from_metadata(metadata)) =>
+            return .Ok(()),
+        .Err(error) if error.code != std.os.ENOENT => .Io(std.sys.io_of(error.code, path.to_str_lossy())),
+        .Err(_) if expected.is_none() => return .Ok(()),
+        _ => .Rejected("LSP resource target changed during preparation: ${path.to_str_lossy()}"),
+    }
+    .Err(red.system.save.Error { path: path.clone(), step: .BeforePublish, cause })
 }
 
 priv fn workspace_write_error(error: red.system.save.Error) -> LspError {
-    todo.port("src/lsp/workspace_edit.rs:943 workspace_write_error")
+    match error.cause {
+        .Io(io) => .IoError(io.clone()),
+        .Rejected(message) => .ProtocolError(message.clone()),
+        .TooLarge { limit, .. } => .ProtocolError("workspace file exceeds $limit bytes: ${error.path.to_str_lossy()}"),
+    }
+}
+
+// write_checked closes the synced temporary before rename. Capture its identity
+// there. Looking it up by name after a failed directory sync could capture a rival.
+priv layer Fs.TrackWorkspaceFile(staged: Mutex<Option<StagedWorkspaceFile>>): std.sys.Fs
+needs { std.sys.Fs, std.os.Libc } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let tracked = try track_workspace_file(staged, fd)
+        std.sys.Fs.close(move fd)?
+        if tracked is .Err(error) { fail error.clone() }
+    }
+    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
+    ..
+}
+
+priv fn tracked_workspace_write(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath,
+    snapshot: FileSnapshot,
+    contents: [u8],
+    staged: Mutex<Option<StagedWorkspaceFile>>
+) -> Result<(), red.system.save.Error> needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } {
+    provide { Fs.TrackWorkspaceFile(staged) } {
+        try publish_workspace_leaf(parent, leaf, snapshot.path, contents, snapshot.permissions, snapshot.fingerprint)
+    }
+}
+
+priv fn track_workspace_file(
+    staged: Mutex<Option<StagedWorkspaceFile>>,
+    fd: std.os.Fd
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let metadata = std.sys.Fs.stat_fd(fd)?
+    let file = duplicate_workspace_fd(fd) catch { error => fail std.sys.io_of(error.code, "") }
+    let old = staged.with { slot =>
+        std.mem.replace(mut slot, move .Some(StagedWorkspaceFile { file: move file, metadata }))
+    }
+    close_staged_file(move old)
+}
+
+priv fn close_staged_file(move staged: Option<StagedWorkspaceFile>) needs { std.sys.Fs } {
+    if move staged is .Some(pin) {
+        let StagedWorkspaceFile { file, .. } = move pin
+        std.sys.Fs.close_quiet(move file)
+    }
+}
+
+priv fn finish_workspace_write(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath,
+    snapshot: FileSnapshot,
+    contents: [u8],
+    move staged: Option<StagedWorkspaceFile>,
+    result: Result<(), red.system.save.Error>
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
+    defer close_staged_file(move staged)
+    let .Err(error) = result else { return }
+    let failure = workspace_write_error(error)
+    if error.published() {
+        if staged is .Some(pin) {
+            restore_workspace_leaf(parent, leaf, snapshot, contents, pin.metadata) catch {
+                rollback => fail workspace_recovery_error(error, rollback)
+            }
+        } else {
+            fail .ProtocolError("LSP workspace rollback refused without a staged identity: ${snapshot.path.to_str_lossy()}")
+        }
+    }
+    fail failure
+}
+
+/// A directory sync can fail after the rename. Report both failures without
+/// hiding the difference between a refused rollback and a failed restoration.
+priv fn workspace_recovery_error(error: red.system.save.Error, rollback: LspError) -> LspError {
+    let reason = match error.cause {
+        .Io(io) => io.kind.message(),
+        .Rejected(message) => message.clone(),
+        .TooLarge { limit, .. } => "workspace file exceeds $limit bytes",
+    }
+    let detail = match rollback {
+        .ProtocolError(message) => "rollback was refused ($message)",
+        .IoError(io) => "rollback failed (${io.kind.message()})",
+        _ => "rollback failed (${rollback.message()})",
+    }
+    .ProtocolError("LSP workspace directory sync failed ($reason) and $detail")
+}
+
+priv fn restore_workspace_leaf(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath,
+    snapshot: FileSnapshot,
+    contents: [u8],
+    staged: std.sys.Stat
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
+    let path = snapshot.path
+    let metadata = workspace_stat(parent, leaf) catch { error => fail workspace_io(path, error) }
+    // Rename may change ctime. After this check include it again in the fingerprint.
+    if metadata.file_id() != staged.file_id() || metadata.mode != staged.mode
+        || metadata.len != staged.len || metadata.modified != staged.modified {
+        fail .ProtocolError("LSP resource target changed during preparation: ${path.to_str_lossy()}")
+    }
+    let current = snapshot_workspace_leaf(parent, leaf, path)?
+    let expected = Option.Some(red.system.file_io.FileFingerprint.from_metadata(metadata))
+    if current.fingerprint != expected || !(current.contents is .Some(bytes) && bytes.view_of().eq(contents)) {
+        fail .ProtocolError("LSP resource target changed during preparation: ${path.to_str_lossy()}")
+    }
+    if snapshot.contents is .Some(previous) {
+        publish_workspace_leaf(parent, leaf, path, previous, snapshot.permissions, expected) catch {
+            error => fail workspace_write_error(error)
+        }
+    } else {
+        if check_workspace_publication(parent, leaf, path, expected) is .Err(error) {
+            fail workspace_write_error(error)
+        }
+        unlink_workspace_leaf(parent, leaf, path)?
+        let _ = std.os.Libc.fsync(parent.borrow().raw_fd()) catch { error => fail workspace_io(path, error) }
+    }
 }
