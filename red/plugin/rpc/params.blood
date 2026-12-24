@@ -1,0 +1,491 @@
+// RPC host arguments from src/editor.rs:2959 and 24275–25308 and the implicit
+// document check from src/editor/rpc_commands.rs. Decode before validating so
+// serde's first type or field error wins over editor policy.
+namespace red.plugin
+
+// UTF-8 byte limits, independent of JSON escaping.
+priv const RPC_TEXT_BYTES: u64 = 1024 * 1024
+priv const RPC_NAME_BYTES: u64 = 128
+priv const RPC_MESSAGE_BYTES: u64 = 1024
+priv const RPC_ACTION_BYTES: u64 = 64
+priv const RPC_DESCRIPTION_BYTES: u64 = 512
+// Counts apply to a complete, decoded list.
+priv const MAX_RPC_PICKER_ITEMS: u64 = 4096
+priv const MAX_RPC_TEXT_PANEL_ACTIONS: u64 = 16
+
+/// Apply the reader selected by RPC_METHODS. Default panel width to 30,
+/// edit label to "plugin edit", severity to info and status side to right.
+/// Limit create text, clipboard and JSON values to 1 MiB, picker items to
+/// 4096 and panel actions to 16. Preserve per-field checks and error texts.
+/// Reject unknown fields, preserve serde defaults and validate storage owner
+/// before params. Check implicit mutation context after decoding the fields
+/// but before parsing expected_revision. A stale view wins over a bad revision.
+pub fn RpcMethod.read_params(
+    method: RpcMethod,
+    owner: str,
+    params: std.json.Value,
+    command_document: Option<red.text.buffer.BufferId>,
+    current_document: red.text.buffer.BufferId
+) -> RpcOperation fails { red.system.json_rpc.RpcErrorObject } {
+    let name = method.name
+    let reader = method.reader
+    if reader is .StorageGet | .StorageSet | .StorageDelete && owner.contains(":") {
+        fail rpc_error(-32005, "$name is unavailable for a plugin owner containing `:`")
+    }
+    try {
+        match reader {
+            .DocumentCreate | .ClipboardWrite => rpc_text_params(method, params)?,
+            .DocumentShow | .DocumentWatch | .DocumentUnwatch => rpc_document_id_params(reader, params)?,
+            .DocumentSnapshot | .DocumentApply | .DocumentUndo => {
+                rpc_document_params(reader, params, command_document, current_document)?
+            },
+            .StorageGet | .StorageSet | .StorageDelete => rpc_storage_params(method, params)?,
+            .TextPanelCreate | .TextPanelSetActions | .TextPanelSetContent |
+            .TextPanelFocus | .TextPanelDispose => rpc_panel_params(method, params)?,
+            .MessageShow | .StatuslineSet => rpc_display_params(method, params)?,
+            .IssuePublish | .IssueResolve => rpc_issue_params(method, params)?,
+            .PickerOpen => rpc_picker_params(name, params)?,
+            .ConfigGet | .StatuslineClear => {
+                rpc_fields(params, "RpcEmptyParams", [], []) { _, _ => () }?
+                if reader == .ConfigGet { .Shared(.GetConfig(.None)) } else { .StatuslineClear }
+            },
+        }
+    } catch {
+        Error { message } => fail rpc_error(-32602, "invalid $name params: $message"),
+        _ => ?,
+    }
+}
+
+// Keep opaque JSON and unsigned positions out of Lua's signed number model.
+// serde_json visits sorted object keys, then checks missing fields in declaration
+// order. For a sequence it counts omitted defaults up to the next required field.
+priv fn rpc_fields(
+    value: std.json.Value,
+    name: str,
+    fields: [str],
+    required: [str],
+    read: (str, std.json.Value) -> () fails E
+) fails { Error, E } {
+    if value is .Object { keys, values } {
+        let order = process_fields(keys.view_of())
+        while order.pop_first() is .Some((key, index)) {
+            if (fields.any { field => field == key }) {
+                read(key, values.get(index))?
+            } else if name != "TextRange" && name != "TextPosition" {
+                fail unknown_field(key, fields)
+            }
+        }
+        for key in required {
+            if value.get_view(key).is_none() { fail missing_field(key) }
+        }
+        return
+    }
+    let .List(items) = value else { fail rpc_type_error(value, "struct $name") }
+    for i in 0..fields.len() {
+        if i < items.len() { read(fields[i], items.get(i))? }
+        else if (required.any { key => key == fields[i] }) {
+            let unit = if fields.len() == 1 { "element" } else { "elements" }
+            fail invalid_length(i, "struct $name with ${fields.len()} $unit")
+        }
+    }
+    if items.len() > fields.len() { fail invalid_length(items.len(), "fewer elements in array") }
+}
+
+priv fn rpc_type_error(value: std.json.Value, expected: str) -> Error {
+    if value is .Number(_) { return process_type_error(value, expected) }
+    if value is .List(_) { return Error { message: "invalid type: sequence, expected $expected" } }
+    if value is .Object { .. } { return Error { message: "invalid type: map, expected $expected" } }
+    invalid_type(data_from_json(value), expected)
+}
+
+priv fn rpc_string(value: std.json.Value) -> str fails { Error } {
+    value.as_str() ?? fail rpc_type_error(value, "a string")
+}
+
+priv fn rpc_optional_string(value: std.json.Value) -> Option<str> fails { Error } {
+    if value.is_null() { .None } else { .Some(rpc_string(value)?) }
+}
+
+priv fn rpc_boolean(value: std.json.Value) -> bool fails { Error } {
+    value.as_bool() ?? fail rpc_type_error(value, "a boolean")
+}
+
+priv fn rpc_usize(value: std.json.Value) -> u64 fails { Error } {
+    if value.as_u64() is .Some(n) { return n }
+    if value.as_i64() is .Some(n) && n < 0 { fail invalid_value(.Int(n), "usize") }
+    fail rpc_type_error(value, "usize")
+}
+
+priv fn rpc_list<T>(
+    value: std.json.Value,
+    read: std.json.Value -> T fails E
+) -> Vec<T> fails { Error, E } {
+    let .List(items) = value else { fail rpc_type_error(value, "a sequence") }
+    let result: Vec<T> = []
+    for item in items.view_of() { result.push(read(item)?) }
+    move result
+}
+
+priv fn rpc_text_params(
+    method: RpcMethod,
+    params: std.json.Value
+) -> RpcOperation fails { Error, red.system.json_rpc.RpcErrorObject } {
+    let create = method.reader == .DocumentCreate
+    let fields: Vec<str> = if create { ["text", "syntax"] } else { ["text"] }
+    let name = if create { "RpcDocumentCreateParams" } else { "RpcClipboardWriteParams" }
+    let text = ""
+    let syntax: Option<str> = .None
+    rpc_fields(params, name, fields, ["text"]) { key, value =>
+        if key == "text" { text = rpc_string(value)? }
+        else { syntax = rpc_optional_string(value)? }
+    }?
+    if text.len() > RPC_TEXT_BYTES {
+        fail rpc_error(-32602, "${method.name} text may not exceed $RPC_TEXT_BYTES UTF-8 bytes")
+    }
+    if !create { return .ClipboardWrite(move text) }
+    if syntax is .Some(language) && (language.is_empty() || language.len() > RPC_NAME_BYTES) {
+        fail rpc_error(-32602, "${method.name} syntax must contain 1 to $RPC_NAME_BYTES UTF-8 bytes")
+    }
+    .DocumentCreate { text, syntax }
+}
+
+priv fn rpc_document_id_params(
+    reader: RpcReader,
+    params: std.json.Value
+) -> RpcOperation fails { Error } {
+    let document_id = ""
+    if reader == .DocumentShow {
+        let target: red.config.OpenLocationTarget = .Current
+        rpc_fields(params, "RpcDocumentShowParams", ["document_id", "target"], ["document_id"]) { key, value =>
+            if key == "document_id" { document_id = rpc_string(value)? }
+            else { target = decode_location_target(data_from_json(value))? }
+        }?
+        return .DocumentShow { document_id, target }
+    }
+    rpc_fields(params, "RpcDocumentWatchParams", ["document_id"], ["document_id"]) { _, value =>
+        document_id = rpc_string(value)?
+    }?
+    if reader == .DocumentWatch { .DocumentWatch(move document_id) } else { .DocumentUnwatch(move document_id) }
+}
+
+priv fn rpc_document_params(
+    reader: RpcReader,
+    params: std.json.Value,
+    command_document: Option<red.text.buffer.BufferId>,
+    current_document: red.text.buffer.BufferId
+) -> RpcOperation fails { Error, red.system.json_rpc.RpcErrorObject } {
+    let target = RpcDocumentTarget {}
+    let path: Option<str> = .None
+    let transaction_id = ""
+    let revision = ""
+    let label = "plugin edit"
+    let edits: Vec<DocumentEdit> = []
+    let schema = rpc_document_schema(reader)
+    rpc_fields(params, schema.name, schema.fields, schema.required) { key, value =>
+        match key {
+            "path" => path = rpc_optional_string(value)?,
+            "document_id" => target.document_id = rpc_optional_string(value)?,
+            "include_document_id" => target.include_document_id = rpc_boolean(value)?,
+            "include_selection" => target.include_selection = rpc_boolean(value)?,
+            "allow_inactive" => target.allow_inactive = rpc_boolean(value)?,
+            "transaction_id" => transaction_id = rpc_string(value)?,
+            "expected_revision" => revision = rpc_string(value)?,
+            "label" => label = rpc_string(value)?,
+            "edits" => edits = rpc_list(value, rpc_document_edit)?,
+            _ => fail unknown_field(key, schema.fields),
+        }
+    }?
+    if reader == .DocumentSnapshot { return .Document { target, call: .DocumentSnapshot(move path) } }
+    if path.is_none() && target.document_id.is_none() && command_document is .Some(id) && id != current_document {
+        fail rpc_error(-32003, "current document changed during RPC command; use document_id or path")
+    }
+    if reader == .DocumentUndo {
+        return .Document { target, call: .DocumentUndo { path, transaction_id } }
+    }
+    let expected_revision = std.num.parse_u64(revision)
+        ?? fail rpc_error(-32602, "red/DocumentApply expected_revision must be a decimal u64 string")
+    .Document { target, call: .DocumentApply { path, expected_revision, label, edits } }
+}
+
+priv fn rpc_document_schema(reader: RpcReader) -> DecodeSchema {
+    match reader {
+        .DocumentApply => DecodeSchema {
+            name: "RpcDocumentApplyParams", required: ["expected_revision", "edits"],
+            fields: ["path", "document_id", "allow_inactive", "expected_revision", "label", "edits"]
+        },
+        .DocumentUndo => DecodeSchema {
+            name: "RpcDocumentUndoParams", required: ["transaction_id"],
+            fields: ["path", "document_id", "allow_inactive", "transaction_id"]
+        },
+        _ => DecodeSchema {
+            name: "RpcDocumentSnapshotParams",
+            fields: ["path", "document_id", "include_document_id", "include_selection"]
+        },
+    }
+}
+
+priv fn rpc_document_edit(value: std.json.Value) -> DocumentEdit fails { Error } {
+    let edit = DocumentEdit { range: red.text.undo.TextRange.default(), text: "" }
+    let fields = ["range", "text", "expected_text"]
+    // expected_text is optional by name but occupies a slot in a sequence.
+    let required = if value is .List(_) { fields.len() } else { fields.len() - 1 }
+    rpc_fields(value, "DocumentEdit", fields, fields[..required]) { key, field =>
+        match key {
+            "range" => edit.range = rpc_edit_range(field)?,
+            "text" => edit.text = rpc_string(field)?,
+            _ => edit.expected_text = rpc_optional_string(field)?,
+        }
+    }?
+    move edit
+}
+
+priv fn rpc_edit_range(value: std.json.Value) -> red.text.undo.TextRange fails { Error } {
+    let range = red.text.undo.TextRange.default()
+    let fields = ["start", "end"]
+    rpc_fields(value, "TextRange", fields, fields) { key, field =>
+        let position = red.text.undo.TextPosition.default()
+        let coords = ["line", "character"]
+        rpc_fields(field, "TextPosition", coords, coords) { coordinate, number =>
+            if coordinate == "line" { position.line = rpc_usize(number)? }
+            else { position.character = rpc_usize(number)? }
+        }?
+        if key == "start" { range.start = position } else { range.end = position }
+    }?
+    range
+}
+
+priv fn rpc_storage_params(
+    method: RpcMethod,
+    params: std.json.Value
+) -> RpcOperation fails { Error, red.system.json_rpc.RpcErrorObject } {
+    let write = method.reader == .StorageSet
+    let fields: Vec<str> = if write { ["key", "value"] } else { ["key"] }
+    let name = if write { "RpcStorageSetParams" } else { "RpcStorageKeyParams" }
+    let key = ""
+    let value: std.json.Value = .Null
+    rpc_fields(params, name, fields, fields) { field, item =>
+        if field == "key" { key = rpc_string(item)? }
+        else { value = item.clone() }
+    }?
+    if key.is_empty() || key.len() > RPC_NAME_BYTES || key.contains(":") || rpc_has_control(key) {
+        fail rpc_error(-32602,
+            "${method.name} key must contain 1 to $RPC_NAME_BYTES UTF-8 bytes without `:` or control characters")
+    }
+    if method.reader == .StorageGet { return .Shared(.GetStorage(move key)) }
+    if method.reader == .StorageDelete { return .StorageDelete(move key) }
+    if rpc_value_too_large(value)? {
+        fail rpc_error(-32602, "${method.name} value may not exceed $RPC_PLUGIN_VALUE_MAX_BYTES serialized bytes")
+    }
+    .Shared(.SetStorage { key, value })
+}
+
+priv fn rpc_panel_params(
+    method: RpcMethod,
+    params: std.json.Value
+) -> RpcOperation fails { Error, red.system.json_rpc.RpcErrorObject } {
+    let id = ""
+    let config = PanelConfig {}
+    let blocks: Vec<TextPanelBlock> = []
+    let schema = rpc_panel_schema(method.reader)
+    rpc_fields(params, schema.name, schema.fields, schema.required) { key, value =>
+        match key {
+            "id" => id = rpc_string(value)?,
+            "side" => config.side = decode_panel_side(data_from_json(value))?,
+            "width" => config.width = rpc_usize(value)?,
+            "title" => config.title = rpc_optional_string(value)?,
+            "actions" => config.header_actions = rpc_list(value) { item =>
+                decode_header_action(data_from_json(item))?
+            }?,
+            "blocks" => blocks = rpc_list(value) { item =>
+                decode_text_panel_block(data_from_json(item))?
+            }?,
+            _ => fail unknown_field(key, schema.fields),
+        }
+    }?
+    rpc_resource_id(method.name, id)?
+    if method.reader == .TextPanelFocus { return .Shared(.FocusPanel(move id)) }
+    if method.reader == .TextPanelDispose { return .Shared(.ClosePanel(move id)) }
+    if method.reader == .TextPanelSetContent { return .Shared(.UpdateTextPanel { id, blocks }) }
+    if config.width == 0 { fail rpc_error(-32602, "red/TextPanelCreate width must be greater than zero") }
+    rpc_validate_actions(method.name, config.header_actions)?
+    if method.reader == .TextPanelCreate { return .Shared(.CreateTextPanel { id, config }) }
+    .Shared(.SetTextPanelActions { id, actions: move config.header_actions })
+}
+
+priv fn rpc_panel_schema(reader: RpcReader) -> DecodeSchema {
+    match reader {
+        .TextPanelCreate => DecodeSchema {
+            name: "RpcTextPanelCreateParams", required: ["id"],
+            fields: ["id", "side", "width", "title", "actions"]
+        },
+        .TextPanelSetActions => DecodeSchema {
+            name: "RpcTextPanelSetActionsParams", fields: ["id", "actions"], required: ["id", "actions"]
+        },
+        .TextPanelSetContent => DecodeSchema {
+            name: "RpcTextPanelSetContentParams", fields: ["id", "blocks"], required: ["id", "blocks"]
+        },
+        _ => DecodeSchema { name: "RpcTextPanelParams", fields: ["id"], required: ["id"] },
+    }
+}
+
+priv fn rpc_resource_id(method: str, id: str) fails { red.system.json_rpc.RpcErrorObject } {
+    if helper_trim(id).is_empty() || id.len() > RPC_NAME_BYTES {
+        fail rpc_error(-32602, "$method id must contain 1 to $RPC_NAME_BYTES UTF-8 bytes")
+    }
+}
+
+priv fn rpc_validate_actions(
+    method: str,
+    actions: [TextPanelHeaderAction]
+) fails { red.system.json_rpc.RpcErrorObject } {
+    if actions.len() > MAX_RPC_TEXT_PANEL_ACTIONS {
+        fail rpc_error(-32602, "$method may contain at most $MAX_RPC_TEXT_PANEL_ACTIONS actions")
+    }
+    let events: Vec<Option<tty.Event>> = []
+    for i in 0..actions.len() {
+        let action = actions[i]
+        rpc_action_field(method, "id", action.id, RPC_ACTION_BYTES)?
+        rpc_action_field(method, "label", action.label, RPC_NAME_BYTES)?
+        if !action.key.is_empty() { rpc_action_field(method, "key", action.key, RPC_ACTION_BYTES)? }
+        // Panel actions have no trigger override, so UiAction parses the key itself.
+        let event = red.ui.UiAction.new("", action.key.clone(), "").event()
+        if !action.key.is_empty() && event.is_none() {
+            fail rpc_error(-32602, "$method action key is not a supported shortcut: ${action.key}")
+        }
+        events.push(if action.enabled { move event } else { .None })
+        if !action.group.is_empty() { rpc_action_field(method, "group", action.group, RPC_NAME_BYTES)? }
+        if !action.description.is_empty() {
+            rpc_action_field(method, "description", action.description, RPC_DESCRIPTION_BYTES)?
+        }
+        if action.compact_label is .Some(label) {
+            rpc_action_field(method, "compact_label", label, RPC_ACTION_BYTES)?
+        }
+        if (actions[..i].any { previous => previous.id == action.id }) {
+            fail rpc_error(-32602, "$method action id is duplicated: ${action.id}")
+        }
+    }
+    // All field and ID errors take precedence over duplicate shortcuts.
+    for i in 0..events.len() {
+        if events[i].is_some() && events[..i].any({ previous => previous == events[i] }) {
+            fail rpc_error(-32602, "$method action shortcut is duplicated: ${actions[i].key}")
+        }
+    }
+}
+
+priv fn rpc_action_field(
+    method: str,
+    field: str,
+    value: str,
+    limit: u64
+) fails { red.system.json_rpc.RpcErrorObject } {
+    if helper_trim(value).is_empty() || value.len() > limit {
+        fail rpc_error(-32602, "$method action $field must contain 1 to $limit UTF-8 bytes")
+    }
+}
+
+priv fn rpc_display_params(
+    method: RpcMethod,
+    params: std.json.Value
+) -> RpcOperation fails { Error, red.system.json_rpc.RpcErrorObject } {
+    let text = ""
+    if method.reader == .MessageShow {
+        let severity: red.config.Severity = .Info
+        rpc_fields(params, "RpcMessageShowParams", ["message", "severity"], ["message"]) { key, value =>
+            if key == "message" { text = rpc_string(value)? }
+            else {
+                let variants = ["info", "success", "warning", "error"]
+                severity = match decode_variant(data_from_json(value), variants)? {
+                    "success" => .Success,
+                    "warning" => .Warning,
+                    "error" => .Error,
+                    _ => .Info,
+                }
+            }
+        }?
+        rpc_single_line(method.name, "message", text, RPC_MESSAGE_BYTES)?
+        return .MessageShow { message: move text, severity }
+    }
+    let side: RpcStatuslineSide = .Right
+    rpc_fields(params, "RpcStatuslineSetParams", ["text", "side"], ["text"]) { key, value =>
+        if key == "text" { text = rpc_string(value)? }
+        else if decode_variant(data_from_json(value), ["left", "right"])? == "left" { side = .Left }
+    }?
+    rpc_single_line(method.name, "text", text, RPC_NAME_BYTES)?
+    .StatuslineSet { text, side }
+}
+
+priv fn rpc_issue_params(
+    method: RpcMethod,
+    params: std.json.Value
+) -> RpcOperation fails { Error, red.system.json_rpc.RpcErrorObject } {
+    let key = ""
+    let message = ""
+    let remedy = ""
+    rpc_fields(params, "RpcIssueParams", ["key", "message", "remedy"], ["key"]) { field, value =>
+        match field {
+            "key" => key = rpc_string(value)?,
+            "message" => message = rpc_string(value)?,
+            _ => remedy = rpc_string(value)?,
+        }
+    }?
+    rpc_single_line(method.name, "key", key, RPC_NAME_BYTES)?
+    if method.reader == .IssueResolve { return .Shared(.ResolveIssue(move key)) }
+    rpc_single_line(method.name, "message", message, RPC_MESSAGE_BYTES)?
+    rpc_single_line(method.name, "remedy", remedy, RPC_MESSAGE_BYTES)?
+    .Shared(.PublishIssue { key, message, remedy })
+}
+
+priv fn rpc_single_line(
+    method: str,
+    field: str,
+    value: str,
+    limit: u64
+) fails { red.system.json_rpc.RpcErrorObject } {
+    if helper_trim(value).is_empty() {
+        fail rpc_error(-32602, "$method $field must contain a non-whitespace character")
+    }
+    if value.len() > limit { fail rpc_error(-32602, "$method $field may not exceed $limit UTF-8 bytes") }
+    if rpc_has_control(value) { fail rpc_error(-32602, "$method $field may not contain control characters") }
+}
+
+priv fn rpc_has_control(value: str) -> bool {
+    for c in value.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return true }
+    }
+    false
+}
+
+priv fn rpc_picker_params(
+    method: str,
+    params: std.json.Value
+) -> RpcOperation fails { Error, red.system.json_rpc.RpcErrorObject } {
+    let id = ""
+    let title: Option<str> = .None
+    let items: Vec<red.config.PickerItem> = []
+    rpc_fields(params, "RpcPickerOpenParams", ["id", "title", "items"], ["id", "items"]) { key, value =>
+        match key {
+            "id" => id = rpc_string(value)?,
+            "title" => title = rpc_optional_string(value)?,
+            _ => items = rpc_list(value, rpc_picker_item)?,
+        }
+    }?
+    rpc_resource_id(method, id)?
+    if items.len() > MAX_RPC_PICKER_ITEMS {
+        fail rpc_error(-32602, "$method may contain at most $MAX_RPC_PICKER_ITEMS items")
+    }
+    .Picker { id, title, items }
+}
+
+priv fn rpc_picker_item(value: std.json.Value) -> red.config.PickerItem fails { Error } {
+    let item = red.config.PickerItem { id: "", label: "" }
+    let fields = ["id", "label", "detail", "data"]
+    rpc_fields(value, "RpcPickerItem", fields, ["id", "label"]) { key, field =>
+        match key {
+            "id" => item.id = rpc_string(field)?,
+            "label" => item.label = rpc_string(field)?,
+            "detail" => item.detail = rpc_optional_string(field)?,
+            _ => item.data = field.clone(),
+        }
+    }?
+    move item
+}

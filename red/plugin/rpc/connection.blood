@@ -63,14 +63,6 @@ priv struct RpcWait {
     priv timeout_ns: u64
 }
 
-priv enum RpcClosing {
-    Shutdown { key: str, grace_ns: u64 }
-    Exit { deadline: u64, grace_ns: u64 }
-    Grace(u64)
-    ProtocolError(u64)
-    Stopping
-}
-
 /// Feed submission results back before the next event. Written tickets
 /// are cumulative. The final frame needs acknowledgement before stop/grace.
 pub enum RpcInput {
@@ -99,6 +91,7 @@ pub enum RpcEffect {
 pub struct RpcConnection {
     priv generation: u64
     priv phase: RpcPhase = .Starting
+    priv version_selected: bool = false
     priv sequence: red.system.json_rpc.Sequence
     priv waiting: red.system.json_rpc.Waiting<str, u64, RpcWait, ()>
     priv replies: std.BTreeMap<u64, RpcReplySlot> = std.BTreeMap.new()
@@ -107,11 +100,15 @@ pub struct RpcConnection {
     priv incoming_bytes: u64 = 0
     priv effects: Vec<RpcEffect> = []
     priv outgoing_bytes: u64 = 0
+    priv queued_frames: u64 = 0
     priv writes: Vec<(u64, u64)> = []
     priv submitting_bytes: u64 = 0
+    priv submitting_final: bool = false
+    priv retry_final: bool = false
     priv final_frame: Option<Vec<u8>> = .None
     priv final_ticket: Option<u64> = .None
     priv closing: Option<RpcClosing> = .None
+    priv shutdown_key: Option<str> = .None
     priv reason: Option<str> = .None
     priv diagnostics: str = ""
     priv forced: bool = false
@@ -121,7 +118,16 @@ pub struct RpcConnection {
 /// environment have already been checked. Use Lines/Close, Tail and Leader.
 /// Children time out a stalled head write and own the two-second reap budget.
 pub fn rpc_program_spec(move command: red.system.children.Spec) -> red.system.children.Spec {
-    todo.port("src/plugin/rpc.rs:515 spawn")
+    command.stdin = .Pipe {
+        messages: MAX_OUTSTANDING_REQUESTS, bytes: MAX_QUEUED_BYTES,
+        write_timeout_ns: .Some(RPC_WRITE_TIMEOUT_NS)
+    }
+    command.stdout = .Lines { limit: MAX_RPC_FRAME_BYTES, overflow: .Close }
+    command.stderr = .Tail(red.system.children.MAX_DIAGNOSTIC_BYTES)
+    command.events = MAX_OUTSTANDING_REQUESTS
+    command.event_bytes = MAX_QUEUED_BYTES
+    command.end = .Leader
+    move command
 }
 
 pub fn RpcConnection.new(generation: u64) -> RpcConnection {
@@ -135,22 +141,29 @@ pub fn RpcConnection.generation(connection: RpcConnection) -> u64 { connection.g
 
 pub fn RpcConnection.phase(connection: RpcConnection) -> RpcPhase { connection.phase }
 
-/// Earliest request, final write or shutdown grace deadline.
-pub fn RpcConnection.deadline(connection: RpcConnection) -> Option<u64> {
-    todo.port("src/plugin/rpc.rs:700 receive_response")
-}
-
 pub fn RpcConnection.advance(mut connection: RpcConnection, move input: RpcInput, now: u64) {
-    todo.port("src/plugin/rpc.rs:988 supervise_child")
+    if connection.phase == .Closed { return }
+    match move input {
+        .Tick => rpc_tick(mut connection, now),
+        .Submitted(result) => rpc_submitted(mut connection, result),
+        .Child(event) => rpc_child_event(mut connection, move event, now),
+    }
 }
 
 pub fn RpcConnection.next_effect(mut connection: RpcConnection) -> Option<RpcEffect> {
-    todo.port("src/plugin/rpc.rs:746 write_messages")
+    if connection.submitting_bytes != 0 { return .None }
+    if connection.effects.try_remove(0) is .Some(effect) {
+        if effect is .Write(bytes) { connection.submitting_bytes = bytes.len() }
+        return .Some(move effect)
+    }
+    rpc_next_final(mut connection)
 }
 
 /// Pop in wire order. Only notifications release their byte charge here.
 pub fn RpcConnection.take_incoming(mut connection: RpcConnection) -> Option<RpcIncoming> {
-    todo.port("src/plugin/rpc.rs:938 route_message")
+    let (message, bytes) = connection.incoming.try_remove(0)?
+    if message is .Notification(_) { connection.incoming_bytes -= bytes }
+    .Some(move message)
 }
 
 /// Return the PLUGIN id_key. Start the deadline on queue admission. On timeout close with
@@ -163,7 +176,23 @@ pub fn RpcConnection.begin_request(
     timeout_ns: u64,
     now: u64
 ) -> str fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:481 begin_request")
+    rpc_check_params(method, params)?
+    let id = rpc_reserve(mut connection, method) catch {
+        Error { message } => fail rpc_failure(mut connection, move message),
+    }
+    let key = red.system.json_rpc.id_key(red.system.json_rpc.PLUGIN.rules, id)
+        ?? fail rpc_failure(mut connection, "RPC request id space is exhausted")
+    let frame = rpc_call(method, move params, move .Some(move id))
+    rpc_enqueue(mut connection, frame)?
+
+    let entry = red.system.json_rpc.Entry {
+        server: connection.generation, deadline: .At(now.saturating_add(timeout_ns)),
+        origin: RpcWait { method: method.clone(), timeout_ns }, purpose: ()
+    }
+    connection.waiting.insert(key.clone(), move entry) catch {
+        red.system.json_rpc.DuplicateId {} => fail rpc_failure(mut connection, "duplicate RPC request id"),
+    }
+    move key
 }
 
 /// Starts initialize. Validate the returned version and declarations before
@@ -174,15 +203,23 @@ pub fn RpcConnection.request_initialize(
     timeout_ns: u64,
     now: u64
 ) -> str fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:626 request_initialize")
+    let value = std.json.Value.parse(std.json.encode(params))
+        ?? fail Error { message: "invalid RPC initialization parameters" }
+    connection.begin_request("initialize", move value, timeout_ns, now)?
 }
 
 pub fn RpcConnection.finish_initialize(mut connection: RpcConnection) fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:644 finish_initialize")
+    if connection.phase != .Initializing || !connection.version_selected {
+        fail Error { message: "RPC connection was initialized more than once" }
+    }
+    connection.phase = .Ready
+    connection.notify("initialized", move std.json.object().finish())?
 }
 
 pub fn RpcConnection.notification_size(method: str, params: std.json.Value) -> u64 fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:600 notification_size")
+    rpc_check_params(method, params)?
+    let frame = rpc_call(method, params.clone(), move .None)
+    rpc_encode(frame)?.len()
 }
 
 pub fn RpcConnection.notify(
@@ -190,7 +227,9 @@ pub fn RpcConnection.notify(
     method: str,
     move params: std.json.Value
 ) fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:607 notify")
+    rpc_check_params(method, params)?
+    rpc_ensure_ready(connection)?
+    rpc_enqueue(mut connection, rpc_call(method, move params, move .None))?
 }
 
 /// Sends exactly one result or error for this request. Check the entire
@@ -200,20 +239,234 @@ pub fn RpcConnection.respond(
     token: RpcReplyToken,
     move result: Result<std.json.Value, red.system.json_rpc.RpcErrorObject>
 ) fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:123 respond")
+    if token.generation != connection.generation || connection.phase is .Closing | .Closed {
+        fail Error { message: "RPC connection closed" }
+    }
+    let .Some(slot) = connection.replies.remove(token.serial) else {
+        fail Error { message: "RPC host request already answered" }
+    }
+    connection.incoming_bytes -= slot.bytes
+    let value = match move result {
+        .Ok(value) => move value,
+        .Err(error) => return rpc_send_error(mut connection, move slot.id, move error)?,
+    }
+    let response = rpc_response(slot.id.clone(), "result", move value)
+    let bytes = red.system.json_rpc.encode_frame(red.system.json_rpc.PLUGIN, response) catch {
+        red.system.json_rpc.Error.TooLarge { .. } => return rpc_send_error(
+            mut connection, move slot.id, rpc_response_too_large(slot.method)
+        )?,
+        problem => fail rpc_failure(mut connection, rpc_wire_error(problem)),
+    }
+    rpc_enqueue_bytes(mut connection, move bytes)?
 }
 
-/// Request shutdown, then send exit after success. Start grace only after
-/// Written covers exit. Kill and reap on expiry. Closed reports forced exit.
-pub fn RpcConnection.shutdown(
+priv fn rpc_send_error(
     mut connection: RpcConnection,
-    timeout_ns: u64,
-    grace_ns: u64,
-    now: u64
+    move id: std.json.Value,
+    move error: red.system.json_rpc.RpcErrorObject
 ) fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:652 shutdown")
+    rpc_enqueue(mut connection, rpc_response(move id, "error", rpc_error_value(move error)))?
 }
 
-priv fn format_close_message(reason: str, diagnostics: str) -> str {
-    if diagnostics.is_empty() { reason.clone() } else { "$reason: $diagnostics" }
+priv fn rpc_check_params(method: str, params: std.json.Value) fails { Error } {
+    if helper_trim(method).is_empty() { fail Error { message: "RPC method is empty" } }
+    red.system.json_rpc.ensure_named_params(params) catch {
+        problem => fail Error { message: rpc_wire_error(problem) },
+    }
+}
+
+priv fn rpc_ensure_ready(connection: RpcConnection) fails { Error } {
+    if connection.phase != .Ready {
+        fail Error { message: "RPC plugin sent a host call before initialization" }
+    }
+}
+
+priv fn rpc_reserve(mut connection: RpcConnection, method: str) -> std.json.Value fails { Error } {
+    if connection.phase == .Starting && method == "initialize" {
+        connection.phase = .Initializing
+    } else if connection.phase != .Ready {
+        fail Error { message: "RPC connection is not accepting `$method` requests" }
+    } else if method == "initialize" {
+        fail Error { message: "RPC connection was initialized more than once" }
+    }
+    if connection.waiting.len() >= MAX_OUTSTANDING_REQUESTS {
+        fail Error { message: "RPC connection already has $MAX_OUTSTANDING_REQUESTS outstanding requests" }
+    }
+    red.system.json_rpc.next_id(connection.sequence, red.system.json_rpc.PLUGIN.ids)
+        ?? fail Error { message: "RPC request id space is exhausted" }
+}
+
+// Move large bodies into their envelopes. ObjectBuilder.push would copy them.
+priv fn rpc_call(
+    method: str,
+    move params: std.json.Value,
+    move id: Option<std.json.Value>
+) -> std.json.Value {
+    let keys: Vec<str> = ["jsonrpc", "method", "params"]
+    let values: Vec<std.json.Value> = [.Str("2.0"), .Str(method.clone()), move params]
+    if move id is .Some(value) {
+        keys.push("id")
+        values.push(move value)
+    }
+    .Object { keys: move keys.items, values: move values.items }
+}
+
+priv fn rpc_response(
+    move id: std.json.Value,
+    key: str,
+    move value: std.json.Value
+) -> std.json.Value {
+    let keys: Vec<str> = ["jsonrpc", "id", key.clone()]
+    let values: Vec<std.json.Value> = [.Str("2.0"), move id, move value]
+    .Object { keys: move keys.items, values: move values.items }
+}
+
+priv fn rpc_error_value(move error: red.system.json_rpc.RpcErrorObject) -> std.json.Value {
+    let keys: Vec<str> = ["code", "message"]
+    let values: Vec<std.json.Value> = [std.json.Value.from_i64(error.code), .Str(move error.message)]
+    if move error.data is .Some(data) {
+        keys.push("data")
+        values.push(move data)
+    }
+    .Object { keys: move keys.items, values: move values.items }
+}
+
+priv fn rpc_wire_error(problem: red.system.json_rpc.Error) -> str {
+    match problem {
+        .InvalidJson { detail, .. } | .InvalidEnvelope { detail, .. } => detail.clone(),
+        .TooLarge { .. } => "RPC frame exceeds $MAX_RPC_FRAME_BYTES bytes",
+        .InvalidUtf8 => "RPC plugin returned invalid JSON",
+        .IdExhausted => "RPC request id space is exhausted",
+    }
+}
+
+priv fn rpc_encode(frame: std.json.Value) -> Vec<u8> fails { Error } {
+    red.system.json_rpc.encode_frame(red.system.json_rpc.PLUGIN, frame) catch {
+        problem => fail Error { message: rpc_wire_error(problem) },
+    }
+}
+
+priv fn rpc_enqueue(mut connection: RpcConnection, frame: std.json.Value) fails { Error } {
+    let bytes = rpc_encode(frame) catch {
+        Error { message } => fail rpc_failure(mut connection, move message),
+    }
+    rpc_enqueue_bytes(mut connection, move bytes)?
+}
+
+priv fn rpc_enqueue_bytes(
+    mut connection: RpcConnection,
+    move bytes: Vec<u8>
+) fails { Error } {
+    if bytes.len() > MAX_QUEUED_BYTES - connection.outgoing_bytes {
+        fail rpc_failure(mut connection, "RPC outbound byte budget is exhausted")
+    }
+    if connection.queued_frames >= MAX_OUTSTANDING_REQUESTS {
+        fail rpc_failure(mut connection, "RPC writer queue rejected a frame: no available capacity")
+    }
+    connection.queued_frames += 1
+    connection.outgoing_bytes += bytes.len()
+    connection.effects.push(.Write(move bytes))
+}
+
+priv fn rpc_read_frame(
+    mut connection: RpcConnection,
+    message: red.system.children.Message,
+    now: u64
+) {
+    let bytes = message.bytes.view_of()
+    if message.boundary is .Limit | .Oversized(_) || bytes.len() > MAX_RPC_FRAME_BYTES {
+        return rpc_fail(mut connection, "RPC frame exceeds $MAX_RPC_FRAME_BYTES bytes")
+    }
+    if message.boundary == .Partial || bytes.is_empty() || bytes[bytes.len() - 1] != '\n' {
+        return rpc_fail(mut connection, "RPC frame ended before a newline")
+    }
+    // The shared decoder counts LF itself, including any CR in the body.
+    let decoded = red.system.json_rpc.decode(red.system.json_rpc.PLUGIN, bytes[..bytes.len() - 1]) catch {
+        problem => return rpc_damage(mut connection, move problem, now),
+    }
+    let .Some(frame) = decoded else { return }
+    match move frame {
+        .Answer { id, envelope } => rpc_answer(mut connection, id, move envelope, false, now),
+        .Error { id: .Some(id), envelope } => rpc_answer(mut connection, id, move envelope, true, now),
+        .Error { id: .None, .. } => {},
+        .Request { id, method, params } => {
+            rpc_inbound(mut connection, move .Some(move id), move method, move params, bytes.len())
+        },
+        .Notification { method, params } => {
+            rpc_inbound(mut connection, move .None, move method, move params, bytes.len())
+        },
+    }
+}
+
+priv fn rpc_inbound(
+    mut connection: RpcConnection,
+    move id: Option<std.json.Value>,
+    move method: str,
+    move params: std.json.Value,
+    bytes: u64
+) {
+    rpc_ensure_ready(connection) catch {
+        Error { message } => return rpc_fail(mut connection, move message),
+    }
+    if bytes > MAX_QUEUED_BYTES - connection.incoming_bytes {
+        return rpc_fail(mut connection, "RPC inbound byte budget is exhausted")
+    }
+    if id.is_some() && connection.replies.len() >= MAX_OUTSTANDING_REQUESTS {
+        return rpc_fail(mut connection, "RPC has too many outstanding host requests")
+    }
+    if connection.incoming.len() >= MAX_OUTSTANDING_REQUESTS {
+        return rpc_fail(mut connection, "RPC incoming queue is full")
+    }
+
+    let incoming: RpcIncoming = if move id is .Some(key) {
+        let serial = connection.next_reply
+        if serial == std.u64.MAX { return rpc_fail(mut connection, "RPC reply id space is exhausted") }
+        connection.next_reply += 1
+        let reply = RpcReplyToken { generation: connection.generation, serial }
+        connection.replies.insert(serial, RpcReplySlot { id: move key, method: method.clone(), bytes })
+        .Request(RpcHostRequest { method, params, reply })
+    } else {
+        .Notification(RpcNotification { method, params })
+    }
+    connection.incoming_bytes += bytes
+    connection.incoming.push((move incoming, bytes))
+}
+
+priv fn rpc_answer(
+    mut connection: RpcConnection,
+    id: std.json.Value,
+    move envelope: std.json.Value,
+    is_error: bool,
+    now: u64
+) {
+    let key = red.system.json_rpc.id_key(red.system.json_rpc.PLUGIN.rules, id) ?? return
+    if connection.waiting.get_view(key).is_none() { return }
+    let outcome: red.system.json_rpc.Outcome<red.system.json_rpc.RpcErrorObject> = if is_error {
+        let error = rpc_take_field(move envelope, "error")
+        let .Some(.Str(message)) = error.get_view("message") else { return }
+        let .Some(number) = error.get_view("code") else { return }
+        let code = number.as_i64() ?? return
+        let data: Option<std.json.Value> = try error.get("data")
+        if data is .Some(.Null) { data = .None }
+        .Error(red.system.json_rpc.RpcErrorObject { code, message: message.clone(), data })
+    } else {
+        .Answer(rpc_take_field(move envelope, "result"))
+    }
+    if connection.phase == .Initializing && outcome is .Answer(value) {
+        if !(value.get_view("protocol_version") is .Some(version) && version.as_u64() == .Some(1)) {
+            return rpc_fail(mut connection, "RPC plugin did not select protocol version 1")
+        }
+        connection.version_selected = true
+    }
+    rpc_settle(mut connection, move key, move outcome, now)
+}
+
+priv fn rpc_take_field(move envelope: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys, values } = move envelope else { return .Null }
+    let values = move values
+    while values.len() > 0 {
+        let field = values.pop()
+        if keys.get(values.len()) == name { return move field }
+    }
+    .Null
 }
