@@ -35,7 +35,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **Code keeps its colors when a picker closes.** Rust red forgets them for the conversation behind the picker, because it swaps the text but not the colors. Improvement 24 asks for one view that's swapped as a whole, which fixes it.
 
 - **I corrected five translated tests of the registry.** Rust's versions use Husk plugins. We had turned them into Lua and still expected what red does with Husk. The recordings show what it does with Lua plugins in the same cases. Commit e299cfe.
-- **On a Linux disk, 26 recorded file operations are left out of the comparison,** along with the sizes of folders. They name `A.TXT` or `DIR` for something called `a.txt` or `dir`, and on the Mac that made the recordings that's the same file. On a Mac everything is still compared. Commit 77172a6.
+- **On a Linux disk, 35 of the 866 recorded file operations are left out of the comparison,** along with the sizes of folders. They use names that differ only by case, such as `a.txt` and `A.TXT`, and on the Mac that made the recordings those are the same file. A test keeps count of them, and on a Mac everything is still compared. Commit 77172a6 had 26 of them, the Linux run showed the other nine.
 
 ## Questions for you
 
