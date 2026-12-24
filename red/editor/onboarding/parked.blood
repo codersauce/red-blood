@@ -8,6 +8,8 @@ priv struct ParkedView {
     priv buffer: red.text.buffer.BufferId
     priv windows: red.editing.window.WindowManager
     priv zoom: Option<FocusTarget>
+    /// Cursors that a snapshot moved into the text, as they were.
+    priv moved: Vec<WindowPlace> = []
 }
 
 /// Shows other windows for an exercise. Call it before the practice buffer opens, so that no journal hears of it.
@@ -29,25 +31,48 @@ priv fn exclude_from_journal(mut documents: Documents, exercise: Option<red.text
     documents.journal = .Some(move journal)
 }
 
-/// Exchanges the exercise with the user's own windows, buffer and registers. A second call undoes the first.
-priv fn swap_parked_view(mut editor: Editor) {
+/// Shows the user's own windows, buffer and registers for a moment, to save them. Then call show_practice_again.
+priv fn show_own_view(mut editor: Editor) {
+    let .Some(practice) = exchange_views(mut editor) else { return }
+    let moved = repair_windows(editor.documents, mut editor.screen, practice)
+    let assert .Some(parked) = editor.onboarding.parked.take()
+    parked.moved = move moved
+    editor.onboarding.parked = .Some(move parked)
+}
+
+/// Text that is short only for now, such as during a program's edit, mustn't cost the user their place.
+priv fn show_practice_again(mut editor: Editor) {
     let .Some(parked) = editor.onboarding.parked.take() else { return }
+    let moved = std.mem.take(mut parked.moved)
+    editor.onboarding.parked = .Some(move parked)
+    editor.screen.window_manager.windows_mut { mut windows =>
+        for pane in mut windows {
+            for place in moved { if place.window == pane.id { place.put_back(mut pane) } }
+        }
+    }
+    let _ = exchange_views(mut editor)
+}
+
+priv fn exchange_views(mut editor: Editor) -> Option<red.text.buffer.BufferId> {
+    let .Some(parked) = editor.onboarding.parked.take() else { return .None }
+    let practice = parked.practice
     let shown = current_buffer(editor.documents).id()
-    let index = buffer_index(editor.documents, parked.buffer) ?? own_buffer_index(editor.documents, parked.practice)
+    let index = buffer_index(editor.documents, parked.buffer) ?? own_buffer_index(editor.documents, practice) ?? 0
     let _ = set_active_index_without_history(mut editor.documents, index)
     parked.buffer = shown
     std.mem.swap(mut editor.screen.window_manager, mut parked.windows)
     std.mem.swap(mut editor.screen.zoomed_pane, mut parked.zoom)
-    if shown == parked.practice { repair_windows(editor.documents, mut editor.screen, parked.practice) }
     editor.onboarding.parked = .Some(move parked)
+    // As in Rust red, what the user copies in the tour stays in their registers.
     if editor.onboarding.lesson.take() is .Some(lesson) {
         std.mem.swap(mut editor.registers.values, mut lesson.original_registers)
         editor.onboarding.lesson = .Some(move lesson)
     }
+    .Some(practice)
 }
 
-priv fn own_buffer_index(documents: Documents, practice: red.text.buffer.BufferId) -> u64 {
-    documents.buffers.find_index({ buffer => buffer.id() != practice }) ?? 0
+priv fn own_buffer_index(documents: Documents, practice: red.text.buffer.BufferId) -> Option<u64> {
+    documents.buffers.find_index { buffer => buffer.id() != practice }
 }
 
 /// Ends the exercise and shows the user's own windows again.
@@ -65,7 +90,7 @@ priv fn return_from_practice(
     }
     forget_practice_buffer(mut editor, practice, services)
     exclude_from_journal(mut editor.documents, .None)
-    repair_windows(editor.documents, mut editor.screen, practice)
+    let _ = repair_windows(editor.documents, mut editor.screen, practice)
     // The terminal may have another size by now.
     resize_terminal_surface(
         editor.documents, mut editor.screen, mut editor.changes, editor.screen.size.0, editor.screen.size.1
@@ -92,31 +117,65 @@ priv fn forget_practice_buffer(
     }
 }
 
-/// Meanwhile a plugin or a program may have closed or changed what the user's windows showed.
-priv fn repair_windows(documents: Documents, mut screen: Screen, practice: red.text.buffer.BufferId) {
-    let other: view red.text.buffer.Buffer = documents.buffers[own_buffer_index(documents, practice)]
+/// Meanwhile a plugin or a program may have closed or changed what the user's windows showed. Returns the places
+/// that it had to change. While only the exercise is open, there's nothing to show instead.
+priv fn repair_windows(
+    documents: Documents,
+    mut screen: Screen,
+    practice: red.text.buffer.BufferId
+) -> Vec<WindowPlace> {
+    let moved: Vec<WindowPlace> = []
+    let .Some(own) = own_buffer_index(documents, practice) else { return move moved }
+    let other: view red.text.buffer.Buffer = documents.buffers[own]
     let vx = window(screen).vx
     screen.window_manager.windows_mut { mut windows =>
         for pane in mut windows {
             let shown = buffer_index(documents, pane.buffer_id)
             if shown.is_none() { pane.show_buffer(other.id(), other.pos, other.vtop, vx) }
-            clamp_window(documents.buffers[shown ?? own_buffer_index(documents, practice)], mut pane)
+            let place = WindowPlace.of(pane)
+            if clamp_window(documents.buffers[shown ?? own], mut pane) { moved.push(place) }
         }
+    }
+    move moved
+}
+
+/// Where a window's cursor was, and what was scrolled out.
+@derive(Copy)
+priv struct WindowPlace {
+    priv window: red.editing.window.WindowId
+    priv cx: u64
+    priv cy: u64
+    priv vtop: u64
+    priv vleft: u64
+    priv skipcol: u64
+}
+
+priv fn WindowPlace.of(pane: red.editing.window.Window) -> WindowPlace {
+    WindowPlace {
+        window: pane.id, cx: pane.cx, cy: pane.cy, vtop: pane.vtop, vleft: pane.vleft, skipcol: pane.skipcol
     }
 }
 
+priv fn WindowPlace.put_back(place: WindowPlace, mut pane: red.editing.window.Window) {
+    pane.cx = place.cx
+    pane.cy = place.cy
+    pane.vtop = place.vtop
+    pane.vleft = place.vleft
+    pane.skipcol = place.skipcol
+}
+
 /// Puts a cursor beyond the text back into it. What's scrolled out sideways may be gone then, too.
-priv fn clamp_window(buffer: red.text.buffer.Buffer, mut pane: red.editing.window.Window) {
+priv fn clamp_window(buffer: red.text.buffer.Buffer, mut pane: red.editing.window.Window) -> bool {
     let last = buffer.last_navigable_line()
     let line = std.num.min(pane.vtop + pane.cy, last)
     let columns = if buffer.line_without_ending(line) is .Some(text) {
         graphemes_in(text, pane.cx.saturating_add(1))
     } else { 0u64 }
-    let moved = line != pane.vtop + pane.cy || pane.cx > columns
+    if line == pane.vtop + pane.cy && pane.cx <= columns { return false }
     pane.vtop = std.num.min(pane.vtop, line)
     pane.cy = line - pane.vtop
-    if !moved { return }
     pane.cx = std.num.min(pane.cx, columns.saturating_sub(1))
     pane.skipcol = 0
     pane.vleft = 0
+    true
 }
