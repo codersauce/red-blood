@@ -20,6 +20,8 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     crate::lsp::client::recorder::run(&lsp, &rpc)?;
     std::fs::write(rpc.join("plugin.jsonl"), lines(crate::plugin::rpc::recorder::answers()?))?;
     std::fs::write(rpc.join("codex.jsonl"), lines(crate::codex::recorder::answers()?))?;
+    std::fs::write(lsp.join("copilot_sessions.jsonl"), lines(crate::copilot::recorder::sessions()?))?;
+    std::fs::write(lsp.join("copilot_files.jsonl"), lines(crate::copilot::recorder::allowed()?))?;
     std::fs::write(lsp.join("workspace_edits.jsonl"), lines(crate::lsp::workspace_edit::recorder::run()?))?;
     Ok(())
 }
