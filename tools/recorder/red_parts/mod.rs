@@ -62,7 +62,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         return crate::editor::recorder::completion::run(&root.join("red/editor/fixtures"));
     }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "cache") {
-        return crate::editor::recorder::diagnostic_cache::run(&root.join("red/fixtures/diagnostic_cache.jsonl"));
+        return crate::editor::recorder::diagnostic_cache::run(&root.join("red/editor/fixtures/diagnostic_cache.jsonl"));
     }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "everyday") {
         return everyday::run(root);
@@ -85,7 +85,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         ui::run(&root.join("red/ui/fixtures"))?;
         dialogs::run(&root.join("red/ui/fixtures"))?;
         crate::editor::recorder::completion::run(&root.join("red/editor/fixtures"))?;
-        crate::editor::recorder::diagnostic_cache::run(&root.join("red/fixtures/diagnostic_cache.jsonl"))?;
+        crate::editor::recorder::diagnostic_cache::run(&root.join("red/editor/fixtures/diagnostic_cache.jsonl"))?;
         rendered::run(root)?;
         everyday::run(root)?;
         palette::run(root)?;
