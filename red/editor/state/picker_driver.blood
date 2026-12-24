@@ -1,0 +1,85 @@
+// Interactive file discovery from src/editor.rs. An embedding loop can supply
+// its own host with a reader waker. Otherwise the size timer collects replies.
+namespace red.editor
+
+priv bundle PickerLoop = {
+    ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.PickerWorker
+}
+
+priv fn run_picker_loop(
+    mut editor: Editor,
+    mut services: Services,
+    mut trace: Trace
+) needs { PickerLoop } fails { Error } {
+    if services.pickers.is_some() {
+        run_interactive(mut editor, mut services, mut trace)?
+        return
+    }
+    let driver = std.sys.Poll.open() catch { error => fail Error { message: error.kind.message() } }
+    let wake = driver.waker(std.sys.Token { raw: 1 }) catch {
+        error => {
+            std.sys.Poll.close(mut driver) catch {
+                bad => fail Error { message: "${error.kind.message()}, ${bad.kind.message()}" },
+            }
+            fail Error { message: error.kind.message() }
+        },
+    }
+    let host = PickerHost.new(red.ui.PickerWorkers.new(wake, wake))
+    std.sys.Waker.release(move wake)
+    let workspace = red.search.WorkspaceSearch.from_env()
+    let slot = Mutex.new<Option<std.sys.Poller>>(.Some(move driver))
+    let workers: view red.ui.PickerWorkers = host.workers
+    let (saver, writer) = red.system.save.Saver.new<DialogSetting>()
+    let result = scope {
+        let queue = Mutex.new(move saver)
+        let writing = fork { writer.run() }
+        let task = fork { drive_pickers(workers, slot, workspace) }
+        let result = try run_with_picker_host(mut editor, mut services, mut trace, host, queue)
+        if services.picker_colors is .Some(colors) { colors.requests.close() }
+        editor.shutdown_pickers(host)
+        let finished = try red.system.save.Saver.finish(Mutex.into_inner(move queue))
+        std.tasks.Task.join_ok(move writing)
+        let served = std.tasks.Task.join_ok(move task)
+        if finished.is_err() { Result<(), Error>.Err(Error { message: "settings writer stopped" }) }
+        else if served is .Err(error) { Result<(), Error>.Err(Error { message: error.kind.message() }) } else { move result }
+    }
+    red.system.save.Worker.close(move writer)
+    PickerHost.close(move host)
+    assert Mutex.into_inner(move slot).is_none()
+    (move result)?
+}
+
+priv fn drive_pickers(
+    workers: red.ui.PickerWorkers,
+    slot: Mutex<Option<std.sys.Poller>>,
+    workspace: red.search.WorkspaceSearch
+) -> Result<(), std.sys.IoError> needs { red.ui.PickerWorker } {
+    let assert .Some(driver) = slot.with { pending => pending.take() }
+    let driver = move driver
+    let result = try workers.serve(mut driver, workspace)
+    let closed = try std.sys.Poll.close(mut driver)
+    if result.is_err() { move result } else { move closed }
+}
+
+// Borrow the local host without letting it escape through the caller's Services.
+// The process ID allocators must survive the loop, including on failure.
+priv fn run_with_picker_host(
+    mut editor: Editor,
+    mut services: Services,
+    mut trace: Trace,
+    host: PickerHost,
+    queue: Mutex<red.system.save.Saver<DialogSetting>>
+) needs { PickerLoop } fails { Error } {
+    let active = Services {
+        pickers: .Some(host), layout_writer: .Some(queue), session: services.session, children: services.children,
+        workspace_search: services.workspace_search, settings_writer: services.settings_writer,
+        picker_colors: services.picker_colors, now: services.now,
+        buffer_ids: std.mem.replace(mut services.buffer_ids, red.text.buffer.BufferIds.new()),
+        window_ids: std.mem.replace(mut services.window_ids, red.editing.window.WindowIds.new())
+    }
+    let result = try run_interactive(mut editor, mut active, mut trace)
+    services.now = active.now
+    services.buffer_ids = move active.buffer_ids
+    services.window_ids = move active.window_ids
+    (move result)?
+}
