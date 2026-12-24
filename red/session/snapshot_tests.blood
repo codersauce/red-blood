@@ -1,0 +1,225 @@
+// Schema-2 compatibility with src/session.rs, using the unmodified Rust editor recordings.
+namespace red.session
+
+@derive(std.Json)
+priv struct RecordedSession {
+    priv crash: RecordedGenerations
+    priv workspace: Option<RecordedGenerations>
+}
+
+@derive(std.Json)
+priv struct RecordedGenerations {
+    priv latest: str
+    priv previous: Option<str>
+}
+
+// Bound both the size and count of the generated mutations.
+priv const DAMAGE_SAMPLES: u64 = 200
+priv const RECORDING_LIMIT: u64 = 64 * 1024
+
+test "schema 2 preserves the JSON values and field order of every Rust generation" {
+    provide { std.sys.Host } {
+        for text in recorded_snapshots()? {
+            check_round_trip(text)?
+        }
+    }
+}
+
+test "a cut snapshot is invalid and no single byte mutation traps" {
+    provide { std.sys.Host } {
+        for text in recorded_snapshots()? {
+            let bytes = std.bytes.of_str(text)
+            assert bytes.len() >= DAMAGE_SAMPLES && bytes.len() <= RECORDING_LIMIT
+            for i in 0..DAMAGE_SAMPLES {
+                let at = i * (bytes.len() - 1) / (DAMAGE_SAMPLES - 1)
+                assert (try decode_snapshot(bytes[..at])) is .Err(.Invalid(_))
+                let old = bytes[at]
+                bytes[at] ^= (i + 1).to_u8()
+                let _ = try decode_snapshot(bytes)
+                bytes[at] = old
+            }
+        }
+    }
+}
+
+priv fn recorded_snapshots() -> Vec<str> needs { std.sys.Fs, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lines = std.sys.Fs.read_text("red/session/fixtures/snapshots.jsonl")?.lines()
+    assert lines.len() == 13
+    let files: Vec<str> = []
+    for line in lines {
+        let row = std.json.decode<RecordedSession>(line)?
+        collect_generations(mut files, move row.crash)
+        if move row.workspace is .Some(workspace) { collect_generations(mut files, move workspace) }
+    }
+    move files
+}
+
+priv fn collect_generations(mut files: Vec<str>, move saved: RecordedGenerations) {
+    files.push(move saved.latest)
+    if move saved.previous is .Some(previous) { files.push(move previous) }
+}
+
+priv fn check_round_trip(text: str) needs { std.r#test.Asserts } fails { Error, std.json.Bad } {
+    let snapshot = decode_snapshot(text)?
+    let bytes = encode_snapshot(snapshot)?
+    // Value equality includes member order, duplicates and exact number spelling.
+    assert std.json.Value.parse_bytes(bytes)? == std.json.Value.parse(text)?
+    let cached = cache_snapshot(snapshot)?
+    assert assemble_snapshot(snapshot, cached)? == bytes
+}
+
+priv fn cache_snapshot(
+    snapshot: SessionSnapshot
+) -> std.BTreeMap<SnapshotPart, Vec<u8>> fails { Error } {
+    let cache = std.BTreeMap.new<SnapshotPart, Vec<u8>>()
+    for part in SNAPSHOT_TAIL { cache.insert(part, encode_snapshot_part(snapshot, part)?) }
+    cache.insert(.Workspace, encode_snapshot_part(snapshot, .Workspace)?)
+    for buffer in snapshot.buffers {
+        let part = SnapshotPart.Buffer(buffer_identity(snapshot, buffer.index))
+        cache.insert(part, encode_snapshot_part(snapshot, part)?)
+    }
+    cache.insert(.Journal, encode_snapshot_part(snapshot, .Journal)?)
+    move cache
+}
+
+test "older snapshots use Rust defaults for missing state and omit absent opaque fields" {
+    provide { std.sys.Host } {
+        for text in recorded_snapshots()? {
+            let old = older_snapshot(text, false)?
+            let expected = older_snapshot(text, true)?
+            let snapshot = decode_snapshot(old)?
+            let encoded = encode_snapshot(snapshot)?
+            assert std.json.Value.parse_bytes(encoded)? == std.json.Value.parse(expected)?
+            assert assemble_snapshot(snapshot, cache_snapshot(snapshot)?)? == encoded
+            check_round_trip(expected)?
+        }
+    }
+}
+
+// Construct the old input and the migrated object directly from the recording.
+// The added defaults are the values in session.rs::tests::snapshot.
+priv fn older_snapshot(text: str, migrated: bool) -> str fails { std.json.Bad } {
+    let input = std.json.Cursor.new(text)
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field("version", input.field("version")?.as_u64()?)
+    if migrated { out.field_u64("generation", 0) }
+    out.field("cwd", input.field("cwd")?.as_str()?)
+    out.field("saved_at_ms", input.field("saved_at_ms")?.as_u64()?)
+    let buffers = input.field("buffers")?
+    out.field_array("buffers") { array =>
+        while buffers.next_elem()? is .Some(buffer) {
+            array.begin_object()
+            for name in ["index", "path", "contents", "dirty", "revision", "cursor_x",
+                "cursor_y", "viewport_top", "undo_history"] {
+                array.field(name, buffer.field(name)?.decode<std.json.Value>()?)
+            }
+            if migrated { array.field_null("disk_contents") }
+            array.end_object()
+        }
+    }
+    out.field("current_buffer_index", input.field("current_buffer_index")?.as_u64()?)
+    out.field("window_layout", input.field("window_layout")?.decode<std.json.Value>()?)
+    if migrated {
+        out.field_object("registers") { _ => () }
+        out.field_array("jumps") { _ => () }
+        out.field_u64("jump_index", 0)
+        for name in ["window_jumps", "local_marks", "global_marks", "special_marks", "last_visual_selections"] {
+            out.field_array(name) { _ => () }
+        }
+        out.field_null("agent_transcript")
+        out.field_bool("agent_session_resumable", false)
+    }
+    out.end_object()
+    out.finish()
+}
+
+test "unknown top level session fields survive for plugin migration" {
+    provide { std.sys.Host } {
+        // session.rs:2175 plus an opaque number whose spelling cannot pass through f64.
+        let extra = r#","former_plugin":{"version":1,"reviews":[1,2]},"opaque":[null,18446744073709551617,1.2300e-11]}"#
+        for text in recorded_snapshots()? {
+            let prefix: view str = text[..text.len() - 1]
+            check_round_trip("$prefix$extra")?
+            check_round_trip("$prefix,\"$JOURNAL_FIELD\":null}")?
+            check_round_trip("$prefix,\"$JOURNAL_FIELD\":{\"version\":99,\"other\":18446744073709551617}}")?
+        }
+    }
+}
+
+test "journal checkpoints round trip without parsing active history and cached headers stay fresh" {
+    provide { std.sys.Host } {
+        for text in recorded_snapshots()? {
+            let input = std.json.Cursor.new(text)
+            let generation = input.field("generation")?.as_u64()?
+            let buffers = input.field("buffers")?
+            let entries: Vec<str> = []
+            while buffers.next_elem()? is .Some(buffer) {
+                let index = buffer.field("index")?.as_u64()?
+                let id = index + 100
+                entries.push("{\"id\":$id,\"index\":$index,\"active_history\":\"{\",\"active_insert_end\":null}")
+            }
+            let prefix: view str = text[..text.len() - 1]
+            let journal = "{\"version\":1,\"generation\":$generation,\"position\":{\"stream\":{\"high\":1,\"low\":2,\"base_generation\":$generation},\"sequence\":0},\"next_buffer_id\":1000,\"buffers\":[${std.text.join(entries, ",")}]}"
+            let extended = "$prefix,\"$JOURNAL_FIELD\":$journal}"
+            check_round_trip(extended)?
+            let snapshot = decode_snapshot(extended)?
+            let cache = cache_snapshot(snapshot)?
+            let .Some(checkpoint) = std.mem.take(mut snapshot.journal) else {
+                assert false
+                return
+            }
+            snapshot.generation += 1
+            snapshot.saved_at_ms += 1
+            checkpoint.generation = snapshot.generation
+            snapshot.journal = .Some(move checkpoint)
+            snapshot.buffers.reverse()
+            assert assemble_snapshot(snapshot, cache)? == encode_snapshot(snapshot)?
+            let _ = cache.remove(.Layout)
+            assert (try assemble_snapshot(snapshot, cache)) is .Err(_)
+        }
+    }
+}
+
+test "omitted undo window and jump defaults restore the recorded values" {
+    provide { std.sys.Host } {
+        for text in recorded_snapshots()? {
+            // The unnamed-buffer plugin owns a second layout. Only the editor's
+            // layout has Serde defaults, so the plugin payload stays verbatim.
+            let plugins = text.find(",\"plugin_extensions\":")?
+            let editor: view str = text[..plugins]
+            let fields = editor.to_owned().replace(",\"root_revision\":0", "")
+                .replace(",\"max_nodes\":10000", "")
+                .replace(",\"skipcol\":0", "")
+                .replace(",\"wrap\":true", "")
+                .replace(",\"previous_context\":null", "")
+                .replace(",\"buffer_index\":null", "")
+                .replace(",\"char_index\":null", "")
+            let old = "$fields${text[plugins..]}"
+            assert old != text
+            let restored = decode_snapshot(old)?
+            let bytes = encode_snapshot(restored)?
+            assert std.json.Value.parse_bytes(bytes)? == std.json.Value.parse(text)?
+            assert assemble_snapshot(restored, cache_snapshot(restored)?)? == bytes
+        }
+    }
+}
+
+test "refreshing one cached buffer recovers the complete Rust recording" {
+    provide { std.sys.Host } {
+        let files = recorded_snapshots()?
+        let earlier = decode_snapshot(files[0])?
+        for text in files {
+            let snapshot = decode_snapshot(text)?
+            let current = std.mem.replace(mut snapshot.buffers[0], earlier.buffers[0].clone())
+            let cache = cache_snapshot(snapshot)?
+            snapshot.buffers[0] = move current
+            let key = SnapshotPart.Buffer(snapshot.buffers[0].index)
+            cache.insert(key, encode_snapshot_part(snapshot, key)?)
+            let bytes = assemble_snapshot(snapshot, cache)?
+            assert bytes == encode_snapshot(snapshot)?
+            assert std.json.Value.parse_bytes(bytes)? == std.json.Value.parse(text)?
+        }
+    }
+}

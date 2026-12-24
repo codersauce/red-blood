@@ -1,0 +1,249 @@
+// Generation choice from src/session.rs and src/session/generation.rs.
+// Supply the two open files as in Rust's select, without the store's publication machinery.
+namespace red.session
+
+test "indeterminate version beyond the read limit blocks rotation" {
+    provide { std.sys.MemFs } {
+        let bytes = r#"{"old_field":[],"version":120}"#
+        std.sys.write_text(LATEST, bytes)?
+        let file = std.sys.Fs.open(LATEST, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert (try check_prefix(file, bytes.len(), 12)) is .Err(.Unsupported(_))
+    }
+}
+
+test "workspace history reads the cwd before an incomplete buffer payload" {
+    // src/session/workspace.rs:236 seeds_only_known_workspaces_without_claiming_or_reading_buffers.
+    provide { std.sys.MemFs } {
+        let folder = "/workspace"
+        std.sys.write_text(LATEST, "{\"version\":2,\"generation\":3,\"cwd\":\"$folder\",\"buffers\":[")?
+        let file = std.sys.Fs.open(LATEST, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert workspace_path(file) == .Some(std.path.OsPath.from_str(folder))
+    }
+}
+
+test "future snapshot versions fail without mutation" {
+    provide { std.sys.MemFs } {
+        let future = generation_snapshot("future")
+        future.version = SESSION_SCHEMA_VERSION + 1
+        let bytes = encode_snapshot(future)?
+        std.sys.Fs.write(LATEST, bytes)?
+        assert (try choose_file(.Recover)) is .Err(.Invalid(message)) && message.contains("newer than supported")
+        assert (try choose_file(.Rotate)) is .Err(.Unsupported(message)) && message.contains("newer than supported")
+        assert std.sys.Fs.read(LATEST)? == bytes
+    }
+}
+
+test "rotation protects either future generation even after a schema change" {
+    provide { std.sys.MemFs } {
+        let valid = encode_snapshot(generation_snapshot("usable"))?
+        let version = SESSION_SCHEMA_VERSION + 1
+        let future = std.bytes.of_str("{\"other\":[true],\"version\":$version}")
+        for latest in [true, false] {
+            let future_name = if latest { LATEST } else { PREVIOUS }
+            let valid_name = if latest { PREVIOUS } else { LATEST }
+            std.sys.Fs.write(future_name, future)?
+            std.sys.Fs.write(valid_name, valid)?
+            check_chosen(.Recover, !latest, "usable")?
+            assert (try choose_file(.Rotate)) is .Err(.Unsupported(message)) && message.contains("newer than supported")
+            assert std.sys.Fs.read(future_name)? == future
+            assert std.sys.Fs.read(valid_name)? == valid
+        }
+    }
+}
+
+test "crash during snapshot keeps a loadable generation" {
+    provide { std.sys.MemFs } {
+        // AfterRotate in the Rust store has moved the first snapshot to previous.
+        std.sys.Fs.write(PREVIOUS, encode_snapshot(generation_snapshot("first"))?)?
+        check_chosen(.Recover, false, "first")?
+        std.sys.Fs.write(LATEST, encode_snapshot(generation_snapshot("second"))?)?
+        check_chosen(.Recover, true, "second")?
+    }
+}
+
+test "corrupt latest never replaces the last known good snapshot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(PREVIOUS, encode_snapshot(generation_snapshot("first"))?)?
+        std.sys.write_text(LATEST, "not a snapshot")?
+        check_chosen(.Rotate, false, "first")?
+        std.sys.Fs.write(LATEST, encode_snapshot(generation_snapshot("third"))?)?
+        check_chosen(.Recover, true, "third")?
+        assert read_test_generation(PREVIOUS, .Recover)?.buffers[0].contents == "first"
+    }
+}
+
+test "empty latest snapshot falls back to the previous snapshot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write(PREVIOUS, encode_snapshot(generation_snapshot("known good"))?)?
+        let empty = generation_snapshot("empty latest")
+        empty.buffers.clear()
+        std.sys.Fs.write(LATEST, encode_snapshot(empty)?)?
+        check_chosen(.Recover, false, "known good")?
+    }
+}
+
+test "corrupt undo trees fall back to the previous snapshot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.write(PREVIOUS, encode_snapshot(generation_snapshot("known good"))?)?
+        let latest = generation_snapshot("corrupt latest")
+        let cursor = red.text.undo.CursorSnapshot.default()
+        let history = red.text.undo.UndoHistory.default()
+        for i in 0..2 {
+            history.begin_transaction(move "insert", cursor)
+            let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, i))
+            let text = if i == 0 { "x" } else { "y" }
+            history.record_replace(range, i, move "", move text)
+            assert history.commit_transaction(cursor)
+        }
+        latest.buffers[0].undo_history = move history
+        let original = std.text.from_utf8(encode_snapshot(latest)?)?
+        std.sys.write_text(LATEST, original)?
+        check_chosen(.Recover, true, "corrupt latest")?
+        let corruptions = undo_corruptions(original)?
+        assert corruptions.len() == 12
+        for damaged in corruptions {
+            assert damaged != original
+            let _ = std.json.Value.parse(damaged)?
+            std.sys.write_text(LATEST, damaged)?
+            check_chosen(.Recover, false, "known good")?
+            check_chosen(.Rotate, false, "known good")?
+            std.sys.Fs.write(LATEST, encode_snapshot(generation_snapshot("replacement"))?)?
+            check_chosen(.Recover, true, "replacement")?
+        }
+    }
+}
+
+// The twelve independent edits in session.rs:2351. Keep the transaction IDs
+// from this run and change just the first edit for the overflow cases.
+priv fn undo_corruptions(original: str) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let history = std.json.Cursor.new(original).field("buffers")?.index(0)?.field("undo_history")?
+    let nodes = history.field("nodes")?
+    let first = nodes.index(0)?.field("transaction")?
+    let second = nodes.index(1)?.field("transaction")?
+    let id = first.field("id")?.as_str()?
+    let duplicate = second.field("id")?.as_str()?
+    let active = std.text.from_utf8_slice(second.raw()?)?.replace("\"after_revision\":2", "\"after_revision\":1")
+    let selection = std.text.from_utf8_slice(history.field("branch_selection")?.raw()?)?
+    let point = r#"{"line":0,"character":0}"#
+    let line = "{\"line\":${std.u64.MAX},\"character\":0}"
+    let column = "{\"line\":0,\"character\":${std.u64.MAX}}"
+    [
+        original.replace("\"current\":1", "\"current\":999"),
+        original.replace("\"parent\":0", "\"parent\":999"),
+        original.replace("\"children\":[1]", "\"children\":[0]"),
+        original.replace("\"root_children\":[0]", "\"root_children\":[999]"),
+        original.replace(selection, "{\"${std.u64.MAX}\":999}"),
+        original.replace(duplicate, id),
+        original.replace(point, line).replace("\"new_text\":\"x\"", "\"new_text\":\"\\n\""),
+        original.replace(point, column),
+        original.replace("\"next_revision\":3", "\"next_revision\":${std.u64.MAX}"),
+        original.replace("\"current_revision\":2", "\"current_revision\":1"),
+        original.replace("\"before_revision\":1", "\"before_revision\":0"),
+        original.replace("\"active_transaction\":null", "\"active_transaction\":$active"),
+    ]
+}
+
+priv fn generation_snapshot(contents: str) -> SessionSnapshot {
+    let buffer = SessionBufferSnapshot {
+        index: 0, path: .None, contents: contents.clone(), dirty: true, revision: 1,
+        cursor_x: 0, cursor_y: 0, viewport_top: 0, undo_history: red.text.undo.UndoHistory.default()
+    }
+    let layout = red.editing.window.WindowManagerSnapshot {
+        active_window_id: 0, root: .Window { buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0 }
+    }
+    SessionSnapshot.editor_view(move "/workspace", 1, move [move buffer], 0, move layout, move .None)
+}
+
+priv fn check_chosen(
+    access: Access,
+    latest: bool,
+    contents: str
+) needs { std.sys.Fs, std.r#test.Asserts } fails { Error, NotFound } {
+    let selected = choose_file(access)?.get()?
+    assert selected.is_latest == latest
+    assert selected.snapshot.buffers[0].contents == contents
+}
+
+priv fn choose_file(access: Access) -> Option<Generation> needs { std.sys.Fs } fails { Error } {
+    select_generation(access) { name => try read_test_generation(name, access) }?
+}
+
+priv fn read_test_generation(
+    name: str,
+    access: Access
+) -> SessionSnapshot needs { std.sys.Fs } fails { Error } {
+    let file = std.sys.Fs.open(name, .Read) catch { error => fail .Io(error) }
+    defer std.sys.Fs.close_quiet(move file)
+    decode(file, access)?
+}
+
+test "identical reviewed sources are deduplicated and validated" {
+    // inline_history.rs:635. Changing the retained source leaves its key stale.
+    let source = "same\n"
+    let id = std.enc.hex_str(std.crypto.sha256(source))
+    let saved = std.json.Value.parse("{\"sources\":{\"$id\":\"same\\n\"}}")?
+    assert (try validate_inline_history(saved)).is_ok()
+    let changed = std.json.Value.parse("{\"sources\":{\"$id\":\"same\\nx\"}}")?
+    assert (try validate_inline_history(changed)) is .Err(.Invalid(_))
+}
+
+test "agent handoff is a separate bounded result" {
+    // inline_assist.rs:330. Embed the result in inline_history.rs's test conversation.
+    let valid = r#"{"needs_agent":"Update both functions."}"#
+    let mixed = r#"{"needs_agent":"Update both functions.","replacement":"changed"}"#
+    assert (try validate_inline_history(saved_conversation(valid)?)).is_ok()
+    assert (try validate_inline_history(saved_conversation(mixed)?)).is_err()
+    for reason in ["", "x".repeat(4097), "hidden${std.text.from_scalar(0x202e)}"] {
+        let result = "{\"needs_agent\":${std.json.encode(reason)}}"
+        assert (try validate_inline_history(saved_conversation(result)?)).is_err()
+    }
+}
+
+test "inline expansion schema is bounded and cannot choose a file" {
+    // inline_assist.rs:305
+    let scope = r#""start_line":2,"end_line":3,"expected_revision":4,"before":"one\ntwo\n","reason":"Update the helper.""#
+    let input = "{\"expanded_scope\":{$scope},\"replacement\":\"changed\\n\"}"
+    assert (try validate_inline_history(saved_conversation(input)?)).is_ok()
+    for invalid in [
+        input.replace("\"start_line\":2", "\"start_line\":2,\"path\":\"other.c\""),
+        input.replace("\"start_line\":2", "\"start_line\":0"),
+        input.replace("\"end_line\":3", "\"end_line\":4"),
+        input.replace("one\\ntwo\\n", "x".repeat(65_537)),
+        input.replace("changed\\n", "one\\ntwo\\n"),
+        input.replace("Update the helper.", ""),
+    ] {
+        assert (try validate_inline_history(saved_conversation(invalid)?)).is_err()
+    }
+}
+
+test "inline comments reject invalid ranges controls and unknown fields" {
+    // inline_assist.rs:349,374
+    let valid = r#"{"comments":[{"start_line":1,"end_line":2,"message":"A useful note"}]}"#
+    assert (try validate_inline_history(saved_conversation(valid)?)).is_ok()
+    for comment in [
+        r#"{"start_line":0,"message":"note"}"#,
+        r#"{"start_line":2,"end_line":1,"message":"note"}"#,
+        r#"{"start_line":1,"message":"\u001b[31mhidden"}"#,
+        r#"{"start_line":1,"message":"   "}"#,
+        "{\"start_line\":1,\"message\":\"${"x".repeat(4097)}\"}",
+        r#"{"start_line":1,"message":"note","path":"elsewhere"}"#,
+    ] {
+        let input = "{\"comments\":[$comment]}"
+        assert (try validate_inline_history(saved_conversation(input)?)).is_err()
+    }
+}
+
+priv fn saved_conversation(result: str) -> std.json.Value fails { std.json.Bad } {
+    let point = r#"{"line":0,"character":0}"#
+    let range = "{\"start\":$point,\"end\":$point}"
+    let history = """
+        {"conversations":[{"id":"first","cwd":"/workspace","file":"src/main.rs","turns":[{
+            "request_id":"oldest","created_at_ms":0,"prompt":"Explain this","before":"source",
+            "original_range":$range,"state":"completed","result":$result,
+            "location":{"file":"src/main.rs","range":$range,"start_char":0,"end_char":0}
+        }]}]}
+        """
+    std.json.Value.parse(history)?
+}
