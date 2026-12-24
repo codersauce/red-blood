@@ -1,0 +1,243 @@
+// Shutdown, pipe failure and diagnostics from src/plugin/rpc.rs:652–680,
+// 746–868 and 988–1085. The clock advances only at an explicit input.
+namespace red.plugin
+
+test "The child owns line framing, the stalled head write and the stderr tail" {
+    // src/plugin/rpc.rs:22–27,515–578
+    let spec = rpc_program_spec(red.system.children.Spec { argv: [std.bytes.Bytes.from_vec(move b"rpc-test")] })
+    assert spec.stdout == .Lines { limit: 8_388_608, overflow: .Close }
+    assert spec.stderr == .Tail(16_384)
+    assert spec.stdin == .Pipe { messages: 64, bytes: 16_777_216, write_timeout_ns: .Some(10_000_000_000) }
+    assert spec.end == .Leader
+}
+
+test "A normal exit retains only the last sixteen KiB of stderr" {
+    let connection = rpc_test_ready()?
+    rpc_test_exit(mut connection, 2, 3)?
+    connection.advance(move .Child(.Written(4)), 0)
+    // The Tail decoder emits only this suffix. Rust trims after eviction,
+    // and decodes a split first character lossily (rpc.rs:1024–1026,1051–1063).
+    let bytes: Vec<u8> = [0xa9]
+    let suffix = "x".repeat(16_382)
+    bytes.push_bytes(suffix)
+    bytes.push('\n')
+    connection.advance(move .Child(.Output {
+        stream: .Stderr, message: red.system.children.Message { bytes, boundary: .Complete }
+    }), 1)
+    connection.advance(move .Child(rpc_test_finished(.Code(0))), 1)
+    let assert .Some(.Closed(.Ok(report))) = connection.next_effect()
+    assert !report.forced
+    assert report.diagnostics == "�$suffix"
+    assert connection.phase() == .Closed
+}
+
+test "Exit grace starts only when the final ticket has been written" {
+    let connection = rpc_test_ready()?
+    rpc_test_exit(mut connection, 2, 3)?
+    assert connection.deadline() == .Some(10_000_000_000)
+    connection.advance(move .Tick, RPC_TEST_TIMEOUT)
+    assert connection.next_effect().is_none()
+    connection.advance(move .Child(.Written(4)), RPC_TEST_TIMEOUT)
+    assert connection.deadline() == .Some(4_000_000_000)
+    connection.advance(move .Tick, 3_999_999_999)
+    assert connection.next_effect().is_none()
+    connection.advance(move .Tick, 4_000_000_000)
+    assert connection.next_effect() is .Some(.Stop)
+    connection.advance(move .Child(rpc_test_finished(.Signal(9))), 4_000_000_001)
+    let assert .Some(.Closed(.Ok(report))) = connection.next_effect()
+    assert report.forced
+    assert report.diagnostics.is_empty()
+    assert connection.next_effect().is_none()
+}
+
+test "Exit can retry a full mailbox until its write deadline" {
+    let connection = rpc_test_ready()?
+    rpc_test_shutdown(mut connection, 2, 3)?
+    let frame = rpc_test_bytes(mut connection)
+    connection.advance(move .Submitted(.Err(.Full)), 0)
+    assert connection.deadline() == .Some(10_000_000_000)
+    connection.advance(move .Tick, 1)
+    assert rpc_test_bytes(mut connection) == frame
+    connection.advance(move .Submitted(.Ok(4)), 1)
+    connection.advance(move .Tick, 10_000_000_000)
+    // src/plugin/rpc.rs:420–426, total deadline while awaiting acknowledgement.
+    rpc_test_stopped(mut connection, "RPC write timed out after 10000 ms", 10_000_000_000)
+}
+
+test "The writer reports a stalled head frame" {
+    let connection = rpc_test_ready()?
+    connection.notify("test/event", move .Null)?
+    let _ = rpc_test_submit(mut connection, 3, 0)
+    connection.advance(move .Child(.InputFailed(.TimedOut)), 10_000_000_000)
+    // src/plugin/rpc.rs:756–759
+    rpc_test_stopped(mut connection, "RPC frame write timed out after 10000 ms", 10_000_000_000)
+}
+
+test "Malformed JSON gets one parse error before stopping" {
+    let connection = rpc_test_ready()?
+    rpc_test_line(mut connection, "{", 0)
+    let frame = rpc_test_submit(mut connection, 3, 0)
+    // src/plugin/rpc.rs:847–856
+    rpc_test_frame(frame, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}"#)
+    assert connection.next_effect().is_none()
+    connection.advance(move .Child(.Written(3)), 1)
+    rpc_test_stopped(mut connection, "RPC plugin returned invalid JSON", 1)
+}
+
+test "An invalid envelope echoes its ID and cannot wait forever for acknowledgement" {
+    let connection = rpc_test_ready()?
+    rpc_test_line(mut connection, r#"{"jsonrpc":"1.0","id":7,"method":"initialize"}"#, 0)
+    let frame = rpc_test_submit(mut connection, 3, 0)
+    // src/plugin/rpc.rs:859–877
+    rpc_test_frame(frame, r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32600,"message":"invalid request"}}"#)
+    connection.advance(move .Tick, 9_999_999_999)
+    assert connection.next_effect().is_none()
+    connection.advance(move .Tick, 10_000_000_000)
+    rpc_test_stopped(mut connection, "RPC message has an invalid jsonrpc version", 10_000_000_000)
+}
+
+test "A partial final line stops without an error reply" {
+    let connection = rpc_test_ready()?
+    let message = rpc_test_output(.Stdout, r#"{"jsonrpc":"2.0","id":"1","result":null}"#, .Partial)
+    connection.advance(move .Child(move message), 0)
+    // src/plugin/rpc.rs:822
+    rpc_test_stopped(mut connection, "RPC frame ended before a newline", 0)
+}
+
+test "A host call before initialization fails the connection" {
+    let connection = RpcConnection.new(1)
+    rpc_test_line(mut connection, r#"{"jsonrpc":"2.0","method":"initialized"}"#, 0)
+    assert connection.take_incoming().is_none()
+    // src/plugin/rpc.rs:271–275,953
+    rpc_test_stopped(mut connection, "RPC plugin sent a host call before initialization", 0)
+}
+
+test "Shutdown is refused before initialization and after close" {
+    let connection = RpcConnection.new(1)
+    let assert .Err(error) = try connection.shutdown(RPC_TEST_TIMEOUT, RPC_TEST_TIMEOUT, 0)
+    // src/plugin/rpc.rs:230,657
+    assert error.message == "RPC connection is not accepting `shutdown` requests"
+    let connection = rpc_test_initializing()?
+    let assert .Err(error) = try connection.shutdown(RPC_TEST_TIMEOUT, RPC_TEST_TIMEOUT, 0)
+    assert error.message == "RPC connection is not accepting `shutdown` requests"
+    let connection = rpc_test_ready()?
+    rpc_test_graceful(mut connection, 2, 3)?
+    assert (try connection.shutdown(RPC_TEST_TIMEOUT, RPC_TEST_TIMEOUT, 1)).is_err()
+    assert connection.next_effect().is_none()
+}
+
+test "A child that exits during initialization disconnects its waiter" {
+    let connection = rpc_test_initializing()?
+    connection.advance(move .Child(rpc_test_finished(.Code(1))), 0)
+    // src/plugin/rpc.rs:308–323,1039
+    let reason = "RPC plugin exited with exit status: 1"
+    let assert .Some(.Response { key, outcome: .Disconnected(message) }) = connection.next_effect()
+    assert key == "s:1"
+    assert message == reason
+    rpc_test_close_error(mut connection, reason)
+}
+
+test "Unexpected stdout EOF fails a ready connection and keeps the first reason" {
+    let connection = rpc_test_ready()?
+    connection.advance(move .Child(.Closed { stream: .Stdout, error: .None, leader: .None }), 0)
+    assert connection.phase() == .Closing
+    connection.advance(move .Child(.InputFailed(.TimedOut)), 1)
+    // src/plugin/rpc.rs:790
+    rpc_test_stopped(mut connection, "RPC plugin closed stdout", 1)
+    connection.advance(move .Tick, 2)
+    assert connection.next_effect().is_none()
+}
+
+test "Shutdown still needs a successful answer and a successful exit" {
+    let connection = rpc_test_ready()?
+    connection.shutdown(RPC_TEST_TIMEOUT, RPC_TEST_TIMEOUT, 0)?
+    let _ = rpc_test_write(mut connection, 3, 0)
+    connection.advance(move .Tick, RPC_TEST_TIMEOUT)
+    // src/plugin/rpc.rs:657,726
+    rpc_test_stopped(mut connection, "RPC request `shutdown` timed out after 2000 ms", RPC_TEST_TIMEOUT)
+
+    let connection = rpc_test_ready()?
+    rpc_test_exit(mut connection, 2, 3)?
+    connection.advance(move .Child(.Written(4)), 0)
+    connection.advance(move .Child(rpc_test_finished(.Code(1))), 1)
+    // src/plugin/rpc.rs:1038–1039
+    rpc_test_close_error(mut connection, "RPC plugin exited with exit status: 1")
+}
+
+test "Shutdown cannot be restarted while exiting or closing" {
+    let exiting = rpc_test_ready()?
+    rpc_test_exit(mut exiting, 2, 3)?
+    assert exiting.phase() == .ShuttingDown
+    assert (try exiting.shutdown(RPC_TEST_TIMEOUT, RPC_TEST_TIMEOUT, 1)).is_err()
+
+    let closing = rpc_test_ready()?
+    closing.advance(move .Child(.Closed { stream: .Stdout, error: .None, leader: .None }), 0)
+    assert closing.phase() == .Closing
+    assert (try closing.shutdown(RPC_TEST_TIMEOUT, RPC_TEST_TIMEOUT, 1)).is_err()
+    // src/plugin/rpc.rs:790,283–305. The first error survives a second close.
+    rpc_test_stopped(mut closing, "RPC plugin closed stdout", 1)
+}
+
+test "A child exiting during an ordinary request fails its waiter once" {
+    let connection = rpc_test_ready()?
+    let pending = rpc_test_request(mut connection, "test/peer", 2, RPC_TEST_TIMEOUT)?
+    connection.advance(move .Child(rpc_test_finished(.Code(0))), 1)
+    let assert .Some(.Response { key, outcome: .Disconnected(reason) }) = connection.next_effect()
+    assert key == pending
+    // src/plugin/rpc.rs:1036–1041. Even exit status zero is unexpected here.
+    assert reason == "RPC plugin exited with exit status: 0"
+    rpc_test_close_error(mut connection, reason)
+}
+
+test "An ordinary full mailbox stops without retrying" {
+    let connection = rpc_test_ready()?
+    connection.notify("test/event", move .Null)?
+    let _ = rpc_test_bytes(mut connection)
+    connection.advance(move .Submitted(.Err(.Full)), 0)
+    assert connection.next_effect() is .Some(.Stop)
+    connection.advance(move .Child(rpc_test_finished(.Signal(9))), 1)
+    let assert .Some(.Closed(.Err(error))) = connection.next_effect()
+    // src/plugin/rpc.rs:387. The suffix comes from Tokio's channel error.
+    assert error.message.starts_with("RPC writer queue rejected a frame: ")
+    assert connection.next_effect().is_none()
+}
+
+priv fn rpc_test_shutdown(
+    mut connection: RpcConnection,
+    id: u64,
+    ticket: u64
+) needs { std.r#test.Asserts } fails { Error } {
+    connection.shutdown(RPC_TEST_TIMEOUT, RPC_TEST_TIMEOUT, 0)?
+    let request = rpc_test_write(mut connection, ticket, 0)
+    rpc_test_frame(request, "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":\"$id\",\"params\":null}")
+    rpc_test_answer(mut connection, "$id", "null", 0)
+    assert connection.phase() == .ShuttingDown
+}
+
+priv fn rpc_test_exit(
+    mut connection: RpcConnection,
+    id: u64,
+    ticket: u64
+) needs { std.r#test.Asserts } fails { Error } {
+    rpc_test_shutdown(mut connection, id, ticket)?
+    let exit = rpc_test_submit(mut connection, ticket + 1, 0)
+    rpc_test_frame(exit, r#"{"jsonrpc":"2.0","method":"exit","params":null}"#)
+    assert connection.next_effect().is_none()
+}
+
+priv fn rpc_test_graceful(
+    mut connection: RpcConnection,
+    id: u64,
+    ticket: u64
+) needs { std.r#test.Asserts } fails { Error } {
+    rpc_test_exit(mut connection, id, ticket)?
+    connection.advance(move .Child(.Written(ticket + 1)), 0)
+    connection.advance(move .Child(.Closed { stream: .Stdout, error: .None, leader: .None }), 1)
+    connection.advance(move .Child(rpc_test_output(.Stderr, "fixture exited\n", .Complete)), 1)
+    connection.advance(move .Child(rpc_test_finished(.Code(0))), 1)
+    let assert .Some(.Closed(.Ok(report))) = connection.next_effect()
+    assert !report.forced
+    assert report.diagnostics == "fixture exited"
+    assert connection.phase() == .Closed
+    assert connection.next_effect().is_none()
+}

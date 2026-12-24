@@ -1,0 +1,181 @@
+// Registry command cases from src/plugin/registry.rs:2980,3056,3331
+// and the delayed command in tests/rpc_connection/editor.rs:409–459.
+namespace red.plugin
+
+test "RPC command messages use the existing print action" {
+    let value = std.json.Value.parse(r#"{"message":"hello"}"#)?
+    let assert .Some(.Messages(.Print(message))) = decode_rpc_command_result(value)?
+    assert message == "hello"
+}
+
+test "Pending RPC commands are discoverable before activation" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = package_header("pending-rpc", "Pending RPC", "0.1.0", "^0.19.0")
+        source.push("""
+            [rpc]
+            command = "rpc-test"
+
+            [activation]
+            commands = ["RpcHello"]
+            """)
+        let path = rpc_test_add(mut runtime, dir, "z-pending-rpc", source)?
+        runtime.add("pending-rpc", path)
+
+        let commands = runtime.registered_commands()
+        assert commands.len() == 1
+        assert commands[0].name == "RpcHello"
+        assert commands[0].plugin == "pending-rpc"
+        assert commands[0].metadata == CommandMetadata.default()
+        // pending_command_plugin is private to Rust. Check the owner and
+        // path via the selected command and its pending status row.
+        assert runtime.has_pending_command("RpcHello")
+        let rows = runtime.registry().status_rows()
+        assert rows.any({ row =>
+            row.name == commands[0].plugin && row.path == path && row.status == .Pending
+        })
+    }
+}
+
+test "Starting RPC conflict names what the plugin is waiting on" {
+    assert starting_rpc_conflict("slow", "Run", false, false).is_none()
+    let again = "run `Run` again once it is ready"
+    assert starting_rpc_conflict("slow", "Run", true, true)
+        == .Some("plugin `slow` is still starting and already has a command waiting; $again")
+    assert starting_rpc_conflict("slow", "Run", false, true)
+        == .Some("plugin `slow` is still starting and is handling the event that started it; $again")
+}
+
+test "Lazy initialization keeps input responsive" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = rpc_test_editor(mut runtime, dir)?
+        let token = rpc_test_start(mut runtime, "RpcWait extra")?
+        assert token.owner() == "slow"
+        assert token.awaits_activation(runtime.registry())
+        rpc_test_poll(mut runtime)
+        let document = red.text.buffer.BufferId.from_test_id(1)
+        let assert .Err(conflict) = try runtime.start_rpc_command("RpcWait extra", document)
+        assert conflict.message.contains("plugin `slow` is still starting")
+        assert runtime.registry().status_rows().any({ row => row.name == "slow" && row.state == .Starting })
+
+        rpc_test_activate(mut runtime, script, 0, RPC_TEST_SLOW)
+        assert registry_warning(mut runtime) == "unknown plugin command `RpcWait extra`"
+        assert !token.is_pending(runtime.registry())
+        rpc_test_quiet(script, 0)
+
+        let next = rpc_test_start(mut runtime, "RpcWait")?
+        assert !next.awaits_activation(runtime.registry())
+        assert runtime.rpc_command_document("slow") == .Some(document)
+        rpc_test_done(mut runtime, script, 0, "RpcWait")
+        assert !next.is_pending(runtime.registry())
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Replacement discards the retired command tail" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let path = rpc_test_editor(mut runtime, dir)?
+        let old = rpc_test_start(mut runtime, "RpcWait")?
+        rpc_test_activate(mut runtime, script, 0, RPC_TEST_SLOW)
+        let pending = rpc_test_method(script, 0, "command/execute")
+        let source = std.sys.Fs.read_text(path)?
+        replace_registry_file(path, "$source\n# Reload while a command is pending.\n")?
+        registry_poll(mut runtime)
+        rpc_test_activate(mut runtime, script, 1, RPC_TEST_SLOW)
+        assert !old.is_pending(runtime.registry())
+        assert !old.is_current(runtime.registry())
+        assert runtime.try_recv_request().is_none()
+
+        // Both connections use the same wire ID. Only the replacement
+        // can publish a result or make its continuation current.
+        let current = rpc_test_start(mut runtime, "RpcWait")?
+        rpc_test_reply(script, 0, pending, r#"{"message":"stale"}"#)
+        rpc_test_poll(mut runtime)
+        assert current.is_pending(runtime.registry())
+        assert runtime.try_recv_request().is_none()
+        rpc_test_done(mut runtime, script, 1, "RpcWait")
+        assert current.is_current(runtime.registry())
+        assert !old.is_current(runtime.registry())
+        assert runtime.try_recv_request().is_none()
+        rpc_test_retire(mut runtime, script, 0)
+    }
+}
+
+// tests/rpc_connection/editor.rs:460–505. Editing and undo need the editor,
+// but busy admission and the other owner's progress are registry decisions.
+test "Responsive commands and undo allow another plugin to run during a wait" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = rpc_test_editor(mut runtime, dir)?
+        let waiting = rpc_test_start(mut runtime, "RpcWait")?
+        rpc_test_activate(mut runtime, script, 0, RPC_TEST_SLOW)
+        let document = red.text.buffer.BufferId.from_test_id(1)
+        let assert .Err(error) = try runtime.start_rpc_command("RpcWait", document)
+        // src/plugin/registry.rs:1598–1605
+        assert error.message == "RPC plugin `slow` is busy"
+        let fast = rpc_test_start(mut runtime, "RpcRead")?
+        rpc_test_activate(mut runtime, script, 1, ["RpcRead"])
+        rpc_test_done(mut runtime, script, 1, "RpcRead")
+        assert !fast.is_pending(runtime.registry())
+        assert waiting.is_pending(runtime.registry())
+        rpc_test_done(mut runtime, script, 0, "RpcWait")
+        assert !waiting.is_pending(runtime.registry())
+        rpc_test_quiet(script, 0)
+    }
+}
+
+test "Legacy mutation rejects changed document" {
+    // tests/rpc_connection/editor.rs:545,1131. The command started on the
+    // first document and the editor switched to the other before release.
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = rpc_test_editor(mut runtime, dir)?
+        let token = rpc_test_start(mut runtime, "RpcLegacy")?
+        rpc_test_activate(mut runtime, script, 0, RPC_TEST_SLOW)
+        let _ = rpc_test_method(script, 0, "command/execute")
+        let params = r#"{"expected_revision":"0","edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":"plugin-"}]}"#
+        rpc_test_send(script, 0, """
+            {"jsonrpc":"2.0","id":"host","method":"red/DocumentApply","params":$params}
+            """.trim())
+        rpc_test_poll(mut runtime)
+        let assert .Some((owner, .Request(request))) = runtime.take_rpc_host_request()
+        assert owner == token.owner()
+        let origin = runtime.rpc_command_document(owner)
+        let other = red.text.buffer.BufferId.from_test_id(2)
+        let method = rpc_method(request.method)?
+        let assert .Err(error) = try method.read_params(owner, request.params, origin, other)
+        // src/editor/rpc_commands.rs:86–96
+        assert error.code == -32003
+        assert error.message == "current document changed during RPC command; use document_id or path"
+        runtime.respond_rpc(owner, request.reply, move .Err(move error))
+        rpc_test_poll(mut runtime)
+        let response = rpc_test_receive(script, 0)
+        assert response.get("id")? == .Str("host")
+        assert response.get("error")?.get("message")?.as_str().get()?.contains("current document changed")
+    }
+}

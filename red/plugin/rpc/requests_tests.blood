@@ -1,0 +1,254 @@
+// Request identity and independent queue limits from src/plugin/rpc.rs:22–27,
+// 123–142, 214–245, 357–393 and 938–985.
+namespace red.plugin
+
+// Fixed independently of the implementation. Both wire budgets include LF.
+priv const RPC_TEST_FRAME: u64 = 8 * 1024 * 1024
+
+test "Two open host requests can have the same wire ID" {
+    let connection = rpc_test_ready()?
+    let first = rpc_test_host(mut connection, "red/Test")
+    let second = rpc_test_host(mut connection, "red/DocumentSnapshot")
+    assert first != second
+    connection.respond(second, move .Ok(.Null))?
+    rpc_test_frame(rpc_test_write(mut connection, 3, 0), r#"{"jsonrpc":"2.0","id":"host","result":null}"#)
+    connection.respond(first, move .Err(rpc_method_not_found("red/Test")))?
+    // src/plugin/rpc.rs:83–89
+    rpc_test_frame(rpc_test_write(mut connection, 4, 0), """
+        {"jsonrpc":"2.0","id":"host","error":{"code":-32601,"message":"host method not found: red/Test"}}
+        """)
+    assert (try connection.respond(second, move .Ok(.Null))).is_err()
+    assert connection.next_effect().is_none()
+}
+
+test "Unknown, numeric and repeated answers cannot settle a string ID twice" {
+    let connection = rpc_test_ready()?
+    let key = rpc_test_request(mut connection, "test/first", 2, RPC_TEST_TIMEOUT)?
+    rpc_test_answer(mut connection, "unknown", "1", 0)
+    rpc_test_line(mut connection, r#"{"jsonrpc":"2.0","id":2,"result":1}"#, 0)
+    assert connection.next_effect().is_none()
+    assert connection.deadline() == .Some(RPC_TEST_TIMEOUT)
+    rpc_test_answer(mut connection, "2", "null", 0)
+    assert rpc_test_result_for(mut connection, key).is_null()
+    rpc_test_answer(mut connection, "2", "2", 0)
+    assert connection.next_effect().is_none()
+    assert connection.deadline().is_none()
+}
+
+test "A remote error preserves its data and leaves the connection usable" {
+    let connection = rpc_test_ready()?
+    let pending = rpc_test_request(mut connection, "test/first", 2, RPC_TEST_TIMEOUT)?
+    rpc_test_line(mut connection, """
+        {"jsonrpc":"2.0","id":"2","error":{"code":-32001,"message":"fixture failure","data":7}}
+        """.trim(), 0)
+    let assert .Some(.Response { key, outcome: .Error(error) }) = connection.next_effect()
+    assert key == pending
+    assert error.code == -32001 && error.message == "fixture failure"
+    assert error.data == .Some(std.json.Value.from_u64(7))
+    let next = rpc_test_request(mut connection, "test/second", 3, RPC_TEST_TIMEOUT)?
+    rpc_test_answer(mut connection, "3", "null", 0)
+    assert rpc_test_result_for(mut connection, next).is_null()
+}
+
+test "Invalid method names and positional parameters are rejected before admission" {
+    let connection = rpc_test_ready()?
+    // src/plugin/rpc.rs:487,601,608,933
+    let assert .Err(method) = try connection.begin_request(" \t", move .Null, RPC_TEST_TIMEOUT, 0)
+    assert method.message == "RPC method is empty"
+    let assert .Err(params) = try connection.notify("test/event", move recorded_list([]))
+    assert params.message == "RPC params must be an object or null"
+    assert connection.next_effect().is_none()
+    assert connection.deadline().is_none()
+    assert connection.phase() == .Ready
+}
+
+test "Sixty four requests can wait in each direction at once" {
+    let connection = rpc_test_ready()?
+    let tokens: Vec<RpcReplyToken> = []
+    for i in 0..64 {
+        tokens.push(rpc_test_host(mut connection, "red/Test"))
+        let _ = rpc_test_request(mut connection, "test/peer", i + 2, RPC_TEST_TIMEOUT)?
+    }
+    connection.respond(tokens[0], move .Ok(.Null))?
+    let _ = rpc_test_write(mut connection, 67, 0)
+    let _ = rpc_test_host(mut connection, "red/Test")
+    rpc_test_answer(mut connection, "2", "null", 0)
+    assert rpc_test_result_for(mut connection, "s:2").is_null()
+    let key = connection.begin_request("test/peer", move .Null, RPC_TEST_TIMEOUT, 0)?
+    assert key == "s:66"
+    let _ = rpc_test_write(mut connection, 68, 0)
+    let assert .Err(error) = try connection.begin_request("test/peer", move .Null, RPC_TEST_TIMEOUT, 0)
+    // src/plugin/rpc.rs:232–235
+    assert error.message == "RPC connection already has 64 outstanding requests"
+}
+
+test "Popping a host request keeps its outstanding slot until response" {
+    let connection = rpc_test_ready()?
+    for _ in 0..64 { let _ = rpc_test_host(mut connection, "red/Test") }
+    rpc_test_line(mut connection, r#"{"jsonrpc":"2.0","id":"host","method":"red/Test"}"#, 0)
+    // src/plugin/rpc.rs:964
+    rpc_test_stopped(mut connection, "RPC has too many outstanding host requests", 0)
+}
+
+test "The incoming channel holds sixty four messages in wire order" {
+    let connection = rpc_test_ready()?
+    for i in 0..64 {
+        rpc_test_line(mut connection, "{\"jsonrpc\":\"2.0\",\"method\":\"event/$i\"}", 0)
+    }
+    let assert .Some(.Notification(first)) = connection.take_incoming()
+    assert first.method == "event/0"
+    rpc_test_line(mut connection, r#"{"jsonrpc":"2.0","method":"event/64"}"#, 0)
+    let assert .Some(.Notification(second)) = connection.take_incoming()
+    assert second.method == "event/1"
+    for _ in 0..2 { rpc_test_line(mut connection, r#"{"jsonrpc":"2.0","method":"event"}"#, 0) }
+    // src/plugin/rpc.rs:985
+    rpc_test_stopped(mut connection, "RPC incoming queue is full", 0)
+}
+
+test "Two complete lines exhaust inbound bytes even after taking the request" {
+    let connection = rpc_test_ready()?
+    rpc_test_full_line(mut connection, r#"{"jsonrpc":"2.0","id":1,"method":"red/Test"}"#)
+    let assert .Some(.Request(request)) = connection.take_incoming()
+    assert request.method == "red/Test"
+    rpc_test_full_line(mut connection, r#"{"jsonrpc":"2.0","method":"event"}"#)
+    assert connection.next_effect().is_none()
+    rpc_test_line(mut connection, r#"{"jsonrpc":"2.0","method":"event"}"#, 0)
+    // src/plugin/rpc.rs:958
+    rpc_test_stopped(mut connection, "RPC inbound byte budget is exhausted", 0)
+}
+
+test "Taking a notification and replying to a request both restore byte credit" {
+    let connection = rpc_test_ready()?
+    let notification = r#"{"jsonrpc":"2.0","method":"event"}"#
+    rpc_test_full_line(mut connection, notification)
+    rpc_test_full_line(mut connection, r#"{"jsonrpc":"2.0","id":1,"method":"red/Test"}"#)
+    assert connection.take_incoming() is .Some(.Notification(_))
+    let assert .Some(.Request(request)) = connection.take_incoming()
+    connection.respond(request.reply, move .Ok(.Null))?
+    rpc_test_frame(rpc_test_write(mut connection, 3, 0), r#"{"jsonrpc":"2.0","id":1,"result":null}"#)
+    for _ in 0..2 { rpc_test_full_line(mut connection, notification) }
+    for _ in 0..2 { assert connection.take_incoming() is .Some(.Notification(_)) }
+    assert connection.next_effect().is_none()
+}
+
+test "Outbound bytes remain charged until the cumulative written ticket" {
+    let connection = rpc_test_ready()?
+    for ticket in 3..7 {
+        if ticket == 5 { connection.advance(move .Child(.Written(4)), 0) }
+        let params = rpc_test_payload(0)
+        assert RpcConnection.notification_size("test/event", params)? == RPC_TEST_FRAME
+        connection.notify("test/event", move params)?
+        assert rpc_test_bytes(mut connection).len() == RPC_TEST_FRAME
+        connection.advance(move .Submitted(.Ok(ticket)), 0)
+    }
+    let assert .Err(error) = try connection.notify("test/event", move .Null)
+    // src/plugin/rpc.rs:380
+    assert error.message == "RPC outbound byte budget is exhausted"
+    rpc_test_stopped(mut connection, error.message, 0)
+}
+
+test "One byte over the outbound limit fails before submission" {
+    let connection = rpc_test_ready()?
+    let params = rpc_test_payload(1)
+    let assert .Err(size) = try RpcConnection.notification_size("test/event", params)
+    let assert .Err(write) = try connection.notify("test/event", move params)
+    // src/plugin/rpc.rs:361
+    assert size.message == "RPC frame exceeds 8388608 bytes"
+    assert write == size
+    rpc_test_stopped(mut connection, size.message, 0)
+}
+
+test "Success replacement counts the echoed ID, envelope and newline" {
+    let connection = rpc_test_ready()?
+    let envelope = r#"{"jsonrpc":"2.0","id":"host","result":""}"#
+    let length = RPC_TEST_FRAME - envelope.len() - 1
+    let first = rpc_test_host(mut connection, "red/Test")
+    connection.respond(first, move .Ok(.Str("x".repeat(length))))?
+    let frame = rpc_test_bytes(mut connection)
+    assert frame.len() == RPC_TEST_FRAME
+    connection.advance(move .Submitted(.Ok(3)), 0)
+    connection.advance(move .Child(.Written(3)), 0)
+    let next = rpc_test_host(mut connection, "red/Test")
+    connection.respond(next, move .Ok(.Str("x".repeat(length + 1))))?
+    // src/plugin/rpc.rs:91–100,130–136
+    rpc_test_frame(rpc_test_write(mut connection, 4, 0), """
+        {"jsonrpc":"2.0","id":"host","error":{"code":-32006,
+        "message":"red/Test response exceeds the 8388608-byte RPC frame limit"}}
+        """)
+}
+
+test "Oversized snapshot keeps the connection active" {
+    // tests/rpc_connection/editor.rs:392,1040–1056. Escaping doubles every backslash.
+    let connection = rpc_test_ready()?
+    let token = rpc_test_host(mut connection, "red/DocumentSnapshot")
+    let snapshot = recorded_object([
+        ("text", .Str("\\".repeat(RPC_TEST_FRAME / 2))), ("revision", .Str("0")), ("path", .Null)
+    ])
+    connection.respond(token, move .Ok(move snapshot))?
+    let frame = rpc_test_write(mut connection, 3, 0)
+    assert frame.get("id")? == .Str("host")
+    assert frame.get("error")?.get("code")?.as_i64() == .Some(-32006)
+    rpc_test_line(mut connection, """
+        {"jsonrpc":"2.0","id":"host","method":"red/DocumentSnapshot","params":{"path":"small.txt"}}
+        """.trim(), 0)
+    let assert .Some(.Request(request)) = connection.take_incoming()
+    assert request.params.get("path")? == .Str("small.txt")
+    connection.respond(request.reply, move .Ok(recorded_tag("text", .Str("other"))))?
+    assert rpc_test_write(mut connection, 4, 0).get("result")?.get("text")? == .Str("other")
+    assert connection.phase() == .Ready
+}
+
+test "The outbound queue admits sixty four frames before rejection" {
+    // src/plugin/rpc.rs:553,382–387. Hold the first write so the queue cannot drain.
+    let connection = rpc_test_ready()?
+    for _ in 0..64 { connection.notify("test/event", move .Null)? }
+    let assert .Err(error) = try connection.notify("test/event", move .Null)
+    assert error.message.starts_with("RPC writer queue rejected a frame: ")
+}
+
+test "The deadline runs from admission even when the write is unacknowledged" {
+    let connection = rpc_test_ready()?
+    let pending = connection.begin_request("test/timeout", move .Null, 100_000_000, 7)?
+    let _ = rpc_test_submit(mut connection, 3, 7)
+    assert connection.deadline() == .Some(100_000_007)
+    connection.advance(move .Tick, 100_000_007)
+    assert connection.next_effect() is .Some(.Stop)
+    connection.advance(move .Child(rpc_test_finished(.Signal(9))), 100_000_008)
+    let assert .Some(.Response { key, outcome: .Disconnected(reason) }) = connection.next_effect()
+    assert key == pending
+    // src/plugin/rpc.rs:726
+    assert reason == "RPC request `test/timeout` timed out after 100 ms"
+    rpc_test_close_error(mut connection, reason)
+}
+
+test "A second initialize fails even when the first one has completed" {
+    let connection = rpc_test_ready()?
+    let params = RpcInitializeParams.new("test-plugin")
+    let assert .Err(error) = try connection.request_initialize(params, RPC_TEST_TIMEOUT, 0)
+    // src/plugin/rpc.rs:224–228
+    assert error.message == "RPC connection was initialized more than once"
+}
+
+priv fn rpc_test_host(
+    mut connection: RpcConnection,
+    method: str
+) -> RpcReplyToken needs { std.r#test.Asserts } {
+    rpc_test_line(mut connection, """
+        {"jsonrpc":"2.0","id":"host","method":"$method","params":{}}
+        """.trim(), 0)
+    let assert .Some(.Request(request)) = connection.take_incoming()
+    assert request.method == method
+    request.reply
+}
+
+priv fn rpc_test_full_line(mut connection: RpcConnection, body: str) {
+    let text = body.clone()
+    text.push(" ".repeat(RPC_TEST_FRAME - body.len() - 1))
+    rpc_test_line(mut connection, text, 0)
+}
+
+priv fn rpc_test_payload(extra: u64) -> std.json.Value {
+    let empty = r#"{"jsonrpc":"2.0","method":"test/event","params":{"bytes":""}}"#
+    assert extra <= 1
+    recorded_tag("bytes", .Str("x".repeat(RPC_TEST_FRAME - empty.len() - 1 + extra)))
+}
