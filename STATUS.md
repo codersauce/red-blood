@@ -7,7 +7,8 @@ For a session that starts fresh. Last updated 2026-12-24, in the night. Update i
 Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
 
 - `red/editor/geometry`, `scroll`, `motions`, `actions/scrolling.blood`, `selection.blood`, `marks.blood`, `events/finish.blood`, `run_loop.blood`: the view and cursor differences below
-- `red/ui`, `red/editing`, `red/assets/plugin_contract`, `red/system/workspace_paths` (new), `red/search/walk.blood`: the first jobs of phase 4
+- `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt's text area and the command palette
+- `red/editor/file_vim/apply.blood`: done for now, free for Port syntax
 
 ## Decided overnight
 
@@ -16,6 +17,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **After `O` or Enter below a partly scrolled line, the port shows the first line from its start.** Rust red keeps the old offset and starts the first line in its middle (`BUGS.md`). Following it would copy a drawing bug. Text and cursor are the same. The port has done this since 3b, so there is no commit of its own.
 - **`gv` after `U`, `~` or `r` in the middle of a line selects the same characters again,** as Neovim does. Rust red takes one more, so `veUgvd` deletes a character too many. At the end of a line the port did this already. Commit 263d06e.
 - **`tools/crash-red` asks Rust red about `:w` too.** One run of 200 seemed to come back with another text. Rust red gives the same text once it gets the same keys: `2gp`, Escape leaves a count waiting, and `:w` uses it up. The check is stricter now, not looser. Commit 3764e04.
+- **Down or Up from a new line removes its untouched indentation,** as Neovim does and as the recording `generated_indent_cleans_up_when_insert_mode_moves_to_another_line` says. With real keys, Rust red leaves the spaces behind. Commit cceace7.
 
 ## Questions for you
 
