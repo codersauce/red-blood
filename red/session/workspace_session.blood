@@ -13,14 +13,23 @@ pub linear struct WorkspaceSession {
     priv lock: Option<red.system.private_storage.WorkspaceLock>
 }
 
+priv struct WorkspaceRecord {
+    priv modified: i64
+    priv owner: str
+    priv path: std.path.OsPath
+}
+
 /// Create a handle for a canonical working directory without reading its
 /// saved session. Canonicalize the config directory when possible.
 pub fn WorkspaceSession.new(
     config_dir: std.path.OsPath,
     move workspace: std.path.OsPath
 ) -> WorkspaceSession needs { std.sys.Fs } {
-    todo.port<()>("src/session/workspace.rs:32 new")
-    WorkspaceSession.new(config_dir, move workspace)
+    let config = canonical_config(config_dir) ?? config_dir.clone()
+    let owner = owner_for(workspace)
+    WorkspaceSession {
+        root: config.join_str(WORKSPACE_SESSIONS), workspace: move workspace, owner, lock: .None
+    }
 }
 
 /// Seed launcher history by latest.json modification time, newest first.
@@ -30,8 +39,37 @@ pub fn WorkspaceSession.recent(
     config_dir: std.path.OsPath,
     limit: u64
 ) -> Vec<std.path.OsPath> needs { std.sys.Fs, std.os.Libc } {
-    todo.port<()>("src/session/workspace.rs:48 recent")
-    WorkspaceSession.recent(config_dir, limit)
+    let .Some(config) = canonical_config(config_dir) else { return [] }
+    let root = config.join_str(WORKSPACE_SESSIONS)
+    let .Ok(directory) = try open_read_directory(SessionStore.new(root.clone())) else { return [] }
+    defer close_directory(move directory)
+    let .Ok(entries) = try session_entries(directory) else { return [] }
+    let records: Vec<WorkspaceRecord> = []
+    for entry in entries {
+        let .Ok(owner) = try entry.to_str() else { continue }
+        let .Ok(store) = try SessionStore.for_owner(root, owner) else { continue }
+        let .Ok(folder) = try std.sys.Fs.stat_os(store.directory) else { continue }
+        if folder.kind != .Dir { continue }
+        let path = store.latest_path()
+        let .Ok(metadata) = try std.sys.Fs.stat_os(path) else { continue }
+        if metadata.kind == .File {
+            records.push(WorkspaceRecord { modified: metadata.modified.ns, owner, path })
+        }
+    }
+    records.sort_by { a, b => b.modified.cmp(a.modified) }
+
+    let result: Vec<std.path.OsPath> = []
+    for record in records {
+        if result.len() == limit { break }
+        let .Ok(file) = try open_snapshot(record.path) else { continue }
+        defer std.sys.Fs.close_quiet(move file)
+        let .Some(path) = workspace_path(file) else { continue }
+        if !path.is_absolute() || owner_for(path) != record.owner { continue }
+        if (try std.sys.Fs.stat_follow_os(path)) is .Ok(metadata) && metadata.kind == .Dir {
+            result.push(move path)
+        }
+    }
+    move result
 }
 
 /// Claim and load for an argument-free launch. A second editor starts
@@ -39,16 +77,29 @@ pub fn WorkspaceSession.recent(
 pub fn WorkspaceSession.claim_and_load(
     mut session: WorkspaceSession
 ) -> Option<SessionSnapshot> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session/workspace.rs:86 claim_and_load")
-    WorkspaceSession.claim_and_load(mut session)?
+    if !session.claim()? { return .None }
+    let loaded = try { load_workspace(session, workspace_store(session)?)? } catch {
+        error => {
+            release_session_lock(session.lock.take())?
+            fail error
+        }
+    }
+    let .Some(snapshot) = loaded else { return .None }
+    let refreshed = move snapshot
+    refresh_workspace_files(mut refreshed)
+    .Some(move refreshed)
 }
 
 /// Claim without loading the saved view for explicit recovery.
 pub fn WorkspaceSession.claim(
     mut session: WorkspaceSession
 ) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session/workspace.rs:106 claim")
-    WorkspaceSession.claim(mut session)?
+    if session.lock.is_none() {
+        let store = workspace_store(session)?
+        let lock = try_workspace_lock(store)?
+        release_session_lock(std.mem.replace(mut session.lock, move lock))?
+    }
+    session.owns_workspace()
 }
 
 pub fn WorkspaceSession.owns_workspace(session: WorkspaceSession) -> bool {
@@ -68,8 +119,26 @@ pub fn WorkspaceSession.save(
     move snapshot: SessionSnapshot,
     legacy_snapshot: () -> Option<SessionSnapshot>
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/session/workspace.rs:143 save")
-    WorkspaceSession.save(session, move snapshot, legacy_snapshot)?
+    let store = workspace_store(session)?
+    if session.lock is .Some(held) {
+        save_workspace(store, held, move snapshot)?
+        return
+    }
+
+    // A parallel editor can contribute scratchpads after the owner quits.
+    let .Some(lock) = try_workspace_lock(store)? else {
+        fail .Busy("another Red window is using this workspace")
+    }
+    defer release_session_lock(.Some(move lock))?
+    let previous = load_workspace(session, store)?
+    let existing = if previous.is_some() { move previous } else { legacy_snapshot() }
+    if move existing is .Some(layout) {
+        let merged = move layout
+        append_scratchpads(mut merged, move snapshot.buffers)?
+        save_workspace(store, lock, move merged)?
+    } else {
+        save_workspace(store, lock, move snapshot)?
+    }
 }
 
 /// Explicitly release workspace.lock even when a duplicate fd remains open.
@@ -77,8 +146,7 @@ pub fn WorkspaceSession.release(
     move session: WorkspaceSession
 ) needs { std.sys.Fs } fails { Error } {
     let WorkspaceSession { lock, .. } = move session
-    let .Some(held) = lock else { return }
-    red.system.private_storage.WorkspaceLock.release(move held) catch { error => fail .Io(error) }
+    release_session_lock(move lock)?
 }
 
 /// Lowercase SHA-256 of the exact OS path bytes.
@@ -90,8 +158,7 @@ priv fn owner_for(workspace: std.path.OsPath) -> str {
 priv fn workspace_store(
     session: WorkspaceSession
 ) -> SessionStore needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/session/workspace.rs:121 workspace_store")
-    workspace_store(session)?
+    SessionStore.for_owner(session.root, session.owner)?
 }
 
 /// Reject a saved cwd that belongs to a different working directory.
@@ -99,29 +166,131 @@ priv fn load_workspace(
     session: WorkspaceSession,
     store: SessionStore
 ) -> Option<SessionSnapshot> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session/workspace.rs:125 load_workspace")
-    load_workspace(session, store)?
+    let result = load_optional(store)?
+    if result is .Some(snapshot) && snapshot.cwd != session.workspace.to_str_lossy() {
+        fail .Invalid("workspace snapshot belongs to a different directory")
+    }
+    move result
 }
 
 /// Open workspace.lock relative to the validated store and try to claim it.
 priv fn try_workspace_lock(
     store: SessionStore
 ) -> Option<red.system.private_storage.WorkspaceLock> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session/workspace.rs:136 try_workspace_lock")
-    try_workspace_lock(store)?
+    let directory = open_write_directory(store, true)?
+    defer close_directory(move directory)
+    let .Some(lock) = session_lock(directory, WORKSPACE_LOCK, .Lock)? else { return .None }
+    errdefer { let _ = try release_session_lock(.Some(move lock)) }
+    verify_lock(directory, WORKSPACE_LOCK, lock)?
+    .Some(move lock)
 }
 
 /// Reopen named files. Keep undo only for matching clean text. Skip
 /// unavailable files as in legacy restore. Leave scratchpads untouched.
 priv fn refresh_workspace_files(mut snapshot: SessionSnapshot) needs { std.sys.Fs, std.os.Libc } {
-    todo.port<()>("src/session/workspace.rs:178 refresh_workspace_files")
-    refresh_workspace_files(mut snapshot)
+    let buffers = std.mem.take(mut snapshot.buffers)
+    for saved in move buffers {
+        let buffer = move saved
+        if buffer.path is .Some(path) {
+            let .Ok(contents) = try read_workspace_file(std.path.OsPath.from_str(path)) else { continue }
+            if buffer.dirty || buffer.contents != contents {
+                buffer.undo_history = red.text.undo.UndoHistory.default()
+                buffer.revision = 0
+            }
+            buffer.contents = move contents
+            buffer.saved_contents = .None
+            buffer.dirty = false
+        }
+        snapshot.buffers.push(move buffer)
+    }
 }
 
 /// Require regular UTF-8 text within the snapshot restore limit.
 priv fn read_workspace_file(
     path: std.path.OsPath
 ) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session/workspace.rs:202 read_workspace_file")
-    read_workspace_file(path)?
+    let .Some(file) = open_session_disk_file(path)? else { fail .Invalid("file does not exist") }
+    defer std.sys.Fs.close_quiet(move file)
+    let metadata = session_metadata(file)?
+    if metadata.kind != .File { fail .Invalid("workspace file must be a regular file") }
+    let text = red.system.file_io.read_bounded_text(file, metadata.len, MAX_SESSION_SNAPSHOT_BYTES) catch {
+        std.sys.IoError { kind, path: name } => fail .Io(std.sys.io(kind, name)),
+        std.Malformed { .. } => fail .Invalid("stream did not contain valid UTF-8"),
+    }
+    let .Some(contents) = text else { fail .Invalid("file exceeds the session restore size limit") }
+    move contents
+}
+
+// Workspace saves and standalone writes share the same pinned rotation path.
+priv fn write_unjournaled(
+    directory: SnapshotWriteDirectory,
+    mut snapshot: SessionSnapshot,
+    fault: SnapshotFault,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    if snapshot.journal.is_some() || snapshot.legacy_extensions.contains(JOURNAL_FIELD) ||
+        entry_metadata(directory, REPLAY_MARKER)?.is_some() || entry_metadata(directory, JOURNAL_NAME)?.is_some() {
+        fail .Journal("only the recovery writer can rotate a journaled session")
+    }
+    let editor: Option<red.system.private_storage.WorkspaceLock> = if entry_metadata(directory, EDITOR_LOCK)?.is_some() {
+        let .Some(lock) = session_lock(directory, EDITOR_LOCK, .ExistingLock)? else { fail already_open() }
+        .Some(move lock)
+    } else { .None }
+    defer release_session_lock(move editor)?
+    publish_with_decoder(directory, mut snapshot, { frozen => try encode_snapshot(frozen) },
+        { file => try read_unjournaled(file) }, fault, observe)?
+}
+
+priv fn read_unjournaled(file: std.os.Fd) -> SessionSnapshot needs { std.sys.Fs } fails { Error } {
+    let snapshot = read_for_rotation(file)?
+    if snapshot.journal.is_some() { fail .Journal("journal checkpoint requires a claimed writer") }
+    move snapshot
+}
+
+priv fn release_session_lock(
+    move lock: Option<red.system.private_storage.WorkspaceLock>
+) needs { std.sys.Fs } fails { Error } {
+    let .Some(held) = lock else { return }
+    red.system.private_storage.WorkspaceLock.release(move held) catch { error => fail .Io(error) }
+}
+
+priv fn canonical_config(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let .Ok(_) = try std.sys.Fs.stat_follow_os(path) else { return .None }
+    let .Ok(text) = try path.to_str() else { return .None }
+    let .Ok(resolved) = try std.sys.Fs.resolve(text) else { return .None }
+    .Some(std.path.OsPath.from_str(resolved))
+}
+
+priv fn save_workspace(
+    store: SessionStore,
+    lock: red.system.private_storage.WorkspaceLock,
+    move snapshot: SessionSnapshot
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let directory = open_write_directory(store, false)?
+    defer close_directory(move directory)
+    verify_lock(directory, WORKSPACE_LOCK, lock)?
+    snapshot.journal = .None
+    let _ = snapshot.legacy_extensions.remove(JOURNAL_FIELD)
+    write_unjournaled(directory, mut snapshot, .None, { _ => () })?
+}
+
+priv fn append_scratchpads(
+    mut existing: SessionSnapshot,
+    move buffers: Vec<SessionBufferSnapshot>
+) fails { Error } {
+    let last: Option<u64> = .None
+    for buffer in existing.buffers {
+        last = .Some(std.num.max(last ?? 0, buffer.index))
+    }
+    for saved in move buffers {
+        if saved.path.is_some() || saved.directory.is_some() { continue }
+        if !saved.dirty && (saved.contents == "" || saved.contents == "\n") { continue }
+        let buffer = move saved
+        buffer.index = if last is .Some(index) {
+            if index == std.u64.MAX { fail .Invalid("too many saved buffers") }
+            index + 1
+        } else { 0 }
+        last = .Some(buffer.index)
+        existing.buffers.push(move buffer)
+    }
 }
