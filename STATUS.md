@@ -10,7 +10,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
-**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`, which also holds `phase-6-hover`. The panels are done, and the editor's side is written and gets its tests.
+**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`, which also holds `phase-6-hover`. Everything works in the editor. Ada's review found seven problems, all fixed in 15a241f7, and Ada looks at those fixes again. After that come the full tests, and the merge right after `phase-6-hover`.
 
 - `red/onboarding/`, `red/ui/onboarding/`, `red/editor/onboarding/` (new), `red/ui/{dialogs,ui}.blood` and `red/ui/markdown/renderer.blood`
 - A few lines each in `red/editor`: `construct`, `interactive_turns`, `run_loop`, `service_background`, `state/{editor,screen,services}`, `actions/{dispatch,execute,pickers}`, `edit/blocks`, `input/modes`, `panes/layout`, `prompt/{commands,ex_commands}`, `rendering/{frame,motion,splash}`, `session/snapshot`, `detached/core`
@@ -73,12 +73,16 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`tools/check-sessions` reads the screen while it types,** as a terminal does. It used to type first, and then both sides waited for each other. No check got looser. Commit 8281feec.
 - **OpenAI refused Ada's review of the detached session's owner** as a possible security risk. I didn't send it again in other words. A separate Claude that hadn't seen my reasoning reviewed it instead. It found no way to lose text, hang for good or get in without the token. Its three findings are fixed: big frames left in pieces with a pause after each, a session that was ending used a whole processor core for up to 5 seconds if its client had stalled, and a crashed client recommended `--resume` although the session went on.
 - **`tools/test-parts` lets a part use 18 GB instead of 15.** Compiling five files of `red/editor` needs slightly more than 15 now. The limit only stops a program that runs away. The time limits stay.
+- **The guided tour goes on after the `u` it asks for.** Rust red's tour doesn't notice that key and stays at "press u to undo" (`BUGS.md`). Following it would copy a bug. Commit 15a241f7.
+- **A lesson doesn't start while a file waits for its formatter,** and says so. In Rust red the lesson seems to swallow that save. A language server that wants to change files during a lesson gets a no instead of no answer, and a plugin can't show a preview until the lesson is over. Commit 15a241f7.
+- **During a lesson, changes to your own files still reach the crash journal,** for example from a running shell filter. Only the practice text stays out. Rust red has no journal, so this is about the port's own promise. Commit 15a241f7.
 
 ## New bugs in your installed red
 
 All of them are at the top of `BUGS.md`. The third session lists more in `STATUS-plugins.md`.
 
 - **Starting a detached session again after a crash deletes its unsaved text.** `red --detach` starts over in the same folder, and your second edit removes the old snapshot. Until it's fixed, run `red --resume` first.
+- **The guided tour of `:tutorial` stays at "press u to undo".** `:tutorial next` goes on.
 - **A damaged PNG in a Markdown file crashes red 0.17.0,** also when the picture comes from a web address. So somebody else's file can end your editor. It takes a PNG made for that. `markdown_images = "off"` avoids it.
 - **red 0.17.0 crashes on a Markdown table with a split flag,** such as ``🇦`🇧🇨`|`` followed by `-|`. It's rare, but red ends as soon as it opens such a file. `--resume` works afterwards.
 - **Saving with a formatter can write another buffer's text,** in an unusual order of steps.
