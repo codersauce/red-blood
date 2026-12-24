@@ -1,0 +1,169 @@
+// Discovery, bounded projections and late cache handles from src/workspace_paths.rs.
+namespace red.system.workspace_paths
+
+test "workspace discovers_hidden_paths_but_excludes_git_metadata_and_ignored_entries" {
+    provide { PathHost } {
+        let temp = red.system.file_io.test_directory("paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for folder in [".github/workflows", ".git/objects", "target/debug"] {
+            std.sys.Fs.make_dir_all(temp.join(folder)?)?
+        }
+        std.sys.write_text(temp.join(".gitignore")?, "target/\n")?
+        for file in [".github/workflows/build.yml", ".git/objects/secret", "target/debug/generated"] {
+            std.sys.write_text(temp.join(file)?, "")?
+        }
+        let engine = red.search.WorkspaceSearch.from_env()
+        let root = std.path.OsPath.from_str(temp.path())
+        let options = WorkspacePathOptions { hidden: true, ignored: false, directories: true }
+        let (entries, truncated) = discover_workspace_paths(engine, root, options)?
+        assert !truncated
+        assert entries.any({ entry => entry.path == ".github/workflows/build.yml" })
+        assert !entries.any({ entry => entry.path.starts_with(".git/") })
+        assert !entries.any({ entry => entry.path.starts_with("target/") })
+    }
+}
+
+test "workspace searches_multiple_full_path_words_and_preserves_ancestors" {
+    provide { PathHost } {
+        let temp = red.system.file_io.test_directory("paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all(temp.join("src/ui")?)?
+        std.sys.write_text(temp.join("src/ui/file_picker.rs")?, "")?
+
+        let result = search_project(temp, "ui pick", false)
+        assert result.total == 1
+        assert result.matches[0].path == "./src/ui/file_picker.rs"
+        assert result.expanded == [".", "./src", "./src/ui"]
+        assert result.children.len() == 3
+        assert !result.matches[0].ranges.is_empty()
+    }
+}
+
+test "workspace directory_only_search_excludes_matching_files" {
+    provide { PathHost } {
+        let temp = red.system.file_io.test_directory("paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all(temp.join("picker/components")?)?
+        std.sys.write_text(temp.join("picker.rs")?, "")?
+        let result = search_project(temp, "picker", true)
+        assert !result.matches.any({ entry => entry.path == "./picker.rs" })
+        assert result.matches.any({ entry => entry.path == "./picker" })
+    }
+}
+
+test "workspace search_reaches_entries_beyond_directory_listing_limit" {
+    provide { PathHost } {
+        let temp = red.system.file_io.test_directory("paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        numbered_files(temp, "entry", 220)?
+        std.sys.write_text(temp.join("needle-file.rs")?, "")?
+        let result = search_project(temp, "needle", false)
+        assert result.matches[0].path == "./needle-file.rs"
+        assert result.children[0].entries.any({ entry => entry.path == "./needle-file.rs" })
+    }
+}
+
+test "workspace exact_filename_matches_outrank_matches_in_parent_directories" {
+    provide { PathHost } {
+        let temp = red.system.file_io.test_directory("paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all(temp.join("needle/nested")?)?
+        std.sys.write_text(temp.join("needle/nested/other.rs")?, "")?
+        std.sys.write_text(temp.join("needle.rs")?, "")?
+        let result = search_project(temp, "needle.rs", false)
+        assert result.matches[0].path == "./needle.rs"
+    }
+}
+
+test "workspace bounded_search_projection_reports_the_complete_match_count" {
+    provide { PathHost } {
+        let temp = red.system.file_io.test_directory("paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        numbered_files(temp, "match", 80)?
+        let result = search_project(temp, "match", false)
+        assert result.total == 80
+        assert result.matches.len() == MAX_TREE_SEARCH_MATCHES
+        assert result.truncated
+    }
+}
+
+test "workspace unicode_filename_highlights_use_character_offsets" {
+    provide { PathHost } {
+        let temp = red.system.file_io.test_directory("paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text(temp.join("世picker.rs")?, "")?
+        let result = search_project(temp, "pick", false)
+        assert result.matches[0].ranges == [[1, 5]]
+    }
+}
+
+test "workspace late_workers_and_other_editors_cannot_repopulate_the_active_tree" {
+    provide { PathHost } {
+        let temp = red.system.file_io.test_directory("paths")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.OsPath.from_str(temp.join("workspace")?)
+        let cache = TreePathCache.new()
+        defer TreePathCache.close(move cache)
+        let worker = cache.for_root(root)
+        defer TreePaths.close(move worker)
+        let second = TreePathCache.new()
+        let other = second.for_root(root)
+        second.close()
+        defer TreePaths.close(move other)
+
+        assert worker.search("new", false).error.is_some()
+        std.sys.Fs.make_dir_all(root.to_str()?)?
+        cache.invalidate()
+        assert worker.search("new", false).error.is_none()
+        assert other.search("new", false).total == 0
+
+        let path = root.join_str("new.rs")
+        std.sys.write_text(path.to_str()?, "")?
+        let current = cache.for_root(root)
+        defer TreePaths.close(move current)
+        assert current.search("new", false).total == 1
+        assert worker.search("new", false).total == 0
+        assert other.search("new", false).total == 0
+        cache.file_saved(path)
+        assert same_slot(mut cache, root, current)
+        cache.file_saved(root.join_str(".gitignore"))
+        assert !same_slot(mut cache, root, current)
+    }
+}
+
+// Taking another handle increases the reference count only on the identical slot.
+priv fn same_slot(
+    mut cache: TreePathCache,
+    root: std.path.OsPath,
+    current: TreePaths
+) -> bool needs { std.sys.Fs } {
+    let before = current.slot.strong_count()
+    let next = cache.for_root(root)
+    defer TreePaths.close(move next)
+    current.slot.strong_count() > before
+}
+
+priv fn search_project(
+    temp: std.r#test.TempDir,
+    query: str,
+    directories_only: bool
+) -> WorkspacePathSearch needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let cache = TreePathCache.new()
+    defer TreePathCache.close(move cache)
+    let paths = cache.for_root(std.path.OsPath.from_str(temp.path()))
+    defer TreePaths.close(move paths)
+    paths.search(query, directories_only)
+}
+
+priv fn numbered_files(
+    temp: std.r#test.TempDir,
+    prefix: str,
+    count: u64
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert count <= 220
+    for index in 0..count {
+        let name = "$prefix-"
+        name.push_u64_pad_start(index, 3, std.text.Char('0'))
+        std.sys.write_text(temp.join("$name.rs")?, "")?
+    }
+}

@@ -1,0 +1,175 @@
+// Ignore-aware workspace discovery from src/workspace_paths.rs.
+// Read native directory order because Rust applies the cap before sorting.
+namespace red.system.workspace_paths
+
+@derive(Eq, std.Json)
+pub struct WorkspacePath {
+    priv name: str
+    pub path: str
+    priv kind: str
+}
+
+@derive(Copy)
+pub struct WorkspacePathOptions {
+    pub hidden: bool
+    pub ignored: bool
+    pub directories: bool
+    pub max_entries: Option<u64> = .None
+}
+
+pub struct Error {
+    pub message: str
+}
+
+// Keep one chunk per open directory, including a suspended parent in a serial walk.
+priv const DIRECTORY_CHUNK_BYTES: u64 = 32 * 1024
+
+priv linear struct Reader {
+    priv path: std.path.OsPath
+    priv directory: red.search.Directory
+    priv handle: std.os.DirFd
+    priv cursor: std.os.DirCursor
+    priv buffer: std.bytes.Bytes
+}
+
+priv struct Entry {
+    priv relative: std.path.OsPath
+    priv directory: bool
+    priv descend: bool
+}
+
+pub fn is_ignore_file(path: std.path.OsPath) -> bool {
+    let .Some(name) = path.file_name() else { return false }
+    name.eq(b".gitignore") || name.eq(b".ignore") || name.eq(b"exclude")
+}
+
+pub fn display_path(path: std.path.OsPath) -> str {
+    path.to_str_lossy().replace("\\", "/")
+}
+
+pub fn discover_workspace_paths(
+    engine: red.search.WorkspaceSearch,
+    root: std.path.OsPath,
+    options: WorkspacePathOptions
+) -> (Vec<WorkspacePath>, bool) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let visibility = red.search.PathVisibility { hidden: options.hidden, ignored: options.ignored }
+    let walker = red.search.Walker.open_paths(engine, root, visibility, cancel) catch {
+        std.sys.IoError { .. } => fail walk_error(root)
+    }
+    defer red.search.Walker.close(move walker)
+    let directory = walker.next_directory(.None) ?? return ([], false)
+    let entries: Vec<WorkspacePath> = []
+    let truncated = collect_paths(walker, move directory, options, cancel, mut entries) catch {
+        Error { .. } => fail walk_error(root)
+    }
+    entries.sort_by { left, right => left.path.cmp(right.path) }
+    (move entries, truncated)
+}
+
+// The serial walker adds this context. The streaming picker reports the underlying error.
+priv fn walk_error(root: std.path.OsPath) -> Error {
+    Error { message: "failed to walk ${root.to_str_lossy()}" }
+}
+
+priv fn collect_paths(
+    walker: red.search.Walker,
+    move directory: red.search.Directory,
+    options: WorkspacePathOptions,
+    cancel: std.tasks.CancelSource,
+    mut entries: Vec<WorkspacePath>
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let reader = open_directory(walker, move directory)?
+    defer close_directory(move reader)
+    while next_entry(mut reader, walker, cancel)? is .Some(entry) {
+        if !entry.directory || options.directories {
+            if options.max_entries is .Some(limit) && entries.len() >= limit { return true }
+            entries.push(workspace_path(entry))
+        }
+        if entry.descend {
+            let child = reader.directory.child(move entry.relative)
+            if collect_paths(walker, move child, options, cancel, mut entries)? { return true }
+        }
+    }
+    false
+}
+
+priv fn open_directory(
+    walker: red.search.Walker,
+    move directory: red.search.Directory
+) -> Reader needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let path = walker.enter_paths(mut directory)
+    let handle = std.os.DirFd.open_dir_bytes(path.view_of()) catch {
+        std.os.Errno { code } => fail directory_error(path, code)
+    }
+    Reader {
+        path, directory, handle, cursor: std.os.DirCursor.new(), buffer: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn close_directory(move reader: Reader) needs { std.os.Libc } {
+    let Reader { handle, .. } = move reader
+    std.os.DirFd.close_quiet(move handle)
+}
+
+priv fn directory_error(path: std.path.OsPath, code: i32) -> Error {
+    Error { message: red.search.file_error(path, std.sys.io_of(code, path.to_str_lossy())) }
+}
+
+priv fn next_entry(
+    mut reader: Reader,
+    walker: red.search.Walker,
+    cancel: std.tasks.CancelSource
+) -> Option<Entry> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    while !cancel.is_cancelled() {
+        let raw = reader.cursor.next(reader.handle, mut reader.buffer, DIRECTORY_CHUNK_BYTES) catch {
+            std.os.Errno { code } => fail directory_error(reader.path, code)
+        }
+        let .Some(record) = raw else { return .None }
+        let name = reader.buffer.view_range(record.name_off, record.name_off + record.name_len)
+        let kind = listed_kind(reader.path, name, record.dtype)?
+        let .Some(relative) = walker.visible_path(reader.directory, name, kind, record.hidden)
+            else { continue }
+
+        // Ignore matches the link itself. Only classification looks through it.
+        let target = kind
+        if kind == .Symlink {
+            let stat = std.sys.Fs.stat_follow_os(reader.path.join(name)) ?? continue
+            target = stat.kind
+        }
+        if !(target is .File | .Dir) { continue }
+        return .Some(Entry { relative, directory: target == .Dir, descend: kind == .Dir })
+    }
+    .None
+}
+
+priv fn listed_kind(
+    path: std.path.OsPath,
+    name: [u8],
+    dtype: u8
+) -> std.sys.FileKind needs { std.sys.Fs } fails { Error } {
+    // RawDirent uses DT_DIR, DT_REG and DT_LNK. DT_UNKNOWN requires lstat.
+    match dtype {
+        4 => .Dir,
+        8 => .File,
+        10 => .Symlink,
+        0 => {
+            let full = path.join(name)
+            let stat = std.sys.Fs.stat_os(full) catch {
+                error => fail Error { message: red.search.file_error(full, error) }
+            }
+            stat.kind
+        },
+        _ => .Other,
+    }
+}
+
+priv fn workspace_path(entry: Entry) -> WorkspacePath {
+    let name = entry.relative.file_name() ?? b""
+    WorkspacePath {
+        name: std.text.from_utf8_lossy(name),
+        path: display_path(entry.relative),
+        kind: if entry.directory { "directory" } else { "file" },
+    }
+}
