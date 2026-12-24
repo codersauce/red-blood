@@ -1,0 +1,382 @@
+// The owner of a detached editor against clients that behave, and ones that don't. From src/headless/mod.rs.
+// Both ends run on this thread. A turn of the owner never waits, so each test decides what happens between two.
+namespace red.detach
+
+priv const TOKEN: str = "token"
+priv const SECOND: u64 = 1_000_000_000
+
+/// Workers that never answer, and no plugin may start a program.
+priv layer IdleWorkers: red.editor.Workers, red.editor.PreferencesWriter, red.plugin.PluginPrograms, OwnerWait {
+    fn submit_filetype(
+        move request: red.language.PendingDetection,
+        buffer: red.text.buffer.Buffer,
+        registry: red.syntax.highlighter.LanguageRegistry
+    ) {}
+    fn receive_filetype() -> Option<red.editor.FiletypeReply> { .None }
+    fn submit_file_watch(move request: red.editor.FileWatchRequest) {}
+    fn receive_file_watch() -> Option<red.editor.FileWatchReply> { .None }
+    fn shutdown() {}
+    fn submit(move request: red.editor.PreferencesJob) {}
+    fn start(move spec: red.system.children.Spec) -> red.plugin.PluginProgram fails { red.system.children.Error } {
+        let _ = move spec
+        fail .Invalid
+    }
+    fn write(_program: red.plugin.PluginProgram, _bytes: [u8]) -> u64 { 0 }
+    fn close_input(_program: red.plugin.PluginProgram) {}
+    fn next(_program: red.plugin.PluginProgram) -> Option<red.system.children.Event> { .None }
+    fn stop(_program: red.plugin.PluginProgram) {}
+    fn release(_program: red.plugin.PluginProgram) {}
+    fn wait(client: Option<i32>, listener: Option<i32>, timeout_ns: Option<u64>) fails { Error } {
+        fail Error { message: "these tests never wait" }
+    }
+}
+
+priv bundle OwnerTest = {
+    std.sys.SystemFs, std.sys.Env.Test, red.assets.Data, red.filetype.Callback.Disabled, red.syntax.Trees.None,
+    red.editor.Clipboard.Memory, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, red.editor.RenameHost,
+    std.tasks.PoolTasks, langpack.Runtime, lua.Vm, red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live, IdleWorkers,
+    clipboard.PasteboardSys, std.sys.SystemProcess, red.system.executable.Native, std.sys.Net.Live, std.sys.Unix.Live,
+    std.sys.Poll.Live
+}
+
+priv fn owner_services() -> red.editor.Services needs { std.sys.Clock } {
+    red.editor.Services {
+        buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
+        now: red.config.NotificationTime { monotonic: std.sys.Clock.now(), wall: std.sys.Clock.wall() }
+    }
+}
+
+/// Nothing of the user's own settings, plugins or sessions.
+priv fn owner_home() -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let home = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/detach")?, "owner")?
+    std.sys.Env.Test.set("HOME", home.path())
+    move home
+}
+
+/// An editor without files, settings or sessions, 40 columns wide.
+priv fn owner_core(
+    text: str,
+    mut services: red.editor.Services
+) -> red.editor.DetachedEditorCore needs { red.editor.DetachedTurn } fails { red.editor.Error, std.Malformed, red.config.Error } {
+    let bundled = red.assets.Bundled.open()?
+    let defaults = red.assets.default_config(mut bundled).to_owned()
+    let config = red.config.Config.from_toml_with_overrides(mut bundled, defaults, [])?
+    config.log_file = .None
+    config.lsp.enabled = false
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .None, text.clone())
+    let editor = red.editor.Editor.with_size(services, 40, 10, move config, red.theme.Theme.default(), [move buffer])?
+    red.editor.DetachedEditorCore.new(move editor, mut services)?
+}
+
+/// The other end of one connection, with raw messages, so that it can also leave in the middle of one.
+priv linear struct Visitor {
+    stream: std.os.Fd
+    reader: red.session.ipc.FrameReader
+}
+
+pub fn Visitor.leave(move visitor: Visitor) needs { std.sys.Net } {
+    let Visitor { stream, .. } = move visitor
+    std.sys.Net.close_quiet(move stream)
+}
+
+pub fn Visitor.say(
+    visitor: Visitor,
+    message: red.session.ipc.ClientMessage
+) needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    red.session.ipc.write_frame(visitor.stream, red.session.ipc.encode_client(message)?)?
+}
+
+pub fn Visitor.hears(
+    mut visitor: Visitor
+) -> red.session.ipc.ServerMessage needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    let line = red.session.ipc.read_frame_with_timeout(mut visitor.reader, visitor.stream, SECOND, "no answer")?
+    let .Some(bytes) = line else { fail red.session.ipc.Error { message: "closed" } }
+    red.session.ipc.decode_server(bytes)?
+}
+
+/// Let one more client in, as `accept_clients` does.
+priv fn visit(
+    mut peers: Vec<ClientLink>,
+    busy: bool
+) -> Visitor needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let (theirs, ours) = std.sys.Unix.pair()?
+    errdefer std.sys.Net.close_quiet(move theirs)
+    errdefer std.sys.Net.close_quiet(move ours)
+    std.sys.Net.set_nonblocking(ours, true)?
+    let _ = widen_send_buffer(ours)
+    peers.push_linear(ClientLink.new(move ours, busy, std.sys.Clock.now()))
+    Visitor { stream: move theirs, reader: red.session.ipc.FrameReader.new() }
+}
+
+/// Serve everybody until nobody has anything to do right now. True if somebody stopped the session.
+priv fn settle(
+    mut peers: Vec<ClientLink>,
+    mut core: red.editor.DetachedEditorCore,
+    mut services: red.editor.Services
+) -> bool needs { OwnerLoop } {
+    loop {
+        let progress = false
+        for peer in mut peers {
+            if advance_connection(mut peer, TOKEN, mut core, mut services) { progress = true }
+        }
+        if close_finished(mut core, mut peers) { return true }
+        if !progress { return false }
+    }
+}
+
+priv fn hello(token: str, last_revision: Option<u64>) -> red.session.ipc.ClientMessage {
+    .Connect {
+        protocol_version: red.session.ipc.IPC_PROTOCOL_VERSION, reconnect_token: token.clone(), last_revision,
+        columns: 40, rows: 10, focused: true
+    }
+}
+
+priv fn typed(sequence: u64, key: u32) -> red.session.ipc.ClientMessage {
+    .Input { sequence, event: client_press(key) }
+}
+
+priv fn pasted(sequence: u64, text: str, final_chunk: bool) -> red.session.ipc.ClientMessage {
+    .Input { sequence, event: .PasteChunk { text: text.clone(), final_chunk } }
+}
+
+priv fn frame_has(delta: red.session.ipc.RenderDelta, text: str) -> bool {
+    delta.lines.any { row => row.text.contains(text) }
+}
+
+/// The first frame of a client that just attached.
+priv fn attach_visitor(
+    mut visitor: Visitor,
+    mut peers: Vec<ClientLink>,
+    mut core: red.editor.DetachedEditorCore,
+    mut services: red.editor.Services
+) -> red.session.ipc.RenderDelta needs { OwnerLoop } fails { red.session.ipc.Error } {
+    visitor.say(hello(TOKEN, .None))?
+    settle(mut peers, mut core, mut services)
+    match move visitor.hears()? {
+        .Connected { render, .. } => move render,
+        other => fail red.session.ipc.Error { message: "not connected: $other" },
+    }
+}
+
+priv fn answer_to(
+    mut visitor: Visitor,
+    message: red.session.ipc.ClientMessage,
+    mut peers: Vec<ClientLink>,
+    mut core: red.editor.DetachedEditorCore,
+    mut services: red.editor.Services
+) -> red.session.ipc.RenderDelta needs { OwnerLoop } fails { red.session.ipc.Error } {
+    visitor.say(message)?
+    settle(mut peers, mut core, mut services)
+    match move visitor.hears()? {
+        .Render { delta, .. } => move delta,
+        other => fail red.session.ipc.Error { message: "no frame: $other" },
+    }
+}
+
+test "production_editor_owner_survives_client_drop_and_reattach" {
+    provide { OwnerTest } {
+        let home = owner_home()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let services = owner_services()
+        let core = owner_core("base", mut services)?
+        defer red.editor.DetachedEditorCore.shutdown(move core, services)
+        let peers: Vec<ClientLink> = Vec.new_linear()
+        defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+        let first = visit(mut peers, false)?
+        {
+            defer Visitor.leave(move first)
+            let _ = attach_visitor(mut first, mut peers, mut core, mut services)?
+
+            let second = visit(mut peers, true)?
+            defer Visitor.leave(move second)
+            second.say(hello(TOKEN, .None))?
+            settle(mut peers, mut core, mut services)
+            assert second.hears()? == .Error { message: BUSY }
+
+            let _ = answer_to(mut first, typed(1, 'i'), mut peers, mut core, mut services)?
+            let _ = answer_to(mut first, pasted(2, "kept ", true), mut peers, mut core, mut services)?
+            let _ = answer_to(mut first, pasted(3, "must-not-cross-clients ", false), mut peers, mut core, mut services)?
+        }
+        assert !settle(mut peers, mut core, mut services)
+        assert peers.len_linear() == 0
+
+        let next = visit(mut peers, false)?
+        defer Visitor.leave(move next)
+        let restored = attach_visitor(mut next, mut peers, mut core, mut services)?
+        assert frame_has(restored, "kept base")
+        let applied = answer_to(mut next, pasted(1, "fresh ", true), mut peers, mut core, mut services)?
+        assert frame_has(applied, "fresh") && !frame_has(applied, "must-not-cross-clients")
+        next.say(.Stop)?
+        assert settle(mut peers, mut core, mut services)
+        assert next.hears()? == .Stopped
+    }
+}
+
+test "half a message holds up neither the editor nor a second client that stops the session" {
+    provide { OwnerTest } {
+        let home = owner_home()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let services = owner_services()
+        let core = owner_core("base", mut services)?
+        defer red.editor.DetachedEditorCore.shutdown(move core, services)
+        let peers: Vec<ClientLink> = Vec.new_linear()
+        defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+        let first = visit(mut peers, false)?
+        defer Visitor.leave(move first)
+        let _ = attach_visitor(mut first, mut peers, mut core, mut services)?
+        std.sys.Net.send(first.stream, "{\"type\":\"input\",")?
+        assert !settle(mut peers, mut core, mut services)
+
+        for token in ["wrong", "toke", ""] {
+            let stranger = visit(mut peers, true)?
+            defer Visitor.leave(move stranger)
+            stranger.say(.StopControl {
+                protocol_version: red.session.ipc.IPC_PROTOCOL_VERSION, reconnect_token: token.clone()
+            })?
+            assert !settle(mut peers, mut core, mut services)
+            assert stranger.hears()? == .Error { message: BUSY }
+        }
+        let stopper = visit(mut peers, true)?
+        defer Visitor.leave(move stopper)
+        stopper.say(.StopControl {
+            protocol_version: red.session.ipc.IPC_PROTOCOL_VERSION, reconnect_token: TOKEN
+        })?
+        assert settle(mut peers, mut core, mut services)
+        assert stopper.hears()? == .Stopped
+    }
+}
+
+test "a wrong token or version, or another first message, gets an error and no frame" {
+    provide { OwnerTest } {
+        let home = owner_home()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let services = owner_services()
+        let core = owner_core("secret", mut services)?
+        defer red.editor.DetachedEditorCore.shutdown(move core, services)
+        let peers: Vec<ClientLink> = Vec.new_linear()
+        defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+        let cases: [(red.session.ipc.ClientMessage, str)] = [
+            (hello("wrong", .None), MISMATCH),
+            (.Connect { protocol_version: 4, reconnect_token: TOKEN, columns: 40, rows: 10 }, MISMATCH),
+            (.StopControl { protocol_version: 5, reconnect_token: "tokem" }, MISMATCH),
+            (.Heartbeat, NOT_CONNECTED),
+        ]
+        for case in cases {
+            let visitor = visit(mut peers, false)?
+            defer Visitor.leave(move visitor)
+            visitor.say(case.0)?
+            assert !settle(mut peers, mut core, mut services)
+            assert visitor.hears()? == .Error { message: case.1.clone() }
+            assert peers.len_linear() == 0
+        }
+    }
+}
+
+test "a client that stops talking or reading loses its place, and the text stays" {
+    provide { OwnerTest } {
+        provide { std.sys.Clock.Test } {
+            let home = owner_home()?
+            defer std.r#test.TempDir.close_quiet(move home)
+            let services = owner_services()
+            let core = owner_core("base", mut services)?
+            defer red.editor.DetachedEditorCore.shutdown(move core, services)
+            let peers: Vec<ClientLink> = Vec.new_linear()
+            defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+            let silent = visit(mut peers, false)?
+            defer Visitor.leave(move silent)
+            let _ = attach_visitor(mut silent, mut peers, mut core, mut services)?
+            let _ = answer_to(mut silent, typed(1, 'i'), mut peers, mut core, mut services)?
+            let _ = answer_to(mut silent, pasted(2, "kept ", true), mut peers, mut core, mut services)?
+            std.sys.Clock.Test.advance(std.time.nanos(red.session.ipc.CLIENT_HEARTBEAT_LEASE - 1))
+            settle(mut peers, mut core, mut services)
+            assert peers.len_linear() == 1
+            std.sys.Clock.Test.advance(std.time.nanos(1))
+            settle(mut peers, mut core, mut services)
+            assert peers.len_linear() == 0
+
+            // Answers pile up until the socket is full.
+            let deaf = visit(mut peers, false)?
+            defer Visitor.leave(move deaf)
+            assert frame_has(attach_visitor(mut deaf, mut peers, mut core, mut services)?, "kept base")
+            for i in 0..2000 {
+                if peers[0].phase == .Writing { break }
+                deaf.say(.Resize { columns: 40 + (i % 2).to_u16(), rows: 10 })?
+                settle(mut peers, mut core, mut services)
+            }
+            assert peers[0].phase == .Writing
+            std.sys.Clock.Test.advance(std.time.nanos(red.session.ipc.CLIENT_WRITE_TIMEOUT))
+            settle(mut peers, mut core, mut services)
+            assert peers.len_linear() == 0
+
+            let next = visit(mut peers, false)?
+            defer Visitor.leave(move next)
+            assert frame_has(attach_visitor(mut next, mut peers, mut core, mut services)?, "kept base")
+        }
+    }
+}
+
+test "somebody who came back with the last revision gets no rows, and an edit since then brings them" {
+    provide { OwnerTest } {
+        let home = owner_home()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let services = owner_services()
+        let core = owner_core("abc", mut services)?
+        defer red.editor.DetachedEditorCore.shutdown(move core, services)
+        let peers: Vec<ClientLink> = Vec.new_linear()
+        defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+        let revision: u64 = 0
+        {
+            let first = visit(mut peers, false)?
+            defer Visitor.leave(move first)
+            let _ = attach_visitor(mut first, mut peers, mut core, mut services)?
+            let insert = answer_to(mut first, typed(1, 'i'), mut peers, mut core, mut services)?
+            let edit = answer_to(mut first, typed(2, 0x3bb), mut peers, mut core, mut services)?
+            assert edit.revision == insert.revision + 1 && frame_has(edit, "λabc")
+            assert edit.cursor == (insert.cursor.0 + 1, insert.cursor.1) && edit.cursor_state.is_some()
+            let _ = core.input(.PasteChunk { text: "after ", final_chunk: true }, mut services)?
+            let refreshed = answer_to(mut first, .Heartbeat, mut peers, mut core, mut services)?
+            assert frame_has(refreshed, "λafter abc")
+            assert answer_to(mut first, .Heartbeat, mut peers, mut core, mut services)?.lines.is_empty()
+            revision = refreshed.revision
+        }
+        settle(mut peers, mut core, mut services)
+        for edited in [false, true] {
+            if edited { let _ = core.input(client_press('x'), mut services)? }
+            let next = visit(mut peers, false)?
+            {
+                defer Visitor.leave(move next)
+                next.say(hello(TOKEN, .Some(revision)))?
+                settle(mut peers, mut core, mut services)
+                let assert .Connected { render, .. } = next.hears()?
+                assert render.lines.is_empty() != edited
+            }
+            settle(mut peers, mut core, mut services)
+        }
+    }
+}
+
+test "the frame of a big window is sent in one turn" {
+    provide { OwnerTest } {
+        let home = owner_home()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let services = owner_services()
+        let line = "word ".repeat(39)
+        let text = "$line\n".repeat(60)
+        let core = owner_core(text, mut services)?
+        defer red.editor.DetachedEditorCore.shutdown(move core, services)
+        let peers: Vec<ClientLink> = Vec.new_linear()
+        defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+        let visitor = visit(mut peers, false)?
+        defer Visitor.leave(move visitor)
+        visitor.say(.Connect {
+            protocol_version: red.session.ipc.IPC_PROTOCOL_VERSION, reconnect_token: TOKEN, last_revision: .None,
+            columns: 200, rows: 60, focused: true
+        })?
+        assert !settle(mut peers, mut core, mut services)
+        assert peers[0].phase == .Attached
+        match visitor.hears()? {
+            .Connected { render, .. } => assert frame_has(render, line),
+            other => fail red.session.ipc.Error { message: "not connected: $other" },
+        }
+    }
+}

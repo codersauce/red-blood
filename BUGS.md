@@ -320,6 +320,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/config.rs`, `log_file` | `--check-config` reports a problem, CFG303, if red's config folder doesn't exist yet, because it can't open the default log there. A normal start creates the folder. |
 | `src/main.rs:496` | `red plugin update --all` ends with status 0 even if an update failed. If a package can't be read, the message says `Failed to update registry` and doesn't name the package. |
 | `src/plugin/package.rs`, `set_enabled`, `remove` | Before the first installation, `red plugin disable NAME` says that it can't claim the packages folder, not that NAME isn't installed. |
+| `src/tutorial.rs`, the tutorial's practice text | The practice file shows `println!(\"Total: {}\", …)` with the backslashes, because a raw string in the Rust escapes its quotes. The port shows the same. |
 | `src/cli.rs:327` | `red plugin install OWNER/REPO --catalog-url URL` ignores the URL without a word, although the option needs `--catalog`. |
 
 ### red 0.17.0: smaller mistakes read in the code
@@ -716,7 +717,7 @@ None of them loses work, and the port does the same unless noted.
 
 ## Blood
 
-Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of #917 and of the tuple bug were checked again in 0.0.20.
+Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 still gives the wrong result there. #403 is fixed after 0.0.22, so the next version brings that.
 
 ### A call can change its own earlier argument (issue #917)
 
@@ -739,7 +740,7 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 - **Where:** the test runner
 - **What happens:** the checks after `exit(0)` never run, and the test counts as passed.
 - **Shortest test:** a test that calls a function with `std.os.exit(0)` in it and then says `assert false`. It passes.
-- **Status:** confirmed. The issue is open.
+- **Status:** confirmed. The issue is closed, and the version after 0.0.22 brings the fix.
 - **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
 
 ### Programs for Intel Macs don't build, and neither do Linux programs on a Mac
@@ -765,7 +766,7 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 
 - **What happens:** `blood test` refuses to compile a call that returns a tuple such as `(view str, u64, u64)`: "passes arguments unlike its callee's parameters". Release builds work, and so does `BLOOD_DEV_BACKEND=llvm`.
 - **Shortest test:** `fn three(part: view Part) -> (view str, u64, u64) from { part } { (part.text, 1, 2) }`, called with `let (text, a, _) = three(part)`.
-- **Status:** confirmed. Found by Ada in the job `rope`.
+- **Status:** fixed. It fails in 0.0.20 and passes in 0.0.22. Found by Ada in the job `rope`.
 - **The port** returns a small struct instead (`rope.Chunk`).
 
 ### `regex`: the list of required literals can hold alternatives
