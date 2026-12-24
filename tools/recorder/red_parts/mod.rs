@@ -4,6 +4,7 @@ pub mod colors;
 mod config;
 mod dialogs;
 mod editing;
+mod everyday;
 mod explore;
 pub(crate) mod lsp;
 mod markdown;
@@ -19,8 +20,8 @@ mod walks;
 use std::path::Path;
 
 /// Writes the fixtures below the port's root. RED_ONLY=lsp only asks about language servers, RED_ONLY=tools about
-/// installing them, RED_ONLY=dialogs about pickers and panels, RED_ONLY=plugins about plugins, and RED_ONLY=rendered about
-/// Markdown, code and diffs in panels.
+/// installing them, RED_ONLY=dialogs about pickers and panels, RED_ONLY=plugins about plugins, RED_ONLY=rendered about
+/// Markdown, code and diffs in panels, and RED_ONLY=everyday about comments, reflow, selections and project paths.
 pub fn run(root: &Path) -> anyhow::Result<()> {
     // Some questions end red, which is an answer too.
     if std::env::var_os("RED_SHOW_PANICS").is_none() {
@@ -50,6 +51,9 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "dialogs") {
         return dialogs::run(&root.join("red/ui/fixtures"));
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "everyday") {
+        return everyday::run(root);
+    }
     std::thread::scope(|scope| {
         let languages = scope.spawn(|| languages(&root.join("red/syntax/fixtures")));
         crate::theme::recorder::run(&root.join("red/theme/fixtures"))?;
@@ -58,6 +62,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         ui::run(&root.join("red/ui/fixtures"))?;
         dialogs::run(&root.join("red/ui/fixtures"))?;
         rendered::run(root)?;
+        everyday::run(root)?;
         syntax::run(&root.join("red/syntax/fixtures"))?;
         config::run(&root.join("red/config/fixtures"))?;
         lsp::run(root)?;
