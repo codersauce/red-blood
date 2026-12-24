@@ -1,6 +1,7 @@
 model: ada
 effort: high
 kind: review
+on: signatures-editor-programs
 
 # Review how the program starts its workers
 
