@@ -8,7 +8,9 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `red/editor/geometry`, `scroll`, `motions`, `actions/scrolling.blood`, `selection.blood`, `marks.blood`, `events/finish.blood`, `run_loop.blood`: the view and cursor differences below
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt's text area and the command palette
-- `red/editor/file_vim/apply.blood`: done for now, free for Port syntax
+- `red/editor/input/macros.blood`, `run_loop.blood`, `events/batches.blood` and `process.blood`, and the `PlayMacro` arm in `actions/edits.blood`: macros
+- `red/editor/multi_cursor/`, `mouse/`, `search/substitute.blood`, `edit/comments.blood`, `panes/resize.blood` (all new) and `state/`: signatures for the next editing commands. Connecting them to `actions/` and `file_vim/` comes later, and I'll list those files then.
+- `red/editor/file_vim/apply.blood`: done, free for Port syntax
 
 ## Decided overnight
 
