@@ -1,4 +1,5 @@
-// Scripted editor input from src/plugin_contract/fixture.rs. The child supplies
+// Scripted editor input from src/plugin_contract/fixture.rs and src/plugin/lua/fixture.rs.
+// Test preparation follows src/plugin/lua/mod.rs. The child supplies
 // a plugin and the program wires the detached editor in place of the Rust callback.
 namespace red.plugin
 
@@ -40,13 +41,23 @@ pub layer RunFixture.Unavailable: RunFixture {
     }
 }
 
+// A test must finish within this many resumes, including the initial call.
+priv const AUTHOR_TEST_TURNS: u64 = 64
+
 pub fn LuaPlugin.run_tests(
     mut plugin: LuaPlugin,
     id: str,
     path: str,
     source: str
 ) -> Vec<str> needs { AuthorScenarios } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/fixture.rs:315 run_tests")
+    let context = author_test_context(mut plugin.state) catch { error => fail lua_error(error) }
+    defer release_root(mut plugin.state, context)
+    let passed: Vec<str> = []
+    for (name, run) in plugin.tests {
+        author_run_test(mut plugin.state, context, name, run, id, path, source)?
+        passed.push(name.clone())
+    }
+    move passed
 }
 
 /// Resolve modules relative to path, but use the (file, source) pair from author_tests for the entry.
@@ -55,5 +66,176 @@ pub fn LuaPlugin.prepare_test(
     path: str,
     test_source: (str, str)
 ) -> LuaPlugin needs { Loading } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:188 prepare_test")
+    let observed = PluginInputs {}
+    prepare_with(path, test_source.0, test_source.1, Inputs.default(), mut observed)?
+}
+
+priv fn author_test_context(mut state: lua.State) -> lua.Handle needs { lua.Vm } fails { lua.Error } {
+    let globals = state.globals()?
+    defer release_root(mut state, globals)
+    let chunk = state.load("""
+        local suspend=coroutine.yield
+        return {run=function(_,fixture) return suspend(fixture) end}
+        """, "@red/test.lua", globals)?
+    defer release_root(mut state, chunk)
+    let result = state.call(chunk, [])?
+    let assert .Table(context) = result[0]
+    context
+}
+
+priv fn author_run_test(
+    mut state: lua.State,
+    context: lua.Handle,
+    name: str,
+    run: lua.Handle,
+    id: str,
+    path: str,
+    source: str
+) needs { AuthorScenarios } fails { Error } {
+    let target = run
+    let arg = lua.Value.Table(context)
+    for i in 0..AUTHOR_TEST_TURNS {
+        state.begin_turn() catch { error => fail lua_error(error) }
+        let turn = try {
+            if i == 0 { state.start(target, [move arg])? } else { state.resume(target, [move arg])? }
+        } catch {
+            lua.Error { message } => fail Error { message: "test $name: $message" }
+        }
+        match move turn {
+            .Finished(values) => {
+                release_values(mut state, values)
+                return
+            },
+            .Waiting { thread, values, .. } => {
+                errdefer release_root(mut state, thread)
+                let fixture = author_yielded_fixture(mut state, values)?
+                let report = RunFixture.run(id, path, source, move fixture)?
+                arg = .Data(data_from_json(report))
+                target = thread
+            },
+        }
+    }
+    release_root(mut state, target)
+    fail Error { message: "too many fixture runs in $name" }
+}
+
+priv fn author_yielded_fixture(
+    mut state: lua.State,
+    values: [lua.Value]
+) -> Fixture needs { lua.Vm } fails { Error } {
+    defer release_values(mut state, values)
+    if values.is_empty() { return author_fixture(.Null)? }
+    author_fixture(data_to_json(read_data(mut state, values[0])?))?
+}
+
+priv fn author_fixture(value: std.json.Value) -> Fixture fails { Error } {
+    let input = Fixture {}
+    let names = ["buffers", "command", "args", "steps", "defer", "processes"]
+    match value {
+        .Object { keys, values } => {
+            let fields = process_fields(keys.view_of())
+            fields.for_each { name, index =>
+                if !std.slice.any(names, { key => key == name }) { fail unknown_field(name, names) }
+                author_fixture_field(mut input, name, values.get(index))?
+            }
+        },
+        .List(items) => {
+            for i in 0..items.len() {
+                if i >= names.len() { fail invalid_length(items.len(), "6 elements in sequence") }
+                author_fixture_field(mut input, names[i], items.get(i))?
+            }
+        },
+        _ => fail process_type_error(value, "struct Fixture"),
+    }
+    move input
+}
+
+priv fn author_fixture_field(
+    mut input: Fixture,
+    name: str,
+    value: std.json.Value
+) fails { Error } {
+    if name == "args" {
+        input.args = value.clone()
+        return
+    }
+    if name == "command" {
+        if !value.is_null() { input.command = .Some(process_string(value)?) }
+        return
+    }
+    let .List(items) = value else { fail process_type_error(value, "a sequence") }
+    for item in items.view_of() {
+        match name {
+            "buffers" => input.buffers.push(author_input_buffer(item)?),
+            "steps" => input.steps.push(author_fixture_step(item)?),
+            "defer" => input.r#defer.push(process_string(item)?),
+            "processes" => input.processes.push(process_string(item)?),
+            _ => fail unknown_field(name, []),
+        }
+    }
+}
+
+priv fn author_input_buffer(value: std.json.Value) -> InputBuffer fails { Error } {
+    let buffer = InputBuffer { name: "" }
+    let schema = DecodeSchema {
+        name: "InputBuffer", fields: ["name", "text"], required: ["name"], deny_unknown_fields: true
+    }
+    decode_fields(data_from_json(value), schema) { key, field =>
+        if key == "name" { buffer.name = decode_str(field)? } else { buffer.text = decode_str(field)? }
+    }?
+    move buffer
+}
+
+// Serde tries each untagged variant in order and discards its individual failure.
+// Count keys as well as checking their names so an extra key rejects the step.
+priv fn author_fixture_step(item: std.json.Value) -> Step fails { Error } {
+    let invalid = Error { message: "data did not match any variant of untagged enum Step" }
+    if item.is_array() { return author_step_sequence(item) ?? fail invalid }
+    if !item.is_object() { fail invalid }
+    let size = item.len()
+    if size == 2 && item.get_view("process") is .Some(.Str(name))
+        && item.get_view("value") is .Some(value) {
+        return .Process { process: name.clone(), value: value.to_owned() }
+    }
+    if size == 1 && item.get_view("key") is .Some(.Str(key)) { return .Key(key.clone()) }
+    if item.get_view("command") is .Some(.Str(command)) {
+        if size == 1 { return .Command { command: command.clone() } }
+        if size == 2 && item.get_view("args") is .Some(args) {
+            return .Command { command: command.clone(), args: args.to_owned() }
+        }
+    }
+    if item.get_view("event") is .Some(.Str(event)) {
+        if size == 1 { return .Event { event: event.clone() } }
+        if size == 2 && item.get_view("payload") is .Some(payload) {
+            return .Event { event: event.clone(), payload: payload.to_owned() }
+        }
+    }
+    if item.get_view("reply") is .Some(.Str(reply)) && item.get_view("value") is .Some(value) {
+        let index: Option<u64> = .None
+        if size == 3 && item.get_view("index") is .Some(number) {
+            if !number.is_null() { index = .Some(number.as_u64() ?? fail invalid) }
+        } else if size != 2 { fail invalid }
+        return .Reply { reply: reply.clone(), index, value: value.to_owned() }
+    }
+    if size == 1 && item.get_view("advance_ms") is .Some(delay) {
+        return .Advance(delay.as_u64() ?? fail invalid)
+    }
+    if size == 1 && item.get_view("reload") is .Some(.Bool(reload)) { return .Reload(reload) }
+    fail invalid
+}
+
+// Positional command and event steps also match Process or Key, which come first.
+priv fn author_step_sequence(item: std.json.Value) -> Option<Step> {
+    let first = item.at_view(0)?
+    if item.len() == 1 {
+        if first is .Str(key) { return .Some(.Key(key.clone())) }
+        if first is .Bool(reload) { return .Some(.Reload(reload)) }
+        return .Some(.Advance(first.as_u64()?))
+    }
+    let name = first.as_str()?
+    let second = item.at_view(1)?
+    if item.len() == 2 { return .Some(.Process { process: move name, value: second.to_owned() }) }
+    if item.len() != 3 { return .None }
+    let index: Option<u64> = if second.is_null() { .None } else { .Some(second.as_u64()?) }
+    .Some(.Reply { reply: move name, index, value: item.at_view(2)?.to_owned() })
 }

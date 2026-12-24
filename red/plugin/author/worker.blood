@@ -62,11 +62,31 @@ pub fn check_workspace(
 
 /// Hidden plugin __worker FILE entry. Require RED_PLUGIN_WORKER before reading FILE.
 pub fn run_worker(path: str) needs { AuthorWorker } fails { Error } {
-    fail todo.port<Error>("src/plugin/author/worker.rs:100 worker")
+    if std.sys.Env.var_bytes("RED_PLUGIN_WORKER").is_none() {
+        fail Error { message: "use red plugin check, test or try" }
+    }
+    let input = author_decode_input(author_read_job(path)?)?
+    let output = author_run_job(move input) catch {
+        Error { message } => {
+            let report = std.json.object()
+            report.push("error", .Str(move message))
+            report.finish()
+        }
+    }
+    std.sys.Stdio.write_out("${output.encode()}\n") catch { error => fail source_io(error) }
 }
 
-priv fn author_read_job(path: str) -> std.json.Value needs { red.assets.plugin_manifest.Files } fails { Error } {
-    fail todo.port<Error>("src/plugin/author/worker.rs:31 read")
+priv fn author_read_job(
+    path: str
+) -> std.json.Value needs { red.assets.plugin_manifest.Files } fails { Error } {
+    let file = std.sys.Fs.open(path, .Read) catch { error => fail source_io(error) }
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file) catch { error => fail source_io(error) }
+    let input = red.system.file_io.read_bounded_bytes(file, stat.len, AUTHOR_WORKER_LIMIT) catch {
+        error => fail source_io(error)
+    }
+    let .Some(bytes) = input else { fail author_worker_oversize() }
+    author_worker_json(bytes)?
 }
 
 /// Run plugin __worker job.json in the empty workspace with null stdin and
@@ -74,15 +94,225 @@ priv fn author_read_job(path: str) -> std.json.Value needs { red.assets.plugin_m
 priv fn author_supervise(
     move input: AuthorInput
 ) -> std.json.Value needs { AuthorSupervision } fails { Error } {
-    fail todo.port<Error>("src/plugin/author/worker.rs:47 supervise")
+    // A private, unpredictable parent keeps job.json outside the empty working directory.
+    let random = std.sys.Random.bytes(16) catch {
+        std.os.Errno { code } => fail Error { message: red.assets.read_error_message(.Other(code)) }
+    }
+    let dir = std.path.join(std.sys.temp_dir(), "red-${std.enc.hex_str(random)}")
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { error => fail source_io(error) }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let root = std.sys.Fs.resolve(dir) catch { error => fail source_io(error) }
+    let request = std.path.join(root, "job.json")
+    let bytes = author_encode_input(input)
+    if bytes.len() > AUTHOR_WORKER_LIMIT { fail Error { message: "draft job exceeds 4 MiB" } }
+    std.sys.Fs.write(request, bytes) catch { error => fail source_io(error) }
+    let workspace = std.path.join(root, "workspace")
+    std.sys.Fs.create_dir(workspace) catch { error => fail source_io(error) }
+
+    let spec = red.system.children.Spec {
+        argv: [
+            std.path.OsPath.into_bytes(AuthorExecutable.path()?), program_bytes("plugin"),
+            program_bytes("__worker"), program_bytes(request)
+        ],
+        cwd: .Some(std.path.OsPath.from_str(workspace)),
+        env: .Replace(author_worker_environment(root)),
+        stdin: .Null, stdout: .Chunks, stderr: .Null,
+        timeout_ns: .Some(AUTHOR_WORKER_TIMEOUT_NS)
+    }
+    let captured = red.system.children.run_captured(move spec, b"", AUTHOR_WORKER_LIMIT) catch {
+        error => fail author_worker_error(error)
+    }
+    author_worker_result(captured)?
 }
 
-priv fn author_run_job(
-    move input: AuthorInput
-) -> std.json.Value needs { AuthorWorker } fails { Error } {
-    fail todo.port<Error>("src/plugin/author/worker.rs:120 run")
+priv fn author_worker_environment(root: str) -> Vec<std.sys.EnvEntryBytes> needs { std.sys.Env } {
+    let env = [std.sys.EnvEntryBytes {
+        key: program_bytes(name), value: program_bytes(root)
+    } for name in AUTHOR_WORKER_DIR_VARS]
+    if std.os.windows() && std.sys.Env.var_bytes("SystemRoot") is .Some(value) {
+        env.push(std.sys.EnvEntryBytes { key: program_bytes("SystemRoot"), value: move value })
+    }
+    env.push(std.sys.EnvEntryBytes { key: program_bytes("RED_PLUGIN_WORKER"), value: program_bytes("1") })
+    move env
 }
 
-priv fn author_run_agent(move call: Invocation) -> std.json.Value needs { Loading } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/agent.rs:19 run")
+priv fn author_worker_result(captured: red.system.children.Captured) -> std.json.Value fails { Error } {
+    let report: view red.system.children.Completion = captured.completion
+    if captured.too_long { fail author_worker_oversize() }
+    if report.error is .Some(error) { fail author_worker_error(error) }
+    if report.status != .Some(.Code(0)) || report.cleanup != .Reaped
+        || report.stdout_error.is_some() || report.stderr_error.is_some() || report.input_error.is_some() {
+        fail Error { message: "fixture worker exited unexpectedly" }
+    }
+    let result = author_worker_json(captured.stdout)?
+    if result.get_view("error") is .Some(.Str(message)) { fail Error { message: message.clone() } }
+    move result
+}
+
+priv fn author_worker_error(error: red.system.children.Error) -> Error {
+    let message = match error {
+        .TimedOut => "plugin fixture exceeded its 15 second deadline",
+        .Spawn(code) => "start fixture worker: ${red.assets.read_error_message(.Other(code))}",
+        .Io(code) => red.assets.read_error_message(.Other(code)),
+        .Poll(kind) => red.assets.read_error_message(kind),
+        .Invalid | .Full | .Gone => "start fixture worker",
+        .Cancelled | .Rejected => "fixture worker exited unexpectedly",
+    }
+    Error { message }
+}
+
+priv fn author_worker_oversize() -> Error {
+    Error { message: "worker input or result exceeds 4 MiB" }
+}
+
+priv fn author_worker_json(bytes: [u8]) -> std.json.Value fails { Error } {
+    std.json.Value.parse_bytes(bytes) catch {
+        bad => {
+            let location = bad.location(bytes)
+            let column = if bad.at == bytes.len() { location.column - 1 } else { location.column }
+            let reason = if bad.expected == "the end of the input" {
+                "trailing characters"
+            } else if bad.found == .End {
+                if bad.expected == "str" { "EOF while parsing an object" } else { "EOF while parsing a value" }
+            } else if bad.expected == "str" { "key must be a string" } else { "expected value" }
+            fail Error { message: "$reason at line ${location.line} column $column" }
+        }
+    }
+}
+
+priv fn author_encode_input(input: AuthorInput) -> Vec<u8> {
+    let writer = std.json.Writer.new()
+    writer.object { out =>
+        out.field_str("path", input.path)
+        out.field_object("job") { job =>
+            match input.job {
+                .Agent(call) => {
+                    job.field_str("op", "agent")
+                    job.field_object("call") { payload =>
+                        payload.field_str("owner", call.owner)
+                        payload.field_str("source", call.source)
+                        payload.field_object("modules") { modules =>
+                            call.modules.for_each { key, source => modules.field_str(key, source) }
+                        }
+                        payload.field_str("command", call.command)
+                        payload.field("arguments", call.arguments)
+                        payload.field("info", call.info)
+                        payload.field_u64("generation", call.generation)
+                    }
+                },
+                .Check => job.field_str("op", "check"),
+                .Test => job.field_str("op", "test"),
+                .Try { command, args, fixture } => {
+                    job.field_str("op", "try")
+                    job.field("command", command)
+                    job.field("args", args)
+                    job.field("fixture", fixture)
+                },
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move writer.finish_bytes())
+}
+
+priv fn author_decode_input(value: std.json.Value) -> AuthorInput fails { Error } {
+    let path = ""
+    let job: Option<Job> = .None
+    author_worker_fields(value, "Input", ["path", "job"]) { key, field =>
+        if key == "path" { path = process_string(field)? }
+        if key == "job" { job = .Some(author_decode_job(field)?) }
+    }?
+    let assert .Some(decoded) = move job
+    AuthorInput { path, job: move decoded }
+}
+
+priv fn author_decode_job(job: std.json.Value) -> Job fails { Error } {
+    if !job.is_object() && !job.is_array() {
+        fail process_type_error(job, "internally tagged enum Job")
+    }
+    let op = process_string(author_job_field(job, "op", 0)?)?
+    match op {
+        "check" => .Check,
+        "test" => .Test,
+        "agent" => .Agent(author_decode_call(author_job_field(job, "call", 1)?)?),
+        "try" => {
+            let command = if job.is_array() { job.at_view(1) } else { job.get_view("command") }
+            let name: Option<str> = match command {
+                .None | .Some(.Null) => .None,
+                .Some(item) => .Some(process_string(item)?),
+            }
+            .Try {
+                command: move name, args: author_job_field(job, "args", 2)?.to_owned(),
+                fixture: author_job_field(job, "fixture", 3)?.to_owned()
+            }
+        },
+        _ => fail unknown_variant(op, ["agent", "check", "test", "try"]),
+    }
+}
+
+priv fn author_decode_call(value: std.json.Value) -> Invocation fails { Error } {
+    let call = Invocation {
+        owner: "", source: "", modules: std.BTreeMap.new(), command: "",
+        arguments: .Null, info: .Null, generation: 0
+    }
+    let names = ["owner", "source", "modules", "command", "arguments", "info", "generation"]
+    author_worker_fields(value, "Invocation", names) { key, field =>
+        match key {
+            "owner" => call.owner = process_string(field)?,
+            "source" => call.source = process_string(field)?,
+            "modules" => {
+                let .Object { keys, values } = field else { fail process_type_error(field, "a map") }
+                let modules = process_fields(keys.view_of())
+                while modules.pop_first() is .Some((name, i)) {
+                    call.modules.insert(move name, process_string(values.get(i))?)
+                }
+            },
+            "command" => call.command = process_string(field)?,
+            "arguments" => call.arguments = field.clone(),
+            "info" => call.info = field.clone(),
+            "generation" => {
+                if field.as_i64() is .Some(n) && n < 0 { fail invalid_value(.Int(n), "u64") }
+                call.generation = field.as_u64() ?? fail process_type_error(field, "u64")
+            },
+            _ => {},
+        }
+    }?
+    move call
+}
+
+// Input and Invocation have only required fields. Serde visits a Value's keys
+// in sorted order, then reports omissions in struct declaration order.
+priv fn author_worker_fields(
+    value: std.json.Value,
+    name: str,
+    names: [str],
+    read: (str, std.json.Value) -> () fails E
+) fails { Error, E } {
+    match value {
+        .Object { keys, values } => {
+            let fields = process_fields(keys.view_of())
+            fields.for_each { key, i => read(key, values.get(i))? }
+            for key in names {
+                if !fields.contains(key) { fail missing_field(key) }
+            }
+        },
+        .List(items) => {
+            for i in 0..std.num.min(items.len(), names.len()) { read(names[i], items.get(i))? }
+            if items.len() < names.len() {
+                fail invalid_length(items.len(), "struct $name with ${names.len()} elements")
+            }
+            if items.len() > names.len() {
+                fail invalid_length(items.len(), "${names.len()} elements in sequence")
+            }
+        },
+        _ => fail process_type_error(value, "struct $name"),
+    }
+}
+
+priv fn author_job_field(
+    value: std.json.Value,
+    name: str,
+    index: u64
+) -> view std.json.Value from { value } fails { Error } {
+    if value.is_array() { return value.at_view(index) ?? fail missing_field(name) }
+    value.get_view(name) ?? fail missing_field(name)
 }

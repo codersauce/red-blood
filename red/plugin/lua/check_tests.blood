@@ -1,0 +1,137 @@
+// Static call examples from src/plugin/lua/check.rs recorded in fixtures/author.jsonl.
+// Catalog has private fields. Use the recorded API description at the lookup boundary.
+namespace red.plugin
+
+test "Lua call literals and argument sugar give the recorded diagnostics" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, red.syntax.highlighter.Queries } {
+        let languages = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move languages)
+        let spec = lua_open_symbol()
+        for (file, call, kind) in [
+            ("c3.lua", "ctx.buffers.open(true)", "boolean"),
+            ("c4.lua", "ctx.buffers.open({})", "table"),
+            ("c5.lua", "ctx.buffers.open('a')", "string"),
+            ("c14.lua", "ctx.buffers.open 'text'", "string"),
+            ("c15.lua", "ctx.buffers.open {}", "table")
+        ] {
+            let result = try lua_recorded_call(languages, spec, file, call)
+            let assert .Err(error) = result
+            assert error.message == "$file:3:3: buffers.open expects integer for id, got $kind"
+        }
+    }
+}
+
+test "Lua call arity counts a function in a non-final argument as one value" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, red.syntax.highlighter.Queries } {
+        let languages = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move languages)
+        let spec = lua_open_symbol()
+        for (file, call, count) in [
+            ("c1.lua", "ctx.buffers.open()", "0"),
+            ("c2.lua", "ctx.buffers.open(1, 2, 3, 4)", "4"),
+            ("c10.lua", "ctx.buffers.open(f(), 1, 2, 3)", "4")
+        ] {
+            let assert .Err(error) = try lua_recorded_call(languages, spec, file, call)
+            assert error.message == "$file:3:3: expected buffers.open(id: integer) -> nil, found $count arguments"
+        }
+    }
+}
+
+test "Lua call checking ignores dynamic names and comments inside arguments" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, red.syntax.highlighter.Queries } {
+        let languages = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move languages)
+        let spec = lua_open_symbol()
+        for call in [
+            "ctx.buffers.open(nil)", "ctx.buffers.open(x)", "ctx.buffers.open(f())",
+            "ctx.buffers.open(-1)", "ctx.buffers.open(1.5)", "ctx.buffers.open(--[[ a comment ]] 1)",
+            "ctx['buffers'].open(4)", "ctx.buffers:open()", "ctx.buffers['open'](4)",
+            "ctx . buffers . open (4)", "ctx.state.anything()", "ctx.util.anything()",
+            "ctx.tree.anything()", "ctx.diff.anything()", "other.ctx.buffers.opne()",
+            "local open = ctx.buffers.open; open()", "-- ctx.buffers.opne()",
+            "local s = 'ctx.buffers.opne()'", "self.red.nothing()", "ctx()", "red()"
+        ] {
+            assert (try lua_recorded_call(languages, spec, "test.lua", call)).is_ok()
+        }
+    }
+}
+
+test "Lua call columns after multibyte characters count bytes" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, red.syntax.highlighter.Queries } {
+        let languages = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move languages)
+        let spec = red.assets.lua_catalog.Symbol {
+            symbol: "ui.message", host: .Some("Print"), introduced: "0.1.0",
+            phase: "handler", suspends: false, callback: false, permission: .None,
+            params: [red.assets.lua_catalog.Parameter { name: "message", ty: "string", optional: false }],
+            returns: "nil", description: "Show a message in the editor.", recipe: .Some("command")
+        }
+        let call = "local s = '雪雪' ctx.ui.message(4)"
+        let assert .Err(error) = try lua_recorded_call(languages, spec, "c31.lua", call)
+        assert error.message == "c31.lua:3:22: ui.message expects string for message, got number"
+    }
+}
+
+// The "module" package in "check packages" fails during require, before
+// the checker can report the misspelled call in bad.lua. Freeze the module
+// so Lua sees a stable, short chunk name in the traceback.
+test "Lua require rejects a declaration-only module before checking its calls" {
+    provide { RuntimeTests } {
+        let path = "module/init.lua"
+        let source = """
+            local red = require 'red'
+            red.command {name='Go', run=function(ctx) ctx.ui.message('hi') end}
+            require('bad')
+            """
+        let modules: std.BTreeMap<str, str> = std.BTreeMap.new()
+        modules.insert("bad", """
+            local red = require 'red'
+            red.command {name='Go', run=function(ctx)
+              ctx.buffers.opne(4)
+            end}
+            """)
+        let observed = PluginInputs {}
+        let result = try prepare_with(path, path, source, Inputs.frozen(move modules), mut observed)
+        match move result {
+            .Ok(plugin) => {
+                LuaPlugin.close(move plugin)
+                assert false
+            },
+            .Err(error) => {
+                assert error.message == """
+                    module/init.lua: runtime error: module "bad" must return a value
+                    stack traceback:
+                    \t[C]: in global 'require'
+                    \tmodule/init.lua:3: in main chunk
+
+                    """
+            },
+        }
+    }
+}
+
+priv fn lua_open_symbol() -> red.assets.lua_catalog.Symbol {
+    red.assets.lua_catalog.Symbol {
+        symbol: "buffers.open", host: .Some("OpenBufferById"), introduced: "0.15.0",
+        phase: "handler", suspends: false, callback: false, permission: .None,
+        params: [red.assets.lua_catalog.Parameter { name: "id", ty: "integer", optional: false }],
+        returns: "nil", description: "Switch to an open buffer by its stable ID.", recipe: .Some("picker")
+    }
+}
+
+priv fn lua_recorded_call(
+    languages: red.syntax.highlighter.LanguageStore,
+    spec: red.assets.lua_catalog.Symbol,
+    file: str,
+    call: str
+) needs { red.syntax.highlighter.Queries } fails { Error } {
+    let source = "\n\n  $call"
+    lua_check_walk(languages, file, source) { node, symbol =>
+        assert symbol == spec.symbol
+        // The recorded "api describe" output supplies the catalog's formatted signatures.
+        (try lua_check_call(node, symbol, spec) {
+            if symbol == "buffers.open" { "buffers.open(id: integer) -> nil" }
+            else { "ui.message(message: string) -> nil" }
+        }).err()
+    }?
+}
