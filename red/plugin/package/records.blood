@@ -1,0 +1,463 @@
+// Installation records and their platform utilities from src/plugin/package.rs.
+// The language records use src/config.rs. Its Blood TOML reader is private,
+// so decode into the same config types here without loading a user config.
+namespace red.plugin
+
+// Vim's upper bound on fixed and variable tab widths, as in red.config.
+priv const MAX_PACKAGE_TAB_WIDTH: u64 = 9999
+
+// Truncate git diagnostics before lossy UTF-8 conversion.
+priv const MAX_STDERR_BYTES: u64 = 4 * 1024
+
+/// Origin retained so an installed package can be updated.
+/// JSON has an internal "kind" tag with path, git_hub or catalog.
+/// Unlike the surrounding install record, these variants ignore unknown fields.
+@derive(Eq, Show)
+pub enum PluginInstallSource {
+    Path { path: std.path.OsPath }
+    GitHub { repository: str, requested_version: Option<str> = .None }
+    Catalog {
+        catalog_url: str
+        package: red.assets.plugin_contract.PluginId
+        version: semver.Version
+        resolved_commit: str
+        artifact_url: str
+        artifact_sha256: str
+    }
+}
+
+/// Crash-safe record associated with an installed plugin.
+@derive(Eq, Show)
+pub struct PluginInstallRecord {
+    pub schema_version: u32
+    pub id: red.assets.plugin_contract.PluginId
+    pub version: semver.Version
+    pub enabled: bool
+    pub source: PluginInstallSource
+    pub package_root: std.path.OsPath
+    pub installed_at_ms: u64
+}
+
+/// Installed plugin information shown by CLI and editor management surfaces.
+@derive(Eq, Show)
+pub struct InstalledPlugin {
+    pub id: red.assets.plugin_contract.PluginId
+    pub name: str
+    pub version: semver.Version
+    pub enabled: bool
+    pub compatible: bool
+    pub has_companion: bool
+    pub has_husk: bool
+    pub has_lua: bool
+    pub has_rpc: bool
+    /// Whether the package contributes one or more language definitions.
+    pub has_languages: bool
+    pub has_native_grammars: bool
+    pub languages: Vec<str>
+    pub source: PluginInstallSource
+    pub package_root: std.path.OsPath
+}
+
+// Serde checks the record strictly, but accepts extra source-specific metadata.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecordJson {
+    priv schema_version: u32
+    priv id: red.assets.plugin_contract.PluginId
+    priv version: str
+    priv enabled: bool
+    priv source: SourceJson
+    priv package_root: str
+    priv installed_at_ms: u64
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+priv enum SourceJson {
+    Path { path: str }
+    @std.Json(rename: "git_hub")
+    GitHub { repository: str, requested_version: Option<str> }
+    Catalog {
+        catalog_url: str
+        package: red.assets.plugin_contract.PluginId
+        version: str
+        resolved_commit: str
+        artifact_url: str
+        artifact_sha256: str
+    }
+}
+
+@derive(std.Json)
+priv struct InstalledJson {
+    priv id: red.assets.plugin_contract.PluginId
+    priv name: str
+    priv version: str
+    priv enabled: bool
+    priv compatible: bool
+    priv has_companion: bool
+    priv has_husk: bool
+    priv has_lua: bool
+    priv has_rpc: bool
+    priv has_languages: bool
+    priv has_native_grammars: bool
+    priv languages: Vec<str>
+    priv source: SourceJson
+    priv package_root: str
+}
+
+pub fn InstalledPlugin.to_json(plugin: InstalledPlugin) -> str fails { red.system.publication.Error } {
+    std.json.encode(InstalledJson {
+        id: plugin.id.clone(), name: plugin.name.clone(), version: plugin.version.to_str(),
+        enabled: plugin.enabled, compatible: plugin.compatible, has_companion: plugin.has_companion,
+        has_husk: plugin.has_husk, has_lua: plugin.has_lua, has_rpc: plugin.has_rpc,
+        has_languages: plugin.has_languages, has_native_grammars: plugin.has_native_grammars,
+        languages: plugin.languages.clone(), source: encode_install_source(plugin.source)?,
+        package_root: package_path_text(plugin.package_root)?
+    })
+}
+
+pub fn InstalledPlugin.is_legacy_python_pack(plugin: InstalledPlugin) -> bool {
+    source_is_legacy_python_pack(plugin.source, plugin.id)
+}
+
+pub fn InstalledPlugin.restart_required(plugin: InstalledPlugin) -> bool {
+    plugin.has_lua || plugin.has_husk || plugin.has_rpc || plugin.has_companion
+}
+
+/// Human-readable package modalities for management surfaces.
+pub fn InstalledPlugin.modality_label(plugin: InstalledPlugin) -> str {
+    let modalities: Vec<str> = []
+    if plugin.has_lua { modalities.push("Lua") }
+    if plugin.has_husk { modalities.push("Husk") }
+    if plugin.has_rpc { modalities.push("JSON-RPC") }
+    if plugin.has_companion { modalities.push("Companion") }
+    if plugin.has_languages { modalities.push("Language") }
+    std.text.join(modalities, " + ")
+}
+
+/// Compare both the recorded package ID and the exact official URL.
+priv fn source_is_legacy_python_pack(
+    source: PluginInstallSource,
+    id: red.assets.plugin_contract.PluginId
+) -> bool {
+    if source is .Catalog { catalog_url, package, .. } {
+        return package == id && is_legacy_python_pack(catalog_url, package)
+    }
+    false
+}
+
+/// Reject unknown or missing record fields. Validate every ID, including the
+/// catalog source's package. Only the GitHub version may be absent or null.
+priv fn decode_record(bytes: [u8]) -> PluginInstallRecord fails { red.system.publication.Error } {
+    let wire = std.json.decode_bytes<RecordJson>(bytes) catch {
+        error => fail red.system.publication.Error { message: error.expected }
+    }
+    PluginInstallRecord {
+        schema_version: wire.schema_version,
+        id: move wire.id,
+        version: plugin_version(wire.version)?,
+        enabled: wire.enabled,
+        source: decode_install_source(move wire.source)?,
+        package_root: std.path.OsPath.from_str(wire.package_root),
+        installed_at_ms: wire.installed_at_ms
+    }
+}
+
+/// Use pretty JSON, string versions and paths, and the internally tagged source.
+priv fn encode_record(record: PluginInstallRecord) -> str fails { red.system.publication.Error } {
+    std.json.encode_pretty(RecordJson {
+        schema_version: record.schema_version,
+        id: record.id.clone(),
+        version: record.version.to_str(),
+        enabled: record.enabled,
+        source: encode_install_source(record.source)?,
+        package_root: package_path_text(record.package_root)?,
+        installed_at_ms: record.installed_at_ms
+    })
+}
+
+/// Open a regular file only. Check schema and directory ID after decoding.
+priv fn read_record(
+    directory: std.path.OsPath
+) -> Option<PluginInstallRecord>
+needs { red.assets.plugin_manifest.Files }
+fails { red.system.publication.Error } {
+    let path = directory.join_str(INSTALL_RECORD_FILE)
+    let file = red.system.private_storage.open_regular(path, "plugin installation record") catch {
+        red.system.private_storage.Error.Io(error) if error.kind == .NotFound => return .None,
+        _ => fail red.system.publication.Error {
+            message: "failed to read install record ${path.to_str_lossy()}"
+        },
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let record = try {
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(file, mut bytes)? > 0 {}
+        decode_record(bytes)?
+    } catch {
+        _ => fail red.system.publication.Error {
+            message: "failed to parse install record ${path.to_str_lossy()}"
+        },
+    }
+    if record.schema_version != 1 {
+        fail red.system.publication.Error { message: "unsupported install record schema" }
+    }
+    if !(directory.file_name() is .Some(name) && name.eq(record.id.as_str())) {
+        fail red.system.publication.Error { message: "install record id does not match plugin directory" }
+    }
+    .Some(move record)
+}
+
+/// Publish through private_storage.replace_contents, backed by red.system.save.
+priv fn write_record(
+    directory: std.path.OsPath,
+    record: PluginInstallRecord
+)
+needs { red.assets.plugin_manifest.Publishing }
+fails { red.system.publication.Error } {
+    let json = encode_record(record)?
+    red.system.private_storage.replace_contents(directory.join_str(INSTALL_RECORD_FILE), json) catch {
+        error => fail red.system.publication.Error {
+            message: "publish install record in ${directory.to_str_lossy()}",
+            cause: .Some(move error)
+        },
+    }
+}
+
+priv fn bounded_stderr(stderr: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(stderr[..std.num.min(stderr.len(), MAX_STDERR_BYTES)])
+    for (start, c) in text.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        let end = text.len()
+        while end > start {
+            let last = text.char_start_before(end)
+            if !std.text.is_whitespace(text.decode_char(last).c) { break }
+            end = last
+        }
+        let trimmed: view str = text[start..end]
+        return trimmed.to_owned()
+    }
+    ""
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+}
+
+priv fn companion_binary_name() -> str {
+    if std.os.windows() { "companion.exe" } else { "companion" }
+}
+
+priv fn rpc_binary_name() -> str {
+    if std.os.windows() { "rpc.exe" } else { "rpc" }
+}
+
+priv fn set_executable(
+    path: std.path.OsPath
+) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    if std.os.windows() { return }
+    try {
+        let file = std.sys.Fs.open_os(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.set_file_mode(file, 0o755)?
+    } catch { error => fail red.system.publication.Error { message: "${error.kind}" } }
+}
+
+priv fn decode_install_source(
+    move source: SourceJson
+) -> PluginInstallSource fails { red.system.publication.Error } {
+    match move source {
+        .Path(path) => .Path(std.path.OsPath.from_str(path)),
+        .GitHub { repository, requested_version } => .GitHub {
+            repository: move repository, requested_version: move requested_version
+        },
+        .Catalog { catalog_url, package, version, resolved_commit, artifact_url, artifact_sha256 } => .Catalog {
+            catalog_url: move catalog_url, package: move package, version: plugin_version(version)?,
+            resolved_commit: move resolved_commit, artifact_url: move artifact_url,
+            artifact_sha256: move artifact_sha256
+        },
+    }
+}
+
+priv fn encode_install_source(
+    source: PluginInstallSource
+) -> SourceJson fails { red.system.publication.Error } {
+    match source {
+        .Path(path) => .Path(package_path_text(path)?),
+        .GitHub { repository, requested_version } => .GitHub {
+            repository: repository.clone(), requested_version: requested_version.clone()
+        },
+        .Catalog { catalog_url, package, version, resolved_commit, artifact_url, artifact_sha256 } => .Catalog {
+            catalog_url: catalog_url.clone(), package: package.clone(), version: version.to_str(),
+            resolved_commit: resolved_commit.clone(), artifact_url: artifact_url.clone(),
+            artifact_sha256: artifact_sha256.clone()
+        },
+    }
+}
+
+priv fn package_path_text(path: std.path.OsPath) -> str fails { red.system.publication.Error } {
+    path.to_str() catch {
+        std.Malformed { .. } => fail red.system.publication.Error {
+            message: "path contains invalid UTF-8 characters"
+        }
+    }
+}
+
+priv fn manifest_language(
+    value: toml.Value
+) -> red.config.LanguageConfig fails { red.system.publication.Error } {
+    let language = red.config.LanguageConfig {}
+    let indentation: Vec<toml.Entry> = []
+    for item in manifest_table(value)? {
+        let field: view toml.Value = item.value
+        match item.key {
+            "extensions" => language.extensions = manifest_scalar<Vec<str>>(field)?,
+            "filenames" => language.filenames = manifest_scalar<Vec<str>>(field)?,
+            "shebangs" => language.shebangs = manifest_scalar<Vec<str>>(field)?,
+            "aliases" => language.aliases = manifest_scalar<Vec<str>>(field)?,
+            "comment" => language.comment = .Some(manifest_text(field)?),
+            "text_width" => language.text_width = .Some(manifest_scalar<u64>(field)?),
+            "indent_width" => language.indent_width = .Some(manifest_scalar<u64>(field)?),
+            "grammar" => language.grammar = .Some(manifest_grammar(field)?),
+            "lsp" => language.lsp = .Some(manifest_server(field)?),
+            "formatter" => language.formatter = .Some(manifest_formatter(field)?),
+            "tabstop" | "shiftwidth" | "softtabstop" | "expandtab" | "smarttab" | "shiftround"
+            | "copyindent" | "preserveindent" | "vartabstop" | "varsofttabstop" => {
+                indentation.push(item.clone())
+            },
+            _ => fail unknown_manifest_field(item.key),
+        }
+    }
+    language.indentation = manifest_scalar<red.config.IndentationConfig>(.Table(move indentation))?
+    check_package_indentation(language.indentation)?
+    move language
+}
+
+priv fn check_package_indentation(
+    settings: red.config.IndentationConfig
+) fails { red.system.publication.Error } {
+    if settings.tabstop is .Some(n) && (n == 0 || n > MAX_PACKAGE_TAB_WIDTH) {
+        fail manifest_error("tabstop must be between 1 and 9999")
+    }
+    if settings.shiftwidth is .Some(n) && n > MAX_PACKAGE_TAB_WIDTH {
+        fail manifest_error("shiftwidth must be between 0 and 9999")
+    }
+    if settings.softtabstop is .Some(n) && n > MAX_PACKAGE_TAB_WIDTH.to_i64() {
+        fail manifest_error("softtabstop must be at most 9999")
+    }
+    if settings.vartabstop is .Some(widths) { check_package_stops(widths)? }
+    if settings.varsofttabstop is .Some(widths) { check_package_stops(widths)? }
+}
+
+priv fn check_package_stops(widths: [u64]) fails { red.system.publication.Error } {
+    for width in widths {
+        if width == 0 || width > MAX_PACKAGE_TAB_WIDTH {
+            fail manifest_error("tab stop widths must be between 1 and 9999")
+        }
+    }
+}
+
+priv fn manifest_grammar(
+    value: toml.Value
+) -> red.config.LanguageGrammarConfig fails { red.system.publication.Error } {
+    let grammar = red.config.LanguageGrammarConfig {}
+    for item in manifest_table(value)? {
+        let field: view toml.Value = item.value
+        match item.key {
+            "builtin" => grammar.builtin = .Some(manifest_text(field)?),
+            "path" => grammar.path = .Some(manifest_text(field)?),
+            "symbol" => grammar.symbol = .Some(manifest_text(field)?),
+            "highlights" => grammar.highlights = manifest_scalar<Vec<str>>(field)?,
+            "textobjects" => grammar.textobjects = manifest_scalar<Vec<str>>(field)?,
+            "indents" => grammar.indents = manifest_scalar<Vec<str>>(field)?,
+            "injections" => grammar.injections = .Some(manifest_text(field)?),
+            "trusted" => grammar.trusted = manifest_scalar<bool>(field)?,
+            "targets" => grammar.targets = manifest_map(field, { target =>
+                manifest_scalar<red.config.LanguageGrammarArtifact>(target)?
+            })?,
+            _ => fail unknown_manifest_field(item.key),
+        }
+    }
+    move grammar
+}
+
+priv fn manifest_server(
+    value: toml.Value
+) -> red.config.LanguageLspConfig fails { red.system.publication.Error } {
+    let server = red.config.LanguageLspConfig {}
+    for item in manifest_table(value)? {
+        let field: view toml.Value = item.value
+        match item.key {
+            "server" => server.server = .Some(manifest_text(field)?),
+            "command" => server.command = .Some(manifest_text(field)?),
+            "args" => server.args = manifest_scalar<Vec<str>>(field)?,
+            "root_markers" => server.root_markers = manifest_scalar<Vec<str>>(field)?,
+            "env" => server.env = manifest_strings(field)?,
+            "initialization_options" => server.initialization_options = .Some(manifest_setting(field)),
+            "settings" => server.settings = .Some(manifest_setting(field)),
+            "workspace_name" => server.workspace_name = .Some(manifest_text(field)?),
+            _ => fail unknown_manifest_field(item.key),
+        }
+    }
+    move server
+}
+
+priv fn manifest_formatter(
+    value: toml.Value
+) -> red.config.LanguageFormatterConfig fails { red.system.publication.Error } {
+    let name: Option<str> = .None
+    let command: Option<str> = .None
+    let formatter = red.config.LanguageFormatterConfig.default()
+    for item in manifest_table(value)? {
+        match item.key {
+            "name" => name = .Some(manifest_text(item.value)?),
+            "command" => command = .Some(manifest_text(item.value)?),
+            "args" => formatter.args = manifest_scalar<Vec<str>>(item.value)?,
+            "root_markers" => formatter.root_markers = manifest_scalar<Vec<str>>(item.value)?,
+            "env" => formatter.env = manifest_strings(item.value)?,
+            _ => fail unknown_manifest_field(item.key),
+        }
+    }
+    let .Some(title) = name else { fail manifest_error("missing field `name`") }
+    let .Some(executable) = command else { fail manifest_error("missing field `command`") }
+    formatter.name = move title
+    formatter.command = move executable
+    move formatter
+}
+
+// Non-finite TOML numbers in untyped LSP settings become JSON null. In
+// typed manifest fields they must never become strings like "nan".
+priv fn manifest_setting(value: toml.Value) -> std.json.Value {
+    match value {
+        .Str(text) => .Str(text.clone()),
+        .DateTime { raw, .. } => .Str(raw.clone()),
+        .Bool(flag) => .Bool(flag),
+        .Int(n) => std.json.Value.from_i64(n),
+        .Float(n) => std.json.Value.from_f64(n),
+        .Array(items) => {
+            let array = [manifest_setting(child) for child in items]
+            .List(move array.items)
+        },
+        .Table(entries) => {
+            let keys = [field.key.clone() for field in entries]
+            let values = [manifest_setting(field.value) for field in entries]
+            .Object { keys: move keys.items, values: move values.items }
+        },
+    }
+}
+
+// TOML's JSON projection turns datetimes into text and can turn 1.0 into 1.
+// Neither is valid for a typed manifest field.
+priv fn check_manifest_scalar(value: toml.Value) fails { red.system.publication.Error } {
+    match value {
+        .DateTime { .. } => fail manifest_error("invalid type: map"),
+        .Float(n) => fail manifest_error("invalid type: floating point `$n`"),
+        .Array(items) => {
+            for item in items { check_manifest_scalar(item)? }
+        },
+        .Table(entries) => {
+            for entry in entries { check_manifest_scalar(entry.value)? }
+        },
+        .Str(_) | .Int(_) | .Bool(_) => {},
+    }
+}

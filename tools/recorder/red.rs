@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 
 use super::*;
 
+pub mod viewport;
+
 /// Recordings stay small enough to read. Tests with more than this measure speed.
 const MOST_TEXT: usize = 100_000;
 const MOST_FILES: usize = 60;

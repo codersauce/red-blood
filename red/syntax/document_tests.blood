@@ -1,0 +1,467 @@
+// Shared-tree checks for src/textobjects.rs, src/editor/markdown_lists.rs and
+// src/explore/analyze.rs. A fresh native parse is the oracle for improvement 15.
+namespace red.syntax.document
+
+priv bundle TestRuntime = { std.sys.Host, red.syntax.highlighter.Queries }
+
+test "sample edits" {
+    provide { TestRuntime } {
+        let files = std.sys.Fs.list("red/syntax/fixtures/samples")?
+        assert files.len() == 22
+        for file in files {
+            let parts = file.name.split(".")
+            check_fixture("samples/${file.name}", parts[0])?
+        }
+    }
+}
+
+test "real yaml edits" {
+    provide { TestRuntime } { check_fixture("real/ci.yaml", "yaml")? }
+}
+
+test "real lua edits" {
+    provide { TestRuntime } { check_fixture("real/dashboard.lua", "lua")? }
+}
+
+test "real blood edits" {
+    provide { TestRuntime } { check_fixture("real/blood.txt", "blood")? }
+}
+
+test "real bash edits" {
+    provide { TestRuntime } { check_fixture("real/install.sh", "bash")? }
+}
+
+test "real python edits" {
+    provide { TestRuntime } { check_fixture("real/bench.py", "python")? }
+}
+
+test "real powershell edits" {
+    provide { TestRuntime } { check_fixture("real/install.ps1", "powershell")? }
+}
+
+test "real markdown edits" {
+    provide { TestRuntime } { check_fixture("real/guide.md", "markdown")? }
+}
+
+test "real rust edits" {
+    provide { TestRuntime } { check_fixture("real/main.rs", "rust")? }
+}
+
+priv fn check_fixture(
+    path: str,
+    id: str
+) needs { TestRuntime, std.r#test.Asserts }
+    fails { red.syntax.highlighter.Error, std.sys.IoError, std.Malformed, langpack.ParseError, NotFound } {
+    let text = std.sys.Fs.read_text("red/syntax/fixtures/$path")?
+    assert text.len() < 16_384
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+    let store = red.syntax.highlighter.LanguageStore.bundled()
+    defer red.syntax.highlighter.LanguageStore.close(move store)
+    let documents = Documents.new(0)
+    defer Documents.close(move documents)
+
+    // These five line highlighters have no native grammar. Still exercise
+    // edits on their text using the bundled Markdown block parser.
+    let line_only = id == "gitconfig" || id == "gitcommit" || id == "conf" || id == "dosini" || id == "diff"
+    let language = if line_only { "markdown" } else { id.clone() }
+    let parser = langpack.Parser.new(store.language(language)?.get()?)
+    defer langpack.Parser.close(move parser)
+    let differences: u64 = 0
+    let shortest = std.u64.MAX
+    let example: u64 = 0
+    for step in 0u64..=200 {
+        if step != 0 { change_fixture(mut buffer, step) }
+        if line_only { assert documents.ensure(store, buffer, id, .Structural)?.is_none() }
+        let tree = documents.ensure(store, buffer, language, .Structural)?.get()?
+        let fresh = parser.parse(buffer.contents(), .None, .None)?
+        defer langpack.Tree.close(move fresh)
+        if !same_tree(tree, fresh) {
+            assert step != 0
+            assert tree.root_node().info().has_error || fresh.root_node().info().has_error
+            assert tree.root_node().range() == fresh.root_node().range()
+            check_ranges(tree, buffer.byte_len())
+            check_ranges(fresh, buffer.byte_len())
+            differences += 1
+            if buffer.byte_len() < shortest {
+                shortest = buffer.byte_len()
+                example = step
+            }
+        }
+    }
+    if differences > 0 {
+        std.sys.Stdio.eprintln("$path ($language) $differences differences, shortest step $example ($shortest bytes)")
+    }
+}
+
+priv fn change_fixture(
+    mut buffer: red.text.buffer.Buffer,
+    step: u64
+) needs { std.sys.Clock, std.sys.Random, std.r#test.Asserts } {
+    if step % 10 == 9 {
+        assert buffer.undo().is_some()
+        return
+    }
+    if step % 10 == 0 {
+        assert buffer.redo().is_some()
+        return
+    }
+    let cursor = red.text.undo.CursorSnapshot.default()
+    buffer.begin_transaction(move "fixture", cursor)
+    // Eight transactions per decade, two with an extra edit.
+    let count: u64 = if step % 10 <= 2 { 2 } else { 1 }
+    for i in 0..count {
+        let seed = step * 2 + i
+        let at = std.rand.splitmix_word(seed, 0) % (buffer.char_len() + 1)
+        let end = at + std.rand.splitmix_word(seed, 1) % 4
+        let range = red.text.undo.TextRange.new(buffer.char_idx_to_position(at), buffer.char_idx_to_position(end))
+        let choices: [str; 10] = ["é", "中", "\r\n", "\n", "\r", "}", "(", " ", "x", ""]
+        let choice = std.rand.splitmix_word(seed, 2) % choices.len()
+        let _ = buffer.apply_transactional_replacement(range, choices[choice])
+    }
+    let _ = buffer.commit_transaction(cursor)
+}
+
+// Preorder and child counts determine the whole tree, including anonymous
+// and zero-width missing children. Cursors avoid recursion on malformed input.
+priv fn same_tree(a: langpack.Tree, b: langpack.Tree) -> bool needs { langpack.Runtime } {
+    let left = a.root_node().walk()
+    defer langpack.TreeCursor.close(move left)
+    let right = b.root_node().walk()
+    defer langpack.TreeCursor.close(move right)
+    loop {
+        let x = left.node().info()
+        let y = right.node().info()
+        if x.kind != y.kind || x.child_count != y.child_count || x.has_error != y.has_error
+            || x.missing != y.missing || x.named != y.named || x.extra != y.extra
+            || left.node().range() != right.node().range() { return false }
+        let more = advance(mut left)
+        if more != advance(mut right) { return false }
+        if !more { return true }
+    }
+}
+
+priv fn advance(mut cursor: langpack.TreeCursor) -> bool needs { langpack.Runtime } {
+    if cursor.goto_first_child() { return true }
+    while !cursor.goto_next_sibling() {
+        if !cursor.goto_parent() { return false }
+    }
+    true
+}
+
+priv fn check_ranges(tree: langpack.Tree, length: u64) needs { langpack.Runtime, std.r#test.Asserts } {
+    let cursor = tree.root_node().walk()
+    defer langpack.TreeCursor.close(move cursor)
+    assert cursor.node().range().end_byte == length
+    let parents: Vec<langpack.Range> = []
+    loop {
+        let range = cursor.node().range()
+        assert range.start_byte <= range.end_byte
+        assert ordered_points(range.start_position, range.end_position)
+        if !parents.is_empty() {
+            let parent = parents[parents.len() - 1]
+            assert ordered_points(parent.start_position, range.start_position)
+            assert ordered_points(range.end_position, parent.end_position)
+            assert parent.start_byte <= range.start_byte && range.end_byte <= parent.end_byte
+        }
+        if cursor.goto_first_child() {
+            parents.push(range)
+            continue
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() { return }
+            parents.truncate(parents.len() - 1)
+        }
+    }
+}
+
+test "worker accepts only the live generation, buffer, revision and language" {
+    provide { TestRuntime } {
+        let ids = red.text.buffer.BufferIds.new()
+        let buffer = red.text.buffer.Buffer.embedded(ids, "fn main() {}")
+        let other = red.text.buffer.Buffer.embedded(ids, buffer.contents())
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let documents = Documents.new(1)
+        defer Documents.close(move documents)
+        let reloaded = Documents.new(2)
+        defer Documents.close(move reloaded)
+
+        let initial = parsed_job(documents, store, buffer)?
+        assert documents.finish(buffer, "rust", move initial)
+        let generation = parsed_job(documents, store, buffer)?
+        assert !reloaded.finish(buffer, "rust", move generation)
+        let identity = parsed_job(documents, store, buffer)?
+        assert !documents.finish(other, "rust", move identity)
+        let language = parsed_job(documents, store, buffer)?
+        assert !documents.finish(buffer, "blood", move language)
+        let stale = parsed_job(documents, store, buffer)?
+        buffer.insert_str(0, 0, "// changed\n")
+        assert !documents.finish(buffer, "rust", move stale)
+
+        let assert .Some(unparsed) = documents.prepare(store, buffer, "rust")?
+        let partial = unparsed.tree().is_none()
+        assert documents.finish(buffer, "rust", move unparsed)
+        assert partial && documents.entries.view_linear()[0].revision != buffer.revision()
+
+        let updated = parsed_job(documents, store, buffer)?
+        let complete = updated.tree().is_some()
+        assert documents.finish(buffer, "rust", move updated)
+        assert complete && documents.entries.view_linear()[0].revision == buffer.revision()
+        check_rust(mut documents, store, buffer)?
+    }
+}
+
+priv fn parsed_job(
+    documents: Documents,
+    store: red.syntax.highlighter.LanguageStore,
+    buffer: red.text.buffer.Buffer
+) -> ParseJob needs { langpack.Runtime } fails { red.syntax.highlighter.Error } {
+    let assert .Some(job) = documents.prepare(store, buffer, "rust")?
+    errdefer ParseJob.close(move job)
+    job.parse()?
+    move job
+}
+
+test "cancel then retry the same revision or another text" {
+    provide { TestRuntime } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let documents = Documents.new(0)
+        defer Documents.close(move documents)
+        let language = store.language("rust")?.get()?
+        let text = "fn main() {}\n".repeat(500)
+        let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+        assert (try ensure_revision(mut documents, buffer, "rust", language, .Some(0))) is .Err(.Cancelled)
+        check_rust(mut documents, store, buffer)?
+        for edit_again in [false, true] {
+            let revision = buffer.revision()
+            buffer.insert_str(0, 0, text)
+            assert (try ensure_revision(mut documents, buffer, "rust", language, .Some(0))) is .Err(.Cancelled)
+            assert documents.entries.view_linear()[0].revision == revision
+            if edit_again { buffer.insert_str(0, 0, "// another text\n") }
+            check_rust(mut documents, store, buffer)?
+        }
+    }
+}
+
+priv fn check_rust(
+    mut documents: Documents,
+    store: red.syntax.highlighter.LanguageStore,
+    buffer: red.text.buffer.Buffer
+) needs { langpack.Runtime, std.r#test.Asserts } fails { red.syntax.highlighter.Error, NotFound, langpack.ParseError } {
+    let tree = documents.ensure(store, buffer, "rust", .Structural)?.get()?
+    let parser = langpack.Parser.new(store.language("rust")?.get()?)
+    defer langpack.Parser.close(move parser)
+    let fresh = parser.parse(buffer.contents(), .None, .None)?
+    defer langpack.Tree.close(move fresh)
+    assert same_tree(tree, fresh)
+}
+
+test "resident memory stays bounded over 20000 edits and questions" {
+    provide { TestRuntime } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let documents = Documents.new(0)
+        defer Documents.close(move documents)
+        let text = rust_lines(200)
+        let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+        let start = red.text.undo.TextPosition.new(199, 3)
+        let end = red.text.undo.TextPosition.new(199, 4)
+        let range = red.text.undo.TextRange.new(start, end)
+        // Warm the journal, parser and allocator before measuring native RSS.
+        let baseline: u64 = 0
+        let midpoint: u64 = 0
+        for step in 1u64..=21_000 {
+            buffer.replace_range_raw(range, if step % 2 == 0 { "a" } else { "b" })
+            let tree = documents.ensure(store, buffer, "rust", .Structural)?.get()?
+            assert tree.root_node().range().end_byte == text.len()
+            if step == 1000 { baseline = std.perf.rss_bytes().get()? }
+            if step > 1000 && step % 1000 == 0 {
+                let resident = std.perf.rss_bytes().get()?
+                if step == 11_000 { midpoint = resident }
+                // Allow allocator page rounding, less than 53 bytes per edit.
+                assert resident <= baseline + 1_048_576
+            }
+        }
+        std.sys.Stdio.eprintln("RSS $baseline -> $midpoint -> ${std.perf.rss_bytes().get()?} bytes")
+    }
+}
+
+// Each line holds one function and is exactly 1000 bytes.
+priv fn rust_lines(count: u64) -> str {
+    let padding = "x".repeat(987)
+    let line = "fn a() {} //$padding\n"
+    line.repeat(count)
+}
+
+test "edit and question versus fresh Rust parse" {
+    provide { TestRuntime } {
+        let sample = std.sys.Fs.read_text("red/syntax/fixtures/samples/rust.rs")?
+        measure_rust(sample)?
+        measure_rust(rust_lines(1000))?
+    }
+}
+
+priv fn measure_rust(
+    text: str
+) needs { TestRuntime, std.r#test.Asserts } fails { red.syntax.highlighter.Error, langpack.ParseError, NotFound } {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+    let store = red.syntax.highlighter.LanguageStore.bundled()
+    defer red.syntax.highlighter.LanguageStore.close(move store)
+    let documents = Documents.new(0)
+    defer Documents.close(move documents)
+    let parser = langpack.Parser.new(store.language("rust")?.get()?)
+    defer langpack.Parser.close(move parser)
+    let _ = documents.ensure(store, buffer, "rust", .Structural)?.get()?
+    let updates: Vec<u64> = []
+    let parses: Vec<u64> = []
+    for _ in 0u64..11 {
+        let start = std.sys.Clock.now()
+        buffer.insert_str(3, 0, "x")
+        let tree = documents.ensure(store, buffer, "rust", .Structural)?.get()?
+        let updated = std.sys.Clock.now()
+        let source = Source.from_buffer(buffer)
+        let fresh = parser.parse(source, .None, .None)?
+        defer langpack.Tree.close(move fresh)
+        let parsed = std.sys.Clock.now()
+        assert same_tree(tree, fresh)
+        updates.push(updated - start)
+        parses.push(parsed - updated)
+    }
+    updates.sort()
+    parses.sort()
+    std.sys.Stdio.eprintln("${text.len()} bytes median edit + question ${updates[5]} ns, fresh ${parses[5]} ns")
+}
+
+test "task lookup recognizes only Markdown task markers" {
+    provide { TestRuntime } {
+        let ids = red.text.buffer.BufferIds.new()
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let documents = Documents.new(0)
+        defer Documents.close(move documents)
+        // src/editor/markdown_lists.rs task_lookup_recognizes and task_lookup_excludes.
+        let tasks: [(str, u64, u8); 7] = [
+            ("- [ ] pending\n", 0, ' '), ("- [x] done\n", 0, 'x'),
+            ("- parent\n  * [X] child\n", 1, 'X'), ("10) [ ] ordered\n", 0, ' '),
+            ("> 1. [x] quoted\n", 0, 'x'), ("# Heading\r\n\r\n+ [ ] café\r\n", 2, ' '),
+            ("- [\t] pending\n", 0, '\t')
+        ]
+        for item in tasks {
+            let buffer = red.text.buffer.Buffer.embedded(ids, item.0)
+            let byte = task_state_byte(store, mut documents, buffer, item.1)?.get()?
+            assert item.0.byte(byte) == item.2
+            assert task_state_byte(store, mut documents, buffer, item.1 + 1)?.is_none()
+        }
+        let excluded: [(str, u64); 9] = [
+            ("```\n- [x] fenced\n```\n", 1), ("    - [ ] indented\n", 0),
+            ("`- [x] inline`\n", 0), ("[ ] plain\n", 0), ("- \\[x] escaped\n", 0),
+            ("- [x]missing-space\n", 0), ("- item\n  [ ] continuation\n", 1),
+            ("- [ ] task\n  continuation\n", 1), ("- item\n\n  [x] second paragraph\n", 2)
+        ]
+        for item in excluded {
+            let buffer = red.text.buffer.Buffer.embedded(ids, item.0)
+            assert task_state_byte(store, mut documents, buffer, item.1)?.is_none()
+        }
+        assert documents.entries.len_linear() == MAX_DOCUMENTS
+        let next = red.text.buffer.Buffer.embedded(ids, "fn main() {}")
+        check_rust(mut documents, store, next)?
+        assert documents.entries.len_linear() == 1
+        documents.invalidate(next.id())
+        assert documents.entries.is_empty_linear()
+    }
+}
+
+priv fn ordered_points(a: langpack.Point, b: langpack.Point) -> bool {
+    a.row < b.row || (a.row == b.row && a.column <= b.column)
+}
+
+test "missing, held and branched histories require fresh parses" {
+    provide { TestRuntime } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let documents = Documents.new(0)
+        defer Documents.close(move documents)
+        let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "fn main() {}")
+        check_rust(mut documents, store, buffer)?
+        for held in [false, true] {
+            let hold: Option<red.text.buffer.ChangeHold> = if held { .Some(buffer.hold_changes()) } else { .None }
+            for _ in 0..=red.text.buffer.MAX_RECENT_CHANGES { buffer.insert_str(3, 0, "a") }
+            let reused = has_candidate(documents, buffer)
+            if move hold is .Some(active) { buffer.release_changes(move active) }
+            assert !reused
+            check_rust(mut documents, store, buffer)?
+        }
+
+        let cursor = red.text.undo.CursorSnapshot.default()
+        let at = red.text.undo.TextPosition.new(0, 3)
+        for prefix in ["left", "right"] {
+            buffer.begin_transaction(move "branch", cursor)
+            let _ = buffer.apply_transactional_replacement(red.text.undo.TextRange.new(at, at), prefix)
+            assert buffer.commit_transaction(cursor)
+            assert has_candidate(documents, buffer) == (prefix == "left")
+            check_rust(mut documents, store, buffer)?
+            assert buffer.undo().is_some()
+        }
+        assert buffer.select_previous_branch().is_some()
+        assert buffer.redo().is_some()
+        assert !has_candidate(documents, buffer)
+        check_rust(mut documents, store, buffer)?
+    }
+}
+
+priv fn has_candidate(documents: Documents, buffer: red.text.buffer.Buffer) -> bool needs { langpack.Runtime } {
+    let tree = edited_tree(documents.entries.view_linear()[0], buffer)
+    defer close_candidate(move tree)
+    tree.is_some()
+}
+
+test "size limits apply before lending a tree" {
+    provide { TestRuntime } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let documents = Documents.new(0)
+        defer Documents.close(move documents)
+        let text = " ".repeat(MAX_BYTES)
+        let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+        assert documents.ensure(store, buffer, "rust", .Structural)?.is_some()
+        assert documents.ensure(store, buffer, "rust", .Explore)?.is_none()
+        buffer.insert_str(0, 0, " ")
+        assert documents.ensure(store, buffer, "rust", .Indentation)?.is_none()
+        assert (try documents.ensure(store, buffer, "rust", .Structural)).is_err()
+        assert (try task_state_byte(store, mut documents, buffer, 0)).is_err()
+    }
+}
+
+test "a slice starting mid-line keeps byte columns relative until LF" {
+    provide { TestRuntime } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let parser = langpack.Parser.new(store.language("rust")?.get()?)
+        defer langpack.Parser.close(move parser)
+        let prefix = "heading\n中é"
+        let original = "${prefix}fn café() {}\r\nfn next() {}\n"
+        let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), original)
+        let revision = buffer.revision()
+        let bytes = ByteRange { start: prefix.len(), end: original.len() }
+        let plain = Source.Text(original)
+        let old = parser.parse(plain.slice(bytes), .None, .None)?
+        defer langpack.Tree.close(move old)
+        assert Source.from_buffer(buffer).text(bytes) == plain.text(bytes)
+
+        buffer.insert_str(5, 1, "é")
+        buffer.insert_str(0, 2, "// 中\r文\r\n")
+        let edits = buffer.edits_since(revision).get()?
+        while edits.next() is .Some(edit) {
+            old.edit(input_edit(edit, prefix.len(), 1))
+        }
+        let whole = Source.from_buffer(buffer)
+        let region_bytes = ByteRange { start: prefix.len(), end: buffer.byte_len() }
+        let slice = whole.slice(region_bytes)
+        let updated = parser.parse(slice, .Some(old), .None)?
+        defer langpack.Tree.close(move updated)
+        let fresh = parser.parse(whole.text(region_bytes), .None, .None)?
+        defer langpack.Tree.close(move fresh)
+        assert same_tree(updated, fresh)
+    }
+}

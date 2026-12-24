@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    branches: [main, develop]
+  schedule:
+    - cron: '13 3 * * *'
+  workflow_dispatch:
+    inputs:
+      validation_scope:
+        description: Paid test coverage to run
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - smoke
+      fast_intel:
+        description: Cross-compile the Intel binary on a paid WarpBuild Mac (12x)
+        type: boolean
+        default: false
+      fast_windows:
+        description: Build the Windows binary on a paid WarpBuild Windows runner (32x)
+        type: boolean
+        default: false
+
+concurrency:
+  # Other label events must never replace the PR's active validation.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+      github.event.action == 'labeled' && (github.event.label.name != 'ci-fast' ||
+      github.event.pull_request.head.repo.full_name != github.repository)
+      && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+
+jobs:
+  plan:
+    name: Plan validation
+    if: &validate >-
+      github.event.action != 'labeled' ||
+      (github.event.label.name == 'ci-fast' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: &light >-
+      ${{ github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.labels.*.name, 'ci-fast') &&
+          'warp-ubuntu-latest-x64-2x' || 'ubuntu-latest' }}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the pending plugin API against the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_plugin_api.py
+
+      - name: Select paid test coverage
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          MANUAL_SCOPE: ${{ inputs.validation_scope || 'full' }}
+        run: >-
+          python3 scripts/ci_matrix.py
+          --event "$GITHUB_EVENT_NAME"
+          --base "$BASE_SHA" --head "$HEAD_SHA"
+          --manual-scope "$MANUAL_SCOPE"
+
+  workflow-lint:
+    name: Workflow lint
+    if: *validate
+    runs-on: *light
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate GitHub Actions workflows
+        uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+        with:
+          version: 1.7.12
+
+      - run: python3 scripts/desktop_version.py
+      - name: Verify README release version
+        run: python3 scripts/readme_release.py --check
+
+      - name: Validate main branch ruleset recipe
+        run: python3 -m json.tool .github/rulesets/main.json > /dev/null
+
+      - name: Validate reviewed release campaign
+        run: python3 scripts/release_campaign.py validate
+
+      - name: Test release campaign and Discord announcements
+        run: python3 -m unittest tests.test_release_campaign tests.test_discord_release tests.test_social_release
+
+      - name: Test the language tool installer offline
+        run: python3 -B tests/tool_installer_test.py
+
+      - name: Test validation helpers and RPC example
+        run: python3 -m unittest tests.test_ci_policy tests.test_doctest_packages tests.test_test_performance tests.test_rpc_example tests.test_json_workbench
+
+  test:
+    name: Test Suite (${{ matrix.name }}, stable)
+    needs: plan
+    if: needs.plan.outputs.mode != 'docs'
+    runs-on: >-
+      ${{
+        (
+          github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository
+        ) && matrix.warp || matrix.standard
+      }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: validation-${{ runner.os }}
+
+      - name: Run tests
+        run: cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose
+
+      - name: Verify bundled content search fixtures
+        # Cargo builds both drivers for integration tests in the workspace step.
+        run: python tools/fff-parity/compare.py target/debug/red-fff-parity
+
+      - name: Test platform keyboard decoder
+        run: cargo test --locked --manifest-path vendor/crossterm/Cargo.toml --lib red_
+
+      - name: Test terminal keyboard protocol
+        if: runner.os != 'Windows'
+        run: python3 scripts/test_keyboard_protocol.py
+
+  clippy:
+    name: Clippy
+    needs: plan
+    if: github.event_name != 'push' && needs.plan.outputs.mode != 'docs'
+    runs-on: &heavy >-
+      ${{ github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.labels.*.name, 'ci-fast') &&
+          'warp-ubuntu-latest-x64-8x' || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2

@@ -1,0 +1,381 @@
+// Entry point ownership and portable script metadata from src/assets/plugin_manifest.rs.
+// Lookup observes missing paths as well as existing ones so reload detects creation and deletion.
+namespace red.assets.plugin_manifest
+
+/// Filesystem operations without program or publication authority.
+pub bundle Files = { std.sys.Fs }
+
+/// Publication transactions also require the pinned-directory and rename primitives.
+pub bundle Publishing = { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys }
+
+/// File name of the Red-specific package manifest.
+pub const PLUGIN_MANIFEST_FILE: str = "red-plugin.toml"
+
+pub struct Manifest {
+    pub path: std.path.OsPath
+    pub source: str
+    pub script: Option<std.path.OsPath>
+}
+
+pub fn find(
+    entry: std.path.OsPath,
+    observe: std.path.OsPath -> ()
+) -> Option<Manifest> needs { Files } fails { red.assets.Error } {
+    find_with(entry, observe, { path => try read(path) })?
+}
+
+pub fn find_with(
+    entry: std.path.OsPath,
+    observe: std.path.OsPath -> (),
+    read_source: std.path.OsPath -> Result<str, red.assets.Error>
+) -> Option<Manifest> needs { Files } fails { red.assets.Error } {
+    let canonical = canonical_path(entry)
+    let found: Option<Manifest> = .None
+    if canonical is .Some(real) && real != entry {
+        search_manifests(real, entry, canonical, mut found, observe, read_source)?
+    }
+    search_manifests(entry, entry, canonical, mut found, observe, read_source)?
+    move found
+}
+
+/// Existing directory metadata follows the spelling the user configured.
+pub fn json_metadata(
+    entry: std.path.OsPath,
+    observe: std.path.OsPath -> ()
+) -> Option<std.path.OsPath> needs { Files } {
+    let configured = parent_directory(entry).join_str("package.json")
+    observe(configured)
+    if manifest_file(configured) { return .Some(move configured) }
+    let real = parent_directory(canonical_path(entry)?).join_str("package.json")
+    if real == configured { return .None }
+    observe(real)
+    if manifest_file(real) { .Some(move real) } else { .None }
+}
+
+pub fn read(path: std.path.OsPath) -> str needs { Files } fails { red.assets.Error } {
+    std.sys.Fs.read_text_os(path) catch {
+        std.sys.IoError { .. } => fail manifest_error("failed to read plugin manifest ${path.to_str_lossy()}"),
+        std.Malformed { .. } => fail manifest_error("failed to read plugin manifest ${path.to_str_lossy()}"),
+    }
+}
+
+/// Publish source and metadata together using red.system.publication.transaction.
+pub fn eject(
+    asset: red.assets.ResolvedRuntimeAsset,
+    target: std.path.OsPath,
+    contents: str,
+    force: bool
+) needs { Publishing, red.assets.Data } fails { red.assets.Error } {
+    let manifest = if asset.path() is .Some(path) {
+        portable(path)?
+    } else {
+        embedded_manifest(asset.file)?
+    }
+    let metadata = red.assets.script_manifest(target)
+    let directory = parent_directory(target)
+    red.system.publication.transaction<()>(directory, { tx =>
+        try publish_script(mut tx, target, metadata, contents, manifest, force)
+    }) catch { error => fail manifest_error(error.message) }
+}
+
+/// A development asset can belong to a directory package. Make its language
+/// selection portable when ejecting the one script, without copying sibling
+/// plugins, resources or executable companions.
+priv fn portable(path: std.path.OsPath) -> Option<str> needs { Files } fails { red.assets.Error } {
+    let .Some(filename) = path.file_name() else { fail manifest_error("script name") }
+    let name = std.text.from_utf8_slice(filename) catch {
+        std.Malformed { .. } => fail manifest_error("script name")
+    }
+    if find(path, { _ => () })? is .Some(manifest) {
+        if manifest.script is .Some(script) && script.file_name() is .Some(file) && file.eq(filename) {
+            return .Some(move manifest.source)
+        }
+        return .Some(portable_toml(manifest.source, name)?)
+    }
+    let .Some(metadata) = json_metadata(path, { _ => () }) else { return .None }
+    let source = read(metadata)?
+    let json = std.json.Value.parse(source) catch {
+        error => fail manifest_error(error.expected)
+    }
+    let profile: Option<view std.json.Value> = if json.get_view("semantic_profile") is .Some(field) {
+        .Some(field)
+    } else { json.get_view("semanticProfile") }
+    let .Some(value) = profile else { return .None }
+    .Some(portable_json(path, name, json, value)?)
+}
+
+priv fn search_manifests(
+    spelling: std.path.OsPath,
+    entry: std.path.OsPath,
+    canonical: Option<std.path.OsPath>,
+    mut found: Option<Manifest>,
+    observe: std.path.OsPath -> (),
+    read_source: std.path.OsPath -> Result<str, red.assets.Error>
+) needs { Files } fails { red.assets.Error } {
+    if spelling.extension() is .Some(ext) && ext.eq(b"hk") {
+        let adjacent = red.assets.script_manifest(spelling)
+        consider_manifest(adjacent, .Some(spelling.clone()), entry, canonical, mut found, observe, read_source)?
+    }
+    let directory = spelling.clone()
+    while directory.parent() is .Some(parent) {
+        directory = std.path.OsPath.from_bytes(parent)
+        let path = directory.join_str(PLUGIN_MANIFEST_FILE)
+        consider_manifest(path, .None, entry, canonical, mut found, observe, read_source)?
+    }
+}
+
+priv fn consider_manifest(
+    path: std.path.OsPath,
+    move script: Option<std.path.OsPath>,
+    entry: std.path.OsPath,
+    canonical: Option<std.path.OsPath>,
+    mut found: Option<Manifest>,
+    observe: std.path.OsPath -> (),
+    read_source: std.path.OsPath -> Result<str, red.assets.Error>
+) needs { Files } fails { red.assets.Error } {
+    observe(path)
+    if !manifest_file(path) { return }
+    if found is .Some(previous) && matches_path(path, previous.path, canonical_path(previous.path)) {
+        return
+    }
+    let source = match read_source(path) {
+        .Ok(text) => move text,
+        .Err(error) => fail error,
+    }
+    if script.is_none() {
+        let doc = parse_document(source) catch {
+            toml.Error { .. } if found.is_some() => return,
+            toml.Error { .. } => fail manifest_error("failed to parse plugin manifest ${path.to_str_lossy()}"),
+        }
+        let owns_rpc = doc.get("rpc").is_some() && matches_path(path, entry, canonical)
+        if !owns_rpc && !owns_script(doc, path, entry, canonical) { return }
+    }
+    if found.is_some() { fail manifest_error("competing plugin manifests for ${entry.to_str_lossy()}") }
+    found = .Some(Manifest { path: path.clone(), source, script: move script })
+}
+
+priv fn owns_script(
+    doc: toml.Value,
+    path: std.path.OsPath,
+    entry: std.path.OsPath,
+    canonical: Option<std.path.OsPath>
+) -> bool needs { Files } {
+    let .Some(plugin) = doc.get("plugin") else { return false }
+    let target = plugin.get("husk_manifest")
+    if target.is_none() { target = plugin.get("entry") }
+    let .Some(.Str(name)) = target else { return false }
+    matches_path(parent_directory(path).join_str(name), entry, canonical)
+}
+
+priv fn matches_path(
+    path: std.path.OsPath,
+    entry: std.path.OsPath,
+    canonical: Option<std.path.OsPath>
+) -> bool needs { Files } {
+    path == entry || (canonical.is_some() && canonical == canonical_path(path))
+}
+
+// Fs.resolve allows missing suffixes. Rust's canonicalize requires an existing path.
+priv fn canonical_path(path: std.path.OsPath) -> Option<std.path.OsPath> needs { Files } {
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() { return .None }
+    let text = (try path.to_str()).ok()?
+    let real = (try std.sys.Fs.resolve(text)).ok()?
+    .Some(std.path.OsPath.from_str(real))
+}
+
+priv fn parent_directory(path: std.path.OsPath) -> std.path.OsPath {
+    if path.parent() is .Some(parent) { return std.path.OsPath.from_bytes(parent) }
+    path.clone()
+}
+
+priv fn manifest_file(path: std.path.OsPath) -> bool needs { Files } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(stat) && stat.kind == .File
+}
+
+priv fn embedded_manifest(name: str) -> Option<str> needs { red.assets.Data } fails { red.assets.Error } {
+    let bundled = red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail manifest_error("invalid bundled data")
+    }
+    let .Some(uri) = red.assets.bundled_plugin_specifier(bundled, name) else { return .None }
+    let .Some(text) = red.assets.bundled_plugin_manifest(mut bundled, uri) else { return .None }
+    .Some(text.to_owned())
+}
+
+priv fn publish_script(
+    mut tx: red.system.publication.Publication,
+    target: std.path.OsPath,
+    metadata_path: std.path.OsPath,
+    contents: str,
+    manifest: Option<str>,
+    force: bool
+) needs { Publishing } fails { red.system.publication.Error } {
+    let original = red.system.publication.read_optional_regular_file(target)?
+    let metadata = red.system.publication.read_optional_regular_file(metadata_path)?
+    if !force && (original.is_some() || metadata.is_some()) {
+        fail red.system.publication.Error {
+            message: "plugin source or manifest already exists in ${target.to_str_lossy()}"
+        }
+    }
+    tx.write(target, move original, contents)?
+    if manifest is .Some(data) {
+        tx.write(metadata_path, move metadata, data)?
+        let _ = find(target, { _ => () }) catch {
+            error => fail red.system.publication.Error { message: error.message }
+        }
+    } else if metadata.is_some() {
+        std.sys.Fs.remove_os(metadata_path) catch {
+            error => fail red.system.publication.Error { message: "${error.kind}" }
+        }
+    }
+}
+
+priv fn parse_document(source: str) -> toml.Value fails { toml.Error } {
+    let bom = std.text.from_scalar(0xfeff)
+    let start = if source.starts_with(bom) { bom.len() } else { 0 }
+    toml.parse_with(source[start..], .V1_0)?
+}
+
+priv fn portable_toml(source: str, name: str) -> str fails { red.assets.Error } {
+    let doc = parse_document(source) catch { error => fail manifest_error(error.msg) }
+    let .Some(.Table(plugin)) = doc.get("plugin") else { fail manifest_error("missing plugin table") }
+    let fields: Vec<toml.Entry> = []
+    for field in plugin {
+        if field.key != "entry" { fields.push(field.clone()) }
+    }
+    fields.push(toml.Entry { key: "entry", value: .Str(name.clone()) })
+
+    // toml::Table orders keys lexically. Keep even malformed activation and
+    // keymaps values here, since the package decoder runs after ejection.
+    let result = ""
+    for key in ["activation", "keymaps"] {
+        if doc.get(key) is .Some(value) && !(value is .Table(_)) {
+            result.push("$key = ")
+            portable_value(mut result, value)
+            result.push("\n")
+        }
+    }
+    for key in ["activation", "keymaps"] {
+        if doc.get(key) is .Some(.Table(entries)) {
+            portable_table(mut result, key, entries)
+        }
+    }
+    portable_table(mut result, "plugin", fields)
+    move result
+}
+
+priv fn portable_table(mut result: str, key: str, fields: [toml.Entry]) {
+    if !result.is_empty() { result.push("\n") }
+    result.push("[$key]\n")
+    let order: Vec<u64> = []
+    for i in 0..fields.len() { order.push(i) }
+    order.sort_by { a, b => fields[a].key.cmp(fields[b].key) }
+    for i in order {
+        let name = fields[i].key
+        if toml.is_valid_bare_key(name) { result.push(name) }
+        else { result.push(toml.format_toml_string(name)) }
+        result.push(" = ")
+        portable_value(mut result, fields[i].value)
+        result.push("\n")
+    }
+}
+
+priv fn portable_value(mut output: str, value: toml.Value) {
+    match value {
+        .Str(text) => output.push(toml.format_toml_string(text)),
+        .Bool(flag) => output.push("$flag"),
+        .Int(n) => output.push("$n"),
+        .Float(n) => {
+            let number = "$n"
+            output.push(number)
+            if n.is_finite() && !number.contains(".") && !number.contains("e") { output.push(".0") }
+        },
+        .DateTime { raw, .. } => output.push(raw),
+        .Array(items) => {
+            output.push("[")
+            for i in 0..items.len() {
+                if i > 0 { output.push(", ") }
+                portable_value(mut output, items[i])
+            }
+            output.push("]")
+        },
+        .Table(fields) => {
+            output.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { output.push(", ") }
+                output.push("${toml.format_toml_string(fields[i].key)} = ")
+                portable_value(mut output, fields[i].value)
+            }
+            output.push("}")
+        },
+    }
+}
+
+priv fn portable_json(
+    path: std.path.OsPath,
+    name: str,
+    json: std.json.Value,
+    profile: std.json.Value
+) -> str fails { red.assets.Error } {
+    let .Some(stem) = path.file_stem() else { fail manifest_error("script stem") }
+    let id = std.text.from_utf8_lossy(stem)
+    if (try red.assets.plugin_contract.PluginId.parse(id)).is_err() {
+        let digest = red.system.publication.hex_digest(name)
+        id = "script-${digest[..12]}"
+    }
+    let version = semver.Version.parse(metadata_string(json, "version") ?? "0.0.0") catch {
+        error => fail manifest_error("$error")
+    }
+    let current = "^${red.assets.plugin_contract.RED_HOST_API_VERSION}"
+    let requirement = semver.VersionReq.parse(metadata_string(json, "red_api_version") ?? current) catch {
+        error => fail manifest_error("$error")
+    }
+    let events: Vec<str> = []
+    if json.get_view("activation_events") is .Some(value) {
+        events = std.json.decode<Vec<str>>(value.encode()) catch { error => fail manifest_error(error.expected) }
+    }
+    let title = metadata_string(json, "name") ?? id
+    let result = "[activation]\nevents = ["
+    result.push(std.text.join([toml.format_toml_string(event) for event in events], ", "))
+    result.push("]\n\n[plugin]\nentry = ${toml.format_toml_string(name)}\n")
+    result.push("id = ${toml.format_toml_string(id)}\nname = ${toml.format_toml_string(title)}\n")
+    result.push("red_api = \"$requirement\"\nsemantic_profile = ")
+    portable_value(mut result, profile_value(profile)?)
+    result.push("\nversion = \"$version\"\n")
+    move result
+}
+
+// The legacy JSON reader copies the profile verbatim. Its validation
+// belongs to the package reader, so keep non-string values representable.
+priv fn profile_value(value: std.json.Value) -> toml.Value fails { red.assets.Error } {
+    match value {
+        .Null => fail manifest_error("unsupported unit type"),
+        .Str(text) => .Str(text.clone()),
+        .Bool(flag) => .Bool(flag),
+        .Number(_) => {
+            if value.as_i64() is .Some(n) { return .Int(n) }
+            if value.as_u64().is_some() { fail manifest_error("out-of-range value for u64 type") }
+            let .Some(n) = value.as_f64() else { fail manifest_error("invalid number") }
+            .Float(n)
+        },
+        .List(items) => {
+            let children: Vec<toml.Value> = []
+            for i in 0..items.len() { children.push(profile_value(items[i])?) }
+            .Array(move children)
+        },
+        .Object { keys, values } => {
+            let entries: Vec<toml.Entry> = []
+            for i in 0..keys.len() {
+                entries.push(toml.Entry { key: keys[i].clone(), value: profile_value(values[i])? })
+            }
+            .Table(move entries)
+        },
+    }
+}
+
+priv fn metadata_string(json: std.json.Value, key: str) -> Option<str> {
+    json.get_view(key)?.as_str()
+}
+
+priv fn manifest_error(move message: str) -> red.assets.Error {
+    red.assets.Error { message: move message }
+}

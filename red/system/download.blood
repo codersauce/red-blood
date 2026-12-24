@@ -1,0 +1,204 @@
+// Bounded response bodies shared by plugin and release downloads, from src/download.rs.
+// A request replaces reqwest::Response so the child worker can stop curl on sink failure.
+namespace red.system.download
+
+/// Process authority for the child worker. No socket capability is required.
+pub bundle Worker = { std.sys.Process }
+
+// reqwest's default hop limit. Restrict even cross-host redirects to HTTPS.
+priv const MAX_REDIRECTS: u64 = 10
+
+// libcurl limits one response's headers to 300 KiB. Bound our own partial lines too.
+priv const MAX_HEADERS: u64 = 300 * 1024
+
+priv struct Response {
+    priv headers: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv body: bool = false
+    priv received: u64 = 0
+}
+
+/// Plugin and catalog GETs have no explicit timeout or user agent. Release
+/// downloads supply both and may require an exact declared Content-Length.
+pub struct Request {
+    pub url: str
+    pub user_agent: Option<str> = .None
+    pub timeout_seconds: Option<u64> = .None
+    pub expected_size: Option<u64> = .None
+}
+
+/// Distinguish request, status and body failures for caller-specific context.
+@derive(Eq, Show)
+pub enum Error {
+    Request(str)
+    Status { code: u16, url: str }
+    Body(str)
+    Limit(str)
+    Delivery(str)
+}
+
+/// Count bytes before delivering each chunk, including on responses with
+/// no declared length. Callers retain URL, status and integrity policies.
+/// Worker only. Start curl directly through the child service, disabling
+/// curlrc, URL globbing and curl's default user agent. Check the final HTTP
+/// status and declared length before streaming. Bound queued stdout and
+/// cancel and reap the child on overflow, cancellation or delivery failure.
+pub fn receive(
+    request: Request,
+    maximum: u64,
+    limit_message: str,
+    deliver: [u8] -> Result<(), Error>
+) -> u64 needs { Worker } fails { Error } {
+    receive_with("curl", request, maximum, limit_message, deliver)?
+}
+
+/// Worker only. Accumulate only chunks accepted by receive.
+pub fn bytes(
+    request: Request,
+    maximum: u64,
+    limit_message: str
+) -> Vec<u8> needs { Worker } fails { Error } {
+    let body = std.bytes.Bytes.new()
+    let _ = receive(request, maximum, limit_message, { chunk =>
+        body.push_bytes(chunk)
+        .Ok(())
+    })?
+    body.into_vec()
+}
+
+pub fn valid_sha256(hash: str) -> bool {
+    hash.len() == 64 && std.slice.all<u8>(hash, std.text.is_ascii_hexdigit)
+}
+
+priv fn receive_with(
+    program: str,
+    request: Request,
+    maximum: u64,
+    limit_message: str,
+    deliver: [u8] -> Result<(), Error>
+) -> u64 needs { Worker } fails { Error } {
+    let command = curl_command(program, request)?
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options) catch { error => fail .Request("${error.kind}") }
+    let response = Response {}
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let .Some(active) = child.abort_if_cancelled() else { fail transfer_error(response, "cancelled") }
+        child = move active
+        chunk.clear()
+        let count = child.read_stdout_some(mut chunk) catch {
+            error => {
+                child.abort()
+                fail transfer_error(response, transport_message(error))
+            }
+        }
+        if count == 0 { break }
+        accept_chunk(mut response, chunk.view_of(), request, maximum, limit_message, deliver) catch {
+            error => {
+                child.abort()
+                fail error
+            }
+        }
+    }
+    let status = child.wait() catch { error => fail transfer_error(response, transport_message(error)) }
+    if !(status is .Code(0)) { fail transfer_error(response, "curl exited with $status") }
+    if !response.body { fail .Request("missing HTTP response") }
+    response.received
+}
+
+priv fn curl_command(program: str, request: Request) -> std.sys.Command fails { Error } {
+    if !request.url.starts_with("https://") { fail .Request("expected an HTTPS URL") }
+    if request.expected_size is .Some(0) { fail .Request("update response has no expected size") }
+
+    // --disable must come first. Inherit proxy variables and suppress proxy
+    // CONNECT responses so only the origin's headers enter the parser.
+    let command = std.sys.command(program)
+    command.args = [
+        "--disable", "--silent", "--globoff", "--proto", "=https", "--proto-redir", "=https",
+        "--location", "--max-redirs", "$MAX_REDIRECTS", "--suppress-connect-headers", "--include",
+        "--user-agent", request.user_agent.clone() ?? ""
+    ]
+    if request.timeout_seconds is .Some(seconds) {
+        if seconds == 0 { fail .Request("TimedOut") }
+        command.timeout_ns = seconds.saturating_mul(1_000_000_000)
+        command.args.push("--max-time")
+        command.args.push("$seconds")
+    }
+    command.args.push("--")
+    command.args.push(request.url.clone())
+    move command
+}
+
+priv fn transport_message(error: std.sys.IoError) -> str {
+    if error.kind == .TimedOut { "TimedOut" } else { "${error.kind}" }
+}
+
+priv fn transfer_error(response: Response, move message: str) -> Error {
+    if response.body { .Body(move message) } else { .Request(move message) }
+}
+
+priv fn accept_chunk(
+    mut response: Response,
+    chunk: [u8],
+    request: Request,
+    maximum: u64,
+    limit_message: str,
+    deliver: [u8] -> Result<(), Error>
+) fails { Error } {
+    let at: u64 = 0
+    while !response.body && at < chunk.len() {
+        let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+        let next = if end < chunk.len() { end + 1 } else { end }
+        if next - at > MAX_HEADERS - response.headers.len() { fail .Request("HTTP headers too large") }
+        response.headers.push_bytes(chunk[at..next])
+        at = next
+        let headers = response.headers.view_of()
+        if !headers.ends_with(b"\r\n\r\n") && !headers.ends_with(b"\n\n") { continue }
+        response.body = final_headers(std.text.from_utf8_lossy(headers), request, maximum, limit_message)?
+        response.headers.clear()
+    }
+    if at == chunk.len() { return }
+    response.received = response.received.saturating_add(chunk.len() - at)
+    if response.received > maximum { fail .Limit(limit_message.clone()) }
+    if deliver(chunk[at..]) is .Err(error) { fail error }
+}
+
+// curl includes each redirect and informational header block, but only
+// writes the final body. Never apply its size policy to a redirect.
+priv fn final_headers(
+    headers: str,
+    request: Request,
+    maximum: u64,
+    limit_message: str
+) -> bool fails { Error } {
+    let lines = headers.lines()
+    if lines.is_empty() { fail .Request("invalid HTTP status") }
+    let status = lines[0].split(" ")
+    if status.len() < 2 || !status[0].starts_with("HTTP/") { fail .Request("invalid HTTP status") }
+    let code = std.num.parse_u64(status[1]) ?? 0
+    if code < 100 || code > 999 { fail .Request("invalid HTTP status") }
+    if code >= 400 && code < 600 { fail .Status { code: code.to_u16(), url: request.url.clone() } }
+    if code < 200 && code != 101 { return false }
+
+    let length: Option<u64> = .None
+    let chunked = false
+    for line in lines {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let name: view str = line[..colon]
+        let value = line[colon + 1..].trim_view()
+        if name.eq_ignore_ascii_case("location") && code >= 300 && code < 400 && !value.is_empty() {
+            return false
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") { chunked = true }
+        if name.eq_ignore_ascii_case("content-length") {
+            length = (try std.num.parse_u64(value)).ok()
+        }
+    }
+    if !chunked && length is .Some(size) {
+        if request.expected_size is .Some(expected) && size != expected {
+            fail .Body("update response size changed (expected $expected, received $size)")
+        }
+        if size > maximum { fail .Limit(limit_message.clone()) }
+    }
+    true
+}
