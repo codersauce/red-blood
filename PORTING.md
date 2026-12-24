@@ -122,3 +122,8 @@ These compile, but behave differently from the Rust they resemble.
 - **One build per folder.** A second `blood build` or `blood test` there, or an edit to a `.blood` file, cancels the first one ("superseded").
 - **A method for another file is `pub fn Type.name`.** With `priv` the type seems to have no such method, also in the same package. For the element of a `for x in mut list`, use a plain function instead: `advance(mut x)`.
 - **A `fork` only reads what it captures.** Pass state that both sides change in a `Mutex`, and hand over a linear value in a `Mutex<Option<T>>`.
+- **A method on a type is only visible in other files if both are `pub`.** `priv fn Type.name` and `priv layer Type.Name` stay in their file. Free functions, plain layer names and fields can be `priv` and are still visible in the whole package.
+- **A failed `assert` inside a `scope` with live workers hangs the test.** Collect what you found, leave the scope, and compare then.
+- **`std.sys.Fs.resolve` accepts a path whose end doesn't exist.** Rust's `canonicalize` fails there. Ask `stat_follow_os` first.
+- **`.clone()` on what a function returns as a `view` gives a view again.** Use `.to_owned()` to keep it.
+- **Tests with a clock never start everything at 0.** Let time pass before the step that starts a time limit. Otherwise a limit that starts from an old time looks right.

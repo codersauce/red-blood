@@ -1,10 +1,10 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10` in `~/code/red-port.agents`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 12:42.
+On branch `phase-10` in `~/code/red-port.agents`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 14:35.
 
 **Ready to merge:** nothing yet.
 
-**Now:** parts 1 to 5, all of `red/agent`, are written and agree with 8,000 recorded answers of Rust red. Two reviews are done, and what they found is fixed. Next is the full suite, and then I hand them over. Meanwhile I record part 6, Codex.
+**Now:** everything that works without the editor is written: `red/agent` and `red/providers`, parts 1 to 8. The full suite runs on top of the current `main`, then I hand it over. Next are `red/editor/agent` and `red/editor/inline`. I tell the adviser before I start them.
 
 ## Files I'm changing
 
@@ -14,6 +14,8 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 - `red/search/`: `ignore`, `walk`, `global_ignore` (new) and `ignore_lines` (new). `red/text/{unicode_utils,indent}.blood`: Rust's `trim` and `lines` for everybody
 - `red/system/{workspace_access,utils}.blood` and `red/system/workspace_paths/agent_files.blood` (new)
 - `red/editing/printed_diff.blood` (new), `red/session/disk.blood`, `red/config/schema/features.blood`: moved a diff and a type to where everybody can use them
+- `red/system/{sorted_json,exit_status,json_problem}.blood` (new) and `red/system/private_storage.blood`: a lock that a value can keep. `red/system/json_rpc/{peer,programs}.blood`: programs that also print something else than messages
+- `red/cli/agent_check.blood` (new) and one color in `red/cli/style.blood`
 - `tools/recorder/red_parts/{agents,providers}.rs`, `agents/` and `providers/` (new), and their lines in `red_parts/mod.rs` and `setup`
 
 Not yet: `red/editor/agent/` and `red/editor/inline/`. I tell the adviser before I start them.
@@ -47,6 +49,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 
 ## What I need from others
 
+- **`red --agent-check` needs a hook-up in files of the first session.** The command is finished in `red/cli/agent_check.blood`. `red/cli.blood` has to accept `--agent-check` and `--strict` (which needs the first) and take the first out of `deferred_flag`. `red/utilities.blood` then calls `red.cli.agent_check.run(config, strict)` with the user's own config, and refuses one with problems: "configuration validation failed:" and a line for each. That's `src/main.rs:221`. A closed pipe comes back as `IoError`, for the same message as in `write_stdout`. The four tests in `.rust/red/tests/agent_check.rs` can run then.
 - **`red/session/generation.blood` has its own copy of the inline history's types,** only to check them. Its comment says it waits for `red/agent`. Once part 5 is merged, those types can go.
 - **`red/plugin/host/agent.blood` has the queries for models and sessions.** They belong to `red/agent`, and `red/plugin` can use them from there.
 
@@ -62,8 +65,19 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | Diffs in the saved history have no time limit | With one, the same edit gave different texts on a busy Mac. An edit has at most 128 KiB. | 00619a26 |
 | Changed lines of an edit with a lone carriage return are counted right | Rust red can crash there (`BUGS.md`). | 00619a26 |
 | `.gitignore` and Git's global ignore file only count in a repository, also for project search and the file picker | They counted everywhere in the merged code. Its tests ran inside this repository, so none noticed. | ead55ffe |
-| Ignore files are read as in the crate `ignore`: `.jj` counts as a repository, a submodule's `info/exclude` doesn't, and Git's second settings file is read too. A path with a space still counts (`PLAN.md`) | Found by the review of the tools. It holds for project search and the file picker too. | with this row |
+| Ignore files are read as in the crate `ignore`: `.jj` counts as a repository, a submodule's `info/exclude` doesn't, and Git's second settings file is read too. A path with a space still counts (`PLAN.md`) | Found by the review of the tools. It holds for project search and the file picker too. | 4cd2fdc8 |
 | The review of the tools was done by another Claude model | Codex's own filter stopped Ada's review of the code that keeps agents out of secret files. I didn't reword the task to get around it. | - |
+| One worker reads project files and Claude's transcripts, for both agents | Improvement 25. Reading can take long, and the editor never waits for it. | 59744d22 |
+| Every call of a tool gets a ticket that no other call ever gets | A late "yes" to an old dialog can't approve a new call, not even after the program started again. | 6921b519, cf6da67d |
+| Claude's requests are numbered "red-1", "red-2" instead of getting random ids | Nobody else sees them, and a recording can be compared. | 59744d22 |
+| Calls that are open when a turn ends are cancelled in their order | Rust red's order changes from run to run. | 59744d22 |
+| The check whether a tool call may still run is part of `AgentProvider` | In Rust red it's in the editor, where every caller has to remember it. | 26b0473f |
+
+## Rules for the editor's part
+
+- Call `advance` after `run` and `answer_tool`, before the next tool call starts, and before the loop sleeps. `deadline` says how long it may sleep.
+- Ask `is_tool_live` before a call starts, after the user approved it, and right before an edit.
+- When red ends: `finish`, then `advance` until `is_finished`, at most two seconds, then `shutdown`.
 
 ## Differences from Rust red that stay
 
@@ -73,6 +87,12 @@ All small, and found by the review of the tools:
 - A JSON object in a tool's answer has its fields in the order they're written. Rust red sorts them.
 - The texts of three errors: a number like `-0` or `1e2` where a whole one belongs, a path with a NUL, and a folder that can't be read.
 - An entry whose kind the file system doesn't tell, and that's gone when red asks, ends the listing of its folder for an inline request. Rust red only leaves out the entry.
+
+In the two agent programs:
+
+- A program that only closes its input is reported after 250 ms, with "Broken pipe (os error 32)".
+- JSON errors inside a broken text or number use simpler words. A `.claude.json` that's damaged says "Claude workspace trust isn't valid JSON" instead of the JSON library's words. Both refuse to start.
+- When Claude calls a tool, its arguments have to be the ones it announced. `1.50` and `1.5` count as different here, and as the same in Rust red. Claude writes both in the same way, and the port only errs on the safe side.
 
 ## Questions
 
@@ -88,3 +108,6 @@ The first four areas overlap: I worked on them side by side.
 | 3. Conversations | 633 | 12-24, 11:49 to 12:04 | me | A folder that's gone counted as the same folder, trims that only know ASCII, and two forms of the same saved conversation: Ada's review |
 | 4. Tools | 1,850 | 12-24, 11:40 to 12:18 | me | The user's environment could switch off the protection for Git commands, six differences in ignore rules (some older), an empty map for a choice, too many open folders in a deep project: the review by another Claude model |
 | 5. Inline requests and history | 2,240 | 12-24, 11:40 to 12:18 | me | The order of two checks: the recording. A lost carriage return, a time limit for diffs, a revision that grew without a change: Ada's review |
+| 6. Codex | 8,650 | 12-24, 12:40 to 13:40 | me | Five mistakes: edits that stayed open after Codex ended, an old answer that could reach a new call, and three about limits and messages: the review by another Claude model |
+| 7. Claude Code | 2,300 | 12-24, 13:40 to 14:16 | me | After 30 quiet seconds, stopping a turn or changing the model ended the conversation at once: the review by another Claude model. My tests had started every clock at 0 |
+| 8. The front and the check | 310 | 12-24, 14:11 to 14:30 | me | Three small ones: a call without a turn counted although its conversation had one, a version followed by a special space, and the order of two events: the review by another Claude model |
