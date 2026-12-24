@@ -6,13 +6,6 @@ pub bundle ConfiguredStartup = {
     red.assets.Data, red.filetype.Callback, WorkingDirectory, red.editor.Terminal
 }
 
-// Other preference fields belong to later phases.
-@derive(std.Json)
-priv struct Histories {
-    priv command_history: Vec<str> = []
-    priv search_history: Vec<str> = []
-}
-
 /// Change the process directory once before starting workers or resolving files.
 /// Reject embedded NULs and propagate errno. Do not rewrite individual operands.
 pub extern service WorkingDirectory {
@@ -45,7 +38,7 @@ pub fn prepare_configured_editor(
     let config_file = directory.join_str("config.toml")
     let (effective, theme, logger) = finalize_runtime_config(move loaded)?
     errdefer close_logger(move logger)
-    let preferences = read_preferences(directory.join_str("preferences.json")) ?? red.editor.Preferences.default()
+    let preferences = load_preferences(directory.join_str("preferences.json"), logger)
     let config = move effective.config
     config.startup_file_count = args.files.len()
     config.startup_session_resumed = args.resume
@@ -71,7 +64,7 @@ priv fn prepare_file_editor(
     grid: Option<(u64, u64)>,
     move config: red.config.Config,
     move theme: red.theme.Theme,
-    move preferences: red.editor.Preferences
+    move preferences: red.onboarding.preferences.PreferencesStore
 ) -> red.editor.Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, red.editor.Terminal } fails { red.editor.Error } {
     let buffers: Vec<red.text.buffer.Buffer> = if args.files.is_empty() {
         [red.text.buffer.Buffer.new(services.buffer_ids, .None, "")]
@@ -89,7 +82,7 @@ priv fn construct_editor(
     move config: red.config.Config,
     move theme: red.theme.Theme,
     move buffers: Vec<red.text.buffer.Buffer>,
-    move preferences: red.editor.Preferences
+    move preferences: red.onboarding.preferences.PreferencesStore
 ) -> red.editor.Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback, red.editor.Terminal } fails { red.editor.Error } {
     if grid is .Some(size) {
         match config.clipboard.backend {
@@ -215,16 +208,19 @@ priv fn change_directory(root: str) needs { WorkingDirectory } fails { red.edito
     }
 }
 
-priv fn read_preferences(
-    path: std.path.OsPath
-) -> red.editor.Preferences needs { std.sys.Fs } fails { red.system.private_storage.Error, std.sys.IoError, std.json.Bad } {
-    let file = red.system.private_storage.open_regular(path, "preferences")?
-    defer std.sys.Fs.close_quiet(move file)
-    if !(std.os.target() is .Windows) { std.sys.set_file_mode(file, 0o600)? }
-    let contents = std.bytes.Bytes.new()
-    while std.sys.Fs.read_some(file, mut contents)? > 0 {}
-    let saved = std.json.decode_bytes<Histories>(contents)?
-    red.editor.Preferences { command_history: move saved.command_history, search_history: move saved.search_history }
+priv fn load_preferences(
+    path: std.path.OsPath,
+    logger: Option<red.system.logger.Logger>
+) -> red.onboarding.preferences.PreferencesStore needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let store = provide { red.onboarding.preferences.Fs.PrivateRecords } {
+        red.onboarding.preferences.PreferencesStore.load(path)
+    }
+    // Rust's Path.exists follows links and treats a missing target as first launch.
+    if logger is .Some(handle) && store.load_error() is .Some(message)
+        && (try std.sys.Fs.stat_follow_os(path)).is_ok() {
+        handle.log(message)
+    }
+    move store
 }
 
 priv fn report_later_features(
@@ -273,16 +269,120 @@ priv fn prepare_session_editor(
     config_dir: std.path.OsPath,
     move config: red.config.Config,
     move theme: red.theme.Theme,
-    move preferences: red.editor.Preferences
+    move preferences: red.onboarding.preferences.PreferencesStore
 ) -> red.editor.Editor needs { ConfiguredStartup } fails { red.editor.Error } {
-    todo.port<()>("src/startup.rs:60 prepare_session_editor")
-    prepare_session_editor(args, services, grid, config_dir, move config, move theme, move preferences)?
+    if services.session.is_none() {
+        fail red.editor.Error { message: "session startup requires a session host" }
+    }
+    let root = session_root(config_dir)
+    let (owner, base) = claim_session(root, args.resume)?
+    let claim = Option.Some(move owner)
+    defer release_startup_claim(move claim)
+    let (recovered, first) = recover_startup(claim, config_dir, services.buffer_ids, move base)?
+
+    let cwd = std.sys.Fs.resolve(".") catch { error => fail startup_io(error) }
+    let workspace = red.session.WorkspaceSession.new(config_dir, std.path.OsPath.from_str(cwd))
+    errdefer release_startup_workspace(move workspace)
+    let saved = load_workspace_session(mut workspace, args)
+    config.startup_session_resumed = args.resume || saved.is_some()
+    let buffers = session_buffers(args, services.buffer_ids, recovered, saved)?
+    let editor = construct_editor(
+        services, grid, move config, move theme, move buffers, move preferences
+    )?
+
+    // From here the host releases the editor claim, even on a failed restore.
+    let .Some(owner) = claim.take() else {
+        fail red.editor.Error { message: "missing startup session claim" }
+    }
+    editor.set_session_store(
+        services, move owner, config_dir, root, startup_binding(recovered), move first
+    )?
+    if recovered is .Some(snapshot) {
+        for change in editor.restore_session_snapshot(services, snapshot)? {
+            std.sys.Stdio.eprintln("Recovered ${change.path} with external disk changes:\n${change.diff}")
+        }
+    }
+    editor.set_workspace_session(services, move workspace, startup_view(saved))
+    move editor
+}
+
+priv fn startup_view<T>(item: Option<T>) -> Option<view T> from { item } {
+    if item is .Some(value) { .Some(value) } else { .None }
+}
+
+priv fn startup_binding(
+    recovered: Option<red.session.SessionSnapshot>
+) -> Option<view red.session.JournalCheckpoint> from { recovered } {
+    let snapshot = startup_view(recovered)?
+    startup_view(snapshot.journal)
+}
+
+priv fn recover_startup(
+    claim: Option<red.session.EditorClaim>,
+    config_dir: std.path.OsPath,
+    ids: red.text.buffer.BufferIds,
+    move base: Option<red.session.SessionSnapshot>
+) -> (Option<red.session.SessionSnapshot>, red.editor.FirstSnapshot) needs { ConfiguredStartup } fails { red.editor.Error } {
+    let .Some(snapshot) = move base else { return (.None, .Initial) }
+    let .Some(held) = claim else { assert false }
+    let (recovered, first) = red.editor.recover_session_journal(
+        held, config_dir, ids, move snapshot, { _ => () }
+    ) catch { error => fail red.editor.session_error(error) }
+    if !recovered.cwd.is_empty() { change_directory(recovered.cwd)? }
+    (.Some(move recovered), move first)
+}
+
+priv fn session_buffers(
+    args: red.cli.Args,
+    ids: red.text.buffer.BufferIds,
+    recovered: Option<red.session.SessionSnapshot>,
+    saved: Option<red.session.SessionSnapshot>
+) -> Vec<red.text.buffer.Buffer> needs { std.sys.Fs, std.sys.Env } fails { red.editor.Error } {
+    if recovered is .Some(snapshot) {
+        let buffers = red.editor.buffers_from_session_snapshot(ids, snapshot)
+        if buffers.is_empty() {
+            fail red.editor.Error { message: "session snapshot contains no buffers" }
+        }
+        return move buffers
+    }
+    if !args.files.is_empty() {
+        return load_startup_buffers(ids, args.files) catch {
+            error => fail red.editor.Error { message: error.message }
+        }
+    }
+    if saved is .Some(snapshot) {
+        let buffers = red.editor.buffers_from_session_snapshot(ids, snapshot)
+        if !buffers.is_empty() { return move buffers }
+    }
+    [red.text.buffer.Buffer.new(ids, .None, "")]
+}
+
+priv fn release_startup_claim(
+    move claim: Option<red.session.EditorClaim>
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(held) = move claim else { return }
+    if (try red.session.EditorClaim.release(move held)) is .Err(error) {
+        std.sys.Stdio.eprintln(red.editor.session_error(error).message)
+    }
+}
+
+priv fn release_startup_workspace(
+    move workspace: red.session.WorkspaceSession
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try red.session.WorkspaceSession.release(move workspace)) is .Err(error) {
+        std.sys.Stdio.eprintln(red.editor.session_error(error).message)
+    }
 }
 
 /// Resolve a user-managed symlink when possible before joining sessions.
 priv fn session_root(config_dir: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } {
-    todo.port<()>("src/startup.rs:20 session_root")
-    session_root(config_dir)
+    // Fs.resolve accepts missing suffixes, so check existence as canonicalize does.
+    if (try std.sys.Fs.stat_follow_os(config_dir)).is_ok()
+        && (try config_dir.to_str()) is .Ok(path)
+        && (try std.sys.Fs.resolve(path)) is .Ok(resolved) {
+        return std.path.OsPath.from_str(resolved).join_str("sessions")
+    }
+    config_dir.join_str("sessions")
 }
 
 /// For resume use resume_for_editor's locked selection and reload.
@@ -292,8 +392,20 @@ priv fn claim_session(
     sessions_root: std.path.OsPath,
     resume: bool
 ) -> (red.session.EditorClaim, Option<red.session.SessionSnapshot>) needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { red.editor.Error } {
-    todo.port<()>("src/startup.rs:61 claim_session")
-    claim_session(sessions_root, resume)?
+    if resume {
+        let (claim, snapshot) = red.session.SessionStore.resume_for_editor(sessions_root) catch {
+            error => fail red.editor.session_error(error)
+        }
+        return (move claim, .Some(move snapshot))
+    }
+    let uuid = std.Uuid.v4() catch {
+        std.os.Errno { code } => fail startup_io(std.sys.io_of(code, sessions_root.to_str_lossy()))
+    }
+    let store = red.session.SessionStore.for_owner(sessions_root, "editor-${uuid.text()}") catch {
+        error => fail red.editor.session_error(error)
+    }
+    let claim = store.for_editor() catch { error => fail red.editor.session_error(error) }
+    (move claim, .None)
 }
 
 /// Bare launch calls claim_and_load. Resume claims without loading.
@@ -304,6 +416,17 @@ priv fn load_workspace_session(
     mut workspace: red.session.WorkspaceSession,
     args: red.cli.Args
 ) -> Option<red.session.SessionSnapshot> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
-    todo.port<()>("src/startup.rs:72 load_workspace_session")
-    load_workspace_session(mut workspace, args)
+    if args.resume {
+        if (try workspace.claim()) is .Err(error) {
+            std.sys.Stdio.eprintln("Could not claim the workspace session: ${red.editor.session_error(error).message}")
+        }
+        return .None
+    }
+    if !args.files.is_empty() { return .None }
+    workspace.claim_and_load() catch {
+        error => {
+            std.sys.Stdio.eprintln("Could not restore the workspace session: ${red.editor.session_error(error).message}")
+            .None
+        },
+    }
 }

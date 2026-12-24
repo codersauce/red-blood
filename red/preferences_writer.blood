@@ -1,0 +1,83 @@
+// History persistence from src/editor.rs and src/preferences.rs. Improvement 4
+// gives the host one ordered writer and reports failures by submission ticket.
+namespace red.program
+
+priv linear struct HistorySaves {
+    priv saver: red.system.save.Saver<red.onboarding.preferences.Change>
+    priv histories: std.BTreeMap<red.system.save.Ticket, red.editor.HistoryKind>
+}
+
+// The worker never takes this mutex. Only the main loop submits requests.
+priv layer HistoryWriter(
+    move saver: red.system.save.Saver<red.onboarding.preferences.Change>,
+    logger: Option<red.system.logger.Logger>
+): red.editor.PreferencesWriter needs { std.sys.Fs, std.sys.Clock } {
+    let pending: Mutex<HistorySaves> = history_saves(move saver)
+    defer finish_preferences(move pending, logger)
+
+    fn submit(move request: red.editor.PreferencesJob) {
+        pending.with { saves =>
+            let history = request.history
+            match (try saves.saver.submit(move request.job)) {
+                .Ok(ticket) => saves.histories.insert(ticket, history),
+                .Err(_) => log_history_error(logger, history, "preferences worker stopped"),
+            }
+        }
+    }
+}
+
+priv fn history_saves(
+    move saver: red.system.save.Saver<red.onboarding.preferences.Change>
+) -> Mutex<HistorySaves> {
+    Mutex.new(HistorySaves { saver: move saver, histories: std.BTreeMap.new() })
+}
+
+priv fn write_preferences(
+    worker: red.system.save.Worker<red.onboarding.preferences.Change>
+) needs { red.editor.SessionStorage } {
+    provide { red.onboarding.preferences.Fs.PrivateRecords } {
+        worker.run()
+    }
+}
+
+/// Leaving the layer closes submissions before run_with_workers joins the task.
+priv fn finish_preferences(
+    move pending: Mutex<HistorySaves>,
+    logger: Option<red.system.logger.Logger>
+) needs { std.sys.Fs, std.sys.Clock } {
+    let HistorySaves { saver, histories } = Mutex.into_inner(move pending)
+    let failures = red.system.save.Saver.finish(move saver) catch {
+        std.sync.ChannelClosed { .. } => {
+            histories.for_each { _, history =>
+                log_history_error(logger, history, "preferences worker stopped before acknowledgement")
+            }
+            return
+        },
+    }
+    for failure in failures {
+        // Only tickets returned by this saver can appear in its failure list.
+        let .Some(history) = histories.get_view(failure.ticket) else { assert false }
+        log_history_error(logger, history, history_error_message(failure.error))
+    }
+}
+
+priv fn history_error_message(error: red.system.save.Error) -> str {
+    let reason = match error.cause {
+        .Io(io) => io.kind.message(),
+        .TooLarge { size, limit } => "$size bytes exceeds the $limit byte limit",
+        .Rejected(message) => message.clone(),
+    }
+    "${error.path.to_str_lossy()}: $reason"
+}
+
+priv fn log_history_error(
+    logger: Option<red.system.logger.Logger>,
+    history: red.editor.HistoryKind,
+    reason: str
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(handle) = logger else { return }
+    match history {
+        .Command => handle.log("failed to save command history: $reason"),
+        .Search => handle.log("failed to save search history: $reason"),
+    }
+}

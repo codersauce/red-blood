@@ -2,8 +2,7 @@
 // Rust replay path. Never dispatch editor actions or run save/clipboard hooks.
 namespace red.editor
 
-/// The base retains the window and mark indices. Assign each newly opened
-/// document a fresh index so a closed leaf cannot silently point elsewhere.
+/// Saved windows and marks refer to indices. Never reuse a closed leaf's index.
 priv struct ReplayDocument {
     priv index: u64
     priv buffer: red.text.buffer.Buffer
@@ -15,16 +14,12 @@ priv struct JournalReplay {
     priv next_buffer_id: u64
     priv next_index: u64
     priv documents: Map<u64, ReplayDocument>
+    priv invalid: bool = false
 }
 
-/// Call begin_replay under the claim before decoding any newer event.
-/// SnapshotOnly keeps the original binding. For Replay open the reader
-/// and restore live trees. On mismatch discard ALL tentative state and
-/// set_aside now. A surviving marker goes straight to set_aside.
-/// Return the verified archived base with a fresh-stream request and the
-/// archive path for a dismissible, non-expiring missing-edits warning.
-/// Unsafe bindings, failed archival or I/O preventing verification stop
-/// startup. Never rotate, delete or clear a marker here.
+/// Install the marker before decoding. A mismatch or surviving marker
+/// requires a verified archive. I/O and unsafe bindings stop startup.
+/// Only the first successful paint and snapshot can clear the marker.
 pub fn recover_session_journal(
     claim: red.session.EditorClaim,
     config_dir: std.path.OsPath,
@@ -32,13 +27,33 @@ pub fn recover_session_journal(
     move base: red.session.SessionSnapshot,
     observe: red.session.Step -> ()
 ) -> (red.session.SessionSnapshot, FirstSnapshot) needs { SessionStorage } fails { red.session.Error } {
-    todo.port<()>("PLAN.md Crash safety: recover_session_journal")
-    recover_session_journal(claim, config_dir, ids, move base, observe)?
+    let resume = red.session.begin_replay(claim, base, observe)?
+    match move resume {
+        .SnapshotOnly => (move base, FirstSnapshot.Initial),
+        .SetAside(marker) => archive_journal(claim, config_dir, marker, observe)?,
+        .Replay(marker) => {
+            let (snapshot, end) = replay_journal(claim, marker, ids, move base, observe) catch {
+                red.session.Error.Journal(_) => return archive_journal(claim, config_dir, marker, observe)?,
+                _ => ?,
+            }
+            (move snapshot, FirstSnapshot.Replayed { marker: move marker, end })
+        },
+    }
 }
 
-/// Open only under a synced marker. Feed complete actions to scratch
-/// state. Ignore only a proven torn tail. Close on error, otherwise finish
-/// the reader to verify and sync EOF before returning the final image.
+priv fn archive_journal(
+    claim: red.session.EditorClaim,
+    config_dir: std.path.OsPath,
+    marker: red.session.ReplayMarker,
+    observe: red.session.Step -> ()
+) -> (red.session.SessionSnapshot, FirstSnapshot) needs { SessionStorage } fails { red.session.Error } {
+    let archived = red.session.set_aside(claim, config_dir, marker, observe)?
+    let base = move archived.snapshot
+    base.journal = .None
+    (move base, FirstSnapshot.Archived { marker: move archived.marker, archive: move archived.archive })
+}
+
+/// Only the reader can recognize a torn tail and verify and sync linked EOF.
 priv fn replay_journal(
     claim: red.session.EditorClaim,
     marker: red.session.ReplayMarker,
@@ -46,75 +61,275 @@ priv fn replay_journal(
     move snapshot: red.session.SessionSnapshot,
     observe: red.session.Step -> ()
 ) -> (red.session.SessionSnapshot, red.session.JournalEnd) needs { std.sys.Fs, std.os.Libc } fails { red.session.Error } {
-    todo.port<()>("PLAN.md Crash safety: replay_journal")
-    replay_journal(claim, marker, ids, move snapshot, observe)?
+    let reader = red.session.JournalReader.open(claim, marker, observe)?
+    let replay = try {
+        let state = begin_journal_replay(ids, mut snapshot)?
+        while reader.next(observe)? is .Some(action) {
+            apply_journal_action(mut state, ids, move action)?
+        }
+        move state
+    } catch {
+        error => {
+            red.session.JournalReader.close(move reader)
+            fail error
+        },
+    }
+    let end = red.session.JournalReader.finish(move reader, claim, observe)?
+    if end.position != replay.position { fail .Journal("replay ended at the wrong position") }
+    finish_journal_replay(move replay, mut snapshot)?
+    (move snapshot, end)
 }
 
-/// Validate ID coverage. Restore JournalBuffer.restore_history before
-/// constructing scratch buffers. Keep directories separate and preserve
-/// raw file names until replay ends. Do not normalize or deduplicate yet.
+/// Keep the original snapshot intact until every action has passed.
 priv fn begin_journal_replay(
     ids: red.text.buffer.BufferIds,
     mut snapshot: red.session.SessionSnapshot
 ) -> JournalReplay fails { red.session.Error } {
-    fail todo.port<red.session.Error>("PLAN.md Crash safety: begin_journal_replay")
+    let .Some(binding) = snapshot.journal else { fail .Journal("missing journal binding") }
+    let origin = binding.position.stream.base_generation
+    if snapshot.version != red.session.SESSION_SCHEMA_VERSION ||
+        snapshot.legacy_extensions.contains(red.session.JOURNAL_FIELD) ||
+        binding.version != red.session.JOURNAL_VERSION || binding.generation != snapshot.generation ||
+        origin == 0 || origin > snapshot.generation {
+        fail .Journal("invalid journal binding")
+    }
+    let replay = JournalReplay {
+        position: binding.position, next_buffer_id: binding.next_buffer_id,
+        next_index: snapshot.buffers.len(), documents: Map.new()
+    }
+    let covered = Vec.filled(snapshot.buffers.len(), false)
+    for saved in binding.buffers {
+        if saved.id >= replay.next_buffer_id || replay.documents.contains(saved.id) ||
+            saved.index >= covered.len() || covered[saved.index] {
+            fail .Journal("invalid journal buffer identity")
+        }
+        covered[saved.index] = true
+        let image = snapshot.buffers[saved.index].clone()
+        saved.restore_history(mut image)?
+        let live = red.session.DocumentCheckpoint.capture(move image)
+        replay.documents.insert(saved.id, replay_document_image(ids, saved.index, move live)?)
+    }
+    for i in 0..covered.len() {
+        if snapshot.buffers[i].index != i || covered[i] != snapshot.buffers[i].directory.is_none() {
+            fail .Journal("journal buffer coverage mismatch")
+        }
+    }
+    move replay
 }
 
-/// Require the same stream, checked next sequence and nonempty records.
-/// Apply in order, then verify the dirty summary over all surviving IDs.
-/// Any failure invalidates the whole replay, including earlier frames.
+/// Never publish even a valid prefix of an invalid journal.
 priv fn apply_journal_action(
     mut replay: JournalReplay,
     ids: red.text.buffer.BufferIds,
     move action: red.session.JournalAction
 ) fails { red.session.Error } {
-    fail todo.port<red.session.Error>("PLAN.md Crash safety: apply_journal_action")
+    if replay.invalid { fail .Journal("abandoned replay") }
+    errdefer {
+        replay.invalid = true
+        replay.documents.clear()
+    }
+    if action.position != next_journal_position(replay.position)? || action.records.is_empty() {
+        fail .Journal("invalid action boundary")
+    }
+    for record in move action.records {
+        apply_journal_record(mut replay, ids, move record)?
+    }
+    let dirty = for doc in replay.documents.values_view() {
+        if doc.buffer.is_dirty() { break true }
+    } else { false }
+    if dirty != action.unsaved_work { fail .Journal("incorrect unsaved work summary") }
+    replay.position = action.position
 }
 
-/// Open consumes the next unused ID. All other events require a live ID.
-/// Reload and Checkpoint replace complete live images in place. Rename
-/// sets path and disk base only. Save checks revision and installs the
-/// recorded final path, saved tree node and exact current text as both
-/// bases. Close retires the ID. No operation consults the filesystem.
 priv fn apply_journal_record(
     mut replay: JournalReplay,
     ids: red.text.buffer.BufferIds,
     move record: red.session.JournalRecord
 ) fails { red.session.Error } {
-    fail todo.port<red.session.Error>("PLAN.md Crash safety: apply_journal_record")
+    let id = record.buffer_id
+    if record.event is .Open(_) {
+        if id != replay.next_buffer_id || id == std.u64.MAX || replay.next_index == std.u64.MAX {
+            fail .Journal("invalid open identity")
+        }
+        let assert .Open(image) = move record.event
+        replay.documents.insert(id, replay_document_image(ids, replay.next_index, move image)?)
+        replay.next_index += 1
+        replay.next_buffer_id += 1
+        return
+    }
+    let slot = replay.documents.index_of(id) ?? fail .Journal("unknown journal document")
+    if record.event is .Close {
+        let _ = replay.documents.remove(id)
+        return
+    }
+    let documents = replay.documents.values_view_mut()
+    apply_live_event(mut documents[slot], ids, move record.event)?
 }
 
-/// Reject directory images and validate history and insertion cursor.
-/// Use Buffer.from_session_snapshot with no file under MemFs, then attach
-/// the recorded path in memory. Preserve exact text, dirty and disk base.
+priv fn apply_live_event(
+    mut doc: ReplayDocument,
+    ids: red.text.buffer.BufferIds,
+    move event: red.session.JournalEvent
+) fails { red.session.Error } {
+    match move event {
+        .Change(change) => apply_journal_change(mut doc.buffer, move change)?,
+        .Reload(image) | .Checkpoint(image) => doc = replay_document_image(ids, doc.index, move image)?,
+        .Rename { path, disk_contents } => {
+            doc.buffer.file = move path
+            doc.disk_contents = move disk_contents
+        },
+        .Save { path, revision } => {
+            if revision != doc.buffer.revision() { fail .Journal("wrong saved revision") }
+            doc.buffer.file = move path
+            doc.buffer.mark_saved()
+            doc.disk_contents = .Some(doc.buffer.contents())
+        },
+        .Open(_) | .Close => fail .Journal("unexpected document lifecycle event"),
+    }
+}
+
+/// Keep raw paths and recorded disk bases until layout and file recovery.
 priv fn replay_document_image(
     ids: red.text.buffer.BufferIds,
     index: u64,
     move image: red.session.DocumentCheckpoint
 ) -> ReplayDocument fails { red.session.Error } {
-    fail todo.port<red.session.Error>("PLAN.md Crash safety: replay_document_image")
+    if image.buffer.directory.is_some() { fail .Journal("directory in journal") }
+    image.restore_history()?
+    let saved = move image.buffer
+    // The legacy constructor infers a baseline for clean snapshots without
+    // one. A journal image records absence explicitly and carries its own mark.
+    let preserve_missing = saved.saved_contents.is_none() || saved.dirty
+    let buffer = provide { std.sys.MemFs } {
+        red.text.buffer.Buffer.from_session_snapshot(
+            ids, move .None, move saved.contents, move saved.saved_contents,
+            preserve_missing, saved.revision, move saved.undo_history
+        )
+    }
+    buffer.file = move saved.path
+    buffer.replay_set_dirty(saved.dirty)
+    buffer.pos = (saved.cursor_x, saved.cursor_y.saturating_sub(saved.viewport_top))
+    buffer.vtop = saved.viewport_top
+    ReplayDocument { index, buffer, disk_contents: move saved.disk_contents }
 }
 
-/// Use begin_recorded_transaction and apply_recorded_edit. Require a
-/// successful commit with the recorded join request or cancellation of
-/// an empty open step. Validate branch selection and the replay target,
-/// ranges and preimages before undo/redo. Replay that transaction exactly
-/// once and check its ID. Reject generated or replay replacements.
 priv fn apply_journal_change(
     mut buffer: red.text.buffer.Buffer,
     move change: red.text.buffer.Change
 ) fails { red.session.Error } {
-    fail todo.port<red.session.Error>("PLAN.md Crash safety: apply_journal_change")
+    match move change {
+        .Begin(step) => buffer.begin_recorded_transaction(move step) catch {
+            red.text.undo.Error { message } => fail .Journal(message.clone()),
+        },
+        .Replace(edit) => buffer.apply_recorded_edit(edit) catch {
+            red.text.buffer.Error { message } => fail .Journal(message.clone()),
+        },
+        .Commit { after_cursor, previous_id } => {
+            let committed = if previous_id is .Some(id) {
+                buffer.commit_with_previous_user_edit(after_cursor, .Some(id))
+            } else { buffer.commit_transaction(after_cursor) }
+            if !committed {
+                fail .Journal("missing or empty transaction")
+            }
+        },
+        .Cancel => {
+            if !buffer.undo_history().is_transaction_active() { fail .Journal("no step to cancel") }
+            buffer.cancel_transaction_if_empty()
+            if buffer.undo_history().is_transaction_active() { fail .Journal("nonempty cancelled step") }
+        },
+        .SelectBranch(forward) => {
+            let selected = if forward { buffer.select_next_branch() } else { buffer.select_previous_branch() }
+            if selected.is_none() { fail .Journal("missing branch") }
+        },
+        .Replay { direction, transaction_id } => {
+            check_journal_target(buffer, direction, transaction_id)?
+            let .Some(step) = buffer.replay(direction) else { fail .Journal("missing history step") }
+            if step.transaction_id != transaction_id { fail .Journal("wrong history step") }
+        },
+    }
 }
 
-/// Merge surviving documents and original directories in saved order,
-/// then new opens. Carry live trees, disk bases, end and ID mapping
-/// through buffer reconstruction. Old references keep their saved indices
-/// until layout restore. The next freeze compacts them. Reject an empty
-/// result. Compare disk only after replay, against the final bases.
+// UndoHistory has no read-only selected-child accessor. Use the same virtual
+// root and default (last child) as replay_index without advancing the tree.
+priv fn journal_target(
+    history: red.text.undo.UndoHistory,
+    direction: red.text.undo.HistoryDirection
+) -> Option<view red.text.undo.EditTransaction> from { history } {
+    if direction is .Undo { return history.latest_transaction() }
+    let parent = history.current_index()
+    let children = if parent is .Some(i) { history.tree.nodes[i].children.view_of() }
+        else { history.tree.root_children.view_of() }
+    let key = parent ?? std.u64.MAX
+    let selected = history.tree.branch_selection.children.lookup(key) ?? children.len().saturating_sub(1)
+    if selected >= children.len() { return .None }
+    history.node_transaction(children[selected])
+}
+
+priv fn check_journal_target(
+    buffer: red.text.buffer.Buffer,
+    direction: red.text.undo.HistoryDirection,
+    id: str
+) fails { red.session.Error } {
+    let history = buffer.undo_history()
+    let .Some(step) = journal_target(history, direction) else { fail .Journal("missing history target") }
+    if history.is_transaction_active() || step.id != id { fail .Journal("wrong history target") }
+
+    // Later replacements may overlap earlier ones or split a temporary CRLF.
+    // Only multi-edit transactions need a scratch rope for intermediate text.
+    let undo = direction is .Undo
+    if step.edits.len() == 1 {
+        let _ = check_journal_preimage(buffer.contents_snapshot(), step.edits[0], undo)?
+        return
+    }
+    let text = buffer.contents_snapshot().to_owned()
+    for i in 0..step.edits.len() {
+        let index = if undo { step.edits.len() - 1 - i } else { i }
+        let edit = step.edits[index]
+        let end = check_journal_preimage(text, edit, undo)?
+        let .Replace { start_char, old_text, new_text, .. } = edit
+        text.remove(start_char, end)
+        text.insert(start_char, if undo { old_text } else { new_text })
+    }
+}
+
+priv fn check_journal_preimage(
+    text: rope.Rope,
+    edit: red.text.undo.TextEdit,
+    undo: bool
+) -> u64 fails { red.session.Error } {
+    let .Replace { start_char, old_text, new_text, .. } = edit
+    let removed: view str = if undo { new_text } else { old_text }
+    let end = start_char.checked_add(removed.char_count()) ?? fail .Journal("history range overflow")
+    let .Some(actual) = text.get_slice(start_char, end) else { fail .Journal("invalid history range") }
+    if !actual.eq_str(removed) { fail .Journal("history preimage mismatch") }
+    end
+}
+
+/// Preserve sparse saved indices for layout restoration. The next freeze
+/// compacts the table and commits only the schema-2 copy of each live tree.
 priv fn finish_journal_replay(
     move replay: JournalReplay,
     mut snapshot: red.session.SessionSnapshot
 ) fails { red.session.Error } {
-    fail todo.port<red.session.Error>("PLAN.md Crash safety: finish_journal_replay")
+    if replay.invalid { fail .Journal("abandoned replay") }
+    let buffers: Vec<red.session.SessionBufferSnapshot> = []
+    let table: Vec<red.session.JournalBuffer> = []
+    for (id, doc) in move replay.documents.into_entries() {
+        doc.buffer.undo_history().validate() catch {
+            red.text.undo.Error { message } => fail .Journal(message.clone()),
+        }
+        table.push(red.session.JournalBuffer.capture(id, doc.index, doc.buffer.undo_history()))
+        buffers.push(journal_image(doc.buffer, doc.index, move doc.disk_contents))
+    }
+    for saved in snapshot.buffers {
+        if saved.directory.is_some() { buffers.push(saved.clone()) }
+    }
+    if buffers.is_empty() { fail .Journal("no buffers after replay") }
+    buffers.sort_by { a, b => a.index.cmp(b.index) }
+    table.sort_by { a, b => a.index.cmp(b.index) }
+    snapshot.buffers = move buffers
+    snapshot.journal = .Some(.{
+        version: red.session.JOURNAL_VERSION, generation: snapshot.generation,
+        position: replay.position, next_buffer_id: replay.next_buffer_id, buffers: move table
+    })
 }

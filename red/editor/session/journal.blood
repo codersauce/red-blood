@@ -35,6 +35,7 @@ priv struct ActionJournal {
     priv waiting: std.VecDeque<JournalFrame>
     priv failure: Option<JournalFailure>
     priv warning: Option<str>
+    priv notice: Option<red.config.NotificationId> = .None
     priv retry_at: Option<u64>
     /// Include directory slots for snapshot invalidation only.
     priv changed: Set<red.text.buffer.BufferId>
@@ -51,78 +52,357 @@ priv enum DocumentEvent {
     Close
 }
 
-/// Called by finish_held_changes before release and before the damage test.
-/// Use PendingAction.changes from the last staged position, with a lazy
-/// DocumentCheckpoint of the uncommitted tree on a gap. Never duplicate
-/// Replay replacements, reload edits or already staged nested changes.
-/// Advance since, dirty_count and changed only after successful staging.
-/// Keep staging errors for finish_journal_action. Never fail the edit.
+/// Stage held changes before release, including history-only operations.
+/// Nested holds and reloads can already have consumed part of this suffix.
 priv fn journal_changes(mut journal: ActionJournal, buffer: red.text.buffer.Buffer, index: u64) {
-    todo.port<()>("PLAN.md Crash safety: journal_changes")
+    if buffer.is_read_only() || journal.failure == .Some(.Staging) { return }
+    if buffer.directory.is_some() {
+        let _ = journal.changed.insert(buffer.id())
+        return
+    }
+    let .Some(doc) = journal.documents.lookup(buffer.id()) else {
+        block_journal(mut journal, "unknown document")
+        return
+    }
+    if doc.since == buffer.change_position() { return }
+    journal.action.changes(doc.id, buffer, doc.since, { => journal_document_image(buffer, index) }) catch {
+        error => {
+            block_journal(mut journal, journal_error_message(error))
+            return
+        },
+    }
+    remember_journal_document(mut journal, buffer, doc.id, false)
 }
 
-/// Open in push_buffer, Close before remove_buffer, both in replace_buffers.
-/// Reload in finish_file_reload and replace_changed_file after mark_saved,
-/// before resuming insert. Reload replaces its own held suffix. Rename in
-/// set_buffer_name after assignment. Save in write_document on Buffer.write
-/// success BEFORE its deferred resume. Save As carries the final path.
-/// Flush earlier changes before Rename, Save and Close. Record Open/Reload
-/// with DocumentCheckpoint.capture and reset since. Ignore previews and
-/// directories. Never reuse an ID or report a failed file operation.
+/// Save and Reload are staged before resuming insert. Reload's complete
+/// image subsumes its held suffix. Save As carries the final path.
 priv fn journal_document_event(mut documents: Documents, index: u64, event: DocumentEvent) {
-    todo.port<()>("PLAN.md Crash safety: journal_document_event")
+    let .Some(journal) = documents.journal.take() else { return }
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    if !buffer.is_read_only() && journal.failure != .Some(.Staging) {
+        if buffer.directory.is_some() {
+            let _ = journal.changed.insert(buffer.id())
+        } else {
+            stage_document_event(mut journal, buffer, index, event) catch {
+                error => block_journal(mut journal, journal_error_message(error)),
+            }
+        }
+        if event is .Open | .Close { journal.order_changed = true }
+    }
+    documents.journal = .Some(move journal)
 }
 
-/// Call from events/finish on every exit, including partial errors and quit.
-/// Also finish direct input, history barriers and watcher actions. Nested
-/// subactions inside a document hold stage into the enclosing frame. Once
-/// the holds end, seal every changed document into ONE nonempty action.
-/// Count dirty unnamed documents too. Append before the next action, even
-/// in a batch. On both success and partial error catch up any touched
-/// IDs whose final history operation followed the hold. Keep a failed
-/// frame and subsequent frames in FIFO order.
-/// Publish a persistent warning on failure and let editing continue.
+priv fn stage_document_event(
+    mut journal: ActionJournal,
+    buffer: red.text.buffer.Buffer,
+    index: u64,
+    event: DocumentEvent
+) fails { red.session.Error } {
+    let id = journal.next_buffer_id
+    if event is .Open {
+        if id == std.u64.MAX || journal.documents.contains(buffer.id()) {
+            fail .Journal("cannot allocate journal document")
+        }
+    } else {
+        let .Some(doc) = journal.documents.lookup(buffer.id()) else { fail .Journal("unknown document") }
+        id = doc.id
+        if event != .Reload {
+            journal_changes(mut journal, buffer, index)
+            if journal.failure == .Some(.Staging) { return }
+        }
+    }
+
+    let record: red.session.JournalEvent = match event {
+        .Open => .Open(journal_document_image(buffer, index)),
+        .Reload => .Reload(journal_document_image(buffer, index)),
+        .Rename => .Rename { path: buffer.file.clone(), disk_contents: journal_disk_contents(buffer) },
+        .Save => .Save { path: buffer.file.clone(), revision: buffer.revision() },
+        .Close => .Close,
+    }
+    journal.action.record(.{ buffer_id: id, event: move record })?
+    if event is .Open { journal.next_buffer_id += 1 }
+    remember_journal_document(mut journal, buffer, id, event == .Close)
+}
+
+priv fn remember_journal_document(
+    mut journal: ActionJournal,
+    buffer: red.text.buffer.Buffer,
+    id: u64,
+    closed: bool
+) {
+    let key = buffer.id()
+    if journal.documents.lookup(key) is .Some(old) && old.dirty { journal.dirty_count -= 1 }
+    if closed {
+        let _ = journal.documents.remove(key)
+    } else {
+        let dirty = buffer.is_dirty()
+        journal.documents.insert(key, JournalDocument { id, since: buffer.change_position(), dirty })
+        if dirty { journal.dirty_count += 1 }
+    }
+    let _ = journal.changed.insert(key)
+}
+
+priv fn journal_document_image(buffer: red.text.buffer.Buffer, index: u64) -> red.session.DocumentCheckpoint {
+    red.session.DocumentCheckpoint.capture(journal_image(buffer, index, journal_disk_contents(buffer)))
+}
+
+// A rename can leave the old backing identity attached to the buffer.
+// Its bytes aren't evidence about the new path. Never probe disk here.
+priv fn journal_disk_contents(buffer: red.text.buffer.Buffer) -> Option<str> {
+    let .Some(name) = buffer.file else { return .None }
+    let .Some(backing) = buffer.backing_file else { return .None }
+    if backing.path != std.path.OsPath.from_str(name) { return .None }
+    match backing.contents {
+        .Saved => if buffer.saved_contents_snapshot() is .Some(text) { .Some(text.to_owned()) } else { .None },
+        .Separate(text) => .Some(text.clone()),
+        .Missing => .None,
+    }
+}
+
+priv fn next_journal_position(
+    position: red.session.JournalPosition
+) -> red.session.JournalPosition fails { red.session.Error } {
+    let sequence = position.sequence.checked_add(1) ?? fail .Journal("journal sequence exhausted")
+    red.session.JournalPosition { sequence, ..position }
+}
+
+priv fn journal_image(
+    buffer: red.text.buffer.Buffer,
+    index: u64,
+    move disk_contents: Option<str>
+) -> red.session.SessionBufferSnapshot {
+    let saved = buffer.saved_contents_snapshot()
+    red.session.SessionBufferSnapshot {
+        index, path: buffer.file.clone(), contents: buffer.contents(),
+        saved_contents: if saved is .Some(text) { .Some(text.to_owned()) } else { .None },
+        dirty: buffer.is_dirty(), revision: buffer.revision(),
+        cursor_x: buffer.pos.0, cursor_y: buffer.vtop + buffer.pos.1, viewport_top: buffer.vtop,
+        undo_history: buffer.undo_history().to_owned(), disk_contents: move disk_contents
+    }
+}
+
+/// Called on every exit, including partial errors and quit. Nested actions
+/// stage into the enclosing frame until the last document hold ends.
 priv fn finish_journal_action(mut editor: Editor, services: Services) needs { SessionStorage } {
-    todo.port<()>("PLAN.md Crash safety: finish_journal_action")
-    finish_journal_action(mut editor, services)
+    if !editor.changes.publication.tracking.is_empty() { return }
+    let .Some(journal) = editor.documents.journal.take() else { return }
+    seal_journal_action(mut journal, editor.documents)
+    if journal.failure != .Some(.Staging) &&
+        (!journal.waiting.is_empty() || journal.failure.is_some()) &&
+        services.now.monotonic >= (journal.retry_at ?? 0) {
+        if (try publish_journal(mut journal, mut editor.sessions, services, false)) is .Err(error) {
+            journal.warning = .Some(move error.message)
+        }
+    }
+    show_journal_warning(mut journal, mut editor.notifications, services.now)
+    editor.documents.journal = .Some(move journal)
 }
 
-/// Repair the blocked descriptor with retry first. Retire the front frame
-/// only if the returned position acknowledges its exact next sequence.
-/// A retry after maintenance must consume no frame. Drain in order. On
-/// failure retain the boundary and prohibit capture, trim and silent quit.
+// A commit may follow release of the edit hold. Catch it before sealing,
+// even if the action returned an error. Keep revision flags for the freezer.
+priv fn seal_journal_action(mut journal: ActionJournal, documents: Documents) {
+    if journal.failure == .Some(.Staging) { return }
+    for i in 0..journal.changed.len() {
+        let key = journal.changed.items_view()[i]
+        let .Some(index) = buffer_index(documents, key) else { continue }
+        journal_changes(mut journal, documents.buffers[index], index)
+    }
+    if journal.failure == .Some(.Staging) || journal.action.is_empty() { return }
+    let action = std.mem.take(mut journal.action)
+    journal.waiting.push_back(JournalFrame { action: move action, unsaved_work: journal.dirty_count != 0 })
+}
+
+/// A pending append can have reached disk even when it wasn't acknowledged.
+/// Repair first, and never consume a frame on behalf of maintenance.
 priv fn flush_journal(
     mut journal: ActionJournal,
     mut files: SessionFiles
 ) -> red.session.JournalPosition needs { SessionStorage } fails { red.session.Error } {
-    todo.port<()>("PLAN.md Crash safety: flush_journal")
-    flush_journal(mut journal, mut files)?
+    if journal.failure == .Some(.Staging) { fail .Journal("incomplete journal action") }
+    let .Some(writer) = files.journal.take() else { fail .Journal("journal is not open") }
+    defer {
+        let old = std.mem.replace(mut files.journal, move .Some(move writer))
+        if move old is .Some(other) {
+            let _ = try red.session.JournalWriter.close(move other)
+            assert false
+        }
+    }
+    let .Some(claim) = files.claim else { fail .Journal("missing session claim") }
+    let position = writer.position()
+    if journal.failure.is_some() {
+        let repaired = writer.retry(claim, { _ => () })?
+        accept_journal_retry(mut journal, position, repaired)?
+        position = repaired
+    }
+    while journal.waiting.front() is .Some(frame) {
+        let next = next_journal_position(position)?
+        journal.failure = .Some(.Append)
+        position = writer.append(claim, frame.action, frame.unsaved_work, { _ => () })?
+        if position != next {
+            block_journal(mut journal, "invalid append acknowledgment")
+            fail .Journal("invalid append acknowledgment")
+        }
+        retire_journal_frame(mut journal)
+        journal.failure = .None
+    }
+    position
 }
 
-/// Flush through the last finished action and fsync the linked EOF. Refuse
-/// an open hold or unstaged change. Retry on the five-second timer or quit.
-/// Keep journal warnings separate from snapshot errors until caught up.
+priv fn accept_journal_retry(
+    mut journal: ActionJournal,
+    before: red.session.JournalPosition,
+    after: red.session.JournalPosition
+) fails { red.session.Error } {
+    let pending = journal.failure == .Some(.Append) && !journal.waiting.is_empty()
+    // A failure before the writer staged bytes can leave it Ready. Repair
+    // at the original linked EOF leaves the front frame for ordinary append.
+    if pending && after != before && after == next_journal_position(before)? {
+        retire_journal_frame(mut journal)
+    } else if after != before || (!pending && journal.failure != .Some(.Maintenance)) {
+        block_journal(mut journal, "invalid retry acknowledgment")
+        fail .Journal("invalid retry acknowledgment")
+    }
+    journal.failure = .None
+}
+
+priv fn retire_journal_frame(mut journal: ActionJournal) {
+    let assert .Some(frame) = journal.waiting.pop_front()
+    if journal.waiting.is_empty() && journal.action.is_empty() {
+        journal.action = move frame.action
+        journal.action.clear()
+    }
+}
+
+/// Forced capture and quit bypass the retry timer. Never cover an open
+/// hold, an unsealed action or a change outside a publication boundary.
 priv fn sync_session_journal(
     mut editor: Editor,
     services: Services
 ) -> red.session.JournalPosition needs { SessionStorage } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: sync_session_journal")
-    sync_session_journal(mut editor, services)?
+    if !editor.changes.publication.tracking.is_empty() { fail Error { message: "active document edit" } }
+    let .Some(journal) = editor.documents.journal.take() else { fail Error { message: "no action journal" } }
+    defer editor.documents.journal = .Some(move journal)
+    defer show_journal_warning(mut journal, mut editor.notifications, services.now)
+    if !journal.action.is_empty() || !journal_is_current(journal, editor.documents) {
+        fail Error { message: "unfinished journal action" }
+    }
+    publish_journal(mut journal, mut editor.sessions, services, true)?
 }
 
-/// Freeze the stream, next ID and dense index table. The worker fills
-/// active histories from changed live copies or its last successful image.
+priv fn journal_is_current(journal: ActionJournal, documents: Documents) -> bool {
+    let count: u64 = 0
+    for buffer in documents.buffers {
+        if buffer.change_holders != 0 { return false }
+        if buffer.is_read_only() || buffer.directory.is_some() { continue }
+        let .Some(doc) = journal.documents.lookup(buffer.id()) else { return false }
+        if doc.since != buffer.change_position() || doc.dirty != buffer.is_dirty() { return false }
+        count += 1
+    }
+    count == journal.documents.len()
+}
+
+priv fn publish_journal(
+    mut journal: ActionJournal,
+    mut sessions: Option<SessionManager>,
+    services: Services,
+    sync: bool
+) -> red.session.JournalPosition needs { SessionStorage } fails { Error } {
+    let position = try {
+        let .Some(host) = services.session else { fail red.session.Error.Journal("missing session host") }
+        host.files.with_try({ files =>
+            let maintenance = journal.failure == .Some(.Maintenance)
+            let end = flush_journal(mut journal, mut files)?
+            if sync || maintenance {
+                journal.failure = .Some(.Maintenance)
+                sync_journal_end(files, end)?
+                journal.failure = .None
+            }
+            end
+        })
+    } catch {
+        error => {
+            if journal.failure != .Some(.Staging) {
+                if journal.failure.is_none() { journal.failure = .Some(.Maintenance) }
+                journal.warning = .Some(journal_error_message(error))
+                journal.retry_at = .Some(services.now.monotonic.saturating_add(DEFAULT_SESSION_SNAPSHOT_INTERVAL))
+            }
+            fail Error { message: journal.warning.clone() ?? "incomplete journal action" }
+        },
+    }
+    journal.warning = .None
+    journal.retry_at = .None
+    if sessions.take() is .Some(manager) {
+        if manager.position != position {
+            manager.position = position
+            change_session_part(mut manager, .Journal)
+        }
+        sessions = .Some(move manager)
+    }
+    position
+}
+
+priv fn sync_journal_end(
+    files: SessionFiles,
+    end: red.session.JournalPosition
+) needs { SessionStorage } fails { red.session.Error } {
+    let .Some(writer) = files.journal else { fail .Journal("journal is not open") }
+    let .Some(claim) = files.claim else { fail .Journal("missing session claim") }
+    if writer.sync(claim, { _ => () })? != end { fail .Journal("wrong sync position") }
+}
+
+priv fn block_journal(mut journal: ActionJournal, message: str) {
+    journal.failure = .Some(.Staging)
+    journal.warning = .Some(message.clone())
+    journal.retry_at = .None
+}
+
+priv fn journal_error_message(error: red.session.Error) -> str {
+    if error is .Journal(message) { return message.clone() }
+    session_error(error).message
+}
+
+// Use a separate key so a successful snapshot cannot dismiss an append failure.
+priv fn show_journal_warning(
+    mut journal: ActionJournal,
+    mut notifications: Notifications,
+    now: red.config.NotificationTime
+) {
+    if journal.warning is .Some(message) {
+        if journal.notice.is_some() { return }
+        let notice = red.config.Notice.new(move .Editor, .Warning, "Crash recovery journal is blocked: $message")
+            .with_key(.Text("session-journal"))
+        journal.notice = (try notifications.notifications.publish(move notice, now)).ok()
+    } else if journal.notice.take() is .Some(id) {
+        resolve_notification(mut notifications, id)
+    }
+}
+
+/// The worker fills active histories and binds the published generation.
 priv fn session_journal_checkpoint(
     documents: Documents,
     indices: Map<red.text.buffer.BufferId, u64>,
     position: red.session.JournalPosition
 ) -> red.session.JournalCheckpoint {
-    todo.port("PLAN.md Crash safety: session_journal_checkpoint")
+    let assert .Some(journal) = documents.journal
+    let buffers: Vec<red.session.JournalBuffer> = []
+    for buffer in documents.buffers {
+        if buffer.is_read_only() || buffer.directory.is_some() { continue }
+        let assert .Some(doc) = journal.documents.lookup(buffer.id())
+        let assert .Some(index) = indices.lookup(buffer.id())
+        buffers.push(.{ id: doc.id, index, active_history: .None, active_insert_end: .None })
+    }
+    red.session.JournalCheckpoint {
+        version: red.session.JOURNAL_VERSION, generation: 0, position,
+        next_buffer_id: journal.next_buffer_id, buffers: move buffers
+    }
 }
 
-/// Close old IDs and open the replacements in one action. Preserve the
-/// journal and workspace handle flag across with_buffers, including the
-/// last-buffer replacement by an empty scratchpad.
+/// Replace the last buffer or the entire workspace without resetting IDs.
 priv fn replace_journal_documents(mut documents: Documents, move buffers: Vec<red.text.buffer.Buffer>) {
-    todo.port<()>("PLAN.md Crash safety: replace_journal_documents")
+    for i in 0..documents.buffers.len() { journal_document_event(mut documents, i, .Close) }
+    let replacements = with_buffers(move buffers)
+    replacements.workspace_session = documents.workspace_session
+    replacements.journal = documents.journal.take()
+    documents = move replacements
+    for i in 0..documents.buffers.len() { journal_document_event(mut documents, i, .Open) }
 }

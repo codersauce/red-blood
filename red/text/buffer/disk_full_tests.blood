@@ -1,0 +1,193 @@
+// Saves that fail halfway. Rust red can cut the old file off (BUGS.md), and
+// the port has to leave it whole.
+namespace red.text.buffer
+
+priv bundle HalfwayFiles = { std.sys.SystemFs, std.os.Libc, red.system.file_io.TestFiles }
+
+/// Counts writes and truncations of the saved file from zero.
+@derive(Copy)
+priv enum Failure {
+    Never
+    Once(u64)
+    From(u64)
+    /// Writes that would make the file longer than this fail, as on a full disk.
+    Beyond(u64)
+}
+
+/// How much of a failing write still reaches the file.
+@derive(Copy)
+priv enum Landed { Nothing, Half, All }
+
+priv const NO_SPACE: str = "No space left on device (os error 28)"
+
+/// Two and a half pieces, so that a save has a first, a middle and a last one.
+priv fn old_text() -> str { "${std.text.repeat("the old text of a file\n", 7000)}end\n" }
+
+priv fn new_texts() -> Vec<str> {
+    let old = old_text()
+    [
+        std.text.repeat("a longer text that needs new space on the disk\n", 5000), "short\n",
+        std.text.repeat("s", WRITE_PIECE + 7), std.text.repeat("=", old.len()), ""
+    ]
+}
+
+priv fn allowed(failure: Failure, step: u64, end: u64) -> bool {
+    match failure {
+        .Never => true,
+        .Once(at) => step != at,
+        .From(at) => step < at,
+        .Beyond(space) => end <= space,
+    }
+}
+
+// As documented, write_at lands everything or fails, and then says nothing of what did land.
+priv layer Fs.Failing(failure: Failure, landed: Landed, steps: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if allowed(failure, steps.fetch_add(1, .Relaxed), at + bytes.len()) {
+            return std.sys.Fs.write_at(fd, at, bytes)?
+        }
+        let count = match landed { .Nothing => 0, .Half => bytes.len() / 2, .All => bytes.len() }
+        if count > 0 { std.sys.Fs.write_at(fd, at, bytes[..count])? }
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if !allowed(failure, steps.fetch_add(1, .Relaxed), 0) { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.truncate(fd, len)?
+    }
+    ..
+}
+
+priv fn save_with(
+    mut buffer: Buffer,
+    failure: Failure,
+    landed: Landed,
+    force: bool
+) -> Result<str, Error> needs { HalfwayFiles } {
+    provide { Fs.Failing(failure, landed, Atomic.new(0)), std.sys.Env.Empty } { try buffer.write(.None, force) }
+}
+
+priv fn edited_buffer(path: str, text: str) -> Buffer needs { HalfwayFiles } fails { std.sys.IoError } {
+    let old = old_text()
+    std.sys.write_text(path, old)?
+    let buffer = named_buffer(path, old)
+    replace_all(mut buffer, text)
+    buffer
+}
+
+test "a save that fails once at any step leaves the old file whole" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        let landings: Vec<Landed> = [.Nothing, .Half, .All]
+        for text in new_texts() {
+            for landed in landings {
+                for force in [false, true] {
+                    let step: u64 = 0
+                    loop {
+                        let buffer = edited_buffer(path, text)?
+                        let .Err(error) = save_with(mut buffer, .Once(step), landed, force) else { break }
+                        assert error.message == NO_SPACE
+                        assert std.sys.Fs.read_text(path)? == old_text()
+                        assert buffer.is_dirty()
+                        assert !buffer.has_external_file_conflict()
+
+                        // Saving again after making room needs no force.
+                        let _ = save_with(mut buffer, .Never, .Nothing, false)?
+                        assert std.sys.Fs.read_text(path)? == text
+                        assert !buffer.is_dirty()
+                        step += 1
+                    }
+                    assert step == expected_steps(text)
+                    assert std.sys.Fs.read_text(path)? == text
+                }
+            }
+        }
+    }
+}
+
+priv fn expected_steps(text: str) -> u64 {
+    let shared = std.num.min(text.len(), old_text().len())
+    let added = text.len() - shared
+    (shared + WRITE_PIECE - 1) / WRITE_PIECE + (added + WRITE_PIECE - 1) / WRITE_PIECE + 1
+}
+
+test "a full disk leaves the old file whole however much space is left" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        let text = new_texts()[0].clone()
+        let old = old_text().len()
+        for space in [old, old + 1, old + WRITE_PIECE - 1, old + WRITE_PIECE, text.len() - 1] {
+            for force in [false, true] {
+                let buffer = edited_buffer(path, text)?
+                assert save_with(mut buffer, .Beyond(space), .Half, force).is_err()
+                assert std.sys.Fs.read_text(path)? == old_text()
+                assert buffer.is_dirty()
+            }
+        }
+    }
+}
+
+test "a save that can't be undone says so and the next one repairs the file" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        let damaged: u64 = 0
+        for text in new_texts() {
+            let step: u64 = 0
+            loop {
+                let buffer = edited_buffer(path, text)?
+                let .Err(error) = save_with(mut buffer, .From(step), .Half, false) else { break }
+                if error.message.contains("is damaged now") {
+                    damaged += 1
+                } else {
+                    assert std.sys.Fs.read_text(path)? == old_text()
+                }
+
+                // Undoing back to the saved text doesn't make up for the broken file.
+                let original = old_text()
+                if error.message.contains("is damaged now") {
+                    replace_all(mut buffer, original)
+                    buffer.refresh_dirty()
+                    assert buffer.is_dirty()
+                    replace_all(mut buffer, text)
+                }
+                let _ = save_with(mut buffer, .Never, .Nothing, false)?
+                assert std.sys.Fs.read_text(path)? == text
+                assert !buffer.is_dirty()
+                step += 1
+            }
+        }
+        assert damaged > 0
+    }
+}
+
+test "a clean buffer turns dirty when its forced save damages the file" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        let buffer = named_buffer(path, "mine\n")
+        std.sys.write_text(path, "changed by another program\n")?
+        assert !buffer.is_dirty()
+        let .Err(error) = save_with(mut buffer, .From(0), .Half, true) else { assert false }
+        assert error.message.contains("is damaged now")
+        assert buffer.is_dirty()
+    }
+}
+
+test "a forced save that fails leaves no empty file behind" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        let buffer = edited_buffer(path, "new\n")?
+        std.sys.Fs.remove(path)?
+        assert save_with(mut buffer, .Beyond(0), .Nothing, true).is_err()
+        assert !std.sys.Fs.exists(path)?
+        assert buffer.is_dirty()
+    }
+}

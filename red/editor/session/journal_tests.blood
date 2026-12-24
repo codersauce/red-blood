@@ -1,0 +1,208 @@
+// Action boundaries and blocked publication from PLAN.md, Crash safety.
+// The journal has no counterpart in Rust.
+namespace red.editor
+
+priv fn test_action_journal() -> ActionJournal {
+    ActionJournal {
+        next_buffer_id: FIRST_JOURNAL_ID, documents: Map.new(), dirty_count: 0,
+        action: red.session.PendingAction.default(), waiting: std.VecDeque.new(),
+        failure: .None, warning: .None, retry_at: .None, changed: Set.new(), order_changed: false
+    }
+}
+
+priv fn test_journal_position() -> red.session.JournalPosition {
+    red.session.JournalPosition { stream: .{ high: 11, low: 19, base_generation: 1 }, sequence: 0 }
+}
+
+priv fn decode_staged_action(
+    frame: JournalFrame,
+    position: red.session.JournalPosition
+) -> red.session.JournalAction fails { red.session.Error } {
+    let reader = std.bytes.Reader.new(frame.action.payload)
+    let records: Vec<red.session.JournalRecord> = []
+    while !reader.is_empty() {
+        let id = reader.u64_le() ?? fail .Journal("missing staged id")
+        let event = staged_event(mut reader) ?? fail .Journal("invalid staged event")
+        records.push(.{ buffer_id: id, event })
+    }
+    red.session.JournalAction { position, unsaved_work: frame.unsaved_work, records }
+}
+
+// The session package keeps decode_records private. Read its version 1
+// payload here so the model consumes the bytes staged by real actions.
+priv fn staged_event(mut reader: std.bytes.Reader) -> Option<red.session.JournalEvent> {
+    match reader.u8()? {
+        1 => .Some(.Change(staged_change(mut reader)?)),
+        2 => .Some(.Open(staged_json<red.session.DocumentCheckpoint>(mut reader)?)),
+        3 => .Some(.Reload(staged_json<red.session.DocumentCheckpoint>(mut reader)?)),
+        4 => .Some(.Rename { path: staged_optional(mut reader)?, disk_contents: staged_optional(mut reader)? }),
+        5 => .Some(.Save { path: staged_optional(mut reader)?, revision: reader.u64_le()? }),
+        6 => .Some(.Close),
+        7 => .Some(.Checkpoint(staged_json<red.session.DocumentCheckpoint>(mut reader)?)),
+        _ => .None,
+    }
+}
+
+priv fn staged_change(mut reader: std.bytes.Reader) -> Option<red.text.buffer.Change> {
+    match reader.u8()? {
+        1 => .Some(.Replace(staged_edit(mut reader)?)),
+        2 => .Some(.Begin(staged_json<red.text.undo.EditTransaction>(mut reader)?)),
+        3 => {
+            let after_cursor = red.text.undo.CursorSnapshot.new(reader.u64_le()?, reader.u64_le()?, reader.u64_le()?)
+            .Some(.Commit { after_cursor, previous_id: staged_optional(mut reader)? })
+        },
+        4 => .Some(.Cancel),
+        5 => {
+            let direction: red.text.undo.HistoryDirection = if reader.bool()? { .Redo } else { .Undo }
+            .Some(.Replay { direction, transaction_id: staged_text(mut reader)? })
+        },
+        6 => .Some(.SelectBranch(reader.bool()?)),
+        _ => .None,
+    }
+}
+
+priv fn staged_edit(mut reader: std.bytes.Reader) -> Option<red.text.buffer.RecentEdit> {
+    let revision = reader.u64_le()?
+    let source: red.text.buffer.EditSource = if reader.bool()? {
+        let start = red.text.undo.TextPosition.new(reader.u64_le()?, reader.u64_le()?)
+        let end = red.text.undo.TextPosition.new(reader.u64_le()?, reader.u64_le()?)
+        .Transaction(red.text.undo.TextRange.new(start, end))
+    } else { .Raw }
+    .Some(.{
+        revision, source, start: staged_point(mut reader)?, old_end: staged_point(mut reader)?,
+        new_end: staged_point(mut reader)?, removed: staged_text(mut reader)?, inserted: staged_text(mut reader)?
+    })
+}
+
+priv fn staged_point(mut reader: std.bytes.Reader) -> Option<red.text.buffer.EditPoint> {
+    .Some(.{
+        byte: reader.u64_le()?, char_index: reader.u64_le()?, line: reader.u64_le()?,
+        byte_column: reader.u64_le()?, char_column: reader.u64_le()?, utf16_column: reader.u64_le()?,
+        splits_crlf: reader.bool()?
+    })
+}
+
+priv fn staged_optional(mut reader: std.bytes.Reader) -> Option<Option<str>> {
+    if reader.bool()? { .Some(.Some(staged_text(mut reader)?)) } else { .Some(.None) }
+}
+
+priv fn staged_text(mut reader: std.bytes.Reader) -> Option<str> {
+    let len = reader.u64_le()?
+    (try std.text.from_utf8_slice(reader.take(len)?)).ok()
+}
+
+priv fn staged_json<T: std.Json>(mut reader: std.bytes.Reader) -> Option<T> {
+    let len = reader.u64_le()?
+    (try std.json.decode_bytes<T>(reader.take(len)?)).ok()
+}
+
+test "session retry consumes only an exact append acknowledgment" {
+    let journal = test_action_journal()
+    let ids = red.text.buffer.BufferIds.new()
+    let docs = with_buffers([red.text.buffer.Buffer.embedded(ids, "text")])
+    stage_document_event(mut journal, docs.buffers[0], 0, .Open)?
+    seal_journal_action(mut journal, docs)
+    docs.buffers[0].insert_str(0, 0, "new")
+    journal_changes(mut journal, docs.buffers[0], 0)
+    seal_journal_action(mut journal, docs)
+
+    let start = test_journal_position()
+    let next = next_journal_position(start)?
+    journal.failure = .Some(.Maintenance)
+    accept_journal_retry(mut journal, start, start)?
+    assert journal.waiting.len() == 2
+    assert !journal.waiting.front().get()?.unsaved_work
+
+    journal.failure = .Some(.Append)
+    accept_journal_retry(mut journal, start, start)?
+    assert journal.waiting.len() == 2
+    journal.failure = .Some(.Append)
+    accept_journal_retry(mut journal, start, next)?
+    let front = journal.waiting.front().get()?
+    assert front.unsaved_work
+    assert decode_staged_action(front, next_journal_position(next)?)?.records[0].event is .Change(.Replace(_))
+    journal.failure = .Some(.Append)
+    assert (try accept_journal_retry(mut journal, next, start)).is_err()
+    assert journal.waiting.len() == 1
+    assert journal.failure == .Some(.Staging)
+}
+
+test "session blocked publication preserves action boundaries, warning and retry deadline" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        editor.documents.journal = .Some(test_action_journal())
+        journal_document_event(mut editor.documents, 0, .Open)
+        let id = editor.documents.buffers[0].id()
+        editor.changes.publication.tracking.push(id)
+        finish_journal_action(mut editor, services)
+        assert (try sync_session_journal(mut editor, services)).is_err()
+        editor.changes.publication.tracking.clear()
+
+        finish_journal_action(mut editor, services)
+        let retry = services.now.monotonic + DEFAULT_SESSION_SNAPSHOT_INTERVAL
+        editor.documents.buffers[0].insert_str(0, 0, "change")
+        stage_test_changes(mut editor.documents, 0)
+        finish_journal_action(mut editor, services)
+        let assert .Some(blocked) = editor.documents.journal
+        assert blocked.retry_at == .Some(retry)
+        assert blocked.waiting.len() == 2
+        assert !blocked.waiting.front().get()?.unsaved_work
+        assert blocked.waiting.back().get()?.unsaved_work
+        let assert .Some(notice) = blocked.notice
+        assert editor.notifications().get(notice).get()?.is_active(retry)
+
+        services.now.monotonic = retry
+        finish_journal_action(mut editor, services)
+        let assert .Some(retried) = editor.documents.journal
+        assert retried.retry_at == .Some(retry + DEFAULT_SESSION_SNAPSHOT_INTERVAL)
+        assert retried.notice == .Some(notice)
+        assert retried.waiting.len() == 2
+    }
+}
+
+test "session a staging error cannot publish a partial action" {
+    let ids = red.text.buffer.BufferIds.new()
+    let docs = with_buffers([red.text.buffer.Buffer.embedded(ids, "one")])
+    docs.journal = .Some(test_action_journal())
+    journal_document_event(mut docs, 0, .Open)
+    journal_document_event(mut docs, 0, .Open)
+    docs.buffers[0].insert_str(0, 0, "two")
+    stage_test_changes(mut docs, 0)
+    let assert .Some(journal) = docs.journal.take()
+    seal_journal_action(mut journal, docs)
+    assert journal.failure == .Some(.Staging)
+    assert journal.warning.is_some()
+    assert journal.waiting.is_empty()
+    assert !journal.action.is_empty()
+    assert !journal_is_current(journal, docs)
+}
+
+// A failed subaction leaves real edits behind. Publish them in staging
+// order, even when it returns before the enclosing action's final commit.
+priv fn partial_journal_edit(mut docs: Documents) needs { TransactionServices } fails { Error } {
+    journal_insert(mut docs.buffers[1], 0, "first")
+    stage_test_changes(mut docs, 1)
+    journal_insert(mut docs.buffers[0], 1, "second")
+    stage_test_changes(mut docs, 0)
+    assert docs.buffers[1].commit_transaction(journal_cursor())
+    fail Error { message: "partial edit" }
+}
+
+test "session a partial action keeps interleaved document changes in one frame" {
+    provide { std.sys.Clock.Fixed, SeededRandom(14) } {
+        let ids = red.text.buffer.BufferIds.new()
+        let (docs, base) = journal_base(ids)
+        let replay = begin_journal_replay(ids, mut base)?
+        let assert .Some(binding) = base.journal
+        let first = binding.buffers[1].id
+        let second = binding.buffers[0].id
+        assert (try partial_journal_edit(mut docs)).is_err()
+        let action = take_test_action(mut docs, replay.position)?
+        let order: Vec<u64> = [record.buffer_id for record in action.records]
+        assert order == [first, first, second, first]
+        assert action.records[3].event is .Change(.Commit { .. })
+        apply_journal_action(mut replay, ids, move action)?
+        assert_live_journal(docs, replay)
+    }
+}

@@ -1,0 +1,441 @@
+// Owner stores and editor claims from src/session.rs.
+namespace red.session
+
+test "owner namespaces reject traversal" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        for name in ["../outside", ".", ".."] {
+            assert (try SessionStore.for_owner(root, name)).is_err()
+        }
+    }
+}
+
+test "owner namespaces are independent and resume loads the latest" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let first = SessionStore.for_owner(root, "editor-one")?
+        let second = SessionStore.for_owner(root, "detached-work")?
+        let older = folder_snapshot("older")
+        let newer = folder_snapshot("newer")
+        older.saved_at_ms = 10
+        newer.saved_at_ms = 20
+        first.write(mut older)?
+        second.write(mut newer)?
+        assert first.load()?.buffers[0].contents == "older"
+        assert second.load()?.buffers[0].contents == "newer"
+        assert SessionStore.load_latest(root)?.buffers[0].contents == "newer"
+        assert first.latest_path() != second.latest_path()
+    }
+}
+
+test "resume still loads a legacy root snapshot" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let legacy = SessionStore.new(root.clone())
+        let snapshot = folder_snapshot("legacy")
+        legacy.write(mut snapshot)?
+        assert SessionStore.load_latest(root)?.buffers[0].contents == "legacy"
+    }
+}
+
+test "resume prefers older dirty work and reuses its owner until clean" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let crashed = SessionStore.for_owner(root, "editor-crashed")?
+        let newer = SessionStore.for_owner(root, "editor-newer")?
+        let dirty = folder_snapshot("unsaved work")
+        dirty.saved_at_ms = 10
+        let clean = folder_snapshot("newer clean")
+        clean.saved_at_ms = 20
+        clean.buffers[0].dirty = false
+        crashed.write(mut dirty)?
+        newer.write(mut clean)?
+
+        let (store, work) = SessionStore.load_latest_with_store(root)?
+        assert store.latest_path() == crashed.latest_path()
+        assert work.buffers[0].contents == "unsaved work"
+        let resumed = move work
+        resumed.buffers[0].contents = "saved work"
+        resumed.buffers[0].dirty = false
+        resumed.saved_at_ms = 30
+        store.write(mut resumed)?
+        let repeated = SessionStore.load_latest(root)?
+        assert repeated.buffers[0].contents == "saved work"
+        assert !repeated.buffers[0].dirty
+    }
+}
+
+test "resume skips an open session only for other unsaved work" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let old = clean_image()
+        let store = test_owner(root, "editor-old", old)?
+        let live = folder_snapshot("live")
+        live.saved_at_ms = 2
+        let open = test_owner(root, "editor-open", live)?
+        let held = test_claim(open)?
+        defer EditorClaim.release(move held)?
+        assert_already_open(root)?
+        old.buffers[0].dirty = true
+        store.write(mut old)?
+        let (claim, work) = SessionStore.resume_for_editor(root)?
+        defer EditorClaim.release(move claim)?
+        assert work.buffers[0].contents == "crashed"
+    }
+}
+
+priv fn assert_already_open(
+    root: std.path.OsPath
+) needs { std.sys.Fs, std.os.Libc, std.r#test.Asserts } fails { Error } {
+    match move (try SessionStore.resume_for_editor(root)) {
+        .Ok(pair) => {
+            EditorClaim.release(move pair.0)?
+            assert false
+        },
+        .Err(error) => assert error is .Busy(message) && message.contains("already open"),
+    }
+}
+
+priv fn previous_path(store: SessionStore) -> std.path.OsPath {
+    store.directory.join_str(PREVIOUS)
+}
+
+priv fn store_revisions() -> Revisions {
+    let revisions = Revisions.default()
+    revisions.parts.insert(.Workspace, 1)
+    revisions.parts.insert(.Buffer(0), 1)
+    for part in SNAPSHOT_TAIL { revisions.parts.insert(part, 1) }
+    move revisions
+}
+
+test "a running editor keeps others out until its last writer finishes" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = SessionStore.for_owner(root, "editor-one")?
+        let revisions = store_revisions()
+        {
+            let editor = store.for_editor()?
+            defer EditorClaim.release(move editor)?
+            match move (try store.for_editor()) {
+                .Ok(other) => { EditorClaim.release(move other)?; assert false },
+                .Err(error) => assert error is .Busy(_),
+            }
+            let writer = editor.writer()?
+            let live = folder_snapshot("live")
+            assert writer.write_changed(mut live, revisions, .Periodic, { _ => () })?
+            assert_already_open(root)?
+            assert store.load()?.buffers[0].contents == "live"
+        }
+        {
+            let (resumed, snapshot) = SessionStore.resume_for_editor(root)?
+            defer EditorClaim.release(move resumed)?
+            assert_already_open(root)?
+            let work = move snapshot
+            work.buffers[0].contents = "resumed"
+            let writer = resumed.writer()?
+            assert writer.write_changed(mut work, revisions, .Quit, { _ => () })?
+            assert_already_open(root)?
+        }
+        let (claim, saved) = SessionStore.resume_for_editor(root)?
+        defer EditorClaim.release(move claim)?
+        assert saved.buffers[0].contents == "resumed"
+    }
+}
+
+test "crash during snapshot keeps a loadable generation and retry advances it once" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        let first = folder_snapshot("first")
+        store.write(mut first)?
+        let second = folder_snapshot("second")
+        let before = second.generation
+        assert (try store.write_with_fault(mut second, .AfterRotate, { _ => () })).is_err()
+        assert second.generation == before
+        assert store.load()?.buffers[0].contents == "first"
+        store.write(mut second)?
+        assert second.generation == first.generation + 1
+        assert store.load()?.buffers[0].contents == "second"
+    }
+}
+
+test "corrupt latest never replaces the last known good snapshot on a store write" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = SessionStore.new(root.clone())
+        let first = folder_snapshot("first")
+        let second = folder_snapshot("second")
+        let third = folder_snapshot("third")
+        store.write(mut first)?
+        store.write(mut second)?
+        std.sys.Fs.write_os(store.latest_path(), b"not a snapshot")?
+        store.write(mut third)?
+        assert store.load()?.buffers[0].contents == "third"
+        let previous = decode_snapshot(std.sys.Fs.read_os(previous_path(store))?)?
+        assert previous.buffers[0].contents == "first"
+    }
+}
+
+test "a future version in either store slot prevents rotation without mutation" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        let valid = encode_snapshot(folder_snapshot("usable"))?
+        let future = std.bytes.of_str(r#"{"other":[true],"version":3}"#)
+        for latest_future in [false, true] {
+            let latest: view Vec<u8> = if latest_future { future } else { valid }
+            let previous: view Vec<u8> = if latest_future { valid } else { future }
+            std.sys.Fs.write_os(store.latest_path(), latest)?
+            std.sys.Fs.write_os(previous_path(store), previous)?
+            assert store.load()?.buffers[0].contents == "usable"
+            let replacement = folder_snapshot("replacement")
+            let error = try store.write(mut replacement)
+            assert error is .Err(.Unsupported(message)) && message.contains("newer than supported")
+            assert std.sys.Fs.read_os(store.latest_path())? == latest
+            assert std.sys.Fs.read_os(previous_path(store))? == previous
+        }
+    }
+}
+
+test "an empty latest generation falls back for both loading and resuming" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = SessionStore.new(root.clone())
+        let good = folder_snapshot("known good")
+        let empty = folder_snapshot("empty latest")
+        store.write(mut good)?
+        store.write(mut empty)?
+        empty.buffers.clear()
+        std.sys.Fs.write_os(store.latest_path(), encode_snapshot(empty)?)?
+        assert store.load()?.buffers[0].contents == "known good"
+        assert SessionStore.load_latest(root)?.buffers[0].contents == "known good"
+    }
+}
+
+// Exercise the worker on a real pinned directory, including both generations
+// from the Rust editor claim test and the forced timestamp on quit.
+test "the pinned writer keeps the last synced parts through a failed rotation" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let revisions = store_revisions()
+        let live = folder_snapshot("live")
+        assert writer.needs_snapshot(revisions, .Periodic)
+        publish_capture(mut writer, claim.directory, mut live, revisions, .Periodic, { _ => () })?
+        assert !writer.needs_snapshot(revisions, .Periodic)
+        assert writer.needs_snapshot(revisions, .Quit)
+        assert writer.needs_snapshot(revisions, .Replayed)
+        let resumed = folder_snapshot("resumed")
+        revisions.parts.insert(.Buffer(0), 2)
+        assert writer.needs_snapshot(revisions, .Periodic)
+        let before = resumed.generation
+        let lock = dir.join(SNAPSHOT_LOCK)?
+        let failed = try publish_capture(mut writer, claim.directory, mut resumed, revisions, .Periodic, { step =>
+            if step == .Snapshot(.CloseFile) { let assert .Ok(_) = try std.sys.Fs.remove(lock) }
+        })
+        assert failed.is_err()
+        assert resumed.generation == before
+        assert writer.needs_snapshot(revisions, .Periodic)
+        assert read_generation(claim.directory, LATEST, .Recover)?.buffers[0].contents == "live"
+        publish_capture(mut writer, claim.directory, mut resumed, revisions, .Quit, { _ => () })?
+        assert resumed.generation == live.generation + 1
+        assert read_generation(claim.directory, LATEST, .Recover)?.buffers[0].contents == "resumed"
+        assert read_generation(claim.directory, PREVIOUS, .Recover)?.buffers[0].contents == "live"
+    }
+}
+
+test "a second writer cannot rotate the same pinned store" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.path())
+        let directory = test_directory(path)?
+        defer close_directory(move directory)
+        let first = folder_snapshot("first")
+        let competing = folder_snapshot("competing")
+        let contended = false
+        write_unjournaled(directory, mut first, .None) { step =>
+            if step == .Claimed {
+                let other = try write_unjournaled(directory, mut competing, .None, { _ => () })
+                contended = other is .Err(.Busy(message)) && message.contains("being updated")
+            }
+        }?
+        assert contended
+        assert read_generation(directory, LATEST, .Recover)?.buffers[0].contents == "first"
+    }
+}
+
+test "corrupt undo trees fall back for both the store and resume" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let latest = folder_snapshot("corrupt latest")
+        let history = red.text.undo.UndoHistory.default()
+        let cursor = red.text.undo.CursorSnapshot.default()
+        for i in 0..2 {
+            history.begin_transaction(move "insert", cursor)
+            let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, i))
+            let text = if i == 0 { "x" } else { "y" }
+            history.record_replace(range, i, move "", move text)
+            assert history.commit_transaction(cursor)
+        }
+        latest.buffers[0].undo_history = move history
+        let original = std.text.from_utf8(encode_snapshot(latest)?)?
+        let corruptions = undo_corruptions(original)?
+        assert corruptions.len() == 12
+        for damaged in corruptions {
+            assert damaged != original
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.path.OsPath.from_str(dir.path())
+            let store = SessionStore.new(root.clone())
+            let good = folder_snapshot("known good")
+            store.write(mut good)?
+            store.write(mut latest)?
+            std.sys.write_text(dir.join(LATEST)?, damaged)?
+            assert store.load()?.buffers[0].contents == "known good"
+            assert SessionStore.load_latest(root)?.buffers[0].contents == "known good"
+            let replacement = folder_snapshot("replacement")
+            store.write(mut replacement)?
+            assert store.load()?.buffers[0].contents == "replacement"
+        }
+    }
+}
+
+test "unsafe files fail closed for load, write and resume until a good backup is available" {
+    provide { red.system.file_io.TestFiles, std.sys.SystemProcess } {
+        for source in ["symlink", "fifo", "oversized"] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.path.OsPath.from_str(dir.path())
+            let store = SessionStore.new(root.clone())
+            let outside = dir.join("outside.json")?
+            std.sys.write_text(outside, "outside secret")?
+            unsafe_latest(source, outside, dir.join(LATEST)?)?
+            assert (try store.load()).is_err()
+            assert (try SessionStore.load_latest(root)).is_err()
+            let replacement = folder_snapshot("replacement")
+            let refused = try store.write(mut replacement)
+            assert refused is .Err(.Invalid(message)) && message.contains("cannot replace the latest session snapshot")
+            assert std.sys.Fs.read_text(outside)? == "outside secret"
+
+            std.sys.Fs.write_os(previous_path(store), encode_snapshot(folder_snapshot("known good"))?)?
+            assert store.load()?.buffers[0].contents == "known good"
+            let (_, recovered) = SessionStore.load_latest_with_store(root)?
+            assert recovered.buffers[0].contents == "known good"
+            store.write(mut replacement)?
+            assert store.load()?.buffers[0].contents == "replacement"
+            assert std.sys.Fs.read_text(outside)? == "outside secret"
+        }
+    }
+}
+
+test "failed store write after temporary sync leaves no temporary files" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let directory = test_directory(std.path.OsPath.from_str(dir.path()))?
+        defer close_directory(move directory)
+        let value = folder_snapshot("temporary")
+        assert (try write_unjournaled(directory, mut value, .AfterTempSync, { _ => () })).is_err()
+        assert !std.sys.Fs.list(dir.path())?.any({ entry => entry.name.ends_with(".tmp") })
+    }
+}
+
+// src/session.rs:2602 uses a sparse zero-filled file one byte past the limit.
+priv fn unsafe_latest(
+    source: str,
+    outside: str,
+    latest: str
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if source == "symlink" { std.sys.Fs.symlink(outside, latest)? }
+    else if source == "fifo" { session_fifo(latest)? }
+    else {
+        let file = std.sys.Fs.open(latest, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.truncate(file, MAX_SESSION_SNAPSHOT_BYTES + 1)?
+    }
+}
+
+test "a pinned oversized latest permits replacement with a known good backup" {
+    provide { red.system.file_io.TestFiles, std.sys.SystemProcess } {
+        check_pinned_replacement("oversized")?
+    }
+}
+
+test "a pinned symlink or fifo permits replacement with a known good backup" {
+    provide { red.system.file_io.TestFiles, std.sys.SystemProcess } {
+        check_pinned_replacement("symlink")?
+        check_pinned_replacement("fifo")?
+    }
+}
+
+// Exercise rotation directly so a failure to walk ancestors cannot hide it.
+priv fn check_pinned_replacement(
+    source: str
+) needs { std.sys.Fs, std.os.Libc, std.sys.Process, red.system.file_io.RenameSys, std.r#test.Asserts }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let dir = session_temp()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let directory = test_directory(std.path.OsPath.from_str(dir.path()))?
+    defer close_directory(move directory)
+    let outside = dir.join("outside.json")?
+    std.sys.write_text(outside, "outside secret")?
+    unsafe_latest(source, outside, dir.join(LATEST)?)?
+
+    assert (try select(.Recover, directory)).is_err()
+    let replacement = folder_snapshot("replacement")
+    let refused = try write_unjournaled(directory, mut replacement, .None, { _ => () })
+    assert refused is .Err(.Invalid(message)) && message.contains("cannot replace the latest session snapshot")
+    assert std.sys.Fs.read_text(outside)? == "outside secret"
+
+    std.sys.Fs.write(dir.join(PREVIOUS)?, encode_snapshot(folder_snapshot("known good"))?)?
+    let .Some(good) = select(.Recover, directory)? else { assert false; return }
+    assert good.snapshot.buffers[0].contents == "known good"
+    let result = try write_unjournaled(directory, mut replacement, .None, { _ => () })
+    assert !(result is .Err(.Unsupported(_)))
+    assert result.is_ok()
+    assert read_generation(directory, LATEST, .Recover)?.buffers[0].contents == "replacement"
+    assert std.sys.Fs.read_text(outside)? == "outside secret"
+}
+
+// src/session.rs:2252, with an otherwise complete snapshot.
+test "a pinned future snapshot fails without mutation" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let directory = test_directory(std.path.OsPath.from_str(dir.path()))?
+        defer close_directory(move directory)
+        let future = folder_snapshot("future")
+        future.version = SESSION_SCHEMA_VERSION + 1
+        let encoded = encode_snapshot(future)?
+        std.sys.Fs.write(dir.join(LATEST)?, encoded)?
+        let loaded = try select(.Recover, directory)
+        assert loaded is .Err(.Invalid(message)) && message.contains("newer than supported")
+        let replacement = folder_snapshot("replacement")
+        let refused = try write_unjournaled(directory, mut replacement, .None, { _ => () })
+        assert refused is .Err(.Unsupported(message)) && message.contains("newer than supported")
+        assert std.sys.Fs.read(dir.join(LATEST)?)? == encoded
+    }
+}

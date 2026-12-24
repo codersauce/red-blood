@@ -8,6 +8,9 @@ namespace red.text.buffer
 // Bound each scalar diff protecting unsaved edits independently.
 priv const UNSAVED_DIFF_TIMEOUT_MS: u64 = 250
 
+// A failed save rewrites at most this much more than it changed.
+priv const WRITE_PIECE: u64 = 64 * 1024
+
 /// Returns the unresolved way this buffer's backing file changed on disk.
 pub fn Buffer.external_file_change(buffer: Buffer) -> Option<ExternalFileChange> {
     buffer.external_file_change
@@ -135,7 +138,11 @@ pub fn Buffer.write(
     let destination = std.path.OsPath.from_str(name)
     let path = if destination.is_absolute() { destination.normalize() } else { buffer_path(name)? }
     let contents = buffer.contents()
-    if (try write_buffer_contents(buffer, path, contents, force)) is .Err(error) {
+    // What's on disk is this window's own broken save, so nobody else's change gets lost.
+    let repair = buffer.damaged_file is .Some(broken) && broken == path
+    let damaged = false
+    if (try write_buffer_contents(buffer, path, contents, force || repair, mut damaged)) is .Err(error) {
+        if damaged { buffer.damaged_file = .Some(path.clone()) }
         if backing_file_at(buffer, path).is_some() {
             if (try buffer.detect_external_file_change()) is .Ok(change) {
                 let _ = buffer.set_external_file_change(change)
@@ -162,7 +169,7 @@ pub fn Buffer.replay_set_dirty(mut buffer: Buffer, dirty: bool) {
 
 /// Returns whether the buffer has unsaved changes
 pub fn Buffer.is_dirty(buffer: Buffer) -> bool {
-    buffer.dirty
+    buffer.dirty || buffer.damaged_file.is_some()
 }
 
 /// Refreshes dirty state once per content revision, independently of undo history.
@@ -248,14 +255,15 @@ priv fn save_conflict(path: std.path.OsPath, backing: Option<view BackingFileSna
 
 /// Missing baseline without force uses red.system.file_io.write_new_file.
 /// Otherwise open without truncation, take WorkspaceLock.try_lock_file and
-/// compare via read_bounded_bytes unless forced. Rewind, write, then set
-/// length through the same handle. Devices skip locking and truncation.
+/// compare via read_bounded_bytes unless forced. replace_contents then writes
+/// through the same handle. Devices skip locking and truncation.
 /// Preserve "File is locked: {:?}. Retry the save."
 priv fn write_buffer_contents(
     buffer: Buffer,
     path: std.path.OsPath,
     contents: [u8],
-    force: bool
+    force: bool,
+    mut damaged: bool
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     let backing = backing_file_at(buffer, path)
     let expected = disk_image(buffer, backing)
@@ -270,16 +278,24 @@ priv fn write_buffer_contents(
         }
         return
     }
-    let fd = open_destination(path, force) catch {
+    let created = false
+    let fd = open_destination(path, force, mut created) catch {
         std.sys.IoError { kind, .. } => {
             if !force && kind == .NotFound { fail save_conflict(path, backing) }
             fail buffer_io_error(kind)
         },
     }
-    write_open_file(buffer, move fd, path, contents, force, backing) catch {
+    errdefer { if created { remove_empty_file(path) } }
+    write_open_file(buffer, move fd, path, contents, force, backing, mut damaged) catch {
         std.sys.IoError { kind, .. } => fail buffer_io_error(kind),
         _ => ?,
     }
+}
+
+// An empty file left by a failed save would look like someone else's change to the next one.
+priv fn remove_empty_file(path: std.path.OsPath) needs { std.sys.Fs } {
+    let .Ok(metadata) = try std.sys.Fs.stat_os(path) else { return }
+    if metadata.kind == .File && metadata.len == 0 { let _ = try std.sys.Fs.remove_os(path) }
 }
 
 priv fn install_saved_image(mut buffer: Buffer, move text: str) {
@@ -288,6 +304,7 @@ priv fn install_saved_image(mut buffer: Buffer, move text: str) {
         .Some(BackingFileSnapshot { path: std.path.OsPath.from_str(file), contents: .Saved })
     } else { .None }
     buffer.external_file_change = .None
+    buffer.damaged_file = .None
     buffer.undo_history.mark_saved()
     buffer.dirty = false
     buffer.dirty_revision = buffer.revision
@@ -312,11 +329,16 @@ priv fn disk_bytes(actual: Option<Vec<u8>>) -> Option<[u8]> from { actual } {
 
 priv fn open_destination(
     path: std.path.OsPath,
-    force: bool
+    force: bool,
+    mut created: bool
 ) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     if !force { return std.sys.Fs.open_os(path, .ReadWrite)? }
     std.sys.Fs.open_os(path, .WriteOnly) catch {
-        std.sys.IoError { kind: .NotFound, .. } => std.sys.Fs.open_os(path, .ReadWriteCreate)?,
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let file = std.sys.Fs.open_os(path, .ReadWriteCreate)?
+            created = true
+            move file
+        },
         _ => ?,
     }
 }
@@ -327,7 +349,8 @@ priv fn write_open_file(
     path: std.path.OsPath,
     contents: [u8],
     force: bool,
-    backing: Option<view BackingFileSnapshot>
+    backing: Option<view BackingFileSnapshot>,
+    mut damaged: bool
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let metadata = std.sys.Fs.stat_fd(fd) catch {
         std.sys.IoError { kind, .. } => {
@@ -346,18 +369,106 @@ priv fn write_open_file(
     }
     defer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
     let file = lock.file()
+    let size = std.sys.Fs.size(file)?
     if !force && disk_image(buffer, backing) is .Some(expected) {
-        let actual = red.system.file_io.read_bounded_bytes(file, std.sys.Fs.size(file)?, expected.len())?
+        let actual = red.system.file_io.read_bounded_bytes(file, size, expected.len())?
         if disk_change(.Some(expected), disk_bytes(actual)).is_some() { fail save_conflict(path, backing) }
+        replace_contents(file, path, size, disk_bytes(actual), contents, mut damaged)?
+        return
     }
-    // Positional writes start at zero on the same locked descriptor after the read.
-    let at: u64 = 0
-    while at < contents.len() {
-        let written = std.sys.Fs.write_at(file, at, contents[at..])?
-        if written == 0 { fail Error { message: "failed to write whole buffer" } }
-        at += written
+    let before = overwritten_bytes(path, metadata.file_id(), std.num.min(size, contents.len()))?
+    replace_contents(file, path, size, disk_bytes(before), contents, mut damaged)?
+}
+
+// A forced save replaces a file that red never read, so keep what it overwrites.
+// None if the file may be written but not read. Any other failure stops the save
+// while the file is still whole.
+priv fn overwritten_bytes(
+    path: std.path.OsPath,
+    id: Option<std.sys.FileId>,
+    count: u64
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(path, .Read) catch {
+        std.sys.IoError { kind: .Denied, .. } => return .None,
+        _ => ?,
     }
+    defer std.sys.Fs.close_quiet(move fd)
+    let changed = "File changed on disk during the save: ${escape_name(path.to_str_lossy(), true)}. Retry the save."
+    if std.sys.Fs.stat_fd(fd)?.file_id() != id { fail Error { message: move changed } }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < count {
+        let at = bytes.len()
+        if std.sys.Fs.read_at(fd, at, count - at, mut bytes)? == 0 { fail Error { message: move changed } }
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Replace a file in place, so that links and permissions survive. Rust red
+/// can cut the old file off here when the disk is full (BUGS.md). The port
+/// keeps it whole, or says so if even putting it back fails.
+priv fn replace_contents(
+    file: std.os.Fd,
+    path: std.path.OsPath,
+    size: u64,
+    before: Option<[u8]>,
+    contents: [u8],
+    mut damaged: bool
+) needs { std.sys.Fs } fails { Error } {
+    let touched: u64 = 0
+    let .Err(error) = try overwrite(file, size, contents, mut touched) else { return }
+    let failure = buffer_io_error(error.kind)
+    if (try put_back(file, size, before, touched)).is_ok() { fail failure }
+    damaged = true
+    let name = escape_name(path.to_str_lossy(), true)
+    fail Error {
+        message: "${failure.message}. The file $name is damaged now. Keep this window open, make room and save to it again"
+    }
+}
+
+// Only the part beyond the old end needs new space. Written first, it can fill
+// the disk before anything old is touched.
+priv fn overwrite(
+    file: std.os.Fd,
+    size: u64,
+    contents: [u8],
+    mut touched: u64
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shared = std.num.min(size, contents.len())
+    let beyond = shared
+    write_from(file, contents, mut beyond)?
+    write_from(file, contents[..shared], mut touched)?
+    // Another program may have made the file longer in the meantime.
     std.sys.Fs.truncate(file, contents.len())?
+}
+
+// Rewrite only what may have changed. On a disk that shares blocks between
+// files, untouched ones could need space of their own.
+priv fn put_back(
+    file: std.os.Fd,
+    size: u64,
+    before: Option<[u8]>,
+    touched: u64
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if touched > 0 {
+        let .Some(bytes) = before else { fail std.sys.io_of(std.os.EACCES, "") }
+        let at: u64 = 0
+        write_from(file, bytes[..touched], mut at)?
+    }
+    std.sys.Fs.truncate(file, size)?
+}
+
+// Positional writes on the locked descriptor. A failed write doesn't say how
+// much of it landed, so `touched` moves past each piece before it's written.
+priv fn write_from(
+    file: std.os.Fd,
+    contents: [u8],
+    mut touched: u64
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while touched < contents.len() {
+        let at = touched
+        touched = std.num.min(at + WRITE_PIECE, contents.len())
+        std.sys.Fs.write_at(file, at, contents[at..touched])?
+    }
 }
 
 priv fn buffer_io_error(kind: std.sys.IoKind) -> Error {

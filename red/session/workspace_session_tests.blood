@@ -1,0 +1,146 @@
+// Workspace ownership and recent history from src/session/workspace.rs.
+// Quit and reopen scenarios come from src/editor/workspace_session.rs.
+namespace red.session
+
+// Keep an actual duplicate of the open file description alive across release.
+priv const MACOS_DUPFD_CLOEXEC: i32 = 67
+priv const LINUX_DUPFD_CLOEXEC: i32 = 1030
+
+test "releasing a workspace lock does not wait for a duplicate descriptor" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let secondary = WorkspaceSession.new(root, root.clone())
+        defer WorkspaceSession.release(move secondary)?
+        let primary = WorkspaceSession.new(root, root.clone())
+        let duplicate = duplicate_workspace_lock(mut primary) catch {
+            error => {
+                WorkspaceSession.release(move primary)?
+                fail error
+            }
+        }
+        defer std.sys.Fs.close_quiet(move duplicate)
+        let contended = try secondary.claim()
+        WorkspaceSession.release(move primary)?
+        assert contended is .Ok(false)
+        assert secondary.claim()?
+    }
+}
+
+priv fn duplicate_workspace_lock(
+    mut primary: WorkspaceSession
+) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, std.r#test.Asserts }
+    fails { Error, std.os.Errno } {
+    assert primary.claim()?
+    let .Some(held) = primary.lock else { fail .Busy("workspace lock missing") }
+    let command = if std.os.target() is .MacOs { MACOS_DUPFD_CLOEXEC } else { LINUX_DUPFD_CLOEXEC }
+    std.os.from_raw(std.os.Libc.fcntl(held.file().borrow().raw_fd(), command, 0)?)
+}
+
+test "recent seeds only known workspaces without claiming or reading buffers" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let session = WorkspaceSession.new(root, root.clone())
+        defer WorkspaceSession.release(move session)?
+        let store = workspace_store(session)?
+        std.sys.Fs.make_dir_all(store.directory.to_str_lossy())?
+        let snapshot = store.latest_path().to_str_lossy()
+        let cwd = std.json.encode(root.to_str_lossy())
+        std.sys.write_text(snapshot, "{\"version\":2,\"generation\":3,\"cwd\":$cwd,\"buffers\":[")?
+        assert WorkspaceSession.recent(root, 0).is_empty()
+        let recent = WorkspaceSession.recent(root, 5)
+        assert recent.len() == 1
+        assert recent[0] == root
+        assert session.claim()?
+        let other = dir.join("unrelated")?
+        std.sys.Fs.create_dir(other)?
+        std.sys.write_text(snapshot, "{\"version\":2,\"cwd\":${std.json.encode(other)}}")?
+        assert WorkspaceSession.recent(root, 5).is_empty()
+    }
+}
+
+test "a secondary editor can add scratchpads without replacing the saved view" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let secondary = WorkspaceSession.new(root, root.clone())
+        defer WorkspaceSession.release(move secondary)?
+        {
+            let primary = WorkspaceSession.new(root, root.clone())
+            defer WorkspaceSession.release(move primary)?
+            assert primary.claim_and_load()?.is_none()
+            assert secondary.claim_and_load()?.is_none()
+            let scratch = workspace_image(root, "secondary scratch\n")
+            assert (try secondary.save(move scratch, { => .None })).is_err()
+            primary.save(move workspace_image(root, "primary scratch\n"), { => .None })?
+        }
+        secondary.save(move workspace_image(root, "secondary scratch\n"), { => .None })?
+        let session = WorkspaceSession.new(root, root.clone())
+        defer WorkspaceSession.release(move session)?
+        let .Some(saved) = session.claim_and_load()? else { assert false; return }
+        assert saved.buffers.len() == 2
+        assert saved.current_buffer_index == saved.buffers[0].index
+        assert saved.buffers[0].contents == "primary scratch\n"
+        assert saved.buffers[1].contents == "secondary scratch\n"
+    }
+}
+
+test "forced quit reopens disk text and keeps the scratchpad" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let file = dir.join("named.txt")?
+        std.sys.write_text(file, "on disk\n")?
+        {
+            let session = WorkspaceSession.new(root, root.clone())
+            defer WorkspaceSession.release(move session)?
+            assert session.claim_and_load()?.is_none()
+            let image = workspace_image(root, "Xon disk\n")
+            image.buffers[0].path = .Some(file.clone())
+            image.buffers[0].dirty = true
+            append_scratchpads(mut image, move workspace_image(root, "keep me\n").buffers)?
+            session.save(move image, { => .None })?
+        }
+        std.sys.write_text(file, "changed on disk\n")?
+        let session = WorkspaceSession.new(root, root.clone())
+        defer WorkspaceSession.release(move session)?
+        let .Some(saved) = session.claim_and_load()? else { assert false; return }
+        assert saved.buffers[0].contents == "changed on disk\n"
+        assert !saved.buffers[0].dirty
+        assert saved.buffers[1].contents == "keep me\n"
+        assert std.sys.Fs.read_text(file)? == "changed on disk\n"
+    }
+}
+
+priv fn workspace_image(root: std.path.OsPath, contents: str) -> SessionSnapshot {
+    let snapshot = folder_snapshot(contents)
+    snapshot.cwd = root.to_str_lossy()
+    snapshot.buffers[0].dirty = false
+    move snapshot
+}
+
+test "a secondary scratchpad preserves the primary layout through pinned workspace publication" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let directory = test_directory(root)?
+        defer close_directory(move directory)
+        let primary = workspace_image(root, "primary scratch\n")
+        write_unjournaled(directory, mut primary, .None, { _ => () })?
+        let existing = read_generation(directory, LATEST, .Recover)?
+        let secondary = workspace_image(root, "secondary scratch\n")
+        append_scratchpads(mut existing, move secondary.buffers)?
+        write_unjournaled(directory, mut existing, .None, { _ => () })?
+        let saved = read_generation(directory, LATEST, .Recover)?
+        assert saved.buffers.len() == 2
+        assert saved.current_buffer_index == saved.buffers[0].index
+        assert saved.buffers[0].contents == "primary scratch\n"
+        assert saved.buffers[1].contents == "secondary scratch\n"
+    }
+}

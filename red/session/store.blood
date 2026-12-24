@@ -2,6 +2,9 @@
 // with the editor until its ordered snapshot worker has finished and joined.
 namespace red.session
 
+// Buffer for scanning leading JSON whitespace without reading the whole snapshot.
+priv const SNAPSHOT_PROBE_BYTES: u64 = 64 * 1024
+
 /// Keep invalid data distinct from unsupported rotation and ordinary I/O.
 pub enum Error {
     Io(std.sys.IoError)
@@ -114,16 +117,21 @@ pub fn SessionStore.for_owner(
     directory: std.path.OsPath,
     owner: str
 ) -> SessionStore needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("src/session.rs:348 for_owner")
-    SessionStore.for_owner(directory, owner)?
+    if !valid_owner(owner) {
+        fail .Invalid("session snapshot owner may contain only letters, numbers, dash, underscore, and dot")
+    }
+    check_session_root(directory)?
+    SessionStore { directory: directory.join_str(owner), namespace_root: .Some(directory.clone()) }
 }
 
 /// Take editor.lock now. Fail on contention before opening any buffers.
 pub fn SessionStore.for_editor(
     store: SessionStore
 ) -> EditorClaim needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:374 for_editor")
-    SessionStore.for_editor(store)?
+    let .Some(claim) = claim_for_editor(store, .Start)? else {
+        fail .Busy("another Red window owns this recovery session")
+    }
+    move claim
 }
 
 /// Claim and reload the preferred snapshot under lock. If it is busy, only
@@ -132,8 +140,29 @@ pub fn SessionStore.for_editor(
 pub fn SessionStore.resume_for_editor(
     directory: std.path.OsPath
 ) -> (EditorClaim, SessionSnapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:383 resume_for_editor")
-    SessionStore.resume_for_editor(directory)?
+    let excluded: Vec<std.path.OsPath> = []
+    loop {
+        let preferred = preferred_session(directory, excluded) catch {
+            error => {
+                if !excluded.is_empty() { fail already_open() }
+                fail error
+            }
+        }
+        if !excluded.is_empty() && !preferred.rank.unsaved { fail already_open() }
+        let .Some(claim) = claim_for_editor(preferred.store, .Resume)? else {
+            excluded.push(move preferred.store.directory)
+            continue
+        }
+        let current = recheck_session(claim, preferred, directory, excluded) catch {
+            error => {
+                EditorClaim.release(move claim)?
+                fail error
+            }
+        }
+        if move current is .Some(snapshot) { return (move claim, move snapshot) }
+        EditorClaim.release(move claim)?
+        continue
+    }
 }
 
 /// Load the preferred recoverable snapshot from the root and owner stores.
@@ -141,8 +170,8 @@ pub fn SessionStore.resume_for_editor(
 pub fn SessionStore.load_latest(
     directory: std.path.OsPath
 ) -> SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:425 load_latest")
-    SessionStore.load_latest(directory)?
+    let (_, snapshot) = SessionStore.load_latest_with_store(directory)?
+    move snapshot
 }
 
 /// Load the preferred snapshot together with its store.
@@ -161,17 +190,13 @@ pub fn SessionStore.latest_path(store: SessionStore) -> std.path.OsPath {
     store.directory.join_str(LATEST)
 }
 
-priv fn previous_path(store: SessionStore) -> std.path.OsPath {
-    store.directory.join_str(PREVIOUS)
-}
-
 /// Load and validate the newest usable generation. A missing or invalid
 /// latest.json falls back to previous.json. Surface other I/O errors.
 pub fn SessionStore.load(
     store: SessionStore
 ) -> SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:545 load")
-    SessionStore.load(store)?
+    let .Some(snapshot) = load_optional(store)? else { fail .Invalid("no session snapshots found") }
+    move snapshot
 }
 
 /// Atomically write a full generation for a standalone or workspace store.
@@ -192,8 +217,10 @@ pub fn SessionStore.write_with_fault(
     fault: SnapshotFault,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("src/session.rs:567 write_with_fault")
-    SessionStore.write_with_fault(store, mut snapshot, fault, observe)?
+    let directory = open_write_directory(store, true)?
+    defer close_directory(move directory)
+    observe(.DirectoryOpened)
+    write_unjournaled(directory, mut snapshot, fault, observe)?
 }
 
 pub fn EditorClaim.store(claim: EditorClaim) -> view SessionStore from { claim } {
@@ -205,8 +232,13 @@ pub fn EditorClaim.store(claim: EditorClaim) -> view SessionStore from { claim }
 pub fn EditorClaim.writer(
     claim: EditorClaim
 ) -> SnapshotWriter needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("Improvement 28: writer")
-    EditorClaim.writer(claim)?
+    SnapshotWriter {
+        store: claim.store.clone(),
+        directory_id: open_file_identity(claim.directory.directory)?,
+        lock_id: open_file_identity(claim.lock.file())?,
+        saved: .None,
+        encoded: std.BTreeMap.new()
+    }
 }
 
 /// Explicitly unlock and close the pinned directory even if unlock fails.
@@ -223,7 +255,14 @@ pub fn SnapshotWriter.needs_snapshot(
     revisions: Revisions,
     reason: Capture
 ) -> bool {
-    todo.port("Improvement 28: needs_snapshot")
+    if reason != .Periodic { return true }
+    let .Some(saved) = writer.saved else { return true }
+    if saved.parts.len() != revisions.parts.len() { return true }
+    let changed = false
+    revisions.parts.for_each { part, revision =>
+        if saved.parts.get_cloned(part) != .Some(revision) { changed = true }
+    }
+    changed
 }
 
 /// Accept only the checkpoint frozen with a successful journal sync, an
@@ -240,34 +279,94 @@ pub fn SnapshotWriter.write_changed(
     reason: Capture,
     observe: Step -> ()
 ) -> bool needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("Improvement 28: write_changed")
-    SnapshotWriter.write_changed(mut writer, mut snapshot, revisions, reason, observe)?
+    if !writer.needs_snapshot(revisions, reason) { return false }
+    let directory = open_read_directory(writer.store)?
+    defer close_directory(move directory)
+    observe(.DirectoryOpened)
+    let current = open_read_directory(writer.store)?
+    defer close_directory(move current)
+    require_same_file(current.directory, directory.directory, "session directory")?
+    publish_capture(mut writer, directory, mut snapshot, revisions, reason, observe)?
+    true
 }
 
-/// Include legacy root snapshots. Prioritize interrupted replay so the
-/// next resume offers the guarded fallback. Otherwise use journal_work
-/// before ranking, without executing events. Count uncertainty as unsaved.
-priv fn load_latest_except(
-    directory: std.path.OsPath,
-    excluded: [std.path.OsPath]
-) -> (SessionStore, SessionSnapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:436 load_latest_except")
-    load_latest_except(directory, excluded)?
+// Only move unchanged encodings into the next cache. Put them back if
+// staging, publication or the directory sync fails.
+priv fn publish_capture(
+    mut writer: SnapshotWriter,
+    directory: SnapshotWriteDirectory,
+    mut snapshot: SessionSnapshot,
+    revisions: Revisions,
+    reason: Capture,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    verify_writer(writer, directory)?
+    check_capture(directory, snapshot, reason)?
+
+    let next = std.BTreeMap.new<SnapshotPart, Vec<u8>>()
+    let reused: Vec<SnapshotPart> = []
+    errdefer restore_cache(mut writer, mut next, reused)
+    publish_with_decoder(directory, mut snapshot, { frozen =>
+        try {
+            verify_writer(writer, directory)?
+            encode_changed(mut writer, frozen, revisions, mut next, mut reused)?
+        }
+    }, { file => try read_for_rotation(file) }, .None, observe)?
+    writer.saved = .Some(revisions.clone())
+    writer.encoded = move next
+}
+
+// Serde stops at a non-object token, even in an oversized file. Only a
+// possible snapshot needs the bounded version probe before replacement.
+priv fn read_for_rotation(file: std.os.Fd) -> SessionSnapshot needs { std.sys.Fs } fails { Error } {
+    if regular_len(file)? <= MAX_SESSION_SNAPSHOT_BYTES { return decode(file, .Rotate)? }
+    let bytes = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < MAX_SESSION_SNAPSHOT_BYTES {
+        bytes.clear()
+        let count = std.num.min(SNAPSHOT_PROBE_BYTES, MAX_SESSION_SNAPSHOT_BYTES - offset)
+        let read = std.sys.Fs.read_at(file, offset, count, mut bytes) catch { error => fail .Io(error) }
+        if read == 0 { break }
+        let input = std.json.Pull.with_surrogates(bytes, .Reject)
+        let .Err(bad) = try input.enter_object() else { break }
+        if bad.found != .End {
+            // Consuming the last permitted byte leaves the version indeterminate.
+            if offset + bad.at + 1 == MAX_SESSION_SNAPSHOT_BYTES { break }
+            fail snapshot_too_large()
+        }
+        offset += read
+    }
+    decode(file, .Rotate)?
 }
 
 /// Require exactly one normal component below the namespace root.
 priv fn store_namespace(
     store: SessionStore
 ) -> Option<(std.path.OsPath, std.path.OsPath)> fails { Error } {
-    fail todo.port<Error>("src/session.rs:516 store_namespace")
+    let .Some(root) = store.namespace_root else { return .None }
+    let .Some(name) = store.directory.file_name() else {
+        fail .Invalid("session snapshot namespace contains an invalid directory component")
+    }
+    if name.eq(b".") || name.eq(b"..") || name.is_empty() || store.directory.has_nul() {
+        fail .Invalid("session snapshot namespace contains an invalid directory component")
+    }
+    if root.join(name) != store.directory {
+        fail .Invalid("session snapshot directory is outside its namespace root")
+    }
+    .Some((root.clone(), std.path.OsPath.from_bytes(name)))
 }
 
 /// Return None only when both generations are missing.
 priv fn load_optional(
     store: SessionStore
 ) -> Option<SessionSnapshot> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:550 load_optional")
-    load_optional(store)?
+    let directory = open_read_directory(store) catch {
+        Error.Io(io) if io.kind == .NotFound => return .None,
+        _ => ?
+    }
+    defer close_directory(move directory)
+    let .Some(generation) = select(.Recover, directory)? else { return .None }
+    .Some(move generation.snapshot)
 }
 
 /// None means contention. Only startup can create a directory. Resume may
@@ -276,10 +375,123 @@ priv fn claim_for_editor(
     store: SessionStore,
     mode: ClaimMode
 ) -> Option<EditorClaim> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("src/session.rs:410 claim_for_editor")
-    claim_for_editor(store, mode)?
+    let directory = if mode == .Cleanup { open_read_directory(store)? }
+        else { open_write_directory(store, mode == .Start)? }
+    let how: Creation = if mode == .Cleanup { .ExistingLock } else { .Lock }
+    let .Some(lock) = session_lock(directory, EDITOR_LOCK, how) catch {
+        error => { close_directory(move directory); fail error }
+    } else {
+        close_directory(move directory)
+        return .None
+    }
+    let claim = EditorClaim { store: store.clone(), directory: move directory, lock: move lock }
+    errdefer { let _ = try EditorClaim.release(move claim) }
+    verify_claim(claim)?
+    .Some(move claim)
 }
 
-priv fn has_unsaved_work(snapshot: SessionSnapshot) -> bool {
-    snapshot.buffers.any { buffer => buffer.dirty }
+priv fn valid_owner(owner: str) -> bool {
+    if owner.is_empty() || owner == "." || owner == ".." { return false }
+    for i in 0..owner.len() {
+        let byte = owner.byte(i)
+        if !std.text.is_ascii_alnum(byte) && !(byte is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+priv fn check_session_root(directory: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    if (try std.sys.Fs.stat_os(directory)) is .Ok(metadata) && metadata.kind == .Symlink {
+        fail .Invalid("session snapshot root must not be a symlink")
+    }
+}
+
+priv fn already_open() -> Error {
+    .Busy("this session is already open in another Red window; close that window before resuming it")
+}
+
+priv fn verify_writer(
+    writer: SnapshotWriter,
+    directory: SnapshotWriteDirectory
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let lock = create(directory, EDITOR_LOCK, .ExistingLock)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if open_file_identity(directory.directory)? != writer.directory_id || open_file_identity(lock)? != writer.lock_id {
+        fail .Invalid("session directory or editor lock was replaced")
+    }
+}
+
+priv fn check_capture(
+    directory: SnapshotWriteDirectory,
+    snapshot: SessionSnapshot,
+    reason: Capture
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if entry_metadata(directory, REPLAY_MARKER)?.is_some() {
+        // Archived fallback starts a new stream. The shared rotation path
+        // validates its identity against the marker before binding the origin.
+        if reason != .Replayed {
+            let .Some(marker) = read_marker(directory)? else { fail .Journal("missing replay marker") }
+            if marker.archived_journal_sha256.is_none() { fail .Journal("replay has not been acknowledged") }
+        }
+        return
+    }
+    // The worker may lag input. Later frames are allowed after the synced position.
+    let journal = entry_metadata(directory, JOURNAL_NAME)?
+    let .Some(binding) = snapshot.journal else {
+        if journal.is_some() { fail .Journal("missing journal checkpoint") }
+        return
+    }
+    if journal.is_none() {
+        if binding.position.sequence != 0 { fail .Journal("missing journal") }
+        return
+    }
+    let file = open_file(directory, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move file)
+    let (end, _) = scan_journal(file, binding)?
+    if end.position.stream != binding.position.stream || end.position.sequence < binding.position.sequence {
+        fail .Journal("checkpoint is outside the journal")
+    }
+}
+
+priv fn restore_cache(
+    mut writer: SnapshotWriter,
+    mut next: std.BTreeMap<SnapshotPart, Vec<u8>>,
+    reused: [SnapshotPart]
+) {
+    for part in reused {
+        let assert .Some(bytes) = next.remove(part)
+        writer.encoded.insert(part, move bytes)
+    }
+}
+
+priv fn encode_changed(
+    mut writer: SnapshotWriter,
+    snapshot: SessionSnapshot,
+    revisions: Revisions,
+    mut next: std.BTreeMap<SnapshotPart, Vec<u8>>,
+    mut reused: Vec<SnapshotPart>
+) -> Vec<u8> fails { Error } {
+    for part in revisions.parts.keys_cloned() {
+        if writer.saved is .Some(saved) && saved.parts.get_cloned(part) == revisions.parts.get_cloned(part) {
+            let assert .Some(bytes) = writer.encoded.remove(part)
+            next.insert(part, move bytes)
+            reused.push(part)
+        } else {
+            next.insert(part, encode_snapshot_part(snapshot, part)?)
+        }
+    }
+    assemble_snapshot(snapshot, next)?
+}
+
+priv fn session_lock(
+    directory: SnapshotWriteDirectory,
+    name: str,
+    how: Creation
+) -> Option<red.system.private_storage.WorkspaceLock> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = create(directory, name, how)?
+    red.system.private_storage.WorkspaceLock.try_claim(move file) catch { error => fail .Io(error) }
+}
+
+priv fn open_file_identity(file: std.os.Fd) -> std.sys.FileId needs { std.sys.Fs } fails { Error } {
+    let .Some(id) = session_metadata(file)?.file_id() else { fail .Unsupported("unknown file identity") }
+    id
 }

@@ -1,4 +1,5 @@
-// Conservative owner-store cleanup from PLAN.md, proposal 5 and Crash safety.
+// Owner enumeration and resume ranking from src/session.rs, shared with
+// conservative cleanup from PLAN.md, proposal 5 and Crash safety.
 // Never collect the legacy root, workspaces, archives or unidentified files.
 namespace red.session
 
@@ -6,7 +7,24 @@ namespace red.session
 pub const KEEP_CLEAN_SESSIONS: u64 = 20
 /// Outside sessions/, on the same filesystem. Resume must never scan here.
 priv const RETIRED_SESSIONS: str = "retired-sessions"
+// Scratch space for one batch of native directory records.
+priv const DIRECTORY_CHUNK: u64 = 64 * 1024
 priv const CLEANUP_LOCK: str = ".cleanup.lock"
+
+@derive(Copy, Eq, Ord)
+priv struct SessionRank {
+    priv interrupted: bool
+    priv unsaved: bool
+    priv saved_at_ms: u64
+    priv generation: u64
+}
+
+priv struct PreferredSession {
+    priv store: SessionStore
+    priv snapshot: SessionSnapshot
+    priv rank: SessionRank
+    priv directory_id: std.sys.FileId
+}
 
 /// Identity and age observed under a temporary claim. A stale decision
 /// cannot authorize deletion after the store has changed or been replaced.
@@ -17,6 +35,8 @@ priv struct OldSession {
     priv saved_at_ms: u64
     priv generation: u64
     priv journal_end: Option<JournalPosition>
+    priv modified: std.time.Timestamp
+    priv leaves: Map<str, std.sys.Stat>
 }
 
 pub struct CleanupFailure {
@@ -39,8 +59,45 @@ pub fn cleanup_old_sessions(
     sessions: std.path.OsPath,
     observe: Step -> ()
 ) -> CleanupReport needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("PLAN.md proposal 5: cleanup_old_sessions")
-    cleanup_old_sessions(config_dir, sessions, observe)?
+    let root_store = SessionStore.new(sessions.clone())
+    let root = open_read_directory(root_store)?
+    defer close_directory(move root)
+    let .Some(lock) = session_lock(root, CLEANUP_LOCK, .Lock)? else {
+        fail .Busy("session cleanup is already running")
+    }
+    defer release_session_lock(.Some(move lock))?
+    observe(.Claimed)
+    let report = CleanupReport.default()
+    let candidates: Vec<OldSession> = []
+    for name in move session_entries(root)? {
+        let .Ok(owner) = try name.to_str() else { continue }
+        if !valid_owner(owner) { continue }
+        let store = SessionStore.for_owner(sessions, owner)?
+        let metadata = std.sys.Fs.stat_os(store.directory) catch { error => fail .Io(error) }
+        if metadata.kind != .Dir { continue }
+        match move (try cleanup_candidate(store)) {
+            .Ok(.Some(candidate)) => candidates.push(move candidate),
+            .Ok(.None) => {},
+            .Err(error) => report.failures.push(CleanupFailure { path: move store.directory, error: move error }),
+        }
+    }
+    candidates.sort_by { a, b => newest_first(a, b) }
+    observe(.Verified)
+
+    for index in KEEP_CLEAN_SESSIONS..candidates.len() {
+        let current = open_read_directory(root_store)?
+        defer close_directory(move current)
+        require_same_file(current.directory, root.directory, "sessions directory")?
+        verify_lock(current, CLEANUP_LOCK, lock)?
+        let candidate = candidates[index]
+        match move (try delete_old_session(config_dir, candidate, observe)) {
+            .Ok(removed) => if removed { report.removed += 1 },
+            .Err(error) => report.failures.push(CleanupFailure {
+                path: candidate.store.directory.clone(), error: move error
+            }),
+        }
+    }
+    move report
 }
 
 /// Inspect both slots and the journal without executing events. Keep unknown
@@ -50,8 +107,43 @@ pub fn cleanup_old_sessions(
 priv fn inspect_old_session(
     claim: EditorClaim
 ) -> Option<OldSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md proposal 5: inspect_old_session")
-    inspect_old_session(claim)?
+    let directory = claim.directory
+    let modified = session_metadata(directory.directory)?.modified
+    let .Some(leaves) = clean_leaves(directory)? else { return .None }
+    if !leaves.contains(LATEST) { return .None }
+    let latest = read_generation(directory, LATEST, .Rotate)?
+    if has_unsaved_work(latest) { return .None }
+    let checkpoint = checked_checkpoint(latest)?
+    if leaves.contains(PREVIOUS) {
+        let previous = read_generation(directory, PREVIOUS, .Rotate)?
+        if has_unsaved_work(previous) || previous.generation >= latest.generation { return .None }
+        if checked_checkpoint(previous)? is .Some(prior) {
+            let .Some(current) = checkpoint else { return .None }
+            if prior.position.stream != current.position.stream ||
+                prior.position.sequence > current.position.sequence { return .None }
+        }
+    }
+
+    let journal_end: Option<JournalPosition> = .None
+    if leaves.contains(JOURNAL_NAME) {
+        let .Some(binding) = checkpoint else { return .None }
+        let file = open_file(directory, JOURNAL_NAME)?
+        defer std.sys.Fs.close_quiet(move file)
+        let (end, dirty) = scan_journal(file, binding)?
+        if dirty || end.tail != .Complete || end.position != binding.position { return .None }
+        journal_end = .Some(end.position)
+    } else if checkpoint is .Some(binding) && binding.position.sequence != 0 { return .None }
+
+    if checkpoint is .Some(binding) && binding.buffers.any({ b => b.active_history.is_some() }) {
+        return .None
+    }
+    if session_metadata(directory.directory)?.modified != modified { return .None }
+    verify_leaves(directory, leaves)?
+    .Some(OldSession {
+        store: claim.store.clone(), directory_id: open_file_identity(directory.directory)?,
+        lock_id: open_file_identity(claim.lock.file())?, saved_at_ms: latest.saved_at_ms,
+        generation: latest.generation, journal_end, modified, leaves: move leaves
+    })
 }
 
 /// Acquire the existing editor.lock without O_CREAT and the rotation lock.
@@ -67,6 +159,279 @@ priv fn delete_old_session(
     candidate: OldSession,
     observe: Step -> ()
 ) -> bool needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("PLAN.md proposal 5: delete_old_session")
-    delete_old_session(config_dir, candidate, observe)?
+    let .Some(claim) = claim_for_editor(candidate.store, .Cleanup)? else { return false }
+    defer EditorClaim.release(move claim)?
+    if open_file_identity(claim.directory.directory)? != candidate.directory_id ||
+        open_file_identity(claim.lock.file())? != candidate.lock_id { return false }
+    let .Some(rotation) = session_lock(claim.directory, SNAPSHOT_LOCK, .ExistingLock)? else { return false }
+    defer release_session_lock(.Some(move rotation))?
+    observe(.Claimed)
+    let .Some(current) = inspect_old_session(claim)? else { return false }
+    if !same_session(candidate, current) { return false }
+
+    let .Some((root, owner)) = store_namespace(candidate.store)? else { return false }
+    let sessions = open_read_directory(SessionStore.new(move root))?
+    defer close_directory(move sessions)
+    let path = config_dir.join_str(RETIRED_SESSIONS)
+    let retired = open_write_directory(SessionStore.new(path.clone()), true)?
+    defer close_directory(move retired)
+    observe(.DirectoryOpened)
+    verify_claim(claim)?
+    verify_lock(claim.directory, SNAPSHOT_LOCK, rotation)?
+    if session_metadata(claim.directory.directory)?.modified != candidate.modified { return false }
+    verify_leaves(claim.directory, candidate.leaves)?
+    let name = owner.to_str_lossy()
+    require_directory_id(sessions, name, candidate.directory_id)?
+    let (pid, seed) = std.sys.Fs.temp_seed(name)
+    let leaf = "session-$pid-$seed"
+    retire_directory(sessions, name, retired, leaf)?
+    observe(.Renamed)
+    finish_retirement(sessions, retired, leaf, claim.directory, candidate, observe) catch {
+        error => fail retirement_error(path.join_str(leaf), error)
+    }
+    true
+}
+
+/// Include legacy root snapshots. Prioritize interrupted replay so the
+/// next resume offers the guarded fallback. Otherwise use journal_work
+/// before ranking, without executing events. Count uncertainty as unsaved.
+priv fn load_latest_except(
+    directory: std.path.OsPath,
+    excluded: [std.path.OsPath]
+) -> (SessionStore, SessionSnapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let selected = preferred_session(directory, excluded)?
+    (move selected.store, move selected.snapshot)
+}
+
+priv fn preferred_session(
+    directory: std.path.OsPath,
+    excluded: [std.path.OsPath]
+) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    check_session_root(directory)?
+    let root = SessionStore.new(directory.clone())
+    let pinned = open_read_directory(root)?
+    defer close_directory(move pinned)
+    let stores: Vec<SessionStore> = [move root]
+    for name in move session_entries(pinned)? {
+        let path = directory.join_path(name)
+        let metadata = std.sys.Fs.stat_os(path) catch { error => fail .Io(error) }
+        if metadata.kind == .Dir {
+            stores.push(SessionStore { directory: move path, namespace_root: .Some(directory.clone()) })
+        }
+    }
+
+    let latest: Option<PreferredSession> = .None
+    let last_error = Error.Invalid("no recoverable session snapshots found")
+    for store in move stores {
+        let skip = false
+        for path in excluded { if path == store.directory { skip = true } }
+        if skip { continue }
+        let candidate = rank_session(store) catch { error => { last_error = move error; continue } }
+        if latest is .Some(current) && current.rank >= candidate.rank { continue }
+        latest = .Some(move candidate)
+    }
+    let .Some(best) = latest else { fail last_error }
+    move best
+}
+
+priv fn rank_session(
+    store: SessionStore
+) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let directory = open_read_directory(store)?
+    defer close_directory(move directory)
+    let .Some(selected) = select(.Recover, directory)? else { fail .Invalid("no session snapshots found") }
+    let snapshot = move selected.snapshot
+    let interrupted = (try entry_metadata(directory, REPLAY_MARKER)) is .Ok(.Some(_)) | .Err(_)
+    let unsaved = if interrupted { true }
+    else if snapshot.journal.is_none() &&
+        !snapshot.legacy_extensions.contains(JOURNAL_FIELD) &&
+        (try entry_metadata(directory, JOURNAL_NAME)) is .Ok(.None) {
+        has_unsaved_work(snapshot)
+    } else { journal_work(store, snapshot) != .Clean }
+    let rank = SessionRank {
+        interrupted, unsaved, saved_at_ms: snapshot.saved_at_ms, generation: snapshot.generation
+    }
+    let directory_id = open_file_identity(directory.directory)?
+    PreferredSession { store: store.clone(), snapshot: move snapshot, rank, directory_id }
+}
+
+priv fn has_unsaved_work(snapshot: SessionSnapshot) -> bool {
+    snapshot.buffers.any { buffer => buffer.dirty }
+}
+
+// Preserve raw owner names and detect every unknown leaf before retirement.
+priv fn session_entries(
+    directory: SnapshotWriteDirectory
+) -> Vec<std.path.OsPath> needs { std.os.Libc } fails { Error } {
+    let dir = std.os.DirFd.from_raw(directory.directory.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    let cursor = std.os.DirCursor.new()
+    let entries: Vec<std.path.OsPath> = []
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let entry = cursor.next(dir, mut bytes, DIRECTORY_CHUNK) catch {
+            std.os.Errno { code } => fail .Io(std.sys.io_of(code, "session directory"))
+        }
+        let .Some(item) = entry else { return move entries }
+        let name = bytes.view_of()[item.name_off..item.name_off + item.name_len]
+        entries.push(std.path.OsPath.from_bytes(name))
+        continue
+    }
+}
+
+// The previous owner could have saved again just before unlocking.
+priv fn recheck_session(
+    claim: EditorClaim,
+    preferred: PreferredSession,
+    directory: std.path.OsPath,
+    excluded: [std.path.OsPath]
+) -> Option<SessionSnapshot> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if open_file_identity(claim.directory.directory)? != preferred.directory_id {
+        fail .Invalid("session directory was replaced")
+    }
+    let current = preferred_session(directory, excluded)?
+    verify_claim(claim)?
+    if current.store.directory != preferred.store.directory ||
+        current.directory_id != preferred.directory_id { return .None }
+    if !excluded.is_empty() && !current.rank.unsaved { fail already_open() }
+    .Some(move current.snapshot)
+}
+
+priv fn cleanup_candidate(
+    store: SessionStore
+) -> Option<OldSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let pending = claim_for_editor(store, .Cleanup) catch {
+        Error.Io(io) if io.kind == .NotFound => return .None,
+        _ => ?
+    }
+    let .Some(claim) = pending else { return .None }
+    defer EditorClaim.release(move claim)?
+    inspect_old_session(claim)?
+}
+
+priv fn newest_first(a: OldSession, b: OldSession) -> Ordering {
+    if a.saved_at_ms != b.saved_at_ms { return b.saved_at_ms.cmp(a.saved_at_ms) }
+    if a.generation != b.generation { return b.generation.cmp(a.generation) }
+    a.store.directory.to_str_lossy().cmp(b.store.directory.to_str_lossy())
+}
+
+// A non-UTF-8 name, extra file, subdirectory, link or alias leaves the entire
+// store alone. Remember metadata from before decoding even for the lock files.
+priv fn clean_leaves(
+    directory: SnapshotWriteDirectory
+) -> Option<Map<str, std.sys.Stat>> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let leaves: Map<str, std.sys.Stat> = []
+    for entry in move session_entries(directory)? {
+        let .Ok(name) = try entry.to_str() else { return .None }
+        if name != LATEST && name != PREVIOUS && name != JOURNAL_NAME &&
+            name != SNAPSHOT_LOCK && name != EDITOR_LOCK { return .None }
+        let file = create(directory, name, .ExistingLock)?
+        defer std.sys.Fs.close_quiet(move file)
+        let metadata = session_metadata(file)?
+        if metadata.file_id().is_none() { return .None }
+        leaves.insert(move name, metadata)
+    }
+    if !leaves.contains(EDITOR_LOCK) || !leaves.contains(SNAPSHOT_LOCK) { return .None }
+    .Some(move leaves)
+}
+
+priv fn verify_leaves(
+    directory: SnapshotWriteDirectory,
+    leaves: Map<str, std.sys.Stat>
+) needs { std.os.Libc } fails { Error } {
+    for name in leaves.keys_view() {
+        if entry_metadata(directory, name)? != leaves.get_cloned(name) {
+            fail .Invalid("$name changed during session cleanup")
+        }
+    }
+    if entry_metadata(directory, REPLAY_MARKER)?.is_some() { fail .Journal("session is replaying") }
+    for name in [LATEST, PREVIOUS, JOURNAL_NAME] {
+        if !leaves.contains(name) && entry_metadata(directory, name)?.is_some() {
+            fail .Invalid("$name appeared during session cleanup")
+        }
+    }
+}
+
+priv fn same_session(a: OldSession, b: OldSession) -> bool {
+    if a.directory_id != b.directory_id || a.lock_id != b.lock_id ||
+        a.saved_at_ms != b.saved_at_ms || a.generation != b.generation ||
+        a.modified != b.modified || a.journal_end != b.journal_end || a.leaves.len() != b.leaves.len() { return false }
+    for name in a.leaves.keys_view() {
+        if a.leaves.get_cloned(name) != b.leaves.get_cloned(name) { return false }
+    }
+    true
+}
+
+priv fn require_directory_id(
+    parent: SnapshotWriteDirectory,
+    name: str,
+    expected: std.sys.FileId
+) needs { std.os.Libc } fails { Error } {
+    if entry_metadata(parent, name)? is .Some(st) && st.kind == .Dir && st.file_id() == .Some(expected) {
+        return
+    }
+    fail .Invalid("session directory changed during cleanup")
+}
+
+priv fn retire_directory(
+    source: SnapshotWriteDirectory,
+    name: str,
+    destination: SnapshotWriteDirectory,
+    leaf: str
+) needs { std.sys.Fs, red.system.file_io.RenameSys } fails { Error } {
+    if !std.sys.Fs.allow_native_child_mutations(source.directory) ||
+        !std.sys.Fs.allow_native_child_mutations(destination.directory) {
+        fail .Io(std.sys.io(.Denied, name))
+    }
+    red.system.file_io.rename_exclusive(
+        source.directory.borrow().raw_fd(), name, destination.directory.borrow().raw_fd(), leaf
+    ) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, name)) }
+}
+
+// Both parents must be durable before losing even one leaf. After a crash
+// only an inert partial store outside the resume namespace can remain.
+priv fn finish_retirement(
+    sessions: SnapshotWriteDirectory,
+    retired: SnapshotWriteDirectory,
+    leaf: str,
+    directory: SnapshotWriteDirectory,
+    candidate: OldSession,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    sync_directory(retired)?
+    observe(.SyncedDirectory)
+    sync_directory(sessions)?
+    observe(.SyncedDirectory)
+    require_directory_id(retired, leaf, candidate.directory_id)?
+    observe(.Verified)
+    if session_metadata(directory.directory)?.modified != candidate.modified {
+        fail .Invalid("session changed during retirement")
+    }
+    verify_leaves(directory, candidate.leaves)?
+    for name in [JOURNAL_NAME, PREVIOUS, LATEST, SNAPSHOT_LOCK, EDITOR_LOCK] {
+        let .Some(stamp) = candidate.leaves.get_cloned(name) else { continue }
+        require_directory_id(retired, leaf, candidate.directory_id)?
+        if entry_metadata(directory, name)? != .Some(stamp) { fail .Invalid("$name changed after retirement") }
+        let .Some(id) = stamp.file_id() else { fail .Unsupported("unknown file identity") }
+        remove_if_exists(directory, name, id)?
+        observe(.RemovedFile)
+    }
+    sync_directory(directory)?
+    observe(.SyncedDirectory)
+    require_directory_id(retired, leaf, candidate.directory_id)?
+    let parent = std.os.DirFd.from_raw(retired.directory.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move parent) }
+    parent.unlink_at_bytes(leaf, std.os.AT_REMOVEDIR) catch {
+        std.os.Errno { code } => fail .Io(std.sys.io_of(code, leaf))
+    }
+    observe(.RemovedDirectory)
+    sync_directory(retired)?
+    observe(.SyncedDirectory)
+}
+
+priv fn retirement_error(path: std.path.OsPath, error: Error) -> Error {
+    let location = path.to_str_lossy()
+    if error is .Io(io) { return .Io(std.sys.io(io.kind, location)) }
+    if error is .Invalid(reason) { return .Invalid("$location: $reason") }
+    .Invalid("could not finish session cleanup at $location")
 }
