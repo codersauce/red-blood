@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
+pub mod plugins;
 pub mod rpc;
 pub mod viewport;
 
@@ -74,6 +75,10 @@ pub enum Input {
     Lookup(Event),
     /// One round of background work.
     Background,
+    /// The plugins start. Always the first input of a recording with plugins.
+    Plugins,
+    /// The clock of the plugins' timers goes on by this many milliseconds, and a round of background work follows.
+    Wait(u64),
     /// The test itself changed these parts of the state.
     Set(Value),
 }
@@ -233,7 +238,8 @@ impl Editor {
             .iter()
             .map(|buffer| (buffer.file.clone(), buffer.contents()))
             .collect();
-        self.recorder.root = buffers.iter().find_map(|(file, _)| own_folder(file.as_deref()?));
+        let found = || buffers.iter().find_map(|(file, _)| own_folder(file.as_deref()?));
+        self.recorder.root = self.recorder.root.take().or_else(found);
         let state = self.recorded_state();
         let files = self.recorded_files();
         if test == "main" && std::env::var_os("RED_REPLAY").is_none()
@@ -288,7 +294,7 @@ impl Editor {
             .collect();
         let registers: BTreeMap<String, &Content> =
             self.registers.iter().map(|(name, content)| (name.to_string(), content)).collect();
-        json!({
+        let mut state = json!({
             "mode": self.mode,
             "size": self.size,
             "windows": windows,
@@ -305,7 +311,13 @@ impl Editor {
             "waiting": self.waiting_command.is_some() || self.waiting_key_action.is_some(),
             "count": self.repeater,
             "screen_cursor": self.render_cursor_position(),
-        })
+        });
+        // Only plugins write here, so the other recordings don't have it.
+        let storage: BTreeMap<_, _> = self.preferences.plugin_storage_snapshot().into_iter().collect();
+        if !storage.is_empty() {
+            state["storage"] = json!(storage);
+        }
+        state
     }
 
     /// Paints the whole screen and returns the rows that differ from the last time.
@@ -416,6 +428,7 @@ impl Editor {
             Input::Event(event) => self.test_execute_event(event).await,
             Input::Lookup(event) => self.test_handle_event_with_runtime(event, &Runtime::new()).map(|_| ()),
             Input::Background => self.test_service_background().await,
+            Input::Plugins | Input::Wait(_) => anyhow::bail!("recorder::plugins plays these"),
             // The next input notices the change and records it.
             Input::Set(state) => self.replay_set(&state),
         }
@@ -434,6 +447,7 @@ fn changed_parts(before: &Value, now: &Value) -> Value {
                         let changed = old.iter().zip(new).enumerate().filter(|(_, (old, new))| old != new);
                         json!(changed.map(|(i, (old, new))| (i.to_string(), changed_parts(old, new))).collect::<BTreeMap<_, _>>())
                     }
+                    (Some(old @ Value::Object(_)), new) if name == "storage" => changed_parts(old, new),
                     _ => value.clone(),
                 };
                 (name.clone(), part)

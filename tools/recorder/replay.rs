@@ -7,7 +7,7 @@ mod mock_lsp;
 
 use red::buffer::Buffer;
 use red::config::Config;
-use red::editor::recorder::Recording;
+use red::editor::recorder::{plugins, Recording};
 use red::editor::Editor;
 use red::theme::Theme;
 
@@ -61,6 +61,9 @@ async fn replay(text: &str) -> anyhow::Result<()> {
     let mut editor = Editor::test_with_size(Box::new(mock_lsp::MockLsp), width, height, config, theme, buffers)?;
     editor.test_disable_terminal_output();
     editor.replay_set(&start.state)?;
+    if plugins::wanted(&recording) {
+        return plugins::play(editor, &recording, folder.path()).await;
+    }
     for step in &recording.steps {
         let _ = editor.replay_input(step.input.clone()).await; // The recorder notes errors.
     }
