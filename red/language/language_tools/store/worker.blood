@@ -1,0 +1,136 @@
+// Python installer protocol from src/language_tools/store.rs. Programs owns the
+// process group so timeouts and cancellation also stop npm and tool probes.
+namespace red.language
+
+// One write at a time. Programs splits larger requests and seals the pipe.
+priv const INSTALLER_INPUT_BYTES: u64 = 65536
+
+/// Run python3 or python with -I -c and the embedded source. Seal stdin after one JSON request.
+priv fn worker(
+    request: std.json.Value
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, red.system.children.Programs } fails { ToolError } {
+    let python = red.system.utils.find_executable("python3")
+    if python.is_none() { python = red.system.utils.find_executable("python") }
+    let .Some(path) = python else {
+        fail problem("Install Python 3.9 or later to download tools or check for updates")
+    }
+
+    let spec = installer_spec(path, TOOL_INSTALLER)
+    let input = request.encode()
+    let output = red.system.children.run_captured(move spec, input, WORKER_OUTPUT_BYTES) catch {
+        error => fail installer_error(error)
+    }
+    let completion = output.completion
+    if completion.error is .Some(.TimedOut) { fail installer_error(.TimedOut) }
+    if output.too_long { fail problem("Python tool installer output exceeds the size limit") }
+    if completion.error is .Some(error) { fail installer_error(error) }
+    if completion.input_error is .Some(error) { fail installer_error(error) }
+    if completion.stdout_error is .Some(.Io(code)) { fail installer_error(.Io(code)) }
+    if completion.stderr_error is .Some(.Io(code)) { fail installer_error(.Io(code)) }
+    if completion.stdout_error.is_some() || completion.stderr_error.is_some()
+        || completion.cleanup != .Reaped || completion.status != .Some(.Code(0)) {
+        fail problem(installer_diagnostic(std.text.from_utf8_lossy(output.stderr)))
+    }
+    std.json.Value.parse_bytes(output.stdout) catch {
+        bad => fail installer_json_error(bad, output.stdout)
+    }
+}
+
+priv fn installer_spec(python: std.path.OsPath, source: str) -> red.system.children.Spec {
+    let argv: Vec<std.bytes.Bytes> = [std.path.OsPath.into_bytes(python.clone()), std.bytes.Bytes.from_vec(b"-I"),
+        std.bytes.Bytes.from_vec(b"-c"), std.bytes.Bytes.from_vec(std.bytes.of_str(source))]
+    red.system.children.Spec {
+        argv: move argv, group: .Own, timeout_ns: .Some(WORKER_TIMEOUT_NS),
+        stdin: .Pipe { messages: 1, bytes: INSTALLER_INPUT_BYTES }
+    }
+}
+
+priv fn installer_error(error: red.system.children.Error) -> ToolError {
+    match error {
+        .TimedOut => problem("deadline has elapsed")
+        .Spawn(code) => {
+            let cause = std.os.Errno { code }
+            problem("Could not run the Python tool installer: ${cause.message()} (os error $code)")
+        }
+        .Io(code) => {
+            let cause = std.os.Errno { code }
+            problem("${cause.message()} (os error $code)")
+        }
+        .Poll(kind) => problem(kind.message())
+        .Cancelled => problem("Installation cancelled")
+        .Invalid | .Full | .Gone | .Rejected => problem("Could not run the Python tool installer: $error")
+    }
+}
+
+// Rust trims Unicode whitespace before replacing control characters.
+priv fn installer_diagnostic(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let first = text.decode_char(start)
+        if !std.text.is_whitespace(first.c) { break }
+        start += first.len
+    }
+    while end > start {
+        let last = text.char_start_before(end)
+        if !std.text.is_whitespace(text.decode_char(last).c) { break }
+        end = last
+    }
+    clean(text[start..end])
+}
+
+priv fn installer_json_error(bad: std.json.Bad, bytes: [u8]) -> ToolError {
+    let location = bad.location(bytes)
+    let column = location.column
+    let reason = if bad.expected == "the end of the input" {
+        "trailing characters"
+    } else if bad.found == .End {
+        column -= 1
+        if bad.expected == "str" { "EOF while parsing an object" } else { "EOF while parsing a value" }
+    } else if bad.expected == "str" {
+        "key must be a string"
+    } else if bad.at < bytes.len() && bytes[bad.at] is 'n' | 'f' | 't' {
+        // serde_json points at the first byte that disagrees with the literal.
+        let literal: [u8] = match bytes[bad.at] { 'n' => "null", 'f' => "false", _ => "true" }
+        let i: u64 = 0
+        while i < literal.len() && bad.at + i < bytes.len() && bytes[bad.at + i] == literal[i] { i += 1 }
+        column += i
+        if bad.at + i == bytes.len() {
+            column -= 1
+            "EOF while parsing a value"
+        } else { "expected ident" }
+    } else { "expected value" }
+    problem("$reason at line ${location.line} column $column")
+}
+
+priv fn update_request(source: std.json.Value) -> std.json.Value {
+    let request = std.json.object()
+    request.push("action", .Str("check"))
+    if source is .Object { keys, values } {
+        for i in 0..keys.len() { request.push(keys[i], values[i].clone()) }
+    }
+    request.finish()
+}
+
+priv fn installation_request(
+    tool: Tool,
+    recipe: Recipe,
+    release: Release,
+    stage: std.path.OsPath
+) -> std.json.Value {
+    let request = std.json.object()
+    request.push("action", .Str("install"))
+    request.push("args", json_strings(tool.context.view().args))
+    request.push("command", .Str(tool.command.clone()))
+    request.push("directory", .Str(stage.to_str_lossy()))
+    request.push("integrity", .Str(release.integrity.clone()))
+    request.push("language", .Str(tool.language.clone()))
+    request.push("method", .Str(recipe.method.clone()))
+    request.push("package", .Str(release.package.clone()))
+    request.push("plugins", release_plugins(release))
+    request.push("role", .Str(tool.role.clone()))
+    let target = if release_target(release) is .Some(host) { target_value(host) } else { std.json.Value.Null }
+    request.push("target", target)
+    request.push("version", .Str(release.version.clone()))
+    request.finish()
+}
