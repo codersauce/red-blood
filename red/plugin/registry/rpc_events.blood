@@ -15,7 +15,19 @@ priv const PICKER_EVENT_METHOD: str = "picker/event"
 pub fn Runtime.take_rpc_host_request(
     mut runtime: Runtime
 ) -> Option<(str, RpcIncoming)> needs { PluginHost } {
-    todo.port("src/plugin/registry.rs:1798 take_rpc_host_request")
+    for _ in 0..MAX_OUTSTANDING_REQUESTS {
+        let (i, serial) = rpc_next_host_slot(runtime.registry)?
+        let assert .Some(record) = runtime.registry.records[i]
+        let owner = record.name.clone()
+        let plugin = rpc_take_active(mut runtime.registry, i)
+        let assert .Some(incoming) = plugin.session.connection.take_incoming()
+        plugin.last_host_read = serial
+        rpc_put_active(mut runtime.registry, i, move plugin)
+        if incoming is .Notification(message) {
+            runtime.host.logger.log_with_level(.Info, "Ignoring unsupported RPC plugin notification `${message.method}`")
+        } else { return .Some((move owner, move incoming)) }
+    }
+    .None
 }
 
 /// Respond on the originating generation only. Discard deferred results
@@ -26,7 +38,14 @@ pub fn Runtime.respond_rpc(
     token: RpcReplyToken,
     move result: Result<std.json.Value, red.system.json_rpc.RpcErrorObject>
 ) needs { PluginHost } {
-    todo.port("src/plugin/rpc.rs:123 respond")
+    let .Some(i) = rpc_active_slot(runtime.registry, owner) else { return }
+    let assert .Some(record) = runtime.registry.records[i]
+    if record.generation != token.generation { return }
+    let plugin = rpc_take_active(mut runtime.registry, i)
+    let sent = try plugin.session.connection.respond(token, move result)
+    let _ = rpc_drain_effects(mut plugin.session, std.sys.Clock.now())
+    rpc_put_active(mut runtime.registry, i, move plugin)
+    if move sent is .Err(error) { runtime.quarantine_rpc(owner, move error) }
 }
 
 pub fn Runtime.queue_rpc_document_changed(
@@ -35,17 +54,43 @@ pub fn Runtime.queue_rpc_document_changed(
     revision: u64,
     now: u64
 ) {
-    todo.port("src/plugin/registry.rs:467 queue_rpc_document_changed")
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        let .Some(active) = record.rpc else { continue }
+        let .Some(watch) = active.view().resources.document_watches.lookup(document_id) else { continue }
+        let deadline = watch.ready_at ?? now.saturating_add(RPC_DOCUMENT_EVENT_INTERVAL_NS)
+        let plugin = rpc_take_active(mut runtime.registry, i)
+        plugin.resources.document_watches.insert(document_id, RpcDocumentWatch {
+            pending_revision: .Some(revision), ready_at: .Some(deadline)
+        })
+        rpc_put_active(mut runtime.registry, i, move plugin)
+    }
 }
 
 pub fn Runtime.queue_rpc_document_closed(mut runtime: Runtime, document_id: u64) {
-    todo.port("src/plugin/registry.rs:525 queue_rpc_document_closed")
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        let .Some(active) = record.rpc else { continue }
+        if !active.view().resources.document_watches.contains(document_id) { continue }
+        let plugin = rpc_take_active(mut runtime.registry, i)
+        let _ = plugin.resources.document_watches.remove(document_id)
+        plugin.resources.closed_documents.push(document_id)
+        rpc_put_active(mut runtime.registry, i, move plugin)
+    }
 }
 
 /// For each owner send closes first, then the latest due revisions.
 /// Closing removes the watch immediately and supersedes unsent changes.
 pub fn Runtime.flush_rpc_document_events(mut runtime: Runtime, now: u64) needs { PluginHost } {
-    todo.port("src/plugin/registry.rs:492 flush_rpc_document_events")
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        if record.rpc.is_none() { continue }
+        let owner = record.name.clone()
+        let plugin = rpc_take_active(mut runtime.registry, i)
+        let events = rpc_due_documents(mut plugin.resources, now)
+        rpc_put_active(mut runtime.registry, i, move plugin)
+        for params in move events { send_rpc_document_event(mut runtime, owner, move params) }
+    }
 }
 
 priv fn send_rpc_document_event(
@@ -53,7 +98,7 @@ priv fn send_rpc_document_event(
     owner: str,
     move params: std.json.Value
 ) needs { PluginHost } {
-    todo.port("src/plugin/registry.rs:478 send_rpc_document_event")
+    rpc_send_notification(mut runtime, owner, DOCUMENT_EVENT_METHOD, move params)
 }
 
 /// Bound startup events by 64 frames and 16 MiB including envelopes and LF.
@@ -63,7 +108,26 @@ priv fn queue_rpc_notification(
     event: str,
     move payload: std.json.Value
 ) fails { Error } {
-    fail todo.port<Error>("src/plugin/registry.rs:1653 queue_rpc_notification")
+    let params = rpc_event_params(event, move payload)
+    let bytes = RpcConnection.notification_size(RPC_EVENT_METHOD, params)?
+    let missing = "RPC plugin activation is not pending"
+    let i = lua_slot(runtime.registry, owner) ?? fail Error { message: missing.clone() }
+    let assert .Some(record) = runtime.registry.records[i]
+    let .Some(boxed) = record.rpc_activation else { fail Error { message: missing } }
+    if boxed.view().notifications.len() >= MAX_OUTSTANDING_REQUESTS {
+        fail Error { message: "RPC plugin `$owner` has too many queued events" }
+    }
+    if bytes > MAX_QUEUED_BYTES - boxed.view().notification_bytes {
+        fail Error { message: "RPC plugin `$owner` queued events exceed $MAX_QUEUED_BYTES bytes" }
+    }
+    rpc_edit_record(mut runtime.registry.records[i], move params) { target, move frame =>
+        let assert .Some(candidate) = target.rpc_activation.take()
+        let pending = candidate.take()
+        pending.notification_bytes += bytes
+        pending.notifications.push(move frame)
+        candidate.set(move pending)
+        target.rpc_activation = .Some(move candidate)
+    }
 }
 
 /// After lazy activation and isolated Lua listeners, notify active
@@ -73,7 +137,13 @@ priv fn notify_rpc_plugins(
     event: str,
     payload: std.json.Value
 ) needs { PluginHost } {
-    todo.port("src/plugin/registry.rs:2103 notify_rpc_plugins")
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        let .Some(active) = record.rpc else { continue }
+        if !active.view().events.contains(event) { continue }
+        let owner = record.name.clone()
+        rpc_send_notification(mut runtime, owner, RPC_EVENT_METHOD, rpc_event_params(event, payload.clone()))
+    }
 }
 
 /// Intercept before broadcast. Deliver close or registered actions to the
@@ -83,7 +153,23 @@ priv fn notify_rpc_text_panel(
     host_id: str,
     payload: std.json.Value
 ) -> bool needs { PluginHost } {
-    todo.port("src/plugin/registry.rs:2041 notify_rpc_text_panel")
+    let action = if payload.get_view("action") is .Some(.Str(text)) { text.clone() } else { "" }
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        let .Some(active) = record.rpc else { continue }
+        for id in active.view().resources.panels.keys_cloned() {
+            let assert .Some(panel) = active.view().resources.panels.get_view(id)
+            if panel.host_id != host_id { continue }
+            if action != "close" && !panel.actions.contains(action) { return true }
+            let owner = record.name.clone()
+            let params = std.json.object()
+            params.push("id", .Str(id.clone()))
+            params.push("action", .Str(action.clone()))
+            rpc_send_notification(mut runtime, owner, PANEL_EVENT_METHOD, params.finish())
+            return true
+        }
+    }
+    false
 }
 
 /// Consume selected/cancelled before notifying the owner, even on failure.
@@ -93,5 +179,82 @@ priv fn notify_rpc_picker(
     handle: red.config.PickerHandle,
     event: red.config.PickerCallback
 ) -> bool needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/registry.rs:2201 notify_rpc_picker")
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        let .Some(active) = record.rpc else { continue }
+        let .Some(id) = active.view().resources.pickers.get_view(handle) else { continue }
+        let owner = record.name.clone()
+        let params = std.json.object()
+        params.push("id", .Str(id.to_owned()))
+        if !(event is .Selected(_) | .Cancelled) { return true }
+        let _ = release_rpc_picker(mut runtime, handle)
+        if event is .Selected(item) {
+            params.push("event", .Str("selected"))
+            let value = item.write_value() ?? fail Error { message: "invalid picker item" }
+            params.push("item", value)
+        } else { params.push("event", .Str("cancelled")) }
+        rpc_send_notification(mut runtime, owner, PICKER_EVENT_METHOD, params.finish())
+        return true
+    }
+    false
+}
+
+priv fn rpc_due_documents(mut resources: RpcResources, now: u64) -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = []
+    for id in resources.closed_documents {
+        let params = std.json.object()
+        params.push("document_id", .Str("$id"))
+        params.push("event", .Str("closed"))
+        events.push(params.finish())
+    }
+    resources.closed_documents.clear()
+    resources.document_watches.for_each_mut { id, watch =>
+        if watch.ready_at is .Some(deadline) && deadline <= now && watch.pending_revision is .Some(revision) {
+            let params = std.json.object()
+            params.push("document_id", .Str("$id"))
+            params.push("event", .Str("changed"))
+            params.push("revision", .Str("$revision"))
+            events.push(params.finish())
+            watch = RpcDocumentWatch {}
+        }
+    }
+    move events
+}
+
+priv fn rpc_event_params(event: str, move payload: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = ["name", "payload"]
+    let values: Vec<std.json.Value> = [.Str(event.clone()), move payload]
+    .Object { keys: move keys.items, values: move values.items }
+}
+
+priv fn rpc_send_notification(
+    mut runtime: Runtime,
+    owner: str,
+    method: str,
+    move params: std.json.Value
+) needs { PluginHost } {
+    let .Some(i) = rpc_active_slot(runtime.registry, owner) else { return }
+    let plugin = rpc_take_active(mut runtime.registry, i)
+    let sent = try plugin.session.connection.notify(method, move params)
+    let _ = rpc_drain_effects(mut plugin.session, std.sys.Clock.now())
+    rpc_put_active(mut runtime.registry, i, move plugin)
+    if move sent is .Err(error) { runtime.quarantine_rpc(owner, move error) }
+}
+
+// Prefer the least recently served nonempty inbox, independently of the
+// mailbox cursor. A continuously refilled inbox cannot starve another.
+priv fn rpc_next_host_slot(registry: PluginRegistry) -> Option<(u64, u64)> {
+    let latest: u64 = 0
+    let oldest = std.u64.MAX
+    let selected: Option<u64> = .None
+    for i in 0..registry.records.len() {
+        let .Some(record) = registry.records[i] else { continue }
+        let .Some(active) = record.rpc else { continue }
+        let plugin = active.view()
+        latest = std.num.max(latest, plugin.last_host_read)
+        if plugin.session.connection.incoming.is_empty() || plugin.last_host_read >= oldest { continue }
+        oldest = plugin.last_host_read
+        selected = .Some(i)
+    }
+    .Some((selected?, latest + 1))
 }

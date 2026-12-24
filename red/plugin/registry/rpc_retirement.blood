@@ -1,0 +1,304 @@
+// Nonblocking polling and process retirement from src/plugin/registry.rs.
+// A circular cursor visits each mailbox once before any can be read again.
+namespace red.plugin
+
+priv const RPC_SESSION_SLOTS: u64 = 3
+
+priv struct RpcProgress {
+    priv reply: Option<(str, RpcOutcome)> = .None
+    priv closed: Option<Result<RpcShutdown, Error>> = .None
+}
+
+/// Wake on a child event or the earliest timer (including document watches).
+/// Request another turn if the shared event budget runs out.
+@derive(Copy)
+pub struct RpcTurn {
+    pub remaining: u64
+    pub again: bool = false
+    pub deadline: Option<u64> = .None
+}
+
+/// Pump active, staged and retiring mailboxes fairly, feeding write tickets
+/// back to advance. Finish activations here and leave command answers for
+/// poll_rpc_commands. An early exit, bad handshake or timeout rejects the
+/// candidate. Keep a live predecessor with ActiveWithReloadError, otherwise
+/// quarantine. No caller waits on a handshake or a retired process.
+pub fn Runtime.poll_rpc_lifecycle(
+    mut runtime: Runtime,
+    now: u64,
+    mut turn: RpcTurn
+) needs { PluginHost } {
+    let count = runtime.registry.records.len() * RPC_SESSION_SLOTS
+    if count == 0 { return }
+    let cursor = runtime.registry.rpc_poll_cursor % count
+    let first = true
+    loop {
+        let budget = turn.remaining
+        for offset in 0..count {
+            let address = (cursor + offset) % count
+            let before = turn.remaining
+            rpc_poll_slot(mut runtime, address, now, first, mut turn)
+            if turn.remaining != before {
+                runtime.registry.rpc_poll_cursor = (address + 1) % count
+            }
+        }
+        if budget == turn.remaining || turn.remaining == 0 { break }
+        first = false
+    }
+    rpc_collect_deadlines(runtime.registry, mut turn)
+}
+
+/// Cancel staged launches and retire active processes at editor shutdown.
+/// Clear UI registrations without sending close actions to an exiting editor.
+/// Keep polling until all retirements finish before closing the runtime.
+pub fn Runtime.deactivate_rpc_plugins(
+    mut runtime: Runtime,
+    now: u64
+) needs { Mailboxes } {
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        let name = record.name.clone()
+        let _ = cancel_rpc_activation(mut runtime, name)
+        if rpc_remove_active(mut runtime.registry, i) is .Some(plugin) {
+            if plugin.resources.statusline.is_some() { runtime.registry.rpc_statusline_dirty = true }
+            retire_rpc_plugin(mut runtime, name, move plugin, now)
+        }
+    }
+}
+
+pub fn Runtime.has_rpc_retirements(runtime: Runtime) -> bool {
+    for slot in runtime.registry.records {
+        if slot is .Some(record) && record.rpc_retirement.is_some() { return true }
+    }
+    false
+}
+
+/// Cancel the open command and discard the inbox and document watches.
+/// Drive shutdown off to the side. Abort an older retirement for this
+/// owner. Shutdown failures are logged only.
+priv fn retire_rpc_plugin(
+    mut runtime: Runtime,
+    name: str,
+    move plugin: ActiveRpcPlugin,
+    now: u64
+) needs { Mailboxes } {
+    let assert .Some(i) = lua_slot(runtime.registry, name)
+    let session = move plugin.session
+    let generation = session.connection.generation()
+    if move plugin.command is .Some(command) {
+        let cancelled: red.system.json_rpc.Outcome<()> = .Cancelled
+        let _ = session.connection.waiting.finish(move command.key, generation, move cancelled)
+    }
+    rpc_discard_inbox(mut session.connection)
+    if (try session.connection.shutdown(RPC_SHUTDOWN_TIMEOUT_NS, RPC_SHUTDOWN_TIMEOUT_NS, now)) is .Err(error) {
+        rpc_fail(mut session.connection, error.message.clone())
+    }
+    let old = rpc_edit_record(mut runtime.registry.records[i], move session) { record, move retiring =>
+        std.mem.replace(mut record.rpc_retirement, move .Some(Box.new(move retiring)))
+    }
+    if old is .Some(boxed) { PluginPrograms.release(boxed.view().program) }
+}
+
+priv fn rpc_poll_slot(
+    mut runtime: Runtime,
+    address: u64,
+    now: u64,
+    tick: bool,
+    mut turn: RpcTurn
+) needs { PluginHost } {
+    let i = address / RPC_SESSION_SLOTS
+    let .Some(record) = runtime.registry.records[i] else { return }
+    match address % RPC_SESSION_SLOTS {
+        0 if record.rpc_activation.is_some() => rpc_poll_candidate(mut runtime, i, now, tick, mut turn),
+        1 if record.rpc.is_some() => rpc_poll_active(mut runtime, i, now, tick, mut turn),
+        2 if record.rpc_retirement.is_some() => rpc_poll_retired(mut runtime, i, now, tick, mut turn),
+        _ => {},
+    }
+}
+
+priv fn rpc_poll_candidate(
+    mut runtime: Runtime,
+    i: u64,
+    now: u64,
+    tick: bool,
+    mut turn: RpcTurn
+) needs { PluginHost } {
+    let record = take_record(mut runtime.registry, i)
+    let .Some(boxed) = record.rpc_activation.take() else {
+        put_record(mut runtime.registry, i, move record)
+        return
+    }
+    let pending = boxed.take()
+    let progress = rpc_step(mut pending.session, now, tick, mut turn)
+    let outcome: Option<RpcOutcome> = if progress.closed is .Some(closed) {
+        .Some(.Disconnected(rpc_closed_message(closed)))
+    } else if move progress.reply is .Some((key, answer)) && key == pending.initialize_key {
+        .Some(move answer)
+    } else { .None }
+    if move outcome is .Some(answer) {
+        let name = record.name.clone()
+        put_record(mut runtime.registry, i, move record)
+        let startup = pending.startup.take()
+        finish_rpc_activation(mut runtime, name, move pending, move answer, now)
+        if move startup is .Some((names, eager)) { initialize_registry_names(mut runtime, move names, eager) }
+        turn.again = true
+    } else {
+        boxed.set(move pending)
+        record.rpc_activation = .Some(move boxed)
+        put_record(mut runtime.registry, i, move record)
+    }
+}
+
+priv fn rpc_poll_active(
+    mut runtime: Runtime,
+    i: u64,
+    now: u64,
+    tick: bool,
+    mut turn: RpcTurn
+) needs { PluginHost } {
+    // Let poll_rpc_commands publish an answer before reading a subsequent exit.
+    let assert .Some(record) = runtime.registry.records[i]
+    let assert .Some(active) = record.rpc
+    if active.view().command is .Some(command) && command.result.is_some() {
+        turn.again = true
+        return
+    }
+    let plugin = rpc_take_active(mut runtime.registry, i)
+    let progress = rpc_step(mut plugin.session, now, tick, mut turn)
+    if move progress.reply is .Some((key, answer)) && plugin.command.take() is .Some(wait) {
+        if key == wait.key { wait.result = .Some(move answer) }
+        plugin.command = .Some(move wait)
+    }
+    if plugin.command is .Some(command) && command.document.is_none() {
+        rpc_unavailable_host(runtime, mut plugin.session, now)
+    }
+    rpc_put_active(mut runtime.registry, i, move plugin)
+    if progress.closed is .Some(closed) {
+        let assert .Some(record) = runtime.registry.records[i]
+        let name = record.name.clone()
+        runtime.quarantine_rpc(name, Error { message: rpc_closed_message(closed) })
+    }
+}
+
+priv fn rpc_unavailable_host(runtime: Runtime, mut session: RpcSession, now: u64) needs { PluginHost } {
+    while session.connection.take_incoming() is .Some(incoming) {
+        match incoming {
+            .Request(request) => {
+                let problem = rpc_method_not_found(request.method)
+                session.connection.respond(request.reply, move .Err(move problem)) catch {
+                    error => return rpc_fail(mut session.connection, error.message.clone()),
+                }
+            },
+            .Notification(message) => runtime.host.logger.log_with_level(
+                .Info, "Ignoring unsupported RPC plugin notification `${message.method}`"
+            ),
+        }
+    }
+    let _ = rpc_drain_effects(mut session, now)
+}
+
+priv fn rpc_poll_retired(
+    mut runtime: Runtime,
+    i: u64,
+    now: u64,
+    tick: bool,
+    mut turn: RpcTurn
+) needs { PluginHost } {
+    let record = take_record(mut runtime.registry, i)
+    let .Some(boxed) = record.rpc_retirement.take() else {
+        put_record(mut runtime.registry, i, move record)
+        return
+    }
+    let session = boxed.take()
+    let progress = rpc_step(mut session, now, tick, mut turn)
+    if progress.closed is .Some(result) {
+        PluginPrograms.release(session.program)
+        if result is .Err(error) {
+            runtime.host.logger.log_with_level(.Info, "RPC plugin shutdown failed: ${error.message}")
+        }
+    } else {
+        rpc_discard_inbox(mut session.connection)
+        boxed.set(move session)
+        record.rpc_retirement = .Some(move boxed)
+    }
+    put_record(mut runtime.registry, i, move record)
+}
+
+priv fn rpc_discard_inbox(mut connection: RpcConnection) {
+    connection.incoming.clear()
+    connection.replies = std.BTreeMap.new()
+    connection.incoming_bytes = 0
+}
+
+priv fn rpc_closed_message(result: Result<RpcShutdown, Error>) -> str {
+    if result is .Err(error) { error.message.clone() } else { "RPC connection closed" }
+}
+
+priv fn rpc_step(
+    mut session: RpcSession,
+    now: u64,
+    tick: bool,
+    mut turn: RpcTurn
+) -> RpcProgress needs { Mailboxes } {
+    if tick { session.connection.advance(.Tick, now) }
+    let progress = rpc_drain_effects(mut session, now)
+    if progress.closed.is_some() || progress.reply.is_some() { return move progress }
+    if turn.remaining == 0 {
+        turn.again = true
+        return move progress
+    }
+    let event = PluginPrograms.next(session.program) catch {
+        problem => {
+            let reason = session.connection.reason.take() ?? "RPC connection closed"
+            let message = format_close_message(reason, session.connection.diagnostics)
+            return RpcProgress { closed: .Some(.Err(Error { message })) }
+        },
+    }
+    let .Some(child) = move event else { return move progress }
+    turn.remaining -= 1
+    if turn.remaining == 0 { turn.again = true }
+    session.connection.advance(.Child(move child), now)
+    rpc_drain_effects(mut session, now)
+}
+
+// Each session has at most one registry waiter. Shutdown is internal to
+// the connection. Submit every ticket before asking for another effect.
+priv fn rpc_drain_effects(mut session: RpcSession, now: u64) -> RpcProgress needs { Mailboxes } {
+    let progress = RpcProgress {}
+    while session.connection.next_effect() is .Some(effect) {
+        match move effect {
+            .Write(bytes) => {
+                let ticket = try PluginPrograms.write(session.program, bytes)
+                session.connection.advance(.Submitted(move ticket), now)
+            },
+            .Stop => PluginPrograms.stop(session.program),
+            .Response { key, outcome } => progress.reply = .Some((move key, move outcome)),
+            .Closed(result) => progress.closed = .Some(move result),
+        }
+    }
+    move progress
+}
+
+priv fn rpc_collect_deadlines(registry: PluginRegistry, mut turn: RpcTurn) {
+    for slot in registry.records {
+        let .Some(record) = slot else { continue }
+        if record.rpc_activation is .Some(candidate) {
+            rpc_wake_at(mut turn, candidate.view().session.connection.deadline())
+        }
+        if record.rpc_retirement is .Some(retired) {
+            rpc_wake_at(mut turn, retired.view().connection.deadline())
+        }
+        if record.rpc is .Some(active) {
+            let plugin = active.view()
+            rpc_wake_at(mut turn, plugin.session.connection.deadline())
+            for watch in plugin.resources.document_watches.values_view() { rpc_wake_at(mut turn, watch.ready_at) }
+            if !plugin.resources.closed_documents.is_empty() || !plugin.session.connection.incoming.is_empty() {
+                turn.again = true
+            }
+        }
+    }
+}
+
+priv fn rpc_wake_at(mut turn: RpcTurn, deadline: Option<u64>) {
+    if deadline is .Some(time) { turn.deadline = .Some(std.num.min(time, turn.deadline ?? time)) }
+}
