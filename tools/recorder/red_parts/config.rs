@@ -93,6 +93,18 @@ const LEFTOVERS: [(&str, &[&str], &str); 22] = [
     ("statusline = [['mode']]\n", &[], ""),
 ];
 
+/// Groups on a key that has a single action. Rust red 0.17.0 ends when a mistake stands next to a valid action, and
+/// red.patch makes it report the mistake.
+const GROUPS: [&str; 7] = [
+    "[keys.normal]\nj = { a = 'MoveUp', b = 'Nope' }\n",
+    "[keys.normal]\nj = { a = 'Nope', b = 'MoveUp' }\n",
+    "[keys.normal]\nj = { a = 'Nope' }\n",
+    "[keys.normal]\nj = { a = { c = 'MoveUp', d = 'Nope' }, b = 'MoveDown' }\n",
+    "[keys.normal]\nj = { a = 'MoveUp', b = 'MoveDown' }\n",
+    "[keys.normal]\nj = { a = { c = 'MoveUp' }, b = 5 }\nk = 'Nope'\n",
+    "[keys.normal]\ni = { a = 'MoveUp', b = 'Nope' }\n",
+];
+
 /// What `-c` can say, right and wrong.
 const OVERRIDES: [&[&str]; 40] = [
     &["theme=onedark"], &["theme='onedark'"], &["theme = \"one dark\""], &["wrap=false"], &["wrap=no"], &["wrap"], &[""],
@@ -126,6 +138,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     write("binding_kinds.jsonl", lines(LEFTOVERS.iter().filter(|(_, flags, key)| !key.is_empty() && flags.is_empty()).map(
         |(file, _, key)| json!({"file": file, "key": key, "kind": binding_kind(file, key)}),
     )))?;
+    write("groups.jsonl", lines(GROUPS.iter().map(|file| answer(&default, file, &[]))))?;
     write("settings.jsonl", lines(single_settings(&default)))?;
     write("actions.jsonl", lines(ACTIONS.iter().map(|text| {
         let action = serde_json::from_str::<Action>(text);
