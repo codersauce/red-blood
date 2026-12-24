@@ -214,7 +214,7 @@ impl Editor {
 
     /// Notices what the test itself changed since the last input, and records that as an input of its own.
     fn record_direct_change(&mut self) {
-        let changed = changed_parts(&self.recorder.state, &self.recorded_state());
+        let changed = changed_state(&self.recorder.state, &self.recorded_state());
         let names: Vec<&str> = changed.as_object().into_iter().flatten().map(|(name, _)| name.as_str()).collect();
         let Some(recording) = &mut self.recorder.recording else {
             return;
@@ -266,7 +266,7 @@ impl Editor {
         if too_long || files.len() > MOST_FILES {
             return self.recorder.give_up();
         }
-        let changed_state = changed_parts(&self.recorder.state, &state);
+        let changed_state = changed_state(&self.recorder.state, &state);
         let changed_files = changed_files(&self.recorder.files, &files);
         self.recorder.state = state;
         self.recorder.files = files;
@@ -531,6 +531,18 @@ impl Editor {
         self.recorder.asked = Some(input);
         self.test_service_background().await
     }
+}
+
+/// What differs in `now`, with the names of the values that plugins removed from their storage.
+fn changed_state(before: &Value, now: &Value) -> Value {
+    let mut changed = changed_parts(before, now);
+    let stored = |state: &Value| state["storage"].as_object().cloned().unwrap_or_default();
+    let left = stored(now);
+    let removed: Vec<String> = stored(before).into_iter().map(|(name, _)| name).filter(|name| !left.contains_key(name)).collect();
+    if !removed.is_empty() {
+        changed["storage_removed"] = json!(removed);
+    }
+    changed
 }
 
 /// The parts of `now` that differ from `before`. Lists only name the items that changed.
