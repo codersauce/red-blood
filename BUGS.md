@@ -320,6 +320,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/config.rs`, `log_file` | `--check-config` reports a problem, CFG303, if red's config folder doesn't exist yet, because it can't open the default log there. A normal start creates the folder. |
 | `src/main.rs:496` | `red plugin update --all` ends with status 0 even if an update failed. If a package can't be read, the message says `Failed to update registry` and doesn't name the package. |
 | `src/plugin/package.rs`, `set_enabled`, `remove` | Before the first installation, `red plugin disable NAME` says that it can't claim the packages folder, not that NAME isn't installed. |
+| `src/tutorial.rs`, the tutorial's practice text | The practice file shows `println!(\"Total: {}\", …)` with the backslashes, because a raw string in the Rust escapes its quotes. The port shows the same. |
 | `src/cli.rs:327` | `red plugin install OWNER/REPO --catalog-url URL` ignores the URL without a word, although the option needs `--catalog`. |
 
 ### red 0.17.0: smaller mistakes read in the code
