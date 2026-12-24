@@ -464,12 +464,21 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
 - **The port** keeps it. Found by Astra in the job `vimlet-edits-operator`.
 
-### red: three small ones in plugins, read in the code
+### red: five small ones in plugins, read in the code
 
 - **`src/plugin/registry.rs:1630`:** the first use of a lazy command named `A B` splits the name at the space. Once the plugin is active, only the whole name matches. The port does the same.
 - **`src/plugin/registry.rs:2533` to `:2545`:** reload an active JSON-RPC plugin, and again with a missing dependency before the first new program has answered. The first program can still become active, and the error of the second reload disappears. The port does the same.
 - **`src/plugin/author/templates.rs:53` and `:95`:** `red plugin new a` can replace an empty folder `a` that another program creates at the same moment. The port refuses.
+- `before_exit_all` in `src/plugin/runtime.rs:4327`: if one plugin raises an error there, the plugins after it never hear that red quits. Ported as it is.
+- `src/editor/rendering.rs:3189`: in split windows, what plugins draw at the end of a line is measured with the tab width of the active buffer, also in windows with another file. Ported as it is.
 - **Status:** suspected. The workers noticed them while porting, and no test shows them yet.
+
+### red 0.17.0: after a resize, plugins hear of the cursor too late
+
+- **Where:** `process_editor_event` in `src/editor.rs:11949` holds events back while it handles the new size, and nothing sends them afterwards.
+- **What happens:** the next motion reports the position from before the resize as its start. Until then a plugin can draw from old data. After a resize and a search, the indent guides mark the wrong block until you move the cursor.
+- **Status:** confirmed by a recording (`indent_guides_javascript_js_without_completion`, step 63). Harmless.
+- **The port** does the same.
 
 ## Rust libraries
 
