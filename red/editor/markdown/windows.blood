@@ -1,0 +1,170 @@
+// Preparation and loans for painted and speculative windows from src/editor.rs.
+namespace red.editor
+
+priv fn prepared_rows(
+    markdown: Markdown,
+    pane: red.editing.window.Window,
+    buffer: red.text.buffer.Buffer
+) -> Option<MarkdownRows> from { markdown } {
+    let .Some(pin) = markdown.windows.get_view(pane.id) else { return .None }
+    if pin.key.buffer_id != buffer.id() || pin.key.revision != buffer.revision() { return .None }
+    .Some(markdown_rows(markdown.documents, pin, buffer))
+}
+
+priv fn rows_generation(rows: Option<MarkdownRows>) -> u64 {
+    if rows is .Some(prepared) { prepared.window.generation } else { 0 }
+}
+
+priv fn prepare_markdown_pane(
+    mut editor: Editor,
+    id: red.editing.window.WindowId,
+    language: Option<str>
+) needs { red.filetype.Callback } {
+    let assert .Some(pane) = editor.screen.window_manager.window(id)
+    let index = pane_buffer_index(editor.documents, pane)
+    let buffer = editor.documents.buffers[index]
+    if language != .Some("markdown") {
+        if editor.markdown.documents.enabled.contains(buffer.id()) {
+            forget_markdown_document(mut editor.markdown, mut editor.layout, buffer.id(), .None)
+        }
+        if editor.markdown.windows.contains(id) { let _ = editor.markdown.windows.remove(id) }
+        return
+    }
+    prepare_markdown_document(mut editor.markdown.documents, buffer, language)
+    let assert .Some(viewport) = geometry_viewport(
+        editor.documents, editor.settings, editor.input.mode, mut editor.syntax, pane
+    )
+    let config = viewport.config.clone()
+    prepare_markdown_view(mut editor, id, config)
+}
+
+priv fn prepare_active_markdown(mut editor: Editor) needs { red.filetype.Callback } {
+    if editor.windows().active_stable_window_id() is .Some(id) {
+        let language = highlight_language_id_for_buffer_index(editor.documents, mut editor.syntax, active_index(editor.documents))
+        prepare_markdown_pane(mut editor, id, language)
+    }
+}
+
+// Reuse the language lookup already needed for syntax colors. Pin every
+// presented document before an index miss can evict inactive documents.
+priv fn prepare_frame_markdown(mut editor: Editor) -> Vec<(red.editing.window.WindowId, ColorKey)>
+needs { red.filetype.Callback } {
+    let keys: Vec<(red.editing.window.WindowId, ColorKey)> = []
+    editor.markdown.documents.presented.clear()
+    for pane in editor.screen.window_manager.windows() {
+        if !editor.screen.window_manager.is_presented(pane.id) { continue }
+        let key = color_key(editor.documents, mut editor.syntax, editor.themes, pane, 0)
+        if key.language_id == .Some("markdown") {
+            let _ = editor.markdown.documents.presented.insert(pane.buffer_id)
+        }
+        keys.push((pane.id, move key))
+    }
+    if editor.markdown.documents.presented.is_empty() && editor.markdown.documents.enabled.is_empty() {
+        return move keys
+    }
+    for entry in keys { prepare_markdown_pane(mut editor, entry.0, entry.1.language_id) }
+    let manager: view red.editing.window.WindowManager = editor.screen.window_manager
+    editor.markdown.windows.retain { id, _ => manager.is_presented(id) }
+    prune_markdown_documents(mut editor.markdown.documents)
+    move keys
+}
+
+priv fn active_markdown(markdown: Markdown, screen: Screen) -> Option<view Markdown> from { markdown } {
+    if markdown.windows.contains(window(screen).id) { .Some(markdown) } else { .None }
+}
+
+priv fn painted_rows(
+    editor: Editor,
+    pane: red.editing.window.Window
+) -> Option<MarkdownRows> from { editor } {
+    prepared_rows(editor.markdown, pane, editor.documents.buffers[pane_buffer_index(editor.documents, pane)])
+}
+
+priv fn painted_row(
+    segment: LineSegment,
+    layout: DisplayLayout,
+    rows: Option<MarkdownRows>,
+    left: u64
+) -> ResolvedRow from { segment, layout, rows } {
+    if segment.payload == 0 { return ResolvedRow { segment, payload: .Text(.None) } }
+    let assert .Some(prepared) = rows
+    assert layout.markdown_generation == prepared.window.generation
+    let clip = if prepared.window.key.geometry.wrap { 0u64 } else { left }
+    ResolvedRow { segment, payload: resolve_payload(segment, move prepared, layout.decorations, clip) }
+}
+
+// Capture before clearing the selection, restore after the new reveal is pinned.
+priv fn markdown_mode_row(mut editor: Editor, restore: Option<u64>) -> Option<u64>
+needs { red.filetype.Callback } {
+    prepare_active_markdown(mut editor)
+    if !active_has_markdown_tables(editor) { return .None }
+    let options = action_break_indent(editor.documents, editor.settings, mut editor.syntax)
+    let context = MotionContext {
+        documents: editor.documents, settings: editor.settings, mode: editor.input.mode,
+        break_indent: options, markdown: .Some(editor.markdown), inline_comments: false,
+        expanded_markdown: true, tables_or_blocks: true
+    }
+    if restore is .Some(row) {
+        restore_markdown_cursor_row(context, mut editor.layout.line_rows, mut editor.screen, row)
+        return .None
+    }
+    markdown_cursor_screen_row(context, mut editor.layout.line_rows, editor.screen)
+}
+
+// The walker can evict a decoration before its destination is known.
+priv fn motion_row_column(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    segment: LineSegment,
+    column: u64,
+    to_screen: bool
+) -> u64 {
+    let width = viewport.config.content_width
+    if segment.payload == 0 {
+        if to_screen { return segment.screen_col_for_display_col(column, width) }
+        return std.num.min(segment.display_col_for_screen_col(column), segment.end_col.saturating_sub(1))
+    }
+    let assert .Some(rows) = viewport.markdown
+    let purpose: RowUse = if segment.kind == .Image { .Scroll } else { .Navigate }
+    let assert .Some(local) = cached_markdown_row(viewport, mut cache, purpose, segment.line, .Index(segment.row))
+    with_resolved_row(local, rows, 0) { row =>
+        if to_screen { return ResolvedRow.screen_col_for_display_col(row, column, width) }
+        let mapped = ResolvedRow.display_col_for_screen_col(row, column)
+        if segment.kind == .Table { return mapped }
+        let limit = if ResolvedRow.has_hidden_columns(row) { ResolvedRow.last_visible_source_col(row) }
+            else { segment.end_col.saturating_sub(1) }
+        std.num.min(mapped, limit)
+    }
+}
+
+// Editing and highlighting can use different languages. Resolve both from
+// the indentation lookup already required for a key, including syntax off.
+priv fn prepare_motion_indent(mut editor: Editor) -> BreakIndentOptions needs { red.filetype.Callback } {
+    let buffer = current_buffer(editor.documents)
+    let markdown = false
+    let language: Option<str> = if buffer.syntax_selection() is .Language(id) {
+        markdown = editor.syntax.registry.language_id_for_name(id) is .Some("markdown")
+        .Some(id.clone())
+    } else {
+        let detected = automatic_filetype(mut editor.syntax, buffer)
+        if buffer.syntax_selection() is .Auto && detected.syntax_name() is .Some(name) {
+            markdown = editor.syntax.registry.provider_for(name) is .Some("markdown")
+        }
+        editing_language(editor.settings, editor.syntax, move detected)
+    }
+    let tabs = indentation_tabs(editor.settings.indentation, language, buffer.file_type())
+    let options = BreakIndentOptions { enabled: editor.settings.config.breakindent ?? true, tab_width: move tabs }
+    let pane = window(editor.screen)
+    let id = pane.id
+    if markdown {
+        prepare_markdown_document(mut editor.markdown.documents, buffer, .Some("markdown"))
+        let assert .Some(viewport) = make_viewport(
+            editor.documents, editor.settings, editor.input.mode, pane, options.clone()
+        )
+        let config = viewport.config.clone()
+        prepare_markdown_view(mut editor, id, config)
+    } else if editor.markdown.documents.enabled.contains(buffer.id()) || editor.markdown.windows.contains(id) {
+        prepare_markdown_pane(mut editor, id, .None)
+    }
+    move options
+}

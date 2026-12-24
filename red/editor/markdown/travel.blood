@@ -1,0 +1,197 @@
+// Cursor-dependent viewport travel from src/editor.rs. Rust retains cy
+// during half-page scrolling, so each new top can reveal different markup.
+namespace red.editor
+
+// These motions need to repin rows before the ordinary action tail.
+priv fn markdown_view_motion(
+    mut editor: Editor,
+    action: red.config.Action,
+    options: BreakIndentOptions
+) -> bool needs { red.filetype.Callback } {
+    if action is .Scrolling(.ScrollDown | .ScrollUp) {
+        markdown_wheel(mut editor, options, action is .Scrolling(.ScrollDown))
+        return true
+    }
+    if action is .Motions(.SetCursor(x, y)) {
+        let line = std.num.min(y, last_navigable_line(editor.documents))
+        set_motion_cursor(editor.documents, mut editor.screen, x, line)
+        let _ = check_editor_bounds(mut editor)
+        refresh_cursor_goal(editor.documents, mut editor.screen, options.tab_width)
+        return true
+    }
+    if action is .Motions(.MoveTo(x, y)) {
+        let line = std.num.min(y.saturating_sub(1), last_navigable_line(editor.documents))
+        let height = std.num.max(active_height(editor.documents, editor.screen), 1)
+        window_mut(mut editor.screen) { pane =>
+            pane.vtop = line.saturating_sub(height / 2)
+            pane.cy = line - pane.vtop
+            if y == 0 { pane.skipcol = 0 }
+        }
+        if y != 0 { let _ = check_editor_bounds(mut editor) }
+        let limit = line_length(editor.documents, editor.screen).saturating_sub(1)
+        window_mut(mut editor.screen) { pane => pane.cx = std.num.min(x, limit) }
+        let _ = check_editor_bounds(mut editor)
+        return true
+    }
+    if action is .Motions(.MoveToBottom)
+        && (window(editor.screen).wrap || expanded_markdown_active(editor)) {
+        markdown_jump_to_bottom(mut editor, options)
+        return true
+    }
+    if action is .Scrolling(.HalfPageDown(count) | .HalfPageUp(count))
+        && (window(editor.screen).wrap || markdown_tables_or_blocks_active(editor)) {
+        markdown_half_page(mut editor, options, action is .Scrolling(.HalfPageDown(_)), count)
+        return true
+    }
+    false
+}
+
+priv fn markdown_half_page(
+    mut editor: Editor,
+    options: BreakIndentOptions,
+    down: bool,
+    count: u16
+) {
+    let distance = half_page_distance(editor.documents, mut editor.screen, count)
+    editor.screen.half_page_keeps_screen_row = true
+    let pane = window(editor.screen)
+    let id = pane.id
+    let assert .Some(viewport) = make_viewport(
+        editor.documents, editor.settings, editor.input.mode, pane, options.clone()
+    )
+    let config = viewport.config.clone()
+    let context = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+    let delta = if down { distance.to_i64() } else { -distance.to_i64() }
+    let target = wrapped_screen_line_target(
+        context, mut editor.layout.line_rows, editor.screen, pane.cursor_line(),
+        motion_display_col(context, editor.screen), delta, std.num.max(config.content_width, 1), true
+    )
+    if target is .Some(destination) {
+        let stop: WalkStop = if down { .FullPage } else { .Distance }
+        for _ in 0..distance {
+            let step = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+            let old = buffer_line(editor.screen)
+            if !scroll_motion_viewport(step, mut editor.layout.line_rows, mut editor.screen, down, 1, stop) { break }
+            if old != buffer_line(editor.screen) { prepare_markdown_view(mut editor, id, config) }
+        }
+        let landing = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+        place_screen_line_target(landing, mut editor.screen, destination)
+        prepare_markdown_view(mut editor, id, config)
+        let settled = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+        keep_half_page_cursor_visible(settled, mut editor.layout.line_rows, mut editor.screen)
+    }
+    let goal = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+    apply_cursor_goal_to_current_line(goal, mut editor.screen)
+}
+
+priv fn travel_context(
+    documents: Documents,
+    settings: Settings,
+    markdown: Markdown,
+    mode: red.editing.Mode,
+    options: BreakIndentOptions
+) -> MotionContext from { documents, settings, markdown, options } {
+    MotionContext {
+        documents, settings, mode, break_indent: options, markdown: .Some(markdown),
+        expanded_markdown: true, tables_or_blocks: true, inline_comments: false
+    }
+}
+
+// src/editor/inline_comments.rs also runs this check for expanded Markdown.
+// Bounds advance by source lines, while render-time settlement advances by rows.
+priv fn check_markdown_visibility(context: MotionContext, mut cache: RowCache, mut screen: Screen) {
+    let .Some(current) = row_viewport(context, window(screen)) else { return }
+    let viewport = move current
+    let line = buffer_line(screen)
+    let column = motion_display_col(context, screen)
+    while viewport.config.vtop < line {
+        if painted_cursor(viewport, mut cache, line, column, !viewport.config.wrap).is_some() { break }
+        viewport.config.vtop += 1
+        viewport.config.skipcol = 0
+    }
+    if viewport.config.vtop != window(screen).vtop {
+        window_mut(mut screen) { pane =>
+            pane.vtop = viewport.config.vtop
+            pane.skipcol = 0
+            pane.cy = line - pane.vtop
+        }
+    }
+    if viewport.config.wrap && painted_cursor(viewport, mut cache, line, column, false).is_none()
+        && viewport_row(viewport, mut cache, .Scroll, line, .Cursor(column)) is .Some(row) {
+        anchor_markdown_cursor(mut screen, line, row.start_col)
+    }
+}
+
+// The first step still uses the old cursor's reveal. Rust pins the cursor
+// to the destination after that step, so the remaining walk can share a key.
+priv fn markdown_jump_to_bottom(mut editor: Editor, options: BreakIndentOptions) {
+    let line = last_navigable_line(editor.documents)
+    let height = std.num.max(active_height(editor.documents, editor.screen), 1)
+    let pane = window(editor.screen)
+    let id = pane.id
+    let column = cursor_column_on_line(current_buffer(editor.documents), line, pane.cx, options.tab_width)
+    let target = RowPosition { line, column }
+    let context = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+    let assert .Some(viewport) = row_viewport(context, pane)
+    let config = viewport.config.clone()
+    let down = if cursor_row_and_margin(context, mut editor.layout.line_rows, editor.screen, line, column)
+        is .Some((row, margin)) {
+        if row >= margin.start && row <= margin.end {
+            motion_set_cursor_line(mut editor.screen, line)
+            return
+        }
+        row > margin.end
+    } else { line > pane.vtop || (line == pane.vtop && column >= pane.skipcol) }
+
+    let moved = scroll_motion_viewport(context, mut editor.layout.line_rows, mut editor.screen, down, 1, .Distance)
+    motion_set_cursor_line(mut editor.screen, line)
+    prepare_markdown_view(mut editor, id, config)
+    let next = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+    if moved {
+        let _ = scroll_motion_viewport(
+            next, mut editor.layout.line_rows, mut editor.screen, down, height - 1, .InMargin(target)
+        )
+        motion_set_cursor_line(mut editor.screen, line)
+        if cursor_row_and_margin(next, mut editor.layout.line_rows, editor.screen, line, column)
+            is .Some((row, margin)) && row >= margin.start && row <= margin.end { return }
+    }
+    center_wrapped_destination(next, mut editor.layout.line_rows, mut editor.screen, target, height)
+}
+
+// Once vtop passes the cursor, cy saturates at zero. The next step and
+// the clamp must see the reveal at that new source line.
+priv fn markdown_wheel(mut editor: Editor, options: BreakIndentOptions, down: bool) {
+    let amount = editor.settings.config.mouse_scroll_lines ?? DEFAULT_WHEEL_LINES
+    let pane = window(editor.screen)
+    let id = pane.id
+    let line = pane.cursor_line()
+    let expanded = expanded_markdown_active(editor)
+    let context = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+    let assert .Some(viewport) = row_viewport(context, pane)
+    let config = viewport.config.clone()
+    if !expanded {
+        if !scroll_buffer_lines(context, mut editor.screen, down, amount) { return }
+        prepare_markdown_view(mut editor, id, config)
+        let next = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+        if window(editor.screen).wrap || expanded_markdown_active(editor) {
+            clamp_cursor_to_scrolled_viewport(next, mut editor.layout.line_rows, mut editor.screen)
+        }
+        return
+    }
+    if !down {
+        scroll_markdown_viewport(context, mut editor.layout.line_rows, mut editor.screen, false, amount)
+        return
+    }
+    for _ in 0..amount {
+        let next = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+        let previous = buffer_line(editor.screen)
+        if !scroll_motion_viewport(next, mut editor.layout.line_rows, mut editor.screen, true, 1, .Distance) { break }
+        motion_set_cursor_line(mut editor.screen, line)
+        if buffer_line(editor.screen) != previous { prepare_markdown_view(mut editor, id, config) }
+    }
+    let next = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+    clamp_cursor_to_scrolled_viewport(next, mut editor.layout.line_rows, mut editor.screen)
+    prepare_markdown_view(mut editor, id, config)
+    let settled = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
+    skip_markdown_picture(settled, mut editor.layout.line_rows, mut editor.screen, down)
+}
