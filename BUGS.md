@@ -17,6 +17,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** only clean up while an undo step is open (`self.transaction_active() && self.cleanup_generated_indent()`), as the end of `execute_action_inner_body` already does. The indentation then stays. Neovim keeps it after Left as well, and removes it after Up.
 - **The port** does that. Found with random editing keys (`tools/compare-keys --edit`).
 
+### red 0.17.0: joining a selection and pressing dot ends the editor
+
+- **Where:** `resolved_command` in vimlet's `src/engine/edits.rs`. Dot after a command on a selection goes through it, and `Join` is missing there. vimlet answers with an error, and red passes that on until it leaves the main loop.
+- **What happens:** select some lines, press `J`, then `.`. red ends with `Error: file Vim input: host result does not match the outstanding operation`. What you changed since the last snapshot of the session, up to five seconds, is lost.
+- **Shortest test:** a file with three lines, then `vjJ.`.
+- **Status:** confirmed with the release build. The open pull request for vimlet doesn't fix it.
+- **Fix:** let dot join as many lines from the cursor as the selection had, as Neovim does.
+- **The port** does that. Found by `tools/crash-red`.
+
 ### red 0.17.0: an agent's edit can put lines in the wrong order, and red saves them
 
 - **Where:** `hunks_from_diff` in `src/editing/line_hunks.rs:55`. It trusts the positions that the diff library `similar` 2.6.0 returns. When `similar` tidies up its result, some positions of inserted and deleted lines stay as they were before, while the lengths are right.
