@@ -295,7 +295,7 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `paste` in vimlet's `src/engine/put.rs:113`. The cursor goes to the start of the first pasted line.
 - **What should happen:** in Vim it goes to the first letter.
 - **Shortest test:** the text `  one\ntwo` and `yyp`. The cursor is at 6 in vimlet and at 8 in Neovim. `ddp` and `P` do the same.
-- **Status:** confirmed in vimlet, compared with Neovim. red corrects the cursor itself, so you won't see it there.
+- **Status:** confirmed in vimlet, compared with Neovim. red corrects the cursor itself, except when it also indents the pasted lines: `P` with an unindented line in a Rust function leaves the cursor in column 0.
 - **The port** keeps it. Found while recording pastes for improvement 31.
 
 ### vimlet 0.2.1: `<C-v>P` at the end of a line pastes lines above instead of below
