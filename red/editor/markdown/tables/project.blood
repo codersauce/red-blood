@@ -1,5 +1,15 @@
 // Table borders and wrapped rows from src/editor/markdown_tables.rs.
+// The layout owns projected rows. A segment borrows one by its one-based payload.
 namespace red.editor
+
+// Each wrapped line aligns independently between the same two borders.
+@derive(Copy)
+priv struct CellPlacement {
+    priv layout: view red.text.text_layout.TextLayout
+    priv shifts: [u64]
+    priv left_border: u64
+    priv right_border: u64
+}
 
 priv fn project_row(
     row: TableRow,
@@ -10,11 +20,225 @@ priv fn project_row(
     ascii: bool,
     mut projections: Vec<ProjectedRow>
 ) -> Vec<LineSegment> {
-    todo.port("src/editor/markdown_tables.rs:827 project_row")
+    let source_columns = SourceColumns.new(row.text, tab_width, model)
+    let cells: Vec<red.text.text_layout.TextLayout> = []
+    let height: u64 = 1
+    let total_width = table_overhead(widths.len())
+    for i in 0..widths.len() {
+        let text = table_cell_text(row.cells[i])
+        let options = red.text.text_layout.LayoutOptions.word(widths[i])
+        let layout = red.text.text_layout.TextLayout.new(text, options)
+        height = std.num.max(height, table_cell_height(layout))
+        total_width += widths[i]
+        cells.push(move layout)
+    }
+
+    let vertical = if ascii { "|" } else { "│" }
+    let projected = [ProjectedRow {
+        width: total_width, glyphs: [tables_chrome(vertical, 0)], positions: []
+    } for _ in 0..height]
+    let column: u64 = 2
+    for i in 0..cells.len() {
+        let shifts = table_cell_shifts(cells[i], height, column, widths[i], alignments[i])
+        let placement = CellPlacement {
+            layout: cells[i], shifts, left_border: column - 2, right_border: column + widths[i] + 1
+        }
+        project_table_glyphs(row.cells[i], placement, source_columns, mut projected)
+        project_table_positions(row, i, placement, source_columns, mut projected)
+        column += widths[i] + 3
+        for part in mut projected { part.glyphs.push(tables_chrome(vertical, column - 2)) }
+    }
+
+    let end = model.source_width(row.text) { x => tab_width.advance(x) }
+    project_table_end(mut projected, end)
+    let source_graphemes = SourceColumns.grapheme_count(source_columns)
+    let segments: Vec<LineSegment> = Vec.with_capacity(height)
+    for projection in move projected {
+        let index = segments.len()
+        segments.push(projected_segment(
+            row.line, row.text, source_graphemes, move projection, index, height, mut projections
+        ))
+    }
+    move segments
+}
+
+priv fn table_cell_height(layout: red.text.text_layout.TextLayout) -> u64 {
+    // TextLayout reserves a trailing caret row on exact fits. A read-only
+    // grid only needs rows containing cell text.
+    let rows = layout.rows()
+    let height = rows.len()
+    while height > 1 && rows[height - 1].text.is_empty() { height -= 1 }
+    std.num.max(height, 1)
+}
+
+priv fn table_cell_shifts(
+    layout: red.text.text_layout.TextLayout,
+    height: u64,
+    column: u64,
+    width: u64,
+    alignment: TableAlignment
+) -> Vec<u64> {
+    let rows = layout.rows()
+    let shifts: Vec<u64> = Vec.with_capacity(height)
+    for i in 0..height {
+        let used = if i < rows.len() { red.text.unicode_utils.display_width(rows[i].text) } else { 0 }
+        let padding = width.saturating_sub(used)
+        let shift = match alignment {
+            .Right => padding,
+            .Center => padding / 2,
+            .Left | .None => 0
+        }
+        shifts.push(column + shift)
+    }
+    move shifts
+}
+
+priv fn project_table_glyphs(
+    cell: TableCell,
+    placement: CellPlacement,
+    columns: SourceColumns,
+    mut projected: Vec<ProjectedRow>
+) {
+    let positions = placement.layout.positions()
+    for offset in 0..cell.glyphs.len() {
+        let glyph = cell.glyphs[offset]
+        let position = positions[offset]
+        let next = positions[offset + 1]
+        if position.row >= projected.len() || position == next
+            || (position.row != next.row && table_whitespace(glyph.text)) {
+            continue
+        }
+        projected[position.row].glyphs.push(DisplayGlyph {
+            text: glyph.text.clone(),
+            column: placement.shifts[position.row] + position.column,
+            width: red.text.unicode_utils.display_width(glyph.text),
+            style: glyph.style,
+            source: .Some(table_source_range(columns, glyph.bytes))
+        })
+    }
+    if cell.glyphs.is_empty() {
+        projected[0].glyphs.push(DisplayGlyph {
+            text: "",
+            column: placement.shifts[0],
+            width: 0,
+            style: CellStyle.default(),
+            source: .Some(table_source_range(columns, cell.bytes))
+        })
+    }
+}
+
+priv fn table_source_range(columns: SourceColumns, bytes: MarkdownRange) -> MarkdownRange {
+    MarkdownRange {
+        start: SourceColumns.at(columns, bytes.start),
+        end: SourceColumns.at(columns, bytes.end)
+    }
+}
+
+// Keep pipes and trimmed whitespace on the grid's borders and padding.
+// Concealed inline syntax can share a screen cell with visible text.
+priv fn project_table_positions(
+    row: TableRow,
+    index: u64,
+    placement: CellPlacement,
+    columns: SourceColumns,
+    mut projected: Vec<ProjectedRow>
+) {
+    let cell = row.cells[index]
+    let content = table_content_bounds(row.text, cell.bytes)
+    let start = if index == 0 { 0 } else { cell.bytes.start }
+    let end = if row.cells.get_view(index + 1) is .Some(next) { next.bytes.start } else { row.text.len() }
+    let text: view str = row.text[start..end]
+    let offset: u64 = 0
+    while offset < text.len() {
+        let byte = start + offset
+        offset = text.next_grapheme(offset)
+        let glyph_index = nearest_glyph(cell.glyphs, byte)
+        let position = placement.layout.position(glyph_index)
+            ?? red.text.text_layout.DisplayPosition.default()
+        let screen_row = std.num.min(position.row, projected.len() - 1)
+        let source_start = SourceColumns.at(columns, byte)
+        let source_end = std.num.max(SourceColumns.at(columns, start + offset), source_start + 1)
+        let text_column = placement.shifts[screen_row] + position.column
+        let column = table_position_column(cell, glyph_index, placement, content, byte, text_column)
+        projected[screen_row].positions.push(SourcePosition {
+            source: MarkdownRange { start: source_start, end: source_end }, column
+        })
+    }
+}
+
+// Rust trims Unicode whitespace independently at each end. In an all-space
+// cell every byte counts as leading padding.
+priv fn table_content_bounds(text: str, bytes: MarkdownRange) -> MarkdownRange {
+    let start = bytes.start
+    let end = bytes.end
+    while start < bytes.end {
+        let decoded = text.decode_char(start)
+        if !std.text.is_whitespace(decoded.c) { break }
+        start += decoded.len
+    }
+    while end > bytes.start {
+        let previous = text.char_start_before(end)
+        if !std.text.is_whitespace(text.decode_char(previous).c) { break }
+        end = previous
+    }
+    MarkdownRange { start, end }
+}
+
+priv fn table_position_column(
+    cell: TableCell,
+    glyph_index: u64,
+    placement: CellPlacement,
+    content: MarkdownRange,
+    byte: u64,
+    text_column: u64
+) -> u64 {
+    if byte < cell.bytes.start { return placement.left_border }
+    if byte >= cell.bytes.end { return placement.right_border }
+    if byte < content.start {
+        return std.num.max(text_column.saturating_sub(1), placement.left_border + 1)
+    }
+    if byte >= content.end {
+        let width = if cell.glyphs.get_view(glyph_index) is .Some(glyph) {
+            red.text.unicode_utils.display_width(glyph.text)
+        } else {
+            0
+        }
+        return std.num.min(text_column + width, placement.right_border - 1)
+    }
+    text_column
 }
 
 priv fn nearest_glyph(glyphs: [SourceGlyph], byte: u64) -> u64 {
-    todo.port("src/editor/markdown_tables.rs:1007 nearest_glyph")
+    let next = glyphs.partition_point { glyph => glyph.bytes.end <= byte }
+    let previous = next.saturating_sub(1)
+    if next < glyphs.len() {
+        let bytes = glyphs[next].bytes
+        if (bytes.start <= byte && byte < bytes.end) || next == 0
+            || motion_distance(bytes.start, byte) < byte.saturating_sub(glyphs[previous].bytes.end) {
+            return next
+        }
+    }
+    previous
+}
+
+// The last source character can be on an earlier wrap than the tallest cell.
+priv fn project_table_end(mut projected: Vec<ProjectedRow>, end: u64) {
+    let last: Option<SourcePosition> = .None
+    for row in projected {
+        for position in row.positions {
+            if last is .Some(previous) && previous.source.start > position.source.start { continue }
+            last = .Some(position)
+        }
+    }
+    let .Some(position) = last else { return }
+    for row in mut projected {
+        if row.positions.contains(position) {
+            row.positions.push(SourcePosition {
+                source: MarkdownRange { start: end, end: end + 1 }, column: position.column
+            })
+            return
+        }
+    }
 }
 
 priv fn project_delimiter(
@@ -26,7 +250,61 @@ priv fn project_delimiter(
     ascii: bool,
     mut projections: Vec<ProjectedRow>
 ) -> LineSegment {
-    todo.port("src/editor/markdown_tables.rs:1021 project_delimiter")
+    let columns = SourceColumns.new(text, tab_width, model)
+    let projected = table_delimiter_border(widths, ascii)
+    let ranges = pipe_cells(text)
+    let x: u64 = 2
+    for index in 0..ranges.len() {
+        let range = ranges[index]
+        let width = if index < widths.len() { widths[index] } else { 0 }
+        let left = x - 2
+        let right = x + width + 1
+        let start = if index == 0 { 0 } else { range.start }
+        let end = if index + 1 < ranges.len() { ranges[index + 1].start } else { text.len() }
+        let part: view str = text[start..end]
+        let offset: u64 = 0
+        while offset < part.len() {
+            let byte = start + offset
+            offset = part.next_grapheme(offset)
+            let source = table_source_range(columns, MarkdownRange { start: byte, end: start + offset })
+            let column = if byte < range.start {
+                left
+            } else if byte >= range.end {
+                right
+            } else {
+                std.num.min(left + 1 + source.start - SourceColumns.at(columns, range.start), right - 1)
+            }
+            projected.positions.push(SourcePosition { source, column })
+        }
+        x += width + 3
+    }
+    let end = model.source_width(text) { x => tab_width.advance(x) }
+    projected.positions.push(SourcePosition {
+        source: MarkdownRange { start: end, end: end + 1 }, column: projected.width.saturating_sub(2)
+    })
+    let source_graphemes = SourceColumns.grapheme_count(columns)
+    projected_segment(line, text, source_graphemes, move projected, 0, 1, mut projections)
+}
+
+priv fn table_delimiter_border(widths: [u64], ascii: bool) -> ProjectedRow {
+    let (left, middle, right, horizontal) = if ascii {
+        ("+", "+", "+", "-")
+    } else {
+        ("├", "┼", "┤", "─")
+    }
+    let projected = ProjectedRow.default()
+    projected.glyphs.push(tables_chrome(left, 0))
+    let column: u64 = 1
+    for i in 0..widths.len() {
+        let span = widths[i] + 2
+        projected.glyphs.push(tables_chrome(horizontal.repeat(span), column))
+        column += span
+        let border = if i + 1 == widths.len() { right } else { middle }
+        projected.glyphs.push(tables_chrome(border, column))
+        column += 1
+    }
+    projected.width = column
+    move projected
 }
 
 priv fn projected_segment(
@@ -38,5 +316,30 @@ priv fn projected_segment(
     count: u64,
     mut projections: Vec<ProjectedRow>
 ) -> LineSegment {
-    todo.port("src/editor/markdown_tables.rs:1086 projected_segment")
+    let start_col = std.u64.MAX
+    let end_col: u64 = 0
+    for position in projection.positions {
+        start_col = std.num.min(start_col, position.source.start)
+        end_col = std.num.max(end_col, position.source.end)
+    }
+    if projection.positions.is_empty() { start_col = 0 }
+
+    projections.push(move projection)
+    LineSegment {
+        kind: .Table,
+        payload: projections.len().to_u32(),
+        line,
+        row: index,
+        start_col,
+        end_col,
+        start_grapheme: 0,
+        end_grapheme: source_graphemes,
+        start_byte: 0,
+        end_byte: text.len(),
+        start_grapheme_col: 0,
+        source_offset: 0,
+        first_segment: index == 0,
+        last_segment: index + 1 == count,
+        visual_offset: 0
+    }
 }

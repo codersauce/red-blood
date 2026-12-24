@@ -17,6 +17,46 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** give both functions the terminal's real width, as all the others get it.
 - **The port** will do that. Found by the recorder for panels.
 
+### red 0.17.0: a damaged PNG in a Markdown file crashes the editor
+
+- **Where:** `png` 0.18.1, which red gets through `image` 0.25.10: `src/decoder/transform/palette.rs:74`. A palette whose length isn't divisible by three, together with a `tRNS` chunk, reads past the end of the palette: `range end index 3 out of range`. red calls the decoder in `decode_image_bytes`, `src/editor/markdown_images.rs:2027`.
+- **What happens:** red ends within two seconds after opening a Markdown file that shows such a picture. **Pictures from web addresses do it too,** so somebody else's file, or a picture that changes on a server, can end your red. What you changed since the last snapshot of the session is lost.
+- **Shortest test:** a 64 by 64 palette PNG with a `PLTE` chunk of 5 bytes, a `tRNS` chunk of 3 bytes and correct checksums, and `![](bad.png)` in a Markdown file.
+- **How likely:** by accident almost never, because the checksums have to be right. On purpose it's easy.
+- **Status:** confirmed with the release build, from disk and from a local web server.
+- **Until it's fixed:** `markdown_images = "off"` in the settings avoids it.
+- **Fix:** run the decoder inside `std::panic::catch_unwind` and treat a panic as "unsupported image". Also report it to the `png` crate.
+- **The port** shows the picture's text instead. I tried 6,000 damaged pictures, and none ended it. 18 of them end Rust red.
+
+### red 0.17.0: a flag split by markup in a Markdown table crashes the editor
+
+- **Where:** `merge_cell_graphemes` in `src/editor/markdown_tables.rs:764`. It joins the pieces of a cell that markup has split. Flags consist of two letters each, so with one letter before a code span and two inside it, the letters pair up differently once joined. The loop then reads past the last piece: `index out of bounds`.
+- **What happens:** red ends as soon as it opens a file with such a table, or when you paste one. The file can't be opened with red until something else changes it, or `markdown_tables` is off. What you changed since the last snapshot of the session is lost. `red --resume` brings back the rest.
+- **Shortest test:** a Markdown file with the lines ``🇦`🇧🇨`|`` and `-|`.
+- **How likely:** rare, because it takes single flag letters next to markup.
+- **Status:** confirmed with the release build, by opening and by pasting.
+- **Fix:** once the pieces are used up, take the last one again.
+- **The port** does that. Found by the worker for the tables.
+
+### red 0.17.0: a plugin that closes its own buffer can throw away your unsaved file
+
+- **Where:** `CloseScratchBuffer` in `src/editor.rs:10762`. It deletes the active buffer with `force` if its number fits, without checking that a plugin opened it. Numbers move up when an earlier buffer closes, and get used again.
+- **What happens:** the Git plugin remembers the number of the buffer with the commit message, and closes that number later. Open a commit message, close it with `:bd!` instead of `:q`, then open and change another file. If you now run "Cancel Git message" or "Submit Git message", red closes that file, and your changes are gone.
+- **Shortest test:** change a file that's the only buffer, then let a plugin call `red.buffers.close_scratch(0)`. An empty buffer is left.
+- **Status:** the call is confirmed with the recorder's copy of Rust red. The way through the Git plugin is read from its code (`plugins/git/commit.lua:288`), not tried.
+- **Fix:** only close a buffer that's in `scratch_buffers`.
+- **The port** does that. No recording shows the difference. Found by Ada.
+
+### red 0.17.0: a plugin that undoes its edit while you type deletes the wrong text
+
+- **Where:** `undo_plugin_document_transaction` in `src/editor.rs:25483`. For Lua plugins it doesn't look whether you have an open Insert mode step. It takes back the plugin's older edit below your typing, at positions that no longer fit. For JSON-RPC plugins the open step is ended first, so the undo is refused.
+- **What happens:** a plugin inserts `XYZ` into `local first`, you type `abcd` at the start of the line, and the plugin undoes its edit. red deletes `cal` instead of `XYZ`. Pressing `u` then ends at `lo XYZfirst`, so the original text can't be reached anymore.
+- **Shortest test:** `red.documents.apply` before `first`, then `i`, `abcd`, then `red.documents.undo` with the id from the first call.
+- **Status:** confirmed with the recorder's copy of Rust red. None of the bundled plugins does this by itself.
+- **Fix:** refuse the undo while a step with changes is open.
+- **The port** does that, with the message for "no longer the latest change". No recording shows the difference.
+- **Related, ported as it is:** an edit from a Lua plugin while you type becomes part of your own step. `u` takes back both, and the plugin can't undo its edit, because the step belongs to you.
+
 ### red 0.17.0: `o`, an arrow key and Escape crash the editor
 
 - **Where:** `cleanup_generated_indent` in `src/editor.rs:18177`, called when Insert mode ends. It removes the indentation of a line that stayed empty. An arrow key has already ended the undo step by then, and `replace_observing` in `src/buffer/history.rs:41` panics if text changes outside one. It's an `assert!`, so release builds have it too.
@@ -372,6 +412,17 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/text_link.rs:58` | In Markdown, a link to `Mailto:` with a capital M counts as a file. The port does the same. |
 | `src/ui/markdown.rs:1122,1186` | In a pane one column wide, a control character right before a wide one, such as `界`, gets lost. The port does the same. |
 | `src/ui/markdown.rs:1447` | A table with only a header, such as `|a` followed by `|-`, isn't shown at all in a pane five columns wide. Reported by a worker, read in the code. The port does the same. |
+| `src/editor/markdown_images.rs:2496` | With Sixel, see-through parts of a picture show the color stored under them, so a transparent red pixel becomes red. Reported by a worker, read in the code. The port does the same. |
+| `src/editor/markdown_images.rs:1193` | When red asks a terminal for the size of its cells, it stops at the first size it gets, also if that answers another question. A valid answer after it is ignored, and red falls back to the size from the system. Reported by a worker, read in the code. The port does the same. |
+| `src/editor/markdown_images.rs:562` | Suspected. If a file with `![](a.png)` gets saved under a name in another folder, red keeps looking for the picture in the old folder until the text changes, because it only checks the revision. |
+| `zune-jpeg` 0.5.15 in `Cargo.lock` | JPEG pictures get slightly wrong colors, by up to 4 of 255. Version 0.5.17 fixes it. The port has the right ones. |
+| `src/editor/markdown_images.rs:1139` | The answer `i=31;OK` counts as a terminal with Kitty's pictures even without the frame of an escape sequence around it. |
+| `src/editor/markdown_images.rs:1953` | Drawn with block characters, a see-through part of a picture shows the color stored under it, as with Sixel. |
+| `src/editor/markdown_images.rs:686,2834` | Two splits that show the same line with a picture share one number for it, so only one of the two is kept as drawn. Suspected, reported by Ada. |
+| `src/editor/markdown_conceal.rs:1236`, `src/editor/markdown_tables.rs:238` | With several cursors, red shows the source of every line except the last one if the file doesn't end with a line break. Shortest test: the text `*a* *a*`, then Ctrl-N twice. |
+| `src/editor/markdown_conceal.rs:751` | `<i>text</em>` counts as a matching pair, because both tags mean italics. |
+| `src/editor/markdown_conceal.rs:1147` | The label of `> [!IMPORTANT]` isn't cut at the edge of a narrow split and can cover the next one. Reported by a worker, not tried. |
+| `src/editor.rs:6999`, `src/editor/display_layout.rs:943` | Suspected. In a pane two columns wide, scrolling down over the source of `![](x)` can take column 2 of the source for the second row of the picture. |
 | `src/ui/markdown.rs:259` | In a pane one column wide, the bar in front of a quote (`>---`) is wider than the pane. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/workspace.rs:3050` | Showing a diff in a column too narrow for a wide character such as `界` treats the rest of the line as visible, although nothing is drawn. No effect was found. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/registry.rs:1716`, `src/editor/rpc_commands.rs:86` | A plugin in another language can answer a command and ask for an edit right after it. If red sees the answer first, it no longer knows which document the command belonged to, so the check that the edit goes to the same document is skipped. Suspected by a worker, not tested. |
@@ -460,12 +511,21 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
 - **The port** keeps it. Found by Astra in the job `vimlet-edits-operator`.
 
-### red: three small ones in plugins, read in the code
+### red: five small ones in plugins, read in the code
 
 - **`src/plugin/registry.rs:1630`:** the first use of a lazy command named `A B` splits the name at the space. Once the plugin is active, only the whole name matches. The port does the same.
 - **`src/plugin/registry.rs:2533` to `:2545`:** reload an active JSON-RPC plugin, and again with a missing dependency before the first new program has answered. The first program can still become active, and the error of the second reload disappears. The port does the same.
 - **`src/plugin/author/templates.rs:53` and `:95`:** `red plugin new a` can replace an empty folder `a` that another program creates at the same moment. The port refuses.
+- `before_exit_all` in `src/plugin/runtime.rs:4327`: if one plugin raises an error there, the plugins after it never hear that red quits. Ported as it is.
+- `src/editor/rendering.rs:3189`: in split windows, what plugins draw at the end of a line is measured with the tab width of the active buffer, also in windows with another file. Ported as it is.
 - **Status:** suspected. The workers noticed them while porting, and no test shows them yet.
+
+### red 0.17.0: after a resize, plugins hear of the cursor too late
+
+- **Where:** `process_editor_event` in `src/editor.rs:11949` holds events back while it handles the new size, and nothing sends them afterwards.
+- **What happens:** the next motion reports the position from before the resize as its start. Until then a plugin can draw from old data. After a resize and a search, the indent guides mark the wrong block until you move the cursor.
+- **Status:** confirmed by a recording (`indent_guides_javascript_js_without_completion`, step 63). Harmless.
+- **The port** does the same.
 
 ## Rust libraries
 

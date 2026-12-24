@@ -1,24 +1,69 @@
 // Table cells and source glyphs from src/editor/markdown_tables.rs.
+// Each level consumes its own balanced cmark events, so the table, row and
+// cell under construction have one owner each.
 namespace red.editor
 
 priv struct SourceColumns {
     priv columns: Vec<(u64, u64)>
 }
 
+// A column keeps at least three cells even when the grid exceeds the window.
+priv const MIN_TABLE_COLUMN_WIDTH: u64 = 3
+
 pub fn TableLayout.line(
     layout: TableLayout,
     line: u64,
     reveal: Option<MarkdownRange>
 ) -> Option<view TableLine> from { layout } {
-    todo.port("src/editor/markdown_tables.rs:487 line")
+    let projected = layout.lines.get_view(line)?
+    if reveal is .Some(range) && range.start < projected.table.end && projected.table.start < range.end {
+        return .None
+    }
+    .Some(projected)
 }
 
 pub fn MarkdownTables.parse(source: str) -> MarkdownTables {
-    todo.port("src/editor/markdown_tables.rs:499 parse")
+    let result = MarkdownTables.default()
+    let offsets = red.text.text_position.line_starts(source)
+    let parser = cmark.Parser.new(source, cmark.Options { tables: true })
+    let container_depth: u64 = 0
+    while parser.next() is .Some(item) {
+        match item.event {
+            .Start(.BlockQuote(_) | .List(_) | .Item) => container_depth += 1,
+            .End(.BlockQuote(_) | .List(_) | .Item) => {
+                container_depth = container_depth.saturating_sub(1)
+            },
+            .Start(.Table(alignments)) if container_depth == 0 => {
+                let table = parse_table(mut parser, source, offsets, item.span, alignments)
+                if table is .Some(parsed) { result.tables.push(move parsed) }
+            },
+            _ => ()
+        }
+    }
+    move result
 }
 
 pub fn MarkdownTables.layout(tables: MarkdownTables, key: TableLayoutKey) -> TableLayout {
-    todo.port("src/editor/markdown_tables.rs:650 layout")
+    let layout = TableLayout.default()
+    for table in tables.tables {
+        if table.alignments.is_empty() || key.width == 0 { continue }
+        let widths = table_column_widths(table, key)
+        for row in table.rows {
+            let rows = project_row(
+                row, widths, table.alignments, key.tab_width, key.model, key.ascii,
+                mut layout.projections
+            )
+            layout.lines.insert(row.line, TableLine { table: table.lines, rows: move rows })
+        }
+
+        let line = table.lines.start + 1
+        let delimiter = project_delimiter(
+            line, table.delimiter, widths, key.tab_width, key.model, key.ascii,
+            mut layout.projections
+        )
+        layout.lines.insert(line, TableLine { table: table.lines, rows: [move delimiter] })
+    }
+    move layout
 }
 
 pub fn SourceColumns.new(
@@ -26,30 +71,276 @@ pub fn SourceColumns.new(
     tab_width: red.text.tab_stops.TabStops,
     model: red.config.EditingModel
 ) -> SourceColumns {
-    todo.port("src/editor/markdown_tables.rs:789 new")
+    let columns: Vec<(u64, u64)> = []
+    let column: u64 = 0
+    let byte: u64 = 0
+    while byte < text.len() {
+        columns.push((byte, column))
+        let end = text.next_grapheme(byte)
+        column += model.source_cell_width(text[byte..end], column) { x => tab_width.advance(x) }
+        byte = end
+    }
+    columns.push((text.len(), column))
+    SourceColumns { columns: move columns }
 }
 
 pub fn SourceColumns.grapheme_count(columns: SourceColumns) -> u64 {
-    todo.port("src/editor/markdown_tables.rs:800 grapheme_count")
+    // One entry per source grapheme, followed by the end-of-line sentinel.
+    columns.columns.len() - 1
 }
 
 pub fn SourceColumns.at(columns: SourceColumns, byte: u64) -> u64 {
-    todo.port("src/editor/markdown_tables.rs:805 at")
+    let end = columns.columns.view_of().partition_point { entry => entry.0 <= byte }
+    columns.columns[end.saturating_sub(1)].1
+}
+
+priv fn parse_table(
+    mut parser: cmark.Parser,
+    source: str,
+    offsets: [u64],
+    span: cmark.Span,
+    alignments: [cmark.Alignment]
+) -> Option<Table> {
+    let start = table_line_at(offsets, span.start)
+    let end = table_line_at(offsets, span.end.saturating_sub(1)) + 1
+    let table = Table {
+        lines: MarkdownRange { start, end },
+        alignments: [table_alignment(a) for a in alignments],
+        rows: [],
+        delimiter: table_source_line(source, offsets, start + 1)
+    }
+    let valid = true
+    while parser.next() is .Some(item) {
+        if item.event is .End(.Table) { break }
+        let header = item.event is .Start(.TableHead)
+        if !header && !(item.event is .Start(.TableRow)) { continue }
+        let line = table_line_at(offsets, item.span.start)
+        let row = TableRow {
+            line, text: table_source_line(source, offsets, line), cells: [], header
+        }
+        if !parse_table_cells(mut parser, source, offsets[line], mut row, alignments.len()) {
+            valid = false
+        }
+        table.rows.push(move row)
+    }
+    if valid && !table.rows.is_empty() { .Some(move table) } else { .None }
+}
+
+priv fn table_alignment(alignment: cmark.Alignment) -> TableAlignment {
+    match alignment {
+        .None => .None,
+        .Left => .Left,
+        .Center => .Center,
+        .Right => .Right
+    }
+}
+
+priv fn table_line_at(offsets: [u64], byte: u64) -> u64 {
+    offsets.partition_point({ start => start <= byte }).saturating_sub(1)
+}
+
+priv fn table_source_line(source: str, offsets: [u64], line: u64) -> str {
+    let end = if line + 1 < offsets.len() { offsets[line + 1] } else { source.len() }
+    let text: view str = source[offsets[line]..end]
+    // Rust's trim_line_ending also strips a lone CR at EOF. The offsets
+    // above still count only LF as a line break.
+    if text.ends_with("\r") {
+        let body: view str = text[..text.len() - 1]
+        return body.to_owned()
+    }
+    red.text.unicode_utils.trim_line_ending(text).to_owned()
+}
+
+priv fn parse_table_cells(
+    mut parser: cmark.Parser,
+    source: str,
+    line_start: u64,
+    mut row: TableRow,
+    columns: u64
+) -> bool {
+    while parser.next() is .Some(item) {
+        if item.event is .End(.TableHead | .TableRow) { break }
+        if item.event is .Start(.TableCell) {
+            let cell = parse_table_cell(mut parser, source, line_start, row.header)
+            row.cells.push(move cell)
+        }
+    }
+
+    // GFM drops extra body cells. Keep such tables in source so looking at
+    // malformed input never hides its contents.
+    let ranges = pipe_cells(row.text)
+    row.cells.truncate(columns)
+    while row.cells.len() < columns { row.cells.push(TableCell.default()) }
+    let missing = MarkdownRange { start: row.text.len(), end: row.text.len() }
+    for i in 0..columns { row.cells[i].bytes = ranges.get_cloned(i) ?? missing }
+    ranges.len() <= columns
+}
+
+priv fn parse_table_cell(
+    mut parser: cmark.Parser,
+    source: str,
+    line_start: u64,
+    header: bool
+) -> TableCell {
+    let cell = TableCell.default()
+    let styles: Vec<CellStyle> = [CellStyle { bold: header, ..CellStyle.default() }]
+    while parser.next() is .Some(item) {
+        let style = styles[styles.len() - 1]
+        let is_code = item.event is .Code(_)
+        match item.event {
+            .Start(tag) => {
+                match tag {
+                    .Strong => style.bold = true,
+                    .Emphasis => style.italic = true,
+                    .Link(_) => style.link = true,
+                    _ => ()
+                }
+                styles.push(style)
+            },
+            .End(.TableCell) => break,
+            .End(_) => {
+                let depth = styles.len()
+                if depth > 1 { styles.truncate(depth - 1) }
+            },
+            .Text(text) | .Code(text) | .InlineHtml(text) | .Html(text) => {
+                if is_code { style.code = true }
+                table_inline_glyphs(mut cell, source, line_start, item.span, text.as_str(source), style)
+            },
+            _ => ()
+        }
+    }
+    merge_cell_graphemes(mut cell)
+    move cell
+}
+
+priv fn table_inline_glyphs(
+    mut cell: TableCell,
+    source: str,
+    line_start: u64,
+    span: cmark.Span,
+    text: str,
+    style: CellStyle
+) {
+    let next = span.start
+    let byte: u64 = 0
+    while byte < text.len() {
+        let end = text.next_grapheme(byte)
+        let grapheme: view str = text[byte..end]
+        let start = next
+        if source.find_sub_in(next, span.end, grapheme) is .Some(found) {
+            start = found
+            next = found + grapheme.len()
+        } else {
+            // Entities and normalized code whitespace can have several
+            // source characters for one visible grapheme.
+            next = span.end
+        }
+        cell.glyphs.push(SourceGlyph {
+            text: if grapheme == "\t" { " " } else { grapheme.to_owned() },
+            bytes: MarkdownRange {
+                start: start.saturating_sub(line_start), end: next.saturating_sub(line_start)
+            },
+            style
+        })
+        byte = end
+    }
 }
 
 /// Split only after a real parser recognized a table. Escaped pipes also stay
 /// inside code spans in GFM; an unescaped pipe remains a delimiter there.
 priv fn pipe_cells(line: str) -> Vec<MarkdownRange> {
-    todo.port("src/editor/markdown_tables.rs:726 pipe_cells")
+    let cells: Vec<MarkdownRange> = []
+    let start: u64 = 0
+    let escaped = false
+    for (index, ch) in line.char_indices() {
+        if ch == '|' && !escaped {
+            if start != 0 || !table_whitespace(line[..index]) {
+                cells.push(MarkdownRange { start, end: index })
+            }
+            start = index + 1
+        }
+        escaped = ch == '\\' && !escaped
+    }
+    if cells.is_empty() || !table_whitespace(line[start..]) {
+        cells.push(MarkdownRange { start, end: line.len() })
+    }
+    move cells
+}
+
+priv fn table_whitespace(text: str) -> bool {
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn table_cell_text(cell: TableCell) -> str {
+    let text = ""
+    for glyph in cell.glyphs { text.push(glyph.text) }
+    move text
 }
 
 /// Inline markup can split one displayed grapheme across parser events (for
 /// example a base letter and an emphasized combining accent). Normalize those
 /// boundaries before pairing glyphs with TextLayout's grapheme positions.
 priv fn merge_cell_graphemes(mut cell: TableCell) {
-    todo.port("src/editor/markdown_tables.rs:754 merge_cell_graphemes")
+    let text = table_cell_text(cell)
+    let source_index: u64 = 0
+    let source_offset: u64 = 0
+    let merged: Vec<SourceGlyph> = []
+    let offset: u64 = 0
+    while offset < text.len() {
+        let end = text.next_grapheme(offset)
+        // Two halves of a flag can join across markup and leave the rest of a
+        // glyph over. That rest keeps its glyph's source. Rust panics there.
+        let source = cell.glyphs[std.num.min(source_index, cell.glyphs.len() - 1)]
+        let bytes = source.bytes
+        let style = source.style
+        while source_index < cell.glyphs.len() && source_offset < end {
+            let glyph = cell.glyphs[source_index]
+            bytes.end = glyph.bytes.end
+            style.bold = style.bold || glyph.style.bold
+            style.italic = style.italic || glyph.style.italic
+            style.code = style.code || glyph.style.code
+            style.link = style.link || glyph.style.link
+            source_offset += glyph.text.len()
+            source_index += 1
+        }
+        let grapheme: view str = text[offset..end]
+        merged.push(SourceGlyph { text: grapheme.to_owned(), bytes, style })
+        offset = end
+    }
+    cell.glyphs = move merged
+}
+
+priv fn table_column_widths(table: Table, key: TableLayoutKey) -> Vec<u64> {
+    let columns = table.alignments.len()
+    let preferred = Vec.filled(columns, MIN_TABLE_COLUMN_WIDTH)
+    for row in table.rows {
+        for i in 0..columns {
+            let width: u64 = 0
+            for glyph in row.cells[i].glyphs { width += red.text.unicode_utils.display_width(glyph.text) }
+            preferred[i] = std.num.max(preferred[i], width)
+        }
+    }
+    if !key.wrap { return move preferred }
+
+    let budget = key.width.saturating_sub(table_overhead(columns))
+    let minimum = Vec.filled(columns, MIN_TABLE_COLUMN_WIDTH)
+    red.text.text_layout.fit_column_widths(preferred, minimum, budget) ?? move minimum
+}
+
+// One border at the left, then two padding cells and a border per column.
+priv fn table_overhead(columns: u64) -> u64 {
+    columns * 3 + 1
 }
 
 priv fn tables_chrome(text: str, column: u64) -> DisplayGlyph {
-    todo.port("src/editor/markdown_tables.rs:814 chrome")
+    DisplayGlyph {
+        text: text.clone(),
+        column,
+        width: red.text.unicode_utils.display_width(text),
+        source: .None,
+        style: CellStyle { chrome: true, ..CellStyle.default() }
+    }
 }

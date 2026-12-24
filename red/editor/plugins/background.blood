@@ -1,0 +1,163 @@
+// Nonblocking plugin turns from src/editor.rs and src/plugin/runtime.rs.
+namespace red.editor
+
+// Bound synchronous chains, including requests enqueued by result callbacks.
+priv const PLUGIN_REQUESTS_PER_TICK: u64 = 64
+
+/// Ownership is checked again after action events, which can stop the caller.
+priv struct PluginAnswer {
+    priv owner: str
+    priv id: red.plugin.RequestId
+    priv payload: std.json.Value
+}
+
+/// Improvement 7. Replace the ordinary background turn while attached. Start with
+/// pack/install, previews, filetypes/images, RPC lifecycle, panel events, RPC commands,
+/// host requests and document notices. Service mouse, files and agent tools before
+/// timers, processes, watchers and reload. Then status, agent events, completions,
+/// dialogs, animations and LSP. Drain requests last. Follow with pane effects,
+/// shell, explore, update, RPC continuations and notifications. Only the owner paints.
+pub fn service_plugin_background(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    editor.plugins.background_before_next_input = false
+    // Pack/install work precedes previews. Images join filetype invalidation.
+    let resumed = !editor.plugins.readonly_previews.is_empty() && reconcile_readonly_previews(mut editor)
+    service_background_views(mut editor, resumed)?
+    // RPC lifecycle, panel events, commands, host requests and document notices.
+    let serviced = try service_background_files(mut editor, services)
+    let delivered = try deliver_plugin_notes(mut editor, mut runtime, services)
+    (move serviced)?
+    (move delivered)?
+    // Agent tool requests and edit decisions precede timers.
+    poll_plugin_callbacks(mut editor, mut runtime, services)?
+    if runtime.take_rpc_statusline_dirty() { note_change(mut editor.changes, .Everything) }
+    // Agent events, signature help, completions and startup release notices.
+    service_background_dialogs(mut editor, services)?
+    if editor.plugins.overlays.poll_animation(services.now.monotonic / 1_000_000) {
+        note_change(mut editor.changes, .Everything)
+    }
+    // Panel/inline animations and language replies precede requests.
+    drain_plugin_requests(mut editor, mut runtime, services)?
+    // Rust draws here, and the next key starts from the view that this settles.
+    if editor.changes.pending is .Everything | .Layout { let _ = settle_editor_view(mut editor) }
+    // Pane effects precede shell results.
+    service_children(mut editor, services)
+    // Explore, updates and RPC continuations precede notifications.
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+    service_background_notifications(mut editor, services)
+}
+
+/// Deliver earlier notes, due timers in registration order, process and directory
+/// events, then hot reload. Sync registrations before dispatch resumes.
+priv fn poll_plugin_callbacks(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+    let timers = runtime.poll_timer_callbacks()
+    for request in move timers {
+        let assert .TimeoutCallback(id) = move request
+        queue_plugin_callback(mut editor.plugins, .Timeout(move id))
+    }
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+
+    let processes = runtime.poll_process_events()
+    for event in move processes {
+        let .Some(field) = event.get_view("process_id") else { continue }
+        let .Some(id) = field.as_str() else { continue }
+        queue_plugin_callback(mut editor.plugins, .Process { id: move id, payload: move event })
+    }
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+
+    let changes = poll_directory_watchers(mut editor.directory_watchers, services.now.monotonic)
+    for change in move changes {
+        queue_plugin_callback(mut editor.plugins, .Notify {
+            owner: .None, topic: "filesystem:changed:${change.0}", payload: move change.1
+        })
+    }
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+    runtime.poll_hot_reload()
+    sync_plugin_facts(mut editor.plugins, runtime)
+}
+
+/// Improvement 7. Pending effects wake immediately. Include timer and reload
+/// deadlines in monotonic nanoseconds. Never consume a timer to inspect it.
+priv fn plugin_deadline(runtime: red.plugin.Runtime, now: u64) -> u64 {
+    runtime.deadline(now)
+}
+
+/// Drain pane effects before each receive and pause for unread agent termination.
+/// Count at most PLUGIN_REQUESTS_PER_TICK. Apply, deliver notes, answer, then sync
+/// facts before receiving again. Preserve damage and notes on a failed request.
+priv fn drain_plugin_requests(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+    for _ in 0..PLUGIN_REQUESTS_PER_TICK {
+        // Drain pane effects and pause for unread agent termination here.
+        let .Some(request) = runtime.try_recv_request() else { break }
+        if request is .PluginResultDropped { plugin, request: name, needed, available } {
+            log_plugin_drop(runtime, plugin, name, needed, available)
+        }
+        if request is .Action(.Pickers(.ThemeBrowser(.Open(.Some(handle))))) && runtime.picker_plugin(handle).is_none() {
+            // The plugin was unloaded while it asked for the theme browser.
+            note_change(mut editor.changes, .Everything)
+            continue
+        }
+        let result = try apply_plugin_request(mut editor, move request, services)
+        let delivered = try deliver_plugin_notes(mut editor, mut runtime, services)
+        let answer = (move result)?
+        (move delivered)?
+        if move answer is .Some(reply) {
+            let resolved = try answer_plugin_request(mut runtime, move reply)
+            sync_plugin_facts(mut editor.plugins, runtime)
+            (move resolved)?
+        }
+    }
+}
+
+/// Improvements 7 and 20. Execute Action and note Everything, retaining Rust’s
+/// ignored quit. Route Call once. Handle timeout, quarantine and dropped results.
+/// Report unsupported composer, picker, language and agent actions by name and continue.
+priv fn apply_plugin_request(
+    mut editor: Editor,
+    move request: red.plugin.PluginRequest,
+    services: Services
+) -> Option<PluginAnswer> needs { PluginRequests } fails { Error } {
+    match move request {
+        .Action(action) => {
+            if action is .Language(_) | .Agent(_) | .Completion(_) | .Plugins(.ListPlugins) {
+                report_later_plugin_call(mut editor, action.name(), services.now.monotonic)
+            } else {
+                let result = try editor.execute(action, services)
+                note_change(mut editor.changes, .Everything)
+                let _ = (move result)?
+            }
+        },
+        .Call { owner, call, reply } =>
+            return apply_plugin_call(mut editor, owner, move call, reply, services)?,
+        .TimeoutCallback(id) => queue_plugin_callback(mut editor.plugins, .Timeout(move id)),
+        .CloseComposer(_) => report_later_plugin_call(mut editor, "CloseComposer", services.now.monotonic),
+        failure => report_plugin_failure(mut editor, failure, services),
+    }
+    .None
+}
+
+/// Improvement 20. Resolve once only if request_plugin(id) still matches owner.
+/// A retired generation has no pending callback. Never redirect an answer.
+priv fn answer_plugin_request(
+    mut runtime: red.plugin.Runtime,
+    move answer: PluginAnswer
+) needs { red.plugin.PluginHost } fails { Error } {
+    let .Some(owner) = runtime.request_plugin(answer.id) else { return }
+    if owner != answer.owner { return }
+    let _ = runtime.resolve_request(answer.id, answer.payload) catch {
+        error => fail Error { message: error.message }
+    }
+}

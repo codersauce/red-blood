@@ -1,0 +1,314 @@
+// Editor session snapshots from src/editor.rs and src/plugin/host.rs.
+namespace red.editor
+
+/// Result returned by session-restore plugin requests.
+@derive(std.Json)
+pub struct RestoreResult {
+    /// Whether a matching snapshot was found and considered.
+    pub restored: bool
+    /// Files successfully opened from the snapshot.
+    pub opened_files: Vec<str>
+    /// Files deliberately skipped with reasons.
+    pub skipped_files: Vec<SkippedFile>
+    /// Non-fatal restore diagnostics.
+    pub warnings: Vec<str>
+}
+
+/// File omitted during best-effort plugin session restoration.
+@derive(std.Json)
+pub struct SkippedFile {
+    /// Requested file path.
+    pub path: str
+    /// Human-readable reason the file was not restored.
+    pub reason: str
+}
+
+// Keep new files separate until at least one file succeeds. When any live
+// document must survive, indices instead refer to the existing buffer list.
+priv struct PluginRestore {
+    priv preserve: bool
+    priv indices: Map<u64, u64> = Map.new()
+    priv files: Vec<(std.path.OsPath, u64)> = []
+    priv buffers: Vec<red.text.buffer.Buffer> = []
+    priv result: RestoreResult
+}
+
+/// Capture current positions, window layout, cwd and wall time for reads and before_exit.
+pub fn editor_state_snapshot(
+    mut editor: Editor,
+    services: Services
+) -> red.plugin.EditorStateSnapshot needs { red.syntax.highlighter.Queries } {
+    let positions = visible_buffer_positions(editor.screen)
+    let indices: Map<red.text.buffer.BufferId, u64> = []
+    let buffers: Vec<red.plugin.BufferStateSnapshot> = []
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        indices.insert(buffer.id(), index)
+        let .Some(path) = buffer.file else { continue }
+        let (x, y, viewport_top) = session_buffer_position(buffer, positions)
+        buffers.push(red.plugin.BufferStateSnapshot {
+            index, path: path.clone(), dirty: buffer.is_dirty(),
+            cursor: red.plugin.CursorStateSnapshot { x, y }, viewport_top
+        })
+    }
+    let assert .Some(window_layout) = editor.screen.window_manager.snapshot(indices)
+    // The plugin wire format uses whole seconds, unlike workspace recovery.
+    red.plugin.EditorStateSnapshot {
+        version: 2, cwd: plugin_workspace(editor),
+        saved_at: std.num.max(services.now.wall.ns, 0).to_u64() / 1_000_000_000,
+        buffers: move buffers, current_buffer_index: active_index(editor.documents),
+        window_layout, panels: editor.plugins.panels.snapshot(editor.screen.size.0.to_u64())
+    }
+}
+
+/// Accept versions 1 and 2. Restore eligible files and remap saved window indices.
+pub fn restore_editor_state(
+    mut editor: Editor,
+    move snapshot: red.plugin.EditorStateSnapshot,
+    services: Services
+) -> RestoreResult needs { ActionServices, red.syntax.highlighter.Queries } fails { Error } {
+    if !(snapshot.version is 1 | 2) {
+        return plugin_restore_failure("Unsupported editor state version ${snapshot.version}")
+    }
+    let _ = clear_pane_zoom(mut editor.screen)
+    let has_panels = !snapshot.panels.panels.is_empty()
+    editor.plugins.panels.stage_restore(move snapshot.panels)
+    let (width, height) = editor.screen.size
+    editor.plugins.panels.apply_pending_to_existing(height.to_u64().saturating_sub(2), width.to_u64())
+
+    let saved = plugin_saved_buffers(move snapshot.buffers)
+    let restore = PluginRestore {
+        preserve: preserve_plugin_buffers(editor.documents, saved),
+        result: RestoreResult { restored: true, opened_files: [], skipped_files: [], warnings: [] }
+    }
+    for buffer in saved {
+        restore_plugin_file(mut editor.documents, mut restore, buffer, services.buffer_ids) catch {
+            Error { message } => restore.result.skipped_files.push(SkippedFile {
+                path: buffer.path.clone(), reason: move message
+            }),
+        }
+    }
+    if restore.preserve { retain_plugin_indices(editor.documents, saved, mut restore.indices) }
+    if restore.indices.is_empty() {
+        if has_panels { apply_panel_layout(mut editor.screen) }
+        else {
+            restore.result.restored = false
+            restore.result.warnings.push("No saved files could be restored")
+        }
+    } else {
+        restore_plugin_windows(
+            mut editor, mut restore, snapshot.current_buffer_index, snapshot.window_layout, services
+        )?
+    }
+    move restore.result
+}
+
+/// Improvement 7. Publish changes, editor:state_restored and pane intents before
+/// answering. Convert restore errors to warnings and note Everything even on failure.
+priv fn plugin_state_request(
+    mut editor: Editor,
+    move call: red.plugin.HostCall,
+    services: Services
+) -> std.json.Value needs { ActionServices, red.syntax.highlighter.Queries } {
+    match move call {
+        .GetEditorState => plugin_snapshot_value(editor_state_snapshot(mut editor, services)),
+        .RestoreEditorState(snapshot) => {
+            let before = event_snapshot(editor.documents, editor.screen, editor.input.mode)
+            let result = restore_editor_state(mut editor, move snapshot, services) catch {
+                Error { message } => plugin_restore_failure(move message),
+            }
+            if result.restored && plugins_attached(editor.plugins) {
+                note_plugin_restore(mut editor, move before)
+            }
+            note_change(mut editor.changes, .Everything)
+            plugin_buffer_json(result)
+        },
+        _ => { assert false },
+    }
+}
+
+priv fn plugin_restore_failure(move warning: str) -> RestoreResult {
+    RestoreResult { restored: false, opened_files: [], skipped_files: [], warnings: [move warning] }
+}
+
+// Convert the host cursor once so editor and plugin restores share clamping.
+priv fn plugin_saved_buffers(move saved: Vec<red.plugin.BufferStateSnapshot>) -> Vec<BufferStateSnapshot> {
+    let buffers: Vec<BufferStateSnapshot> = []
+    for item in move saved {
+        buffers.push(BufferStateSnapshot {
+            index: item.index, path: move item.path, dirty: item.dirty,
+            cursor: red.editing.window.Point.new(item.cursor.x, item.cursor.y),
+            viewport_top: item.viewport_top
+        })
+    }
+    move buffers
+}
+
+priv fn preserve_plugin_buffers(documents: Documents, saved: [BufferStateSnapshot]) -> bool needs { std.sys.Fs } {
+    for item in saved {
+        for buffer in documents.buffers {
+            if snapshot_matches(item, buffer) { return true }
+        }
+    }
+    documents.buffers.any { buffer => buffer.is_dirty() }
+}
+
+priv fn restore_plugin_file(
+    mut documents: Documents,
+    mut restore: PluginRestore,
+    saved: BufferStateSnapshot,
+    ids: red.text.buffer.BufferIds
+) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let path = red.system.utils.normalized_file_path(saved.path) catch {
+        red.system.utils.PathError { message } => fail Error { message },
+        std.sys.IoError { kind, .. } => fail Error { message: "IO error: ${document_io_message(kind)}" },
+    }
+    for (other, index) in restore.files {
+        if red.system.utils.same_file_path(other, path) {
+            restore.indices.insert(saved.index, index)
+            restore.result.warnings.push(
+                "Collapsed duplicate saved buffer ${saved.path} onto the existing file buffer"
+            )
+            return
+        }
+    }
+
+    let index = if restore.preserve && file_buffer_index(documents, path) is .Some(live) {
+        restore_view(saved, mut documents.buffers[live])
+        live
+    } else {
+        let buffer = load_plugin_file(ids, saved, path)?
+        if restore.preserve {
+            push_buffer(mut documents, move buffer)
+            documents.buffers.len() - 1
+        } else {
+            restore.buffers.push(move buffer)
+            restore.buffers.len() - 1
+        }
+    }
+    restore.indices.insert(saved.index, index)
+    restore.files.push((move path, index))
+    restore.result.opened_files.push(saved.path.clone())
+}
+
+priv fn load_plugin_file(
+    ids: red.text.buffer.BufferIds,
+    saved: BufferStateSnapshot,
+    path: std.path.OsPath
+) -> red.text.buffer.Buffer needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if saved.dirty {
+        fail Error { message: "dirty buffer is no longer open and cannot be restored safely" }
+    }
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() { fail Error { message: "file does not exist" } }
+    let name = path.to_str_lossy()
+    let buffer = red.text.buffer.Buffer.load_or_create(ids, .Some(name)) catch {
+        red.text.buffer.Error { message } => fail Error { message },
+    }
+    restore_view(saved, mut buffer)
+    move buffer
+}
+
+// Even a skipped saved index is reserved. Unnamed live windows can still
+// refer to an index which did not occur in the saved file list at all.
+priv fn retain_plugin_indices(
+    documents: Documents,
+    saved: [BufferStateSnapshot],
+    mut indices: Map<u64, u64>
+) {
+    let reserved: Set<u64> = []
+    for item in saved { let _ = reserved.insert(item.index) }
+    for index in 0..documents.buffers.len() {
+        if !reserved.contains(index) { indices.insert(index, index) }
+    }
+}
+
+priv fn restore_plugin_windows(
+    mut editor: Editor,
+    mut restore: PluginRestore,
+    current: u64,
+    layout: red.editing.window.WindowManagerSnapshot,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    if !restore.preserve {
+        replace_buffers(mut editor.documents, mut editor.syntax, std.mem.take(mut restore.buffers))
+        editor.servers.opened.clear()
+    }
+    // Diagnostic signs are drawn by document URI on each frame.
+    let _ = set_active_index(mut editor.documents, restore.indices.lookup(current) ?? 0)
+    let ids: Map<u64, red.text.buffer.BufferId> = []
+    restore.indices.for_each { index, live => ids.insert(index, editor.documents.buffers[live].id()) }
+    let size = (editor.screen.size.0.to_u64(), editor.screen.size.1.to_u64())
+    editor.screen.window_manager = red.editing.window.WindowManager.from_snapshot(
+        services.window_ids, layout, size, ids
+    ) ?? red.editing.window.WindowManager.new(services.window_ids, current_buffer(editor.documents).id(), size)
+    finish_restored_view(mut editor)
+    let index = active_index(editor.documents)
+    request_diagnostics(mut editor, index, services)?
+}
+
+priv fn note_plugin_restore(
+    mut editor: Editor,
+    move before: EditorEventSnapshot
+) needs { LanguageLookup } {
+    let cause = "RestoreEditorState"
+    let after = event_snapshot(editor.documents, editor.screen, editor.input.mode)
+    note_editor_event_changes(mut editor, move before, after, cause, .CheckForChanges)
+    if plugin_listens(editor.plugins, "editor:state_restored", .None) {
+        let layout = WindowLayoutEvent { windows: plugin_windows(editor), cause: cause.clone() }
+        queue_plugin_callback(mut editor.plugins, .StateRestored(move layout))
+    }
+    let pending = editor.plugins.panels.pending_restore_snapshot()
+    if pending.panels.is_empty() { return }
+    note_plugin_event(mut editor.plugins, "editor:panes_restore", .None) {
+        .Notify { owner: .None, topic: "editor:panes_restore", payload: plugin_panels_value(pending) }
+    }
+}
+
+priv fn plugin_snapshot_value(snapshot: red.plugin.EditorStateSnapshot) -> std.json.Value {
+    let buffers: Vec<std.json.Value> = []
+    for saved in snapshot.buffers {
+        let cursor = workspace_object([
+            ("x", std.json.Value.from_u64(saved.cursor.x)), ("y", std.json.Value.from_u64(saved.cursor.y))
+        ])
+        buffers.push(workspace_object([
+            ("index", std.json.Value.from_u64(saved.index)), ("path", .Str(saved.path.clone())),
+            ("dirty", .Bool(saved.dirty)), ("cursor", move cursor),
+            ("viewport_top", std.json.Value.from_u64(saved.viewport_top))
+        ]))
+    }
+    workspace_object([
+        ("version", std.json.Value.from_u64(snapshot.version.to_u64())), ("cwd", .Str(snapshot.cwd.clone())),
+        ("saved_at", std.json.Value.from_u64(snapshot.saved_at)), ("buffers", .List(move buffers.items)),
+        ("current_buffer_index", std.json.Value.from_u64(snapshot.current_buffer_index)),
+        ("window_layout", plugin_buffer_json(snapshot.window_layout)),
+        ("panels", plugin_panels_value(snapshot.panels))
+    ])
+}
+
+priv fn plugin_panels_value(snapshot: red.plugin.PanelManagerSnapshot) -> std.json.Value {
+    let panels: Vec<std.json.Value> = []
+    for pane in snapshot.panels {
+        let text: std.json.Value = if pane.text is .Some(state) { plugin_text_panel_value(state) } else { .Null }
+        panels.push(workspace_object([
+            ("id", .Str(pane.id.clone())), ("kind", .Str(if pane.kind == .Row { "row" } else { "text" })),
+            ("visible", .Bool(pane.visible)), ("z_index", plugin_buffer_json(pane.z_index)),
+            ("side", plugin_buffer_json(pane.side)), ("vertical_size", plugin_buffer_json(pane.vertical_size)),
+            ("horizontal_size", plugin_buffer_json(pane.horizontal_size)),
+            ("selected_row_id", plugin_buffer_json(pane.selected_row_id)),
+            ("row_scroll", std.json.Value.from_u64(pane.row_scroll)), ("text", move text)
+        ]))
+    }
+    workspace_object([("panels", .List(move panels.items)), ("focused", plugin_buffer_json(snapshot.focused))])
+}
+
+priv fn plugin_text_panel_value(state: red.plugin.TextPanelSessionSnapshot) -> std.json.Value {
+    let composer: std.json.Value = if state.composer is .Some(draft) {
+        workspace_object([("text", .Str(draft.text.clone())), ("cursor", std.json.Value.from_u64(draft.cursor))])
+    } else { .Null }
+    workspace_object([
+        ("follow_tail", .Bool(state.follow_tail)), ("scroll_anchor", plugin_buffer_json(state.scroll_anchor)),
+        ("cursor", std.json.Value.from_u64(state.cursor)),
+        ("focus", .Str(if state.focus == .Composer { "composer" } else { "scrollback" })),
+        ("composer", move composer)
+    ])
+}

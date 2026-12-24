@@ -1,7 +1,8 @@
 # Questions for the next stop
 
-1. May I list three recordings in `later.tsv`? Two draw Markdown tables, which comes in phase 8. The third opens a Husk file, and the port leaves Husk out. `STATUS.md` has the details. The other 21 that waited pass by now.
-2. A second push to the public repo, once there's more to fix than the newer checkout action?
+1. May I list four recordings in `later.tsv`? Two draw Markdown tables, which comes in phase 8. One opens a Husk file, and the port leaves Husk out. The fourth is `damaged_reports`, where Rust red keeps reading from a language server that it says has stopped. `STATUS.md` has the details. The other 23 that waited pass by now.
+2. May I record 51 sessions with pictures again? They show `photo.jpg` or `gray.png`. Rust red's JPEG decoder rounds a little wrongly, and its next version gives exactly the port's pixels. So I'd use that one in the recorder's copy of red, and make `gray.png` an 8-bit picture.
+3. A second push to the public repo, once there's more to fix than the newer checkout action?
 
 ## Decided
 

@@ -6,7 +6,7 @@ For a session that starts fresh. Last updated 2026-12-24, in the night. Update i
 
 Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
 
-**Phase 8, "Markdown and images", since the morning of 2026-12-24.** Phase 4 is merged, so everything else in `red/editor` is free.
+**Phase 8, "Markdown and images", since the morning of 2026-12-24.** Phase 4 is merged, so everything else in `red/editor` is free. The parsers are done, the views and `state/{markdown,images}.blood` are being written. The files with "a few lines each" come last, in about one step.
 
 - `red/editor/markdown/` (new), `red/editor/display_layout/`, `red/editor/scroll/`, and in `red/editor/geometry/` the files `window_layout` and `coordinates`
 - **A few lines each** in `state/{later,editor,screen,settings}.blood`, `rendering/`, `actions/{dispatch,scrolling,motions}.blood`, `input/keymap_hints.blood`, `prompt/ex_commands.blood`, `service_background.blood`, `run_loop.blood`, `terminal_state.blood` and `mouse/`
@@ -34,7 +34,18 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **If the threads behind the pickers have stopped, an open picker closes with a message.** Rust red has nothing like it, because its pickers can't lose their threads. Commit c02e40b.
 - **A Markdown file is copied once per change, but not parsed only once** (improvement 19). The five parts that read it need different options, and those decide what counts as a table or struck text. One shared parse would need special cases inside `cmark`. So each part parses on its own, once per change, and only if its feature is on. If typing in a big file turns out slower than in Rust red, I look at this again.
 - **15 new Markdown recordings were replaced within half an hour.** The recorder had written blank screens for them, because its folder was gone. No other recording changed. Commit edceea2c.
-- **Pictures are decoded by Blood's `image` package, as planned, but a few pixels round differently.** For 8-bit PNG and GIF they're the same as Rust red's. For 16-bit PNG they're off by at most 1 of 255, and for JPEG by at most 4. Nobody can see that, but the recordings do: 51 sessions show the two pictures. They stay in and count as differences until you've looked at it. Shrinking isn't affected, because the port gets Rust's own filters for that.
+- **Pictures are decoded by Blood's `image` package, as planned, but a few pixels differ from Rust red.** For 8-bit PNG and GIF they're the same. For JPEG the port is right: red's version of its decoder is off by up to 4 of 255, and the version after it gives exactly the port's pixels. For 16-bit PNG the port is off by at most 1. Nobody can see any of that, but the recordings do: 51 sessions show the two pictures. They stay in and count as differences until you've looked at it. Shrinking isn't affected, because the port gets Rust's own filters for that.
+
+- **A Markdown table with a flag that markup splits doesn't end the port.** Rust red crashes there (`BUGS.md`, at the top). The port shows the leftover half of the flag. Commit a50eddfc.
+- **Pictures are limited by the memory their own format needs, as in Rust red.** The first version counted four bytes for every pixel and refused photos above 8 megapixels. Rust red shows them up to 11. No recording covered that, so I asked Rust's `image` directly. Commit 4dc41f89.
+
+## New bugs in your installed red
+
+All of them are at the top of `BUGS.md`. The third session lists more in `STATUS-plugins.md`.
+
+- **A damaged PNG in a Markdown file crashes red 0.17.0,** also when the picture comes from a web address. So somebody else's file can end your editor. It takes a PNG made for that. `markdown_images = "off"` avoids it.
+- **red 0.17.0 crashes on a Markdown table with a split flag,** such as ``🇦`🇧🇨`|`` followed by `-|`. It's rare, but red ends as soon as it opens such a file. `--resume` works afterwards.
+- **Saving with a formatter can write another buffer's text,** in an unusual order of steps.
 
 ## Questions for you
 
@@ -44,11 +55,12 @@ They also wait in `QUESTIONS.md`.
    - two tests of `editor.markdown_tables` in `lib.jsonl`, for phase 8
    - `comment_templates_follow_the_active_language-6`, as "never": it opens a Husk file, and the port leaves Husk out
    - `damaged_reports` in `servers.jsonl`, as "never": Rust red says that a server stopped but keeps reading it, and the port stops it. **Until you decide, one test fails on purpose:** "phase 6 replays servers.jsonl, first third".
-2. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
+2. **May I record the 51 sessions with `photo.jpg` and `gray.png` again,** with a JPEG decoder that rounds correctly in the recorder's copy of red, and `gray.png` as an 8-bit picture? Then all sessions with pictures can pass.
+3. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 
 ## In short
 
-- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running.**
+- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** everything that reads Markdown and pictures is ported and merged. Downloads, links and the views are being written. After that it gets connected to the editor.
 - **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 
@@ -114,6 +126,16 @@ In turns on the same Mac, Rust red measured before and after the port. Rust red 
 | Search, the slowest 5% | 5.7 to 7.8 ms | 1.2 ms |
 | Processor time for 200 scroll keys | 500 to 850 ms | 270 ms |
 | Output for 200 scroll keys | 2,135 to 2,156 KB | 1,379 KB |
+
+**Phase 4 isn't settled yet.** On 2026-12-24 I timed both editors twice in turns, but this Mac was too busy (load 43 to 65). The slowest 5% of the same editor varied up to tenfold, so they say nothing. Only the typical times are worth a look, and they need a repeat on a quiet Mac:
+
+| Typical time per key, two runs | Rust red | Port |
+|---|---|---|
+| Typing | 1.9 and 1.6 ms | 2.0 and 2.5 ms |
+| Search | 3.6 and 1.9 ms | 1.4 and 2.3 ms |
+| Pickers | 0.8 and 0.8 ms | 1.1 and 1.3 ms |
+
+Pickers were slower in both runs. That's the one to check first.
 
 **One thing was slow and is fixed:** in very big files, the snapshot every five seconds stopped the editor for up to 437 ms.
 
