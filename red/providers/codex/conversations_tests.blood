@@ -1,0 +1,202 @@
+// Replays random conversations between the editor, red and a stand-in for the app-server. Rust red recorded them with
+// tools/recorder/red_parts/providers/codex.rs.
+namespace red.providers
+
+/// 2027-01-15, in seconds. The recordings count the ages of conversations from here.
+priv const RECORDED_NOW: i64 = 1_800_000_000
+
+priv layer RecordedClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: RECORDED_NOW * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv bundle ReplayNeeds = { std.sys.Fs, std.sys.Clock, AgentFiles }
+
+// Four parts, so that they run at the same time.
+test "red talks to Codex like in the recordings, conversations 0 to 64" {
+    provide { std.sys.Host, std.os.Libc } { replay_part(0)? }
+}
+
+test "red talks to Codex like in the recordings, conversations 65 to 129" {
+    provide { std.sys.Host, std.os.Libc } { replay_part(65)? }
+}
+
+test "red talks to Codex like in the recordings, conversations 130 to 194" {
+    provide { std.sys.Host, std.os.Libc } { replay_part(130)? }
+}
+
+test "red talks to Codex like in the recordings, conversations 195 to 259" {
+    provide { std.sys.Host, std.os.Libc } { replay_part(195)? }
+}
+
+priv fn replay_part(first: u64) needs { std.sys.Host, std.os.Libc, std.r#test.Asserts } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, red.agent.ToolError
+} {
+    let folder = std.r#test.TempDir.with_prefix("red-codex")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let work = std.sys.Fs.resolve(folder.path())?
+    make_work_folders(work)?
+    let answers = Mutex.new(FileAnswers {})
+    defer { let _ = Mutex.into_inner(move answers) }
+    provide { RecordedClock } { replay_with(work, answers, first)? }
+}
+
+priv fn replay_with(
+    work: str, answers: Mutex<FileAnswers>, first: u64
+) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.r#test.Asserts } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, red.agent.ToolError
+} {
+    provide { FilesAtOnce(answers) } {
+        let rows = provider_rows("codex_sessions", 260, work)?
+        let different: u64 = 0
+        for i in first..first + 65 {
+            let .Some(problem) = replay(rows[i])? else { continue }
+            different += 1
+            std.sys.Stdio.eprintln("conversation $i, $problem\n")
+        }
+        assert different == 0
+    }
+}
+
+/// The first difference, if there is one.
+priv fn replay(row: std.json.Value) -> Option<str> needs { ReplayNeeds } fails {
+    NotFound, std.json.Bad, std.Malformed, red.agent.ToolError
+} {
+    let worker = CodexWorker.new(recorded_policy(row)?, 1, 0)
+    let editor = Editor {}
+    let steps = items_at(row, "steps")?
+    for i in 0..steps.len() {
+        // The backend refuses these before the worker hears of them.
+        if steps[i].get_view("refused").is_some() { continue }
+        take_step(mut worker, mut editor, field(steps[i], "do")?)?
+        worker.advance(0)
+        check_step(mut worker, mut editor, steps[i])?
+        if editor.problem is .Some(problem) {
+            return .Some("step $i: ${field(steps[i], "do")?.encode()}\n$problem")
+        }
+    }
+    .None
+}
+
+priv fn recorded_policy(row: std.json.Value) -> CodexPolicy fails { NotFound, std.json.Bad } {
+    let features: Vec<red.config.AgentCodexFeature> = []
+    for name in items_at(row, "policy/features")? {
+        features.push(std.json.decode<red.config.AgentCodexFeature>(name.encode())?)
+    }
+    let servers: Vec<str> = []
+    for name in items_at(row, "policy/servers")? { servers.push(name.as_str().get()?) }
+    CodexPolicy {
+        native: flag_at(row, "policy/native").get()?, allow_sensitive_paths: flag_at(row, "policy/sensitive").get()?,
+        servers: move servers, features: move features
+    }
+}
+
+priv fn take_step(mut worker: CodexWorker, mut editor: Editor, step: std.json.Value) needs { ReplayNeeds } fails {
+    NotFound, std.json.Bad, std.Malformed
+} {
+    match item_text(step, 0)? {
+        "message" => worker.receive(item(step, 1)?),
+        "answer" => {
+            let ticket = editor.held.remove(item(step, 1)?.as_u64().get()?).get()?
+            worker.tools.answer(ticket, recorded_answer(item(step, 2)?)?)
+        },
+        _ => worker.run(recorded_command(step)?),
+    }
+}
+
+priv fn recorded_path(value: std.json.Value) -> std.path.OsPath fails { NotFound } {
+    std.path.OsPath.from_str(value.as_str().get()?)
+}
+
+priv fn recorded_session(value: std.json.Value) -> red.agent.SessionId fails { NotFound } {
+    red.agent.SessionId { raw: value.as_str().get()? }
+}
+
+priv fn recorded_command(step: std.json.Value) -> red.agent.Command fails { NotFound, std.json.Bad, std.Malformed } {
+    match item_text(step, 1)? {
+        "new" => .NewSession {
+            cwd: recorded_path(item(step, 2)?)?,
+            model: std.json.decode<Option<red.agent.ModelSelection>>(item(step, 3)?.encode())?
+        },
+        "restore" => .Restore {
+            cwd: recorded_path(item(step, 2)?)?,
+            saved: std.json.decode<red.agent.SavedSession>(item(step, 3)?.encode())?
+        },
+        "prompt" => .Prompt {
+            session: recorded_session(item(step, 2)?)?, turn: numbered_turn(item(step, 3)?.as_u64().get()?)?,
+            prompt: red.agent.Prompt {
+                text: item_text(step, 4)?, context: recorded_context(item(step, 5)?)?, recap: item(step, 6)?.as_str()
+            }
+        },
+        "stop" => .Stop {
+            session: recorded_session(item(step, 2)?)?, turn: numbered_turn(item(step, 3)?.as_u64().get()?)?
+        },
+        "close" => .Close { session: recorded_session(item(step, 2)?)? },
+        "ensure" => .Ensure { root: recorded_path(item(step, 2)?)? },
+        "inline" => .InlineStart {
+            request: item_text(step, 2)?, cwd: recorded_path(item(step, 3)?)?, prompt: item_text(step, 4)?,
+            context: item_text(step, 5)?
+        },
+        "inline follow-up" => .InlineFollowup {
+            request: item_text(step, 2)?, session: recorded_session(item(step, 3)?)?, prompt: item_text(step, 4)?,
+            context: item_text(step, 5)?
+        },
+        "ask" => .Ask {
+            id: red.agent.QueryId { number: item(step, 2)?.as_i64().get()? }, query: recorded_query(item(step, 3)?)?
+        },
+        _ => fail NotFound {},
+    }
+}
+
+priv fn recorded_context(told: std.json.Value) -> Option<red.agent.EditorContext> fails { NotFound } {
+    if told.is_null() { return .None }
+    .Some(red.agent.EditorContext { uri: item_text(told, 0)?, text: item_text(told, 1)? })
+}
+
+priv fn recorded_query(told: std.json.Value) -> red.agent.Query fails { NotFound, std.json.Bad } {
+    match item_text(told, 0)? {
+        "DefaultModel" => .DefaultModel { cwd: recorded_path(item(told, 1)?)? },
+        "ListModels" => .ListModels,
+        "SetModel" => .SetModel {
+            session: recorded_session(item(told, 1)?)?,
+            selection: std.json.decode<red.agent.ModelSelection>(item(told, 2)?.encode())?
+        },
+        "ListSessions" => .ListSessions(red.agent.SessionQuery {
+            cwd: recorded_path(item(told, 1)?)?,
+            r#scope: std.json.decode<red.agent.SessionScope>(item(told, 2)?.encode())?, query: item_text(told, 3)?,
+            exclude_session_id: item(told, 4)?.as_str(), search_contents: item(told, 5)?.as_bool().get()?
+        }),
+        "PreviewSession" => .PreviewSession {
+            cwd: recorded_path(item(told, 1)?)?, session: recorded_session(item(told, 2)?)?
+        },
+        "CommitMessage" => .CommitMessage { cwd: recorded_path(item(told, 1)?)?, prompt: item_text(told, 2)? },
+        _ => fail NotFound {},
+    }
+}
+
+/// Compares everything that red did about a step.
+priv fn check_step(
+    mut worker: CodexWorker, mut editor: Editor, step: std.json.Value
+) needs { ReplayNeeds } fails { NotFound, std.json.Bad, std.Malformed, red.agent.ToolError } {
+    let frames: Vec<std.json.Value> = []
+    while worker.next_frame() is .Some(frame) { frames.push(short_frame(frame)?) }
+    editor.compare("frames", frames, step)
+    let events: Vec<std.json.Value> = []
+    while worker.next_event() is .Some(event) { events.push(told_event(event)) }
+    editor.compare("events", events, step)
+    check_asks(mut worker.tools, mut editor, step)?
+}
+
+/// The recordings only name the long texts and lists of tools.
+priv fn short_frame(frame: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    let text = frame.encode()
+    for (name, long) in [
+        ("TEXT agent", red.agent.AGENT_INSTRUCTIONS), ("TEXT inline", INLINE_INSTRUCTIONS),
+        ("TEXT commit", COMMIT_MESSAGE_INSTRUCTIONS), ("TEXT native", NATIVE_GUIDANCE)
+    ] { text = text.replace(json_text(long).encode(), json_text(name).encode()) }
+    text = text.replace(red.agent.tool_definitions().encode(), "\"AGENT TOOLS\"")
+    let tools = thread_tools(.Inline { request: "", prompt: "", context: "" })
+    std.json.Value.parse(text.replace(tools.encode(), "\"INLINE TOOLS\""))?
+}

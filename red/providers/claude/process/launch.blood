@@ -1,0 +1,193 @@
+// How red starts Claude Code, and whether it may. From src/claude/launch.rs:25.
+namespace red.providers
+
+/// From the user's config and environment, read once.
+pub struct ClaudeLaunch {
+    /// A name or a path.
+    pub command: str
+    /// Claude's own settings and transcripts. red only reads there. None without a home folder.
+    pub settings: Option<std.path.OsPath>
+    /// Whether `settings` was named by the user, which moves one of Claude's files into it.
+    pub settings_given: bool = false
+    /// red's folder with a lock for each open conversation.
+    pub locks: std.path.OsPath
+    pub allow_sensitive_paths: bool = false
+}
+
+/// What a start of Claude is for.
+pub enum ClaudePurpose {
+    /// Only asks for the models. It must not run anything of the project, or leave a transcript.
+    Catalog
+    Conversation { session: str, resume: bool, model: Option<red.agent.ModelSelection> }
+}
+
+pub const MINIMUM_CLAUDE_VERSION: str = "2.1.322"
+priv const CLAUDE_FRAME_LIMIT: u64 = 8 * 1024 * 1024
+priv const MAX_TRUST_BYTES: u64 = 16 * 1024 * 1024
+priv const CLAUDE_VERSION_BYTES: u64 = 4096
+/// Stays the same in every conversation, so it isn't part of a prompt.
+priv const CLAUDE_GUIDANCE: str = "You are working in Red. Prefer Red's editor tools for reading and editing open buffers so the user can follow changes and undo them. Respect unsaved edits. Native commands see saved files on disk."
+/// Marks the transcripts that red may show and resume.
+priv const CLAUDE_ENTRYPOINT: str = "red"
+
+/// Messages are lines of JSON. Unlike with Codex, one that's too long ends the conversation.
+priv const CLAUDE_MESSAGES: red.system.json_rpc.Options = red.system.json_rpc.Options {
+    rules: .Whole, max_incoming: CLAUDE_FRAME_LIMIT, max_outgoing: .Some(CLAUDE_FRAME_LIMIT),
+    ..red.system.json_rpc.CODEX
+}
+
+/// `locks` is `agent/claude-locks` in red's config folder.
+pub fn ClaudeLaunch.from_config(
+    config: red.config.AgentConfig, locks: std.path.OsPath
+) -> ClaudeLaunch needs { std.sys.Env } {
+    let named = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let settings: Option<std.path.OsPath> = .None
+    if !named.is_empty() {
+        settings = .Some(std.path.OsPath.from_str(named))
+    } else if red.system.utils.home_dir() is .Some(home) {
+        settings = .Some(home.join_str(".claude"))
+    }
+    ClaudeLaunch {
+        command: config.claude_command.clone() ?? "claude", settings: move settings,
+        settings_given: std.sys.Env.var("CLAUDE_CONFIG_DIR").is_some(), locks: locks.clone(),
+        allow_sensitive_paths: config.allow_sensitive_paths
+    }
+}
+
+/// Whether Claude may work in this folder. In this mode Claude itself doesn't ask, and could run hooks of the project.
+/// Only Claude records that the user trusts a folder, and red never concludes it from settings of its own.
+pub fn ClaudeLaunch.is_trusted(
+    launch: ClaudeLaunch, root: std.path.OsPath
+) -> bool needs { std.sys.Fs } fails { ClaudeFault } {
+    let settings = launch.settings.clone() ?? fail ClaudeFault { message: "Missing Claude configuration directory" }
+    let record = settings.join_str(".claude.json")
+    if !launch.settings_given && !is_there(record) {
+        // `.claude.json` lies next to `.claude`.
+        record = settings.with_extension_str("json") ?? settings.clone()
+    }
+    let state = red.system.private_storage.read_json<std.json.Value>(
+        record, "Claude workspace trust", MAX_TRUST_BYTES
+    ) catch { error => fail ClaudeFault { message: storage_problem(error) } }
+    let .Some(projects) = json_at(state ?? std.json.Value.Null, "projects") else { return false }
+    let folder = root.clone()
+    loop {
+        let project = projects.get_view(folder.to_str_lossy())
+        if project is .Some(known) && flag_at(known, "hasTrustDialogAccepted") == .Some(true) { return true }
+        // Trust in a folder counts for what's in it, up to the start of a repository.
+        if is_there(folder.join_str(".git")) { return false }
+        let .Some(parent) = folder.parent() else { return false }
+        let above = std.path.OsPath.from_bytes(parent)
+        if above == folder { return false }
+        folder = move above
+    }
+}
+
+/// Fails if there's no such folder.
+priv fn without_links(
+    folder: std.path.OsPath
+) -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    // resolve also takes a path whose end is missing.
+    let _ = std.sys.Fs.stat_follow_os(folder)?
+    std.path.OsPath.from_str(std.sys.Fs.resolve(folder.to_str_lossy())?)
+}
+
+/// Not if red can't find out either, as in Rust.
+priv fn is_there(path: std.path.OsPath) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(path)).is_ok() }
+
+priv fn storage_problem(error: red.system.private_storage.Error) -> str {
+    match error {
+        .Io(problem) => red.system.utils.io_message(problem.kind),
+        .Invalid(message) => message.clone(),
+        .Json(_) => "Claude workspace trust isn't valid JSON",
+        .Write(_) => "Claude workspace trust can't be written",
+    }
+}
+
+/// `claude /exit` shows Claude's own first steps and its question about trust, without a turn of a model.
+pub fn ClaudeLaunch.trust_command(
+    launch: ClaudeLaunch, folder: std.path.OsPath
+) -> Option<red.system.children.Spec> needs { std.sys.Fs, std.sys.Env } {
+    let .Ok(place) = try without_links(folder) else { return .None }
+    if (try launch.is_trusted(place)) is .Ok(false) {} else { return .None }
+    let program = red.system.utils.find_executable(launch.command)?
+    .Some(red.system.children.Spec {
+        argv: [std.path.OsPath.into_bytes(move program), program_word("/exit")], cwd: .Some(place), group: .Shared
+    })
+}
+
+/// Whether what `--version` printed is new enough: `2.1.322 (Claude Code)`.
+pub fn is_supported_claude(printed: str) -> bool {
+    let words = version_words(printed)
+    if words.is_empty() { return false }
+    let .Ok(found) = try semver.Version.parse(words[0]) else { return false }
+    let assert .Ok(needed) = try semver.Version.parse(MINIMUM_CLAUDE_VERSION)
+    found >= needed
+}
+
+pub fn version_words(printed: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in printed.chars() {
+        if !std.text.is_whitespace(c) {
+            word.push_char(std.text.Char(c))
+        } else if !word.is_empty() {
+            words.push(std.mem.take(mut word))
+        }
+    }
+    if !word.is_empty() { words.push(move word) }
+    words
+}
+
+priv fn claude_version_spec(program: std.path.OsPath) -> red.system.children.Spec {
+    red.system.children.Spec {
+        argv: [std.path.OsPath.into_bytes(program.clone()), program_word("--version")],
+        stdout: .Tail { limit: CLAUDE_VERSION_BYTES }, stderr: .Null, end: .Leader
+    }
+}
+
+pub fn ClaudePurpose.spec(
+    purpose: ClaudePurpose, program: std.path.OsPath, root: std.path.OsPath
+) -> red.system.children.Spec {
+    let argv: Vec<std.bytes.Bytes> = [std.path.OsPath.into_bytes(program.clone())]
+    for argument in purpose.arguments() { argv.push(program_word(argument)) }
+    let entrypoint = std.sys.EnvEntryBytes {
+        key: program_word("CLAUDE_CODE_ENTRYPOINT"), value: program_word(CLAUDE_ENTRYPOINT)
+    }
+    red.system.children.Spec {
+        argv: move argv,
+        cwd: .Some(root.clone()),
+        env: .Inherit([move entrypoint]),
+        stdin: .Pipe { messages: STDIN_MESSAGES, bytes: STDIN_BYTES, write_timeout_ns: .Some(CLAUDE_TIMEOUT_NS) },
+        stdout: .Lines { limit: CLAUDE_FRAME_LIMIT, overflow: .CloseAtLimit },
+        stderr: .Null,
+        events: STDOUT_MESSAGES,
+        end: .Leader
+    }
+}
+
+priv fn ClaudePurpose.arguments(purpose: ClaudePurpose) -> Vec<str> {
+    let arguments: Vec<str> = [
+        "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+        "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
+        "--append-system-prompt", CLAUDE_GUIDANCE.clone()
+    ]
+    let .Conversation { session, resume, model } = purpose else {
+        for argument in ["--restricted", "--strict-mcp-config", "--tools", "", "--no-session-persistence"] {
+            arguments.push(argument.clone())
+        }
+        return arguments
+    }
+    arguments.push(if resume { "--resume" } else { "--session-id" })
+    arguments.push(session.clone())
+    if model is .Some(choice) {
+        if choice.model != "default" {
+            arguments.push("--model")
+            arguments.push(choice.model.clone())
+        }
+        if choice.effort is .Some(effort) {
+            arguments.push("--effort")
+            arguments.push(effort.clone())
+        }
+    }
+    arguments
+}

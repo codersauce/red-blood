@@ -8,6 +8,12 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
+
+- **Where:** `Action::GoToDefinition` in `src/editor.rs:20293` and `completed_definition` in `:10045`. Without a server that knows definitions, the request gets the number 0, and red waits for its answer forever. If a server answers with an error, red never forgets the request either.
+- **What happens:** press `gd` in a file without a language server, such as a text file, or while the server refuses to answer. From then on, `Ctrl-O` and `Ctrl-I` do nothing in any file until red restarts, because red keeps them for after the answer. A later `gd` that works doesn't help. No text is lost.
+- **Fix:** `tools/recorder/red-jumps.patch`: wait only for requests with a number, and count an error as an answer. Confirmed with the recordings `a_definition_without_a_server` and `a_definition_that_fails`. The port doesn't have the problem.
+
 ### red 0.17.0: starting a detached session again after a crash deletes its unsaved text
 
 - **Where:** `src/startup.rs:91`. The owner of `--detach=NAME` always keeps its recovery data in `sessions/detached-NAME`. A normal editor gets a new folder each time.
@@ -17,6 +23,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Until it's fixed:** after a crash, run `red --resume` before you start the same session again. A plain `red --detach` always uses the name `default`, so it's affected too.
 - **Fix:** if the folder has unsaved work, start in a new one, or always use a new one, as normal editors do.
 - **The port** always uses a new one, so `red --resume` finds the old text.
+
+### red 0.17.0: an inline edit whose new text has a lone carriage return can crash the editor
+
+- **Where:** `InlineChangeSummary::new` in `src/inline_history.rs:156`. It counts the lines of the new text by `\n` only. The diff from `similar` also ends a line at a `\r` without `\n`, so its line numbers can go past the end of the list: index out of bounds.
+- **What happens:** you ask for an inline edit, and the new text contains a `\r` that isn't part of `\r\n`. The agent can write one, or keep one that was already in the selected lines. red applies the edit and then ends while it notes which lines changed (`complete_inline_history_turn_at`, `src/editor/inline_history.rs:1473`). What you changed since the last snapshot of the session is lost. If there's no crash, the marks can be on the wrong lines.
+- **Shortest test:** `InlineChangeSummary::new("a\nend", "\nb\nc\rc\r")`.
+- **Status:** the crash in that function is confirmed: 74 of 300 generated texts in `red/agent/fixtures/change_summaries.jsonl`. That an applied edit gets there was only read in the code, not tried in a running editor.
+- **Until it's fixed:** save before an inline edit in a file with lone carriage returns.
+- **Fix:** take the positions from the diff's own lines.
+- **The port** does that. Found by the recorder for inline history.
 
 ### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
 
@@ -175,6 +191,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: the guided tour stops at "press u to undo"
+
+- **Where:** `TutorialSession::observe` in `src/tutorial.rs` waits for `Action::Undo`. Since vimlet, the key `u` arrives as `Action::VimletInput`.
+- **What happens:** in the first lesson of `:tutorial`, you type `i`, a letter, Escape and `u`, as asked. The letter goes away, but the tour stays at the same step.
+- **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
+- **The port** notices the undo and goes on.
+
+### red 0.17.0: a lesson of Learn Red swallows what other parts of red still had to do
+
+Read in the code by Ada, not tried in red.
+
+- **A file that waits for its formatter** isn't written if you start a lesson before the answer comes. The lesson refuses every action except its own, also the one that saves the file. The port asks you to start the lesson after the save.
+- **A language server that wants to change files** never gets an answer during a lesson. The port says no at once.
+- **A plugin's preview** can disappear during a lesson, and its window comes back without a buffer. The port keeps the preview.
+
 ### red 0.17.0: quitting the editor inside an attached session ends with an error
 
 - **Where:** `src/headless/mod.rs:205`. After the last frame the owner only closes the connection. `attach_session` in `src/main.rs` then sends its next heartbeat and gets `Broken pipe`.
@@ -299,6 +330,8 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/ui/signature_help.rs:198` | If a server marks an overload that doesn't exist, such as the third of two, the popup says `2/2` and shows the first one. The port does the same. Confirmed with recordings. |
+| `src/ui/signature_help.rs:46` | If a server names one parameter by its place and the next by its text, and both are called the same, the popup marks the first one twice. For `f(x,x)` with the labels `[2, 3]` and `"x"` the second `x` never lights up. The port does the same. Confirmed with recordings. |
 | `src/window.rs:1361` | Restoring a layout with one missing file loses the whole layout. The comment at line 1624 says that only happens when every file is missing. |
 | `src/window.rs:1540` | After an edit in another window, a wrapped line can stay scrolled past the cursor, as in recording 346 of `follow_edits.jsonl`. |
 | `src/window.rs:1810` | `set_active` with a number that doesn't exist leaves no window marked as active. |
@@ -319,6 +352,11 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/editor.rs:20293,22270` | If you switch to another window or file after `gd`, the answer still moves the cursor there. A `Ctrl-O` that waited for it then uses that window's list of jumps. Recorded for files in `a_definition_that_comes_late`. The port does the same. |
+| `src/editor.rs:20546` | If the file of a definition can't be opened, `gd` still moves the cursor to that line, but in the file you're in, and the error disappears. Found by Ada. The port does the same. |
+| `src/editor.rs:13564,13636` | If you close a file and open it again while a rename or a list of code actions is on its way, the server's edit can go into the wrong place of the new text. red compares names and counters, and the counter starts at 0 again. Found by Ada. The port refuses such an edit. |
+| `src/editor/signature_help.rs:252` | The answer about a call's parameters ends a counted insert, so `3i` adds the text only once if it comes before Escape. Suggestions had the same problem, which the port fixed. Found by Ada. The port does the same here. |
+| `src/editor.rs:25914`, `src/editor/signature_help.rs:98` | Turning the mouse wheel over another window can take the parameters of a call along into it. Found by Ada. The port does the same. |
 | `src/editor.rs:22062` | After `p` or `P` with `formatting.on_paste`, red asks the server to format the pasted lines before it tells the server about them. A server that checks the range against its text can refuse or format other lines. The port sends the same messages in the same order. |
 | `src/editor/buffer_do.rs:67` | `:wa` counts a buffer as written once it no longer looks changed. If you only added spaces at line ends, and another program has changed the file, red removes the spaces, refuses to write, and still says "wrote 1 buffer". `:wqa` then quits. Nothing of yours is lost. The port reports the conflict and stays open. |
 | `src/editor.rs` line 30634, `classify_git_status` | A file that was added to Git and then deleted from the folder counts as a conflict in the file tree. Git reports it as `AD`, which isn't one of its codes for conflicts. The port does the same. |
@@ -560,13 +598,16 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
 - **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found by Astra in the job `vimlet-edits-operator`.
 
-### red: five small ones in plugins, read in the code
+### red: eight small ones in plugins, read in the code
 
 - **`src/plugin/registry.rs:1630`:** the first use of a lazy command named `A B` splits the name at the space. Once the plugin is active, only the whole name matches. The port does the same.
 - **`src/plugin/registry.rs:2533` to `:2545`:** reload an active JSON-RPC plugin, and again with a missing dependency before the first new program has answered. The first program can still become active, and the error of the second reload disappears. The port does the same.
 - **`src/plugin/author/templates.rs:53` and `:95`:** `red plugin new a` can replace an empty folder `a` that another program creates at the same moment. The port refuses.
 - `before_exit_all` in `src/plugin/runtime.rs:4327`: if one plugin raises an error there, the plugins after it never hear that red quits. Ported as it is.
 - `src/editor/rendering.rs:3189`: in split windows, what plugins draw at the end of a line is measured with the tab width of the active buffer, also in windows with another file. Ported as it is.
+- `sync_compact_pane_views` in `src/editor.rs:5212`: in a narrow terminal, closing a panel that isn't on the screen tells its plugin that the panel is `visible`. Ported as it is.
+- `src/editor.rs:14664`: in a plugin's workspace, `Ctrl-A` acts like a plain `a`, and so do most other keys with Ctrl. Ported as it is.
+- `src/editor.rs:14988`: after `2j` in a panel with rows, the count stays, so the next key can use it again. Ported as it is.
 - **Status:** suspected. The workers noticed them while porting, and no test shows them yet.
 
 ### red 0.17.0: after a resize, plugins hear of the cursor too late
@@ -575,6 +616,19 @@ None of them loses work, and the port does the same unless noted.
 - **What happens:** the next motion reports the position from before the resize as its start. Until then a plugin can draw from old data. After a resize and a search, the indent guides mark the wrong block until you move the cursor.
 - **Status:** confirmed by a recording (`indent_guides_javascript_js_without_completion`, step 63). Harmless.
 - **The port** does the same.
+
+### red 0.17.0: an agent's file tools disagree about which files are off limits
+
+- **Ignored files outside a repository:** the walk behind `list_files` and `search_files` only counts `.gitignore` below a `.git`, as Git does. `read_file` counts it everywhere (`agent_context_path_is_ignored`, `src/workspace_access.rs`). So an agent finds a file in the list and then hears that it's "ignored by the workspace".
+- **Folders with a secret name:** for an inline request, everything in a folder such as `secrets/` is off limits. The agent pane only looks at the file's own name, so `list_files` and `search_files` show `secrets/value.c` with its text, without `allow_sensitive_paths`.
+- **Status:** confirmed by `red/agent/fixtures/projects.jsonl`. The port does the same.
+
+### red: a focused popup jumps away from the text when the terminal changes size
+
+- **Where:** `anchored_view` in `src/editor/surfaces.rs:36`. It asks `render_cursor_position` for the text's cursor, which answers nothing while a dialog has the focus. Then it takes the place inside the window for a place on the screen.
+- **What happens:** split the window, press `K` twice in the right one, and make the terminal larger or smaller. The popup moves to the left window. A popup without the focus stays where it belongs.
+- **Status:** confirmed with the recording `random_lookups_45`. The port does the same for now.
+- **Fix:** let `anchored_view` find the text's cursor whether or not a dialog has the focus.
 
 ## Rust libraries
 
@@ -756,6 +810,13 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** `regex.parse_runtime_bytes("foo|bar")?.info().required_literals` has both `foo` and `bar`.
 - **Status:** confirmed. Found by Ada in the job `search-bodies`.
 - **The port** uses the list only when it has a single entry.
+
+### `regex` refuses `[[:foo:]]`, which Rust accepts
+
+- **Where:** package `regex`, named classes inside of brackets
+- **What happens:** a name that doesn't exist, as in `[[:foo:]]`, is an error. Rust's `regex` reads it as a class of the letters `:`, `f` and `o` in a class.
+- **Status:** confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
+- **The port** shows an error for such a pattern in the search, where Rust red searches.
 
 ### `blood check` accepts a lock inside a lock that a native test refuses
 

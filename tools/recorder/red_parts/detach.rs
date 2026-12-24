@@ -1,5 +1,5 @@
 //! What a terminal that's attached to a detached red draws and sends, for `red/detach/fixtures/attached.jsonl`.
-//! `main_attach.rs` has these functions, cut out of red's `main.rs` by `record-parts`.
+//! `main_attach.rs` has these functions, cut out of red's `main.rs` by `copy-attach`.
 //!
 //! `["paint", [[how, delta, height], …], [bytes, …]]`: frames in a row, all with the same kept rows. `how` is `all`, `changed` or
 //! `resize`. `["failed", 0, bytes]`: a frame whose painting fails. `["key", key, event]`: the event is null if nothing gets sent.

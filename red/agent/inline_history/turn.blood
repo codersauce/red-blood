@@ -1,0 +1,234 @@
+// One request about a piece of code: the question, the answer, and what became of it. It's the only record of the
+// request, from the first keystroke to a session that opens next week (improvement 26). From src/inline_history.rs.
+namespace red.agent
+
+/// The longest question or answer that is kept.
+pub const MAX_ANSWER_BYTES: u64 = 64 * 1024
+
+/// Shown to the user.
+@derive(Eq)
+pub struct HistoryError { pub message: str }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum InlineTurnState {
+    Pending
+    /// The provider finished, but the editor hasn't applied the result.
+    Ready
+    Completed
+    Failed
+    Cancelled
+    Declined
+    Rejected
+}
+
+/// What happened to a completed change since.
+@derive(Copy, Eq, Default, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum InlineDisposition {
+    @std.Default(default)
+    Kept
+    Undone
+    Superseded
+}
+
+/// A place in a file. The editor keeps the buffer that belongs to it.
+@derive(Eq, std.Json)
+pub struct InlineLocation {
+    pub file: str
+    pub range: red.text.undo.TextRange
+    pub start_char: u64
+    pub end_char: u64
+    @std.Json(default)
+    pub detached: bool
+    @std.Json(default)
+    pub context_before: str
+    @std.Json(default)
+    pub context_after: str
+}
+
+/// Counts characters in the text after the edit, not in the buffer.
+@derive(Copy, Eq, std.Json)
+pub struct InlineChangeHunk {
+    pub start_char: u64
+    pub end_char: u64
+}
+
+@derive(Eq, std.Json)
+pub struct InlineChangeSummary {
+    pub hunks: Vec<InlineChangeHunk>
+    @std.Json(default)
+    pub hidden: bool
+}
+
+@derive(Eq, std.Json)
+pub struct InlineHistoryTurn {
+    /// The comment that this discussion started from.
+    @std.Json(omit_empty)
+    pub parent_comment: Option<InlineCommentContext>
+    /// False for a selection, and for turns from before a proposal could be wider.
+    @std.Json(default)
+    pub allow_expansion: bool
+    pub request_id: str
+    pub created_at_ms: u64
+    pub prompt: str
+    @std.Json(default)
+    pub answer: str
+    @std.Json(default)
+    pub answer_truncated: bool
+    /// What the agent looked at, one line each.
+    @std.Json(default)
+    pub context_reads: Vec<str>
+    /// What agent turns did that went on from here.
+    @std.Json(default, omit_empty)
+    pub agent_outcomes: Vec<InlineAgentOutcome>
+    pub before: str
+    pub original_range: red.text.undo.TextRange
+    pub location: InlineLocation
+    /// Where a wider proposal would go. It changes nothing before the user agrees.
+    @std.Json(omit_empty)
+    pub expanded_location: Option<InlineLocation>
+    pub state: InlineTurnState
+    @std.Json(default)
+    pub disposition: InlineDisposition
+    pub result: Option<InlineAssistResult>
+    pub error: Option<str>
+    pub transaction_id: Option<str>
+    @std.Json(omit_empty)
+    pub change_summary: Option<InlineChangeSummary>
+    pub session_id: Option<str>
+    @std.Json(default)
+    pub hidden_comments: Vec<u64>
+    @std.Json(default)
+    pub comment_fingerprints: Vec<Option<Vec<u8>>>
+    @std.Json(default)
+    pub comment_locations: Vec<InlineLocation>
+    @std.Json(default)
+    pub comment_source_ids: Vec<Option<str>>
+}
+
+pub fn InlineChangeSummary.new(before: str, after: str) -> InlineChangeSummary {
+    provide { std.sys.Clock.Fixed } {
+        let diff = red.editing.line_diff(before, after)
+        let hunks = [
+            InlineChangeHunk { start_char: range.start, end_char: range.end } for range in diff.changed_characters()
+        ]
+        InlineChangeSummary { hunks: move hunks, hidden: false }
+    }
+}
+
+pub fn InlineHistoryTurn.new(
+    request_id: str, prompt: str, before: str, move location: InlineLocation, now_ms: u64
+) -> InlineHistoryTurn {
+    let original_range = location.range
+    InlineHistoryTurn {
+        parent_comment: .None, allow_expansion: false, request_id: request_id.clone(), created_at_ms: now_ms,
+        prompt: prompt.clone(), answer: "", answer_truncated: false, context_reads: [], agent_outcomes: [],
+        before: before.clone(), original_range, location: move location, expanded_location: .None, state: .Pending,
+        disposition: .Kept, result: .None, error: .None, transaction_id: .None, change_summary: .None,
+        session_id: .None, hidden_comments: [], comment_fingerprints: [], comment_locations: [], comment_source_ids: []
+    }
+}
+
+/// The code as the agent left it.
+pub fn InlineHistoryTurn.reviewed(turn: InlineHistoryTurn) -> view str from { turn } {
+    if turn.result is .Some(result) && result.replacement is .Some(replacement) { return replacement }
+    turn.before
+}
+
+pub fn InlineHistoryTurn.has_code_change(turn: InlineHistoryTurn) -> bool {
+    turn.state == .Completed && turn.transaction_id.is_some() && turn.reviewed() != turn.before
+}
+
+pub fn InlineHistoryTurn.change_diff(turn: InlineHistoryTurn) -> str {
+    let after = turn.reviewed()
+    red.editing.printed_diff(
+        red.editing.DiffSide { name: "before inline edit", text: turn.before },
+        red.editing.DiffSide { name: "after inline edit", text: after }
+    )
+}
+
+/// Turns from older versions have none.
+pub fn InlineHistoryTurn.ensure_change_summary(mut turn: InlineHistoryTurn) {
+    if turn.change_summary.is_none() && turn.has_code_change() {
+        turn.change_summary = .Some(InlineChangeSummary.new(turn.before, turn.reviewed()))
+    }
+}
+
+/// Every place that an edit of the file moves.
+pub fn InlineHistoryTurn.change_locations(
+    mut turn: InlineHistoryTurn, change: (mut InlineLocation) -> () fails E
+) fails E {
+    change(mut turn.location)?
+    if turn.expanded_location is .Some(kept) {
+        let location = kept.clone()
+        change(mut location)?
+        turn.expanded_location = .Some(move location)
+    }
+    for location in mut turn.comment_locations { change(mut location)? }
+}
+
+/// The text before and after a change that isn't applied yet.
+pub fn InlineHistoryTurn.proposed_edit(turn: InlineHistoryTurn) -> Option<(view str, view str)> from { turn } {
+    if turn.state == .Completed { return .None }
+    let .Some(result) = turn.result else { return .None }
+    let .Some(replacement) = result.replacement else { return .None }
+    let before: view str = if result.expanded_scope is .Some(wider) { wider.before } else { turn.before }
+    if replacement == before { .None } else { .Some((before, replacement)) }
+}
+
+pub fn InlineHistoryTurn.proposal_description(turn: InlineHistoryTurn) -> str {
+    let heading = "Proposed edit · not applied"
+    if turn.result is .Some(result) && result.expanded_scope is .Some(wider) {
+        let range = turn.original_range
+        let last = range.end.line + (if range.end.character > 0 { 1 } else { 0 })
+        let lines = "${turn.location.file}:${wider.start_line}–${wider.end_line}"
+        heading = "Wider edit proposed · not applied\n\n$lines\n\nOriginal target: lines ${range.start.line + 1}–$last\n\nReason: ${wider.reason}"
+    }
+    if red.text.unicode_utils.trim_text(turn.answer).is_empty() { heading } else { "${turn.answer}\n\n$heading" }
+}
+
+/// What the conversation shows as the answer.
+pub fn InlineHistoryTurn.answer_text(turn: InlineHistoryTurn) -> str {
+    if turn.proposed_edit() is .Some((before, replacement)) {
+        let diff = red.editing.printed_diff(
+            red.editing.DiffSide { name: "before", text: before },
+            red.editing.DiffSide { name: "proposed", text: replacement }
+        )
+        return "${turn.proposal_description()}\n\n$diff"
+    }
+    if !red.text.unicode_utils.trim_text(turn.answer).is_empty() {
+        if turn.answer_truncated { return "${turn.answer}\n[answer exceeded the retained-text limit]" }
+        return turn.answer.clone()
+    }
+    if turn.result is .Some(result) {
+        if result.needs_agent is .Some(reason) { return reason.clone() }
+        let comments = std.text.join([comment.message.clone() for comment in result.comments], "\n\n")
+        if !comments.is_empty() { return comments }
+        if result.replacement is .Some(text) && text != turn.before { return "Applied the requested code change." }
+        return "No changes or comments needed."
+    }
+    turn.error.clone() ?? "Waiting for an answer…"
+}
+
+pub fn InlineHistoryTurn.status(turn: InlineHistoryTurn) -> str {
+    let outcomes = turn.agent_outcomes.len()
+    if outcomes > 0 { return turn.agent_outcomes[outcomes - 1].state.label() }
+    if turn.result is .Some(result) && turn.state is .Completed | .Ready {
+        if result.needs_agent.is_some() { return "needs Agent" }
+        if turn.state == .Ready && !result.changes_text(turn.before) { return "answered" }
+    }
+    match turn.state {
+        .Pending => "pending",
+        .Ready => "ready",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .Declined => "declined",
+        .Rejected => "not applied",
+        .Completed => match turn.disposition {
+            .Undone => "undone",
+            .Superseded => "superseded",
+            .Kept => if turn.has_code_change() { "applied" } else { "kept" },
+        },
+    }
+}

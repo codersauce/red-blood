@@ -44,6 +44,7 @@ priv fn process_scheduled_event(
     if event is .FocusGained && editor.screen.output.terminal_active {
         query_appearance(mut editor.screen.output.stdout)
     }
+    drop_waiting_tails(mut editor.plugins, event)
     if event is .Key(key) && key.kind is .Release { return ProcessedEvent.default() }
     if event is .Mouse(mouse) && mouse.kind is .Moved && editor.dialogs.current_dialog.is_none() {
         return ProcessedEvent.default()
@@ -59,9 +60,9 @@ priv fn process_scheduled_event(
     if event is .Resize(width, height) {
         editor.cancel_mouse_capture()
         resize_terminal_surface(
-            editor.documents, mut editor.screen, mut editor.dialogs, mut editor.changes, width, height,
-            mut editor.prompt.preferences, services.pickers
+            editor.documents, mut editor.screen, mut editor.changes, width, height
         )
+        resize_dialog(mut editor, services.pickers)
         note_change(mut editor.changes, .Everything)
         publish_resize(mut editor, services)?
         return ProcessedEvent.default()
@@ -83,7 +84,7 @@ pub fn Editor.handle_event(
     mut editor: Editor,
     event: tty.Event,
     now: red.config.NotificationTime
-) -> Option<red.config.KeyAction> needs { red.filetype.Callback, red.commands.CompletionPaths } fails { Error } {
+) -> Option<red.config.KeyAction> needs { LanguageLookup, red.commands.CompletionPaths, std.sys.Clock, std.sys.Random, red.editor.Clipboard } fails { Error } {
     editor.handle_event_with_runtime(event, .None, now)?
 }
 
@@ -122,32 +123,73 @@ priv fn handle_focus_event(
     true
 }
 
+/// What was true before resolving an input, which can change the mode or use up a waiting key.
+priv struct InputStart {
+    priv event: tty.Event
+    priv sensitive: bool
+    priv window: Option<red.editing.window.WindowId>
+    priv from_waiting: bool
+    priv had_repeater: bool
+    priv recording: bool
+    priv in_normal: bool
+    priv semantic_can_start: bool
+}
+
+/// An input to a panel that names commands of plugins that aren't loaded yet. Only the owner of the
+/// runtime can load them, and what the input does depends on where they may run.
+priv struct HeldInput {
+    priv start: InputStart
+    priv action: red.config.KeyAction
+}
+
 priv fn process_action_event(
     mut editor: Editor,
     event: tty.Event,
     services: Services
 ) -> ProcessedEvent needs { ActionServices, red.ui.FilterWorkers } fails { Error } {
-    let sensitive = editor.dialogs.current_dialog is .Some(dialog) && red.ui.Component.is_sensitive_input(dialog)
-    let window_before = editor.screen.window_manager.active_stable_window_id()
-    let from_waiting = editor.input.waiting_key_action.is_some()
-    let had_repeater = editor.input.repeater.is_some()
-    let recording = editor.input.file_vim.session.recording().is_some()
-    // Resolution can change the mode.
-    let started_in_normal = is_normal(editor.input.mode)
-    let semantic_can_start = started_in_normal || is_visual(editor.input.mode)
+    let start = InputStart {
+        event: event.clone(),
+        sensitive: editor.dialogs.current_dialog is .Some(dialog) && red.ui.Component.is_sensitive_input(dialog),
+        window: editor.screen.window_manager.active_stable_window_id(),
+        from_waiting: editor.input.waiting_key_action.is_some(),
+        had_repeater: editor.input.repeater.is_some(),
+        recording: editor.input.file_vim.session.recording().is_some(),
+        in_normal: is_normal(editor.input.mode),
+        semantic_can_start: is_normal(editor.input.mode) || is_visual(editor.input.mode)
+    }
+    let in_panel = has_focused_panel(editor)
     let resolved = resolve_scheduled_event(mut editor, event, .Some(services), services.now)?
+    if in_panel && plugins_attached(editor.plugins) && resolved is .Some(action) {
+        let pending: Vec<str> = []
+        panel_command_candidates(editor.plugins, action, mut pending)
+        if !pending.is_empty() {
+            editor.plugins.held_input = .Some(HeldInput { start: move start, action: action.clone() })
+            return ProcessedEvent.default()
+        }
+    }
+    run_resolved_event(mut editor, start, move resolved, services)?
+}
+
+/// Record the input, then run its action. Finish with the damage of an input that did nothing.
+priv fn run_resolved_event(
+    mut editor: Editor,
+    start: InputStart,
+    move resolved: Option<red.config.KeyAction>,
+    services: Services
+) -> ProcessedEvent needs { ActionServices } fails { Error } {
+    let event: view tty.Event = start.event
     if editor.input.finished_macro.take() is .Some(name) {
         mirror_recorded_macro(mut editor.registers, editor.input.file_vim, name)
     }
-    if !sensitive {
-        if recording && editor.input.file_vim.session.recording().is_some() {
+    if !start.sensitive {
+        if start.recording && editor.input.file_vim.session.recording().is_some() {
             record_macro_event(mut editor.input.file_vim, mut editor.notifications, event, services.now.monotonic)
         }
         record_semantic_change_event(editor.documents, mut editor.input, event, resolved,
-            started_in_normal, semantic_can_start)
+            start.in_normal, start.semantic_can_start)
     }
 
-    if window_before != editor.screen.window_manager.active_stable_window_id() {
+    if start.window != editor.screen.window_manager.active_stable_window_id() {
         note_change(mut editor.changes, .Everything)
     }
     let .Some(action) = resolved else {
@@ -167,12 +209,19 @@ priv fn process_action_event(
         return ProcessedEvent.default()
     }
     let navigation = is_plain_navigation(editor, action)
-    let drain = navigation && !from_waiting && !had_repeater
+    let drain = navigation && !start.from_waiting && !start.had_repeater
         && should_drain_repeated_motion(editor.input, event, action)
     let repeat_signature: Option<KeySignature> = if drain { key_signature(event) } else { .None }
     // Even a motion that goes nowhere ends a count, or the cursor's place at the end of a line.
     note_change(mut editor.changes, .Cursor)
-    let quit = dispatch_macro_binding(mut editor, event, action, services)?
+    let quit = dispatch_macro_binding(mut editor, event, action, services) catch {
+        error => {
+            if !error.from_server { fail error }
+            report_server_error(mut editor.notifications, error.message, services.now.monotonic)
+            note_change(mut editor.changes, .Everything)
+            false
+        },
+    }
     if editor.input.macro_playback.is_none() {
         finish_semantic_change_event(editor.documents, mut editor.input, editor.marks)
     }

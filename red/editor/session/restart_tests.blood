@@ -3,7 +3,8 @@
 namespace red.editor
 
 priv bundle RestartHost = {
-    std.sys.SystemFs, std.sys.Env.Test, red.assets.Data, red.filetype.Callback.Disabled, red.syntax.Trees.None, Clipboard.Memory,
+    std.sys.SystemFs, std.sys.Env.Test, red.assets.Data, red.filetype.Callback.Disabled, red.syntax.Trees.None,
+    red.syntax.highlighter.Queries, Clipboard.Memory,
     std.sys.Clock.Fixed, std.sys.Random.Live, std.os.Libc, RenameHost, std.tasks.PoolTasks
 }
 
@@ -63,24 +64,60 @@ test "session a journal that missed a change starts over with the next snapshot"
         let config = std.path.OsPath.from_str(dir.path())
         let root = config.join_str("sessions")
         let host = SessionHost.new()
-        let edited = try miss_a_change(host, config, root)
+        let edited = try play_before_crash(host, config, root, .None, false)
         SessionHost.close(move host)?
         (move edited)?
-
-        let ids = red.text.buffer.BufferIds.new()
-        let (owner, base) = red.session.SessionStore.resume_for_editor(root)?
-        let recovered = try recover_session_journal(owner, config, ids, move base, { _ => () })
-        red.session.EditorClaim.release(move owner)?
-        let (snapshot, first) = (move recovered)?
-        assert first is .Replayed { .. }
+        let snapshot = resume_after_crash(config, root)?
         assert snapshot.buffers[0].contents == "three two one value\n"
     }
 }
 
-priv fn miss_a_change(
-    host: SessionHost,
+// The lesson and the tour show their exercise in windows of their own.
+test "session a crash during practice brings back the user's windows and work, not the exercise" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let starts: [red.config.Onboarding] = [.StartLearnLesson, .StartTutorial(.Guided)]
+        for start in starts {
+            for left in [false, true] {
+                let dir = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let config = std.path.OsPath.from_str(dir.path())
+                let root = config.join_str("sessions")
+                let host = SessionHost.new()
+                let edited = try play_before_crash(host, config, root, .Some(start.clone()), left)
+                SessionHost.close(move host)?
+                (move edited)?
+                let snapshot = resume_after_crash(config, root)?
+                assert [each.contents.clone() for each in snapshot.buffers] == ["three two one value\n", "other\n"]
+                assert !(snapshot.window_layout.root is .Window { .. })
+            }
+        }
+    }
+}
+
+priv fn resume_after_crash(
     config: std.path.OsPath,
     root: std.path.OsPath
+) -> red.session.SessionSnapshot needs { RestartHost, std.r#test.Asserts } fails { Error } {
+    let ids = red.text.buffer.BufferIds.new()
+    let (owner, base) = red.session.SessionStore.resume_for_editor(root) catch { error => fail session_error(error) }
+    let recovered = try recover_session_journal(owner, config, ids, move base, { _ => () })
+    red.session.EditorClaim.release(move owner) catch { error => fail session_error(error) }
+    let (snapshot, first) = match move recovered {
+        .Ok(found) => found,
+        .Err(error) => fail session_error(error),
+    }
+    assert first is .Replayed { .. }
+    move snapshot
+}
+
+/// Types "one ", changes the text behind the journal's back, and types "three " after the next snapshot.
+priv fn play_before_crash(
+    host: SessionHost,
+    config: std.path.OsPath,
+    root: std.path.OsPath,
+    practice: Option<red.config.Onboarding>,
+    leave: bool
 ) needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
     let services = input_services()
     services.session = .Some(host)
@@ -93,6 +130,7 @@ priv fn miss_a_change(
     let replies = host.replies.sink()
     defer std.sync.Sink.release(move replies)
     assert requests.try_send(.Start(host.writer()?)).is_ok()
+    if practice.is_some() { let _ = editor.execute(.Windows(.SplitVertical), services)? }
     scope {
         let task = fork { write_whole_snapshots(requests, replies) }
         defer std.tasks.Task.join_ok(move task)
@@ -100,6 +138,11 @@ priv fn miss_a_change(
         persist_session_snapshot(mut editor, services, .Periodic)?
         // Snapshots that can't be read back only keep the journal from getting shorter.
         trim_after_snapshot(mut editor, services, .Err(.Journal("latest.json changed")))
+        if practice is .Some(start) {
+            let _ = editor.execute(.Onboarding(start.clone()), services)?
+            assert session_deadline(editor) == 0
+            let _ = editor.execute(.Edits(.InsertCharAtCursorPos(std.text.Char('x'))), services)?
+        }
         insert_as_action(mut editor, services, "one ")
         let assert .Some(written) = editor.documents.journal
         assert written.failure.is_none() && written.waiting.is_empty()
@@ -109,6 +152,13 @@ priv fn miss_a_change(
         // Nobody tells the journal about this one.
         editor.documents.buffers[0].insert_str(0, 0, "two ")
         assert journal_lost_track(editor)
+        if practice.is_some() {
+            // Opening a file while the journal is blocked still has to reach the snapshot.
+            let assert .Some(journal) = editor.documents.journal.take()
+            block_journal(mut journal, "missed a change")
+            editor.documents.journal = .Some(move journal)
+            push_buffer(mut editor.documents, red.text.buffer.Buffer.new(services.buffer_ids, .None, "other\n"))
+        }
         services.now.monotonic += DEFAULT_SESSION_SNAPSHOT_INTERVAL
         persist_session_snapshot(mut editor, services, .Periodic)?
         let assert .Some(journal) = editor.documents.journal
@@ -116,6 +166,13 @@ priv fn miss_a_change(
         let assert .Some(after) = editor.sessions
         assert after.position.stream == stream
 
+        if leave && practice is .Some(start) {
+            let quit: red.config.Onboarding = if start is .StartLearnLesson { .ExitLearnLesson } else { .ExitTutorial }
+            let _ = editor.execute(.Onboarding(move quit), services)?
+            assert buffer_count(editor.documents) == 2 && editor.screen.window_manager.window_count() == 2
+            services.now.monotonic += DEFAULT_SESSION_SNAPSHOT_INTERVAL
+            persist_session_snapshot(mut editor, services, .Periodic)?
+        }
         insert_as_action(mut editor, services, "three ")
     }
 }

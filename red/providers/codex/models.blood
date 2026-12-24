@@ -1,0 +1,160 @@
+// The model catalog, and the model of a conversation. None of it changes the user's own configuration, nor what red's
+// tools may do. From src/codex/models.rs.
+namespace red.providers
+
+/// A catalog that arrives in pages.
+pub struct ModelSearch {
+    id: red.agent.QueryId
+    purpose: CatalogPurpose
+    models: Vec<red.agent.ModelOption> = []
+    cursors: Set<str> = Set.new()
+}
+
+pub enum CatalogPurpose {
+    Catalog
+    /// The configuration names no model, so the catalog's default counts.
+    Default { provider: Option<str>, effort: Option<str> }
+}
+
+priv const MAX_MODELS: u64 = 4096
+priv const MAX_MODEL_PAGES: u64 = 100
+
+pub fn CodexWorker.read_default_model(mut worker: CodexWorker, id: red.agent.QueryId, cwd: std.path.OsPath) {
+    worker.ask("config/read", config_params(cwd), .DefaultModel { id })
+}
+
+priv fn config_params(cwd: std.path.OsPath) -> std.json.Value {
+    json_object([("includeLayers", .Bool(false)), ("cwd", json_path(cwd))])
+}
+
+pub fn CodexWorker.list_models(mut worker: CodexWorker, move search: ModelSearch, cursor: Option<str>) {
+    let params = json_object([
+        ("limit", std.json.Value.from_u64(100)), ("cursor", json_optional(cursor)), ("includeHidden", .Bool(false))
+    ])
+    worker.ask("model/list", move params, .Models(move search))
+}
+
+pub fn CodexWorker.set_model(
+    mut worker: CodexWorker, id: red.agent.QueryId, session: str, selection: red.agent.ModelSelection
+) {
+    let known = worker.sessions.get_view(session)
+    let is_blank = red.text.unicode_utils.trim_text(selection.model).is_empty()
+    if is_blank || !(known is .Some(found) && found.work is .Agent) {
+        worker.reply(id, .SetModel, .Err("Agent conversation is no longer available"))
+        return
+    }
+    let previous: Option<red.agent.ModelInfo> = if known is .Some(found) { found.model.clone() } else { .None }
+    let params = std.json.object()
+    params.push("threadId", json_text(session))
+    params.push("model", json_text(selection.model))
+    if selection.effort is .Some(effort) { params.push("effort", json_text(effort)) }
+    worker.ask("thread/settings/update", params.finish(), .SetModel {
+        id, session: session.clone(), selection: selection.clone(), previous: move previous
+    })
+}
+
+priv fn model_failure(message: std.json.Value) -> Option<str> {
+    let error = message.get_view("error")?
+    .Some(text_at(error, "message") ?? "Codex model request failed")
+}
+
+pub fn CodexWorker.default_model_read(mut worker: CodexWorker, id: red.agent.QueryId, message: std.json.Value) {
+    if model_failure(message) is .Some(reason) { return worker.reply(id, .DefaultModel, .Err(move reason)) }
+    let config = json_at(message, "result/config")
+    if !(config is .Some(known) && known.is_object()) {
+        return worker.reply(id, .DefaultModel, .Err("Codex returned invalid model configuration"))
+    }
+    let provider = nonempty_at(message, "result/config/model_provider")
+    let effort = nonempty_at(message, "result/config/model_reasoning_effort")
+    if nonempty_at(message, "result/config/model") is .Some(model) {
+        let info = red.agent.ModelInfo { model: move model, provider: move provider, effort: move effort }
+        return worker.reply(id, .DefaultModel, .Ok(.Model(.Default(move info))))
+    }
+    let purpose: CatalogPurpose = .Default { provider: move provider, effort: move effort }
+    worker.list_models(ModelSearch { id, purpose: move purpose }, .None)
+}
+
+pub fn CodexWorker.model_page(mut worker: CodexWorker, move asked: ModelSearch, message: std.json.Value) {
+    let search = move asked
+    if model_failure(message) is .Some(reason) { return worker.finish_models(search, .Err(move reason)) }
+    let .Ok(page) = try items_at(message, "result/data") else {
+        return worker.finish_models(search, .Err("Codex returned an invalid model catalog"))
+    }
+    for entry in page {
+        let .Some(option) = model_option(entry) else { continue }
+        let name = option.model()
+        if !search.models.any({ known => known.model() == name }) { search.models.push(move option) }
+    }
+    let cursor = text_at(message, "result/nextCursor") ?? ""
+    if cursor.is_empty() {
+        let result = found_models(search)
+        return worker.finish_models(search, move result)
+    }
+    let too_many = search.models.len() > MAX_MODELS || search.cursors.len() >= MAX_MODEL_PAGES
+    if too_many || !search.cursors.insert(cursor.clone()) {
+        return worker.finish_models(search, .Err("Codex model catalog pagination did not finish"))
+    }
+    worker.list_models(move search, .Some(move cursor))
+}
+
+priv fn CodexWorker.finish_models(
+    mut worker: CodexWorker, search: ModelSearch, move result: Result<red.agent.ModelResult, str>
+) {
+    let kind: red.agent.QueryKind = if search.purpose is .Catalog { .ListModels } else { .DefaultModel }
+    match move result {
+        .Ok(found) => worker.reply(search.id, kind, .Ok(.Model(move found))),
+        .Err(reason) => worker.reply(search.id, kind, .Err(move reason)),
+    }
+}
+
+priv fn found_models(search: ModelSearch) -> Result<red.agent.ModelResult, str> {
+    let .Default { provider, effort } = search.purpose else { return .Ok(.Catalog(search.models.clone())) }
+    for option in search.models {
+        if !option.is_default() { continue }
+        let chosen = effort.clone()
+        if chosen.is_none() { chosen = nonempty_at(option.wire, "defaultReasoningEffort") }
+        return .Ok(.Default(red.agent.ModelInfo {
+            model: option.model(), provider: provider.clone(), effort: move chosen
+        }))
+    }
+    .Err("Codex did not return a default model")
+}
+
+/// Codex accepts a change without saying what it made of it. Its own message about the new settings does, and only
+/// counts if it came or if it already says what was asked for.
+pub fn CodexWorker.model_set(
+    mut worker: CodexWorker, id: red.agent.QueryId, session: str, selection: red.agent.ModelSelection,
+    previous: Option<red.agent.ModelInfo>, message: std.json.Value
+) {
+    if model_failure(message) is .Some(reason) { return worker.reply(id, .SetModel, .Err(move reason)) }
+    let current: Option<red.agent.ModelInfo> = if worker.sessions.get_view(session) is .Some(found) {
+        found.model.clone()
+    } else {
+        .None
+    }
+    let confirmed = current != previous || (current is .Some(info) && info.model == selection.model
+        && (selection.effort.is_none() || info.effort == selection.effort))
+    worker.reply(id, .SetModel, .Ok(.Model(.Selected(if confirmed { move current } else { .None }))))
+}
+
+/// Codex's settings of a conversation changed.
+pub fn CodexWorker.settings_updated(mut worker: CodexWorker, params: std.json.Value) {
+    let .Some(session) = text_at(params, "threadId") else { return }
+    let .Some(settings) = json_at(params, "threadSettings") else { return }
+    let .Some(model) = model_info(settings) else { return }
+    if !(worker.sessions.get_view(session) is .Some(found) && found.work is .Agent) { return }
+    if worker.sessions.get_view(session) is .Some(found) && found.model == .Some(model.clone()) { return }
+    worker.change_session(session) { mut found, mut _permits => found.model = .Some(model.clone()) }
+    worker.tell_session(.ModelChanged { session: session_id(session), model: move model })
+}
+
+/// This turn runs on another model than the chosen one.
+pub fn CodexWorker.model_rerouted(mut worker: CodexWorker, params: std.json.Value) {
+    let .Some(session) = text_at(params, "threadId") else { return }
+    let .Some(turn) = text_at(params, "turnId") else { return }
+    let model = text_at(params, "toModel") ?? ""
+    let .Some(found) = worker.sessions.get_view(session) else { return }
+    let runs = found.work is .Agent && found.running == .Some(turn)
+    if model.is_empty() || !runs { return }
+    worker.tell_session(.ModelRerouted { session: session_id(session), model: move model })
+}

@@ -1,0 +1,89 @@
+// What changed in a file since the last commit, with unsaved changes. From src/inline_context.rs.
+namespace red.agent
+
+priv const GIT_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Git reads these before its arguments, and red may run in a hook that sets them.
+priv const GIT_LOCATION_VARIABLES: [str; 5] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+]
+
+/// Without these, a repository's settings could make Git run a command to fetch what's missing.
+priv const GIT_SAFETY_VARIABLES: [(str, str); 3] = [
+    ("GIT_NO_LAZY_FETCH", "1"), ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_TERMINAL_PROMPT", "0"),
+]
+
+/// Runs only commands of Git that read: no shell, no hook, no driver for diffs, and nothing gets fetched.
+priv fn context_git_diff(
+    snapshot: InlineContextSnapshot, path: str
+) -> std.json.Value needs { std.sys.Fs, std.os.Libc, std.sys.Env, red.system.children.Programs } fails { ToolError } {
+    let current = read_context_text(snapshot, path)?
+    let commit = context_git(snapshot.root, ["rev-parse", "--verify", "HEAD^{commit}"], 256)?.trim()
+    let prefix = context_git(snapshot.root, ["rev-parse", "--show-prefix"], 4096)?
+    while prefix.ends_with("\n") { prefix = prefix[..prefix.len() - 1].clone() }
+    let object = "$commit:$prefix${current.path}"
+    let size = context_git(snapshot.root, ["cat-file", "-s", object.clone()], 64) catch {
+        _ => fail ToolError { message: "file is not available at HEAD" }
+    }
+    let bytes = std.num.parse_u64(size.trim()) catch {
+        _ => fail ToolError { message: "invalid digit found in string" }
+    }
+    if bytes > MAX_CONTEXT_FILE_BYTES { fail ToolError { message: "committed file exceeds the 512 KiB limit" } }
+    let before = context_git(snapshot.root, ["cat-file", "blob", object], MAX_CONTEXT_FILE_BYTES)?
+    if before.contains("\0") { fail ToolError { message: "committed file contains binary data" } }
+
+    let (old_name, new_name) = ("HEAD/${current.path}", "current/${current.path}")
+    let diff = red.editing.printed_diff(
+        red.editing.DiffSide { name: old_name, text: before },
+        red.editing.DiffSide { name: new_name, text: current.content }
+    )
+    let answer = std.json.object()
+    answer.push("path", .Str(current.path.clone()))
+    answer.push("base_commit", .Str(move commit))
+    push_context_source(mut answer, current)
+    answer.push("unsaved", .Bool(current.dirty))
+    answer.push("diff", .Str(bounded_prefix(diff, MAX_CONTEXT_TEXT_BYTES)))
+    answer.push("truncated", .Bool(diff.len() > MAX_CONTEXT_TEXT_BYTES))
+    answer.finish()
+}
+
+priv fn context_git(
+    root: std.path.OsPath, arguments: [str], limit: u64
+) -> str needs { std.sys.Env, red.system.children.Programs } fails { ToolError } {
+    let argv: Vec<std.bytes.Bytes> = [git_bytes("git"), git_bytes("--no-optional-locks"), git_bytes("-C")]
+    argv.push(std.path.OsPath.into_bytes(root.clone()))
+    for argument in arguments { argv.push(git_bytes(argument)) }
+    let spec = red.system.children.Spec {
+        argv: move argv, env: .Replace(git_environment()), stderr: .Null, timeout_ns: .Some(GIT_TIMEOUT_NS)
+    }
+    let captured = red.system.children.run_captured(move spec, "", limit) catch {
+        _ => fail ToolError { message: "could not start Git" }
+    }
+    if captured.too_long { fail ToolError { message: "Git context exceeds the output limit" } }
+    let ending = captured.completion
+    match ending.error {
+        .Some(.TimedOut) => fail ToolError { message: "Git context timed out" },
+        .Some(.Spawn(_)) => fail ToolError { message: "could not start Git" },
+        _ => {},
+    }
+    if ending.error.is_some() || ending.stdout_error.is_some() || !(ending.status is .Some(.Code(0))) {
+        fail ToolError { message: "Git context is unavailable" }
+    }
+    std.text.from_utf8(captured.stdout) catch { _ => fail ToolError { message: "committed file is not UTF-8" } }
+}
+
+priv fn git_environment() -> Vec<std.sys.EnvEntryBytes> needs { std.sys.Env } {
+    let variables = std.sys.Env.snapshot()
+    for name in GIT_LOCATION_VARIABLES { variables = std.sys.EnvMap.unset(move variables, name) }
+    // Git reads the first one of a name, so the user's own has to go.
+    for (name, _) in GIT_SAFETY_VARIABLES { variables = std.sys.EnvMap.unset(move variables, name) }
+    let entries = variables.entries_bytes()
+    for (name, value) in GIT_SAFETY_VARIABLES { entries.push(git_variable(name, value)) }
+    move entries
+}
+
+priv fn git_variable(name: str, value: str) -> std.sys.EnvEntryBytes {
+    std.sys.EnvEntryBytes { key: git_bytes(name), value: git_bytes(value) }
+}
+
+priv fn git_bytes(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }

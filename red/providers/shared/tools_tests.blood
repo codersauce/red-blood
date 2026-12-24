@@ -1,0 +1,104 @@
+// The rules of the shared tool runner. Codex's recordings run it too, one call at a time.
+namespace red.providers
+
+priv fn runner_for(one_at_a_time: bool) -> ToolRunner<str> {
+    ToolRunner.new(ToolSource { backend: .Codex, run: 1 }, ToolRules { one_at_a_time, timeout_message: "too late" })
+}
+
+priv fn tool_caller(permit: Permit) -> ToolCaller {
+    ToolCaller {
+        session: red.agent.SessionId { raw: "s" }, turn: .None, permit, root: std.path.OsPath.from_str("/w"),
+        allow_sensitive_paths: false
+    }
+}
+
+priv fn start_read(mut runner: ToolRunner<str>, permit: Permit, origin: str, now: u64) needs { AgentFiles } {
+    runner.start(tool_caller(permit), "read_file", parsed("{'path':'a.rs'}"), now, origin.clone())
+}
+
+test "Codex's calls reach the editor one after the other, Claude's at the same time" {
+    provide { FilesNever } {
+        for one_at_a_time in [true, false] {
+            let runner = runner_for(one_at_a_time)
+            let permit = runner.permits.issue()
+            start_read(mut runner, permit, "first", 0)
+            start_read(mut runner, permit, "second", 0)
+            let assert .Some((first, _)) = runner.next_request()
+            assert runner.next_request().is_none() == one_at_a_time
+            runner.answer(first, .Ok(parsed("{'content':'x'}")))
+            let assert .Some(done) = runner.next_finished(5)
+            assert done.origin == "first" && done.elapsed_ns == 5 && done.result.is_ok()
+            assert runner.next_request().is_some() == one_at_a_time
+        }
+    }
+}
+
+test "a call that can't be read is over at once" {
+    provide { FilesNever } {
+        let runner = runner_for(false)
+        let permit = runner.permits.issue()
+        runner.start(tool_caller(permit), "make_coffee", parsed("{}"), 0, "coffee")
+        assert runner.next_request().is_none()
+        let assert .Some(done) = runner.next_finished(0)
+        assert done.result.is_err() && !done.revoked
+        assert runner.len() == 0
+    }
+}
+
+test "each kind of call has its own time" {
+    provide { FilesNever } {
+        let runner = runner_for(false)
+        let permit = runner.permits.issue()
+        runner.start(
+            tool_caller(permit), "write_file", parsed("{'path':'a','content':'b','expected_revision':1}"), 0, "write"
+        )
+        assert runner.deadline() == .Some(600 * SECOND)
+        runner.start_editor_call(tool_caller(permit), .ApproveNative { message: "May I?" }, SECOND, "ask")
+        assert runner.deadline() == .Some(600 * SECOND)
+        start_read(mut runner, permit, "read", 2 * SECOND)
+        assert runner.deadline() == .Some(32 * SECOND)
+        assert runner.next_finished(32 * SECOND - 1).is_none()
+        let assert .Some(late) = runner.next_finished(32 * SECOND)
+        assert late.origin == "read" && late.result == .Err("too late")
+        assert runner.next_finished(32 * SECOND).is_none()
+    }
+}
+
+test "nothing of a stopped turn starts, and an open call isn't live anymore" {
+    provide { FilesNever } {
+        let runner = runner_for(false)
+        let stopped = runner.permits.issue()
+        let next = runner.permits.issue()
+        start_read(mut runner, stopped, "open", 0)
+        let assert .Some((open, _)) = runner.next_request()
+        assert runner.is_live(open)
+        start_read(mut runner, stopped, "waiting", 0)
+        start_read(mut runner, next, "next turn", 0)
+        runner.permits.revoke(stopped)
+        assert !runner.is_live(open)
+        let assert .Some((ticket, _)) = runner.next_request()
+        assert runner.is_live(ticket)
+        let assert .Some(waiting) = runner.next_finished(0)
+        assert waiting.origin == "waiting" && waiting.revoked
+        assert waiting.result == .Err("inactive agent turn")
+        // The editor still says how the open one went.
+        runner.drop_request(open)
+        let assert .Some(ended) = runner.next_finished(0)
+        assert ended.origin == "open" && ended.revoked && ended.result.is_err()
+    }
+}
+
+test "an answer that comes too late changes nothing" {
+    provide { FilesNever } {
+        let runner = runner_for(false)
+        let permit = runner.permits.issue()
+        start_read(mut runner, permit, "read", 0)
+        let assert .Some((ticket, _)) = runner.next_request()
+        let assert .Some(_) = runner.next_finished(30 * SECOND)
+        runner.answer(ticket, .Ok(.Null))
+        assert runner.next_finished(31 * SECOND).is_none()
+        start_read(mut runner, permit, "forgotten", 0)
+        runner.abandon()
+        assert runner.len() == 0 && runner.next_request().is_none() && runner.deadline().is_none()
+    }
+}

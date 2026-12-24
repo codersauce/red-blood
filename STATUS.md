@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at half past 4 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at a quarter past 6 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -10,7 +10,18 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
-**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`, which also holds `phase-6-hover`. The panels are done, and the editor's side is written and gets its tests.
+**Now: the findings of the audit** (`AUDIT.md` in the audit's worktree), in the user's order. They come before the rest of phase 9.
+
+| Who | What |
+|---|---|
+| This session | A2 with A7 (a folder of its own for the port, done), B6, B7, B8 to B11, the lines for `PLAN.md`, `:update` (phase 11), and W20 before the release |
+| Port catch-up | B4 and A3 first, as one small PR. Then B12, B13, the completions for PowerShell and Elvish, `:w ~bob/x`, B14, B2, A4, B15, B16, B17 |
+| Port syntax | `:explore` with its keys and clicks (phase 5), B5, A6, and what the audit found in its own areas |
+
+- A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
+- B6 and B7 change `red/editor/session/snapshot.blood`, `red/session/old_sessions.blood` and `red/session/journal/set_aside.blood`
+
+**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". Only `:update` is missing.
 
 - `red/onboarding/`, `red/ui/onboarding/`, `red/editor/onboarding/` (new), `red/ui/{dialogs,ui}.blood` and `red/ui/markdown/renderer.blood`
 - A few lines each in `red/editor`: `construct`, `interactive_turns`, `run_loop`, `service_background`, `state/{editor,screen,services}`, `actions/{dispatch,execute,pickers}`, `edit/blocks`, `input/modes`, `panes/layout`, `prompt/{commands,ex_commands}`, `rendering/{frame,motion,splash}`, `session/snapshot`, `detached/core`
@@ -24,9 +35,22 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
 - **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
 
+**For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
+
+- **No test should fail on `main` any more.** The three of `phase-10` that failed on Linux are fixed since `phase-11` came in. If your PR shows one, merge `main` first.
+- **`tools/recorder/setup` works again,** also since `phase-11`. Before that it stopped at a change that two patches made.
+- **`tools/check-editor` needs 16 GB,** so start it with `tools/limited --gb 16 --seconds 580`. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
+- **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
+- **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
+
+  | Job | Time | Most memory | `.blood` | `~/.cache/blood` | `/opt/blood` |
+  |---|---|---|---|---|---|
+  | All packages but the editor | 5:51 | 6.9 GB | 4.7 GB | 2.3 GB | 241 MB |
+  | The editor's tests, three parts at once | 11:24 | 7.2 GB | 9.0 GB | 7.4 GB | 241 MB |
+
 **For everybody: `red/assets/files.c` looks different now,** because `make-embed` changed (5e8a0531). If it conflicts in a merge, take either side and run `pkg/embed/make-embed -o red/assets/files.c bundled` again.
 
-**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. It's reviewed and on `main` (5f8eaf7d). What's missing: the comparison of speed on a quiet Mac. The test that closes the terminal at random points comes with `phase-11`.
+**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. It's reviewed and on `main` (5f8eaf7d). What's missing: the comparison of speed on a quiet Mac.
 
 - `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
 - **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
@@ -73,12 +97,26 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`tools/check-sessions` reads the screen while it types,** as a terminal does. It used to type first, and then both sides waited for each other. No check got looser. Commit 8281feec.
 - **OpenAI refused Ada's review of the detached session's owner** as a possible security risk. I didn't send it again in other words. A separate Claude that hadn't seen my reasoning reviewed it instead. It found no way to lose text, hang for good or get in without the token. Its three findings are fixed: big frames left in pieces with a pause after each, a session that was ending used a whole processor core for up to 5 seconds if its client had stalled, and a crashed client recommended `--resume` although the session went on.
 - **`tools/test-parts` lets a part use 18 GB instead of 15.** Compiling five files of `red/editor` needs slightly more than 15 now. The limit only stops a program that runs away. The time limits stay.
+- **The guided tour goes on after the `u` it asks for.** Rust red's tour doesn't notice that key and stays at "press u to undo" (`BUGS.md`). Following it would copy a bug. Commit 15a241f7.
+- **A lesson doesn't start while a file waits for its formatter,** and says so. In Rust red the lesson seems to swallow that save. A language server that wants to change files during a lesson gets a no instead of no answer, and a plugin can't show a preview until the lesson is over. Commit 15a241f7.
+- **During a lesson, changes to your own files still reach the crash journal,** for example from a running shell filter. Only the practice text stays out. Rust red has no journal, so this is about the port's own promise. Commit 15a241f7.
+- **A crash or a quit during a lesson brings back your own windows, not the exercise.** Your windows wait aside meanwhile, and every snapshot saves those. Closing your last file during a lesson opens an empty one, so that recovery always has a file of yours. Commits 10692b7e, 8a018ad8 and 654184c0.
+- **After the guided tour you come back to the same file and zoomed pane.** Rust red remembers the file by its place in the list, so deleting a file during the tour can bring you back to its neighbor. It also forgets the zoom. What you copy in the tour stays in your registers, and the cursors of the windows put aside don't follow a file that changes meanwhile. Both as in Rust red. Commit 10692b7e.
+- **The port has its own folder now, `~/.config/red-blood`,** as decision 2 in `PLAN.md` says. Its first start copies `config.toml`, `preferences.json`, your themes and loose files in `plugins/`, and tells you so. Where the plan was silent, I decided:
+  - Sessions, histories, plugin data, grammars and installed packages stay with Rust red. So the port can't resume a session of the installed red, or the other way around.
+  - A linked `config.toml` becomes a file of its own, so a change in the port doesn't reach your dotfiles.
+  - Tools for language servers go to `~/.local/share/red-blood` in the same way, or below `XDG_DATA_HOME`.
+  - If the copy fails, the port starts with its defaults, says why, and tries again the next time.
+  - Rust red's folder stays the same, down to its timestamps. `tools/check-editor FILE own_folder` checks that with the real program.
+- **Without `HOME`, as in a cron job, the port takes the account's home folder,** as Rust red does. It used to crash (A7 of the audit).
+- **`tools/check-sessions` waits until the text is on the screen before it closes the terminal.** It used to wait a second, which was too short on a full Mac. It also lets the next client try again for up to 5 seconds, because both versions refuse one until they have read that the last one is gone. The rest of the check is the same, and it kept every line of 80 closed terminals. Commit 654184c0.
 
 ## New bugs in your installed red
 
 All of them are at the top of `BUGS.md`. The third session lists more in `STATUS-plugins.md`.
 
 - **Starting a detached session again after a crash deletes its unsaved text.** `red --detach` starts over in the same folder, and your second edit removes the old snapshot. Until it's fixed, run `red --resume` first.
+- **The guided tour of `:tutorial` stays at "press u to undo".** `:tutorial next` goes on.
 - **A damaged PNG in a Markdown file crashes red 0.17.0,** also when the picture comes from a web address. So somebody else's file can end your editor. It takes a PNG made for that. `markdown_images = "off"` avoids it.
 - **red 0.17.0 crashes on a Markdown table with a split flag,** such as ``🇦`🇧🇨`|`` followed by `-|`. It's rare, but red ends as soon as it opens such a file. `--resume` works afterwards.
 - **Saving with a formatter can write another buffer's text,** in an unusual order of steps.

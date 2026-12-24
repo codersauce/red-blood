@@ -1,0 +1,207 @@
+// A conversation with a Claude Code of its own, from its lock to its end. From src/claude/session.rs:120.
+//
+// The Rust runs a task for each. Here the editor's loop calls `advance`, which never waits (improvement 3).
+namespace red.providers
+
+pub struct ClaudeConversation {
+    priv id: str
+    /// The workspace, without links.
+    priv root: std.path.OsPath
+    priv resume: bool
+    priv model: Option<red.agent.ModelSelection>
+    /// Tells its tool calls from those of any other conversation.
+    priv run: u64
+    /// Two windows of red can show the same conversation, but only one can go on with it.
+    priv lock: Option<red.system.private_storage.KeptLock> = .None
+    // One after the other: red reads what was said before, starts Claude, and then talks with it.
+    priv reading: Option<AgentJobId> = .None
+    priv history: Option<red.agent.RestoredHistory> = .None
+    priv start: Option<ClaudeStart> = .None
+    priv start_deadline: u64 = 0
+    priv pipe: Option<ClaudePipe> = .None
+    pub session: Option<ClaudeSession> = .None
+    /// Why it ended.
+    priv problem: Option<str> = .None
+}
+
+pub bundle ClaudeNeeds = {
+    red.system.json_rpc.MessagePrograms, AgentFiles, std.sys.Fs, std.os.Libc, std.sys.Env
+}
+
+/// Nothing fails here. What goes wrong is told like a loss later on.
+pub fn ClaudeConversation.open(
+    launch: ClaudeLaunch, root: std.path.OsPath, id: str, resume: bool, model: Option<red.agent.ModelSelection>,
+    run: u64, now: u64
+) -> ClaudeConversation needs { ClaudeNeeds } {
+    let conversation = ClaudeConversation {
+        id: id.clone(), root: root.clone(), resume, model: model.clone(), run
+    }
+    conversation.begin(launch, now) catch { ClaudeFault { message } => conversation.end(message) }
+    conversation
+}
+
+priv fn ClaudeConversation.begin(
+    mut conversation: ClaudeConversation, launch: ClaudeLaunch, now: u64
+) needs { ClaudeNeeds } fails { ClaudeFault } {
+    conversation.lock = .Some(lock_conversation(launch.locks, conversation.id)?)
+    if !conversation.resume { return conversation.start_program(launch, now)? }
+    let settings = launch.settings.clone() ?? fail ClaudeFault { message: NO_CLAUDE_SETTINGS.clone() }
+    conversation.reading = .Some(AgentFiles.start(.Transcripts(.Read(TranscriptPlace {
+        settings: move settings, root: conversation.root.clone(), session: conversation.id.clone()
+    }))))
+}
+
+priv fn lock_conversation(
+    folder: std.path.OsPath, id: str
+) -> red.system.private_storage.KeptLock needs { std.sys.Fs, std.os.Libc } fails { ClaudeFault } {
+    red.system.private_storage.ensure_private_directory(folder, "Claude session locks") catch {
+        error => fail ClaudeFault { message: storage_problem(error) }
+    }
+    let claimed = red.system.private_storage.WorkspaceLock.try_acquire(folder.join_str("$id.lock")) catch {
+        error => fail ClaudeFault { message: red.system.utils.io_message(error.kind) }
+    }
+    let .Some(lock) = move claimed else {
+        fail ClaudeFault { message: "Claude conversation is open in another Red window" }
+    }
+    red.system.private_storage.WorkspaceLock.keep(move lock)
+}
+
+priv fn ClaudeConversation.start_program(
+    mut conversation: ClaudeConversation, launch: ClaudeLaunch, now: u64
+) needs { ClaudeNeeds } fails { ClaudeFault } {
+    let purpose = ClaudePurpose.Conversation {
+        session: conversation.id.clone(), resume: conversation.resume, model: conversation.model.clone()
+    }
+    conversation.start = .Some(ClaudeStart.new(launch, conversation.root, move purpose)?)
+    conversation.start_deadline = now + CLAUDE_TIMEOUT_NS
+}
+
+/// Takes what Claude said and sends what's due. True if there's more to take right away.
+pub fn ClaudeConversation.advance(
+    mut conversation: ClaudeConversation, launch: ClaudeLaunch, now: u64
+) -> bool needs { ClaudeNeeds } {
+    if conversation.has_ended() { return false }
+    conversation.go_on(launch, now) catch { ClaudeFault { message } => {
+        conversation.end(message)
+        false
+    } }
+}
+
+priv fn ClaudeConversation.go_on(
+    mut conversation: ClaudeConversation, launch: ClaudeLaunch, now: u64
+) -> bool needs { ClaudeNeeds } fails { ClaudeFault } {
+    if conversation.reading is .Some(job) {
+        let .Some(answer) = AgentFiles.take(job) else { return false }
+        conversation.reading = .None
+        let .History(.Ok(history)) = answer else {
+            fail ClaudeFault { message: "Cannot resume this Claude conversation in the current workspace" }
+        }
+        conversation.history = .Some(history)
+        conversation.start_program(launch, now)?
+    }
+    if conversation.start.is_some() {
+        if now >= conversation.start_deadline { fail ClaudeFault { message: "Claude Code startup timed out" } }
+        return conversation.go_on_starting(launch, now)?
+    }
+    let (.Some(taken), .Some(known)) = (conversation.pipe.take(), conversation.session.take()) else { return false }
+    let (pipe, session) = (move taken, move known)
+    let more = try session.talk(mut pipe, now)
+    conversation.pipe = .Some(move pipe)
+    conversation.session = .Some(move session)
+    more?
+}
+
+priv fn ClaudeConversation.go_on_starting(
+    mut conversation: ClaudeConversation, launch: ClaudeLaunch, now: u64
+) -> bool needs { ClaudeNeeds } fails { ClaudeFault } {
+    let .Some(taken) = conversation.start.take() else { return false }
+    let start = move taken
+    match start.advance(now) {
+        .Waiting => conversation.start = .Some(move start),
+        .Failed(message) => {
+            start.release()
+            fail ClaudeFault { message: message.clone() }
+        },
+        .Ready(catalog) => {
+            let session = ClaudeSession.new(
+                conversation.id, conversation.root, launch.allow_sensitive_paths, catalog.info, conversation.run, now
+            )
+            let named = session_id(conversation.id)
+            session.tell_session(if conversation.history.take() is .Some(history) {
+                .Restored { session: move named, history: move history }
+            } else {
+                .Created { session: move named }
+            })
+            session.tell_model()
+            conversation.session = .Some(move session)
+            conversation.pipe = .Some(move start.pipe)
+            return true
+        },
+    }
+    false
+}
+
+/// One turn of the loop with a Claude that's ready. Fails once it's gone.
+priv fn ClaudeSession.talk(
+    mut session: ClaudeSession, mut pipe: ClaudePipe, now: u64
+) -> bool needs { ClaudeNeeds } fails { ClaudeFault } {
+    for _ in 0..EVENTS_PER_TURN {
+        session.advance(now)?
+        if pipe.send(mut session.outgoing, now) is .Some(message) { session.lose(message)? }
+        match pipe.next() {
+            .Nothing => return false,
+            .Progress => {},
+            .Frame(frame) => session.receive(frame)?,
+            // Only what red is waiting for fails, because the next line can be fine again.
+            .Damaged => if session.change.is_some() { session.end_change(.Err(CLAUDE_DAMAGED.clone())) } else {
+                fail ClaudeFault { message: CLAUDE_DAMAGED.clone() }
+            },
+            .Gone(message) => session.lose(message)?,
+        }
+    }
+    true
+}
+
+/// A change of the model hears the reason, and the conversation only that Claude is gone.
+priv fn ClaudeSession.lose(mut session: ClaudeSession, message: str) fails { ClaudeFault } {
+    if session.change.is_none() { fail ClaudeFault { message: message.clone() } }
+    session.end_change(.Err(message.clone()))
+    fail ClaudeFault { message: CLAUDE_GONE.clone() }
+}
+
+/// When `advance` has something to do again, if nothing else happens before.
+pub fn ClaudeConversation.deadline(conversation: ClaudeConversation) -> Option<u64> {
+    if conversation.start is .Some(start) {
+        let end = conversation.start_deadline
+        return .Some(std.num.min(start.pipe.deadline() ?? end, end))
+    }
+    let .Some(pipe) = conversation.pipe else { return .None }
+    let .Some(session) = conversation.session else { return .None }
+    if !session.outgoing.is_empty() && pipe.unsent.is_none() && pipe.unread_since.is_none() { return .Some(0) }
+    let (one, other) = (session.deadline(), pipe.deadline())
+    if one is .Some(first) { .Some(std.num.min(first, other ?? first)) } else { other }
+}
+
+pub fn ClaudeConversation.has_ended(conversation: ClaudeConversation) -> bool { conversation.problem.is_some() }
+
+/// Ends Claude because of a problem. What it said before can still be read.
+priv fn ClaudeConversation.end(mut conversation: ClaudeConversation, message: str) needs { ClaudeNeeds } {
+    conversation.release()
+    conversation.problem = .Some(message.clone())
+}
+
+/// Kills Claude if it still runs, so that nothing it asked for happens anymore.
+pub fn ClaudeConversation.release(mut conversation: ClaudeConversation) needs { ClaudeNeeds } {
+    if conversation.reading.take() is .Some(job) { AgentFiles.cancel(job) }
+    if conversation.start.take() is .Some(start) { start.release() }
+    if conversation.pipe.take() is .Some(pipe) { pipe.release() }
+    if conversation.session.take() is .Some(known) {
+        let session = move known
+        session.let_go()
+        conversation.session = .Some(move session)
+    }
+    if conversation.lock.take() is .Some(lock) {
+        // The file closes in any case, and Rust red doesn't do more than that either.
+        let _ = red.system.private_storage.KeptLock.release(move lock)
+    }
+}
