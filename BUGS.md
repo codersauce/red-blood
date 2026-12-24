@@ -265,7 +265,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:28013` | While an agent's spinner turns, red saves the whole session again every five seconds, even without a change. The port only saves what changed (improvement 28). |
 | `src/editor.rs`, file watching | If another program changes a file between the moment red reads it and the moment it notes the file's state, red doesn't notice. The moment is very short. |
 | `src/editor.rs`, saved workspaces | A file with exactly one undo step, saved and closed with the workspace, comes back without its undo history. |
-| `src/editor.rs:12858` | Recording a macro leaves out the Delete key, although red understands `<Delete>` when it plays one. |
+| `src/editor.rs:12858` | Recording a macro leaves out the Delete key, although red understands `<Delete>` when it plays one. Putting `<Delete>` into a register loses it too (`:23401`). |
 | `src/buffer/history.rs:46` | In a read-only preview, a refused replacement can still end up in the undo history. The editor turns previews away before that, so I found no way to get there. |
 | `src/lsp/client.rs:1813` | Quitting can hang if a language server stopped reading and 512 messages wait for it, because the limit of one second only starts after `shutdown` got into the queue. It belongs to the first of the five problems at the top, a stuck server that freezes the editor. The port's queues never wait. |
 | `src/lsp/client.rs:1235,1378` | red still answers a server's question for its settings after the server refused to start. The port stops such a server. |
@@ -278,6 +278,19 @@ None of them loses work, and the port does the same unless noted.
 | `src/language_tools/profiles/selection.rs:271`, `src/rustup.rs:141` | Red says "Rustup installed rust-analyzer for …" after choosing a profile, even if the component was already there and red installed nothing. That happens if you install it yourself while red's question is open. Read in the code, not tested. The port does the same. |
 | `src/language_tools/store.rs:568`, `src/language_tools/mod.rs:224` | Choosing a program with *Locate* shows only its path in the question, and red reads the file after you confirm. If something replaces the file while the question is open, red selects the new one. Offers for servers that red found itself carry the hash across the question. Read in the code. The port does the same. |
 | `src/copilot.rs:146` | Copilot may see a file that's a link to a file that doesn't exist yet, even if the link leads out of the project or to an excluded name such as `.env`. Links to existing files are checked. So only text that you type into such a new file, before you save it, could reach Copilot. The port does the same, and a recording shows it for a link inside the project. |
+| `src/editor.rs:23490` | Deleting whole lines at the end of a file counts what's seen as one character but cuts by code points. If the last line has no line break and holds an `é` made of two code points, triple-clicking it in Insert mode and deleting leaves the accent behind. The port does the same. Not tested. |
+| `src/editor.rs:26662` | Deleting the lines of a comment at the end of a file keeps the line break before it. `jdgc` on `x` and `//`, with an empty last line, leaves a blank line. The port does the same. |
+| `src/ui/messages.rs:193,380` | If the question about an installation is open while you search the messages, Escape cancels the installation, although the footer says "clear". The port does the same. |
+| `src/command_completion.rs:251` | Tab after `:s!` offers files, although `!` separates the parts of a substitution there. The port does the same. |
+| `src/ui/prompt_buffer.rs:411` | Ctrl-J during a search inside a prompt adds a line break to the prompt instead of the search. The port does the same. |
+| `src/ui/keyboard_shortcuts.rs:370` | In a small window, a click on the row where the hidden search field would be starts a search. At 80 by 10, click at column 4, row 4 and press `q`. The port does the same. |
+| `src/ui/picker/themes.rs:269`, `src/ui/picker.rs:1239` | Typing in the theme picker sends a plugin message for each key, although no plugin asked for it. The port does the same. |
+| `src/ui/picker.rs:3780` | The preview of a line that ends in the middle of a UTF-8 character drops the broken bytes without a word. Broken bytes anywhere else refuse the preview. The port does the same. |
+| `src/ui/info.rs:41` | In a window three columns wide, the frame of the small info box doesn't fit. The port does the same. |
+| `src/ui/keymap_hints.rs:104`, `src/ui/dialog.rs:126` | The box with the next keys registers its place on the screen twice, which does no harm. |
+| `src/command_palette.rs:1598` | A binding that repeats a command, such as `2` times `Save`, isn't shown next to that command if the action is wrapped once more. Read in the code, not tested. |
+| `src/ui/picker.rs:1671` | In a picker three cells wide, the icon gets drawn over the frame. The port does the same. |
+| `src/editor/multi_cursor.rs:118` | With several cursors in one split, a change in another file on the screen can hide them, because red compares the wrong file's version. Read in the code, not tested. The port does the same. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
