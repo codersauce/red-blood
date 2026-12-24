@@ -558,6 +558,13 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed by a recording (`indent_guides_javascript_js_without_completion`, step 63). Harmless.
 - **The port** does the same.
 
+### red: a focused popup jumps away from the text when the terminal changes size
+
+- **Where:** `anchored_view` in `src/editor/surfaces.rs:36`. It asks `render_cursor_position` for the text's cursor, which answers nothing while a dialog has the focus. Then it takes the place inside the window for a place on the screen.
+- **What happens:** split the window, press `K` twice in the right one, and make the terminal larger or smaller. The popup moves to the left window. A popup without the focus stays where it belongs.
+- **Status:** confirmed with the recording `random_lookups_45`. The port does the same for now.
+- **Fix:** let `anchored_view` find the text's cursor whether or not a dialog has the focus.
+
 ## Rust libraries
 
 ### unicode-width 0.2.1: two variation selectors keep Arabic lam and alef apart
