@@ -1,0 +1,141 @@
+// Cancellation during a search and on editor exit from src/editor/workspace_search.rs
+// and src/editor.rs. Hold the EOF read until the editor has seen the preview.
+namespace red.editor
+
+priv layer Fs.PauseSearch(
+    search: WorkspaceSearchService,
+    entered: std.sync.Channel<bool>,
+    resume: std.sync.Channel<bool>
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(
+        fd: std.os.Fd,
+        mut into: std.bytes.Bytes,
+        limit: u64
+    ) -> u64 fails { std.sys.IoError } {
+        if search.replies.len() != 0 {
+            assert entered.try_send(true).is_ok()
+            assert resume.recv_timeout(WORKSPACE_TEST_TIMEOUT).is_ok()
+        }
+        std.sys.Fs.read_some_max(fd, mut into, limit)?
+    }
+    ..
+}
+
+priv fn serve_paused_search(
+    search: WorkspaceSearchService,
+    wake: std.sys.Waker,
+    entered: std.sync.Channel<bool>,
+    resume: std.sync.Channel<bool>
+) needs { WorkspaceSearchWorker } {
+    provide { Fs.PauseSearch(search, entered, resume) } {
+        search.serve(wake)
+    }
+}
+
+test "cancelling during a search stops the worker after its first match" {
+    provide { WorkspaceTestHost } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        let entered = std.sync.Channel.unbounded<bool>()
+        let resume = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move entered)
+        defer std.sync.Channel.release(move resume)
+        scope {
+            let worker = fork { serve_paused_search(search, wake, entered, resume) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            search_notes(fixture, 1, true)
+            assert entered.recv_timeout(WORKSPACE_TEST_TIMEOUT).is_ok()
+            let assert .FirstMatch { request_id, .. } = search.poll().get()?
+            let signal = search.pending.with { entries => entries[0].cancelled.share() }
+            defer std.tasks.CancelSource.close(move signal)
+            assert !signal.is_cancelled() && search.remove(request_id)
+            assert signal.is_cancelled()
+            assert resume.try_send(true).is_ok()
+        }
+        assert search.poll().is_none()
+    }
+}
+
+// End the interactive loop at the first read. Even the error path must
+// cancel search before Workers.shutdown can wait on any worker.
+priv layer SearchTerminal(search: WorkspaceSearchService): Terminal, InputSource, JobControl, Workers, PreferencesWriter {
+    fn size() -> (u16, u16) { (80, 24) }
+    fn enter() -> red.editing.keyboard.KeyboardProtocol { .Legacy }
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) {}
+    fn write(bytes: [u8]) {}
+    fn now() -> red.config.NotificationTime {
+        red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+    fn read(timeout_ns: u64) -> Option<tty.Event> fails { Error } {
+        fail Error { message: "terminal closed" }
+    }
+    fn suspend() { assert false }
+    fn submit_filetype(
+        move request: red.language.PendingDetection,
+        buffer: red.text.buffer.Buffer,
+        registry: red.syntax.highlighter.LanguageRegistry
+    ) { assert false }
+    fn receive_filetype() -> Option<FiletypeReply> { .None }
+    fn submit_file_watch(move request: FileWatchRequest) {}
+    fn receive_file_watch() -> Option<FileWatchReply> { .None }
+    fn submit(move request: PreferencesJob) {}
+    fn shutdown() {
+        assert search.jobs.is_closed()
+        assert search.pending.with { entries => entries.is_empty_linear() }
+    }
+}
+
+test "closing red cancels an active workspace search before joining" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+        std.os.Libc, RenameHost, std.sys.Random.Live, red.assets.Data,
+        red.filetype.Callback.Disabled, red.syntax.Trees.None, Clipboard.Memory
+    } {
+        let fixture = workspace_fixture()?
+        defer close_workspace_fixture(move fixture)
+        let search: view WorkspaceSearchService = fixture.search
+        let wake: view std.sys.Waker = fixture.wake
+        let services = Services {
+            workspace_search: .Some(search),
+            buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
+            now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+        }
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "")
+        let editor = Editor.test_with_size(
+            services, 80, 24, move red.config.Config.default(), move red.theme.Theme.default(), [move buffer]
+        )?
+        let entered = std.sync.Channel.unbounded<bool>()
+        let resume = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move entered)
+        defer std.sync.Channel.release(move resume)
+        scope {
+            let worker = fork { serve_paused_search(search, wake, entered, resume) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer search.shutdown()
+            search_notes(fixture, 1, true)
+            assert entered.recv_timeout(WORKSPACE_TEST_TIMEOUT).is_ok()
+            let signal = search.pending.with { entries => entries[0].cancelled.share() }
+            defer std.tasks.CancelSource.close(move signal)
+            assert !signal.is_cancelled()
+            check_workspace_exit(mut editor, mut services, search)
+            assert signal.is_cancelled()
+            assert search.replies.len() == 0
+            assert resume.try_send(true).is_ok()
+        }
+        assert search.poll().is_none()
+    }
+}
+
+priv fn check_workspace_exit(
+    mut editor: Editor,
+    mut services: Services,
+    search: WorkspaceSearchService
+) needs { ActionServices, std.r#test.Asserts } {
+    provide { SearchTerminal(search) } {
+        let assert .Err(error) = try editor.run(mut services)
+        assert error.message == "terminal closed"
+    }
+}

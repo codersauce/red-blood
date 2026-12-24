@@ -1,12 +1,26 @@
-// Content searches and byte locations for plugin picker rows from src/editor/workspace_search.rs.
+// Content searches from src/editor/workspace_search.rs. The host owns a scoped
+// worker and lends the service to the editor until shutdown.
 namespace red.editor
-
-// Sum the serialized items only. The total still counts omitted matches.
-priv const MAX_WORKSPACE_PICKER_BYTES: u64 = 2 * 1024 * 1024
 
 pub bundle WorkspaceSearchWorker = { std.sys.Fs, std.tasks.Tasks }
 
-/// Improvement 12. Capture the engine environment before starting the scoped worker.
+priv layer FirstRow.Workspace(
+    search: WorkspaceSearchService,
+    job: WorkspaceSearchJob,
+    root: std.path.OsPath,
+    wake: std.sys.Waker
+): red.search.FirstRow {
+    fn publish(row: red.search.SearchMatch) {
+        if job.cancelled.is_cancelled() { return }
+        if picker_item(root, row, job.options.preview) is .Some(item) {
+            post_workspace_reply(search, wake, job.cancelled, .FirstMatch {
+                request_id: job.request_id, item: move item
+            })
+        }
+    }
+}
+
+/// Capture the engine environment before starting the scoped worker.
 pub fn WorkspaceSearchService.new(
     move engine: red.search.WorkspaceSearch
 ) -> WorkspaceSearchService {
@@ -24,41 +38,127 @@ pub fn WorkspaceSearchService.start(
     move cwd: Result<std.path.OsPath, Error>,
     move options: WorkspaceSearchOptions
 ) {
-    todo.port<()>("src/editor/workspace_search.rs:37 start")
+    let cancelled = std.tasks.CancelSource.new()
+    search.pending.with { pending =>
+        if !search.jobs.is_closed() {
+            let _ = remove_workspace_search(mut pending, request_id)
+            pending.push_linear(PendingWorkspaceSearch { request_id, cancelled: cancelled.share() })
+        }
+    }
+    let job = WorkspaceSearchJob {
+        request_id, cwd: move cwd, options: move options, cancelled: move cancelled
+    }
+    match search.jobs.send(move job) {
+        .Ok(_) => {}
+        .Err(.Closed(job)) | .Err(.Full(job)) => close_workspace_job(move job)
+    }
 }
 
 /// Cancel and remove the pending request. Resolve a final payload only on success.
 pub fn WorkspaceSearchService.remove(search: WorkspaceSearchService, request_id: i64) -> bool {
-    todo.port("src/editor/workspace_search.rs:78 remove")
+    search.pending.with { pending => remove_workspace_search(mut pending, request_id) }
 }
 
-/// Improvement 12. Canonicalize the captured root and run search_with_preview serially.
+/// Canonicalize the captured root and run search_with_preview serially.
 /// FirstRow queues a first match without waiting. Wake the editor on both reply kinds.
 pub fn WorkspaceSearchService.serve(
     search: WorkspaceSearchService,
     wake: std.sys.Waker
 ) needs { WorkspaceSearchWorker } {
-    todo.port<()>("improvement 12 serve")
+    while (try search.jobs.recv()) is .Ok(job) {
+        defer close_workspace_job(move job)
+        if job.cancelled.is_cancelled() { continue }
+        let payload = workspace_search_payload(search, job, wake)
+        post_workspace_reply(search, wake, job.cancelled, .Searched {
+            request_id: job.request_id, payload: move payload
+        })
+    }
 }
 
-/// Improvement 12. Drain replies without waiting. The plugin dispatcher checks the
-/// request owner for progress and calls remove before delivering a final payload.
+/// Drain replies without waiting. The plugin dispatcher checks the request
+/// owner for progress and calls remove before delivering a final payload.
 pub fn WorkspaceSearchService.poll(
     search: WorkspaceSearchService
 ) -> Option<WorkspaceSearchReply> {
-    todo.port("improvement 12 poll")
+    while search.replies.try_recv() is .Ok(queued) {
+        let QueuedWorkspaceReply { reply, cancelled } = move queued
+        defer std.tasks.CancelSource.close(move cancelled)
+        if !cancelled.is_cancelled() { return .Some(move reply) }
+    }
+    .None
 }
 
-/// Improvement 12. Cancel pending work and close the job queue before joining serve.
+/// Cancel pending work and close the job queue before joining serve.
 pub fn WorkspaceSearchService.shutdown(search: WorkspaceSearchService) {
-    todo.port<()>("improvement 12 shutdown")
+    search.pending.with { pending =>
+        while (try pending.pop_linear()) is .Ok(entry) {
+            cancel_workspace_search(move entry)
+        }
+        search.jobs.close()
+    }
 }
 
-/// Improvement 12. Release channels and pending sources after the worker joins.
+/// Release channels and pending sources after the worker joins.
 pub fn WorkspaceSearchService.close(move search: WorkspaceSearchService) {
     let WorkspaceSearchService { pending, jobs, replies, .. } = move search
     Vec.drain_with(Mutex.into_inner(move pending)) { move entry => cancel_workspace_search(move entry) }
-    close_workspace_channels(move jobs, move replies)
+    std.sync.Channel.close_drain(move jobs) { move job => close_workspace_job(move job) }
+    std.sync.Channel.close_drain(move replies) { move queued => close_workspace_reply(move queued) }
+}
+
+// Reply dispatch from src/editor.rs:11598. A full batch keeps the next turn
+// runnable even if the reader coalesced several worker wakes.
+priv fn receive_workspace_search(
+    mut editor: Editor,
+    mut services: Services
+) -> bool needs { ActionServices, InputSource } fails { Error } {
+    let .Some(search) = services.workspace_search else { return false }
+    let started = InputSource.now().monotonic
+    for _ in 0..KEY_EVENTS_PER_BATCH {
+        let .Some(reply) = search.poll() else { return false }
+        services.now = InputSource.now()
+        if workspace_search_action(search, move reply, workspace_request_owner) is .Some(action) {
+            // Plugin actions still reach unported_action until the host is available.
+            let _ = editor.execute(action, services)?
+        }
+        if services.now.monotonic.saturating_sub(started) >= INPUT_BATCH_BUDGET { return true }
+    }
+    true
+}
+
+priv fn workspace_search_action(
+    search: WorkspaceSearchService,
+    move reply: WorkspaceSearchReply,
+    request_plugin: i64 -> Option<str>
+) -> Option<red.config.Action> {
+    match move reply {
+        .FirstMatch { request_id, item } => {
+            let owner = request_plugin(request_id)?
+            let payload = workspace_object([
+                ("request_id", std.json.Value.from_i64(request_id)), ("item", move item)
+            ])
+            .Some(.Plugins(.NotifyPlugin(move owner, "workspace_search:first_match", move payload)))
+        }
+        .Searched { request_id, payload } => {
+            if !search.remove(request_id) { return .None }
+            .Some(.Plugins(.ResolvePluginRequest(request_id, move payload)))
+        }
+    }
+}
+
+priv fn workspace_request_owner(request_id: i64) -> Option<str> {
+    if red.config.disabled(.Plugins) { return .None }
+    todo.port("src/plugin/runtime.rs:4194 request_plugin")
+}
+
+priv fn remove_workspace_search(mut pending: Vec<PendingWorkspaceSearch>, request_id: i64) -> bool {
+    for i in 0..pending.len_linear() {
+        if pending[i].request_id != request_id { continue }
+        let assert .Some(entry) = pending.try_remove(i)
+        cancel_workspace_search(move entry)
+        return true
+    }
+    false
 }
 
 priv fn cancel_workspace_search(move entry: PendingWorkspaceSearch) {
@@ -67,35 +167,58 @@ priv fn cancel_workspace_search(move entry: PendingWorkspaceSearch) {
     std.tasks.CancelSource.close(move cancelled)
 }
 
-/// Improvement 12. Release the worker share of cancellation even for unstarted jobs.
-priv fn close_workspace_channels(
-    move jobs: std.sync.Channel<WorkspaceSearchJob>,
-    move replies: std.sync.Channel<WorkspaceSearchReply>
+priv fn close_workspace_job(move job: WorkspaceSearchJob) {
+    let WorkspaceSearchJob { cancelled, .. } = move job
+    std.tasks.CancelSource.close(move cancelled)
+}
+
+priv fn close_workspace_reply(move queued: QueuedWorkspaceReply) {
+    let QueuedWorkspaceReply { cancelled, .. } = move queued
+    std.tasks.CancelSource.close(move cancelled)
+}
+
+priv fn post_workspace_reply(
+    search: WorkspaceSearchService,
+    wake: std.sys.Waker,
+    cancelled: std.tasks.CancelSource,
+    move reply: WorkspaceSearchReply
 ) {
-    std.sync.Channel.close_drain(move jobs) { move job =>
-        let WorkspaceSearchJob { cancelled, .. } = move job
-        std.tasks.CancelSource.close(move cancelled)
+    if cancelled.is_cancelled() { return }
+    let queued = QueuedWorkspaceReply { reply: move reply, cancelled: cancelled.share() }
+    match search.replies.try_send(move queued) {
+        .Ok(_) => wake.wake()
+        .Err(.Closed(item)) | .Err(.Full(item)) => close_workspace_reply(move item)
     }
-    std.sync.Channel.release(move replies)
 }
 
-priv fn error_payload(generation: i64, move error: str) -> std.json.Value {
-    todo.port("src/editor/workspace_search.rs:83 error_payload")
+priv fn workspace_search_payload(
+    search: WorkspaceSearchService,
+    job: WorkspaceSearchJob,
+    wake: std.sys.Waker
+) -> std.json.Value needs { WorkspaceSearchWorker } {
+    let generation = job.options.generation
+    let root = match job.cwd {
+        .Err(error) => return error_payload(generation, error.message.clone())
+        .Ok(path) => workspace_search_root(path) catch {
+            std.sys.IoError { kind, .. } => return error_payload(generation, document_io_message(kind))
+        }
+    }
+    let result = provide { FirstRow.Workspace(search, job, root, wake) } {
+        try search.engine.search_with_preview(root, job.options.query, job.cancelled)
+    }
+    match move result {
+        .Ok(outcome) => result_payload(root, generation, job.options.preview, move outcome)
+        .Err(error) => error_payload(generation, move error.message)
+    }
 }
 
-priv fn result_payload(
-    root: std.path.OsPath,
-    generation: i64,
-    preview: bool,
-    move outcome: red.search.Outcome
-) -> std.json.Value {
-    todo.port("src/editor/workspace_search.rs:87 result_payload")
-}
-
-priv fn picker_item(
-    root: std.path.OsPath,
-    row: red.search.SearchMatch,
-    preview: bool
-) -> Option<std.json.Value> {
-    todo.port("src/editor/workspace_search.rs:108 picker_item")
+priv fn workspace_search_root(
+    path: std.path.OsPath
+) -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Fs.resolve accepts missing suffixes. Rust's canonicalize requires the whole path.
+    let _ = std.sys.Fs.stat_follow_os(path)?
+    let text = path.to_str() catch {
+        std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, path.to_str_lossy())
+    }
+    std.path.OsPath.from_str(std.sys.Fs.resolve(text)?)
 }
