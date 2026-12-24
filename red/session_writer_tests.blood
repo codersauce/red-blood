@@ -1,0 +1,267 @@
+// Snapshot worker and rotation from src/editor.rs, src/editor/session_manager.rs
+// and src/session.rs. Feed the ordered worker one ticket at a time so a test
+// can hold Rust's competing writer lock for exactly one publication.
+namespace red.program
+
+// Keep live IDs distinct from dense indices, including after a close.
+priv const FIRST_FILE: u64 = 1 << 63
+priv const SECOND_FILE: u64 = FIRST_FILE + 1
+priv const NEW_FILE: u64 = SECOND_FILE + 1
+
+priv fn writer_folder() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve("red")?, "writer")?
+}
+
+priv fn writer_recording(
+    name: str,
+    folder: str
+) -> red.session.SessionSnapshot needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, red.session.Error, NotFound
+} {
+    let rows = std.sys.Fs.read_text("red/session/fixtures/snapshots.jsonl")?.lines()
+    for row in rows {
+        let record = std.json.Cursor.new(row)
+        if record.field("name")?.as_str()? != name { continue }
+        let json = record.field("crash")?.field("latest")?.as_str()?
+        let snapshot = red.session.decode_snapshot(json.replace("/work", folder))?
+        for buffer in snapshot.buffers {
+            if buffer.path is .Some(path) && buffer.disk_contents is .Some(contents) {
+                std.sys.write_text(path, contents)?
+            }
+        }
+        return move snapshot
+    }
+    fail NotFound {}
+}
+
+// The recordings share a.txt's disk base. Start with its earlier edits
+// while leaving the recorded b.txt and workspace state untouched.
+priv fn earlier_writer_session(
+    expected: red.session.SessionSnapshot
+) -> red.session.SessionSnapshot needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, red.session.Error, NotFound
+} {
+    let earlier = writer_recording("edited_not_saved", expected.cwd)?
+    let first = expected.clone()
+    first.buffers[0] = earlier.buffers[0].clone()
+    first.saved_at_ms = earlier.saved_at_ms
+    move first
+}
+
+priv fn writer_claim(
+    folder: str
+) -> red.session.EditorClaim needs { std.sys.Fs, std.os.Libc } fails { red.session.Error } {
+    let root = std.path.OsPath.from_str(folder).join_str("sessions")
+    red.session.SessionStore.for_owner(root, "editor-one")?.for_editor()?
+}
+
+priv fn writer_state(
+    claim: red.session.EditorClaim
+) -> SessionWriter needs { std.sys.Fs } fails { red.session.Error } {
+    SessionWriter { writer: claim.writer()?, image: .None, revisions: .None }
+}
+
+// Every group has a revision even when the editor has no payload for it.
+priv fn writer_revisions(order: [u64], stamp: u64) -> red.session.Revisions {
+    let revisions = red.session.Revisions.default()
+    let groups: [red.session.SnapshotPart; 12] = [
+        .Workspace, .Layout, .Panels, .Registers, .Jumps, .Marks, .VisualSelections,
+        .Agent, .InlineHistory, .Plugins, .LegacyExtensions, .Journal
+    ]
+    for group in groups { revisions.parts.insert(group, stamp) }
+    for id in order { revisions.parts.insert(.Buffer(id), stamp) }
+    move revisions
+}
+
+priv fn writer_binding(order: [u64], origin: u64) -> red.session.JournalCheckpoint {
+    let stream = red.session.JournalStream { high: 1, low: 2, base_generation: origin }
+    let buffers: Vec<red.session.JournalBuffer> = []
+    for id in order {
+        let index = buffers.len()
+        buffers.push(.{ id, index, active_history: .None, active_insert_end: .None })
+    }
+    red.session.JournalCheckpoint {
+        version: red.session.JOURNAL_VERSION, generation: 0,
+        position: red.session.JournalPosition { stream, sequence: 0 },
+        next_buffer_id: order[order.len() - 1] + 1, buffers
+    }
+}
+
+// Rust's writer reads the disk base against the fingerprint taken at freeze.
+priv fn freeze_for_writer(
+    id: u64,
+    move image: red.session.SessionBufferSnapshot
+) -> red.editor.FrozenBuffer needs { std.sys.Fs, std.os.Libc } fails { red.session.Error } {
+    image.disk_contents = .None
+    let fingerprint: Option<red.system.file_io.FileFingerprint> = if image.path is .Some(path) {
+        red.session.capture_session_disk_fingerprint(std.path.OsPath.from_str(path))?
+    } else { .None }
+    red.editor.FrozenBuffer { id, image: move image, fingerprint }
+}
+
+priv fn full_writer_job(
+    move metadata: red.session.SessionSnapshot,
+    move order: Vec<u64>,
+    ticket: u64,
+    origin: u64
+) -> red.editor.SnapshotJob needs { std.sys.Fs, std.os.Libc } fails { red.session.Error } {
+    let revisions = writer_revisions(order, ticket)
+    metadata.journal = .Some(writer_binding(order, origin))
+    let buffers: Vec<red.editor.FrozenBuffer> = []
+    for image in move std.mem.take(mut metadata.buffers) {
+        let id = order[image.index]
+        buffers.push(freeze_for_writer(id, move image)?)
+    }
+    red.editor.SnapshotJob {
+        ticket, reason: .Periodic, revisions, order: move order, buffers, metadata: move metadata
+    }
+}
+
+// Only a.txt changed. The second ticket contains no copy of b.txt, the
+// split tree, registers, marks or any other unchanged group.
+priv fn first_file_change(
+    snapshot: red.session.SessionSnapshot,
+    origin: u64
+) -> red.editor.SnapshotJob needs { std.sys.Fs, std.os.Libc } fails { red.session.Error } {
+    let order: Vec<u64> = [FIRST_FILE, SECOND_FILE]
+    let revisions = writer_revisions(order, 1)
+    revisions.parts.insert(.Buffer(FIRST_FILE), 2)
+    revisions.parts.insert(.Journal, 2)
+    let layout = red.editing.window.WindowManagerSnapshot {
+        active_window_id: 0, root: .Window { buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0 }
+    }
+    let metadata = red.session.SessionSnapshot.editor_view("", snapshot.saved_at_ms, [], 0, move layout, .None)
+    metadata.journal = .Some(writer_binding(order, origin))
+    let changed = freeze_for_writer(FIRST_FILE, snapshot.buffers[0].clone())?
+    red.editor.SnapshotJob {
+        ticket: 2, reason: .Periodic, revisions, order, buffers: [move changed], metadata
+    }
+}
+
+priv fn publish_for_test(
+    mut state: SessionWriter,
+    move job: red.editor.SnapshotJob
+) -> red.session.JournalCheckpoint needs { red.editor.SessionStorage, std.r#test.Asserts } {
+    let ticket = job.ticket
+    let order = job.order.clone()
+    let reply = write_session(mut state, move job, { _ => () })
+    assert reply.ticket == ticket
+    let assert .Published(checkpoint) = move reply.outcome
+    assert checkpoint.buffers.len() == order.len()
+    for i in 0..order.len() {
+        assert checkpoint.buffers[i].id == order[i]
+        assert checkpoint.buffers[i].index == i
+    }
+    move checkpoint
+}
+
+// Rust writes a complete schema-2 image on every rotation. Check the
+// additional journal binding against the acknowledgment separately.
+priv fn check_written_session(
+    store: red.session.SessionStore,
+    expected: red.session.SessionSnapshot,
+    checkpoint: red.session.JournalCheckpoint
+) needs { std.sys.Fs, std.os.Libc, std.r#test.Asserts } fails { red.session.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_os(store.latest_path())?
+    let latest = red.session.decode_snapshot(bytes)?
+    assert bytes == red.session.encode_snapshot(latest)?
+    let assert .Some(binding) = latest.journal.take()
+    assert binding == checkpoint
+    assert binding.generation == latest.generation
+    assert latest.generation == expected.generation
+    assert red.session.encode_snapshot(latest)? == red.session.encode_snapshot(expected)?
+}
+
+test "session writer reuses unchanged parts and publishes a complete second generation" {
+    provide { std.sys.SystemFs, std.os.Libc, red.editor.RenameHost } {
+        let dir = writer_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let expected = writer_recording("two_files_and_splits", dir.path())?
+        let first = earlier_writer_session(expected)?
+
+        let claim = writer_claim(dir.path())?
+        defer red.session.EditorClaim.release(move claim)?
+        let state = writer_state(claim)?
+        let initial = full_writer_job(first.clone(), [FIRST_FILE, SECOND_FILE], 1, 0)?
+        let base = publish_for_test(mut state, move initial)
+        check_written_session(claim.store(), first, base)?
+
+        let change = first_file_change(expected, base.generation)?
+        let published = publish_for_test(mut state, move change)
+        let assert .Some(image) = state.image
+        assert image.cwd == expected.cwd
+        assert image.window_layout == expected.window_layout
+        assert image.current_buffer_index == expected.current_buffer_index
+        assert image.special_marks == expected.special_marks
+        assert image.window_jumps == expected.window_jumps
+        assert image.registers == expected.registers
+        assert std.json.encode(image.buffers) == std.json.encode(expected.buffers)
+        expected.generation = base.generation + 1
+        check_written_session(claim.store(), expected, published)?
+    }
+}
+
+test "session writer reports a competing rotation and retries with every buffer" {
+    provide { std.sys.SystemFs, std.os.Libc, red.editor.RenameHost } {
+        let dir = writer_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let expected = writer_recording("two_files_and_splits", dir.path())?
+        let first = earlier_writer_session(expected)?
+        let claim = writer_claim(dir.path())?
+        defer red.session.EditorClaim.release(move claim)?
+        let state = writer_state(claim)?
+        let initial = full_writer_job(first.clone(), [FIRST_FILE, SECOND_FILE], 1, 0)?
+        let base = publish_for_test(mut state, move initial)
+
+        // src/session.rs, another_writer_cannot_rotate_a_claimed_directory.
+        let lock_path = claim.store().directory().join_str(".snapshot.lock")
+        {
+            let lock = red.system.private_storage.WorkspaceLock.acquire(lock_path)?
+            defer red.system.private_storage.WorkspaceLock.release(move lock)?
+            let change = first_file_change(expected, base.generation)?
+            let reply = write_session(mut state, move change, { _ => () })
+            assert reply.ticket == 2
+            let assert .Failed(.Busy(message)) = reply.outcome
+            assert message == "session snapshot is being updated, try again"
+        }
+        assert state.image.is_none()
+        assert state.revisions.is_none()
+        check_written_session(claim.store(), first, base)?
+
+        let retry = full_writer_job(expected.clone(), [FIRST_FILE, SECOND_FILE], 3, base.generation)?
+        let published = publish_for_test(mut state, move retry)
+        expected.generation = base.generation + 1
+        check_written_session(claim.store(), expected, published)?
+    }
+}
+
+test "session writer compacts surviving buffers before appending newly opened files" {
+    provide { std.sys.SystemFs, std.os.Libc, red.editor.RenameHost } {
+        let dir = writer_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let expected = writer_recording("two_files_and_splits", dir.path())?
+        let first = writer_recording("unnamed_buffer", dir.path())?
+        let survivor = expected.buffers[0].clone()
+        survivor.index = 1
+        first.buffers.push(move survivor)
+
+        let claim = writer_claim(dir.path())?
+        defer red.session.EditorClaim.release(move claim)?
+        let state = writer_state(claim)?
+        let initial = full_writer_job(first.clone(), [FIRST_FILE, SECOND_FILE], 1, 0)?
+        let base = publish_for_test(mut state, move initial)
+        check_written_session(claim.store(), first, base)?
+
+        // BufferManager.remove_buffer(0) shifts a.txt down. push_buffer
+        // appends b.txt. Payload arrival order must not determine saved indices.
+        let next = full_writer_job(expected.clone(), [SECOND_FILE, NEW_FILE], 2, base.generation)?
+        next.buffers.reverse()
+        let published = publish_for_test(mut state, move next)
+        assert published.buffers.len() == expected.buffers.len()
+        for i in 0..expected.buffers.len() {
+            assert published.buffers[i].index == expected.buffers[i].index
+        }
+        expected.generation = base.generation + 1
+        check_written_session(claim.store(), expected, published)?
+    }
+}
