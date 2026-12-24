@@ -1,0 +1,302 @@
+// Language servers as real programs, through the services that the editor will use: the program service, the decoder and
+// the manager. fixtures/stand_in_server.py is the server. `tools/real-servers` also asks the installed ones.
+namespace red.lsp
+
+/// Nothing here takes this long unless it hangs. rust-analyzer needs some seconds for its first answer.
+priv const PATIENCE_NS: u64 = 20_000_000_000
+
+priv layer LiveHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, red.system.children.Native, std.tasks.PoolTasks
+}
+
+pub bundle Room = {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, ServerPrograms, red.system.children.Programs, std.r#test.Asserts
+}
+
+pub struct Talk {
+    priv manager: LspManager<str>
+    /// Failures, and lines that a server wrote to its errors.
+    priv notes: Vec<str> = []
+}
+
+/// What happens before red quits. Closures can't use services, so the tests only name it.
+@derive(Copy, Eq)
+priv enum Scene { Edits, LongTexts, ServerEnds, NobodyListens, NoProgram, RustAnalyzer, TypeScript }
+
+/// Plays a scene with a manager for this server. Then red quits, and nothing may be left.
+priv fn play(stage: Stage, scene: Scene) needs {
+    red.system.children.Host, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.r#test.Asserts
+} fails { red.system.children.Error, std.sys.IoError, NotFound, LspError } {
+    let children = red.system.children.Service.open()?
+    defer red.system.children.Service.close(move children)?
+    let decoder = red.system.json_rpc.Decoder.new()
+    defer red.system.json_rpc.Decoder.close(move decoder)
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    scope {
+        let programs = fork { try children.serve({ => { let _ = wake.try_send(true) } }) }
+        defer { assert std.tasks.Task.join_ok(move programs) == .Ok([]) }
+        defer children.shutdown()
+        let reader = fork { decoder.serve({ => { let _ = wake.try_send(true) } }) }
+        defer std.tasks.Task.join_ok(move reader)
+        defer decoder.shutdown()
+        play_on(children, decoder, wake, stage, scene)?
+        assert children.counts().programs == 0
+    }
+}
+
+priv fn play_on(
+    children: red.system.children.Service,
+    decoder: red.system.json_rpc.Decoder,
+    wake: std.sync.Channel<bool>,
+    stage: Stage,
+    scene: Scene
+) needs { red.system.children.Host, std.sys.Fs, std.sys.Env, std.r#test.Asserts } fails { std.sys.IoError, NotFound, LspError } {
+    provide { ServerPrograms.Live(children, decoder), red.system.children.Programs.Shared(children) } {
+        let talk = Talk { manager: test_manager(discovery_config([("stand-in", stage.server.clone())]))? }
+        match scene {
+            .Edits => follow_edits(mut talk, wake, stage.file)?,
+            .LongTexts => long_texts(mut talk, wake, stage.file)?,
+            .ServerEnds => server_ends(mut talk, wake, stage.file)?,
+            .NobodyListens => nobody_listens(mut talk, wake, stage.file)?,
+            .NoProgram => no_program(mut talk, wake, stage.file)?,
+            .RustAnalyzer => ask_rust_analyzer(mut talk, wake, stage.file)?,
+            .TypeScript => ask_typescript(mut talk, wake, stage.file)?,
+        }
+        talk.manager.shutdown()
+        let _ = talk.next(wake, { _ => false })
+        assert talk.manager.closed()
+    }
+}
+
+/// Polls like the editor's loop, until an event fits or the manager is closed.
+pub fn Talk.next(
+    mut talk: Talk,
+    wake: std.sync.Channel<bool>,
+    fits: (ServerEvent<str>) -> bool
+) -> Option<ServerEvent<str>> needs { ServerPrograms, std.sys.Clock, std.r#test.Asserts } {
+    let end = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        let turn = Turn {}
+        while talk.manager.poll(mut turn) is .Some(event) {
+            if fits(event) { return .Some(move event) }
+            if event is .Message { message, .. } { talk.note(message) }
+        }
+        if talk.manager.closed() { return .None }
+        let now = std.sys.Clock.now()
+        if now >= end { std.r#test.fail_msg("nothing came, only ${talk.notes}") }
+        if turn.again { continue }
+        let until = std.num.min(end, turn.deadline ?? end)
+        if until > now { let _ = wake.recv_timeout(until - now) }
+    }
+}
+
+priv fn Talk.note(mut talk: Talk, message: InboundMessage) {
+    match message {
+        .ServerStderr(line) => talk.notes.push("stderr: $line"),
+        .StartupFailure { message: text, .. } => talk.notes.push("can't start: $text"),
+        .ProcessingError(error) => talk.notes.push("problem: ${error.message()}"),
+        .ClientFailure { error, .. } => talk.notes.push("lost: ${error.message()}"),
+        _ => (),
+    }
+}
+
+/// Finds the server for a file, as the worker of the editor does, and opens the file.
+pub fn Talk.open(
+    mut talk: Talk,
+    file: str,
+    buffer: red.text.buffer.Buffer
+) needs { Room } fails { LspError, NotFound } {
+    let job = talk.manager.discover(file).get()?
+    let cache = CargoRoots.default()
+    let launches = prepare_launches(job, mut cache, .None)?
+    assert talk.manager.attach(file, job.ticket, .Ok(move launches))
+    talk.manager.did_open(file, buffer)?
+}
+
+/// Sends a request, waits for its end, and gives the answer or why there is none.
+pub fn Talk.ask(
+    mut talk: Talk,
+    wake: std.sync.Channel<bool>,
+    file: str,
+    request: DocumentRequest
+) -> std.json.Value needs { Room } fails { LspError, NotFound } {
+    let uri = talk.manager.resolve_document(file).get()?.uri.clone()
+    let call = document_call(uri, request)?
+    let method = call.method.clone()
+    let owner = Owner<str> { context: .Some(method.clone()), purpose: .Caller }
+    let id = talk.manager.send_request(.File(file.clone()), move call, move owner)?.get()?
+    let event = talk.next(wake, { event => event is .Finished { id: finished, .. } && finished == id })
+    let .Some(.Finished { outcome, owner, .. }) = move event else { fail NotFound {} }
+    assert owner.context == .Some(method)
+    match move outcome {
+        .Answer(value) => move value,
+        .Error(_) => .Str("error"),
+        .Timeout => .Str("timeout"),
+        .LostServer => .Str("lost server"),
+        .Cancelled => .Str("cancelled"),
+    }
+}
+
+/// The messages of the next diagnostics for this version of a file.
+priv fn Talk.problems(mut talk: Talk, wake: std.sync.Channel<bool>, version: i64) -> Vec<str> needs { ServerPrograms, std.sys.Clock, std.r#test.Asserts } {
+    let event = talk.next(wake, { event => event is .Message { message: .Notification(.PublishDiagnostics(report)), .. }
+        && report.version == .Some(version) })
+    if event is .Some(.Message { message: .Notification(.PublishDiagnostics(report)), .. }) {
+        return [diagnostic.message.clone() for diagnostic in report.diagnostics]
+    }
+    []
+}
+
+/// A folder with one file, and the stand-in with these habits as the server for it.
+priv struct Stage { priv file: str, priv log: str, priv server: ServerConfig }
+
+priv fn stage(dir: std.r#test.TempDir, habits: [str]) -> Stage needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(dir.path())?
+    std.sys.Fs.make_dir_all("$root/.git")?
+    std.sys.write_text("$root/a.test", "")?
+    let server = workspace_server("test", ["test"])
+    server.command = "python3"
+    server.args = [std.sys.Fs.resolve("red/lsp/fixtures/stand_in_server.py")?, "$root/log"]
+    for habit in habits { server.args.push(habit.clone()) }
+    Stage { file: "$root/a.test", log: "$root/log", server: move server }
+}
+
+/// What the stand-in got, without its process id.
+priv fn Stage.heard(stage: Stage) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    [line.clone() for line in std.sys.Fs.read_text(stage.log)?.lines()[1..]]
+}
+
+priv fn Stage.runs(stage: Stage) -> bool needs { std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let pid = std.num.parse_i32(std.sys.Fs.read_text(stage.log)?.lines()[0])?
+    std.sys.ProcSys.kill(pid, 0) == 0
+}
+
+test "live: a server follows the edits, answers, and ends when red quits" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stage = stage(dir, [])?
+        play(stage, .Edits)?
+        assert stage.heard()? == [
+            "initialize", "initialized", "textDocument/didOpen", "textDocument/hover", "textDocument/didChange",
+            "textDocument/didChange", "textDocument/documentSymbol", "shutdown", "exit"
+        ]
+        assert !stage.runs()?
+    }
+}
+
+priv fn follow_edits(mut talk: Talk, wake: std.sync.Channel<bool>, file: str) needs { Room } fails { LspError, NotFound } {
+    let buffer = manager_buffer("one 🦀 two\nbad line\n")
+    talk.open(file, buffer)?
+    // Asked before the server is ready, so this has to wait.
+    assert talk.word_at(wake, file, 0, 7)? == "two"
+
+    replace_chars(mut buffer, 4, 5, "🦀🦀 bad é")
+    talk.manager.did_change(file, buffer)?
+    assert talk.problems(wake, 2) == ["one 🦀🦀 bad é two", "bad line"]
+    replace_chars(mut buffer, 0, 3, "eins\nzwei")
+    talk.manager.did_change(file, buffer)?
+    assert talk.name_of_symbol(wake, file)? == buffer.contents()
+    assert talk.notes.is_empty()
+}
+
+test "live: long answers and long texts keep their order" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        play(stage(dir, ["noisy"])?, .LongTexts)?
+    }
+}
+
+/// Far more than a pipe holds, in both directions.
+priv fn long_texts(mut talk: Talk, wake: std.sync.Channel<bool>, file: str) needs { Room } fails { LspError, NotFound } {
+    let buffer = manager_buffer("a line of text, é\n".repeat(100_000))
+    talk.open(file, buffer)?
+    assert talk.name_of_symbol(wake, file)? == buffer.contents()
+    let position = Position { line: 20_000, character: 0 }
+    assert talk.ask(wake, file, .References { position, include_declaration: true })?.len() == 20_000
+    assert talk.word_at(wake, file, 1, 2)? == "line"
+    std.r#test.assert_msg(talk.notes == ["stderr: fatal: the stand-in says hello"], "${talk.notes}")
+}
+
+test "live: a server that ends takes its requests with it, and can start again" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stage = stage(dir, [])?
+        play(stage, .ServerEnds)?
+        assert !stage.runs()?
+    }
+}
+
+priv fn server_ends(mut talk: Talk, wake: std.sync.Channel<bool>, file: str) needs { Room } fails { LspError, NotFound } {
+    let buffer = manager_buffer("text")
+    talk.open(file, buffer)?
+    assert talk.ask(wake, file, .FoldingRange)? == .Str("lost server")
+    let .Some(route) = talk.manager.resolve_document(file) else { fail NotFound {} }
+    let key = client_key(route)
+    assert talk.manager.restart(key) == [file.clone()]
+    talk.open(file, buffer)?
+    assert talk.word_at(wake, file, 0, 1)? == "text"
+}
+
+test "live: red still quits when a server has stopped listening" {
+    provide { LiveHost } {
+        for habits in ["deaf", "stubborn", "deaf stubborn"] {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = stage(dir, habits.split(" "))?
+            play(stage, .NobodyListens)?
+            assert !stage.runs()?
+        }
+    }
+}
+
+/// Nobody reads the change if the server is deaf, and it's more than the pipe holds.
+priv fn nobody_listens(mut talk: Talk, wake: std.sync.Channel<bool>, file: str) needs { Room } fails { LspError, NotFound } {
+    let buffer = manager_buffer("text")
+    talk.open(file, buffer)?
+    assert talk.problems(wake, 1).is_empty()
+    replace_all(mut buffer, "a line of text\n".repeat(50_000))
+    talk.manager.did_change(file, buffer)?
+}
+
+test "live: a program that isn't there" {
+    provide { LiveHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stage = stage(dir, [])?
+        stage.server.command = "red-has-no-such-server"
+        play(stage, .NoProgram)?
+    }
+}
+
+priv fn no_program(mut talk: Talk, wake: std.sync.Channel<bool>, file: str) needs { Room } fails { LspError, NotFound } {
+    talk.open(file, manager_buffer("text"))?
+    let event = talk.next(wake, { event => event is .Message { message: .StartupFailure { .. }, .. } })
+    let .Some(.Message { message: .StartupFailure { message, .. }, .. }) = move event else { fail NotFound {} }
+    let root = std.path.OsPath.from_str(file).parent().get()?
+    assert message == "stand-in failed to start `red-has-no-such-server`: IO error: No such file or directory (os error 2). Workspace: ${std.text.from_utf8_lossy(root)}. Check the command and run :languages reload."
+}
+
+/// The stand-in names its only symbol after the whole text.
+priv fn Talk.name_of_symbol(
+    mut talk: Talk,
+    wake: std.sync.Channel<bool>,
+    file: str
+) -> str needs { Room } fails { LspError, NotFound } {
+    let symbols = talk.ask(wake, file, .DocumentSymbols)?
+    symbols.at_view(0).get()?.get("name")?.as_str().get()?
+}
+
+/// The stand-in answers with the word at a position.
+priv fn Talk.word_at(
+    mut talk: Talk,
+    wake: std.sync.Channel<bool>,
+    file: str,
+    line: u64,
+    character: u64
+) -> str needs { Room } fails { LspError, NotFound } {
+    talk.ask(wake, file, .Hover(Position { line, character }))?.get("contents")?.as_str().get()?
+}
