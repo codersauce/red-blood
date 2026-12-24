@@ -296,6 +296,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/filesystem.rs:579` | Creating files from a pattern may make a few more than the limit of 256, because names without braces aren't counted: `{{0..255},x}` gives 257. |
 | `src/plugin/process.rs:327` | Unloading a plugin stops its programs, but the last event of one can still reach the plugin that's loaded next under that name. The port drops it, which improvement 3 calls for. |
 | `src/plugin/timer_stats.rs` | `:dt` always lists no timers, because nothing calls the functions that count them. Only a tool for debugging. |
+| `src/plugin/runtime.rs:3656` | A plugin that stops watching a folder with the number `-1.0` stops number 1 instead, while `-1` means number -1. A decimal number below zero counts as missing. The port does the same. |
+| `src/plugin/lua/source.rs:62` | A plugin named as just `init.lua`, without a folder, can't load the modules next to it, because the empty folder name counts as "not there". `./init.lua` works. The port does the same. |
+| `src/ui/text_link.rs:58` | In Markdown, a link to `Mailto:` with a capital M counts as a file. The port does the same. |
+| `src/ui/markdown.rs:1122,1186` | In a pane one column wide, a control character right before a wide one, such as `界`, gets lost. The port does the same. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 

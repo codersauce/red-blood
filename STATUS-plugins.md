@@ -37,19 +37,20 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | Area | Recorded | Signatures | Tests | Code |
 |---|---|---|---|---|
 | A. Host calls | 17,630 calls | done | done | dialogs, surfaces and panels running, the rest done |
-| B. The Lua host | with D | done | running | tasks written |
-| C. Sources, metadata | Rust's tests | done | done | running |
-| D. Registry | 120 walks | done | running | task written |
+| B. The Lua host | with D | done | done | commands, timers and helpers running, the host itself next |
+| C. Sources, metadata | Rust's tests | done | done | done |
+| D. Registry | 120 walks | done | done | after B |
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
 | G. Programs | Rust's tests | done | done | done |
-| I. Panels | 96 walks | wait for the prompt field (phase 4) | - | - |
-| Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | running, in three jobs |
+| I. Panels | 96 walks | running | - | - |
+| Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | links and wrapping done, code blocks running, tables and the rest next |
 | J. Workspaces | 48 walks | done | done | running, in three jobs |
-| H, K | messages of H | - | - | - |
+| H. JSON-RPC plugins | messages | running | - | - |
+| K. Tools for authors | - | - | - | - |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all six fixtures again. A run with the release build and two with the quick one gave the same files.
-- The first session merges the signatures of the prompt field into `main` and tells me.
+- The signatures of the prompt field are in `main` since f514de3. The first session writes their code next.
 - Not run yet on this branch: `blood test`, `tools/play-recordings`, `tools/check-linux`.
 
 ## The split
