@@ -1,0 +1,412 @@
+// Language startup, installation and query ownership from src/highlighter.rs.
+// Exercise native matches directly while the renderer is being ported.
+namespace red.syntax.highlighter
+
+priv bundle StoreFiles = {
+    std.sys.MemFs, std.sys.Env.Test, std.os.Libc, red.system.file_io.RenameNative, red.system.file_io.RenameSys.Live,
+    Queries, red.filetype.FileFacts.Unavailable, red.filetype.Callback.Disabled
+}
+
+test "Markdown startup resolves aliases once and stops after three languages" {
+    provide { StoreFiles } {
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        let source = std.text.join([
+            "```unknown\nignored\n```\n",
+            "  ```shell options\nprintf hi\n```\n",
+            "```sh\ntrue\n```\n",
+            "~~~pwsh\nGet-Item .\n~~~\n",
+            "```rust\nfn main() {}\n```\n",
+            "```yaml\nignored: true\n```\n"
+        ], "")
+        assert store.startup_injected_language_ids("markdown", source) == ["bash", "powershell", "rust"]
+        assert store.startup_injected_language_ids("rust", source).is_empty()
+
+        let html = std.text.join([
+            "<div>block</div>\n\n",
+            "Press <kbd>Enter</kbd>.\n\n",
+            "```html\n<span></span>\n```\n",
+            "```rust\nfn main() {}\n```\n",
+            "```yaml\nignored: true\n```\n",
+            "```lua\nprint(1)\n```\n"
+        ], "")
+        assert store.startup_injected_language_ids("markdown", html) == ["html", "rust", "yaml"]
+    }
+}
+
+test "Every bundled language compiles all its declared and scoped queries" {
+    provide { StoreFiles, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        let total: u64 = 0
+        for name in grammars.NAMES {
+            let start = std.sys.Clock.now()
+            store.prepare_language(name)?
+            let elapsed = std.sys.Clock.now() - start
+            total += elapsed
+            std.sys.Stdio.eprintln("$name $elapsed ns")
+        }
+        std.sys.Stdio.eprintln("total $total ns")
+        for id in store.registry.languages.keys_cloned() {
+            let definition = store.registry.languages.get_view(id).get()?
+            assert store.language(id)?.is_some() == definition.grammar.is_some()
+            assert has_query(store, id, .Highlight)? == !definition.highlight_queries.is_empty()
+            assert has_query(store, id, .Injection)? == definition.injection_query.is_some()
+            assert has_query(store, id, .TextObjects)? == !definition.textobject_queries.is_empty()
+            assert has_query(store, id, .Indentation)? == !definition.indent_queries.is_empty()
+            let kinds: [red.syntax.textobjects.SyntaxObjectKind; 5] = [.Call, .Function, .Class, .Comment, .Parameter]
+            for kind in kinds { let _ = has_query(store, id, .Structural(kind))? }
+        }
+        assert has_query(store, "markdown", .MarkdownTask)?
+    }
+}
+
+priv fn has_query(store: LanguageStore, id: str, kind: QueryKind) -> bool needs { Queries } fails { Error } {
+    let .Some(query) = store.query(id, kind)? else { return false }
+    langpack.Query.close(move query)
+    true
+}
+
+test "Preparation preserves highlight and injection captures" {
+    provide { StoreFiles } {
+        let prepared = LanguageStore.bundled()
+        defer LanguageStore.close(move prepared)
+        let cold = LanguageStore.bundled()
+        defer LanguageStore.close(move cold)
+        let cases: [(str, str); 4] = [
+            ("rust", "fn greeting(value: usize) -> usize { value }\n"),
+            ("markdown", "# Example\n\n```rust\nfn greet() {}\n```\n"),
+            ("markdown_inline", "**bold** and *italic* with `code`"),
+            ("yaml", "root:\n  enabled: true\n")
+        ]
+        for item in cases {
+            prepared.prepare_language(item.0)?
+            let cached = language_slot(prepared, item.0).with_mutex { slot =>
+                slot.queries.len_linear()
+            }
+            assert cached > 0
+            for kind in [QueryKind.Highlight, QueryKind.Injection] {
+                assert captures(prepared, item.0, item.1, kind)? == captures(cold, item.0, item.1, kind)?
+            }
+            prepared.prepare_language(item.0)?
+            assert (language_slot(prepared, item.0).with_mutex { slot => slot.queries.len_linear() }) == cached
+        }
+        for id in ["husk", "unknown"] {
+            prepared.prepare_language(id)?
+            assert !has_query(prepared, id, .Highlight)?
+        }
+    }
+}
+
+test "A stale worker cannot warm a new snapshot and failed preparation remains retryable" {
+    provide { StoreFiles } {
+        let stale = LanguageStore.bundled()
+        defer LanguageStore.close(move stale)
+        let current = LanguageStore.bundled()
+        defer LanguageStore.close(move current)
+        stale.prepare_language("rust")?
+        assert (language_slot(current, "rust").with_mutex { slot => slot.queries.is_empty_linear() })
+        assert !captures(current, "rust", "fn current() {}\n", .Highlight)?.is_empty()
+
+        let registry = LanguageRegistry.bundled()
+        let definition = registry.languages.remove("rust").get()?
+        definition.highlight_queries = [.Text("(unknown_node) @function")]
+        insert(mut registry, move definition)
+        let invalid = new_language_store(move registry)
+        defer LanguageStore.close(move invalid)
+        assert (try invalid.prepare_language("rust")).is_err()
+        assert (language_slot(invalid, "rust").with_mutex { slot => slot.queries.is_empty_linear() })
+        let rejected = try {
+            let _ = captures(invalid, "rust", "fn original_error() {}\n", .Highlight)?
+            false
+        } catch { Error { .. } => true, _ => ? }
+        assert rejected
+    }
+}
+
+priv fn captures(
+    store: LanguageStore,
+    id: str,
+    source: str,
+    kind: QueryKind
+) -> Vec<(u32, u32, u32)> needs { Queries } fails { Error, langpack.ParseError, NotFound } {
+    let .Some(query) = store.query(id, kind)? else { return [] }
+    defer langpack.Query.close(move query)
+    let parser = langpack.Parser.new(store.language(id)?.get()?)
+    defer langpack.Parser.close(move parser)
+    let tree = parser.parse(source, .None, .None)?
+    defer langpack.Tree.close(move tree)
+    let result: Vec<(u32, u32, u32)> = []
+    let cursor = langpack.QueryCursor.new()
+    let status = cursor.matches(query, tree.root_node(), source, langpack.QueryOptions {}) { found =>
+        for i in 0..found.capture_count() {
+            let capture = found.capture(i)
+            let range = capture.node.range()
+            result.push((range.start_byte, range.end_byte, capture.index))
+        }
+        true
+    }
+    if status.cancelled || status.exceeded { fail language_error("incomplete match") }
+    result
+}
+
+test "Configured languages share bundled grammars and resolve aliases and exact filenames" {
+    provide { StoreFiles } {
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        store.install("buildspec", red.config.LanguageConfig {
+            extensions: ["build"], filenames: ["Buildfile"], aliases: ["build-script"],
+            grammar: .Some(red.config.LanguageGrammarConfig { builtin: .Some("rust") })
+        }, config_dir(), true)?
+        let work = red.filetype.Work.new()
+        let registry = store.registry()
+        assert registry.language_id_for_file(mut work, .Some("project/Buildfile")) == .Some("buildspec")
+        assert registry.language_id_for_file(mut work, .Some("project/buildfile")).is_none()
+        assert registry.language_id_for_file(mut work, .Some("project/example.BUILD")) == .Some("buildspec")
+        assert registry.language_id_for_name("BUILD-SCRIPT") == .Some("buildspec")
+        let id = registry.language_id_for_file(mut work, .Some("Buildfile")).get()?
+        assert !captures(store, id, "fn main() {}", .Highlight)?.is_empty()
+    }
+}
+
+test "Configured structural queries replace bundled ones and reject invalid nodes and predicates" {
+    provide { StoreFiles } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        let config = red.config.LanguageConfig { grammar: .Some(red.config.LanguageGrammarConfig {
+            builtin: .Some("rust"), textobjects: ["/textobjects.scm"]
+        }) }
+        let source = "(function_item) @function.outer"
+        std.sys.write_text("/textobjects.scm", source)?
+        store.install("buildspec", config, config_dir(), true)?
+        assert installed_source(store, "buildspec", .TextObjects)? == source
+
+        std.sys.write_text("/textobjects.scm", "(missing_node) @function.outer")?
+        let invalid = try store.install("buildspec", config, config_dir(), true)
+        assert invalid is .Err(error) && error.message.contains("invalid text-object query")
+        std.sys.write_text("/textobjects.scm", "((function_item) @function.outer (#offset! @function.outer 0 0 0 0))")?
+        let unsupported = try store.install("buildspec", config, config_dir(), true)
+        assert unsupported is .Err(error) && error.message.contains("unsupported text-object predicate")
+        assert installed_source(store, "buildspec", .TextObjects)? == source
+    }
+}
+
+test "Configured indentation queries inherit, override and validate captures" {
+    provide { StoreFiles } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        let grammar = red.config.LanguageGrammarConfig { builtin: .Some("rust") }
+        store.install("buildspec", red.config.LanguageConfig { grammar: .Some(grammar.clone()) }, config_dir(), true)?
+        assert installed_source(store, "buildspec", .Indentation)?.contains("@indent.begin")
+        grammar.indents = ["/indents.scm"]
+        let config = red.config.LanguageConfig { grammar: .Some(grammar) }
+        std.sys.write_text("/indents.scm", "(line_comment) @indent.ignore")?
+        store.install("buildspec", config, config_dir(), true)?
+        assert installed_source(store, "buildspec", .Indentation)? == "(line_comment) @indent.ignore"
+        std.sys.write_text("/indents.scm", "(block) @indent.unsupported")?
+        assert (try store.install("buildspec", config, config_dir(), true)).is_err()
+    }
+}
+
+test "Extending HTML keeps its structural query" {
+    provide { StoreFiles } {
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        store.install("html", red.config.LanguageConfig {}, config_dir(), true)?
+        assert store.language("html")?.is_some()
+        let source = installed_source(store, "html", .TextObjects)?
+        assert source.contains("@function.outer")
+        assert source.contains("#match?")
+    }
+}
+
+test "Older language definitions receive compatible structural fallbacks" {
+    provide { StoreFiles } {
+        let registry = LanguageRegistry.bundled()
+        let definition = registry.languages.remove("json").get()?
+        definition.textobject_queries.clear()
+        insert(mut registry, move definition)
+        let store = new_language_store(move registry)
+        defer LanguageStore.close(move store)
+        store.install("json", red.config.LanguageConfig {}, config_dir(), true)?
+        assert installed_source(store, "json", .TextObjects)?.contains("@comment.outer")
+    }
+}
+
+test "An incompatible structural fallback does not quarantine a language" {
+    provide { StoreFiles } {
+        let registry = LanguageRegistry.bundled()
+        let definition = registry.languages.get_cloned("rust").get()?
+        definition.id = "c"
+        definition.extensions = ["c"]
+        definition.textobject_queries.clear()
+        insert(mut registry, move definition)
+        let store = new_language_store(move registry)
+        defer LanguageStore.close(move store)
+        store.install("c", red.config.LanguageConfig {}, config_dir(), true)?
+        assert store.registry.languages.contains("c")
+        assert store.registry.textobject_language("c").is_none()
+        assert store.registry.extensions.get_cloned("c") == .Some("c")
+    }
+}
+
+priv fn installed_source(
+    store: LanguageStore,
+    id: str,
+    kind: QueryKind
+) -> str needs { Queries } fails { Error, NotFound } {
+    assert has_query(store, id, kind)?
+    let definition = store.registry.languages.get_view(id).get()?
+    language_query_source(store, definition, kind)?.get()?
+}
+
+test "A language without a grammar remains available without highlighting" {
+    provide { StoreFiles } {
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        store.install("plain-custom", red.config.LanguageConfig { filenames: ["Customfile"] }, config_dir(), true)?
+        let work = red.filetype.Work.new()
+        let id = store.registry.language_id_for_file(mut work, .Some("Customfile")).get()?
+        assert id == "plain-custom"
+        assert captures(store, id, "hello", .Highlight)?.is_empty()
+    }
+}
+
+test "Failed insertion preserves previously accepted languages" {
+    provide { StoreFiles } {
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        store.install("accepted", red.config.LanguageConfig {
+            extensions: ["accepted"], grammar: .Some(red.config.LanguageGrammarConfig { builtin: .Some("rust") })
+        }, config_dir(), true)?
+        let result = try store.install("rejected", red.config.LanguageConfig {
+            grammar: .Some(red.config.LanguageGrammarConfig { builtin: .Some("missing") })
+        }, config_dir(), true)
+        assert result is .Err(error) && error.message.contains("unknown bundled grammar")
+        assert store.registry.languages.contains("accepted")
+        assert !store.registry.languages.contains("rejected")
+        assert store.registry.extensions.get_cloned("accepted") == .Some("accepted")
+    }
+}
+
+// Bound synchronization failures independently of the test runner.
+priv const SLOT_TIMEOUT_NS: u64 = 5_000_000_000
+
+test "Two cold Rust readers publish one query while JSON can finish independently" {
+    provide { StoreFiles, std.tasks.PoolTasks } {
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        let worker = Mutex.new(move store.share())
+        let reader = Mutex.new(move store.share())
+        defer LanguageStore.close(move Mutex.into_inner(move reader))
+        defer LanguageStore.close(move Mutex.into_inner(move worker))
+        let locked = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move locked)
+        let waiting = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move waiting)
+        let finished = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move finished)
+        let release = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release)
+        scope {
+            let first = fork { hold_cold_slot(worker, locked, release) }
+            let acquired = locked.wait_timeout(SLOT_TIMEOUT_NS)
+            let second = fork { read_cold_slot(reader, waiting, finished) }
+            let started = waiting.wait_timeout(SLOT_TIMEOUT_NS)
+            let independent = try has_query(store, "json", .Highlight)
+            let blocked = !finished.is_set()
+            release.notify_all()
+            let compiled = std.tasks.Task.join_ok(move first)
+            let shared = std.tasks.Task.join_ok(move second)
+            assert acquired && started && blocked && compiled && shared
+            assert independent is .Ok(true)
+        }
+        assert (language_slot(store, "rust").with_mutex { slot => slot.queries.len_linear() }) == 1
+    }
+}
+
+priv fn hold_cold_slot(
+    worker: Mutex<LanguageStore>,
+    locked: std.sync.WaitFlag,
+    release: std.sync.WaitFlag
+) -> bool needs { Queries } {
+    worker.with { store => compile_locked_slot(store, locked, release) }
+}
+
+priv fn compile_locked_slot(
+    store: LanguageStore,
+    locked: std.sync.WaitFlag,
+    release: std.sync.WaitFlag
+) -> bool needs { Queries } {
+    let .Some(definition) = store.registry.languages.get_view("rust") else { return false }
+    language_slot(store, "rust").with_mutex { slot =>
+        locked.notify_all()
+        if !release.wait_timeout(SLOT_TIMEOUT_NS) { return false }
+        (try compile_query(store, mut slot, definition, .Highlight)) is .Ok(0)
+    }
+}
+
+priv fn read_cold_slot(
+    worker: Mutex<LanguageStore>,
+    waiting: std.sync.WaitFlag,
+    finished: std.sync.WaitFlag
+) -> bool needs { Queries } {
+    worker.with { store =>
+        waiting.notify_all()
+        let result = try has_query(store, "rust", .Highlight)
+        finished.notify_all()
+        result is .Ok(true)
+    }
+}
+
+// Warm the allocator before sampling RSS. langpack pins grammar libraries
+// and has no live-query counter in ordinary builds.
+test "Repeated partial installation failures release candidates and preserve accepted queries" {
+    provide { StoreFiles, std.sys.SystemStdio } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        std.sys.write_text("/indents.scm", "(block) @indent.unsupported")?
+        for batch in 0u64..3 {
+            for _ in 0u64..16 { check_candidate_cleanup()? }
+            let bytes = std.perf.rss_bytes().get()?
+            std.sys.Stdio.eprintln("RSS after ${(batch + 1) * 16} cycles: $bytes bytes")
+        }
+    }
+}
+
+priv fn check_candidate_cleanup() needs { Installation, std.r#test.Asserts } fails { Error, NotFound } {
+    let store = LanguageStore.bundled()
+    defer LanguageStore.close(move store)
+    let grammar = red.config.LanguageGrammarConfig { builtin: .Some("rust") }
+    store.install("buildspec", red.config.LanguageConfig { grammar: .Some(grammar.clone()) }, config_dir(), true)?
+    let reader = store.share()
+    defer LanguageStore.close(move reader)
+    let before = installed_source(reader, "buildspec", .Indentation)?
+    grammar.indents = ["/indents.scm"]
+    let config = red.config.LanguageConfig { grammar: .Some(grammar), extensions: ["build"] }
+    let result = try store.install("buildspec", config, config_dir(), true)
+    assert result is .Err(error) && error.message == "unsupported indentation capture @indent.unsupported"
+    assert installed_source(store, "buildspec", .Indentation)? == before
+    assert store.registry.extensions.get_cloned("build") == reader.registry.extensions.get_cloned("build")
+    // Holding the old slot must still exclude readers of the accepted definition.
+    assert (language_slot(reader, "buildspec").with_mutex { _ =>
+        language_slot(store, "buildspec").try_with_mutex({ _ => true }).is_none()
+    })
+}
+
+test "An unapproved native grammar is rejected before dynamic loading" {
+    provide { std.sys.Host, std.os.Libc, red.system.file_io.RenameNative, red.system.file_io.RenameSys.Live, Queries } {
+        let directory = std.r#test.TempDir.new_in(std.path.resolve(".blood")?, "grammar")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = directory.join("untrusted.so")?
+        std.sys.write_text(path, "not a dynamic library")?
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        let config = red.config.LanguageConfig {
+            extensions: ["unsafe"], grammar: .Some(red.config.LanguageGrammarConfig { path: .Some(path) })
+        }
+        let result = try store.install("unsafe-example", config, std.path.OsPath.from_str(directory.path()), true)
+        assert result is .Err(error) && error.message.contains("not approved")
+    }
+}

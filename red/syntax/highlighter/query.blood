@@ -1,4 +1,5 @@
-// Indentation query validation. RecentEdit replaces text comparison. From src/highlighter/query.rs.
+// Query sources and validation from src/highlighter.rs and src/highlighter/query.rs.
+// Structural pattern boundaries follow src/textobjects.rs.
 namespace red.syntax.highlighter
 
 priv const INDENT_CAPTURES: [str; 7] = [
@@ -12,5 +13,169 @@ priv const INDENT_CAPTURES: [str; 7] = [
 /// "unsupported indentation property {key}". Only a nonempty indent.match
 /// property without a capture ID is supported.
 priv fn validate_indent_query(query: langpack.Query) fails { Error } {
-    fail todo.port<Error>("src/highlighter/query.rs:5 validate_indent_query")
+    let error = query.metadata { names, patterns => indent_error(names, patterns) }
+    if error is .Some(message) { fail language_error(message.clone()) }
+}
+
+priv fn indent_error(names: [str], patterns: [langpack.Pattern]) -> Option<str> {
+    for name in names {
+        if !query_names_include(INDENT_CAPTURES, name) {
+            return .Some("unsupported indentation capture @$name")
+        }
+    }
+    for i in 0..patterns.len() {
+        let pattern: view langpack.Pattern = patterns[i]
+        if !pattern.others.is_empty() || !pattern.conditions.is_empty() {
+            return .Some("unsupported indentation predicate in pattern $i")
+        }
+        for property in pattern.settings {
+            if property.capture_id.is_none() && property.key == "indent.match" {
+                if property.value is .Some(value) && !value.is_empty() { continue }
+            }
+            return .Some("unsupported indentation property ${property.key}")
+        }
+    }
+    .None
+}
+
+priv fn validate_textobject_query(id: str, query: langpack.Query) fails { Error } {
+    let unsupported: Option<str> = query.metadata { _, patterns =>
+        for pattern in patterns {
+            for predicate in pattern.others {
+                if !query_names_include(STRUCTURAL_PREDICATES, predicate.operator) {
+                    return Option.Some(predicate.operator.clone())
+                }
+            }
+        }
+        Option<str>.None
+    }
+    if unsupported is .Some(operator) {
+        fail language_error("language `$id` uses unsupported text-object predicate `#$operator`")
+    }
+}
+
+priv fn invalid_query(id: str, kind: QueryKind) -> str {
+    let name = match kind {
+        .Highlight => "highlight"
+        .TextObjects => "text-object"
+        .Structural(_) => return "invalid text-object query for $id"
+        .Indentation => "indentation"
+        .Injection => "injection"
+        .MarkdownTask => "Markdown task"
+    }
+    "language `$id` has an invalid $name query"
+}
+
+priv fn language_query_source(
+    store: LanguageStore,
+    definition: RuntimeLanguageDefinition,
+    kind: QueryKind
+) -> Option<str> needs { red.assets.Data } fails { Error } {
+    let sources: [QuerySource] = match kind {
+        .Highlight => definition.highlight_queries.view_of()
+        .TextObjects | .Structural(_) => definition.textobject_queries.view_of()
+        .Indentation => definition.indent_queries.view_of()
+        .Injection => {
+            let .Some(source) = definition.injection_query else { return .None }
+            return .Some(query_source(store, source)?)
+        }
+        .MarkdownTask => return .Some(TASK_QUERY)
+    }
+    if sources.is_empty() { return .None }
+    let text = query_source(store, sources[0])?
+    for source in sources[1..] {
+        text.push("\n")
+        text.push(query_source(store, source)?)
+    }
+    if kind is .Structural(object) {
+        text = scoped_query(text, object)
+        if text.is_empty() { return .None }
+    }
+    .Some(text)
+}
+
+/// Copy only the requested SCM while holding the asset lock.
+priv fn query_source(store: LanguageStore, source: QuerySource) -> str needs { red.assets.Data } fails { Error } {
+    let path = match source {
+        .Text(text) => return text.clone()
+        .Bundled(name) => name["queries/".len()..].clone()
+        .Grammar(export) => grammar_query_path(export)
+    }
+    store.assets.with_mutex { cache =>
+        let bundled = std.mem.take(mut cache) ?? (red.assets.Bundled.open() catch {
+            std.Malformed { .. } => fail language_error("invalid bundled assets")
+        })
+        defer cache = .Some(move bundled)
+        let .Some(text) = red.assets.bundled_query(mut bundled, path) else {
+            fail language_error("missing bundled query $path")
+        }
+        text.to_owned()
+    }
+}
+
+priv fn grammar_query_path(export: str) -> str {
+    if export.ends_with("::JSX_HIGHLIGHT_QUERY") { return "grammars/jsx.scm" }
+    let end = export.find("::") ?? export.len()
+    let name: view str = export["tree_sitter_".len()..end]
+    if name == "toml_ng" { return "grammars/toml.scm" }
+    "grammars/$name.scm"
+}
+
+priv fn scoped_query(source: str, kind: red.syntax.textobjects.SyntaxObjectKind) -> str {
+    let prefix = match kind {
+        .Call => "@call."
+        .Function => "@function."
+        .Class => "@class."
+        .Comment => "@comment."
+        .Parameter => "@parameter."
+    }
+    let text = ""
+    let start: Option<u64> = .None
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    let comment = false
+    for i in 0..source.len() {
+        let byte = source.byte(i)
+        if comment {
+            comment = byte != '\n'
+        } else if quoted {
+            if escaped { escaped = false }
+            else if byte == '\\' { escaped = true }
+            else if byte == '"' { quoted = false }
+        } else if byte == ';' { comment = true }
+        else if byte == '"' { quoted = true }
+        else if byte is '(' | '[' {
+            if depth == 0 {
+                if start is .Some(previous) { append_pattern(mut text, source[previous..i], prefix) }
+                start = .Some(i)
+            }
+            depth += 1
+        } else if byte is ')' | ']' { depth = depth.saturating_sub(1) }
+        else if byte == '\n' && depth == 0 {
+            if start is .Some(previous) { append_pattern(mut text, source[previous..i], prefix) }
+            start = .None
+        }
+    }
+    if start is .Some(previous) { append_pattern(mut text, source[previous..], prefix) }
+    text
+}
+
+priv fn append_pattern(mut text: str, pattern: str, prefix: str) {
+    if !pattern.contains(prefix) { return }
+    if !text.is_empty() { text.push("\n\n") }
+    // Each pattern starts at an opening delimiter. Rust trims Unicode
+    // whitespace from its trailing capture or comment.
+    let end = pattern.len()
+    while end > 0 {
+        let last = pattern.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(pattern.decode_char(last).c) { break }
+        end = last
+    }
+    text.push(pattern[..end])
+}
+
+priv fn query_names_include(names: [str], name: str) -> bool {
+    for allowed in names { if allowed == name { return true } }
+    false
 }
