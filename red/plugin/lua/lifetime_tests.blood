@@ -1,0 +1,94 @@
+// Repeat the callback and unload paths from src/plugin/runtime.rs and
+// src/plugin/lua/tests.rs. Bound the workload and check live memory, including C.
+namespace red.plugin
+
+// Warm up the allocator before measuring. RSS counts cached pages as well as live
+// objects, so allow a few pages per arena, well below the size of 3,000 interpreters.
+priv const WARMUP_CYCLES: u64 = 128
+priv const LOAD_CYCLES: u64 = 3_000
+priv const RSS_SLACK_BYTES: u64 = 8 * 1024 * 1024
+
+test "Repeated Lua load run and unload reuses slots and releases interpreter memory" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let source = owner_picker("FirstPicker", "first")
+        for _ in 0..WARMUP_CYCLES { run_picker_cycle(mut runtime, source)? }
+        let slots = runtime.registry.records.len()
+        let baseline = std.perf.rss_bytes().get()?
+        for _ in 0..LOAD_CYCLES {
+            run_picker_cycle(mut runtime, source)?
+            assert runtime.registry.records.len() == slots
+            let growth = std.perf.rss_bytes().get()?.saturating_sub(baseline)
+            assert growth <= RSS_SLACK_BYTES
+        }
+    }
+}
+
+priv fn run_picker_cycle(mut runtime: Runtime, source: str)
+    needs { PluginHost, std.r#test.Asserts } fails { Error } {
+    load_test_plugin(mut runtime, "first", source)?
+    call_command(mut runtime, "FirstPicker")?
+    let (handle, item) = expect_picker(mut runtime)
+    assert call_picker(mut runtime, handle, .Selected(item))?
+    expect_print(mut runtime, "first:one")
+    runtime.unload_plugin("first")?
+    assert runtime.command_plugin("FirstPicker").is_none()
+    assert runtime.try_recv_request().is_none()
+}
+
+test "One-shot request releases its function before unloading the interpreter" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "typed-request", """
+            red.command{name="ReadTypedSnapshot", run=function()
+                red.config.read("snapshot", function(snapshot)
+                    red.ui.message(red.util.present(snapshot) and snapshot.path or "missing")
+                end)
+            end}
+            """)?
+        call_command(mut runtime, "ReadTypedSnapshot")?
+        let id = expect_config(mut runtime, "snapshot")
+        let index = reply_slot(runtime.registry, .Result(id)).get()?
+        let root = pending_root(runtime.registry, index, id)?
+        assert answer_request(mut runtime, id, .Null)?
+        expect_print(mut runtime, "missing")
+        let record = exchange_record(mut runtime.registry, index, .None).get()?
+        defer close_record(.Some(move record))
+        let plugin = record.plugin.take().get()?
+        defer LuaPlugin.close(move plugin)
+        assert (try plugin.state.info(root)).is_err()
+    }
+}
+
+priv fn pending_root(registry: PluginRegistry, slot: u64, id: RequestId) -> lua.Handle fails { NotFound } {
+    let .Some(record) = registry.records[slot] else { fail NotFound {} }
+    let pending = record.registrations.pending_requests.get_view(id).get()?
+    handler_root(pending.callback)
+}
+
+// Exercise the runtime half of resumed_budget_failure_only_quarantines_its_owner.
+// The registry consumes this diagnostic and decides when to quarantine.
+test "A resumed task exhausts only its own instruction budget" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "limited", """
+            red.command{name="Start", run=function(ctx)
+                ctx.buffers.list()
+                while true do end
+            end}
+            """)?
+        load_test_plugin(mut runtime, "test", """
+            red.command{name="Hello", run=function() red.ui.message("hello from husk") end}
+            """)?
+        call_command(mut runtime, "Start")?
+        let id = expect_editor_info(mut runtime)
+        let payload = std.json.Value.parse(r#"{"buffers":[]}"#)?
+        let error = (try answer_request(mut runtime, id, payload)).err().get()?
+        assert error.message.contains("budget")
+        call_command(mut runtime, "Hello")?
+        expect_print(mut runtime, "hello from husk")
+    }
+}
