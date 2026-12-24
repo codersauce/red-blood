@@ -136,6 +136,19 @@ pub fn finalize_runtime_config(
     (move effective, move theme, move logger)
 }
 
+/// What's wrong with the command line comes before a missing terminal, as in Rust red.
+pub fn check_without_terminal(
+    args: red.cli.Args
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc, red.assets.Data, WorkingDirectory } fails { red.editor.Error } {
+    let _ = load_config(args)?
+    if args.root is .Some(root) { change_directory(root)? }
+    if args.resume {
+        red.session.SessionStore.check_resumable(red.config.Config.path("sessions")) catch {
+            error => fail red.editor.session_error(error)
+        }
+    }
+}
+
 /// Shared with --print-config and --check-config, before a possible chdir.
 pub fn load_config(
     args: red.cli.Args
@@ -300,8 +313,7 @@ priv fn prepare_session_editor(
     // Journals and old sessions move between folders in here, and those moves refuse a symlink.
     let directory = resolved_config_dir(config_dir)
     let root = directory.join_str("sessions")
-    let (owner, base) = claim_session(root, args)?
-    let claim = Option.Some(move owner)
+    let (claim, unclaimed, base) = claim_session(root, args)?
     defer release_startup_claim(move claim)
     let (recovered, first) = recover_startup(claim, directory, services.buffer_ids, move base)?
     let replaying = red.editor.replay_marker(first)
@@ -311,7 +323,9 @@ priv fn prepare_session_editor(
     let cwd = std.sys.Fs.resolve(".") catch { error => fail startup_io(error) }
     let workspace = red.session.WorkspaceSession.new(directory, std.path.OsPath.from_str(cwd))
     errdefer release_startup_workspace(move workspace)
-    let saved = load_workspace_session(mut workspace, args)
+    let skipped: Vec<str> = []
+    let saved = load_workspace_session(mut workspace, args, mut skipped)
+    log_skipped_files(config.log_file, skipped)
     config.startup_session_resumed = args.resume || saved.is_some()
     let buffers = session_buffers(args, services.buffer_ids, recovered, saved)?
     let editor = construct_editor(
@@ -319,12 +333,15 @@ priv fn prepare_session_editor(
     )?
 
     // From here the host releases the editor claim, even on a failed restore.
-    let .Some(owner) = claim.take() else {
+    if claim.take() is .Some(owner) {
+        editor.set_session_store(
+            services, move owner, directory, root, startup_binding(recovered), move first
+        )?
+    } else if move unclaimed is .Some(store) {
+        editor.postpone_session_store(services, move store, directory, root)?
+    } else {
         fail red.editor.Error { message: "missing startup session claim" }
     }
-    editor.set_session_store(
-        services, move owner, directory, root, startup_binding(recovered), move first
-    )?
     if recovered is .Some(snapshot) {
         for change in editor.restore_session_snapshot(services, snapshot)? {
             std.sys.Stdio.eprintln("Recovered ${change.path} with external disk changes:\n${change.diff}")
@@ -430,12 +447,12 @@ priv fn resolved_config_dir(config_dir: std.path.OsPath) -> std.path.OsPath need
 priv fn claim_session(
     sessions_root: std.path.OsPath,
     args: red.cli.Args
-) -> (red.session.EditorClaim, Option<red.session.SessionSnapshot>) needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { red.editor.Error } {
+) -> (Option<red.session.EditorClaim>, Option<red.session.SessionStore>, Option<red.session.SessionSnapshot>) needs { std.sys.Fs, std.os.Libc, std.sys.Random } fails { red.editor.Error } {
     if args.resume {
         let (claim, snapshot) = red.session.SessionStore.resume_for_editor(sessions_root) catch {
             error => fail red.editor.session_error(error)
         }
-        return (move claim, .Some(move snapshot))
+        return (.Some(move claim), .None, .Some(move snapshot))
     }
     let uuid = std.Uuid.v4() catch {
         std.os.Errno { code } => fail startup_io(std.sys.io_of(code, sessions_root.to_str_lossy()))
@@ -444,8 +461,20 @@ priv fn claim_session(
     let store = red.session.SessionStore.for_owner(sessions_root, "$name-${uuid.text()}") catch {
         error => fail red.editor.session_error(error)
     }
-    let claim = store.for_editor() catch { error => fail red.editor.session_error(error) }
-    (move claim, .None)
+    let claim = store.for_editor() catch {
+        // Without a place for crash recovery, red opens the files all the same, and tries again later.
+        red.session.Error.Io(_) if args.core_session.is_none() => return (.None, .Some(move store), .None),
+        error => fail red.editor.session_error(error),
+    }
+    (.Some(move claim), .None, .None)
+}
+
+priv fn log_skipped_files(log_file: Option<str>, skipped: [str]) needs { std.sys.Fs, std.sys.Clock } {
+    if skipped.is_empty() { return }
+    let .Some(path) = log_file else { return }
+    let logger = red.system.logger.Logger.try_new(std.path.OsPath.from_str(path)) ?? return
+    defer logger.close()
+    for line in skipped { logger.log(line) }
 }
 
 /// Bare launch calls claim_and_load. Resume claims without loading.
@@ -454,7 +483,8 @@ priv fn claim_session(
 /// unowned handle. Leave legacy plugin fallback for editor:ready.
 priv fn load_workspace_session(
     mut workspace: red.session.WorkspaceSession,
-    args: red.cli.Args
+    args: red.cli.Args,
+    mut skipped: Vec<str>
 ) -> Option<red.session.SessionSnapshot> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
     if args.resume {
         if (try workspace.claim()) is .Err(error) {
@@ -463,7 +493,7 @@ priv fn load_workspace_session(
         return .None
     }
     if !args.files.is_empty() { return .None }
-    workspace.claim_and_load() catch {
+    workspace.claim_and_load(mut skipped) catch {
         error => {
             std.sys.Stdio.eprintln("Could not restore the workspace session: ${red.editor.session_error(error).message}")
             .None
