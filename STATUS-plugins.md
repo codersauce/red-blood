@@ -1,12 +1,17 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, in the night.
+On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 15:57.
 
-**Ready to merge: 8f8cbd5** (with `main` at edceea2c in it). The full check ran on a9ff8699, on macOS and Linux. The commits after it change only the recordings' reader (from `main`) and the plugins' Git tests, and I ran those tests again on 8f8cbd5. What fails, all of it known: the four plugin tests that wait for `red plugin test`, `edits` (question 1), one session with language servers (the second session's question), and the new Markdown and picture sessions of phase 8.
+**Ready to merge:** nothing until `main` is on Blood 0.0.22. Agreed with the first session: that goes first, then I merge `main`, check on macOS and Linux, and hand over one commit. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, packages that load at startup, plugins that are programs of their own, keys that wait for them, and two fixes for detached sessions.
 
-**Merged into `main`:** 4c886d6. Nothing in `red/plugin` stops at `todo.port` any more. Four tests there fail on purpose until the editor without a screen is ported (`red plugin test` and `try`).
+- On Blood 0.0.20, everything in a833daf2 passes on this Mac: check, lint, build, all recordings and `tools/check-sessions`. Ten tests failed while the load was over 80. Alone, all of them pass.
+- On Linux I last ran 1b1e15a6: all 839 tests of `red/editor` pass. Four tests elsewhere ran into their time limit under load and still have to run alone there. The next run on Linux waits until the first session's is through.
 
-**Now:** plugins run in the port's editor, so far only when recordings are played. The program itself doesn't load any yet. Done are events, commands, and the requests for text, cursor, windows, messages, storage, settings and what's drawn over the text. Of 124 recorded sessions of the whole Rust editor (`tools/recorder/record-editor-plugins`), 88 match in every step. 35 match until the completion list opens, which comes in phase 6, and one waits for question 1. Next: loading plugins at the start, then panels, then `red plugin test` and `try`. 59 more sessions with panels, workspaces and pickers are recorded and wait for their code.
+**Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
+
+**Now:** fb2e7688 is written. The rest of a key, a count, a macro and `.` wait until a plugin's program has answered. All 19 new recordings match, and ten scenes in a real terminal look the same as in Rust red.
+
+**Next:** move to Blood 0.0.22 once `main` has it. Then the package manager: its list, its questions and its results. Colors after languages reload belong to the second session's `phase-6-reload`.
 
 ## Files I'm changing
 
@@ -17,14 +22,28 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - `red/ui/markdown/` and `red/ui/text_link.blood` (new), agreed with the second session, which builds hover and completion on them. Also their recorder, `tools/recorder/red_parts/rendered.rs`
 - `pkg/unicode` (new: `words.blood`, its tables and recordings), `tools/recorder/crates` and `record-crates`
 - In `red/text/buffer/names.blood` only `lowercase_name`, which is public now
-- `red/cli/plugins.blood`, `red/system/executable.blood` (new), and a few lines in `red/cli.blood` and `red/utilities.blood`: the commands for writing plugins (agreed with the second session). They work, and `test` and `try` wait for the editor without a screen
+- `red/cli/plugins.blood`, `red/system/executable.blood` (new), and a few lines in `red/cli.blood` and `red/utilities.blood`: the commands for writing plugins (agreed with the second session).
 - `tools/recorder/`: new are `editor_plugins.rs`, `record-editor-plugins` and `plugins/`. A few lines each in `red.rs`, `replay.rs`, `record-red`, `setup` and `red.patch`
 - **In `red/editor`** new files in `plugins/`, and `state/plugins.blood`. **A few lines each that connect them,** after the signatures are there: `state/{editor,later}.blood`, `construct.blood`, `events/{changes,finish,runtime,process,batches}.blood`, `documents/{changes,buffers}.blood`, `actions/{dispatch,search}.blood`, `prompt/commands.blood`, `save/write.blood`, `file_watch/conflicts.blood`, `edit_history.blood`, `service_background.blood`, `rendering/{content,gutter,overlays,window_bar,frame}.blood`, `mouse/gestures.blood`, `run_loop.blood`, `recordings/{read,play}.blood`, and `red/program.blood`
 - **Also in `red/editor`, a few lines each:** `diagnostics/draw.blood`, `notifications/persistent.blood`, `keyboard_shortcuts.blood`, `prompt/{command_line,completion}.blood`, `actions/{execute,pickers,files}.blood`, `input/{key_actions,enter_mode}.blood`, `file_vim/apply.blood`, `geometry/window_layout.blood`, `state/{documents,services}.blood`, `rendering/motion.blood`, `recordings/{state,compare,editor,suite,cli,choose,disk}.blood`, `search/substitute_tests.blood`
 - `tools/test-parts` (new)
 - **Loading plugins in the program,** agreed with the first session: `run_loop.blood`, `events/batches.blood`, `state/{picker_driver,children}.blood`, their tests, and a check in `tools/check-editor`
 - For the theme browser: `theme_browser.blood` and its tests, `events/appearance.blood`, `state/pickers.blood`, the few lines that tell plugins about it
-- Not yet: pickers of plugins (they wait for `actions/pickers.blood`), `directory/`, `workspace_search.blood`, calls to language servers
+- **Connecting panels and workspaces:** `panes/`, `geometry/window_layout.blood`, `windows.blood`, `state/{screen,later,services}.blood`, `actions/{windows,dispatch,app,pickers}.blood`, `events/{runtime,process,finish}.blood`, `mouse/gestures.blood`, `rendering/{frame,cursor,motion}.blood`, `themes.blood`, `session/{restore,snapshot,workspace_session}.blood`, `keyboard_shortcuts.blood`, `run_loop.blood`, `recordings/play.blood`. In many other files only the services at the head of a function change, because another layout can wrap a panel's text again. Also `red/onboarding/preferences/storage.blood`
+- **For the dialogs of plugins:** `plugins/dialogs.blood` (new), `state/pickers.blood`, and `red/ui/file_picker/replayed.blood` (new, only for replays)
+- `red/syntax/live.blood`: a new call `share_languages`, so that panels color code with the languages that are loaded
+- `prompt/ex_commands.blood` for `:panel-layout-reset`, `state/sessions.blood` and `session/` for the panels in a saved session
+- **For files, searches and Git:** `state/{children,services,documents}.blood`, `run_loop.blood`, `interactive_turns.blood` (one line less), `documents/open.blood`, `save/write.blood`, `directory/{git_status,listing,watchers}.blood`, `workspace_search.blood` and its tests, `search/pattern.blood`. Outside of the editor `red/search/{pattern,refusals}.blood`, `red/text/buffer/{buffer,directory}.blood`, `red/system/workspace_paths/{cache,discover}.blood`, one service in `red/program.blood`, `tools/recorder/record-crates`
+- **For programs of plugins, packages and detached sessions:** new are `plugins/{program_requests,waiting}.blood`, `plugin_recordings/asker.blood`, `red/startup_packages.blood` and `red/plugin/runtime/companions.blood`. A few lines each in `red/startup.blood`, `rendering/statusline/{bar,segment}.blood`, `edit/system_clipboard.blood`, `documents/buffers.blood`, `detached/{core,turn}.blood`, `turn.blood`, `interactive_turns.blood`, `run_loop.blood`, `state/{input,paint_trace}.blood`, `input/{key_actions,macro_play}.blood`, `repeat/replay.blood`, `file_vim/apply.blood`, `prompt/commands.blood`, `events/process.blood`, `red/program_sessions.blood`, `tools/check-sessions`, `tools/check-editor` and `tools/recorder/red.rs`
+- Not yet: calls to language servers
+
+The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
+
+## For the other sessions
+
+- **First:** a833daf2 fixes two bugs of detached sessions. Panels of plugins stayed blank there, and calls for files got no answer. For that I changed `detached/{core,turn}.blood`, `turn.blood` and `red/program_sessions.blood`. `tools/check-sessions` has a new check for it, which also passes with Rust red.
+- **Second:** `Later.WorkspaceIndex` in `red/config/later.blood` has no use any more.
+- **Fourth:** once ead55ffe is on `main`, `HIDES_IGNORED` in `plugin_recordings/recordings_tests.blood` can go, and the test counts 10 sessions with 304 steps. I'll do it.
 
 ## For the morning
 
@@ -44,6 +63,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **The editor gets a plugin's call as it was read.** Rust red copies most of its 149 calls into a second list of 135 requests. Improvement 20 wants each call described once, so `PluginRequest` now holds the call itself. Plugins notice nothing. Commit 6bc4ea3.
 - **Showing a panel again won't crash the port.** Rust red draws the panel with an endless width there and ends. The port uses the real width. The recording leaves this case out, and the code comes with the panels.
 - **I corrected my own recording of file operations.** It contained the path of this Mac's temporary folder. No answer of Rust red changed. Commit 5c4e045.
+- **I corrected my recording of panels.** The rows that my test plugin sent lacked a field that Rust red requires, so it stopped the plugin, and 29 of 59 sessions showed nothing of the panel afterwards. Ada noticed. The other 30 sessions are unchanged, three now show such a refusal on purpose, and one is about `:panel-layout-reset`. The recorder now rejects a session whose plugin stops unexpectedly. No code used the old recording yet.
 - **I corrected my recording of workspaces.** It labeled the metadata lines of a diff wrongly, so no recording showed `M` folding them. The keys and clicks are the same. No code used the old recording yet. Commit cb10785.
 - **I corrected my recording of loading and unloading plugins.** Rust red lists the open dialogs of a broken plugin in a random order. The recorder sorts them now, which changed one line. The port lists them oldest first. Commit 73253ac.
 - **I build the Markdown view (`red/ui/markdown`),** which the plan has in phase 6, because panels need it first. Agreed with the second session.
@@ -57,9 +77,12 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - **`red plugin check` and failing plugins show Lua's own traceback.** I first added the line that Rust red has at its top as fixed text. That was wrong for some errors, because Lua names it after what failed. A plugin's entry now runs under an error handler, as in Rust red. 125 more recorded commands show it, in two added lines. No recorded line changed. Commits f3f8470 and 9c1cca6.
 
+- **The history of edits in the recording `edits` has the fixed date now.** The user agreed. Only three texts changed, from "356d ago" to "just now". Commit 0382e4a.
+- **The spinner in the recording `conversation` has the recorder's clock now.** The user agreed. Rust red read the real clock there, so after 200 ms the recording still showed the first picture. One row in one step changed, step 23. All other sessions are the same to the byte. Commit b1ab4ed4.
+- **I corrected my recording of a program's storage.** It couldn't show that a plugin removed something. One step changed, in the session `storage`. Commit dfb0c74e.
+
 ## Questions for you
 
-1. **May I correct one recording?** `edits` in `red/fixtures/plugins/requests.jsonl` asks for the history of edits, and red answers "356d ago". Everything else in a recording has a fixed date, but here red used the real one. So the text changes with the day: recorded again a day later, it says "357d ago", and nothing else is different. The port says "just now". I'd give red the fixed date there too and record this session again. Three texts would change. The rules you gave me for tonight don't cover it, so I left it. Until you decide, the test "plugin edits replay with the recorded ages in their history" fails.
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
 
 ## Where it stands
@@ -77,7 +100,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | done, all renderings pass |
 | J. Workspaces | 48 walks | done | done | done, all walks pass |
 | H. JSON-RPC plugins | 2,235 requests | done | done | done |
-| K. Tools for authors | 2,142 commands | done | done | done but `test` and `try`, which need the editor without a screen |
+| K. Tools for authors | 2,142 commands | done | done | done, all commands pass |
 | Bundled plugins | Rust's tests | - | done | all 96 tests pass, 20 of them with a real Git |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.

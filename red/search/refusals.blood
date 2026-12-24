@@ -1,0 +1,178 @@
+// The texts of regex-syntax for patterns that it refuses, which red shows as they are.
+// Blood's parser names the problem and a span. Rust often points to another part of it.
+namespace red.search
+
+priv const PREMATURE_END: str = "incomplete escape sequence, reached end of pattern prematurely"
+
+/// Where Rust points, in bytes, how many characters it marks, and what it says.
+priv struct Refusal {
+    priv at: u64
+    priv width: u64 = 1
+    priv reason: str
+    /// A name that's taken gets a second mark where it was first used.
+    priv earlier: Option<u64> = .None
+}
+
+/// Give the pattern as Rust saw it, and the span and reason of Blood's parser for the same text.
+pub fn refusal_text(pattern: str, from: u64, to: u64, why: str) -> str {
+    let refusal = translate_refusal(pattern, from, to, why)
+    let marks: Vec<(u64, u64)> = []
+    if refusal.earlier is .Some(at) { marks.push((at, refusal.width)) }
+    marks.push((refusal.at, refusal.width))
+    if !pattern.contains("\n") {
+        return "regex parse error:\n    $pattern\n    ${pointers(pattern, 0, marks)}\nerror: ${refusal.reason}"
+    }
+    let divider = "~".repeat(79)
+    let text = "regex parse error:\n$divider\n"
+    let start: u64 = 0
+    let number: u64 = 1
+    for line in pattern.split("\n") {
+        text.push("$number: $line\n")
+        let here = [mark for mark in marks if mark.0 >= start && mark.0 <= start + line.len()]
+        if !here.is_empty() { text.push("   ${pointers(line, start, here)}\n") }
+        start += line.len() + 1
+        number += 1
+    }
+    text.push("$divider\nerror: ${refusal.reason}")
+    text
+}
+
+priv fn pointers(line: str, start: u64, marks: Vec<(u64, u64)>) -> str {
+    let pointer = ""
+    for (at, width) in marks {
+        let column = line[..std.num.min(at - start, line.len())].char_count()
+        pointer.push(" ".repeat(column.saturating_sub(pointer.len())))
+        pointer.push("^".repeat(std.num.max(width, 1)))
+    }
+    pointer
+}
+
+priv fn translate_refusal(pattern: str, from: u64, to: u64, why: str) -> Refusal {
+    let rest: view str = pattern[from..]
+    let marked = pattern[from..to].char_count()
+    match why {
+        "a group needs `)`" => Refusal { at: from, reason: "unclosed group" },
+        "an unmatched `)`" => Refusal { at: from, reason: "unopened group" },
+        "an unknown group prefix is refused" => unknown_group(rest, from),
+        "lookahead" | "lookbehind is refused"
+        | "an assertion may name one class or scalar, no more"
+        | "`(?=...)` is refused; only `(?!X)` with one symbol" => Refusal {
+            at: from, width: if rest.starts_with("(?<") { 4 } else { 3 },
+            reason: "look-around, including look-ahead and look-behind, is not supported"
+        },
+        "a capture group name needs `>`" | "invalid capture group name" => group_name(pattern, from),
+        "duplicate capture group name" => Refusal {
+            at: from, width: marked, reason: "duplicate capture group name",
+            earlier: (try pattern.find("<${rest[..to - from]}>")).ok().map({ move at => at + 1 })
+        },
+        "an unclosed character class" => Refusal {
+            at: from, width: class_opening(rest), reason: "unclosed character class"
+        },
+        "a class range needs one scalar on each side, in order" => {
+            // Blood starts at the dash. Rust includes the character before it.
+            let first = pattern.floor_char_boundary(from.saturating_sub(1))
+            Refusal {
+                at: first, width: pattern[first..to].char_count(),
+                reason: "invalid character class range, the start must be <= the end"
+            }
+        },
+        "a repetition has nothing before it to repeat"
+        | "a repetition bound has nothing before it to repeat" =>
+            Refusal { at: from, reason: "repetition operator missing expression" },
+        "a repetition bound needs `}`" | "a repetition bound needs a number" => repetition_count(rest, from),
+        "a repetition bound ends before it starts" => Refusal {
+            at: from, width: marked, reason: "invalid repetition count range, the start must be <= the end"
+        },
+        "number too big in {} quantifier" =>
+            Refusal { at: from, width: leading_digits(rest), reason: "decimal literal invalid" },
+        _ => escape_refusal(pattern, from, to, why),
+    }
+}
+
+priv fn escape_refusal(pattern: str, from: u64, to: u64, why: str) -> Refusal {
+    let rest: view str = pattern[from..]
+    let marked = pattern[from..to].char_count()
+    let reason: str = match why {
+        "an unknown escape" if marked == 1 => PREMATURE_END,
+        "an unknown escape" if rest.len() > 1 && std.text.is_ascii_digit(rest.byte(1)) =>
+            "backreferences are not supported",
+        "an unknown escape" => "unrecognized escape sequence",
+        "a property needs `}`" => return Refusal { at: pattern.len(), reason: PREMATURE_END },
+        "braced hex escape needs one or more hexadecimal digits" =>
+            return Refusal { at: from.saturating_sub(1), width: 2, reason: "hexadecimal literal empty" },
+        "hex escape names a scalar past U+10FFFF" => "hexadecimal literal is not a Unicode scalar value",
+        _ if why.starts_with("hex escape needs ") => return hex_digit(pattern, from),
+        _ if rest.starts_with(r"\p") || rest.starts_with(r"\P") => "Unicode property not found",
+        _ => why.clone(),
+    }
+    Refusal { at: from, width: marked, reason }
+}
+
+/// `(?` and then something that's neither a kind of group nor a flag.
+priv fn unknown_group(rest: str, from: u64) -> Refusal {
+    let at: u64 = 2
+    while at < rest.len() && "imsUuRx-".contains(rest[at..at + 1]) { at += 1 }
+    if at == rest.len() { return Refusal { at: from, reason: "unclosed group" } }
+    if at == 2 && rest.byte(2) == ')' {
+        return Refusal { at: from + 1, reason: "repetition operator missing expression" }
+    }
+    Refusal { at: from + at, reason: "unrecognized flag" }
+}
+
+/// The span starts at the group or at its name.
+priv fn group_name(pattern: str, from: u64) -> Refusal {
+    let start = from
+    for opening in ["(?P<", "(?<"] {
+        if pattern[from..].starts_with(opening) { start = from + opening.len() }
+    }
+    for (offset, c) in pattern[start..].char_indices() {
+        let at = start + offset
+        if c == '>' {
+            if offset > 0 { break }
+            return Refusal { at, reason: "empty capture group name" }
+        }
+        let number = std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c)
+        if c == '_' || std.text.is_alphabetic(c) { continue }
+        if offset > 0 && (number || c is '.' | '[' | ']') { continue }
+        return Refusal { at, reason: "invalid capture group character" }
+    }
+    Refusal { at: pattern.len(), reason: "unclosed capture group name" }
+}
+
+/// What Rust reads as the start of a class: `^`, any dashes, or else a first `]`.
+priv fn class_opening(rest: str) -> u64 {
+    let width: u64 = 1
+    if width < rest.len() && rest.byte(width) == '^' { width += 1 }
+    let first = width
+    while width < rest.len() && rest.byte(width) == '-' { width += 1 }
+    if width == first && width < rest.len() && rest.byte(width) == ']' { width += 1 }
+    width
+}
+
+/// Rust wants a number after `{`, and after a comma that isn't the last thing.
+priv fn repetition_count(rest: str, from: u64) -> Refusal {
+    let digits = leading_digits(rest[1..])
+    let at = 1 + digits
+    let number_missing = "repetition quantifier expects a valid decimal"
+    if digits == 0 && at < rest.len() { return Refusal { at: from + at, reason: number_missing } }
+    if at < rest.len() && rest.byte(at) == ',' {
+        let last = leading_digits(rest[at + 1..])
+        at += 1 + last
+        if last == 0 && at < rest.len() { return Refusal { at: from + at, reason: number_missing } }
+    }
+    Refusal { at: from, width: at, reason: "unclosed counted repetition" }
+}
+
+priv fn hex_digit(pattern: str, from: u64) -> Refusal {
+    let at = from
+    // The span may start at the backslash or after the letter.
+    if pattern.byte(at) == '\\' { at += 2 }
+    while at < pattern.len() && std.text.is_ascii_hexdigit(pattern.byte(at)) { at += 1 }
+    Refusal { at, reason: if at < pattern.len() { "invalid hexadecimal digit" } else { PREMATURE_END } }
+}
+
+priv fn leading_digits(text: str) -> u64 {
+    let count: u64 = 0
+    while count < text.len() && std.text.is_ascii_digit(text.byte(count)) { count += 1 }
+    count
+}

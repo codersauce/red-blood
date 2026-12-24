@@ -18,6 +18,7 @@ fn main() {
         Some("interpreters") => filetype::record_interpreters(),
         Some("filetype-speed") => filetype::show_speed(),
         Some("search") => search::record(),
+        Some("search-refusals") => search::record_refusals(),
         Some("search-speed") => search::show_speed(),
         Some("skim") => skim::record(),
         Some("skim-history") => skim::show_history(),

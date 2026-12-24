@@ -1,0 +1,178 @@
+// Prepared panel cells and workspace composition from src/editor/rendering.rs and src/editor.rs.
+namespace red.editor
+
+/// Theme replacement also refreshes panel blocks, so it subsumes a reload.
+@derive(Copy, Eq)
+priv enum SurfaceColorChange {
+    None
+    Languages
+    Theme
+}
+
+/// Prepared once with Queries and Clock. Both pure paints borrow the same
+/// clipped pane and divider rectangles, including spaces and help regions.
+priv struct PanelFrame {
+    priv buffer: red.ui.RenderBuffer
+    priv coverage: Vec<red.ui.ScreenRect>
+    /// A focused row pane without a search has no caret.
+    priv cursor: Option<(u64, u64)>
+}
+
+/// Whatever draws an editor prepares its frame here, so none of them can forget the panels.
+priv fn prepare_whole_frame(
+    mut editor: Editor,
+    mut frame: Frame,
+    now: red.config.NotificationTime,
+    host: Option<view ImageHost> = .None
+) needs { PluginRequests } {
+    prepare_plugin_surfaces(mut editor, mut frame.panels)
+    editor.prepare_frame(mut frame, now, host)
+}
+
+/// Apply pane layout, refresh invalid colors with the current languages
+/// and prepare the panel layer. No host services enter pure composition.
+priv fn prepare_plugin_surfaces(
+    mut editor: Editor,
+    mut panels: Option<PanelFrame>
+) needs { PluginRequests } {
+    apply_panel_layout(mut editor.screen)
+    if editor.screen.surface_color_change != .None {
+        let store = surface_languages()
+        provide { red.filetype.FileFacts.LocalFiles } {
+            refresh_surface_colors(mut editor.screen, editor.themes, store, mut editor.syntax.work)
+        }
+        red.syntax.highlighter.LanguageStore.close(move store)
+    }
+
+    // A row plan cannot erase a dock that used to cover other rows.
+    let previous = if panels is .Some(layer) { layer.coverage.clone() } else { [] }
+    prepare_panel_frame(mut editor.screen, editor.themes.theme, editor.settings.config.window_borders_ascii, mut panels)
+    let changed = if panels is .Some(layer) { layer.coverage != previous } else { !previous.is_empty() }
+    if changed { note_change(mut editor.changes, .Layout) }
+}
+
+/// The languages of the open buffers, or the bundled ones without syntax trees. The caller closes them.
+priv fn surface_languages() -> red.syntax.highlighter.LanguageStore needs { PluginRequests } {
+    if red.syntax.Trees.share_languages() is .Some(store) { return move store }
+    red.syntax.highlighter.LanguageStore.bundled()
+}
+
+/// After layout and before projecting the cursor, prepare presented panes
+/// with the drag and both keyboard resize targets. Clear stale cells and
+/// regions on resize, hide or close. No grid is needed without panels.
+priv fn prepare_panel_frame(
+    mut screen: Screen,
+    theme: red.theme.Theme,
+    use_ascii: bool,
+    mut panels: Option<PanelFrame>
+) needs { red.plugin.PanelFrameServices } {
+    let width = screen.size.0.to_u64()
+    let height = screen.size.1.to_u64()
+    let coverage = screen.panels.painted_areas(width, height)
+    if coverage.is_empty() {
+        panels = .None
+        return
+    }
+
+    let buffer = if panels.take() is .Some(previous) {
+        let grid = move previous.buffer
+        grid.reset(width, height, theme.style)
+        grid
+    } else { red.ui.RenderBuffer.new(width, height, theme.style) }
+    let active = active_panel_dividers(screen)
+    screen.panels.render_with_active_dividers(mut buffer, theme, active, use_ascii)
+    let cursor = screen.panels.focused_text_panel_cursor_position(width, height)
+    panels = .Some(PanelFrame { buffer: move buffer, coverage: move coverage, cursor })
+}
+
+/// After separators and before status, copy covered cells on repainted rows
+/// and preserve the panel help regions even on incremental paints.
+priv fn render_prepared_panels(
+    panels: PanelFrame,
+    rows: PaintRows,
+    mut buffer: red.ui.RenderBuffer
+) {
+    for rect in panels.coverage {
+        let right = std.num.min(buffer.width, rect.x + rect.width)
+        let bottom = std.num.min(buffer.height, rect.y + rect.height)
+        for y in rect.y..bottom {
+            if !paints_row(rows, y) { continue }
+            for x in rect.x..right {
+                let source = y * panels.buffer.width + x
+                buffer.cells[y * buffer.width + x] = panels.buffer.cells[source].clone()
+            }
+        }
+    }
+    buffer.shortcut_help_regions.append_cloned(panels.buffer.shortcut_help_regions)
+}
+
+/// A modal workspace replaces editor chrome but remains below dialogs and
+/// overlays. Replace help regions and give each the workspace context.
+priv fn render_workspace(
+    workspace: red.plugin.WorkspaceManager,
+    theme: red.theme.Theme,
+    icons: red.theme.PickerIconsConfig,
+    mut buffer: red.ui.RenderBuffer
+) {
+    if !workspace.is_active() { return }
+    buffer.shortcut_help_regions.clear()
+    workspace.render(mut buffer, theme, icons)
+    let (context, _) = workspace.shortcut_actions()
+    for help in mut buffer.shortcut_help_regions { help.context = context.clone() }
+}
+
+/// A visible overlay or dialog over reserved docks prevents window-only paint.
+priv fn has_docked_panels(screen: Screen) -> bool {
+    let width = screen.size.0.to_u64()
+    screen.panels.reserved_left_width(width) > 0 || screen.panels.reserved_right_width(width) > 0
+        || screen.panels.reserved_top_height() > 0 || screen.panels.reserved_bottom_height() > 0
+}
+
+/// Refresh text block styles on theme installation. Rebuild workspace
+/// projections on either theme or language change, even while suspended.
+priv fn refresh_surface_colors(
+    mut screen: Screen,
+    themes: Themes,
+    store: red.syntax.highlighter.LanguageStore,
+    mut work: red.filetype.Work
+) needs { red.plugin.WorkspaceHighlighting } {
+    let change = screen.surface_color_change
+    if change == .None { return }
+    let highlighter = take_surface_highlighter(mut screen, themes)
+    if change == .Theme {
+        screen.panels.rehighlight_text_panels(mut highlighter, store)
+    }
+    screen.workspace.update_theme(mut highlighter, store, mut work)
+    screen.surface_highlighter = .Some(move highlighter)
+    screen.surface_color_change = .None
+}
+
+/// Lend the theme mapping to a content update by taking it out of Screen.
+/// Return it to surface_highlighter after the manager call.
+priv fn take_surface_highlighter(
+    mut screen: Screen,
+    themes: Themes
+) -> red.syntax.highlighter.Highlighter {
+    let cached = screen.surface_highlighter.take()
+    if screen.surface_color_change != .Theme && move cached is .Some(highlighter) {
+        return move highlighter
+    }
+    red.syntax.highlighter.Highlighter.new(themes.theme)
+}
+
+/// Poll independently of overlay animation. Only a changed tick needs paint.
+priv fn poll_panel_animation(mut screen: Screen, mut changes: Changes) needs { std.sys.Clock } {
+    if screen.panels.poll_animation() { note_change(mut changes, .Everything) }
+}
+
+priv fn active_panel_dividers(screen: Screen) -> Vec<str> {
+    let ids: Vec<str> = []
+    if screen.divider_drag is .Some(drag) && drag.target is .Panel { id, .. } {
+        ids.push(id.clone())
+    }
+    if screen.pane_resize_mode is .Some(mode) {
+        if mode.vertical is .Some(.Panel { id, .. }) { ids.push(id.clone()) }
+        if mode.horizontal is .Some(.Panel { id, .. }) { ids.push(id.clone()) }
+    }
+    move ids
+}

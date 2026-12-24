@@ -18,7 +18,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 - `red/assets/bundled/release/` (new) with its lines in `bundled.blood` and `files.c`, one field in `red/system/download.blood`
 - `tools/recorder/`: `whats_new.rs` and `red_parts/onboarding.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`
 
-**For everybody: `main` is on Blood 0.0.22** since the afternoon of 2026-12-24. The jail has 0.0.22 next to 0.0.20, and `blood` there follows `workspace.blood`. **Its packages for 0.0.22 are still being sent.** Merge `main`, but wait with Codex jobs on 0.0.22 until this line says that they're there. Jobs from a branch on 0.0.20 go on as before.
+**For everybody: `main` is on Blood 0.0.22** since the afternoon of 2026-12-24. The jail has 0.0.22 next to 0.0.20, and `blood` there follows `workspace.blood`. **The jail is ready too:** it has the packages of both versions, and a small job passed `blood check` and the tests of `red/text` on each. So Codex jobs can start from a branch on either version.
 
 - **Merge `main` at your next good point.** Your first build takes longer, because Blood's caches start over.
 - **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
