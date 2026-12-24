@@ -96,6 +96,15 @@ pub struct Error {
 /// Bound deferred controls and events to the Rust channel capacity.
 priv const BRIDGE_CAPACITY: u64 = 32
 
+/// Allow one maximum LSP body plus its header in the child mailbox.
+priv const PROVIDER_QUEUE_BYTES: u64 = 16 * 1024 * 1024 + 16 * 1024
+
+// walk/glob.blood leaves oversized brace expansions literal. A literal
+// fallback could silently admit a document that the glob would exclude.
+priv const MAX_BRACE_PASSES: u64 = 32
+priv const MAX_BRACE_VARIANTS: u64 = 256
+priv const MAX_BRACE_BYTES: u64 = 65_536
+
 /// A dirty empty desired slot cancels the previous completion.
 pub struct Bridge {
     priv protocol: Protocol
@@ -108,16 +117,24 @@ pub struct Bridge {
     priv command: str
     priv initialized: bool
     priv stopped: bool
+    /// Index of the inline request until the mailbox accepts its whole frame.
+    priv unsent: Option<u64> = .None
 }
 
 /// Inspect the command table only. Empty input selects status.
 pub fn CopilotCommand.parse(input: str) -> Option<CopilotCommand> {
-    todo.port("src/copilot.rs:51 parse")
+    if input.is_empty() { return .Some(.Status) }
+    for (command, name) in COMMANDS {
+        if name == input { return .Some(command) }
+    }
+    .None
 }
 
 /// Format the static command names without contacting the provider.
 pub fn CopilotCommand.usage() -> str {
-    todo.port("src/copilot.rs:60 usage")
+    let names = [entry.1.clone() for entry in COMMANDS]
+    let usage = std.text.join(names, "|")
+    "Usage: Copilot $usage"
 }
 
 /// Local privacy check only. Check lexical and resolved names before queueing text.
@@ -128,8 +145,20 @@ pub fn Config.allows(
     bytes: u64
 ) -> bool needs { std.sys.Fs } {
     if bytes > config.max_file_bytes { return false }
-    let _root = try std.path.resolve(root.to_str_lossy())
-    todo.port("src/copilot.rs:109 allows")
+    let canonical = existing_directory(root) ?? return false
+    let lexical_root = normalized_document_path(root) ?? return false
+    let lexical_path = normalized_document_path(path) ?? return false
+    let rules = walk.Ignore.empty()
+    for pattern in config.excluded_patterns {
+        let line: view str = if pattern.ends_with("\\ ") { pattern } else { pattern.trim_end_view() }
+        if !valid_exclusion(line) { return false }
+        rules.add("", line)
+    }
+    if !allowed_name(rules, lexical_root, lexical_path) { return false }
+
+    // A harmless-looking link must not bypass confinement or exclusions.
+    let resolved = resolved_document_path(path) ?? return false
+    allowed_name(rules, canonical, resolved)
 }
 
 /// Reserve a child mailbox. Spawn and initialize failures arrive as Stopped.
@@ -140,10 +169,28 @@ pub fn Bridge.start(
     process_id: u64,
     version: str
 ) -> Bridge needs { red.lsp.ServerPrograms, std.sys.Clock } {
-    let _now = std.sys.Clock.now()
+    let bridge = Bridge {
+        protocol: Protocol {
+            program: .None, sequence: red.system.json_rpc.Sequence.new(),
+            pending: red.system.json_rpc.Waiting.new(), completion: .None, document: .None,
+            // Wait for Started. An early write can mask a failed spawn with InputFailed.
+            outgoing: [], outgoing_bytes: 0, blocked: true, read_next: false,
+        },
+        desired: .None, dirty: false, controls: [], deferred_controls: [], events: [],
+        command: config.command.clone(), initialized: false, stopped: false,
+    }
     let spec = provider_spec(config, root)
-    let _program = try red.lsp.ServerPrograms.start(move spec, red.system.json_rpc.COPILOT)
-    todo.port("src/copilot.rs:279 start")
+    match (try red.lsp.ServerPrograms.start(move spec, red.system.json_rpc.COPILOT)) {
+        .Err(error) => stopped(mut bridge, launch_error(config.command, error)),
+        .Ok(program) => {
+            bridge.protocol.program = .Some(program)
+            let now = std.sys.Clock.now()
+            initialize(mut bridge.protocol, root, root_uri, process_id, version, now) catch {
+                error => stopped(mut bridge, move error)
+            }
+        },
+    }
+    move bridge
 }
 
 /// Replace one local slot after the privacy check. Never write to stdin.
@@ -160,7 +207,10 @@ pub fn Bridge.cancel(mut bridge: Bridge) {
 
 /// Try the bounded queue or return "Copilot is busy or stopped".
 pub fn Bridge.control(mut bridge: Bridge, move command: Control) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:305 control")
+    if bridge.stopped || bridge.controls.len() == BRIDGE_CAPACITY {
+        fail Error { message: "Copilot is busy or stopped" }
+    }
+    bridge.controls.push(move command)
 }
 
 /// Charge the shared turn for every event and send. Full parks until credit.
@@ -169,11 +219,30 @@ pub fn Bridge.poll(
     mut bridge: Bridge,
     mut turn: red.lsp.Turn
 ) -> Option<Event> needs { red.lsp.ServerPrograms, std.sys.Clock } {
-    let _now = std.sys.Clock.now()
-    if bridge.protocol.program is .Some(program) && turn.remaining > 0 {
-        let _event = try red.lsp.ServerPrograms.next(program)
+    let now = std.sys.Clock.now()
+    while turn.remaining > 0 && !bridge.stopped && bridge.events.len() < BRIDGE_CAPACITY {
+        // Reserve the last credit for an editor outcome, even on busy pipes.
+        if turn.remaining == 1 && !bridge.events.is_empty() { break }
+        let progress = step(mut bridge, now) catch {
+            error => {
+                stopped(mut bridge, move error)
+                true
+            }
+        }
+        if !progress { break }
+        turn.remaining -= 1
     }
-    todo.port("src/copilot.rs:310 poll")
+    if !bridge.stopped && next_deadline(bridge) is .Some(time) {
+        turn.deadline = .Some(std.num.min(turn.deadline ?? time, time))
+    }
+    if turn.remaining == 0 {
+        turn.again = true
+        return .None
+    }
+    if bridge.events.is_empty() { return .None }
+    turn.remaining -= 1
+    if turn.remaining == 0 || bridge.events.len() > 1 { turn.again = true }
+    (try bridge.events.remove(0)).ok()
 }
 
 /// Release the child mailbox. The program service stops the group without a join.
@@ -181,6 +250,244 @@ pub fn Bridge.stop(move bridge: Bridge) needs { red.lsp.ServerPrograms } {
     if bridge.protocol.program is .Some(program) { red.lsp.ServerPrograms.release(program) }
 }
 
-priv fn normalized_document_path(path: std.path.OsPath) -> Option<std.path.OsPath> {
-    todo.port("src/copilot.rs:168 normalized_document_path")
+priv fn provider_spec(config: Config, root: std.path.OsPath) -> red.system.children.Spec {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(config.command))]
+    for arg in config.args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
+    red.system.children.Spec {
+        argv: move argv,
+        cwd: .Some(root.clone()),
+        stdin: .Pipe { messages: BRIDGE_CAPACITY, bytes: PROVIDER_QUEUE_BYTES },
+        stdout: .Lsp,
+        stderr: .Null,
+        events: BRIDGE_CAPACITY,
+        end: .Leader,
+    }
+}
+
+// One timer, local command, send or mailbox event per step. An empty
+// read costs no credit, so a blocked bridge sleeps until it gets a wake.
+priv fn step(mut bridge: Bridge, now: u64) -> bool needs { red.lsp.ServerPrograms } fails { Error } {
+    if next_deadline(bridge) is .Some(time) && now >= time {
+        if !bridge.initialized { fail Error { message: "initialization timed out" } }
+        cancel(mut bridge.protocol)?
+        return true
+    }
+    if !bridge.initialized && !bridge.controls.is_empty() {
+        let assert .Ok(command) = try bridge.controls.remove(0)
+        if bridge.deferred_controls.len() < BRIDGE_CAPACITY {
+            bridge.deferred_controls.push(move command)
+        }
+        return true
+    }
+    if bridge.dirty && bridge.protocol.completion.is_some() {
+        discard_suggestion(mut bridge)?
+        return true
+    }
+    if bridge.initialized && bridge.protocol.outgoing.is_empty() && !bridge.protocol.blocked {
+        if dispatch(mut bridge, now)? { return true }
+    }
+
+    let assert .Some(program) = bridge.protocol.program
+    let writable = !bridge.protocol.blocked && !bridge.protocol.outgoing.is_empty()
+    if bridge.protocol.read_next || !writable {
+        bridge.protocol.read_next = false
+        let event = red.lsp.ServerPrograms.next(program) catch {
+            error => fail red.lsp.copilot_error(error)
+        }
+        if move event is .Some(received) {
+            receive(mut bridge, move received, now)?
+            return true
+        }
+    }
+
+    if !writable { return false }
+    bridge.protocol.read_next = true
+    let _ = red.lsp.ServerPrograms.write(program, bridge.protocol.outgoing[0]) catch {
+        red.system.children.Error.Full => {
+            bridge.protocol.blocked = true
+            return true
+        },
+        error => fail red.lsp.copilot_error(error),
+    }
+    frame_sent(mut bridge, program, now)
+    true
+}
+
+priv fn dispatch(mut bridge: Bridge, now: u64) -> bool fails { Error } {
+    if !bridge.deferred_controls.is_empty() {
+        let assert .Ok(command) = try bridge.deferred_controls.remove(0)
+        control(mut bridge.protocol, move command, now)?
+    } else if !bridge.controls.is_empty() {
+        let assert .Ok(command) = try bridge.controls.remove(0)
+        control(mut bridge.protocol, move command, now)?
+    } else if bridge.dirty {
+        bridge.dirty = false
+        if bridge.desired.take() is .Some(input) {
+            complete(mut bridge.protocol, move input, now)?
+            bridge.unsent = .Some(bridge.protocol.outgoing.len() - 1)
+        }
+    } else { return false }
+    true
+}
+
+priv fn receive(
+    mut bridge: Bridge,
+    move event: red.lsp.ProgramEvent,
+    now: u64
+) fails { Error } {
+    match move event {
+        .Message(.Ok(.Some(message))) => handle_message(mut bridge, move message, now)?,
+        .Message(.Ok(.None)) => (),
+        .Message(.Err(error)) => fail peer_error(error),
+        .Other(.Started) | .Other(.Written(_)) => bridge.protocol.blocked = false,
+        .Other(.Output { .. }) => (),
+        .Other(.InputFailed(error)) => fail red.lsp.copilot_error(error),
+        .Other(.Closed { stream, leader, error }) => {
+            if error is .Some(cause) { fail red.lsp.copilot_read_error(cause) }
+            if leader is .Some(status) { fail red.lsp.copilot_exit(status) }
+            if stream == .Stdout { fail Error { message: "language server closed its output" } }
+        },
+        .Other(.Finished(report)) => {
+            if report.error is .Some(error) {
+                if report.cleanup is .NeverStarted { fail launch_error(bridge.command, error) }
+                fail red.lsp.copilot_error(error)
+            }
+            if report.status is .Some(status) { fail red.lsp.copilot_exit(status) }
+            fail Error { message: "language server closed its output" }
+        },
+    }
+}
+
+priv fn launch_error(command: str, error: red.system.children.Error) -> Error {
+    let cause = red.lsp.copilot_error(error)
+    Error { message: "could not start $command; install @github/copilot-language-server or configure [copilot].command: ${cause.message}" }
+}
+
+priv fn stopped(mut bridge: Bridge, move error: Error) needs { red.lsp.ServerPrograms } {
+    if bridge.protocol.program.take() is .Some(program) { red.lsp.ServerPrograms.release(program) }
+    bridge.stopped = true
+    bridge.events.push(.Stopped("Copilot: ${error.message}"))
+}
+
+/// Uses the same lexical path representation as buffer document URIs.
+priv fn normalized_document_path(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let uri = red.lsp.file_uri(path) ?? return .None
+    let name = red.lsp.normalized_file_path(uri) ?? return .None
+    .Some(std.path.OsPath.from_str(name))
+}
+
+// Fs.resolve permits missing trailing components. Require a real root and
+// resolve an unsaved document only through an existing parent.
+priv fn existing_directory(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(path) ?? return .None
+    if stat.kind != .Dir { return .None }
+    let text = path.to_str() ?? return .None
+    .Some(std.path.OsPath.from_str(std.sys.Fs.resolve(text) ?? return .None))
+}
+
+priv fn resolved_document_path(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let name = path.to_str() ?? return .None
+    if (try std.sys.Fs.stat_follow_os(path)) is .Err(error) {
+        if error.kind != .NotFound { return .None }
+        let parent = std.path.OsPath.from_bytes(path.parent()?)
+        let folder = existing_directory(parent)?
+        return .Some(folder.join_path(std.path.OsPath.from_bytes(path.file_name()?)))
+    }
+    .Some(std.path.OsPath.from_str(std.sys.Fs.resolve(name) ?? return .None))
+}
+
+// The first explicit match wins while walking up, even a negated rule.
+priv fn allowed_name(rules: walk.Ignore, root: std.path.OsPath, path: std.path.OsPath) -> bool {
+    let bytes = path.view_of()
+    if !bytes.starts_with(root.view_of()) { return false }
+    let start = root.len()
+    if start < bytes.len() && start > 0 && bytes[start - 1] != '/' {
+        if bytes[start] != '/' { return false }
+        start += 1
+    }
+    let relative = bytes[start..]
+    let end = relative.len()
+    let kind = walk.EntryKind.File
+    loop {
+        if rules.verdict_bytes(relative[..end], kind) is .Some(ignored) { return !ignored }
+        let .Some(slash) = std.bytes.rfind_byte(relative[..end], '/') else { return true }
+        end = slash
+        kind = .Dir
+    }
+}
+
+// walk accepts unfinished classes as literals and skips dangling escapes.
+// GitignoreBuilder rejects the entire set if any one glob fails to compile.
+priv fn valid_exclusion(pattern: str) -> bool {
+    if pattern.contains("\n") { return false }
+    if pattern.starts_with("#") { return true }
+    let groups: Vec<u64> = []
+    let passes: u64 = 0
+    let variants: u64 = 1
+    let chars = pattern.chars()
+    while chars.next() is .Some(c) {
+        match c {
+            '\\' => if chars.next().is_none() { return false },
+            '[' => if !valid_class(mut chars) { return false },
+            '{' => {
+                passes += 1
+                if passes > MAX_BRACE_PASSES { return false }
+                groups.push(1)
+            },
+            ',' => if !groups.is_empty() {
+                let last = groups.len() - 1
+                groups[last] += 1
+            },
+            '}' => {
+                let alternatives = groups.pop() ?? return false
+                // Bound every expansion pass, including nested alternatives.
+                variants = variants.saturating_mul(alternatives)
+                if variants > MAX_BRACE_VARIANTS || pattern.len() > MAX_BRACE_BYTES / variants {
+                    return false
+                }
+            },
+            _ => (),
+        }
+    }
+    groups.is_empty()
+}
+
+// A leading ']' is literal, including after the optional negation.
+priv fn valid_class(mut chars: std.text.Chars) -> bool {
+    let .Some(first) = chars.next() else { return false }
+    let start = if first is '!' | '^' { chars.next() ?? return false } else { first }
+    while chars.next() is .Some(c) {
+        if c == ']' { return true }
+        if c == '-' {
+            let .Some(end) = chars.next() else { return false }
+            if end == ']' { return true }
+            if end < start { return false }
+            start = end
+        } else { start = c }
+    }
+    false
+}
+
+// Share the client's OS diagnostics, including platform-specific signal names.
+namespace red.lsp
+
+priv fn copilot_exit(status: std.sys.Exit) -> red.lsp.copilot.Error {
+    red.lsp.copilot.Error { message: "language server exited with ${server_exit(status)}" }
+}
+
+priv fn copilot_error(error: red.system.children.Error) -> red.lsp.copilot.Error {
+    copilot_diagnostic(program_error(error))
+}
+
+priv fn copilot_read_error(error: red.system.children.ReadError) -> red.lsp.copilot.Error {
+    copilot_diagnostic(stream_error(error))
+}
+
+priv fn copilot_diagnostic(error: LspError) -> red.lsp.copilot.Error {
+    let message = match error {
+        .IoError(io) => red.assets.read_error_message(io.kind),
+        .ProtocolError(detail) => detail.clone(),
+        _ => error.message(),
+    }
+    red.lsp.copilot.Error { message }
 }

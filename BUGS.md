@@ -240,6 +240,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/lsp/manager.rs:968` | If your settings start rust-analyzer with `rustup run --install stable rust-analyzer`, red takes `--install` for the name of the toolchain and can't ask Cargo for the project's folders. The port does the same. |
 | `src/lsp/workspace_edit.rs:404` | A language server that renames a file with invalid UTF-8 and edits it in the same step works on a text with replacement characters. A direct edit of such a file is refused. The port does the same. |
 | `src/lsp/workspace_edit.rs:347` | A language server that renames an open file twice in one step, from `a` to `b` to `c`, is refused, because `b` isn't on the disk yet. The port does the same, and a recording shows it. |
+| `src/copilot.rs:146` | Copilot may see a file that's a link to a file that doesn't exist yet, even if the link leads out of the project or to an excluded name such as `.env`. Links to existing files are checked. So only text that you type into such a new file, before you save it, could reach Copilot. The port does the same, and a recording shows it for a link inside the project. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file

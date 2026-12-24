@@ -8,12 +8,11 @@ priv const MAX_MESSAGE_CHARS: u64 = 1000
 priv const MAX_SUGGESTION_BYTES: u64 = 64 * 1024
 priv const REQUEST_TIMEOUT_NS: u64 = 15_000_000_000
 
-/// The next replacement spans the previous UTF-16 end. Keep a digest
-/// to avoid resending identical contents even across revisions.
+/// A selection can change without a revision change, and identical text
+/// can have different revisions. Compare the document as the server saw it.
 priv struct Document {
     priv uri: str
-    priv digest: [u8; 32]
-    priv end: red.lsp.Position
+    priv contents: str
     priv version: u64
 }
 
@@ -40,10 +39,6 @@ priv struct Protocol {
     priv read_next: bool
 }
 
-priv fn provider_spec(config: Config, root: std.path.OsPath) -> red.system.children.Spec {
-    todo.port("src/copilot.rs:487 run")
-}
-
 priv fn initialize(
     mut protocol: Protocol,
     root: std.path.OsPath,
@@ -52,15 +47,35 @@ priv fn initialize(
     version: str,
     now: u64
 ) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:487 run")
+    let name = if root.file_name() is .Some(leaf) { std.text.from_utf8_lossy(leaf) } else { "" }
+    let folder = object([("uri", .Str(root_uri.clone())), ("name", .Str(move name))])
+    let workspace = object([("workspaceFolders", .Bool(true)), ("configuration", .Bool(true))])
+    let options = object([
+        ("editorInfo", object([("name", .Str("Red")), ("version", .Str(version.clone()))])),
+        ("editorPluginInfo", object([("name", .Str("Red Copilot")), ("version", .Str(version.clone()))])),
+    ])
+    let params = object([
+        ("processId", std.json.Value.from_u64(process_id)),
+        ("rootUri", .Str(root_uri.clone())),
+        ("workspaceFolders", singleton(move folder)),
+        ("capabilities", object([("workspace", move workspace)])),
+        ("initializationOptions", move options),
+    ])
+    let _ = request(mut protocol, "initialize", move params, .Initialize, now)?
 }
 
 priv fn send(mut protocol: Protocol, value: std.json.Value) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:350 send")
+    let frame = red.system.json_rpc.encode_frame(red.system.json_rpc.COPILOT, value) catch {
+        error => fail peer_error(error)
+    }
+    protocol.outgoing_bytes += frame.len()
+    protocol.outgoing.push(move frame)
 }
 
 priv fn notify(mut protocol: Protocol, method: str, move params: std.json.Value) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:355 notify")
+    send(mut protocol, object([
+        ("jsonrpc", .Str("2.0")), ("method", .Str(method.clone())), ("params", move params),
+    ]))?
 }
 
 priv fn request(
@@ -70,7 +85,24 @@ priv fn request(
     move pending: Pending,
     now: u64
 ) -> u64 fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:359 request")
+    let id = protocol.sequence.next_number()
+    send(mut protocol, object([
+        ("jsonrpc", .Str("2.0")), ("id", std.json.Value.from_u64(id)),
+        ("method", .Str(method.clone())), ("params", move params),
+    ]))?
+    if pending is .Other { return id }
+
+    let deadline: red.system.json_rpc.Deadline = if pending is .Initialize | .Completion(_) {
+        .At(now.saturating_add(REQUEST_TIMEOUT_NS))
+    } else { .Never }
+    let entry = red.system.json_rpc.Entry {
+        server: protocol.program ?? red.lsp.Program.Recorded(0),
+        origin: (), purpose: move pending, deadline,
+    }
+    protocol.pending.insert(id, move entry) catch {
+        red.system.json_rpc.DuplicateId {} => fail Error { message: "duplicate request id $id" }
+    }
+    id
 }
 
 priv fn respond(
@@ -78,35 +110,205 @@ priv fn respond(
     id: std.json.Value,
     result: std.json.Value
 ) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:369 respond")
+    send(mut protocol, object([
+        ("jsonrpc", .Str("2.0")), ("id", id.clone()), ("result", result.clone()),
+    ]))?
 }
 
 priv fn cancel(mut protocol: Protocol) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:373 cancel")
+    let .Some(id) = protocol.completion.take() else { return }
+    let _ = protocol.pending.finish(id, protocol.program ?? .Recorded(0), red.system.json_rpc.Outcome<()>.Cancelled)
+    notify(mut protocol, "$/cancelRequest", object([("id", std.json.Value.from_u64(id))]))?
 }
 
 priv fn complete(mut protocol: Protocol, move input: CompletionRequest, now: u64) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:380 complete")
+    cancel(mut protocol)?
+    let uri = input.snapshot.uri
+    let version = sync_document(mut protocol, uri, input.language_id, std.mem.take(mut input.contents))?
+    notify(mut protocol, "textDocument/didFocus", document_params(uri))?
+
+    let context = std.json.object()
+    context.push("triggerKind", std.json.Value.from_u64(if input.automatic { 2 } else { 1 }))
+    if input.snapshot.selected_completion_info is .Some(selected) {
+        context.push("selectedCompletionInfo", object([
+            ("range", provider_range(selected.range)), ("text", .Str(selected.text.clone())),
+        ]))
+    }
+    let params = object([
+        ("textDocument", versioned_document(uri, version)),
+        ("position", provider_position(input.position)),
+        ("context", context.finish()),
+        ("formattingOptions", object([
+            ("tabSize", std.json.Value.from_u64(input.tab_size)), ("insertSpaces", .Bool(input.insert_spaces)),
+        ])),
+    ])
+    let pending = Pending.Completion(move input.snapshot)
+    let id = request(mut protocol, "textDocument/inlineCompletion", move params, move pending, now)?
+    protocol.completion = .Some(id)
+}
+
+// A selection only changes the request context. Send the actual document,
+// replacing exactly the previous contents even after a revision jump.
+priv fn sync_document(
+    mut protocol: Protocol,
+    uri: str,
+    language: str,
+    move text: str
+) -> u64 fails { Error } {
+    if protocol.document is .Some(old) && old.uri != uri {
+        let params = document_params(old.uri)
+        protocol.document = .None
+        notify(mut protocol, "textDocument/didClose", move params)?
+    }
+    if protocol.document is .Some(old) && old.contents == text { return old.version }
+    let version: u64 = 1
+    if protocol.document is .Some(old) {
+        version = old.version + 1
+        let range = red.lsp.Range {
+            start: red.lsp.Position { line: 0, character: 0 }, end: end_position(old.contents),
+        }
+        let change = object([("range", provider_range(range)), ("text", .Str(text.clone()))])
+        notify(mut protocol, "textDocument/didChange", object([
+            ("textDocument", versioned_document(uri, version)), ("contentChanges", singleton(move change)),
+        ]))?
+    } else {
+        let document = object([
+            ("uri", .Str(uri.clone())), ("languageId", .Str(language.clone())),
+            ("version", std.json.Value.from_u64(version)), ("text", .Str(text.clone())),
+        ])
+        notify(mut protocol, "textDocument/didOpen", object([("textDocument", move document)]))?
+    }
+    protocol.document = .Some(Document { uri: uri.clone(), contents: move text, version })
+    version
+}
+
+priv fn document_params(uri: str) -> std.json.Value {
+    object([("textDocument", object([("uri", .Str(uri.clone()))]))])
+}
+
+priv fn versioned_document(uri: str, version: u64) -> std.json.Value {
+    object([("uri", .Str(uri.clone())), ("version", std.json.Value.from_u64(version))])
 }
 
 priv fn control(mut protocol: Protocol, move command: Control, now: u64) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:442 control")
+    match move command {
+        .SignIn => {
+            let _ = request(mut protocol, "signIn", object([]), .SignIn, now)?
+        },
+        .SignOut => {
+            cancel(mut protocol)?
+            let _ = request(mut protocol, "signOut", object([]), .Other, now)?
+        },
+        .FinishSignIn(value) => {
+            if value.get_view("command") is .Some(.Str("github.copilot.finishDeviceFlow")) {
+                let _ = request(mut protocol, "workspace/executeCommand", move value, .FinishSignIn, now)?
+            }
+        },
+        .Shown(item) => {
+            notify(mut protocol, "textDocument/didShowCompletion", object([("item", item_value(item))]))?
+        },
+        .Accepted(item) => {
+            if move item.command is .Some(value)
+                && value.get_view("command") is .Some(.Str("github.copilot.didAcceptCompletionItem")) {
+                let _ = request(mut protocol, "workspace/executeCommand", move value, .Other, now)?
+            }
+        },
+        .Respond { id, result } => respond(mut protocol, id, result)?,
+    }
+}
+
+priv fn next_deadline(bridge: Bridge) -> Option<u64> {
+    // Initialize always reserves the first ID. Sign-in can wait indefinitely.
+    let id: u64 = if bridge.initialized { bridge.protocol.completion? } else { 1 }
+    let entry = bridge.protocol.pending.get_view(id)?
+    if bridge.unsent.is_some() { return .None }
+    if entry.deadline is .At(time) { return .Some(time) }
+    .None
+}
+
+// Keep synchronization frames in order. An unsubmitted request has no
+// counterpart at the server and needs no wire cancellation.
+priv fn discard_suggestion(mut bridge: Bridge) fails { Error } {
+    let .Some(index) = bridge.unsent.take() else { return cancel(mut bridge.protocol)? }
+    let assert .Ok(frame) = try bridge.protocol.outgoing.remove(index)
+    bridge.protocol.outgoing_bytes -= frame.len()
+    let assert .Some(id) = bridge.protocol.completion.take()
+    let assert .Some(program) = bridge.protocol.program
+    let _ = bridge.protocol.pending.finish(id, program, red.system.json_rpc.Outcome<()>.Cancelled)
+}
+
+// Charge a completion's timeout only once its frame has entered the mailbox.
+priv fn frame_sent(mut bridge: Bridge, program: red.lsp.Program, now: u64) {
+    let assert .Ok(frame) = try bridge.protocol.outgoing.remove(0)
+    bridge.protocol.outgoing_bytes -= frame.len()
+    if bridge.unsent.take() is .Some(index) {
+        if index > 0 {
+            bridge.unsent = .Some(index - 1)
+        } else if bridge.protocol.completion is .Some(id) {
+            let _ = bridge.protocol.pending.update(id, program) { deadline, _, _ =>
+                deadline = .At(now.saturating_add(REQUEST_TIMEOUT_NS))
+            }
+        }
+    }
 }
 
 priv fn end_position(text: str) -> red.lsp.Position {
-    todo.port("src/copilot.rs:478 end_position")
+    red.lsp.copilot_end(text)
 }
 
 priv fn provider_settings() -> std.json.Value {
-    todo.port("src/copilot.rs:565 provider_settings")
+    object([("telemetry", object([("telemetryLevel", .Str("off"))]))])
+}
+
+// Move large values (especially document text) through nested objects.
+// ObjectBuilder.push would clone each subtree on the way up.
+priv fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let result = std.json.object()
+    for (key, value) in move fields {
+        result.keys.push(move key)
+        result.values.push(move value)
+    }
+    result.finish()
+}
+
+priv fn singleton(move value: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(move value)
+    .List(move items)
+}
+
+priv fn peer_error(error: red.system.json_rpc.Error) -> Error {
+    let message = match error {
+        .InvalidJson { detail, .. } | .InvalidEnvelope { detail, .. } => detail.clone(),
+        .InvalidUtf8 => "invalid UTF-8",
+        .TooLarge { .. } => "LSP frame exceeds 16777216 bytes",
+        .IdExhausted => "request id exhausted",
+    }
+    Error { message }
 }
 
 priv fn handle_message(
     mut bridge: Bridge,
     move message: red.system.json_rpc.Message,
-    now: u64
+    _now: u64
 ) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:570 handle_message")
+    match move message {
+        .Request { id, method, params } => handle_provider_request(mut bridge, id, method, params)?,
+        .Notification { method, params } => {
+            if method is "didChangeStatus" | "window/showMessage" {
+                let text = if params.get_view("message") is .Some(.Str(value)) && !value.is_empty() {
+                    bounded_message(value)
+                } else { message_field(params, "kind", "Ready") }
+                bridge.events.push(.Status(move text))
+            }
+        },
+        .Answer { id, envelope } | .Error { id: .Some(id), envelope } => {
+            if id.as_u64() is .Some(number) {
+                handle_provider_reply(mut bridge, number, move envelope)?
+            }
+        },
+        .Error { id: .None, .. } => (),
+    }
 }
 
 priv fn handle_provider_request(
@@ -115,26 +317,178 @@ priv fn handle_provider_request(
     method: str,
     params: std.json.Value
 ) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:570 handle_message")
+    let result = match method {
+        "workspace/configuration" => configuration(params),
+        "window/showMessageRequest" => {
+            let message = message_field(params, "message", "Copilot notification")
+            let actions: Vec<std.json.Value> = []
+            if params.get_view("actions") is .Some(.List(items)) {
+                for i in 0..std.num.min(items.len(), MAX_ACTIONS) { actions.push(items[i].clone()) }
+            }
+            bridge.events.push(.Message { id: id.clone(), message, actions: move actions })
+            return
+        },
+        "window/showDocument" => object([("success", .Bool(false))]),
+        "workspace/applyEdit" => object([
+            ("applied", .Bool(false)),
+            ("failureReason", .Str("Copilot edits require explicit user acceptance")),
+        ]),
+        _ => {
+            let error = object([
+                ("code", std.json.Value.from_i64(-32601)),
+                ("message", .Str("unsupported client request")),
+            ])
+            return send(mut bridge.protocol, object([
+                ("jsonrpc", .Str("2.0")), ("id", id.clone()), ("error", move error),
+            ]))?
+        },
+    }
+    respond(mut bridge.protocol, id, result)?
+}
+
+priv fn configuration(params: std.json.Value) -> std.json.Value {
+    let result = std.buf.new<std.json.Value>()
+    if params.get_view("items") is .Some(.List(items)) {
+        let settings = provider_settings()
+        for item in items.view_of() {
+            result.push(match item.get_view("section") {
+                .Some(.Str("telemetry")) => settings.get("telemetry") ?? .Null,
+                .Some(.Str("telemetry.telemetryLevel")) => .Str("off"),
+                .Some(.Str(_)) => .Null,
+                _ => settings.clone(),
+            })
+        }
+    }
+    .List(move result)
 }
 
 priv fn handle_provider_reply(
     mut bridge: Bridge,
     id: u64,
-    envelope: std.json.Value,
-    now: u64
+    move envelope: std.json.Value
 ) fails { Error } {
-    fail todo.port<Error>("src/copilot.rs:570 handle_message")
+    let server = bridge.protocol.program ?? red.lsp.Program.Recorded(0)
+    // Retain the peer's envelope until its owner is known. Unmatched replies
+    // and replies to a request still waiting for write credit are ignored.
+    if bridge.unsent.is_some() && bridge.protocol.completion == .Some(id) { return }
+    let outcome: red.system.json_rpc.Outcome<str> = if envelope.get_view("error") is .Some(error)
+        && !error.is_null() {
+        .Error(message_field(error, "message", "request failed"))
+    } else { .Answer(move envelope) }
+    let .Some(done) = bridge.protocol.pending.finish(id, server, move outcome) else { return }
+    if bridge.protocol.completion == .Some(id) { bridge.protocol.completion = .None }
+    let pending = move done.entry.purpose
+    if done.outcome is .Error(message) {
+        if pending is .Initialize { fail Error { message: "initialization failed: $message" } }
+        if pending is .SignIn | .FinishSignIn {
+            bridge.events.push(.SignInFinished(.Some(message.clone())))
+        } else {
+            bridge.events.push(.Status(message.clone()))
+        }
+        return
+    }
+    let assert .Answer(answer) = done.outcome
+    let result = answer.get_view("result")
+    match move pending {
+        .Initialize => {
+            notify(mut bridge.protocol, "initialized", object([]))?
+            let params = object([("settings", provider_settings())])
+            notify(mut bridge.protocol, "workspace/didChangeConfiguration", move params)?
+            bridge.events.push(.Status("Ready"))
+            bridge.initialized = true
+        },
+        .FinishSignIn => bridge.events.push(.SignInFinished(.None)),
+        .SignIn => {
+            if result is .Some(value) && value.get_view("userCode") is .Some(.Str(code)) {
+                let command = value.get("command") ?? .Null
+                bridge.events.push(.SignIn { user_code: bounded_message(code), command })
+            } else {
+                bridge.events.push(.SignInFinished(.None))
+            }
+        },
+        .Completion(snapshot) => {
+            let items = completion_items(result)
+            bridge.events.push(.Completion { snapshot: move snapshot, items: move items })
+        },
+        .Other => (),
+    }
+}
+
+priv fn completion_items(result: Option<view std.json.Value>) -> Vec<CompletionItem> {
+    let accepted: Vec<CompletionItem> = []
+    if result is .Some(value) && value.get_view("items") is .Some(.List(items)) {
+        // Limit before parsing. Invalid items still count toward the eight.
+        for i in 0..std.num.min(items.len(), MAX_ITEMS) {
+            if parse_item(items[i]) is .Some(item) && item.insert_text.len() <= MAX_SUGGESTION_BYTES {
+                accepted.push(move item)
+            }
+        }
+    }
+    move accepted
 }
 
 priv fn parse_item(value: std.json.Value) -> Option<CompletionItem> {
-    todo.port("src/copilot.rs:205 CompletionItem")
+    let insert_text = value.get_view("insertText")?.as_str()?
+    let range: Option<red.lsp.Range> = .None
+    if value.get_view("range") is .Some(raw) && !raw.is_null() {
+        range = .Some(red.lsp.copilot_parse_range(raw)?)
+    }
+    let command: Option<std.json.Value> = try value.get("command")
+    if command is .Some(.Null) { command = .None }
+    let extra = object(item_extensions(value))
+    .Some(CompletionItem { insert_text, range, command, extra })
 }
 
+// Events expose the item before the peer sorts the wire message. Keep
+// serde_json's key order when merging the provider fields back in.
 priv fn item_value(item: CompletionItem) -> std.json.Value {
-    todo.port("src/copilot.rs:205 CompletionItem")
+    let fields = item_extensions(item.extra)
+    fields.push(("insertText", .Str(item.insert_text.clone())))
+    if item.range is .Some(range) { fields.push(("range", provider_range(range))) }
+    if item.command is .Some(command) { fields.push(("command", command.clone())) }
+    fields.sort_by { a, b => a.0.cmp(b.0) }
+    object(move fields)
+}
+
+priv fn item_extensions(source: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let .Object { keys, values } = source else { return [] }
+    [(keys[i].clone(), values[i].clone()) for i in 0..keys.len()
+        if !(keys[i] is "insertText" | "range" | "command")]
+}
+
+priv fn provider_range(range: red.lsp.Range) -> std.json.Value {
+    object([("end", provider_position(range.end)), ("start", provider_position(range.start))])
+}
+
+priv fn provider_position(position: red.lsp.Position) -> std.json.Value {
+    object([
+        ("character", std.json.Value.from_u64(position.character)),
+        ("line", std.json.Value.from_u64(position.line)),
+    ])
+}
+
+priv fn message_field(value: std.json.Value, key: str, fallback: str) -> str {
+    if value.get_view(key) is .Some(.Str(text)) { return bounded_message(text) }
+    fallback.clone()
 }
 
 priv fn bounded_message(message: str) -> str {
-    todo.port("src/copilot.rs:722 bounded_message")
+    let result = ""
+    let count: u64 = 0
+    for c in message.chars() {
+        if (c < ' ' && !(c is '\n' | '\t')) || (c >= 0x7f && c <= 0x9f) { continue }
+        result.push_char(c)
+        count += 1
+        if count == MAX_MESSAGE_CHARS { break }
+    }
+    result
+}
+
+// Keep the client's private serde and UTF-16 helpers internal to red.lsp.
+namespace red.lsp
+
+priv fn copilot_parse_range(value: std.json.Value) -> Option<Range> { notification_range(value) }
+
+priv fn copilot_end(text: str) -> Position {
+    advance_position(Position { line: 0, character: 0 }, text)
 }
