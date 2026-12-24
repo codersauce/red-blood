@@ -1,6 +1,9 @@
 // Picker and layout arms of execute_action_inner_body in src/editor.rs.
 namespace red.editor
 
+// Reserved by the plugin manager for its action menu.
+priv const PLUGIN_MANAGER_ACTION_PICKER_ID: i32 = 9102
+
 /// Improvement 7. Report damage and history to this action step. Keep syntax,
 /// diagnostics and plugin callback dispatch behind their feature owners.
 priv fn execute_pickers(
@@ -9,7 +12,47 @@ priv fn execute_pickers(
     services: Services,
     mut step: ActionStep
 ) -> ActionOutcome needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:21285 execute_pickers")
+    step.damage = .Everything
+    match action {
+        .FilePicker => open_file_picker(mut editor, services)?,
+        .CommandPalette => {
+            if !red.config.disabled(.Plugins) { todo.port<()>("src/editor.rs:21302 registered_commands") }
+            open_command_palette(mut editor, services, [])
+        },
+        .OpenSyntaxPicker => open_syntax_picker(mut editor, services),
+        .OpenStatuslineManager => open_statusline_manager(mut editor, services),
+        .PreviewStatuslineLayout(layout) | .CancelStatuslineLayout(layout) => {
+            step.add_to_history = false
+            editor.settings.config.statusline = layout.clone()
+            if action is .CancelStatuslineLayout(_) {
+                retire_picker(mut editor.dialogs, mut editor.prompt.preferences, services.pickers)
+                editor.dialogs.current_dialog = .None
+                set_legacy_message(mut editor.notifications, .None, services.now.monotonic)
+            }
+            editor.screen.force_full_redraw = true
+        },
+        .SaveStatuslineLayout(layout) => {
+            step.add_to_history = false
+            save_statusline_layout(mut editor, services, layout)
+        },
+        .OpenPicker(title, items, id) => open_picker(mut editor, services, title, items, id, .None),
+        .OpenLivePicker(title, items, id, options) =>
+            open_picker(mut editor, services, title, items, id, .Some(options.clone())),
+        .Picked(item, id) => {
+            if id == .Some(PLUGIN_MANAGER_ACTION_PICKER_ID) {
+                return .Return(editor.execute(.Plugins(.PluginManagerAction(item.clone())), services)?)
+            }
+            if id.is_some() && !red.config.disabled(.Plugins) {
+                todo.port<()>("src/editor.rs:21924 picker:selected")
+            }
+        },
+        .RecordPickerHistory { key, query } => {
+            step.add_to_history = false
+            record_picker_history(mut editor.prompt.preferences, key, query)
+        },
+        _ => return unported_action(mut editor.notifications, mut step, .Pickers(action.clone())),
+    }
+    .Continue
 }
 
 /// Improvement 12. Restore Messages or refresh it after closing its child first.
@@ -19,7 +62,20 @@ priv fn close_dialog(
     services: Services,
     mut step: ActionStep
 ) -> ActionOutcome needs { ActionServices } {
-    todo.port("src/editor.rs:21602 close_dialog")
+    step.damage = .Everything
+    if editor.notifications.message_browser.is_some() {
+        if editor.dialogs.current_dialog is .Some(.Messages(_)) {
+            close_messages(mut editor.notifications, mut editor.dialogs)
+        } else {
+            release_current_dialog_callbacks(mut editor, services)
+            refresh_message_browser(mut editor, services.now.monotonic)
+        }
+        return .Return(false)
+    }
+    if code_action_picker_is_open(editor) { todo.port<()>("src/editor.rs:21627 clear_pending_code_action_requests") }
+    release_current_dialog_callbacks(mut editor, services)
+    editor.dialogs.current_dialog = .None
+    .Continue
 }
 
 /// Improvement 12. Release the current dialog and open at the process working directory.
@@ -27,16 +83,13 @@ priv fn open_file_picker(
     mut editor: Editor,
     services: Services
 ) needs { ActionServices } fails { Error } {
-    if editor.dialogs.current_dialog.is_some() { release_current_dialog_callbacks(mut editor, services) }
-    let root = std.sys.Fs.resolve(".") catch {
-        std.sys.IoError { kind, .. } => fail Error { message: kind.message() }
+    release_current_dialog_callbacks(mut editor, services)
+    let cwd = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail Error { message: kind.message() },
     }
-    let host = picker_view(
-        editor.documents, editor.screen, editor.settings, editor.prompt.preferences, services.now.monotonic
-    )
-    let files = red.ui.FilePicker.for_view(host, std.path.OsPath.from_str(root))
+    let host = editor_picker_view(editor, services)
+    let files = red.ui.FilePicker.for_view(host, std.path.OsPath.from_str(cwd))
     editor.dialogs.current_dialog = .Some(.FilePicker(move files))
-    editor.dialogs.picker = .Some(PickerContext {})
 }
 
 /// Improvement 13. Capture actions by entry ID. Omit history during a lesson.
@@ -45,7 +98,19 @@ priv fn open_command_palette(
     services: Services,
     commands: [red.commands.RegisteredPluginCommand]
 ) needs { ActionServices } {
-    todo.port<()>("src/editor.rs:21301 open_command_palette")
+    let entries = red.commands.entries(editor.settings.config.keys, commands)
+    let items = red.commands.picker_items(entries)
+    let actions: std.BTreeMap<str, red.config.Action> = std.BTreeMap.new()
+    for entry in move entries { actions.insert(move entry.id, move entry.action) }
+    release_current_dialog_callbacks(mut editor, services)
+    let selection = picker_selection(mut editor.dialogs, move actions, "command is no longer available")
+    let builder = red.ui.Picker.builder().title("Commands").structured_items(move items)
+        .filter_action(.CommandPalette).placeholder("Type a command, keymap, or :command")
+        .select_action(.Editor(selection.route))
+    if !picker_lesson_active(editor) { builder = builder.history_key("command-palette") }
+    let picker = builder.build(editor_picker_view(editor, services))
+    editor.dialogs.picker = .Some(PickerContext { selection: .Some(move selection) })
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
 }
 
 /// Improvement 12. None opens the ordinary picker. Some opens the live picker
@@ -58,7 +123,19 @@ priv fn open_picker(
     id: Option<i32>,
     live: Option<red.config.LegacyPickerOptions>
 ) needs { ActionServices } {
-    todo.port<()>("src/editor.rs:21885 open_picker")
+    release_current_dialog_callbacks(mut editor, services)
+    let host = editor_picker_view(editor, services)
+    let rows = [item.clone() for item in items]
+    let picker = if live is .Some(options) {
+        red.ui.Picker.new_live_with_options(title.clone(), host, move rows, id, options.clone())
+    } else {
+        red.ui.Picker.new(title.clone(), host, move rows, id)
+    }
+    if picker_history_key(title, id) is .Some(name) {
+        let history = [query.clone() for query in picker_history(editor.prompt.preferences, name)]
+        picker.set_history(name.clone(), move history)
+    }
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
 }
 
 /// Improvement 12. Release the dialog and capture the original layout for cancel.
@@ -67,7 +144,11 @@ priv fn open_statusline_manager(
     mut editor: Editor,
     services: Services
 ) needs { ActionServices } {
-    todo.port<()>("src/editor.rs:21452 open_statusline_manager")
+    release_current_dialog_callbacks(mut editor, services)
+    if !red.config.disabled(.Plugins) { todo.port<()>("src/editor.rs:21454 plugin statusline segments") }
+    let host = editor_picker_view(editor, services)
+    let panel = red.ui.StatuslineLayoutPanel.for_view(host.surface, editor.settings.config.statusline)
+    editor.dialogs.current_dialog = .Some(.StatuslineLayout(move panel))
 }
 
 /// Improvement 7. Wait for save_dialog_setting before closing or reporting success.
@@ -77,5 +158,37 @@ priv fn save_statusline_layout(
     services: Services,
     layout: red.theme.StatuslineConfig
 ) {
-    todo.port<()>("src/editor.rs:21546 save_statusline_layout")
+    editor.screen.force_full_redraw = true
+    let now = services.now.monotonic
+    persist_statusline(services, editor.settings.config_path, layout) catch {
+        Error { message } => {
+            set_legacy_message(mut editor.notifications, .Some("could not save status-line layout: $message"), now)
+            return
+        },
+    }
+    editor.settings.config.statusline = layout.clone()
+    retire_picker(mut editor.dialogs, mut editor.prompt.preferences, services.pickers)
+    editor.dialogs.current_dialog = .None
+    resolve_issue(mut editor.notifications, .Editor, "status-line-layout")
+    set_quiet_message(mut editor.notifications, .Some("saved status-line layout"), now)
+}
+
+priv fn editor_picker_view(editor: Editor, services: Services) -> red.ui.PickerView from { editor } {
+    picker_view(editor.documents, editor.screen, editor.settings, editor.prompt.preferences, services.now.monotonic)
+}
+
+priv fn open_syntax_picker(mut editor: Editor, services: Services) needs { ActionServices } {
+    let items: Vec<str> = ["auto", "off"]
+    items.append_move(editor.syntax.registry.language_ids())
+    release_current_dialog_callbacks(mut editor, services)
+    let status = syntax_picker_status(editor.documents, mut editor.syntax)
+    let picker = red.ui.Picker.builder().title("Syntax").items(move items)
+        .placeholder("Select a syntax or choose auto/off").status(move status)
+        .select_action(.SetSyntax).build(editor_picker_view(editor, services))
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+priv fn picker_lesson_active(editor: Editor) -> bool {
+    if red.config.disabled(.Welcome) { return false }
+    todo.port("src/editor.rs:21339 learn_session")
 }

@@ -1,0 +1,257 @@
+// Pipe handling and cancellation from src/editor/shell_command.rs.
+// Improvement 3 puts all waits on workers. The editor alone owns the jobs.
+namespace red.editor
+
+priv struct ShellTask {
+    priv job_id: u64
+    priv task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+priv struct FilterInput {
+    priv bytes: Vec<u8>
+    priv sent: u64 = 0
+    priv sealed: bool
+}
+
+/// Improvement 3. Receive requests and fork bounded per-job pumps in this
+/// scope. Create filter temp files off the main loop. Enqueue before waking.
+/// Close on worker failure and join every pump. Only workers wait for credit.
+pub fn run_shell_workers(
+    host: ChildHost,
+    waker: tty.Waker
+) needs { ShellWorkers } {
+    shell_workers(host, .Some(waker))
+}
+
+// Collect finished pumps before each admission. A long-running command
+// must not hold up the join of a later, shorter one.
+priv fn shell_workers(host: ChildHost, waker: Option<tty.Waker>) needs { ShellWorkers } {
+    defer close_shell_channels(host)
+    let done = std.sync.Channel.new<u64>(red.system.children.MAX_CHILDREN)
+    defer std.sync.Channel.release(move done)
+    let work = std.sync.Channel.new<ShellRequest>(red.system.children.MAX_CHILDREN)
+    defer std.sync.Channel.release(move work)
+    scope {
+        let pumps = Vec.new_linear<ShellTask>()
+        while (try host.requests.recv()) is .Ok(request) {
+            if host.replies.is_closed() { break }
+            while done.try_recv() is .Ok(id) { join_shell_task(mut pumps, id) }
+            if pumps.len() == red.system.children.MAX_CHILDREN {
+                let .Ok(id) = try done.recv() else { break }
+                join_shell_task(mut pumps, id)
+            }
+            let job_id = request.job_id
+            // Only channels can transfer an owned request into a scoped task.
+            if work.send(move request).is_err() { break }
+            let task = fork {
+                let .Ok(request) = try work.recv() else { assert false }
+                if waker is .Some(reader) {
+                    forward_output(host, move request, reader)
+                } else {
+                    pump_shell_job(host, move request, .None)
+                }
+                let _ = done.send(job_id)
+            }
+            pumps.push(ShellTask { job_id, task: move task })
+        }
+        Vec.drain_with(move pumps) { move pending =>
+            let ShellTask { task, .. } = move pending
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+priv fn join_shell_task(mut pumps: Vec<ShellTask>, id: u64) needs { std.tasks.Tasks } {
+    let assert .Some(index) = pumps.find_index { pending => pending.job_id == id }
+    let .Some(pending) = pumps.try_remove(index) else { assert false }
+    let ShellTask { task, .. } = move pending
+    std.tasks.Task.join_ok(move task)
+}
+
+/// Improvement 3. Start with a local poller waker. Pump next and feed
+/// stdin on credit, seal at EOF and ignore EPIPE. Spool raw filter stdout
+/// before forwarding display chunks. Report spawn and capture errors even
+/// when no Started arrived. Send Finished last and release abandoned IDs.
+priv fn forward_output(
+    host: ChildHost,
+    move request: ShellRequest,
+    waker: tty.Waker
+) needs { ShellPump } {
+    pump_shell_job(host, move request, .Some(waker))
+}
+
+priv fn pump_shell_job(
+    host: ChildHost,
+    move request: ShellRequest,
+    waker: Option<tty.Waker>
+) needs { ShellPump } {
+    let job_id = request.job_id
+    let event = run_shell_process(host, move request, waker) catch {
+        Error { message } => ShellEvent.Finished {
+            job_id, status: .Err(move message), cancelled: false, filter_output: .None
+        },
+    }
+    let _ = send_shell_event(host, move event, waker)
+}
+
+priv fn send_shell_event(
+    host: ChildHost,
+    move event: ShellEvent,
+    waker: Option<tty.Waker>
+) -> bool needs { tty.WakeSys } {
+    if host.replies.send(move event).is_err() { return false }
+    if waker is .Some(reader) { reader.wake() }
+    true
+}
+
+priv fn run_shell_process(
+    host: ChildHost,
+    move request: ShellRequest,
+    waker: Option<tty.Waker>
+) -> ShellEvent needs { ShellPump } fails { Error } {
+    let ShellRequest { job_id, spec, input } = move request
+    let filter = input.is_some()
+    let capture: Option<std.os.Fd> = if filter { .Some(open_shell_capture()?) } else { .None }
+    defer { if move capture is .Some(file) { std.sys.Fs.close_quiet(move file) } }
+
+    let poller = std.sys.Poll.open() catch {
+        error => fail Error { message: "could not open shell poller: ${error.kind.message()}" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let wake = poller.waker(std.sys.Token { raw: 1 }) catch {
+        error => fail Error { message: "could not wake shell worker: ${error.kind.message()}" },
+    }
+    defer std.sys.Waker.release(move wake)
+    let shell = std.text.from_utf8_lossy(spec.argv[0])
+    let child = host.service.start(move spec, .Some(wake)) catch {
+        error => fail Error { message: "could not start shell $shell: $error" },
+    }
+    errdefer host.service.release(child)
+    let feed = FilterInput { bytes: (move input).unwrap_or([]), sealed: !filter }
+    let report = drain_shell(host, child, job_id, mut feed, capture, mut poller, waker)?
+    if report.error is .Some(.Spawn(code)) {
+        fail Error { message: "could not start shell $shell: ${std.sys.io_of(code, shell).kind.message()} (os error $code)" }
+    }
+    shell_completion(job_id, report, capture)
+}
+
+// Create exclusively and unlink before spawning. Only this worker can read
+// the raw bytes, and closing its descriptor discards even a cancelled filter.
+priv fn open_shell_capture() -> std.os.Fd needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("shell-filter")
+    let path = std.path.OsPath.from_str(std.sys.temp_dir()).join_str(".red-filter-$pid-$nonce")
+    let file = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 0o600) catch {
+        error => fail Error { message: "could not create shell filter output file: ${error.kind.message()}" },
+    }
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.remove_os(path) catch {
+        error => fail Error { message: "could not unlink shell filter output file: ${error.kind.message()}" },
+    }
+    move file
+}
+
+priv fn drain_shell(
+    host: ChildHost,
+    child: red.system.children.Id,
+    job_id: u64,
+    mut feed: FilterInput,
+    capture: Option<std.os.Fd>,
+    mut poller: std.sys.Poller,
+    waker: Option<tty.Waker>
+) -> red.system.children.Completion needs { ShellPump } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        feed_shell_input(host, child, mut feed)?
+        let next = host.service.next(child) catch {
+            error => fail Error { message: "could not read shell output: $error" },
+        }
+        let .Some(event) = next else {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .None) catch {
+                error => fail Error { message: "could not wait for shell: ${error.kind.message()}" },
+            }
+            continue
+        }
+        let reply: ShellEvent = match move event {
+            .Started => .Started { job_id, child },
+            .Output { stream, message } => {
+                if stream == .Stdout && capture is .Some(file) {
+                    std.sys.Fs.write_all(file, message.bytes) catch {
+                        error => fail Error { message: "could not retain shell filter output: ${error.kind.message()}" },
+                    }
+                }
+                .Output { job_id, stream, bytes: move message.bytes }
+            },
+            .InputFailed(_) => {
+                feed.sealed = true
+                continue
+            },
+            .Written(_) | .Closed { .. } => continue,
+            .Finished(report) => return move report,
+        }
+        if !send_shell_event(host, move reply, waker) {
+            fail Error { message: "shell service is closed" }
+        }
+    }
+}
+
+priv fn feed_shell_input(
+    host: ChildHost,
+    child: red.system.children.Id,
+    mut input: FilterInput
+) fails { Error } {
+    if input.sealed { return }
+    while input.sent < input.bytes.len() {
+        let end = std.num.min(input.sent + SHELL_READ_BYTES, input.bytes.len())
+        match (try host.service.write(child, input.bytes[input.sent..end])) {
+            .Ok(_) => input.sent = end,
+            .Err(.Full) => return,
+            .Err(.Gone) => {
+                // The final report distinguishes EPIPE from other write errors.
+                input.sealed = true
+                return
+            },
+            .Err(error) => fail Error { message: "could not write shell filter input: $error" },
+        }
+    }
+    host.service.close_input(child)
+    input.sealed = true
+}
+
+priv fn shell_completion(
+    job_id: u64,
+    report: red.system.children.Completion,
+    capture: Option<std.os.Fd>
+) -> ShellEvent needs { std.sys.Fs } {
+    let status: Result<std.sys.Exit, str> = if report.error is .Some(error) {
+        .Err("$error")
+    } else if report.status is .Some(exit) {
+        .Ok(exit)
+    } else { .Err("unknown exit status") }
+
+    // Never load a failed or cancelled command's potentially unbounded spool.
+    let filter_output: Option<Result<Vec<u8>, str>> = if status is .Ok(.Code(0)) && capture is .Some(file) {
+        .Some(load_shell_capture(file, report))
+    } else { .None }
+    .Finished {
+        job_id, status: move status, cancelled: report.error is .Some(.Cancelled),
+        filter_output: move filter_output
+    }
+}
+
+priv fn load_shell_capture(
+    file: std.os.Fd,
+    report: red.system.children.Completion
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if report.stdout_error is .Some(error) { return .Err("could not read shell output: $error") }
+    if report.input_error is .Some(error) && error != .Io(std.os.EPIPE) {
+        return .Err("could not write shell filter input: $error")
+    }
+    let output = try {
+        let length = std.sys.Fs.stat_fd(file)?.len
+        std.sys.Fs.read_exact_at(file, 0, length)?
+    }
+    match move output {
+        .Ok(bytes) => .Ok(move bytes),
+        .Err(error) => .Err("could not load shell filter output: ${error.kind.message()}"),
+    }
+}

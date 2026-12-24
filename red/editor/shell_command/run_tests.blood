@@ -1,0 +1,228 @@
+// Real program and editor integration from tests/editing.rs and tests/detach.rs.
+// Headless tasks use the same child service and pumps as the terminal owner.
+namespace red.editor
+
+priv bundle ShellTestHost = { ChildTestHost, tty.WakeSys }
+
+@derive(Copy)
+priv enum ShellDuring {
+    Wait
+    Cancel
+    Change
+    Switch
+    Close
+    Disconnect
+    Visual(red.editing.Mode)
+    Flood
+    Stubborn
+    Shutdown
+}
+
+priv fn run_test_shell(
+    mut editor: Editor,
+    mut services: Services,
+    command: str,
+    during: ShellDuring
+) -> red.config.Notification needs { ShellTestHost, std.r#test.Asserts }
+    fails { Error, red.system.children.Error, std.sys.IoError } {
+    let host = ChildHost.open()?
+    defer ChildHost.close(move host)?
+    let (_, status) = std.os.term_wake_open()
+    if status < 0 { fail std.sys.io_of(-status, "open wake pipe") }
+    defer { let _ = std.os.term_wake_close() }
+    let directory = watch_test_dir()?
+    defer std.r#test.TempDir.close_quiet(move directory)
+    services.children = .Some(host)
+    defer { services.children = .None }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TMPDIR", directory.path())
+        std.sys.Env.Test.set("SHELL", "/bin/sh")
+        std.sys.Env.Test.set("HOME", directory.path())
+        scope {
+            let driver = fork { try host.service.serve({ => () }) }
+            let pumps = fork { shell_workers(host, .None) }
+            defer {
+                std.tasks.Task.join_ok(move pumps)
+                assert std.tasks.Task.join_ok(move driver) == .Ok([])
+                assert host.service.counts().programs == 0
+                assert host.service.counts().descriptors == 0
+            }
+            defer host.shutdown()
+            let deadline = std.sys.Clock.now() + CHILD_TEST_WAIT
+            start_test_shell(mut editor, services, command, during)?
+            wait_test_shell(mut editor, services, deadline, during)?
+        }
+    }
+    let assert .Some(id) = selected_message_notification(editor.notifications)
+    let assert .Some(record) = editor.notifications.notifications.get(id)
+    record.to_owned()
+}
+
+priv fn start_test_shell(
+    mut editor: Editor,
+    services: Services,
+    command: str,
+    during: ShellDuring
+) needs { ActionServices } fails { Error } {
+    if during is .Visual(mode) {
+        let colon = red.config.KeyAction.Single(.App(.EnterMode(.Command)))
+        editor.settings.config.keys.visual.insert(":", colon.clone())
+        editor.settings.config.keys.visual_line.insert(":", colon.clone())
+        editor.settings.config.keys.visual_block.insert(":", move colon)
+        let _ = editor.execute(.Motions(.MoveDown), services)?
+        let _ = editor.execute(.App(.EnterMode(mode)), services)?
+        let _ = editor.execute(.Motions(.MoveDown), services)?
+        let _ = editor.process_editor_event(input_key(.Char(std.text.Char(':'))), services)?
+        for c in command.chars() { let _ = editor.process_editor_event(input_key(.Char(c)), services)? }
+        let _ = editor.process_editor_event(input_key(.Enter), services)?
+    } else {
+        let _ = editor.execute(.App(.Command(command.clone())), services)?
+    }
+    if editor.shell_commands.jobs.is_empty() {
+        fail Error { message: editor.notifications.last_error.clone() ?? "shell job missing" }
+    }
+
+    // Only the editor can accept a result. Make the change before draining
+    // the first event, even if the worker has already queued the answer.
+    match during {
+        .Change => {
+            let _ = editor.execute(.App(.EnterMode(.Insert)), services)?
+            let _ = editor.execute(.Edits(.InsertCharAtCursorPos(std.text.Char('!'))), services)?
+            let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
+        },
+        .Switch => { let _ = editor.execute(.Files(.NextBuffer), services)? },
+        .Close => { let _ = editor.execute(.Files(.DeleteBuffer(false)), services)? },
+        .Disconnect => editor.client_disconnected(),
+        .Wait | .Visual(_) | .Cancel | .Flood | .Stubborn | .Shutdown => {},
+    }
+}
+
+priv fn wait_test_shell(
+    mut editor: Editor,
+    services: Services,
+    deadline: u64,
+    during: ShellDuring
+) needs { ShellTestHost, std.r#test.Asserts } fails { Error } {
+    let stopped = false
+    while !editor.shell_commands.jobs.is_empty() {
+        if std.sys.Clock.now() >= deadline { fail Error { message: "shell command timed out" } }
+        if !service_shell_commands(mut editor, services) {
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+        if !stopped && during is .Cancel | .Flood | .Stubborn | .Shutdown {
+            let .Some(id) = selected_message_notification(editor.notifications) else { continue }
+            if !has_notification(editor.shell_commands, id) { continue }
+            let assert .Some(record) = editor.notifications.notifications.get(id)
+            let .Some(text) = record.content.details else { continue }
+            if during is .Flood && !text.contains("[Earlier output truncated by Red]") { continue }
+            if during is .Stubborn | .Shutdown && !text.ends_with("ready") { continue }
+            if during is .Shutdown {
+                let assert .Some(host) = services.children
+                host.shutdown()
+                return
+            }
+            let key = tty.KeyEvent.new(.Char(std.text.Char('c')), tty.KeyModifiers.CONTROL)
+            let _ = editor.process_editor_event(.Key(key), services)?
+            stopped = true
+        }
+    }
+    if selected_message_notification(editor.notifications).is_none() {
+        std.r#test.assert_msg(false, editor.notifications.last_error.clone() ?? "shell failed")
+    }
+}
+
+test "shell_command_streams_pipeline_output_into_message_history" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "unchanged")?
+        let record = run_test_shell(mut editor, mut services, "!printf 'hello world' | tr a-z A-Z", .Wait)?
+        assert record.state == .Finished(.Succeeded)
+        assert record.content.details is .Some(text) && text.contains("HELLO WORLD")
+        assert current_buffer(editor.documents).contents() == "unchanged"
+    }
+}
+
+test "shell_filter_replaces_the_whole_buffer_as_one_undoable_transaction" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "charlie\nbravo\nalpha\n")?
+        let record = run_test_shell(mut editor, mut services, "%!sort", .Wait)?
+        assert record.state == .Finished(.Succeeded)
+        assert current_buffer(editor.documents).contents() == "alpha\nbravo\ncharlie\n"
+        assert (window(editor.screen).cx, buffer_line(editor.screen)) == (0, 0)
+        let _ = editor.execute(.Edits(.Undo), services)?
+        assert current_buffer(editor.documents).contents() == "charlie\nbravo\nalpha\n"
+        let _ = editor.execute(.Edits(.Redo), services)?
+        assert current_buffer(editor.documents).contents() == "alpha\nbravo\ncharlie\n"
+    }
+}
+
+test "shell_command_ctrl_c_cancels_the_selected_running_process" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "still here")?
+        let record = run_test_shell(mut editor, mut services, "!sleep 5", .Cancel)?
+        assert record.state == .Finished(.Cancelled)
+        assert current_buffer(editor.documents).contents() == "still here"
+    }
+}
+
+test "shell_filter_cancellation_preserves_the_original_buffer" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "still here\n")?
+        let record = run_test_shell(mut editor, mut services, "%!sleep 5", .Cancel)?
+        assert record.state == .Finished(.Cancelled)
+        assert current_buffer(editor.documents).contents() == "still here\n"
+    }
+}
+
+// The child has a CPU limit even if the pump never forwards its first chunk.
+// Ctrl-C only follows confirmed truncation, with no EOF from the writer.
+test "shell command stays cancellable under continuous output" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "still here")?
+        let command = r"!ulimit -t 4; while :; do printf '\%4096s' x; done"
+        let record = run_test_shell(mut editor, mut services, command, .Flood)?
+        assert record.state == .Finished(.Cancelled)
+        let assert .Some(details) = record.content.details
+        assert details.len() <= 64 * 1024
+        assert details.contains("[Earlier output truncated by Red]")
+        assert current_buffer(editor.documents).contents() == "still here"
+    }
+}
+
+test "shell command ignoring Ctrl-C is stopped after the grace" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "still here")?
+        let command = "!trap '' INT; printf ready; exec /bin/sleep 5"
+        let record = run_test_shell(mut editor, mut services, command, .Stubborn)?
+        assert record.state == .Finished(.Cancelled)
+        assert current_buffer(editor.documents).contents() == "still here"
+    }
+}
+
+test "shell shutdown joins a command with a grandchild holding the pipes" {
+    provide { ShellTestHost } {
+        let services = save_test_services()
+        let editor = core_editor(services, "still here")?
+        let command = r"!trap '' INT; /bin/sleep 5 & echo $\!; printf ready; wait"
+        let start = std.sys.Clock.now()
+        let record = run_test_shell(mut editor, mut services, command, .Shutdown)?
+        let assert .Some(details) = record.content.details
+        let lines = details.lines()
+        let pid = std.num.parse_i64(lines[2])?.to_i32()
+        wait_shell_descendant(pid, start + CHILD_TEST_WAIT)
+        assert std.sys.Clock.now() - start < CHILD_TEST_WAIT
+        assert std.sys.ProcSys.kill(pid, 0) != 0
+    }
+}
+
+// Orphans are reaped by the OS, independently of the leader's exit event.
+priv fn wait_shell_descendant(pid: i32, deadline: u64) needs { std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } {
+    while std.sys.ProcSys.kill(pid, 0) == 0 && std.sys.Clock.now() < deadline {
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+}
