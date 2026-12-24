@@ -17,18 +17,22 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 - **Jobs:** the jail allows 20 at once. This session keeps to 6, because the other one has 6 of its own.
 - **The jail's pins and packages** are shared, so ask the user before changing them.
 - **Changes here that could break its work,** in `red/syntax` or a shared file, get a line below:
-  - None so far.
+  - `package.lock` has the package `watch` since "Join saving and the file watcher to the editor's state". The jail already had it.
+  - `red/syntax` is unchanged so far.
 
 ## Open
 
 1. The questions in `QUESTIONS.md`.
 2. The public repo: `tools/public-copy COMMIT FOLDER` builds the copy. Show the user the file list, and ask before the first push. Then come the checks on Linux x86-64.
-3. Two approved ideas, each in a commit of its own: the search preview and the scroll margins (`QUESTIONS.md`, "Decided").
+3. **3c, bodies:** the jobs `edit-core`, `edit-vim` (both Ada), `edit-insert`, `edit-repeat`, `edit-save` and `edit-file-watch` run since 2026-12-23. Merge `edit-core` first, because the others call it. Ada reviews `edit-save`. Then remove the nine 3c entries from `later.tsv`, connect `red/onboarding/preferences` to the editor, and switch on `FileWatching` in `red.config.disabled`.
+4. **3d:** the signatures in `red/session` are merged. Their reply, `.jobs/signatures-session/01-reply.md`, has the order of work. Still missing: the editor's side in `red/editor/session`, the tests and the bodies.
 
 ## How to check everything
 
 - `blood check`, `blood lint red`, `blood test vimlet`, `blood test red`
 - `tools/play-recordings` has to end with 274 passed, 0 failed, 65 left for later. `red/fixtures/later.tsv` says why for each of the 65.
+- `tools/play-recordings --3c` plays what 3c has to pass: 789 recordings, and 0 may fail in the end.
+- Don't run `play-recordings`, `blood build` and `blood test` for the same package at the same time. One of them stops with "superseded".
 - `tools/compare-keys --runs 2000 --from 20000`: 1,992 passed on 2026-12-23. The other eight stop at `0`, `^` or `$` in a partly scrolled line, a known difference.
 - `tools/check-linux` for Linux arm64. It skips the tests of packages that still contain `todo.port`, such as `red/editor`, and lists them as not finished.
 

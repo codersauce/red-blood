@@ -3,6 +3,7 @@
 Nothing waits for these. Each has a recommendation, which the work follows until you decide.
 
 1. **May I create the public repo `fcoury/red-blood-libs` and push the smaller copy?** It holds the libraries, vimlet and what their checks on Linux x86-64 need, without the editor. You see its file list first.
+2. **May the port keep the old file whole when the disk runs full during a save?** Rust red can cut it off (`BUGS.md`, "a full disk can cut off the file you save"). The port would write the part beyond the old end first. If that fails, it removes that part again, and the old file is untouched. It costs nothing in normal saves. I recommend it. Until you decide, the port does what Rust red does.
 
 ## Decided
 
