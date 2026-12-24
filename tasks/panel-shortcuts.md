@@ -1,4 +1,3 @@
-on: panel-sessions, text-area
 model: astra
 effort: high
 kind: translate
