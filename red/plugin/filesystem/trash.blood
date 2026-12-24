@@ -1,0 +1,374 @@
+// System trash for src/plugin/filesystem.rs, replacing trash 5.2.6.
+namespace red.plugin.filesystem
+
+// Finder receives only file specifiers. No filename is parsed as AppleScript.
+priv const FINDER_SCRIPT: str = """
+    on run argv
+        set itemsToTrash to {}
+        repeat with itemPath in argv
+            set end of itemsToTrash to POSIX file (contents of itemPath)
+        end repeat
+        tell application "Finder" to delete itemsToTrash
+        return
+    end run
+    """
+
+// osascript returns no data on success. Bound diagnostics from the child.
+priv const FINDER_OUTPUT_LIMIT: u64 = 64 * 1024
+priv const INFO_SUFFIX: str = ".trashinfo"
+priv bundle Desktop = { Transfers, std.sys.Clock, std.os.Libc }
+
+priv struct Bin {
+    priv root: std.path.OsPath
+    // Volume records are relative to the mount, home records are absolute.
+    priv top: Option<std.path.OsPath> = .None
+}
+
+/// Finder via osascript on the shared short-program service. Run on a worker.
+pub layer Trash.Finder: Trash needs { red.system.children.Programs } {
+    fn undo_supported() -> bool { false }
+
+    fn delete_all(paths: [std.path.OsPath]) fails { Error } {
+        if paths.len() == 0 { return }
+        let result = red.system.children.run_captured(finder_command(paths), [], FINDER_OUTPUT_LIMIT) catch {
+            e => fail finder_error(e)
+        }
+        if result.completion.error is .Some(e) { fail finder_error(e) }
+        if result.completion.status != .Some(.Code(0)) || result.too_long {
+            let message = std.text.from_utf8_lossy(result.stderr).trim()
+            if message.is_empty() { fail Error { message: "osascript failed" } }
+            fail Error { message: move message }
+        }
+    }
+
+    fn list() -> Vec<TrashItem> fails { Error } {
+        fail Error { message: RESTORE_UNSUPPORTED }
+    }
+
+    fn restore_all(items: [TrashItem]) fails { Error } {
+        fail Error { message: RESTORE_UNSUPPORTED }
+    }
+}
+
+/// Linux home and per-volume trash. Use exclusive names and .trashinfo
+/// records. Keep each record paired with its item through partial failures.
+pub layer Trash.FreeDesktop(
+    home: std.path.OsPath,
+    data_home: Option<std.path.OsPath>
+): Trash needs { Transfers, std.sys.Clock, std.os.Libc } {
+    fn undo_supported() -> bool { true }
+
+    fn delete_all(paths: [std.path.OsPath]) fails { Error } {
+        let personal = home_trash(home, data_home)?
+        for path in paths {
+            let bin = choose_trash(personal, path)?
+            trash_item(bin, path)?
+        }
+    }
+
+    fn list() -> Vec<TrashItem> fails { Error } {
+        let personal = home_trash(home, data_home)?
+        list_trash(personal, mount_points()?)?
+    }
+
+    fn restore_all(items: [TrashItem]) fails { Error } {
+        for item in items { restore_item(item)? }
+    }
+}
+
+
+priv fn finder_command(paths: [std.path.OsPath]) -> red.system.children.Spec {
+    let argv: Vec<std.bytes.Bytes> = []
+    for arg in ["/usr/bin/osascript", "-e", FINDER_SCRIPT, "--"] {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg)))
+    }
+    for path in paths { argv.push(path.clone().into_bytes()) }
+    red.system.children.Spec { argv: move argv }
+}
+
+priv fn finder_error(e: red.system.children.Error) -> Error {
+    match e {
+        .Spawn(code) | .Io(code) => native_error(std.os.Errno { code }),
+        .Poll(kind) => file_error(kind),
+        _ => Error { message: "osascript: $e" },
+    }
+}
+
+priv fn home_trash(home: std.path.OsPath, data_home: Option<std.path.OsPath>) -> Bin fails { Error } {
+    if data_home is .Some(data) && data.is_absolute() {
+        return Bin { root: data.join_str("Trash") }
+    }
+    if !home.is_absolute() { fail Error { message: "home directory is unavailable" } }
+    Bin { root: home.join_str(".local/share/Trash") }
+}
+
+priv fn trash_uid() -> u32 fails { Error } {
+    let .Some(uid) = std.os.current_euid() else { fail Error { message: "user ID is unavailable" } }
+    uid
+}
+
+priv fn choose_trash(personal: Bin, path: std.path.OsPath) -> Bin needs { Desktop } fails { Error } {
+    let source = std.sys.Fs.stat_os(path) catch { e => fail file_error(e.kind) }
+    let ancestor = personal.root.clone()
+    while absent(ancestor) {
+        let .Some(parent) = ancestor.parent() else { fail file_error(.NotFound) }
+        ancestor = std.path.OsPath.from_bytes(parent)
+    }
+    let home_device = std.sys.Fs.stat_follow_os(ancestor) catch { e => fail file_error(e.kind) }
+    if home_device.dev == source.dev {
+        if path_under(personal.root, path) { fail Error { message: INTO_SELF } }
+        if personal.root.parent() is .Some(parent) { create_directories(std.path.OsPath.from_bytes(parent))? }
+        prepare_bin(personal)?
+        return personal.clone()
+    }
+
+    let top = volume_root(path, source.dev)?
+    volume_trash(top)?
+}
+
+priv fn volume_root(path: std.path.OsPath, device: u64) -> std.path.OsPath needs { Paths } fails { Error } {
+    let top = path.clone()
+    while top.parent() is .Some(bytes) {
+        let parent = std.path.OsPath.from_bytes(bytes)
+        let st = std.sys.Fs.stat_os(parent) catch { e => fail file_error(e.kind) }
+        if st.dev != device { break }
+        top = move parent
+    }
+    if top == path { fail Error { message: "cannot trash a mount point" } }
+    top
+}
+
+priv fn volume_bins(top: std.path.OsPath) -> Vec<Bin> needs { Paths } fails { Error } {
+    let uid = trash_uid()?
+    let bins: Vec<Bin> = []
+    let shared = top.join_str(".Trash")
+    if (try std.sys.Fs.stat_os(shared)) is .Ok(st) && st.kind == .Dir && st.mode & 0o1000 != 0 {
+        bins.push(Bin { root: shared.join_str("$uid"), top: .Some(top.clone()) })
+    }
+    bins.push(Bin { root: top.join_str(".Trash-$uid"), top: .Some(top.clone()) })
+    bins
+}
+
+priv fn volume_trash(top: std.path.OsPath) -> Bin needs { Desktop } fails { Error } {
+    let bins = volume_bins(top)?
+    if bins.len() > 1 && (try prepare_bin(bins[0])).is_ok() { return bins[0].clone() }
+    let fallback = bins[bins.len() - 1].clone()
+    prepare_bin(fallback)?
+    fallback
+}
+
+// A preexisting link or a directory writable by somebody else must never
+// redirect a trash operation. Check each component before touching its children.
+priv fn check_private(path: std.path.OsPath) needs { std.os.Libc } fails { Error } {
+    let raw = std.os.lstat_bytes(path.view_of()) catch { e => fail native_error(e) }
+    let st = std.sys.stat_meta(raw)
+    if st.kind != .Dir || st.mode & 0o022 != 0 || std.sys.stat_uid(raw) != trash_uid()? {
+        fail Error { message: "unsafe trash directory: ${path.to_str_lossy()}" }
+    }
+}
+
+priv fn prepare_bin(bin: Bin) needs { Desktop } fails { Error } {
+    for path in [bin.root.clone(), bin.root.join_str("files"), bin.root.join_str("info")] {
+        std.sys.Fs.create_dir_mode_os(path, 0o700) catch {
+            e => { if e.kind != .Exists { fail file_error(e.kind) } }
+        }
+        check_private(path)?
+    }
+}
+
+priv fn trash_item(bin: Bin, path: std.path.OsPath) needs { Desktop } fails { Error } {
+    let .Some(leaf) = path.file_name() else { fail file_error(.Invalid) }
+    let record = trash_record(bin, path)?
+    let number: u64 = 0
+    loop {
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(leaf)
+        if number > 0 { name.push_str(".$number") }
+        number += 1
+        let destination = bin.root.join_str("files").join(name.view_of())
+        name.push_str(INFO_SUFFIX)
+        let info = bin.root.join_str("info").join(name.view_of())
+
+        if (try std.sys.Fs.stat_os(destination)).is_ok() { continue }
+        // Reserve the record first. A competing writer or orphaned file
+        // must never be overwritten, even after the vacancy check.
+        if !reserve_info(info, record)? { continue }
+        let result = try red.system.file_io.rename_new(path, destination)
+        if result is .Ok(_) { return }
+        std.sys.Fs.remove_os(info) catch { e => fail file_error(e.kind) }
+        if result is .Err(e) && e.kind != .Exists { fail file_error(e.kind) }
+    }
+}
+
+priv fn reserve_info(path: std.path.OsPath, record: str) -> bool needs { Paths } fails { Error } {
+    let fd = std.sys.Fs.open_mode_os(path, .CreateNew, 0o600) catch {
+        e => {
+            if e.kind == .Exists { return false }
+            fail file_error(e.kind)
+        }
+    }
+    let written = try std.sys.Fs.write_all(fd, record)
+    let closed = try std.sys.Fs.close(move fd)
+    if written.is_err() || closed.is_err() {
+        std.sys.Fs.remove_os(path) catch { e => fail file_error(e.kind) }
+        if written is .Err(e) { fail file_error(e.kind) }
+        if closed is .Err(e) { fail file_error(e.kind) }
+    }
+    true
+}
+
+priv fn trash_record(bin: Bin, path: std.path.OsPath) -> str needs { std.sys.Clock } fails { Error } {
+    let original = if bin.top is .Some(top) {
+        let .Some(relative) = strip_path(path, top) else { fail file_error(.Invalid) }
+        move relative
+    } else {
+        path.clone()
+    }
+    let encoded = ""
+    std.enc.push_percent_bytes(mut encoded, original.view_of(), .Path)
+    let local = std.time.local(std.sys.Clock.wall()) catch { e => fail file_error(e.kind) }
+    let date = std.time.format_civil(local, "%FT%T")
+    "[Trash Info]\nPath=$encoded\nDeletionDate=$date\n"
+}
+
+priv fn restore_item(item: TrashItem) needs { Transfers } fails { Error } {
+    let .Some(parent) = item.original_path.parent() else { fail file_error(.Invalid) }
+    create_directories(std.path.OsPath.from_bytes(parent))?
+    red.system.file_io.rename_new(item.trashed_path, item.original_path) catch { e => fail file_error(e.kind) }
+    std.sys.Fs.remove_os(item.info_path) catch { e => fail file_error(e.kind) }
+}
+// Linux mountinfo field five escapes spaces, tabs, newlines and backslashes
+// in octal. Decode after splitting so escaped separators stay in the name.
+priv fn mount_points() -> Vec<std.path.OsPath> needs { Paths } fails { Error } {
+    if !(std.os.target() is .Linux) { return [] }
+    let bytes = std.sys.Fs.read("/proc/self/mountinfo") catch { e => fail file_error(e.kind) }
+    let mounts: Vec<std.path.OsPath> = []
+    let field: u64 = 1
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            field = 1
+        } else if bytes[i] == ' ' {
+            if field == 5 { mounts.push(decode_mount(bytes[start..i])?) }
+            field += 1
+            start = i + 1
+        }
+    }
+    mounts
+}
+
+priv fn decode_mount(bytes: [u8]) -> std.path.OsPath fails { Error } {
+    let path = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '\\' {
+            if bytes.len() - i < 4 { fail file_error(.Invalid) }
+            let value: u16 = 0
+            for digit in bytes[i + 1..i + 4] {
+                if digit < '0' || digit > '7' { fail file_error(.Invalid) }
+                value = value * 8 + (digit - '0').to_u16()
+            }
+            if value > 255 { fail file_error(.Invalid) }
+            path.push_byte(value.to_u8())
+            i += 4
+        } else {
+            path.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    std.path.OsPath.from_owned_bytes(move path)
+}
+
+priv fn list_trash(
+    personal: Bin,
+    mounts: [std.path.OsPath]
+) -> Vec<TrashItem> needs { Desktop } fails { Error } {
+    let items: Vec<TrashItem> = []
+    if !absent(personal.root) { list_bin(personal, mut items)? }
+    let seen: Set<std.path.OsPath> = []
+    for top in mounts {
+        if !seen.insert(top.clone()) || !is_directory(top) { continue }
+        for bin in volume_bins(top)? {
+            if bin.root != personal.root && is_directory(bin.root) { list_bin(bin, mut items)? }
+        }
+    }
+    items
+}
+
+priv fn list_bin(bin: Bin, mut items: Vec<TrashItem>) needs { Desktop } fails { Error } {
+    let info = bin.root.join_str("info")
+    let files = bin.root.join_str("files")
+    check_private(bin.root)?
+    if absent(info) || absent(files) { return }
+    check_private(info)?
+    check_private(files)?
+    for name in EntryFiles.children(info)? {
+        if !name.ends_with_bytes(INFO_SUFFIX) { continue }
+        let leaf = name.view_of()[..name.len() - INFO_SUFFIX.len()]
+        if leaf.len() == 0 || leaf.eq(b".") || leaf.eq(b"..") { continue }
+        let trashed_path = files.join(leaf)
+        if absent(trashed_path) { continue }
+        let info_path = info.join_path(name)
+        let record = read_record(info_path)?
+        let (original_path, time_deleted) = parse_record(bin, record)?
+        items.push(TrashItem { original_path, time_deleted, trashed_path, info_path })
+    }
+}
+
+// Allow ample room for a percent-encoded path but never read arbitrary
+// files or block on a FIFO masquerading as a record.
+priv const MAX_INFO_BYTES: u64 = 64 * 1024
+
+priv fn read_record(path: std.path.OsPath) -> str needs { Paths } fails { Error } {
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlockNoFollow) catch { e => fail file_error(e.kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail file_error(e.kind) }
+    if st.kind != .File { fail file_error(.Invalid) }
+    let text = red.system.file_io.read_bounded_text(fd, st.len, MAX_INFO_BYTES) catch {
+        std.sys.IoError { kind, .. } => fail file_error(kind),
+        std.Malformed { .. } => fail file_error(.Invalid),
+    }
+    let .Some(record) = text else { fail file_error(.Invalid) }
+    move record
+}
+
+priv fn parse_record(
+    bin: Bin,
+    record: str
+) -> (std.path.OsPath, i64) needs { std.sys.Clock } fails { Error } {
+    let lines = record.lines_views()
+    if lines.len() == 0 || lines[0] != "[Trash Info]" { fail file_error(.Invalid) }
+    let original: Option<std.path.OsPath> = .None
+    let deleted: Option<i64> = .None
+    for line in lines {
+        if line.starts_with("Path=") && original.is_none() {
+            let bytes = std.enc.percent_decode_bytes(line["Path=".len()..]) catch {
+                std.Malformed { .. } => fail file_error(.Invalid)
+            }
+            let path = std.path.OsPath.from_bytes(bytes)
+            if path.is_empty() || path.normalize() != path || bytes.contains(0) { fail file_error(.Invalid) }
+            if path.is_absolute() {
+                original = .Some(move path)
+            } else {
+                let .Some(top) = bin.top else { fail file_error(.Invalid) }
+                if path.eq_bytes("..") || path.starts_with_bytes("../") { fail file_error(.Invalid) }
+                original = .Some(top.join_path(path))
+            }
+        } else if line.starts_with("DeletionDate=") && deleted.is_none() {
+            deleted = .Some(deletion_time(line["DeletionDate=".len()..])?)
+        }
+    }
+    let .Some(path) = original else { fail file_error(.Invalid) }
+    let .Some(time) = deleted else { fail file_error(.Invalid) }
+    (move path, time)
+}
+
+priv fn deletion_time(date: str) -> i64 needs { std.sys.Clock } fails { Error } {
+    let civil = std.time.parse_rfc3339("${date}Z") catch { std.Malformed { .. } => fail file_error(.Invalid) }
+    let offset = std.sys.Clock.zone_offset(civil) catch { e => fail file_error(e.kind) }
+    let seconds = civil.ns / 1_000_000_000
+    // The offset at the estimated instant can differ across a DST transition.
+    let .Some(estimate) = timestamp(seconds - offset, 0) else { fail file_error(.Invalid) }
+    let actual = std.sys.Clock.zone_offset(estimate) catch { e => fail file_error(e.kind) }
+    seconds - actual
+}
