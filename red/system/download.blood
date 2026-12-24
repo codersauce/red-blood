@@ -2,8 +2,8 @@
 // A request replaces reqwest::Response so the child worker can stop curl on sink failure.
 namespace red.system.download
 
-/// Process authority for the child worker. No socket capability is required.
-pub bundle Worker = { std.sys.Process }
+/// The caller selects the editor worker or the command-line runner.
+pub bundle Worker = { red.system.children.Programs }
 
 // reqwest's default hop limit. Restrict even cross-host redirects to HTTPS.
 priv const MAX_REDIRECTS: u64 = 10
@@ -48,7 +48,26 @@ pub fn receive(
     limit_message: str,
     deliver: [u8] -> Result<(), Error>
 ) -> u64 needs { Worker } fails { Error } {
-    receive_with("curl", request, maximum, limit_message, deliver)?
+    let spec = curl_command(request)?
+    let response = Response {}
+    let refused: Option<Error> = .None
+    let report = red.system.children.Programs.run(move spec, b"", { _, chunk =>
+        let result = try accept_chunk(mut response, chunk, request, maximum, limit_message, deliver)
+        refused = result.err()
+        refused.is_none()
+    }) catch { error => fail .Request(transport_message(error)) }
+
+    // A refusal kills curl. Keep the original HTTP or delivery error over its exit status.
+    if refused is .Some(error) { fail error }
+    if report.error is .Some(error) { fail transfer_error(response, transport_message(error)) }
+    if report.stdout_error is .Some(.Io(code)) { fail transfer_error(response, transport_message(.Io(code))) }
+    if report.stdout_error.is_some() || report.cleanup != .Reaped {
+        fail transfer_error(response, "incomplete curl output")
+    }
+    let status = report.status ?? std.sys.Exit.Unknown
+    if !(status is .Code(0)) { fail transfer_error(response, "curl exited with $status") }
+    if !response.body { fail .Request("missing HTTP response") }
+    response.received
 }
 
 /// Worker only. Accumulate only chunks accepted by receive.
@@ -69,67 +88,44 @@ pub fn valid_sha256(hash: str) -> bool {
     hash.len() == 64 && std.slice.all<u8>(hash, std.text.is_ascii_hexdigit)
 }
 
-priv fn receive_with(
-    program: str,
-    request: Request,
-    maximum: u64,
-    limit_message: str,
-    deliver: [u8] -> Result<(), Error>
-) -> u64 needs { Worker } fails { Error } {
-    let command = curl_command(program, request)?
-    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
-    let child = std.sys.spawn_io(command, options) catch { error => fail .Request("${error.kind}") }
-    let response = Response {}
-    let chunk = std.bytes.Bytes.new()
-    loop {
-        let .Some(active) = child.abort_if_cancelled() else { fail transfer_error(response, "cancelled") }
-        child = move active
-        chunk.clear()
-        let count = child.read_stdout_some(mut chunk) catch {
-            error => {
-                child.abort()
-                fail transfer_error(response, transport_message(error))
-            }
-        }
-        if count == 0 { break }
-        accept_chunk(mut response, chunk.view_of(), request, maximum, limit_message, deliver) catch {
-            error => {
-                child.abort()
-                fail error
-            }
-        }
-    }
-    let status = child.wait() catch { error => fail transfer_error(response, transport_message(error)) }
-    if !(status is .Code(0)) { fail transfer_error(response, "curl exited with $status") }
-    if !response.body { fail .Request("missing HTTP response") }
-    response.received
-}
-
-priv fn curl_command(program: str, request: Request) -> std.sys.Command fails { Error } {
-    if !request.url.starts_with("https://") { fail .Request("expected an HTTPS URL") }
+priv fn curl_command(request: Request) -> red.system.children.Spec fails { Error } {
     if request.expected_size is .Some(0) { fail .Request("update response has no expected size") }
+    if !request.url.starts_with("https://") { fail .Request("expected an HTTPS URL") }
 
     // --disable must come first. Inherit proxy variables and suppress proxy
     // CONNECT responses so only the origin's headers enter the parser.
-    let command = std.sys.command(program)
-    command.args = [
-        "--disable", "--silent", "--globoff", "--proto", "=https", "--proto-redir", "=https",
+    let words = [
+        "curl", "--disable", "--silent", "--globoff", "--proto", "=https", "--proto-redir", "=https",
         "--location", "--max-redirs", "$MAX_REDIRECTS", "--suppress-connect-headers", "--include",
-        "--user-agent", request.user_agent.clone() ?? ""
+        "--user-agent"
     ]
+    let argv = [curl_argument(word) for word in words]
+    argv.push(curl_argument(request.user_agent ?? ""))
+    let timeout_ns: Option<u64> = .None
     if request.timeout_seconds is .Some(seconds) {
         if seconds == 0 { fail .Request("TimedOut") }
-        command.timeout_ns = seconds.saturating_mul(1_000_000_000)
-        command.args.push("--max-time")
-        command.args.push("$seconds")
+        timeout_ns = .Some(seconds.saturating_mul(1_000_000_000))
+        argv.push(std.bytes.Bytes.from_vec(b"--max-time"))
+        argv.push(curl_argument("$seconds"))
     }
-    command.args.push("--")
-    command.args.push(request.url.clone())
-    move command
+    argv.push(std.bytes.Bytes.from_vec(b"--"))
+    argv.push(curl_argument(request.url))
+    red.system.children.Spec { argv: move argv, group: .Shared, stderr: .Null, end: .Drained, timeout_ns }
 }
 
-priv fn transport_message(error: std.sys.IoError) -> str {
-    if error.kind == .TimedOut { "TimedOut" } else { "${error.kind}" }
+priv fn curl_argument(word: str) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.bytes.of_str(word))
+}
+
+priv fn transport_message(error: red.system.children.Error) -> str {
+    match error {
+        .Cancelled => "cancelled"
+        .TimedOut | .Poll(.TimedOut) => "TimedOut"
+        .Io(code) if code == std.os.ETIMEDOUT => "TimedOut"
+        .Spawn(code) | .Io(code) => "${std.sys.io_of(code, "").kind}"
+        .Poll(kind) => "$kind"
+        .Invalid | .Gone | .Full | .Rejected => "$error"
+    }
 }
 
 priv fn transfer_error(response: Response, move message: str) -> Error {
