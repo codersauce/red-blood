@@ -65,10 +65,10 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`red plugin check` and failing plugins show Lua's own traceback.** I first added the line that Rust red has at its top as fixed text. That was wrong for some errors, because Lua names it after what failed. A plugin's entry now runs under an error handler, as in Rust red. 125 more recorded commands show it, in two added lines. No recorded line changed. Commits f3f8470 and 9c1cca6.
 
 - **The history of edits in the recording `edits` has the fixed date now.** The user agreed. Only three texts changed, from "356d ago" to "just now". Commit 0382e4a.
+- **The spinner in the recording `conversation` has the recorder's clock now.** The user agreed. Rust red read the real clock there, so after 200 ms the recording still showed the first picture. One row in one step changed, step 23. All other sessions are the same to the byte. The commit is named after it.
 
 ## Questions for you
 
-1. **May I correct one more recording?** It's the same kind as `edits`. In `conversation` in `red/fixtures/plugins/surfaces.jsonl`, 200 ms go by and the spinner of a busy conversation should have moved on. Rust red reads the real clock there, which the recorder doesn't control, so the recording shows the first picture. I'd give it the recorder's clock and record this session again. Only the spinner should change, in the steps that wait. Until you decide, the test "a busy conversation replays with its spinner" fails.
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
 
 ## Where it stands
