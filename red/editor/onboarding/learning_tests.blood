@@ -1,0 +1,431 @@
+// Lessons against the user's own windows, files and recovery. From src/editor.rs:31555.
+namespace red.editor
+
+priv fn practice_keys() -> Vec<red.config.Action> {
+    [
+        .App(.EnterMode(.Insert)), .Edits(.InsertCharAtCursorPos(std.text.Char('x'))), .App(.EnterMode(.Normal)),
+        .Edits(.Undo)
+    ]
+}
+
+priv fn lesson_step(editor: Editor) -> Option<red.onboarding.PracticeStep> {
+    if editor.onboarding.lesson is .Some(session) { .Some(session.step) } else { .None }
+}
+
+priv fn window_layout(editor: Editor) -> Option<red.editing.window.WindowManagerSnapshot> {
+    let indices: Map<red.text.buffer.BufferId, u64> = []
+    for i in 0..buffer_count(editor.documents) { indices.insert(editor.documents.buffers[i].id(), i) }
+    editor.screen.window_manager.snapshot(indices)
+}
+
+test "learn_red_restores_the_original_workspace_and_protects_files" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let original = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+        let original_id = original.id()
+        let editor = save_test_editor(services, [move original])?
+        let _ = editor.execute(.Windows(.SplitVertical), services)?
+        let windows = window_layout(editor)
+        let forbidden = dir.join("must-not-exist.rs")?
+
+        let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+        let practice_id = current_buffer(editor.documents).id()
+        assert practice_id != original_id
+        assert editor.screen.window_manager.window_count() == 1
+        assert current_buffer(editor.documents).file.is_none()
+        let _ = editor.execute(.Files(.SaveAs(forbidden.clone())), services)?
+        let _ = editor.execute(.Files(.NextBuffer), services)?
+        assert !std.sys.Fs.exists(forbidden)?
+        assert current_buffer(editor.documents).id() == practice_id
+
+        for action in practice_keys() { let _ = editor.execute(action, services)? }
+        assert lesson_step(editor) == .Some(.Complete)
+        assert editor.prompt.preferences.store.learn_lesson_completed(red.onboarding.Lesson.default().id())
+        let _ = editor.execute(.Onboarding(.ExitLearnLesson), services)?
+        assert current_buffer(editor.documents).id() == original_id
+        assert current_buffer(editor.documents).contents() == "hello"
+        assert window_layout(editor) == windows
+        assert buffer_index(editor.documents, practice_id).is_none()
+    }
+}
+
+test "learn_red_commands_are_explicit_and_discoverable" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+        let editor = save_test_editor(services, [move buffer])?
+        let cases: [(str, red.config.Onboarding)] = [
+            ("learn", .OpenLearn), ("learn essentials", .StartLearnLesson), ("learn next", .FinishLearnLesson),
+            ("learn restart", .RestartLearnLesson), ("learn quit", .ExitLearnLesson), ("learn exit", .ExitLearnLesson),
+            ("tutorial", .StartTutorial(.Guided)), ("tutorial quick", .StartTutorial(.Quick)),
+            ("tutorial resume", .ResumeTutorial), ("tutorial next", .AdvanceTutorial),
+            ("tutorial essentials", .StartLearnLesson), ("tutorial quit", .ExitTutorial),
+            ("tutorial restart", .StartTutorial(.Guided)), ("welcome", .OpenWelcome),
+        ]
+        for case in cases { assert handle_command(mut editor, case.0, services) == [.Onboarding(case.1.clone())] }
+        let number: u64 = 0
+        for lesson in red.onboarding.AVAILABLE_LESSONS {
+            number += 1
+            for prefix in ["learn", "tutorial"] {
+                assert handle_command(mut editor, "$prefix essentials $number", services)
+                    == [.Onboarding(.StartLearnLessonAt(lesson.id()))]
+            }
+        }
+        for wrong in ["0", "5", "-1", "not-a-number"] {
+            assert handle_command(mut editor, "learn essentials $wrong", services).is_empty()
+            assert editor.notifications.last_error == .Some("choose an Essentials lesson from 1 to 4")
+        }
+    }
+}
+
+test "active_learn_lesson_retains_contextual_tutorial_controls" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+        let editor = save_test_editor(services, [move buffer])?
+        let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+        let cases: [(str, red.config.Onboarding)] = [
+            ("tutorial quit", .ExitLearnLesson), ("tutorial exit", .ExitLearnLesson),
+            ("tutorial restart", .RestartLearnLesson), ("tutorial next", .FinishLearnLesson),
+        ]
+        for case in cases { assert handle_command(mut editor, case.0, services) == [.Onboarding(case.1.clone())] }
+    }
+}
+
+test "the saving lesson writes only in its own folder, and removes it" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+        let editor = save_test_editor(services, [move buffer])?
+        let lesson: red.onboarding.Lesson = .SaveAPracticeFile
+        let _ = editor.execute(.Onboarding(.StartLearnLessonAt(lesson.id())), services)?
+        let file = editor.current_file_name() ?? ""
+        assert file.ends_with("practice.txt") && !std.sys.Fs.exists(file)?
+        let _ = editor.execute(.App(.EnterMode(.Insert)), services)?
+        let _ = editor.execute(.Edits(.InsertCharAtCursorPos(std.text.Char('x'))), services)?
+        let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
+        let _ = editor.execute(.Files(.Save), services)?
+        assert std.sys.Fs.read_text(file)? == current_buffer(editor.documents).contents()
+        assert !editor.execute(.App(.Quit(false)), services)?
+        assert editor.onboarding.lesson.is_none() && !std.sys.Fs.exists(std.path.parent(file)?)?
+        assert current_buffer(editor.documents).contents() == "hello"
+    }
+}
+
+test "learn_red_keeps_the_real_workspace_in_crash_recovery" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        for leaves in [false, true] {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(dir.path())
+            let root = config.join_str("sessions")
+            let host = SessionHost.new()
+            let practiced = try practice_and_crash(host, config, root, leaves)
+            SessionHost.close(move host)?
+            let windows = (move practiced)?
+
+            let ids = red.text.buffer.BufferIds.new()
+            let (owner, base) = red.session.SessionStore.resume_for_editor(root)?
+            let recovered = try recover_session_journal(owner, config, ids, move base, { _ => () })
+            red.session.EditorClaim.release(move owner)?
+            let (snapshot, _) = (move recovered)?
+            assert snapshot.buffers.len() == 1 && snapshot.buffers[0].contents == "two one value\n"
+            assert windows == .Some(snapshot.window_layout.clone())
+        }
+    }
+}
+
+/// The session's files stay as a crash would leave them, in the lesson or after it.
+priv fn practice_and_crash(
+    host: SessionHost,
+    config: std.path.OsPath,
+    root: std.path.OsPath,
+    leaves: bool
+) -> Option<red.editing.window.WindowManagerSnapshot>
+    needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let editor = input_editor(services)?
+    let claim = red.session.SessionStore.for_owner(root, "editor-lesson")?.for_editor() catch {
+        error => fail session_error(error)
+    }
+    editor.set_session_store(services, move claim, config, root, .None, .Initial)?
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    assert requests.try_send(.Start(host.writer()?)).is_ok()
+    scope {
+        let task = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move task)
+        defer requests.close()
+        persist_session_snapshot(mut editor, services, .Periodic)?
+        insert_as_action(mut editor, services, "one ")
+        let windows = window_layout(editor)
+        let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+        // A program may still change the user's text, which no window shows now.
+        insert_as_action(mut editor, services, "two ")
+        for action in practice_keys() { let _ = editor.execute(action, services)? }
+        services.now.monotonic += DEFAULT_SESSION_SNAPSHOT_INTERVAL
+        persist_session_snapshot(mut editor, services, .Periodic)?
+        if leaves { let _ = editor.execute(.Onboarding(.ExitLearnLesson), services)? }
+        assert editor.documents.journal is .Some(journal) && journal.warning.is_none()
+        windows
+    }
+}
+
+/// Two windows, the right one with a second buffer.
+priv fn lesson_test_windows(services: Services) -> Editor needs { SaveTestHost } fails { Error } {
+    let first = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+    let second = red.text.buffer.Buffer.readonly_text(services.buffer_ids, "preview", "a\nb\nc\nd\n")
+    let editor = save_test_editor(services, [move first, move second])?
+    let _ = editor.execute(.Windows(.SplitVertical), services)?
+    let _ = editor.execute(.Files(.NextBuffer), services)?
+    let pane = window(editor.screen)
+    assert pane.buffer_id == editor.documents.buffers[1].id()
+    editor.plugins.readonly_previews.push(PreviewPane {
+        key: "preview", source: .None, window: pane.id, buffer_id: pane.buffer_id
+    })
+    move editor
+}
+
+test "a lesson keeps the previews of the windows it put aside" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let editor = lesson_test_windows(services)?
+        let windows = window_layout(editor)
+        let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+        assert !reconcile_readonly_previews(mut editor)
+        let again = SplitPreview {
+            key: "preview", name: "preview", text: "new", line: 0, syntax: .None, side: .None
+        }
+        assert (try open_readonly_split(mut editor, move again, services)).is_err()
+        let _ = editor.execute(.Onboarding(.ExitLearnLesson), services)?
+        assert !reconcile_readonly_previews(mut editor)
+        assert window_layout(editor) == windows && current_buffer(editor.documents).is_read_only()
+    }
+}
+
+test "practice gives back usable windows after their buffers were closed or cut short" {
+    provide { SaveTestHost } {
+        let starts: [red.config.Onboarding] = [.StartLearnLesson, .StartTutorial(.Guided)]
+        for start in starts {
+            for closed in [false, true] {
+                let services = save_test_services()
+                let editor = lesson_test_windows(services)?
+                window_mut(mut editor.screen) { mut pane => pane.cy = 3 }
+                let kept = editor.documents.buffers[0].id()
+                let other = editor.documents.buffers[1].id()
+                let _ = editor.execute(.Onboarding(start.clone()), services)?
+                if closed { let _ = remove_buffer(mut editor.documents, mut editor.syntax, 1) }
+                else { editor.documents.buffers[1].replace_generated_text("a\n") }
+                let quit: red.config.Onboarding = if start is .StartLearnLesson { .ExitLearnLesson } else { .ExitTutorial }
+                let _ = editor.execute(.Onboarding(move quit), services)?
+                assert editor.screen.window_manager.window_count() == 2
+                assert current_buffer(editor.documents).id() == if closed { kept } else { other }
+                let _ = editor.execute(.Motions(.MoveDown), services)?
+                assert buffer_line(editor.screen) == 0
+            }
+        }
+    }
+}
+
+test "practice leaves zoom, previews and the way back alone" {
+    provide { SaveTestHost } {
+        let starts: [red.config.Onboarding] = [.StartLearnLesson, .StartTutorial(.Guided)]
+        for start in starts {
+            let services = save_test_services()
+            let editor = lesson_test_windows(services)?
+            toggle_pane_zoom(mut editor.screen)
+            let zoomed = editor.screen.zoomed_pane.clone()
+            let pane = window(editor.screen).id
+            assert zoomed.is_some()
+            let _ = editor.execute(.Onboarding(start.clone()), services)?
+            assert !reconcile_readonly_previews(mut editor)
+            let quit: red.config.Onboarding = if start is .StartLearnLesson { .ExitLearnLesson } else { .ExitTutorial }
+            let _ = editor.execute(.Onboarding(move quit), services)?
+            assert editor.screen.zoomed_pane == zoomed && window(editor.screen).id == pane
+            assert !reconcile_readonly_previews(mut editor)
+        }
+    }
+}
+
+test "a lesson hides the panels, and gives the focus and the zoom back to one" {
+    provide { SaveTestHost } {
+        for zoomed in [false, true] {
+            let services = save_test_services()
+            let editor = lesson_test_windows(services)?
+            editor.screen.panels.create_panel("tree", .{ side: .Left, width: 24 })
+            assert editor.screen.panels.focus_panel("tree", editor.screen.size.0.to_u64())
+            if zoomed { toggle_pane_zoom(mut editor.screen) }
+            let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+            let (width, height) = (editor.screen.size.0.to_u64(), editor.screen.size.1.to_u64())
+            assert !has_focused_panel(editor) && editor.screen.panels.painted_areas(width, height).is_empty()
+            let _ = editor.execute(.Onboarding(.ExitLearnLesson), services)?
+            assert editor.screen.panels.focused_panel_id() is .Some("tree")
+            assert editor.screen.zoomed_pane.is_some() == zoomed
+            assert !editor.screen.panels.painted_areas(width, height).is_empty()
+        }
+    }
+}
+
+test "practice puts a cursor back into a line that got shorter, scrolled out or not" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let editor = lesson_test_windows(services)?
+        editor.documents.buffers[1].replace_generated_text("a long first line\nb\n")
+        window_mut(mut editor.screen) { mut pane =>
+            pane.cx = 12
+            pane.vleft = 9
+        }
+        let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+        editor.documents.buffers[1].replace_generated_text("a long\nb\n")
+        let _ = editor.execute(.Onboarding(.ExitLearnLesson), services)?
+        let pane = window(editor.screen)
+        assert (pane.cx, pane.cy, pane.vleft) == (5u64, 0u64, 0u64)
+    }
+}
+
+/// What a snapshot sees.
+priv fn own_places(mut editor: Editor) -> Option<Vec<(red.text.buffer.BufferId, u64, u64)>> {
+    show_own_view(mut editor)
+    let indices: Map<red.text.buffer.BufferId, u64> = []
+    let assert .Some(parked) = editor.onboarding.parked
+    let practice = parked.practice
+    for i in 0..buffer_count(editor.documents) {
+        let id = editor.documents.buffers[i].id()
+        if id != practice { indices.insert(id, i) }
+    }
+    let complete = editor.screen.window_manager.snapshot(indices).is_some()
+    let places: Vec<(red.text.buffer.BufferId, u64, u64)> = [(pane.buffer_id, pane.vtop + pane.cy, pane.cx) for pane in editor.screen.window_manager.windows()]
+    show_practice_again(mut editor)
+    if complete { .Some(move places) } else { .None }
+}
+
+test "a snapshot during practice finds a buffer for every window" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let editor = lesson_test_windows(services)?
+        let _ = editor.execute(.Onboarding(.StartTutorial(.Guided)), services)?
+        // The user looks at another buffer when theirs gets closed.
+        let _ = set_active_index(mut editor.documents, 1)
+        let _ = remove_buffer(mut editor.documents, mut editor.syntax, 1)
+        let first = editor.documents.buffers[0].id()
+        let assert .Some(places) = own_places(mut editor)
+        assert [place.0 for place in places] == [first, first]
+        // A snapshot doesn't settle where the user comes back to.
+        editor.documents.buffers[0].replace_generated_text("a\nb\n")
+        editor.documents.buffers[0].pos = (0, 1)
+        let assert .Some(again) = own_places(mut editor)
+        assert again[1].1 == 1
+
+        let _ = remove_buffer(mut editor.documents, mut editor.syntax, 0)
+        assert own_places(mut editor).is_none()
+        push_buffer(mut editor.documents, red.text.buffer.Buffer.new(services.buffer_ids, .None, "new\n"))
+        let opened = editor.documents.buffers[1].id()
+        let assert .Some(later) = own_places(mut editor)
+        assert [place.0 for place in later] == [opened, opened]
+    }
+}
+
+test "closing the last file during practice opens an empty one for recovery" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let only = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+        let editor = save_test_editor(services, [move only])?
+        editor.documents.journal = .Some(seed_session_journal(editor.documents, .None)?)
+        let _ = editor.execute(.Onboarding(.StartTutorial(.Guided)), services)?
+        let _ = editor.execute(.Files(.NextBuffer), services)?
+        assert current_buffer(editor.documents).contents() == "hello"
+        let _ = editor.execute(.Files(.DeleteBuffer(false)), services)?
+        assert buffer_count(editor.documents) == 2
+        let assert .Some(journal) = editor.documents.journal
+        assert journal.failure != .Some(.Staging)
+        assert journal.documents.len() == 1
+        assert own_places(mut editor).is_some()
+        let _ = editor.execute(.Onboarding(.ExitTutorial), services)?
+        assert buffer_count(editor.documents) == 1 && current_buffer(editor.documents).contents() == "\n"
+    }
+}
+
+test "text that is short only for a moment doesn't move the cursor of a window put aside" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let editor = lesson_test_windows(services)?
+        window_mut(mut editor.screen) { mut pane => pane.cy = 3 }
+        let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+        editor.documents.buffers[1].replace_generated_text("a\n")
+        let assert .Some(short) = own_places(mut editor)
+        assert short[1].1 == 0
+        editor.documents.buffers[1].replace_generated_text("a\nb\nc\nd\n")
+        let _ = editor.execute(.Onboarding(.ExitLearnLesson), services)?
+        assert buffer_line(editor.screen) == 3
+    }
+}
+
+test "quitting during practice keeps the user's splits in the workspace, without the exercise" {
+    provide { SaveTestHost } {
+        let starts: [red.config.Onboarding] = [.StartLearnLesson, .StartTutorial(.Guided)]
+        for start in starts {
+            let services = save_test_services()
+            let text = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+            let editor = save_test_editor(services, [move text])?
+            editor.documents.journal = .Some(seed_session_journal(editor.documents, .None)?)
+            let _ = editor.execute(.Windows(.SplitVertical), services)?
+            let windows = window_layout(editor)
+            let _ = editor.execute(.Onboarding(start.clone()), services)?
+            show_own_view(mut editor)
+            let saved = workspace_snapshot(mut editor, std.path.OsPath.from_str("/work"), services.now)
+            show_practice_again(mut editor)
+            let assert .Some(snapshot) = saved
+            assert windows == .Some(snapshot.window_layout) && snapshot.buffers.len() == 1
+        }
+    }
+}
+
+test "practice that was the last buffer leaves an empty one" {
+    provide { SaveTestHost } {
+        for start in [red.config.Onboarding.StartLearnLesson, red.config.Onboarding.StartTutorial(.Guided)] {
+            let services = save_test_services()
+            let only = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+            let editor = save_test_editor(services, [move only])?
+            let _ = editor.execute(.Onboarding(start.clone()), services)?
+            let _ = remove_buffer(mut editor.documents, mut editor.syntax, 0)
+            let quit: red.config.Onboarding = if start is .StartLearnLesson { .ExitLearnLesson } else { .ExitTutorial }
+            let _ = editor.execute(.Onboarding(move quit), services)?
+            assert buffer_count(editor.documents) == 1 && current_buffer(editor.documents).contents() == "\n"
+            assert window(editor.screen).buffer_id == current_buffer(editor.documents).id()
+        }
+    }
+}
+
+test "a lesson waits for a file that is still being formatted" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let path = dir.join("first.rs")?
+        let editor = save_test_editor(services, [save_test_file(services, path, "value   \n", "x")?])?
+        wait_for_test_formatter(mut editor, 0, PendingLspFormatSave {
+            save_as: .None, previous_file: .None, retry_invalid_edits: true
+        })?
+        let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+        assert editor.onboarding.lesson.is_none() && editor.current_file_name() == .Some(path)
+        assert (editor.notifications.last_error ?? "").contains("being formatted")
+    }
+}
+
+test "vim keys never reach the user's text through a lesson" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .None, move "hello")
+        let editor = save_test_editor(services, [move buffer])?
+        let _ = editor.execute(.Onboarding(.StartLearnLesson), services)?
+        let _ = set_active_index(mut editor.documents, 0)
+        let _ = editor.execute(.Edits(.VimletInput(vimlet.Input.key(.Char(std.text.Char('x'))))), services)?
+        assert editor.onboarding.lesson.is_none()
+        assert current_buffer(editor.documents).contents() == "hello"
+    }
+}

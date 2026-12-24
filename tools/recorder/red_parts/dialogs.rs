@@ -55,13 +55,13 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
 
 /// What the screen showed last, so that a step only needs the rows that differ.
 #[derive(Default)]
-struct Shown {
+pub(super) struct Shown {
     rows: Vec<Value>,
     styles: Vec<Value>,
 }
 
 impl Shown {
-    fn paint(&mut self, size: (usize, usize), theme: &Theme, draw: impl FnOnce(&mut RenderBuffer) -> anyhow::Result<()>) -> Value {
+    pub(super) fn paint(&mut self, size: (usize, usize), theme: &Theme, draw: impl FnOnce(&mut RenderBuffer) -> anyhow::Result<()>) -> Value {
         let mut buffer = RenderBuffer::new(size.0, size.1, &theme.style);
         match catch_unwind(AssertUnwindSafe(|| draw(&mut buffer))) {
             Err(_) => return json!("panics"),
@@ -83,11 +83,11 @@ fn word(random: &mut Random) -> String {
     WORDS[random.below(WORDS.len())].to_string()
 }
 
-fn some<T>(random: &mut Random, one_in: usize, value: impl FnOnce(&mut Random) -> T) -> Option<T> {
+pub(super) fn some<T>(random: &mut Random, one_in: usize, value: impl FnOnce(&mut Random) -> T) -> Option<T> {
     (random.below(one_in) == 0).then(|| value(random))
 }
 
-fn size(random: &mut Random) -> (usize, usize) {
+pub(super) fn size(random: &mut Random) -> (usize, usize) {
     SIZES[(random.below(SIZES.len())).min(random.below(SIZES.len()))]
 }
 
@@ -122,7 +122,7 @@ fn event(random: &mut Random, size: (usize, usize), letters: &[char]) -> Event {
 
 /// Fourteen steps on one dialog. Each has the event, red's answer, the cursor and the rows that changed.
 /// Clicks follow each other at once, except after a step "wait", when a second click no longer counts as a double one.
-fn session(
+pub(super) fn session(
     random: &mut Random, dialog: &mut dyn Component, first_size: (usize, usize), themes: &[Theme; 2], letters: &[char],
     mut other: impl FnMut(&mut Random, &mut dyn Component) -> Option<Value>,
 ) -> Value {
