@@ -1,0 +1,179 @@
+// Timeouts and the monotonic clock from src/plugin/runtime.rs.
+namespace red.plugin
+
+/// Wire one layer for the session. Multiple runtimes see the same epoch,
+/// established on the first MonotonicTime call.
+pub service PluginClock default PluginClock.Live {
+    fn elapsed_ms() -> i64
+}
+
+pub layer PluginClock.Live: PluginClock needs { std.sys.Clock } {
+    let epoch: std.cell.Cell<Option<u64>> = std.cell.Cell.new(.None)
+
+    fn elapsed_ms() -> i64 {
+        let now = std.sys.Clock.now()
+        if epoch.get().is_none() { epoch.set(.Some(now)) }
+        (now.saturating_sub(epoch.get() ?? now) / 1_000_000).to_i64()
+    }
+}
+
+pub fn Runtime.poll_timer_callbacks(mut runtime: Runtime) -> Vec<PluginRequest> needs { TimerClock } {
+    let now = std.sys.Clock.now()
+    let due: Vec<PendingTimeout> = []
+    let next: Option<u64> = .None
+    // Cancellation sees just its own record. Check each owner's earliest timer
+    // before trusting the host deadline again, even when a plugin was unloaded.
+    for index in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[index] else { continue }
+        if record.registrations.timers.is_empty() { continue }
+        let first = record.registrations.timers[0].expires_at
+        if first > now {
+            next = earlier_timeout(next, first)
+            continue
+        }
+        poll_record_timers(mut runtime.registry.records[index], now, mut due, mut next)
+    }
+    let detached = std.mem.take(mut runtime.host.detached_timers)
+    collect_timeouts(mut detached, now, mut due)
+    if !detached.is_empty() { next = earlier_timeout(next, detached[0].expires_at) }
+    runtime.host.detached_timers = move detached
+    runtime.host.next_timeout_at = next
+
+    due.sort_by { a, b => a.order.cmp(b.order) }
+    let requests: Vec<PluginRequest> = Vec.with_capacity(due.len())
+    for timer in move due { requests.push(.TimeoutCallback(move timer.id)) }
+    requests
+}
+
+priv fn schedule_timeout(
+    mut host: RedHost,
+    mut record: PluginRecord,
+    delay_ms: u64
+) -> str needs { Timers } {
+    let uuid = std.Uuid.v4() catch {
+        std.os.Errno { .. } => {
+            assert false
+            std.Uuid.nil()
+        }
+    }
+    let id = uuid.text()
+    if host.stage.is_some() {
+        stage_effect(mut host, .ScheduleTimeout {
+            generation: record.generation, id: id.clone(), delay_ms
+        })
+    } else {
+        schedule_timeout_with_id(mut host, mut record, id.clone(), delay_ms)
+    }
+    id
+}
+
+priv fn cancel_timeout(mut host: RedHost, mut record: PluginRecord, timer_id: str) {
+    if host.stage.is_some() {
+        stage_effect(mut host, .CancelTimeout(timer_id.clone()))
+    } else {
+        host.detached_timers.retain { timer => timer.id != timer_id }
+        cancel_timeout_now(mut host, mut record, timer_id)
+    }
+}
+
+// A staged timer's delay begins when its effects commit.
+priv fn stage_effect(mut host: RedHost, move effect: StagedHostEffect) {
+    let .Some(stage) = host.stage.take() else {
+        assert false
+        return
+    }
+    match stage.phase {
+        .Export => stage.export.push(move effect),
+        .Teardown => stage.teardown.push(move effect),
+        .Replacement => stage.replacement.push(move effect),
+    }
+    host.stage = .Some(move stage)
+}
+
+priv fn schedule_timeout_with_id(
+    mut host: RedHost,
+    mut record: PluginRecord,
+    move id: str,
+    delay_ms: u64
+) needs { TimerClock } {
+    let timer = new_timeout(mut host, move id, delay_ms)
+    let timers = std.mem.take(mut record.registrations.timers)
+    let index = timers.len()
+    timers.push(move timer)
+    if timers[index].expires_at < timers[0].expires_at { timers.swap(0, index) }
+    record.registrations.timers = move timers
+}
+
+priv fn new_timeout(mut host: RedHost, move id: str, delay_ms: u64) -> PendingTimeout needs { TimerClock } {
+    // A Rust Duration in milliseconds can extend past Blood's nanosecond clock.
+    let expires_at = std.sys.Clock.now().saturating_add(delay_ms.saturating_mul(1_000_000))
+    host.next_timeout_at = earlier_timeout(host.next_timeout_at, expires_at)
+    let order = host.next_order
+    host.next_order += 1
+    PendingTimeout { id: move id, expires_at, order }
+}
+
+priv fn cancel_timeout_now(mut host: RedHost, mut record: PluginRecord, timer_id: str) {
+    let timers = std.mem.take(mut record.registrations.timers)
+    let first = !timers.is_empty() && timers[0].id == timer_id
+    let earliest = first && host.next_timeout_at == .Some(timers[0].expires_at)
+    timers.retain { timer => timer.id != timer_id }
+    if first { first_timeout(mut timers) }
+    if earliest {
+        host.next_timeout_at = if timers.is_empty() { .None } else { .Some(timers[0].expires_at) }
+    }
+    record.registrations.timers = move timers
+}
+
+priv fn earlier_timeout(next: Option<u64>, expires_at: u64) -> Option<u64> {
+    .Some(std.num.min(next ?? expires_at, expires_at))
+}
+
+priv fn poll_record_timers(
+    mut slot: Option<PluginRecord>,
+    now: u64,
+    mut due: Vec<PendingTimeout>,
+    mut next: Option<u64>
+) {
+    slot = match move slot {
+        .None => .None,
+        .Some(active) => {
+            let active = move active
+            collect_timeouts(mut active.registrations.timers, now, mut due)
+            if !active.registrations.timers.is_empty() {
+                next = earlier_timeout(next, active.registrations.timers[0].expires_at)
+            }
+            .Some(move active)
+        }
+    }
+}
+
+priv fn collect_timeouts(
+    mut timers: Vec<PendingTimeout>,
+    now: u64,
+    mut due: Vec<PendingTimeout>
+) {
+    let i: u64 = 0
+    while i < timers.len() {
+        if timers[i].expires_at > now {
+            i += 1
+        } else {
+            let .Ok(timer) = try timers.swap_remove(i) else {
+                assert false
+                return
+            }
+            due.push(move timer)
+        }
+    }
+    first_timeout(mut timers)
+}
+
+// Only the earliest deadline matters here. Poll restores scheduling order across owners.
+priv fn first_timeout(mut timers: Vec<PendingTimeout>) {
+    if timers.is_empty() { return }
+    let first: u64 = 0
+    for index in 1..timers.len() {
+        if timers[index].expires_at < timers[first].expires_at { first = index }
+    }
+    timers.swap(0, first)
+}

@@ -1,0 +1,199 @@
+// Coroutine turns from src/plugin/lua/mod.rs.
+// The active slot and its interpreter are taken out until the turn returns.
+// Move the suspension to the callback when a task waits across turns.
+namespace red.plugin
+
+/// A lifecycle hook may start requests with callbacks but may not suspend.
+priv fn lifecycle(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin,
+    hook: str,
+    input: Option<lua.Data>
+) -> lua.Data needs { PluginHost } fails { Error } {
+    let .Some(function) = plugin.hooks.get_cloned(hook) else { return .Nil }
+    let args: Vec<lua.Value> = [.Table(plugin.red)]
+    if input is .Some(value) { args.push(.Data(value.clone())) }
+    let detached = runtime.host.detached
+    if !(runtime.host.stage is .Some(stage) && stage.phase is .Replacement) {
+        runtime.host.detached = .Some(record.generation)
+    }
+    defer { runtime.host.detached = detached }
+    plugin.state.begin_turn() catch { error => fail lua_error(error) }
+    let turn = plugin.state.start(function, args) catch { error => fail lua_error(error) }
+    drive(mut runtime, mut record, mut plugin, move turn, .None, false)?
+}
+
+priv fn invoke(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin,
+    handler: Handler,
+    move values: Vec<lua.Data>
+) -> lua.Data needs { PluginHost } fails { Error } {
+    if handler.generation != record.generation { return .Nil }
+    let args: Vec<lua.Value> = []
+    plugin.state.begin_turn() catch { error => fail lua_error(error) }
+    match handler.target {
+        .Function { function, context } => {
+            if context { args.push(.Table(plugin.red)) }
+            for value in move values { args.push(.Data(move value)) }
+            let turn = plugin.state.start(function, args) catch { error => fail lua_error(error) }
+            drive(mut runtime, mut record, mut plugin, move turn, .None, true)?
+        },
+        .Task { thread, cancel, key } => {
+            if key is .Some((name, sequence)) && plugin.latest.get_cloned(name) != .Some(sequence) {
+                release_root(mut plugin.state, thread)
+                return .Nil
+            }
+            if !cancel && !values.is_empty() { args.push(.Data(values[0].clone())) }
+            let turn = plugin.state.resume(thread, args) catch { error => fail lua_error(error) }
+            drive(mut runtime, mut record, mut plugin, move turn, key.clone(), true)?
+        },
+    }
+}
+
+/// Begin the turn before start or the first resume. Immediate replies share its budget.
+priv fn drive(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin,
+    move turn: lua.Turn,
+    move key: Option<(str, u64)>,
+    may_wait: bool
+) -> lua.Data needs { PluginHost } fails { Error } {
+    for index in 0..MAX_HOST_CALLS {
+        match move turn {
+            .Finished(values) => {
+                if key is .Some((name, _)) { let _ = plugin.latest.remove(name) }
+                return finished_value(mut plugin.state, values)?
+            },
+            .Waiting { thread, values, .. } => {
+                let reply = host_operation(mut runtime, mut record, mut plugin, thread,
+                    move values, mut key, may_wait) catch {
+                    error => {
+                        release_root(mut plugin.state, thread)
+                        fail error
+                    },
+                }
+                match move reply {
+                    .Waiting => return .Nil,
+                    .Stop => {
+                        release_root(mut plugin.state, thread)
+                        return .Nil
+                    },
+                    .Answer(value) => {
+                        if index + 1 == MAX_HOST_CALLS {
+                            release_root(mut plugin.state, thread)
+                            fail Error { message: "too many host calls in one turn" }
+                        }
+                        turn = plugin.state.resume(thread, [.Data(move value)]) catch {
+                            error => fail lua_error(error)
+                        }
+                    },
+                }
+            },
+        }
+    }
+    fail Error { message: "too many host calls in one turn" }
+}
+
+priv fn make_handler(record: PluginRecord, move target: Target) -> Handler {
+    Handler { dynamic: false, owner: record.name.clone(), generation: record.generation, target: move target }
+}
+
+priv fn function_handler(record: PluginRecord, function: lua.Handle, context: bool) -> Handler {
+    make_handler(record, .Function { function, context })
+}
+
+priv fn listen(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    move event: str,
+    function: lua.Handle,
+    dynamic: bool
+) fails { Error } {
+    if event.is_empty() || event.len() >= 256 { fail Error { message: "invalid event name" } }
+    let topics: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    count_topics(mut topics, record)
+    for slot in runtime.registry.records {
+        if slot is .Some(other) && other.name != record.name { count_topics(mut topics, other) }
+    }
+    if topics.len() >= MAX_REGISTRATIONS { fail Error { message: "too many event subscriptions" } }
+    if (topics.get_cloned(event) ?? 0) >= MAX_REGISTRATIONS {
+        fail Error { message: "too many event listeners" }
+    }
+    let callback = function_handler(record, function, true)
+    callback.dynamic = dynamic
+    let order = runtime.host.next_order
+    runtime.host.next_order += 1
+    record.registrations.listeners.push(Listener { event: move event, callback, order })
+}
+
+priv fn dialog_handlers(
+    mut plugin: LuaPlugin,
+    record: PluginRecord,
+    spec: CallSpec,
+    mut args: Vec<lua.Value>
+) -> Option<DialogHandlers> needs { lua.Vm } fails { Error } {
+    let .Some(index) = spec.handlers else { return .None }
+    if index >= args.len() { fail Error { message: "missing handler table" } }
+    let .Table(table) = args[index] else { fail Error { message: "expected a handler table" } }
+    args[index] = .Data(.Nil)
+    defer release_root(mut plugin.state, table)
+    let roots: Vec<lua.Handle> = []
+    errdefer release_roots(mut plugin.state, roots)
+    if spec.owns is .Picker {
+        let handlers = PickerHandlers {
+            selected: dialog_function(mut plugin, record, table, "selected", mut roots)?,
+            changed: dialog_function(mut plugin, record, table, "changed", mut roots)?,
+            query: dialog_function(mut plugin, record, table, "query", mut roots)?,
+            action: dialog_function(mut plugin, record, table, "action", mut roots)?,
+            cancelled: dialog_function(mut plugin, record, table, "cancelled", mut roots)?
+        }
+        if handlers.is_empty() { fail Error { message: "expected a picker callback" } }
+        return .Some(.Picker(move handlers))
+    }
+    let handlers = ComposerHandlers {
+        submitted: dialog_function(mut plugin, record, table, "submitted", mut roots)?,
+        cancelled: dialog_function(mut plugin, record, table, "cancelled", mut roots)?
+    }
+    if handlers.is_empty() { fail Error { message: "expected a composer callback" } }
+    .Some(.Composer(move handlers))
+}
+
+priv fn dialog_function(
+    mut plugin: LuaPlugin,
+    record: PluginRecord,
+    table: lua.Handle,
+    field: str,
+    mut roots: Vec<lua.Handle>
+) -> Option<Handler> needs { lua.Vm } fails { Error } {
+    let value = lua_field(mut plugin.state, table, field)?
+    if value is .Data(.Nil) { return .None }
+    errdefer release_value(mut plugin.state, value)
+    let root = lua_function(value)?
+    roots.push(root)
+    .Some(function_handler(record, root, false))
+}
+
+priv fn count_topics(mut topics: std.BTreeMap<str, u64>, record: PluginRecord) {
+    for listener in record.registrations.listeners {
+        let count = topics.get_cloned(listener.event) ?? 0
+        topics.insert(listener.event.clone(), count + 1)
+    }
+}
+
+priv fn finished_value(mut state: lua.State, values: [lua.Value])
+    -> lua.Data needs { lua.Vm } fails { Error } {
+    defer release_values(mut state, values)
+    if values.len() == 0 { return .Nil }
+    if values[0] is .Data(.Nil) && values.len() > 1 && values[1] is .Table(error) {
+        fail Error { message: lua_string_field(mut state, error, "message")? }
+    }
+    read_data(mut state, values[0])?
+}
+
+priv fn release_roots(mut state: lua.State, roots: [lua.Handle]) needs { lua.Vm } {
+    for handle in roots { release_root(mut state, handle) }
+}

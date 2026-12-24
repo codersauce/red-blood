@@ -1,6 +1,6 @@
 # Unicode for red
 
-This package measures terminal text, finds places to wrap a line, and checks
+This package measures terminal text, finds words and places to wrap a line, and checks
 which characters may continue an identifier. Each operation follows the Rust
 crate pinned by red, including its Unicode version.
 
@@ -55,6 +55,16 @@ assert !unicode.is_identifier_part(std.text.Char('-'))
 `is_alphanumeric` is Rust's `char::is_alphanumeric`. Blood's own function knows a newer
 Unicode version, and answers differently for 12,833 characters.
 
+## Words
+
+`word_ends` gives the byte where each word ends, by the
+[Unicode rules for text segmentation](https://www.unicode.org/reports/tr29/).
+Spaces and punctuation are words of their own, so the ends cover the whole text.
+
+```blood
+assert unicode.word_ends("can't stop") == [5, 6, 10]
+```
+
 ## Table sources
 
 | Operation | Rust source | Unicode version | Licence files |
@@ -62,6 +72,7 @@ Unicode version, and answers differently for 12,833 characters.
 | Widths | [unicode-width 0.2.1](../../third_party/unicode-width/tables.rs) | 16.0.0 | [unicode-width](licenses/unicode-width/) |
 | Line breaks | [unicode-linebreak 0.1.5](../../third_party/unicode-linebreak/lib.rs) | 15.0.0 | [unicode-linebreak](licenses/unicode-linebreak/) |
 | Identifiers | [unicode-ident 1.0.26](../../third_party/unicode-ident/tables.rs) | 18.0.0 | [unicode-ident](licenses/unicode-ident/) |
+| Words | what unicode-segmentation 1.13.3 answers, in [word-kinds.txt](fixtures/word-kinds.txt) | 17.0.0 | - |
 
 The generators read the vendored `tables.rs` files offline. Line breaking also
 uses the class names and flags in [shared.rs](../../third_party/unicode-linebreak/shared.rs).

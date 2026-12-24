@@ -59,7 +59,7 @@ pub(super) fn runs(cells: &[Cell]) -> Vec<(usize, String)> {
 }
 
 /// Each row, then the styles as runs over the whole grid.
-fn screen(buffer: &RenderBuffer) -> Value {
+pub(super) fn screen(buffer: &RenderBuffer) -> Value {
     let rows: Vec<String> = buffer.cells.chunks(buffer.width.max(1)).map(cells).collect();
     json!({"rows": rows, "styles": runs(&buffer.cells)})
 }

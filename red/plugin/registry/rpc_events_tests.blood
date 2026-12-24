@@ -1,0 +1,182 @@
+// Watches from tests/rpc_connection/editor.rs:307–391 and startup events
+// from src/plugin/registry.rs:1353–1375,1653–1680. Supply revisions and time
+// at the registry boundary where the Rust editor reports a buffer change.
+namespace red.plugin
+
+test "Document watches coalesce, close, unwatch and reload" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let path = rpc_test_editor(mut runtime, dir)?
+        rpc_test_active(mut runtime, script, "RpcWatch")?
+        runtime.watch_rpc_document("slow", 1)?
+        rpc_test_changes(mut runtime, script)
+
+        runtime.watch_rpc_document("slow", 2)?
+        runtime.unwatch_rpc_document("slow", 2)?
+        runtime.queue_rpc_document_changed(2, 1, 125_000_000)
+        runtime.flush_rpc_document_events(200_000_000)
+        rpc_test_poll(mut runtime)
+        rpc_test_quiet(script, 0)
+
+        runtime.watch_rpc_document("slow", 2)?
+        let source = std.sys.Fs.read_text(path)?
+        replace_registry_file(path, "$source\n# Reload watched plugin.\n")?
+        registry_poll(mut runtime)
+        rpc_test_activate(mut runtime, script, 1, RPC_TEST_SLOW)
+        rpc_test_retire(mut runtime, script, 0)
+        runtime.queue_rpc_document_changed(2, 2, 300_000_000)
+        runtime.flush_rpc_document_events(375_000_000)
+        rpc_test_poll(mut runtime)
+        rpc_test_quiet(script, 1)
+    }
+}
+
+// src/plugin/registry.rs:1798-1818. The channel keeps what arrived before the program's end.
+test "The last messages of a plugin arrive before its end stops it" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = rpc_test_editor(mut runtime, dir)?
+        rpc_test_active(mut runtime, script, "RpcWait")?
+        rpc_test_send(script, 0, r#"{"jsonrpc":"2.0","id":"last","method":"ui/message","params":{"text":"bye"}}"#)
+        script.programs.with { programs => programs[0].events.push(rpc_test_finished(.Code(3))) }
+        rpc_test_poll(mut runtime)
+
+        assert registry_status(runtime, "slow")? is .Active
+        let assert .Some((owner, .Request(request))) = runtime.take_rpc_host_request()
+        assert owner == "slow" && request.method == "ui/message"
+        assert runtime.take_rpc_host_request().is_none()
+        rpc_test_poll(mut runtime)
+        assert registry_diagnostic(runtime, "slow", "runtime")? == "RPC connection closed"
+    }
+}
+
+test "Document watch cap leaves the connection active" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = rpc_test_editor(mut runtime, dir)?
+        rpc_test_active(mut runtime, script, "RpcWatch")?
+        runtime.watch_rpc_document("slow", 1)?
+        runtime.watch_rpc_document("slow", 2)?
+        runtime.watch_rpc_document("slow", 1)?
+        let assert .Err(error) = try runtime.watch_rpc_document("slow", 3)
+        // src/plugin/registry.rs:434–441
+        assert error.code == -32004
+        assert error.message == "RPC plugin may watch at most 2 documents"
+        assert error.data.is_none()
+        assert registry_status(runtime, "slow")? == .Active
+
+        // RpcUnwatch uses the last successful watch (editor.rs:1019–1037).
+        runtime.unwatch_rpc_document("slow", 2)?
+        runtime.watch_rpc_document("slow", 3)?
+        assert registry_status(runtime, "slow")? == .Active
+    }
+}
+
+test "Startup sends the queued command before events in arrival order" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = rpc_test_add(mut runtime, dir, "rpc-alias", rpc_test_package("executed.json"))?
+        runtime.initialize()?
+        let token = rpc_test_start(mut runtime, "RpcHello one two")?
+        for file in ["notes.txt", "two.txt"] {
+            runtime.notify("file:saved", recorded_tag("file", .Str(file.clone())))?
+        }
+        rpc_test_handshake(mut runtime, script)?
+        rpc_test_frame(rpc_test_notification(script, 0, "initialized"), "{}")
+        let command = rpc_test_method(script, 0, "command/execute")
+        assert command.get("params")?.get("name")? == .Str("RpcHello")
+        for file in ["notes.txt", "two.txt"] {
+            let params = rpc_test_notification(script, 0, "event/notify")
+            rpc_test_frame(params, "{\"name\":\"file:saved\",\"payload\":{\"file\":\"$file\"}}")
+        }
+        assert token.is_pending(runtime.registry())
+        rpc_test_reply(script, 0, command, "null")
+        rpc_test_poll(mut runtime)
+        assert !token.is_pending(runtime.registry())
+        rpc_test_quiet(script, 0)
+    }
+}
+
+test "Startup events are bounded by count and by encoded bytes" {
+    for large in [false, true] {
+        let script = RpcTestScript {}
+        defer rpc_test_release(move script)
+        provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+            let dir = package_test_root()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let runtime = registry_runtime()?
+            defer Runtime.close(move runtime)
+            let _ = rpc_test_add(mut runtime, dir, "rpc-alias", rpc_test_package("executed.json"))?
+            runtime.initialize()?
+            let payload = if large { rpc_test_full_event() } else { recorded_object([]) }
+            runtime.notify("file:saved", payload)?
+            let count: u64 = if large { 2 } else { 64 }
+            for _ in 1..count { queue_rpc_notification(mut runtime, "rpc-alias", "file:saved", payload.clone())? }
+            let assert .Err(error) = try queue_rpc_notification(mut runtime, "rpc-alias", "file:saved", .Null)
+            // src/plugin/registry.rs:1665–1676
+            if large {
+                assert error.message == "RPC plugin `rpc-alias` queued events exceed 16777216 bytes"
+            } else {
+                assert error.message == "RPC plugin `rpc-alias` has too many queued events"
+            }
+        }
+    }
+}
+
+priv fn rpc_test_full_event() -> std.json.Value {
+    let empty = r#"{"jsonrpc":"2.0","method":"event/notify","params":{"name":"file:saved","payload":""}}"#
+    .Str("x".repeat(RPC_TEST_FRAME - empty.len() - 1))
+}
+
+priv fn rpc_test_changes(
+    mut runtime: Runtime,
+    script: RpcTestScript
+) needs { PluginHost, std.r#test.Asserts } {
+    // src/plugin/registry.rs:467–476 keeps the first deadline through "iabc".
+    runtime.queue_rpc_document_changed(1, 1, 0)
+    runtime.queue_rpc_document_changed(1, 2, 25_000_000)
+    runtime.queue_rpc_document_changed(1, 3, 49_999_999)
+    runtime.flush_rpc_document_events(49_999_999)
+    rpc_test_poll(mut runtime)
+    rpc_test_quiet(script, 0)
+    runtime.flush_rpc_document_events(50_000_000)
+    rpc_test_poll(mut runtime)
+    let changed = rpc_test_notification(script, 0, "document/event")
+    // src/plugin/registry.rs:511–518 serializes the latest revision as a string.
+    rpc_test_frame(changed, r#"{"document_id":"1","event":"changed","revision":"3"}"#)
+    runtime.flush_rpc_document_events(125_000_000)
+    rpc_test_poll(mut runtime)
+    rpc_test_quiet(script, 0)
+
+    // A close replaces the unsent change and removes the watch immediately.
+    runtime.queue_rpc_document_changed(1, 4, 125_000_000)
+    runtime.queue_rpc_document_closed(1)
+    runtime.flush_rpc_document_events(125_000_000)
+    rpc_test_poll(mut runtime)
+    let closed = rpc_test_notification(script, 0, "document/event")
+    rpc_test_frame(closed, r#"{"document_id":"1","event":"closed"}"#)
+    runtime.queue_rpc_document_changed(1, 5, 125_000_000)
+    runtime.flush_rpc_document_events(200_000_000)
+    rpc_test_poll(mut runtime)
+    rpc_test_quiet(script, 0)
+}

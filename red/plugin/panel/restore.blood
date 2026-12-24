@@ -1,0 +1,238 @@
+// Session snapshots and staged shell and content restoration. From src/plugin/panel.rs.
+namespace red.plugin
+
+priv struct PendingPanelRestore {
+    priv snapshot: PanelSessionSnapshot
+    priv shell_applied: bool
+}
+
+/// Captures durable, plugin-independent pane state by stable resource ID.
+pub fn PanelManager.snapshot(
+    mut manager: PanelManager,
+    terminal_width: u64
+) -> PanelManagerSnapshot needs { red.syntax.highlighter.Queries } {
+    let panels: Vec<PanelSessionSnapshot> = []
+    for id in manager.panel_ids() {
+        if snapshot_panel(mut manager, id, terminal_width) is .Some(saved) {
+            panels.push(move saved)
+        }
+    }
+    PanelManagerSnapshot { panels: move panels, focused: manager.focused.clone() }
+}
+
+/// Stages pane state until the owning plugins recreate their resources.
+pub fn PanelManager.stage_restore(mut manager: PanelManager, move snapshot: PanelManagerSnapshot) {
+    manager.pending_restore.clear()
+    for saved in move snapshot.panels {
+        let id = saved.id.clone()
+        let pending = PendingPanelRestore { snapshot: move saved, shell_applied: false }
+        manager.pending_restore.insert(move id, move pending)
+    }
+    manager.pending_focused = move snapshot.focused
+    manager.focus_editor()
+}
+
+/// Returns the still-unclaimed restoration intents sent to plugin owners.
+pub fn PanelManager.pending_restore_snapshot(manager: PanelManager) -> PanelManagerSnapshot {
+    let panels: Vec<PanelSessionSnapshot> = []
+    manager.pending_restore.for_each { _, pending => panels.push(pending.snapshot.clone()) }
+    PanelManagerSnapshot { panels: move panels, focused: manager.pending_focused.clone() }
+}
+
+/// Applies layout, visibility, and stacking after a plugin recreates a pane.
+pub fn PanelManager.apply_pending_shell_restore(mut manager: PanelManager, id: str) -> bool {
+    let live_kind: PanelSnapshotKind = match manager.locations.get_cloned(id) {
+        .Some(.Row(_)) => .Row
+        .Some(.Text(_)) => .Text
+        .None => return false
+    }
+    let .Some(pending) = manager.pending_restore.remove(id) else { return false }
+    if live_kind != pending.snapshot.kind { return false }
+
+    let saved: view PanelSessionSnapshot = pending.snapshot
+    let axis_size = match saved.side {
+        .Left | .Right => saved.vertical_size
+        .Top | .Bottom => saved.horizontal_size
+    }
+    let size = axis_size ?? manager.panel_layout(id).map_or(0) { move layout => layout.1 }
+    let _ = manager.restore_panel_layout(
+        id, saved.side, size, saved.vertical_size, saved.horizontal_size
+    )
+
+    manager.z_order.retain { candidate => candidate != id }
+    if saved.visible {
+        let count = manager.z_order.len()
+        let index = std.num.min(saved.z_index ?? count, count)
+        let assert .Ok(_) = try manager.z_order.insert(index, id.clone())
+    }
+    pending.shell_applied = true
+    manager.pending_restore.insert(id.clone(), move pending)
+    true
+}
+
+/// Applies content-relative state once the plugin has repopulated the pane.
+pub fn PanelManager.apply_pending_content_restore(
+    mut manager: PanelManager,
+    id: str,
+    panel_height: u64,
+    terminal_width: u64
+) -> bool needs { red.editing.AreaEditServices, red.syntax.highlighter.Queries } {
+    let .Some(pending) = manager.pending_restore.get_view(id) else { return false }
+    if !pending.shell_applied { return false }
+    let saved: view PanelSessionSnapshot = pending.snapshot
+    match saved.kind {
+        .Row => {
+            let .Some(index) = row_panel_index(manager, id) else { return false }
+            if !restore_row_panel(mut manager.panels[index], saved, panel_height) { return false }
+        }
+        .Text => {
+            let .Some(text) = saved.text else { return false }
+            let width = manager.text_panel_width(id, terminal_width)
+            let .Some(index) = text_panel_index(manager, id) else { return false }
+            let height = panel_manager_text_height(manager, index, panel_height)
+            restore_text_panel(mut manager.text_panels[index], text, height, width)
+        }
+    }
+
+    // A missing row or resource leaves both the content and focus pending.
+    let _ = manager.pending_restore.remove(id)
+    if manager.pending_focused is .Some(focused) && focused == id {
+        manager.pending_focused = .None
+        let _ = manager.restore_panel_focus(id, terminal_width)
+    }
+    true
+}
+
+/// Applies a staged snapshot to resources that were already live when it loaded.
+pub fn PanelManager.apply_pending_to_existing(
+    mut manager: PanelManager,
+    panel_height: u64,
+    terminal_width: u64
+) needs { red.editing.AreaEditServices, red.syntax.highlighter.Queries } {
+    for id in manager.panel_ids() {
+        let _ = manager.apply_pending_shell_restore(id)
+        let _ = manager.apply_pending_content_restore(id, panel_height, terminal_width)
+    }
+}
+
+priv fn snapshot_panel(
+    mut manager: PanelManager,
+    id: str,
+    terminal_width: u64
+) -> Option<PanelSessionSnapshot> needs { red.syntax.highlighter.Queries } {
+    let (side, size) = manager.panel_layout(id)?
+    let z_index = manager.z_order.find_index { candidate => candidate == id }
+    let sizes = manager.preferred_sizes.get_cloned(id) ?? PanelSizes.default()
+    let vertical_size = sizes.vertical.preferred
+    let horizontal_size = sizes.horizontal.preferred
+    if side is .Left | .Right {
+        if vertical_size.is_none() { vertical_size = .Some(size) }
+    } else if horizontal_size.is_none() {
+        horizontal_size = .Some(size)
+    }
+
+    if row_panel_index(manager, id) is .Some(index) {
+        let panel: view PluginPanel = manager.panels[index]
+        let selected_row_id = panel.selected_row().map { move row => move row.id }
+        return .Some(PanelSessionSnapshot {
+            id: id.clone(), kind: .Row, visible: z_index.is_some(), z_index,
+            side, vertical_size, horizontal_size, selected_row_id, row_scroll: panel.scroll
+        })
+    }
+
+    let index = text_panel_index(manager, id)?
+    let width = manager.text_panel_width(id, terminal_width)
+    let text = snapshot_text_panel(mut manager.text_panels[index], width)
+    .Some(PanelSessionSnapshot {
+        id: id.clone(), kind: .Text, visible: z_index.is_some(), z_index,
+        side, vertical_size, horizontal_size, text: .Some(move text)
+    })
+}
+
+/// During a picker Rust saves the live scrollback but the suspended draft and focus.
+priv fn snapshot_text_panel(
+    mut panel: TextPanel,
+    width: u64
+) -> TextPanelSessionSnapshot needs { red.syntax.highlighter.Queries } {
+    text_panel_layout(mut panel, width)
+    let current: view TextPanelView = panel.current
+    let follow_tail = current.viewport.is_following()
+    let scroll_anchor: Option<u64> = if follow_tail {
+        .None
+    } else {
+        .Some(text_layout_offset_at_or_after(current.layout, current.viewport.offset(), 0) ?? 0)
+    }
+
+    let (focus, composer) = if panel.temporary_context is .Some(context) {
+        snapshot_panel_input(context.conversation)
+    } else {
+        snapshot_panel_input(current)
+    }
+    TextPanelSessionSnapshot {
+        follow_tail, scroll_anchor, cursor: current.scrollback.cursor, focus, composer: move composer
+    }
+}
+
+priv fn snapshot_panel_input(
+    conversation: TextPanelView
+) -> (TextPanelSnapshotFocus, Option<TextPanelComposerSnapshot>) {
+    let focus: TextPanelSnapshotFocus = if conversation.last_focused_region is .Composer {
+        .Composer
+    } else {
+        .Scrollback
+    }
+    let .Some(composer) = conversation.composer else { return (focus, .None) }
+    if composer.input.focused { focus = .Composer }
+    let prompt: view red.ui.PromptBuffer = composer.input.prompt
+    let draft = TextPanelComposerSnapshot { text: prompt.text(), cursor: prompt.cursor() }
+    (focus, .Some(move draft))
+}
+
+priv fn restore_row_panel(
+    mut panel: PluginPanel,
+    saved: PanelSessionSnapshot,
+    height: u64
+) -> bool {
+    if saved.selected_row_id is .Some(row_id) {
+        if !panel.select_row_by_id(row_id, height) { return false }
+    }
+    panel.scroll = std.num.min(saved.row_scroll, panel.selected)
+    true
+}
+
+priv fn restore_text_panel(
+    mut panel: TextPanel,
+    saved: TextPanelSessionSnapshot,
+    height: u64,
+    width: u64
+) needs { red.editing.AreaEditServices, red.syntax.highlighter.Queries } {
+    if saved.composer is .Some(draft) && panel.current.composer.take() is .Some(composer) {
+        let composer = move composer
+        let _ = composer.input.prompt.set_text(draft.text)
+        composer.input.prompt.set_cursor(draft.cursor)
+        panel.current.composer = .Some(move composer)
+    }
+
+    text_panel_layout(mut panel, width)
+    panel.current.scrollback.mode = .Normal
+    panel.current.scrollback.selection_anchor = .None
+    panel.current.scrollback.cursor = text_layout_clamp(panel.current.layout, saved.cursor)
+    panel.current.last_focused_region = match saved.focus {
+        .Scrollback => .Scrollback
+        .Composer => .Composer
+    }
+
+    if saved.follow_tail {
+        text_panel_scroll_to_bottom(mut panel, height, width)
+    } else {
+        let row: u64 = 0
+        if saved.scroll_anchor is .Some(anchor) {
+            let offset = text_layout_clamp(panel.current.layout, anchor)
+            if text_layout_position(panel.current.layout, offset) is .Some(position) {
+                row = position.0
+            }
+        }
+        panel.current.viewport.restore(row, false)
+        text_panel_clamp_scroll(mut panel, height, width)
+    }
+}

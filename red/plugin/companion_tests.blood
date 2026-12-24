@@ -1,0 +1,168 @@
+// Lazy companion tests from src/plugin/companion.rs. The FIFO and deadline
+// cases drive improvement 3 with explicit launch, write and response events.
+namespace red.plugin
+
+test "Manager construction never starts or scans a companion" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.SystemFs } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let manager = CompanionManager.new(config)
+        defer CompanionManager.shutdown(move manager)
+        assert manager.processes.is_empty()
+        assert !on_disk(config.join_str("plugin-data"))
+        assert script.with_mutex({ state => state.calls.is_empty() })
+    }
+}
+
+test "Companion paths cannot escape the package" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.SystemFs, std.sys.Clock.Test, std.os.Libc } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let helper = companion_package(config, "test")?
+        let outside = config.join_str("outside")
+        std.sys.Fs.write_os(outside, [])?
+        std.os.symlink(outside.to_str()?, helper.to_str()?)?
+        // A declared link is legal in a manifest. It must fail at launch.
+        let packages = PluginPackageManager.new(config)
+        let _ = require_package(packages, plugin_id("test")?)?
+        let manager = CompanionManager.new(config)
+        defer CompanionManager.shutdown(move manager)
+        if (try manager.call("test", "first", .Null, .None)) is .Ok(ticket) {
+            let completed = manager.poll_events()
+            assert completed.len() == 1 && completed[0].ticket == ticket
+            assert completed[0].result.is_err()
+        }
+        assert script.with_mutex({ state => state.calls.is_empty() })
+    }
+}
+
+test "Companion calls of one owner run in order and the budget starts at launch" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        write_companion(companion_package(config, "test")?, "exit 1")?
+        let manager = CompanionManager.new(config)
+        defer CompanionManager.shutdown(move manager)
+        let first = manager.call("test", "first", .Null, .Some(100))?
+        let second = manager.call("test", "second", .Null, .Some(10))?
+        assert first != second
+        assert manager.next_deadline().is_none()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 200 })
+        assert manager.poll_events().is_empty()
+
+        program_event(script, 0, .Started)
+        assert manager.poll_events().is_empty()
+        assert manager.next_deadline() == .Some(std.sys.Clock.now() + 100)
+        assert companion_methods(script, 0) == ["first"]
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
+        program_event(script, 0, .Written(1))
+        program_line(script, 0, r#"{"id":1,"result":1}"#)
+        assert_companion_result(manager.poll_events(), "test", first, "1")
+        assert companion_methods(script, 0) == ["first", "second"]
+        assert manager.next_deadline() == .Some(std.sys.Clock.now() + 10)
+
+        program_event(script, 0, .Written(2))
+        program_line(script, 0, r#"{"id":2,"result":2}"#)
+        assert_companion_result(manager.poll_events(), "test", second, "2")
+        assert manager.next_deadline().is_none()
+        assert manager.poll_events().is_empty()
+    }
+}
+
+test "Calls of other owners go on after a companion launch fails" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        for owner in ["test", "other"] {
+            write_companion(companion_package(config, owner)?, "exit 1")?
+        }
+        let manager = CompanionManager.new(config)
+        defer CompanionManager.shutdown(move manager)
+        let failed = manager.call("test", "first", .Null, .None)?
+        let other = manager.call("other", "second", .Null, .None)?
+        program_event(script, 1, .Started)
+        launch_failed(script, 0)
+        let completed = manager.poll_events()
+        assert completed.len() == 1
+        assert completed[0].ticket == failed && completed[0].owner.as_str() == "test"
+        assert completed[0].result.is_err()
+
+        program_event(script, 1, .Written(1))
+        program_line(script, 1, r#"{"id":1,"result":2}"#)
+        assert_companion_result(manager.poll_events(), "other", other, "2")
+        assert manager.poll_events().is_empty()
+    }
+}
+
+test "$$cancel waits its turn, stops the program and answers cancelled" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.SystemFs, std.sys.Clock.Test } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        write_companion(companion_package(config, "test")?, "exit 1")?
+        let manager = CompanionManager.new(config)
+        defer CompanionManager.shutdown(move manager)
+        let first = manager.call("test", "first", .Null, .None)?
+        program_event(script, 0, .Started)
+        assert manager.poll_events().is_empty()
+        let cancel = manager.call("test", "$$cancel", .Null, .None)?
+        program_event(script, 0, .Written(1))
+        assert manager.poll_events().is_empty()
+        assert !script.with_mutex({ state => state.calls.contains(.Release(0)) })
+        assert !script.with_mutex({ state => state.calls.contains(.Stop(0)) })
+
+        program_line(script, 0, r#"{"id":1,"result":1}"#)
+        let completed = manager.poll_events()
+        assert completed.len() == 2
+        assert_companion_result(completed[..1], "test", first, "1")
+        assert_companion_result(completed[1..], "test", cancel, r#"{"cancelled":true}"#)
+        assert companion_methods(script, 0) == ["first"]
+        assert script.with_mutex({ state => state.programs.len() }) == 1
+        assert script.with_mutex({ state => state.calls.contains(.Release(0)) })
+        assert manager.poll_events().is_empty()
+    }
+}
+
+priv fn companion_methods(script: Shared<Mutex<ProgramScript>>, id: u64) -> Vec<str> {
+    script.with_mutex { state =>
+        let methods: Vec<str> = []
+        for call in state.calls {
+            if call is .Write(program, bytes) && program == id {
+                let assert .Ok(text) = try std.text.from_utf8_slice(bytes)
+                let assert .Ok(frame) = try std.json.decode<CompanionRequest>(text)
+                assert frame.id == methods.len() + 1
+                assert frame.params == .Null
+                methods.push(move frame.method)
+            }
+        }
+        move methods
+    }
+}
+
+priv fn assert_companion_result(
+    completed: [CompanionCompletion],
+    owner: str,
+    ticket: CompanionTicket,
+    expected: str
+) needs { std.r#test.Asserts } {
+    assert completed.len() == 1
+    assert completed[0].owner.as_str() == owner
+    assert completed[0].ticket == ticket
+    let assert .Ok(reply) = completed[0].result
+    assert reply.result.encode() == expected
+    assert reply.progress.is_empty()
+}

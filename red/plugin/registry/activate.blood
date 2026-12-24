@@ -1,0 +1,111 @@
+// Activation checks and Lua loading from src/plugin/registry.rs.
+// The runtime stages effects and swaps in a complete record only on success.
+namespace red.plugin
+
+priv fn activate_one(mut runtime: Runtime, name: str, path: str) needs { PluginHost } {
+    let assert .Some(metadata) = runtime.registry.get_metadata(name)
+    if activation_error(runtime.registry, metadata) is .Some((stage, message)) {
+        quarantine(mut runtime, name, path, stage, Error { message })
+        return
+    }
+    if is_rpc_plugin_path(path) && activate_initial_rpc(mut runtime, name, path) { return }
+    activate_lua(mut runtime, name, path)
+}
+
+priv fn activate_lua(mut runtime: Runtime, name: str, path: str) needs { PluginHost } {
+    if load_configured_lua(mut runtime, name, path) is .Some((stage, error)) {
+        quarantine(mut runtime, name, path, stage, error)
+    }
+}
+
+priv fn load_configured_lua(
+    mut runtime: Runtime,
+    name: str,
+    path: str
+) -> Option<(str, Error)> needs { PluginHost } {
+    let assert .Some(slot) = lua_slot(runtime.registry, name)
+    let record = take_record(mut runtime.registry, slot)
+    let pending = record.status is .Pending
+    let observed = std.mem.take(mut record.inputs)
+    put_record(mut runtime.registry, slot, move record)
+
+    let file = std.path.OsPath.from_str(path)
+    let result = try load_entry(mut runtime.bundled, name, file, mut observed)
+    let failure: Option<(str, Error)> = match move result {
+        .Err(error) => .Some(("source", move error)),
+        .Ok(entry) => {
+            let activation = try runtime.load_lua_observing(name, path, entry.source, mut observed)
+            if move activation is .Err(error) {
+                let stage = if error.message.contains("syntax error") { "compile" } else { "activation" }
+                .Some((move stage, error))
+            } else { .None }
+        },
+    }
+    if failure.is_some() {
+        let old = take_record(mut runtime.registry, slot)
+        old.inputs = move observed
+        put_record(mut runtime.registry, slot, move old)
+    } else if pending {
+        runtime.registry.pending_plugins -= 1
+    }
+    failure
+}
+
+priv fn is_lazy(metadata: PluginMetadata) -> bool {
+    !metadata.activation_events.is_empty()
+}
+
+/// Missing dependencies take precedence over inactive ones, then version errors.
+priv fn activation_error(registry: PluginRegistry, metadata: PluginMetadata) -> Option<(str, str)> {
+    let names = metadata.dependencies.keys_cloned()
+    let missing: Vec<str> = []
+    for name in names {
+        if registry.get_metadata(name).is_none() { missing.push(name.clone()) }
+    }
+    if !missing.is_empty() {
+        let list = std.text.join(missing, ", ")
+        return .Some(("dependency", "missing required plugins: $list"))
+    }
+    for name in names {
+        let assert .Some(slot) = lua_slot(registry, name)
+        let assert .Some(record) = registry.records[slot]
+        if !active_status(record.status) {
+            return .Some(("dependency", "required plugin `$name` is not active"))
+        }
+    }
+    for name in names {
+        let assert .Some(required) = metadata.dependencies.get_view(name)
+        let assert .Some(dependency) = registry.get_metadata(name)
+        if dependency_version_error(name, required, dependency.version) is .Some(message) {
+            return .Some(("dependency", move message))
+        }
+    }
+    if metadata.red_api_version is .Some(api) && api_version_error(api) is .Some(message) {
+        return .Some(("version", move message))
+    }
+    .None
+}
+
+priv fn dependency_version_error(name: str, required: str, installed: str) -> Option<str> {
+    let requirement = semver.VersionReq.parse(required) catch {
+        error => return .Some("invalid version requirement for plugin `$name`: ${manifest_version_problem(required, error).message}")
+    }
+    let version = semver.Version.parse(installed) catch {
+        error => return .Some("plugin `$name` has an invalid version `$installed`: ${manifest_version_problem(installed, error).message}")
+    }
+    if requirement.matches(version) { return .None }
+    .Some("plugin `$name` version $version does not satisfy $requirement")
+}
+
+priv fn api_version_error(api: str) -> Option<str> {
+    let requirement = semver.VersionReq.parse(api) catch {
+        error => return .Some("invalid red_api_version `$api`: ${manifest_version_problem(api, error).message}")
+    }
+    let supported = host_api_requirement_is_supported(requirement) catch {
+        error => return .Some(error.message)
+    }
+    if supported { return .None }
+    let versions = [v.clone() for v in red.assets.plugin_contract.SUPPORTED_HOST_API_VERSIONS]
+    let releases = std.text.join(versions, ", ")
+    .Some("plugin requires Red host API `$requirement`, but this release supports $releases; see docs/PLUGIN_API.md")
+}

@@ -1,0 +1,254 @@
+// One-shot host requests and bounded callback payloads from src/plugin/runtime.rs.
+namespace red.plugin
+
+// Rust uses 70 MiB to exceed the 64 MiB Lua heap without an unbounded generator.
+priv const OVERSIZED_TEXT_BYTES: u64 = 70 * 1024 * 1024
+
+test "Scratch buffer requests preserve syntax submit and cancel commands" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "scratch_owner", """
+            red.lifecycle("activate", function()
+                red.buffers.scratch("[Prompt].txt", "draft", {
+                    syntax="gitcommit", submit="SubmitPrompt", cancel="CancelPrompt"
+                }, function() end)
+            end)
+            """)?
+        let assert .Call {
+            call: .OpenScratchBuffer { name, text, syntax, submit_command, cancel_command },
+            reply: .Result(_), ..
+        } = next_effect(mut runtime)?
+        assert name == "[Prompt].txt"
+        assert text == "draft"
+        assert syntax == .Some("gitcommit")
+        assert submit_command == .Some("SubmitPrompt")
+        assert cancel_command == .Some("CancelPrompt")
+    }
+}
+
+test "Readonly split requests keep preview fields" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "preview_owner", """
+            red.lifecycle("activate", function()
+                red.buffers.readonly_split({
+                    key="before:src/main.rs", name="[Git before] src/main.rs@HEAD",
+                    text="fn main() {}" .. string.char(10), line=2, syntax="src/main.rs", side="before"
+                }, function() end)
+            end)
+            """)?
+        let assert .Call {
+            call: .OpenReadonlySplit { key, name, text, line, syntax, side }, reply: .Result(_), ..
+        } = next_effect(mut runtime)?
+        assert key == "preview_owner:before:src/main.rs"
+        assert name == "[Git before] src/main.rs@HEAD"
+        assert text == "fn main() {}\n"
+        assert line == 2
+        assert syntax == .Some("src/main.rs")
+        assert side == .Some("before")
+    }
+}
+
+test "Lua can replace text panel composer history" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "history_owner", """
+            red.lifecycle("activate", function()
+                red.ui.set_text_panel_composer_history("agent", {"newest", "older"})
+            end)
+            """)?
+        let assert .Call { call: .SetTextPanelComposerHistory { id, history }, .. } = next_effect(mut runtime)?
+        assert id == "agent"
+        assert history == ["newest", "older"]
+    }
+}
+
+test "Lua can request correlated buffer text" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "test", """
+            red.command{name="Read", run=function() red.buffers.text(2, 7, function() end) end}
+            """)?
+        call_command(mut runtime, "Read")?
+        let assert .Call {
+            call: .GetBufferText { start_line, end_line }, reply: .Result(id), ..
+        } = next_effect(mut runtime)?
+        assert id.get() > 0
+        assert start_line == .Some(2)
+        assert end_line == .Some(7)
+    }
+}
+
+test "Request callbacks decode optional record responses" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "typed-request", """
+            red.command{name="ReadTypedSnapshot", run=function()
+                red.config.read("snapshot", function(snapshot)
+                    red.ui.message(red.util.present(snapshot) and snapshot.path or "missing")
+                end)
+            end}
+            """)?
+        let cases: Vec<(str, str)> = [("null", "missing"), (r#"{"path":"/repo/main.rs"}"#, "/repo/main.rs")]
+        for entry in cases {
+            call_command(mut runtime, "ReadTypedSnapshot")?
+            let id = expect_config(mut runtime, "snapshot")
+            answer_request(mut runtime, id, std.json.Value.parse(entry.0)?)?
+            expect_print(mut runtime, entry.1)
+        }
+    }
+}
+
+test "Result larger than the plugin heap is dropped without failing the plugin" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "reader", """
+            red.command{name="ReadAll", run=function()
+                red.buffers.text(function() red.ui.message("loaded") end)
+            end}
+            red.command{name="Ping", run=function() red.ui.message("pong") end}
+            """)?
+        call_command(mut runtime, "ReadAll")?
+        let assert .Call { call: .GetBufferText { .. }, reply: .Result(id), .. } = next_effect(mut runtime)?
+        let payload = data_to_json(.Object([
+            lua.Field { name: "text", value: .String("x".repeat(OVERSIZED_TEXT_BYTES)) }
+        ]))
+        assert answer_request(mut runtime, id, payload)?
+        let assert .PluginResultDropped { plugin, request, needed, available } = next_effect(mut runtime)?
+        assert plugin == "reader"
+        assert request == "GetBufferText"
+        assert needed > OVERSIZED_TEXT_BYTES
+        assert available < needed
+        assert runtime.try_recv_request().is_none()
+        assert runtime.request_plugin(id).is_none()
+        call_command(mut runtime, "Ping")?
+        expect_print(mut runtime, "pong")
+    }
+}
+
+test "Only workspace edit histories are trimmable" {
+    let history = host_call("EditHistory").get()?
+    let references = host_call("References").get()?
+    let workspace = data_from_json(std.json.Value.parse(r#"{"entries":[],"scope":"workspace"}"#)?)
+    let buffer = data_from_json(std.json.Value.parse(r#"{"entries":[],"scope":"buffer"}"#)?)
+    let unscoped = data_from_json(std.json.Value.parse(r#"{"entries":[]}"#)?)
+    assert trimmable_result_list(history, workspace) == .Some("entries")
+    assert trimmable_result_list(history, buffer).is_none()
+    assert trimmable_result_list(history, unscoped).is_none()
+    assert trimmable_result_list(references, unscoped) == .Some("references")
+}
+
+test "Trimmed result keeps the longest prefix that fits" {
+    let result = symbol_result(1000)
+    let budget = heap_cell_size(symbol_result(100))
+    let (trimmed, kept) = trimmed_result(result, "symbols", budget).get()?
+    assert kept == 100
+    assert heap_cell_size(trimmed) == budget
+    let (_, fewer) = trimmed_result(result, "symbols", budget - 1).get()?
+    assert fewer == 99
+
+    let empty = heap_cell_size(symbol_result(0))
+    assert trimmed_result(result, "symbols", empty - 1).is_none()
+    assert trimmed_result(symbol_result(10), "references", budget).is_none()
+    assert trimmed_result(.String("text"), "symbols", budget).is_none()
+}
+
+test "Event callbacks decode nested records arrays and optional fields" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "typed-payload", """
+            red.on("typed:record", function(_, event)
+                local label = red.util.text(event.child.label, "none")
+                local item = red.util.text(event.items[1].label, "none")
+                red.ui.message(label .. ":" .. item .. ":" .. (event.missing or -1))
+            end)
+            """)?
+        let payload = std.json.Value.parse(r#"{"child":{"label":"root"},"items":[{"label":null}]}"#)?
+        assert run_listeners(mut runtime, "typed:record", payload).is_empty()
+        expect_print(mut runtime, "root:none:-1")
+    }
+}
+
+test "Event callbacks decode tagged variants and preserve unknown payloads" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "typed-variant", """
+            red.on("typed:variant", function(_, event)
+                local kind = red.util.kind(event)
+                local fields = event["$$fields"]
+                if kind == "item_updated" then
+                    red.ui.message(event.id .. ":" .. red.util.text(event.detail, "none"))
+                elseif kind == "Message" then
+                    red.ui.message("message:" .. fields[1])
+                elseif kind == "Pair" then
+                    red.ui.message(fields[1] .. ":" .. red.util.integer(fields[2], -1))
+                else
+                    red.ui.message("unknown:" .. event.type)
+                end
+            end)
+            """)?
+        let cases: Vec<(str, str)> = [
+            (r#"{"type":"item_updated","id":"42"}"#, "42:none"),
+            (r#"{"$case":"Message","$fields":["ready"]}"#, "message:ready"),
+            (r#"{"$case":"Pair","$fields":["count",null]}"#, "count:-1"),
+            (r#"{"type":"future_event"}"#, "unknown:future_event")
+        ]
+        for entry in cases {
+            assert run_listeners(mut runtime, "typed:variant", std.json.Value.parse(entry.0)?).is_empty()
+            expect_print(mut runtime, entry.1)
+        }
+    }
+}
+
+test "Process callbacks decode host variants and optional exit codes" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "typed-process", """
+            red.on("typed:process", function(_, event)
+                local id = event.process_id
+                if event.type == "stdout" then
+                    red.ui.message(id .. ":out:" .. event.line)
+                elseif event.type == "stderr" then
+                    red.ui.message(id .. ":err:" .. event.line)
+                elseif event.type == "exit" then
+                    local code = red.util.present(event.code) and event.code or "none"
+                    red.ui.message(id .. ":exit:" .. code)
+                elseif event.type == "error" then
+                    red.ui.message(id .. ":error:" .. event.message)
+                end
+            end)
+            """)?
+        let cases: Vec<(str, str)> = [
+            (r#"{"type":"stdout","plugin_name":"typed-process","process_id":"7","line":"ready"}"#, "7:out:ready"),
+            (r#"{"type":"exit","plugin_name":"typed-process","process_id":"7","code":0}"#, "7:exit:0"),
+            (r#"{"type":"exit","plugin_name":"typed-process","process_id":"8","code":null}"#, "8:exit:none"),
+            (r#"{"type":"exit","plugin_name":"typed-process","process_id":"9"}"#, "9:exit:none")
+        ]
+        for entry in cases {
+            assert run_listeners(mut runtime, "typed:process", std.json.Value.parse(entry.0)?).is_empty()
+            expect_print(mut runtime, entry.1)
+        }
+    }
+}
+
+priv fn symbol_result(count: u64) -> lua.Data requires count <= 1000 {
+    let symbols: Vec<lua.Data> = []
+    for index in 0..count {
+        let digits = "$index"
+        let padding = "0".repeat(4 - digits.len())
+        symbols.push(.String("symbol_$padding$digits"))
+    }
+    .Object([
+        lua.Field { name: "ok", value: .Bool(true) },
+        lua.Field { name: "symbols", value: .Array(move symbols) }
+    ])
+}

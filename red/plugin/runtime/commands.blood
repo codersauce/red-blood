@@ -1,0 +1,205 @@
+// Command discovery and keymap scope. From src/plugin/runtime.rs.
+namespace red.plugin
+
+/// Surfaces from which a registered plugin command may be invoked by keymap.
+@derive(Copy, Eq)
+pub enum CommandScope {
+    /// Only dispatch the command through the keymap owned by the active editor surface.
+    Editor
+    /// Allow configured normal-mode bindings to invoke the command from focused panels too.
+    Global
+}
+
+/// User-facing metadata attached to a registered Red plugin command.
+@derive(Eq, Default)
+pub struct CommandMetadata {
+    pub title: Option<str> = .None
+    pub category: Option<str> = .None
+    pub description: Option<str> = .None
+    pub aliases: Vec<str> = []
+    pub visible: bool = true
+    pub r#scope: CommandScope = .Editor
+    /// Opt in to receiving one `CommandInvocation` callback argument.
+    pub arguments: bool = false
+    /// Optional literal completion choices, indexed by argument position.
+    pub completions: Vec<Vec<str>> = []
+}
+
+/// A command currently registered by an active plugin.
+@derive(Eq)
+pub struct RegisteredPluginCommand {
+    /// Exact, case-sensitive command name.
+    pub name: str
+    /// Plugin that owns the command.
+    pub plugin: str
+    /// User-facing command information supplied during registration.
+    pub metadata: CommandMetadata
+}
+
+pub fn Runtime.command_plugin(runtime: Runtime, command: str) -> Option<str> {
+    let (_, registered, _) = resolve_command(runtime.registry, command)?
+    .Some(registered.callback.owner.clone())
+}
+
+/// The key-dispatch scope of a command. A stopped one keeps its scope, so that a key can still explain why.
+pub fn Runtime.command_scope(runtime: Runtime, command: str) -> Option<CommandScope> {
+    runtime.registry.command_scope(command)
+}
+
+/// Returns the active plugin commands in a stable order for discovery UI.
+pub fn Runtime.registered_commands(runtime: Runtime) -> Vec<RegisteredPluginCommand> {
+    let commands: Vec<RegisteredPluginCommand> = []
+    for slot in runtime.registry.records {
+        let .Some(record) = slot else { continue }
+        record.registrations.commands.for_each { name, command =>
+            // A Lua plugin can take over a JSON-RPC command without modifying its owner.
+            if record.kind is .JsonRpc && find_command(runtime.registry, name, .Lua).is_some() {
+                return
+            }
+            commands.push(RegisteredPluginCommand {
+                name: name.clone(),
+                plugin: command.callback.owner.clone(),
+                metadata: command.metadata.clone()
+            })
+        }
+    }
+    // A JSON-RPC plugin that hasn't started yet is known by the commands in its manifest.
+    for slot in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[slot] else { continue }
+        if record.kind is .Lua || !(record.status is .Pending) { continue }
+        let .Some(metadata) = record.metadata else { continue }
+        for event in metadata.activation_events {
+            if !event.starts_with("onCommand:") { continue }
+            let name = event["onCommand:".len()..].clone()
+            if pending_command_plugin(runtime.registry, name) != .Some(slot) { continue }
+            if commands.any({ command => command.name == name }) { continue }
+            commands.push(RegisteredPluginCommand {
+                name: move name, plugin: record.name.clone(), metadata: CommandMetadata.default()
+            })
+        }
+    }
+    commands.sort_by { left, right => left.name.cmp(right.name) }
+    commands
+}
+
+pub fn validate_command_arguments(arguments: bool, completions: [Vec<str>]) fails { Error } {
+    if !arguments && !completions.is_empty() {
+        fail Error { message: "command completions require arguments = true" }
+    }
+    for choices in completions {
+        for choice in choices {
+            if !single_argument(choice) {
+                fail Error { message: "command completion choices must be nonempty single arguments" }
+            }
+        }
+    }
+}
+
+priv fn single_argument(choice: str) -> bool {
+    for c in choice.chars() {
+        if std.text.is_whitespace(c) { return false }
+    }
+    !choice.is_empty()
+}
+
+priv fn call_command(mut runtime: Runtime, command: str) needs { PluginHost } fails { Error } {
+    let .Some((name, registered, raw)) = resolve_command(runtime.registry, command) else {
+        fail Error { message: "unknown plugin command `$command`" }
+    }
+    let callback = registered.callback.clone()
+    let arguments = registered.metadata.arguments
+    let named = command_named_args(runtime.registry, callback.owner, name, raw) catch {
+        Error { message } => {
+            runtime.send_request(.Action(.Messages(.PrintWarning(move message))))
+            return
+        }
+    }
+    let args: Vec<lua.Data> = if named is .Some(value) {
+        [move value]
+    } else if arguments {
+        [command_invocation_payload(name, raw)]
+    } else { [] }
+    let _ = call_plugin_callback(mut runtime, callback, move args)?
+}
+
+/// Exact legacy names win over argument-aware prefix resolution.
+priv fn resolve_command(
+    registry: PluginRegistry,
+    input: str
+) -> Option<(str, view RedCommand, str)> from { registry } {
+    if find_command(registry, input, .Lua) is .Some(command) {
+        return .Some((input.clone(), command, ""))
+    }
+    // Blood's dev backend rejects split_invocation's pair of borrowed strings.
+    // Keep byte offsets here and copy only a successful invocation.
+    let end = input.len()
+    let start = input.len()
+    for (at, c) in input.char_indices() {
+        if std.text.is_whitespace(c) {
+            if end == input.len() { end = at }
+        } else if end < input.len() {
+            start = at
+            break
+        }
+    }
+    let name: view str = input[..end]
+    if find_command(registry, name, .Lua) is .Some(command) {
+        if !command.metadata.arguments { return .None }
+        return .Some((name.to_owned(), command, input[start..].clone()))
+    }
+    if find_command(registry, input, .JsonRpc) is .Some(command) {
+        return .Some((input.clone(), command, ""))
+    }
+    if end == input.len() { return .None }
+    let command = find_command(registry, name, .JsonRpc)?
+    if !command.metadata.arguments { return .None }
+    .Some((name.to_owned(), command, input[start..].clone()))
+}
+
+priv fn find_command(
+    registry: PluginRegistry,
+    name: str,
+    kind: PluginKind
+) -> Option<view RedCommand> from { registry } {
+    for slot in registry.records {
+        let .Some(record) = slot else { continue }
+        if record.kind != kind { continue }
+        if record.registrations.commands.get_view(name) is .Some(command) { return .Some(command) }
+    }
+    .None
+}
+
+priv fn command_named_args(
+    registry: PluginRegistry,
+    owner: str,
+    name: str,
+    raw: str
+) -> Option<lua.Data> fails { Error } {
+    for slot in registry.records {
+        if slot is .Some(record) && record.name == owner && record.plugin is .Some(plugin) {
+            return named_args(plugin, name, raw)?
+        }
+    }
+    .None
+}
+
+priv fn command_invocation_payload(name: str, raw_args: str) -> lua.Data {
+    .Object([
+        table_field("args", string_array(command_words(raw_args))),
+        table_field("name", .String(name.clone())),
+        table_field("raw_args", .String(raw_args.clone())),
+    ])
+}
+
+// Rust splits both kinds of command arguments on Unicode whitespace.
+priv fn command_words(raw_args: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let start: u64 = 0
+    for (at, c) in raw_args.char_indices() {
+        if !std.text.is_whitespace(c) { continue }
+        if at > start { args.push(raw_args[start..at].clone()) }
+        start = at + std.text.scalar_len(raw_args.byte(at))
+    }
+    if start < raw_args.len() { args.push(raw_args[start..].clone()) }
+    args
+}

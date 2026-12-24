@@ -1,0 +1,341 @@
+// Replay tools/recorder/red_parts/plugins/lifecycle.rs against src/plugin/registry.rs.
+// The recording supplies all inputs, including the IDs of obsolete callbacks.
+namespace red.plugin
+
+// Start, 25 operations and end. A teardown error has its own extra row.
+priv const WALK_OPERATIONS: u64 = 27
+priv const WALK_COUNT: u64 = 120
+
+priv struct RegistryWalk {
+    priv states: std.json.Value = .Null
+    priv commands: std.json.Value = .Null
+    priv stopped: bool = false
+}
+
+priv fn check_registry_walks(
+    first: u64,
+    last: u64
+) -> u64 needs { PluginHost, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound, Error } {
+    let fixture = std.sys.Fs.read_text("red/plugin/fixtures/lifecycle.jsonl")?
+    let lines = fixture.lines_views()
+    if lines.len() != WALK_COUNT {
+        fail Error { message: "lifecycle.jsonl expected $WALK_COUNT walks, got ${lines.len()}" }
+    }
+
+    let count: u64 = 0
+    for number in first..=last {
+        count += replay_registry_walk(number, lines[number - 1])?
+    }
+    count
+}
+
+priv fn replay_registry_walk(
+    number: u64,
+    line: str
+) -> u64 needs { PluginHost, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound, Error } {
+    // Lua abbreviates long file names in tracebacks. Pass a short relative
+    // path to the registry and retain the absolute path for removal.
+    let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "w")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = std.path.file_name(dir.path())?
+    let steps = std.json.Value.parse(line.replace("{root}", root))?
+    run_registry_walk(number, root, steps)?
+}
+
+priv fn run_registry_walk(
+    number: u64,
+    root: str,
+    steps: std.json.Value
+) -> u64 needs { PluginHost, std.sys.Stdio } fails { std.Malformed, Error } {
+    let runtime = registry_runtime()?
+    defer Runtime.close(move runtime)
+    let walk = RegistryWalk {}
+    let operations: u64 = 0
+    let count: u64 = 0
+    for index in 0..steps.len() {
+        let step = steps.at_view(index) ?? fail Error { message: "walk $number expected an array" }
+        check_registry_step(mut runtime, mut walk, root, step) catch {
+            Error { message } => fail walk_failure(number, index, steps, message),
+            NotFound { .. } => fail walk_failure(number, index, steps, "missing or invalid field"),
+            std.sys.IoError { kind, path } =>
+                fail walk_failure(number, index, steps, "files $path ${kind.message()}"),
+        }
+        if step.get_view("do").is_some() { operations += 1 }
+        count += 1
+    }
+    if operations != WALK_OPERATIONS || !walk.stopped {
+        fail walk_failure(number, count, steps, "end expected $WALK_OPERATIONS operations, got $operations")
+    }
+    count
+}
+
+// Fail through the runtime and directory cleanup before the test reports the error.
+// Assertion output can truncate long strings, so print each operation separately.
+priv fn walk_failure(
+    number: u64,
+    index: u64,
+    steps: std.json.Value,
+    message: str
+) -> Error needs { std.sys.Stdio } {
+    let label = "lifecycle walk $number step ${index + 1} $message"
+    std.sys.Stdio.eprintln(label)
+    for i in 0..=index {
+        if steps.at_view(i) is .Some(row) {
+            let action = row.get_view("do") ?? row
+            std.sys.Stdio.eprintln("  ${i + 1} ${action.encode()}")
+        }
+    }
+    Error { message: move label }
+}
+
+priv fn check_registry_step(
+    mut runtime: Runtime,
+    mut walk: RegistryWalk,
+    root: str,
+    step: std.json.Value
+) needs { PluginHost } fails { Error, NotFound, std.sys.IoError } {
+    // Even a failing deactivate_all is followed by a final observation.
+    if step.get_view("end") is .Some(expected) {
+        let error = (try runtime.deactivate_all()).err()
+        walk.stopped = true
+        let actual: std.json.Value = if error is .Some(e) { .Str(e.message.clone()) } else { .Null }
+        compare_walk_field("end", expected, actual)?
+        return
+    }
+    let action = step.get_view("do").get()?
+    if action is .Str("end") {
+        if !walk.stopped {
+            runtime.deactivate_all() catch {
+                Error { message } => fail Error { message: "end unexpected error $message" },
+            }
+        }
+        walk.stopped = true
+    } else {
+        apply_registry_step(mut runtime, root, action) catch {
+            Error { message } => fail Error { message: "do $message" },
+            _ => ?,
+        }
+    }
+
+    let asked = walk_requests(mut runtime)?
+    let expected = step.get_view("asked").get()?
+    compare_walk_field("asked", expected, asked)?
+    if step.get_view("states") is .Some(states) {
+        walk.states = states.to_owned()
+        walk.commands = step.get("commands")?
+    }
+    compare_walk_field("states", walk.states, walk_states(runtime))?
+    let commands = [recorded_list([.Str(c.name.clone()), .Str(c.plugin.clone())])
+        for c in runtime.registered_commands()]
+    compare_walk_field("commands", walk.commands, recorded_list(commands))?
+}
+
+priv fn apply_registry_step(
+    mut runtime: Runtime,
+    root: str,
+    action: std.json.Value
+) needs { PluginHost } fails { Error, NotFound, std.sys.IoError } {
+    if action.get_view("start") is .Some(files) {
+        write_walk_files(root, files)?
+        for name in ["ant", "bee", "cat", "dog"] {
+            runtime.add(name, std.path.join(root, "$name/main.lua"))
+        }
+        runtime.initialize()?
+    } else if action.get_view("reload") is .Some(files) {
+        write_walk_files(root, files)?
+        runtime.reload()?
+    } else if action.get_view("command") is .Some(command) {
+        let name = command.as_str_view().get()?
+        runtime.execute(name)?
+    } else if action.get_view("timers") is .Some(expected) {
+        let timers: Vec<std.json.Value> = []
+        for request in move runtime.poll_timer_callbacks() {
+            timers.push(walk_request(move request)?)
+        }
+        compare_walk_field("timers", expected, recorded_list(timers))?
+    } else if action.get_view("taken") is .Some(expected) {
+        let taken = walk_callback(mut runtime, action)?
+        compare_walk_field("taken", expected, .Bool(taken))?
+    } else {
+        let event = action.get_view("event").get()?.as_str_view().get()?
+        let payload = action.get_view("payload").get()?
+        if action.get_view("only") is .Some(plugin) {
+            let name = plugin.as_str_view().get()?
+            runtime.notify_plugin(name, event, payload)?
+        } else {
+            runtime.notify(event, payload)?
+        }
+    }
+}
+
+priv fn write_walk_files(
+    root: str,
+    files: std.json.Value
+) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    if !files.is_array() { fail NotFound {} }
+    // A reload can rewrite one plugin twice before the registry sees it.
+    for i in 0..files.len() {
+        let change = files.at_view(i).get()?
+        let name = change.get_view("name").get()?.as_str().get()?
+        let folder = std.path.join(root, name)
+        std.sys.Fs.make_dir_all(folder)?
+        let source = change.get_view("main.lua").get()?.as_str_view().get()?
+        std.sys.write_text(std.path.join(folder, "main.lua"), source)?
+        let path = std.path.join(folder, "package.json")
+        let metadata = change.get_view("package.json").get()?
+        if metadata.is_null() {
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        } else {
+            let text = metadata.as_str_view().get()?
+            std.sys.write_text(path, text)?
+        }
+    }
+}
+
+priv fn walk_callback(
+    mut runtime: Runtime,
+    action: std.json.Value
+) -> bool needs { PluginHost } fails { Error, NotFound } {
+    if action.get_view("answer") is .Some(answer) {
+        let id = RequestId.from_raw(answer.as_i64().get()?)
+        let payload = action.get_view("payload").get()?
+        return runtime.resolve_request(id, payload)?
+    }
+    if action.get_view("picker") is .Some(picker) {
+        let handle = red.config.PickerHandle { value: picker.as_i64().get()?.to_i32() }
+        let event: red.config.PickerCallback = match action.get_view("event").get()?.as_str_view().get()? {
+            "cancelled" => .Cancelled,
+            "query" => .Query("q"),
+            _ => fail NotFound {},
+        }
+        return runtime.notify_picker(handle, event)?
+    }
+    let id = action.get_view("composer").get()?.as_i64().get()?
+    runtime.notify_composer(red.config.ComposerHandle { value: id.to_i32() }, .Submitted("s"))?
+}
+
+priv fn compare_walk_field(
+    field: str,
+    expected: std.json.Value,
+    actual: std.json.Value
+) fails { Error } {
+    if call_difference(expected, actual, field) is .Some(message) {
+        fail Error { message: move message }
+    }
+}
+
+priv fn walk_states(runtime: Runtime) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for row in move runtime.registry().status_rows() {
+        let status = walk_status(row.status)
+        rows.push(recorded_list([.Str(move row.name), .Str(row.state.label()), .Str(move status)]))
+    }
+    recorded_list(rows)
+}
+
+// The third column is Rust Debug, including quoted strings inside the status.
+priv fn walk_status(status: PluginStatus) -> str {
+    match status {
+        .Active => "Active",
+        .Pending => "Pending",
+        .Disabled => "Disabled",
+        .Quarantined { stage, path, diagnostic } => {
+            let phase = red.text.debug_string(stage)
+            let file = red.text.debug_string(path)
+            "Quarantined { stage: $phase, path: $file, diagnostic: ${red.text.debug_string(diagnostic)} }"
+        },
+        .ActiveWithReloadError { path, diagnostic } => {
+            let file = red.text.debug_string(path)
+            "ActiveWithReloadError { path: $file, diagnostic: ${red.text.debug_string(diagnostic)} }"
+        },
+    }
+}
+
+priv fn walk_requests(mut runtime: Runtime) -> std.json.Value fails { Error, NotFound } {
+    let asked: Vec<std.json.Value> = []
+    while runtime.try_recv_request() is .Some(request) {
+        asked.push(walk_request(move request)?)
+    }
+    sort_walk_closures(mut asked, "ClosePicker")
+    sort_walk_closures(mut asked, "CloseComposer")
+    recorded_list(asked)
+}
+
+// The recorder sorts only adjacent closures of the same kind, by the
+// serialized payload. In particular, numeric handles sort as strings.
+priv fn sort_walk_closures(mut asked: Vec<std.json.Value>, name: str) {
+    let i: u64 = 0
+    while i < asked.len() {
+        if asked[i].get_view(name).is_none() {
+            i += 1
+            continue
+        }
+        let first = i
+        while i < asked.len() && asked[i].get_view(name).is_some() { i += 1 }
+        if i > first + 1 {
+            let closed = asked.slice_mut(first, i)
+            closed.sort_by { a, b =>
+                let left = a.get_view(name) ?? a
+                let right = b.get_view(name) ?? b
+                left.encode().cmp(right.encode())
+            }
+        }
+    }
+}
+
+priv fn walk_request(move request: PluginRequest) -> std.json.Value fails { Error, NotFound } {
+    let value = match move request {
+        .Action(.Messages(.Print(text))) => recorded_tag("Action", recorded_tag("Print", .Str(move text))),
+        .Action(.Messages(.PrintWarning(text))) =>
+            recorded_tag("Action", recorded_tag("PrintWarning", .Str(move text))),
+        .Call { owner, call, reply } => walk_call(owner, move call, reply)?,
+        .CloseComposer(handle) => recorded_tag("CloseComposer", recorded_scalar(handle.value)),
+        .TimeoutCallback(_) => return .Str("about a timer"),
+        .PluginQuarantined { plugin, stage, path, diagnostic, pickers, composers } =>
+            recorded_tag("PluginQuarantined", recorded_object([
+                ("plugin", .Str(move plugin)), ("stage", .Str(move stage)),
+                ("path", .Str(move path)), ("diagnostic", .Str(move diagnostic)),
+                ("pickers", recorded_scalar([p.value for p in pickers])),
+                ("composers", recorded_scalar([c.value for c in composers]))
+            ])),
+        .Action(_) | .PluginResultDropped { .. } => fail Error { message: "asked unexpected request" },
+    }
+    // lifecycle.rs hides timer names even in another request's diagnostic.
+    let text = value.encode()
+    if text.contains("Timeout") || (text.contains("timer") && text.contains("timer_id")) {
+        return .Str("about a timer")
+    }
+    move value
+}
+
+// calls/recorded.blood renders the call fields. Its isolated call fixtures use
+// a fixed owner and omit generated IDs, so restore the runtime envelope here.
+priv fn walk_call(
+    owner: str,
+    move call: HostCall,
+    reply: Reply
+) -> std.json.Value fails { Error, NotFound } {
+    let name = call.label()
+    let raw = RecordedCall { call: move call }.recorded()
+    match reply {
+        .None => move raw,
+        .Result(id) if name == "GetEditorInfo" => recorded_tag("EditorInfo", recorded_scalar(id.get())),
+        .Result(id) if name == "GetConfig" => {
+            let fields = raw.get_view(name).get()?
+            recorded_tag(name, recorded_extend(fields, "request_id", recorded_scalar(id.get())))
+        },
+        .Picker(handle) if name == "OpenPicker" => {
+            let args = raw.get_view(name).get()?
+            let fields = recorded_extend(args, "owner", .Str(owner.clone()))
+            recorded_tag("OpenCallbackPicker", recorded_extend(fields, "handle", recorded_scalar(handle.value)))
+        },
+        .Composer(handle) if name == "OpenComposer" => {
+            let args = raw.get_view(name).get()?
+            let fields = recorded_extend(args, "owner", .Str(owner.clone()))
+            recorded_tag("OpenCallbackComposer", recorded_extend(fields, "handle", recorded_scalar(handle.value)))
+        },
+        _ => fail Error { message: "asked unexpected reply $reply for $name" },
+    }
+}

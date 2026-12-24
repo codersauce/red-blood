@@ -1,0 +1,405 @@
+// Permission-checked plugin children from src/plugin/process.rs.
+// Improvement 3 replaces the supervisor, polling interval and pipe threads
+// with child mailboxes. Only the editor dispatches plugin events.
+namespace red.plugin
+
+/// Count admitted jobs by owner, including launches, until Exit is queued.
+pub const MAX_PROCESSES_PER_PLUGIN: u64 = 16
+/// Manager-wide pending limit. Spec.events bounds each separate transport
+/// queue. Stop calling next at this limit so full mailboxes pause reads.
+priv const MAX_PENDING_PROCESS_EVENTS: u64 = 16
+/// Both streams use Lines with Skip. Count LF, discard oversized lines,
+/// strip all trailing CR/LF and decode lossily, including a final partial line.
+priv const MAX_PROCESS_LINE_BYTES: u64 = 256 * 1024
+/// Raw per stream. Deliver once at EOF or report Limit once and drain.
+priv const MAX_PROCESS_RAW_OUTPUT_BYTES: u64 = 2 * 1024 * 1024
+/// One Pipe write followed by close_input. Ignore EPIPE from rejecting hooks.
+priv const MAX_PROCESS_STDIN_BYTES: u64 = 16 * 1024 * 1024
+
+priv const INHERITED_ENVIRONMENT_KEYS: [str; 25] = [
+    "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
+    "LANG", "LC_ALL", "TERM", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "SYSTEMROOT",
+    "SystemRoot", "WINDIR", "COMSPEC", "ComSpec", "PATHEXT", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH",
+]
+
+/// Opaque transport identity. A test layer can issue IDs without spawning.
+@derive(Copy, Eq)
+pub enum PluginProgram {
+    Live(red.system.children.Id)
+    Recorded(u64)
+}
+
+/// Nonblocking operations only. Managers never shut down the shared service.
+pub service PluginPrograms {
+    /// A program that isn't there fails here. Other problems of the launch arrive with Finished.
+    fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error }
+    fn write(program: PluginProgram, bytes: [u8]) -> u64 fails { red.system.children.Error }
+    fn close_input(program: PluginProgram)
+    fn next(program: PluginProgram) -> Option<red.system.children.Event> fails { red.system.children.Error }
+    fn stop(program: PluginProgram)
+    fn release(program: PluginProgram)
+}
+
+pub bundle Mailboxes = { PluginPrograms }
+pub bundle PluginEnvironment = { std.sys.Env }
+pub bundle ProcessLaunch = { Mailboxes, PluginEnvironment, std.sys.Random }
+
+@derive(Default, Eq, Show)
+pub struct ProcessSpawnOptions {
+    pub command: str
+    pub args: Vec<str> = []
+    pub cwd: Option<std.path.OsPath> = .None
+    pub stdin: Option<str> = .None
+    pub env: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub raw_output: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum ProcessEvent {
+    Stdout { plugin_name: str, process_id: str, line: str }
+    Stderr { plugin_name: str, process_id: str, line: str }
+    Exit { plugin_name: str, process_id: str, code: Option<i32> }
+    Error { plugin_name: str, process_id: str, message: str }
+}
+
+priv struct ManagedProcess {
+    priv plugin_name: str
+    priv program: PluginProgram
+    priv command: str
+    priv raw_output: bool
+    /// Finished may owe both an error and an Exit with just one queue slot free.
+    priv pending_exit: Option<ProcessEvent> = .None
+}
+
+/// Keys are plugin-visible UUIDs, never service IDs or PIDs. Defer shutdown
+/// inside the same PluginPrograms layer. Replacement first calls shutdown_plugin.
+pub linear struct ProcessManager {
+    priv permissions: std.BTreeMap<str, red.config.PluginPermissions>
+    priv processes: std.BTreeMap<str, ManagedProcess> = std.BTreeMap.new()
+    priv pending_events: Vec<ProcessEvent> = []
+    /// Resume polling after this ID to avoid starving quieter children.
+    priv last_polled: Option<str> = .None
+}
+
+pub layer PluginPrograms.Live(children: red.system.children.Service): PluginPrograms needs {
+    std.sys.Clock, std.sys.Fs
+} {
+    fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error } {
+        if missing_program(spec) is .Some(code) { fail .Spawn(code) }
+        .Live(children.start(move spec, .None)?)
+    }
+
+    fn write(program: PluginProgram, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        children.write(id, bytes)?
+    }
+
+    fn close_input(program: PluginProgram) {
+        if program is .Live(id) { children.close_input(id) }
+    }
+
+    fn next(program: PluginProgram) -> Option<red.system.children.Event> fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        children.next(id)?
+    }
+
+    fn stop(program: PluginProgram) {
+        if program is .Live(id) { children.stop(id, .Some(.Kill)) }
+    }
+
+    fn release(program: PluginProgram) {
+        if program is .Live(id) { children.release(id) }
+    }
+}
+
+/// Require command, reject unknown fields and use snake_case defaults.
+pub fn ProcessSpawnOptions.from_json(value: std.json.Value) -> ProcessSpawnOptions fails { Error } {
+    let options = ProcessSpawnOptions.default()
+    match value {
+        .Object { keys, values } => {
+            let fields = process_fields(keys.view_of())
+            fields.for_each { key, i => process_option(mut options, key, values.get(i))? }
+            if !fields.contains("command") { fail missing_field("command") }
+        }
+        .List(items) => {
+            // Serde also accepts a struct as a sequence in declaration order.
+            let fields = ["command", "args", "cwd", "stdin", "env", "raw_output"]
+            if items.len() == 0 { fail invalid_length(0, "struct ProcessSpawnOptions with 6 elements") }
+            for i in 0..std.num.min(items.len(), fields.len()) {
+                process_option(mut options, fields[i], items.get(i))?
+            }
+            if items.len() > fields.len() { fail invalid_length(items.len(), "6 elements in sequence") }
+        }
+        _ => fail process_type_error(value, "struct ProcessSpawnOptions")
+    }
+    move options
+}
+
+/// Preserve raw environment bytes. Validate even keys that are absent.
+pub fn inherited_environment(
+    extra_keys: [str]
+) -> Vec<std.sys.EnvEntryBytes> needs { PluginEnvironment } fails { Error } {
+    let entries: Vec<std.sys.EnvEntryBytes> = []
+    for key in INHERITED_ENVIRONMENT_KEYS { inherit_variable(mut entries, key)? }
+    for key in extra_keys { inherit_variable(mut entries, key)? }
+    move entries
+}
+
+pub fn ProcessManager.new(
+    move permissions: std.BTreeMap<str, red.config.PluginPermissions>
+) -> ProcessManager {
+    ProcessManager { permissions: move permissions }
+}
+
+/// Refresh, check the exact command, stdin size and owner count in that order.
+/// Use direct argv, Replace with base keys and approved overrides, Own and
+/// Drained. A missing program fails here. Admission returns a UUID. Late launch failure yields Error then Exit.
+pub fn ProcessManager.spawn(
+    mut manager: ProcessManager,
+    plugin_name: str,
+    move options: ProcessSpawnOptions
+) -> str needs { ProcessLaunch } fails { Error } {
+    refresh_events(mut manager)
+    let permissions = require_process_permission(manager, plugin_name)?
+    if !permissions.process.contains(options.command) {
+        fail Error { message: "plugin `$plugin_name` is not allowed to run `${options.command}`" }
+    }
+    if options.stdin is .Some(input) && input.len() > MAX_PROCESS_STDIN_BYTES {
+        fail Error { message: "plugin `$plugin_name` process stdin exceeds $MAX_PROCESS_STDIN_BYTES bytes" }
+    }
+    if manager.active_process_count(plugin_name) >= MAX_PROCESSES_PER_PLUGIN {
+        fail Error {
+            message: "plugin `$plugin_name` already has the maximum of $MAX_PROCESSES_PER_PLUGIN active processes"
+        }
+    }
+
+    let spec = process_spec(mut options)?
+    let program = PluginPrograms.start(move spec) catch {
+        error => fail process_spawn_error(plugin_name, options.command, error)
+    }
+    errdefer PluginPrograms.release(program)
+    let uuid = std.Uuid.v4() catch {
+        error => fail Error { message: "failed to generate process id: ${program_error(.Io(error.code))}" }
+    }
+    if options.stdin is .Some(input) { write_process_input(program, input)? }
+
+    let id = uuid.text()
+    manager.processes.insert(id.clone(), ManagedProcess {
+        plugin_name: plugin_name.clone(), program, command: move options.command, raw_output: options.raw_output
+    })
+    move id
+}
+
+/// Check permission before refreshing. Ignore unknown and foreign IDs.
+/// Stop retains the mailbox so the owner still receives output and Exit.
+pub fn ProcessManager.kill(
+    mut manager: ProcessManager,
+    plugin_name: str,
+    process_id: str
+) needs { Mailboxes } fails { Error } {
+    let _ = require_process_permission(manager, plugin_name)?
+    refresh_events(mut manager)
+    let .Some(process) = manager.processes.get_view(process_id) else { return }
+    if process.plugin_name == plugin_name && process.pending_exit.is_none() {
+        PluginPrograms.stop(process.program)
+    }
+}
+
+/// Drain up to the manager-wide limit. Poll again after a full batch.
+pub fn ProcessManager.poll_events(mut manager: ProcessManager) -> Vec<ProcessEvent> needs { Mailboxes } {
+    refresh_events(mut manager)
+    std.mem.take(mut manager.pending_events)
+}
+
+pub fn ProcessManager.active_process_count(manager: ProcessManager, plugin_name: str) -> u64 {
+    let count: u64 = 0
+    manager.processes.for_each { _, process =>
+        if process.plugin_name == plugin_name { count += 1 }
+    }
+    count
+}
+
+/// Release only this owner's mailboxes, including launches, and purge its
+/// pending events before reusing the plugin name. Release discards late output.
+pub fn ProcessManager.shutdown_plugin(
+    mut manager: ProcessManager,
+    plugin_name: str
+) needs { Mailboxes } {
+    refresh_events(mut manager)
+    let owned: Vec<str> = []
+    manager.processes.for_each { id, process =>
+        if process.plugin_name == plugin_name { owned.push(id.clone()) }
+    }
+    for id in owned {
+        let assert .Some(process) = manager.processes.remove(id)
+        PluginPrograms.release(process.program)
+    }
+    manager.pending_events.retain { event =>
+        match event {
+            .Stdout { plugin_name: owner, .. } | .Stderr { plugin_name: owner, .. }
+            | .Exit { plugin_name: owner, .. } | .Error { plugin_name: owner, .. } => owner != plugin_name
+        }
+    }
+}
+
+/// Release all remaining IDs before the editor joins the shared worker.
+pub fn ProcessManager.shutdown(move manager: ProcessManager) needs { Mailboxes } {
+    let ProcessManager { processes, .. } = move manager
+    while processes.pop_first() is .Some(entry) { PluginPrograms.release(entry.1.program) }
+}
+
+/// Extra inherited keys apply to the plugin's RPC process only.
+pub fn ProcessManager.inherited_environment_keys(manager: ProcessManager, plugin_name: str) -> Vec<str> {
+    let .Some(permissions) = manager.permissions.get_view(plugin_name) else { return [] }
+    permissions.inherit_env.clone()
+}
+
+// serde_json::Value sorts object keys and retains the last value for each.
+// Index the original values so a large stdin is copied only into the options.
+priv fn process_fields(keys: [str]) -> std.BTreeMap<str, u64> {
+    let fields: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..keys.len() { fields.insert(keys[i].clone(), i) }
+    fields
+}
+
+priv fn process_option(
+    mut options: ProcessSpawnOptions,
+    key: str,
+    value: std.json.Value
+) fails { Error } {
+    match key {
+        "command" => options.command = process_string(value)?,
+        "args" => {
+            let .List(items) = value else { fail process_type_error(value, "a sequence") }
+            for item in items.view_of() { options.args.push(process_string(item)?) }
+        }
+        "cwd" => {
+            if !value.is_null() {
+                let .Str(path) = value else { fail process_type_error(value, "path string") }
+                options.cwd = .Some(std.path.OsPath.from_str(path))
+            }
+        }
+        "stdin" => {
+            if !value.is_null() { options.stdin = .Some(process_string(value)?) }
+        }
+        "env" => {
+            let .Object { keys, values } = value else { fail process_type_error(value, "a map") }
+            let fields = process_fields(keys.view_of())
+            while fields.pop_first() is .Some((name, i)) {
+                options.env.insert(move name, process_string(values.get(i))?)
+            }
+        }
+        "raw_output" => {
+            let .Bool(raw) = value else { fail process_type_error(value, "a boolean") }
+            options.raw_output = raw
+        }
+        _ => fail Error {
+            message: "unknown field `$key`, expected one of `command`, `args`, `cwd`, `stdin`, `env`, `raw_output`"
+        }
+    }
+}
+
+priv fn process_string(value: std.json.Value) -> str fails { Error } {
+    let .Str(text) = value else { fail process_type_error(value, "a string") }
+    text.clone()
+}
+
+priv fn process_type_error(value: std.json.Value, expected: str) -> Error {
+    let found = match value {
+        .Null => "null",
+        .Bool(flag) => "boolean `$flag`",
+        .Str(_) => "string ${value.encode()}",
+        .List(_) => "sequence",
+        .Object { .. } => "map",
+        .Number(n) => {
+            if n.text != "-0" && (value.as_i64().is_some() || value.as_u64().is_some()) {
+                "integer `${n.text}`"
+            } else {
+                let text = ""
+                if value.as_f64() is .Some(number) {
+                    text.push_f64_shortest(number)
+                    if text.contains("e") && !text.contains("e-") { text = text.replace("e", "e+") }
+                } else {
+                    text = n.text.clone()
+                }
+                "floating point `$text`"
+            }
+        }
+    }
+    Error { message: "invalid type: $found, expected $expected" }
+}
+
+priv fn require_process_permission(
+    manager: ProcessManager,
+    plugin_name: str
+) -> view red.config.PluginPermissions from { manager } fails { Error } {
+    if manager.permissions.get_view(plugin_name) is .Some(permissions) && !permissions.process.is_empty() {
+        return permissions
+    }
+    fail Error { message: "plugin `$plugin_name` does not have process permissions configured" }
+}
+
+priv fn inherit_variable(
+    mut entries: Vec<std.sys.EnvEntryBytes>,
+    key: str
+) needs { PluginEnvironment } fails { Error } {
+    if key.is_empty() || key.contains("=") || key.contains("\0") {
+        fail Error { message: "invalid inherited environment variable name `$key`" }
+    }
+    if std.sys.Env.var_bytes(key) is .Some(value) {
+        entries.push(std.sys.EnvEntryBytes { key: program_bytes(key), value: move value })
+    }
+}
+
+priv fn process_spec(
+    mut options: ProcessSpawnOptions
+) -> red.system.children.Spec needs { PluginEnvironment } fails { Error } {
+    let argv: Vec<std.bytes.Bytes> = [program_bytes(options.command)]
+    for arg in options.args { argv.push(program_bytes(arg)) }
+    let input: red.system.children.Input = if options.stdin.is_some() {
+        .Pipe { messages: 1, bytes: MAX_PROCESS_STDIN_BYTES }
+    } else {
+        .Null
+    }
+    let output: red.system.children.Output = if options.raw_output {
+        .Raw(MAX_PROCESS_RAW_OUTPUT_BYTES)
+    } else {
+        .Lines { limit: MAX_PROCESS_LINE_BYTES, overflow: .Skip }
+    }
+
+    let environment = inherited_environment([])?
+    options.env.for_each { key, value =>
+        if !is_allowed_environment_key(key) {
+            fail Error { message: "plugin process environment variable `$key` is not allowed" }
+        }
+        // Replace passes every entry through, so remove any inherited value first.
+        environment.retain { entry => !entry.key.view_of().eq(key) }
+        environment.push(std.sys.EnvEntryBytes { key: program_bytes(key), value: program_bytes(value) })
+    }
+    red.system.children.Spec {
+        argv: move argv, cwd: options.cwd.take(), env: .Replace(move environment),
+        group: .Own, stdin: input, stdout: output, stderr: output,
+        events: MAX_PENDING_PROCESS_EVENTS, end: .Drained
+    }
+}
+
+priv fn program_bytes(word: str) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.bytes.of_str(word))
+}
+
+priv fn write_process_input(program: PluginProgram, input: str) needs { Mailboxes } fails { Error } {
+    defer PluginPrograms.close_input(program)
+    // Exit can seal the mailbox before the one write. Its report still belongs to the plugin.
+    let _ = PluginPrograms.write(program, input) catch {
+        red.system.children.Error.Gone => return,
+        error => fail Error { message: "failed to write process stdin: ${program_error(error)}" }
+    }
+}
+
+priv fn is_allowed_environment_key(key: str) -> bool {
+    key is "GIT_PAGER" | "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_TERMINAL_PROMPT"
+        | "GIT_OPTIONAL_LOCKS" | "LC_ALL" | "LANG" | "NO_COLOR" | "RED_PROCESS_EDITOR_CONTENT"
+}

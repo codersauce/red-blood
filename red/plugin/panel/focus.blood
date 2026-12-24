@@ -1,0 +1,271 @@
+// Click dispatch and transcript dragging. From src/plugin/panel.rs.
+// Resolve the painted geometry before focus or selection changes the shortcut rows.
+namespace red.plugin
+
+pub fn PanelManager.focus_panel_at_position(
+    mut manager: PanelManager,
+    x: u64,
+    y: u64,
+    terminal_width: u64,
+    terminal_height: u64
+) -> Option<PanelEvent> needs { PanelFrameServices } {
+    let placement = manager.panel_at_position(x, y, terminal_width, terminal_height)?
+    let previous = manager.last_row_click.take()
+    let pane = panel_rect(placement)
+    let point = red.ui.Point.new(x, y)
+    if text_panel_index(manager, placement.id) is .Some(index) {
+        let geometry = text_panel_geometry(mut manager.text_panels[index], pane)
+        manager.focused = .Some(move placement.id)
+        return focus_text_at_position(mut manager.text_panels[index], geometry, point)
+    }
+
+    let index = row_panel_index(manager, placement.id)?
+    manager.focused = .Some(move placement.id)
+    let (event, next) = focus_row_at_position(
+        mut manager.panels[index], pane, point, previous, std.sys.Clock.now()
+    )
+    manager.last_row_click = move next
+    move event
+}
+
+pub fn PanelManager.drag_focused_text_selection(
+    mut manager: PanelManager,
+    x: u64,
+    y: u64,
+    terminal_width: u64,
+    terminal_height: u64
+) -> bool needs { red.syntax.highlighter.Queries } {
+    let .Some(id) = manager.focused else { return false }
+    let .Some(pane) = focused_panel_rect(manager, id, terminal_width, terminal_height)
+        else { return false }
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    let scrollback: view TextPanelScrollback = manager.text_panels[index].current.scrollback
+    if scrollback.mouse_anchor.is_none() || !scrollback.mouse_dragging { return false }
+
+    let geometry = text_panel_geometry(mut manager.text_panels[index], pane)
+    drag_transcript(mut manager.text_panels[index], geometry, red.ui.Point.new(x, y))
+}
+
+pub fn PanelManager.finish_focused_text_selection(mut manager: PanelManager) -> bool {
+    let .Some(id) = manager.focused else { return false }
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    let dragging = manager.text_panels[index].current.scrollback.mouse_dragging
+    manager.text_panels[index].current.scrollback.mouse_dragging = false
+    manager.text_panels[index].current.scrollback.mouse_anchor = .None
+    dragging
+}
+
+priv fn focus_row_at_position(
+    mut panel: PluginPanel,
+    pane: red.ui.ScreenRect,
+    point: red.ui.Point,
+    previous: Option<RowClick>,
+    now_ns: u64
+) -> (Option<PanelEvent>, Option<RowClick>) {
+    let screen_row = point.y.saturating_sub(pane.y)
+    let end = pane.height
+    if panel.search.is_some() { end = end.saturating_sub(1) }
+    if !panel.status.is_empty() { end = end.saturating_sub(1) }
+    if screen_row >= end { return (.None, .None) }
+    row_panel_select_screen_row(mut panel, screen_row)
+
+    // Titles and blank rows report the selection but cannot start a double click.
+    let start = row_panel_rows_start(panel)
+    let action = "select"
+    let next: Option<RowClick> = .None
+    if screen_row >= start
+        && panel_row(panel, panel.scroll.saturating_add(screen_row - start)) is .Some(row) {
+        if previous is .Some(click) && click.panel_id == panel.id && click.row_id == row.id
+            && now_ns.saturating_sub(click.at) <= PANEL_DOUBLE_CLICK_INTERVAL_NS {
+            action = "activate"
+        } else {
+            next = .Some(RowClick { panel_id: panel.id.clone(), row_id: row.id.clone(), at: now_ns })
+        }
+    }
+    let event = PanelEvent {
+        panel_id: panel.id.clone(), action: move action,
+        selected_index: panel.selected, row: panel.selected_row()
+    }
+    (.Some(move event), move next)
+}
+
+priv fn focus_text_at_position(
+    mut panel: TextPanel,
+    geometry: TextPanelGeometry,
+    point: red.ui.Point
+) -> Option<PanelEvent> needs { red.syntax.highlighter.Queries } {
+    // A click beside the text still focuses the pane, as in Rust, but it hits no
+    // button or tab. Rust does find the first tab from the left margin.
+    let content = geometry.content
+    let inside = content.contains(point.x, point.y)
+    let last = content.x + content.width.saturating_sub(1)
+    let cell = red.ui.Point.new(std.num.clamp(point.x, content.x, last), point.y)
+    match text_panel_region_at(geometry, cell)? {
+        .Title if inside => {
+            if click_text_panel_title(panel, geometry, point) is .Some(event) {
+                return .Some(move event)
+            }
+        }
+        .PickerQuery => return click_picker_header(mut panel, geometry, cell)
+        .PickerTabs | .ComposerActions if !inside => return .None
+        .PickerTabs => return click_picker_header(mut panel, geometry, point)
+        .ComposerActions => return click_composer_actions(panel, geometry, point)
+        .Transcript => return .Some(click_transcript(mut panel, geometry, cell))
+        .Search => {}
+        // The divider and the hints belong to the composer.
+        _ if composer_click_enabled(panel, geometry, point.y) => {
+            return .Some(click_text_composer(mut panel, geometry, point))
+        }
+        _ => {}
+    }
+    text_panel_focus_scrollback(mut panel, geometry.pane.width)
+    .Some(text_panel_event(panel, "select", .None))
+}
+
+priv fn click_text_panel_title(
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    point: red.ui.Point
+) -> Option<PanelEvent> {
+    let .Some(title) = geometry.title else { return .None }
+    let column = point.x - title.x
+    // The separator " · " before the metadata is outside its hit target.
+    if text_panel_header_detail_layout(panel, title.width) is .Some((start, text))
+        && column >= start + 3 && column < start + red.text.unicode_utils.display_width(text)
+        && panel.header_detail is .Some(detail)
+        && text_panel_header_detail_event(panel, detail) is .Some(event) {
+        return .Some(move event)
+    }
+    let action = text_panel_header_action_at(panel, title.width, column)?
+    .Some(PanelEvent {
+        panel_id: panel.id.clone(),
+        action: action.to_owned(),
+        selected_index: panel.current.viewport.offset()
+    })
+}
+
+priv fn click_picker_header(
+    mut panel: TextPanel,
+    geometry: TextPanelGeometry,
+    point: red.ui.Point
+) -> Option<PanelEvent> {
+    let .Some(header) = geometry.picker else { return .None }
+    if header.query.contains(point.x, point.y) {
+        if panel.current.composer.take() is .Some(composer) {
+            let composer = move composer
+            composer.input.focused = true
+            let column = point.x.saturating_sub(prompt_text_rect(header.query).x)
+            // Rust at 5713 uses a display column as a grapheme index, even after wide text.
+            composer.input.prompt.set_cursor(column)
+            panel.current.composer = .Some(move composer)
+        }
+        text_panel_blur_scrollback(mut panel)
+        return .Some(text_panel_event(panel, "composer_focus", .None))
+    }
+
+    let .Some(row) = header.tabs else { return .None }
+    let column = point.x - row.x
+    let layout = text_panel_picker_tabs_layout(panel, row.width)
+    for (start, index, label) in layout.tabs {
+        // Each tab has one cell of padding on either side.
+        if column >= start && column < start + red.text.unicode_utils.display_width(label) + 2 {
+            let id = text_panel_picker_tabs(panel)[index].id.clone()
+            let tab = text_panel_select_picker_tab(mut panel, id)?
+            return .Some(text_panel_event(panel, "context_tab", .Some(move tab)))
+        }
+    }
+    .None
+}
+
+priv fn click_composer_actions(
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    point: red.ui.Point
+) -> Option<PanelEvent> {
+    let .Some(composer) = geometry.composer else { return .None }
+    let .Some(row) = composer.actions else { return .None }
+    let column = point.x - row.x
+    for placed in text_panel_composer_actions_layout(panel, row.width) {
+        let end = placed.start + red.text.unicode_utils.display_width(placed.label)
+        if column >= placed.start && column < end {
+            let action: view TextPanelHeaderAction = panel.config.header_actions[placed.action_index]
+            return .Some(text_panel_event(panel, action.id, .None))
+        }
+    }
+    .None
+}
+
+priv fn click_text_composer(
+    mut panel: TextPanel,
+    geometry: TextPanelGeometry,
+    point: red.ui.Point
+) -> PanelEvent {
+    let assert .Some(draft) = geometry.composer
+    let assert .Some(composer) = panel.current.composer.take()
+    composer.input.focused = true
+    let rect = prompt_text_rect(draft.input)
+    let row = draft.first_row.saturating_add(point.y.saturating_sub(rect.y))
+    let column = point.x.saturating_sub(rect.x)
+    if composer_layout(composer).nearest_offset_on_row(row, column) is .Some(index) {
+        composer.input.prompt.set_display_cursor(index)
+    }
+    panel.current.composer = .Some(move composer)
+    text_panel_blur_scrollback(mut panel)
+    text_panel_event(panel, "composer_focus", .None)
+}
+
+priv fn click_transcript(
+    mut panel: TextPanel,
+    geometry: TextPanelGeometry,
+    point: red.ui.Point
+) -> PanelEvent needs { red.syntax.highlighter.Queries } {
+    // Resolve the painted row before focus can cancel a search or show shortcuts.
+    // Rust at 5776 includes the shortcut row and the preview in the text.
+    let position = transcript_click(panel, geometry, point)
+    text_panel_focus_scrollback(mut panel, geometry.pane.width)
+    if position is .Some((row, column))
+        && text_layout_nearest_offset_on_row(panel.current.layout, row, column) is .Some(offset) {
+        panel.current.scrollback.cursor = offset
+        panel.current.scrollback.mouse_anchor = .Some(offset)
+        panel.current.scrollback.mouse_dragging = true
+        panel.current.scrollback.mode = .Normal
+        panel.current.scrollback.selection_anchor = .None
+        panel.current.selected_link = .None
+    }
+    text_panel_event(panel, "select", .None)
+}
+
+priv fn drag_transcript(
+    mut panel: TextPanel,
+    geometry: TextPanelGeometry,
+    point: red.ui.Point
+) -> bool needs { red.syntax.highlighter.Queries } {
+    let .Some(anchor) = panel.current.scrollback.mouse_anchor else { return false }
+    // Rust at 5877 also counts picker chrome, preview and shortcuts.
+    let list = geometry.transcript
+    if list.height == 0 { return false }
+    let maximum = text_panel_max_scroll(panel.current.layout, geometry)
+    if point.y < list.y {
+        panel.current.viewport.move_by(-1, maximum)
+    } else if point.y >= list.y.saturating_add(list.height) {
+        panel.current.viewport.move_by(1, maximum)
+    }
+
+    let .Some((row, column)) = clamp_to_transcript(panel, geometry, point) else { return false }
+    let .Some(offset) = text_layout_nearest_offset_on_row(panel.current.layout, row, column)
+        else { return false }
+    panel.current.scrollback.cursor = offset
+    if offset != anchor {
+        panel.current.scrollback.mode = .Visual
+        panel.current.scrollback.selection_anchor = .Some(anchor)
+        let scroll = panel.current.viewport.offset()
+        panel.current.viewport.restore(scroll, false)
+    }
+    true
+}
+
+priv fn composer_click_enabled(panel: TextPanel, geometry: TextPanelGeometry, y: u64) -> bool {
+    let .Some(draft) = geometry.composer else { return false }
+    if y < draft.divider.y { return false }
+    panel.current.composer is .Some(composer) && composer.input.enabled
+}

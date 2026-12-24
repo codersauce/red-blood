@@ -1,0 +1,279 @@
+// Replay src/plugin/filesystem.rs as recorded by tools/recorder/red_parts/plugins/files.rs.
+// Run with umask 022 as on the recording Mac. Newly created entries are compared verbatim.
+// On that Mac A.TXT is a.txt, and a folder has a size of its own. On a disk that tells them apart,
+// as on Linux, the 35 operations with a text of OTHER_CASE and the sizes of folders can't be compared.
+namespace red.plugin.filesystem
+
+priv const OPEN: [str; 7] = [
+    "work/a.txt", "work/dir/one.txt", "work/dir/sub/two.txt", "work/link.txt",
+    "work/linked/one.txt", "outside/secret.txt", "work/gone.txt",
+]
+
+// Names that differ from another one in the same folder only by case, or patterns that make such names.
+priv const OTHER_CASE: [str; 5] = ["\"A.TXT\"", "\"DIR\"", "\"A.txt\"", "\"n{1..x}\"", "\"n{a,A}\""]
+
+test "Only these recorded file operations depend on a disk that ignores case" {
+    provide { FileTestHost } {
+        let file = std.sys.Fs.read_text("red/plugin/fixtures/files.jsonl")?
+        let count: u64 = 0
+        for line in file.lines_views() {
+            let row = std.json.Value.parse(line)?
+            let operation = row.get_view("operation").get()?
+            if names_in_other_case(operation) { count += 1 }
+        }
+        assert count == 35
+    }
+}
+
+test "Invalid file operations agree with the Rust recordings" {
+    provide { FileTestHost } { check_operations("invalid", 7)? }
+}
+
+test "Create agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("create", 96)? }
+}
+
+test "Create file agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("create_file", 96)? }
+}
+
+test "Create directory agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("create_directory", 96)? }
+}
+
+test "Stat agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("stat", 49)? }
+}
+
+test "Rename agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("rename", 159)? }
+}
+
+test "Move agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("move", 110)? }
+}
+
+test "Copy agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("copy", 159)? }
+}
+
+test "Delete agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("delete", 69)? }
+}
+
+test "Restore agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("restore", 20)? }
+}
+
+test "Trash agrees with the Rust recordings" {
+    provide { FileTestHost } { check_operations("trash", 5)? }
+}
+
+priv fn check_operations(
+    kind: str,
+    expected: u64
+) needs { FileTestHost, std.r#test.Asserts }
+  fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, NotFound } {
+    let file = std.sys.Fs.read_text("red/plugin/fixtures/files.jsonl")?
+    let lines = file.lines_views()
+    assert lines.len() == 866
+    let compared: u64 = 0
+    for i in 0..lines.len() {
+        let row = std.json.Value.parse(lines[i])?
+        let operation = row.get_view("operation").get()?
+        if operation_kind(operation) != kind { continue }
+
+        let label = "files line ${i + 1} ${operation.encode()}"
+        check_in_folder(label, .Recording(move row))?
+        compared += 1
+    }
+    assert compared == expected
+}
+
+priv fn operation_kind(operation: std.json.Value) -> str {
+    let .Some(kind) = operation.get_view("kind") else { return "invalid" }
+    let .Some(name) = kind.as_str_view() else { return "invalid" }
+    match name {
+        "create" | "create_file" | "create_directory" | "stat" | "rename" | "move"
+        | "copy" | "delete" | "restore" | "trash" => name.to_owned(),
+        _ => "invalid",
+    }
+}
+
+priv fn check_file_recording(
+    folder: std.path.OsPath,
+    row: std.json.Value
+) needs { Operations } fails { Error, std.sys.IoError, std.Malformed, NotFound } {
+    let root = folder.to_str()?
+    let work = folder.join_str("work")
+    build(root, work)?
+    let documents = [std.path.join(root, path) for path in OPEN]
+    let operation = row.get_view("operation").get()?
+    let as_recorded = std.sys.Fs.exists(work.join_str("A.TXT").to_str()?)?
+    if !as_recorded && names_in_other_case(operation) { return }
+    let outcome = apply_file_operation(work, operation, documents)
+
+    let .Some(payload) = row.get_view("payload") else { fail Error { message: "payload missing" } }
+    check_payload(payload, outcome.payload, root, as_recorded)?
+
+    let renames: Vec<Vec<str>> = []
+    for pair in outcome.renames {
+        renames.push([recorded_path("renames", pair.0)?, recorded_path("renames", pair.1)?])
+    }
+    check_array(row, "renames", renames, root)?
+    let removals = [recorded_path("removals", path)? for path in outcome.removals]
+    check_array(row, "removals", removals, root)?
+
+    let after: Vec<Vec<str>> = []
+    listed(root, "", mut after) catch {
+        std.sys.IoError { kind, path } => fail Error { message: "after $path ${kind.message()}" },
+        std.Malformed { .. } => fail Error { message: "after contains non-UTF-8 file contents" },
+        _ => ?,
+    }
+    check_array(row, "after", after, root)?
+}
+
+priv fn names_in_other_case(operation: std.json.Value) -> bool {
+    let text = operation.encode()
+    OTHER_CASE.any({ name => text.contains(name) })
+}
+
+priv fn recorded_path(field: str, path: std.path.OsPath) -> str fails { Error } {
+    path.to_str() catch {
+        std.Malformed { .. } => fail Error { message: "$field contains a non-UTF-8 path" }
+    }
+}
+
+priv fn build(
+    root: str,
+    work: std.path.OsPath
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for folder in ["work", "work/dir", "work/dir/sub", "work/empty", "work/locked", "outside"] {
+        let path = std.path.join(root, folder)
+        std.sys.Fs.create_dir(path)?
+        set_fixture_mode(path, 0o755)?
+    }
+    for (path, text) in [
+        ("a.txt", "a"), ("b é.txt", "b"), ("dir/one.txt", "one"),
+        ("dir/sub/two.txt", "two"), ("run.sh", "#!/bin/sh\n"),
+        ("../outside/secret.txt", "s"), ("locked/in.txt", "l"),
+    ] {
+        let file = std.sys.Fs.open(work.join_str(path).to_str()?, .CreateNew)?
+        defer std.sys.Fs.close(move file)?
+        std.sys.Fs.write_all(file, text)?
+        std.sys.set_file_mode(file, if path == "run.sh" { 0o750 } else { 0o644 })?
+    }
+    std.sys.Fs.link_os(work.join_str("a.txt"), work.join_str("hard.txt"))?
+    for (target, link) in [
+        ("a.txt", "link.txt"), ("dir", "linked"), ("../outside", "out"),
+        ("nowhere", "broken"), (".", "self"), ("../../dir", "dir/sub/up"),
+    ] {
+        std.sys.Fs.symlink(target, work.join_str(link).to_str()?)?
+    }
+    set_fixture_mode(work.join_str("locked").to_str()?, 0o555)?
+}
+
+// Sort siblings before descent. Even a link back to the workspace is a leaf.
+priv fn listed(
+    root: str,
+    relative: str,
+    mut after: Vec<Vec<str>>
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error } {
+    let listing = std.sys.Fs.list_lossless(std.path.join(root, relative))?
+    if !listing.invalid.is_empty() { fail Error { message: "after contains a non-UTF-8 name" } }
+    listing.entries.sort_by { left, right => left.name.cmp(right.name) }
+    for entry in listing.entries {
+        let path = std.path.join(relative, entry.name)
+        let absolute = std.path.join(root, path)
+        let stat = std.sys.Fs.lstat(absolute)?
+        match stat.kind {
+            .Symlink => after.push([path, "link", std.sys.Fs.read_link(absolute)?]),
+            .Dir => {
+                after.push([path.clone(), "folder", permission_text(stat.mode)])
+                listed(root, path, mut after)?
+            },
+            .File => after.push([path, "file", permission_text(stat.mode), std.sys.Fs.read_text(absolute)?]),
+            .Other => fail Error { message: "after contains unexpected file type at $path" },
+        }
+    }
+}
+
+priv fn permission_text(mode: u16) -> str {
+    let bits = mode & 0o777
+    let octal = (bits >> 6) * 100 + ((bits >> 3) & 7) * 10 + (bits & 7)
+    "$octal"
+}
+
+// serde_json orders object keys. Compare the full set of fields independently
+// of that order, retaining the exact JSON values and array order.
+priv fn check_payload(
+    expected: std.json.Value,
+    actual: std.json.Value,
+    root: str,
+    folder_sizes: bool
+) fails { Error } {
+    let .Object { keys, values } = expected else { fail Error { message: "invalid recorded payload" } }
+    if !actual.is_object() || actual.len() != keys.len() {
+        fail Error { message: "payload got ${actual.encode()}, expected ${expected.encode()}" }
+    }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let .Some(value) = actual.get_view(key) else {
+            fail Error { message: "payload.$key missing" }
+        }
+        let wanted = values.get(i)
+        if (key is "created_ms" | "modified_ms") && wanted == .Str("a time") {
+            if value.as_u64().is_none() {
+                fail Error { message: "payload.$key expected a timestamp, got ${value.encode()}" }
+            }
+            continue
+        }
+        if key == "size" && !folder_sizes && expected.get_view("kind") is .Some(.Str(kind)) && kind == "directory" {
+            if value.as_u64().is_none() { fail Error { message: "payload.size got ${value.encode()}" } }
+            continue
+        }
+        if key == "error" && wanted is .Str(message) && value is .Str(got) {
+            if matches_message(message.replace("{root}", root), got) { continue }
+        } else if wanted == value {
+            continue
+        }
+        fail Error { message: "payload.$key got ${value.encode()}, expected ${wanted.encode()}" }
+    }
+}
+
+// The recorder masks only six ASCII letters or digits after /.tmp.
+priv fn matches_message(expected: str, actual: str) -> bool {
+    let marker = "/.tmp{random}"
+    let at = expected.find(marker) catch { NotFound { .. } => return expected == actual }
+    let prefix: view str = expected[..at + "/.tmp".len()]
+    let suffix: view str = expected[at + marker.len()..]
+    if !actual.starts_with(prefix) || !actual.ends_with(suffix) { return false }
+    if actual.len() != prefix.len() + 6 + suffix.len() { return false }
+    for i in prefix.len()..prefix.len() + 6 {
+        if !std.text.is_ascii_alnum(actual.byte(i)) { return false }
+    }
+    true
+}
+
+// All three arrays contain only paths and other strings, possibly nested.
+// Encode both sides identically so that lengths, order and spelling all count.
+priv fn check_array<T: std.Json>(
+    row: std.json.Value,
+    field: str,
+    actual: Vec<T>,
+    root: str
+) fails { Error } {
+    let .Some(.List(items)) = row.get_view(field) else {
+        fail Error { message: "$field missing or invalid" }
+    }
+    if items.len() != actual.len() {
+        fail Error { message: "$field got ${actual.len()} entries, expected ${items.len()}" }
+    }
+    let quoted = std.json.encode(root)
+    let path: view str = quoted[1..quoted.len() - 1]
+    for i in 0..items.len() {
+        let expected = items.get(i).encode().replace("{root}", path)
+        let got = std.json.encode(actual[i])
+        if expected != got { fail Error { message: "$field[$i] got $got, expected $expected" } }
+    }
+}

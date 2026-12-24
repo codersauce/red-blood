@@ -1,0 +1,395 @@
+// Neotree tests from src/plugin/runtime.rs.
+namespace red.plugin
+
+@derive(Recorded)
+priv struct TreeEventRow { priv call: PanelRow }
+
+test "Neotree coalesces refreshes and preserves stale status on error" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTree")?
+        let state = lua_state(mut runtime, "neotree")?
+        let request = RequestId.from_raw(state.get("git_request")?.as_i64().get()?)
+        drain_requests(mut runtime)
+        for _ in 0u64..5 {
+            tree_action(mut runtime, r#"{"action":"refresh"}"#)?
+        }
+        for effect in collect_requests(mut runtime) {
+            assert !(effect is .Call { call: .GetGitStatus(_), .. })
+        }
+        let timer = lua_state(mut runtime, "neotree")?.get("git_timer")?
+        notify(mut runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(timer)}}")?
+        let assert .Call { call: .SetPanelStatus { status, .. }, .. } = next_effect(mut runtime)?
+        assert status.contains("1s")
+        resolve(mut runtime, request, """
+            {"root":"/repo","statuses":[],"status_index":{"/repo/a.rs":"modified"},"error":null}
+            """)?
+        let updated = lua_state(mut runtime, "neotree")?
+        let previous = updated.get("status_entries")?
+        assert previous.is_array() && previous.len() > 0
+        let refresh = updated.get("git_refresh_timer")?
+        assert refresh != .Str("")
+        drain_requests(mut runtime)
+        notify(mut runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(refresh)}}")?
+        let assert .Call { call: .GetGitStatus(_), reply: .Result(next), .. } = next_effect(mut runtime)?
+        assert runtime.try_recv_request().is_none()
+        resolve(mut runtime, next, r#"{"root":null,"statuses":[],"status_index":{},"error":"timed out"}"#)?
+        let stale = lua_state(mut runtime, "neotree")?
+        assert same_host_json(previous, stale.get("status_entries")?)
+        let assert .Call { call: .SetPanelStatus { status: warning, .. }, .. } = next_effect(mut runtime)?
+        assert warning == "Git stale · R retry"
+        assert stale.get("git_refresh_timer")? == .Str("")
+        tree_action(mut runtime, r#"{"action":"refresh"}"#)?
+        assert lua_state(mut runtime, "neotree")?.get("git_request")?.as_i64().get()? != 0
+    }
+}
+
+test "Neotree discards late results after close and reopen" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTree")?
+        let git: Option<RequestId> = .None
+        let directory: Option<RequestId> = .None
+        for request in collect_requests(mut runtime) {
+            match request {
+                .Call { call: .GetGitStatus(_), reply: .Result(id), .. } => git = .Some(id),
+                .Call { call: .ListDirectory(_), reply: .Result(id), .. } => directory = .Some(id),
+                _ => {},
+            }
+        }
+        call_command(mut runtime, "NeoTree")?
+        assert collect_requests(mut runtime).any({ r => r is .Call { call: .CancelGitStatus(_), .. } })
+        call_command(mut runtime, "NeoTree")?
+        drain_requests(mut runtime)
+        assert !answer_request(mut runtime, git.get()?, std.json.Value.parse("{}")?)?
+        resolve(mut runtime, directory.get()?, """
+            {"path":".","entries":[{"name":"old.rs","path":"./old.rs","kind":"file"}],"error":null}
+            """)?
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Neotree file workspace reveals nested files and restores session tree" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTree")?
+        let old = listing_request(mut runtime, ".")?
+        call_command(mut runtime, "NeoTreeFileWorkspace")?
+        let context = find_reply(mut runtime, { call => call is .GetConfig(.Some("file_workspace")) })?
+        resolve(mut runtime, context, r#"{"value":{"cwd":"/session","root":"/other","file":"/other/src/main.rs"}}"#)?
+        let root = listing_request(mut runtime, "/other")?
+        resolve(mut runtime, old, r#"{"path":".","entries":[]}"#)?
+        resolve(mut runtime, root, r#"{"path":"/other","entries":[{"name":"src","kind":"directory"}]}"#)?
+        let src = listing_request(mut runtime, "/other/src")?
+        resolve(mut runtime, src, r#"{"path":"/other/src","entries":[{"name":"main.rs","kind":"file"}]}"#)?
+        assert collect_requests(mut runtime).any({ r =>
+            r is .Call { call: .SelectPanelRow { row_id, .. }, .. } && row_id == "./src/main.rs"
+        })
+        let row = r#"{"path":"./src/main.rs","kind":"file","id":"./src/main.rs"}"#
+        tree_action(mut runtime, "{\"action\":\"r\",\"row\":$row}")?
+        assert !collect_requests(mut runtime).any({ r => r is .Call { call: .OpenInput { .. }, .. } })
+        tree_action(mut runtime, "{\"action\":\"activate\",\"row\":$row}")?
+        assert collect_requests(mut runtime).any({ r =>
+            r is .Call { call: .OpenLocation { location, .. }, .. } && location.path == "/other/src/main.rs"
+        })
+        call_command(mut runtime, "NeoTree")?
+        let _ = listing_request(mut runtime, ".")?
+    }
+}
+
+test "Felix native neotree lists watches and opens relative to the document directory" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTreeDocumentDirectory")?
+        let windows = find_reply(mut runtime, { call => call is .GetWindows })?
+        drain_requests(mut runtime)
+        resolve(mut runtime, windows, r#"{"windows":[{"active":true,"buffer_path":"src/main.rs"}]}"#)?
+        let cwd = find_reply(mut runtime, { call => call is .GetConfig(_) })?
+        drain_requests(mut runtime)
+        resolve(mut runtime, cwd, r#"{"value":"/repo"}"#)?
+        let initial = collect_requests(mut runtime)
+        assert initial.any({ r => r is .Call { call: .GetGitStatus("/repo/src"), .. } })
+        let index = initial.find_index({ r => r is .Call { call: .ListDirectory("/repo/src"), .. } }).get()?
+        let assert .Call { reply: .Result(listing), .. } = initial[index]
+        resolve(mut runtime, listing, """
+            {"path":"/repo/src","entries":[{"name":"sibling.rs","path":"/repo/src/sibling.rs","kind":"file"}],
+            "error":null}
+            """)?
+        let rendered = collect_requests(mut runtime)
+        assert rendered.any({ r => r is .Call { call: .WatchDirectory { path: "/repo/src", .. }, .. } })
+        let row = sibling_row(rendered)?
+        tree_row_action(mut runtime, "i", row)?
+        assert collect_requests(mut runtime).any({ r =>
+            r is .Call { call: .FileOperation(operation), .. }
+                && (operation.get("path") ?? .Null) == .Str("./src/sibling.rs")
+        })
+        tree_row_action(mut runtime, "activate", row)?
+        assert collect_requests(mut runtime).any({ r =>
+            r is .Call { call: .OpenLocation { location, .. }, .. } && location.path == "/repo/src/sibling.rs"
+        })
+        call_command(mut runtime, "NeoTree")?
+        assert collect_requests(mut runtime).any({ r => r is .Call { call: .ListDirectory("."), .. } })
+    }
+}
+
+test "Neotree renders a panel expands directories and opens files" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTree")?
+        check_tree_start(mut runtime)?
+        let root = first_tree_listing(mut runtime)?
+        let assert .Call { call: .GetGitStatus("."), reply: .Result(git), .. } = next_effect(mut runtime)?
+        assert git.get() > 0
+        resolve(mut runtime, root, """
+            {"path":".","entries":[{"name":"src","path":"./src","kind":"directory"},
+            {"name":"Cargo.toml","path":"./Cargo.toml","kind":"file"}],"error":null}
+            """)?
+        check_tree_watch(mut runtime, ".", 700)?
+        let rows = tree_rows(mut runtime)?
+        assert [row.id.clone() for row in rows] == [".", "./src", "./Cargo.toml"]
+        tree_row_action(mut runtime, "activate", rows[1])?
+        let assert .Call { call: .ListDirectory("./src"), reply: .Result(src), .. } = next_effect(mut runtime)?
+        let pending = tree_rows(mut runtime)?
+        assert pending.len() == 4
+        assert pending[2].id == "notice:./src"
+        resolve(mut runtime, src, """
+            {"path":"./src","entries":[{"name":"main.rs","path":"./src/main.rs","kind":"file"}],
+            "error":null}
+            """)?
+        check_tree_watch(mut runtime, "./src", 701)?
+        let expanded = tree_rows(mut runtime)?
+        assert expanded.len() == 4
+        assert expanded[2].id == "./src/main.rs"
+        tree_row_action(mut runtime, "activate", expanded[2])?
+        let assert .Call { call: .OpenLocation { location, target }, .. } = next_effect(mut runtime)?
+        assert location.path == "./src/main.rs"
+        assert target == .Current
+        assert next_effect(mut runtime)? is .Call { call: .UnwatchDirectory(700), .. }
+        assert next_effect(mut runtime)? is .Call { call: .UnwatchDirectory(701), .. }
+        assert next_effect(mut runtime)? is .Call { call: .ClosePanel("neotree"), .. }
+        assert next_effect(mut runtime)? is .Call { call: .FocusEditor, .. }
+    }
+}
+
+test "Neotree restores expanded directories without stealing focus" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        notify(mut runtime, "editor:panes_restore", r#"{"panels":[{"id":"neotree","visible":true}]}"#)?
+        let storage = storage_request(mut runtime, "neotree", "pane_session")
+        resolve(mut runtime, storage, r#"{"value":{"expanded":[".","./bios","./rom","./gone"],"selected":[]}}"#)?
+        assert next_effect(mut runtime)? is .Call { call: .CreatePanel { id: "neotree", .. }, .. }
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanel { id: "neotree", .. }, .. }
+        assert next_effect(mut runtime)? is .Call { call: .GetConfig(_), .. }
+        let root = listing_request(mut runtime, ".")?
+        drain_requests(mut runtime)
+        resolve(mut runtime, root, """
+            {"path":".","entries":[{"name":"bios","path":"./bios","kind":"directory"},
+            {"name":"rom","path":"./rom","kind":"directory"},{"name":"src","path":"./src","kind":"directory"}]}
+            """)?
+        let listings: Vec<(str, RequestId)> = []
+        for request in collect_requests(mut runtime) {
+            if request is .Call { call: .ListDirectory(path), reply: .Result(id), .. } {
+                listings.push((path.clone(), id))
+            }
+        }
+        listings.sort_by { a, b => a.0.cmp(b.0) }
+        assert [pair.0.clone() for pair in listings] == ["./bios", "./rom"]
+        listings.reverse()
+        for pair in listings {
+            let path = pair.0
+            resolve(mut runtime, pair.1, """
+                {"path":"$path","entries":[{"name":"test.rom","path":"$path/test.rom","kind":"file"}]}
+                """)?
+        }
+        let ids: Vec<str> = []
+        for request in collect_requests(mut runtime) {
+            if request is .Call { call: .UpdatePanel { rows, .. }, .. } {
+                ids = [row.id.clone() for row in rows]
+            }
+        }
+        assert ids == [".", "./bios", "./bios/test.rom", "./rom", "./rom/test.rom", "./src"]
+    }
+}
+
+test "Neotree help opens a picker and keeps the plugin running" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        for _ in 0u64..2 {
+            tree_action(mut runtime, r#"{"action":"?","row":null}"#)?
+            let assert .Call { owner, call: .OpenPicker { title, items, .. }, reply: .Picker(handle) } = next_effect(mut runtime)?
+            assert owner == "neotree"
+            assert title == "Neo-tree keys"
+            let _ = call_picker(mut runtime, handle, .Selected(items[0].clone()))?
+            assert runtime.try_recv_request().is_none()
+        }
+    }
+}
+
+
+test "Neotree emits create and multi item delete file operations" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        tree_action(mut runtime, r#"{"action":"a","row":{"path":"./src","kind":"directory"}}"#)?
+        let assert .Call { owner, call: .OpenInput { title, initial }, reply: .Composer(create) } = next_effect(mut runtime)?
+        assert owner == "neotree"
+        assert title == "New file or directory (trailing /)"
+        assert initial == ""
+        let _ = call_composer(mut runtime, create, .Submitted("generated/"))?
+        let assert .Call { call: .FileOperation(operation), reply: .Result(id), .. } = next_effect(mut runtime)?
+        assert same_host_json(std.json.Value.parse(r#"{"kind":"create_directory","path":"./src/generated"}"#)?, operation)
+        assert id.get() > 0
+
+        for path in ["./src/one.rs", "./src/two.rs"] {
+            tree_action(mut runtime, """
+                {"action":"Tab","row":{"path":"$path","kind":"file"}}
+                """)?
+        }
+        tree_action(mut runtime, r#"{"action":"d","row":{"path":"./src/two.rs","kind":"file"}}"#)?
+        let assert .Call {
+            owner: plugin, call: .OpenConfirm { title: prompt, message, options }, reply: .Picker(handle)
+        } = next_effect(mut runtime)?
+        assert plugin == "neotree"
+        assert prompt == "Confirm delete"
+        assert message == "Permanently delete selected items. This cannot be undone."
+        assert options.rows.is_empty()
+        assert options.accept_label.is_none()
+        assert options.destructive
+        let accept = red.config.PickerItem { id: "accept", label: "Accept" }
+        let _ = call_picker(mut runtime, handle, .Selected(move accept))?
+        let assert .Call { call: .FileOperation(delete), .. } = next_effect(mut runtime)?
+        assert delete.get("kind")? == .Str("delete")
+        assert delete.get("paths")? == std.json.Value.parse(r#"["./src/one.rs","./src/two.rs"]"#)?
+    }
+}
+
+test "Neotree selects a new file after refreshing its parent" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTree")?
+        while runtime.try_recv_request() is .Some(request) {
+            if request is .Call { call: .GetGitStatus(_), reply: .Result(git), .. } {
+                resolve(mut runtime, git, r#"{"root":null,"statuses":[],"status_index":{},"error":null}"#)?
+            }
+        }
+        tree_action(mut runtime, r#"{"action":"a","row":{"path":"./src","kind":"directory"}}"#)?
+        let assert .Call { call: .OpenInput { .. }, reply: .Composer(create), .. } = next_effect(mut runtime)?
+        let _ = call_composer(mut runtime, create, .Submitted("generated.rs"))?
+        let assert .Call { call: .FileOperation(operation), reply: .Result(id), .. } = next_effect(mut runtime)?
+        assert same_host_json(std.json.Value.parse(r#"{"kind":"create","path":"./src/generated.rs"}"#)?, operation)
+        resolve(mut runtime, id, r#"{"ok":true,"error":null,"undo_supported":false,"created":["src/generated.rs"]}"#)?
+        expect_print(mut runtime, "Neo-tree create complete")
+        let assert .Call { call: .ListDirectory("."), reply: .Result(root), .. } = next_effect(mut runtime)?
+        assert next_effect(mut runtime)? is .Call { call: .GetGitStatus("."), .. }
+        resolve(mut runtime, root, """
+            {"path":".","entries":[{"name":"src","path":"./src","kind":"directory"}],"error":null}
+            """)?
+        assert next_effect(mut runtime)? is .Call { call: .WatchDirectory { path: ".", .. }, .. }
+        let assert .Call { call: .ListDirectory("./src"), reply: .Result(src), .. } = next_effect(mut runtime)?
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanel { .. }, .. }
+        resolve(mut runtime, src, """
+            {"path":"./src","entries":[{"name":"generated.rs","path":"./src/generated.rs",
+            "kind":"file"}],"error":null}
+            """)?
+        assert next_effect(mut runtime)? is .Call { call: .WatchDirectory { path: "./src", .. }, .. }
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanel { .. }, .. }
+        let assert .Call { call: .SelectPanelRow { id: panel, row_id }, .. } = next_effect(mut runtime)?
+        assert panel == "neotree"
+        assert row_id == "./src/generated.rs"
+    }
+}
+
+test "Neotree handles optional selection and nullable file operation errors" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        tree_action(mut runtime, r#"{"action":"a","row":null}"#)?
+        assert runtime.try_recv_request().is_none()
+        let cases: Vec<(str, str)> = [
+            ("null", "Neo-tree create failed: unknown error"),
+            ("\"permission denied\"", "Neo-tree create failed: permission denied")
+        ]
+        for entry in cases {
+            tree_action(mut runtime, r#"{"action":"a","row":{"path":".","kind":"directory"}}"#)?
+            let assert .Call { call: .OpenInput { .. }, reply: .Composer(handle), .. } = next_effect(mut runtime)?
+            let _ = call_composer(mut runtime, handle, .Submitted("new.rs"))?
+            let assert .Call { call: .FileOperation(operation), reply: .Result(id), .. } = next_effect(mut runtime)?
+            assert operation.get("kind")? == .Str("create")
+            resolve(mut runtime, id, "{\"ok\":false,\"error\":${entry.0}}")?
+            expect_print(mut runtime, entry.1)
+        }
+    }
+}
+
+priv fn first_tree_listing(mut runtime: Runtime) -> RequestId needs { std.r#test.Asserts } fails { NotFound } {
+    while runtime.try_recv_request() is .Some(request) {
+        if request is .Call { call: .ListDirectory(path), reply: .Result(id), .. } {
+            assert path == "."
+            return id
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn sibling_row(requests: Vec<PluginRequest>) -> PanelRow fails { NotFound } {
+    for request in requests {
+        if request is .Call { call: .UpdatePanel { rows, .. }, .. } {
+            for row in rows {
+                if row.id == "./sibling.rs" { return row.clone() }
+            }
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn check_tree_start(mut runtime: Runtime) needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Call { call: .CreatePanel { id, config }, .. } = next_effect(mut runtime)?
+    assert id == "neotree"
+    assert config.side == .Left
+    assert config.width == 30
+    assert config.surface.get()?.background == ["sideBar.background", "editor.background"]
+    assert config.border.get()?.foreground == [
+        "sideBar.border", "panel.border", "editorLineNumber.foreground"
+    ]
+    let rows = tree_rows(mut runtime)?
+    assert rows.len() == 1
+    assert rows[0].id == "loading"
+    assert next_effect(mut runtime)? is .Call { call: .FocusPanel("neotree"), .. }
+    let _ = expect_config(mut runtime, "cwd")
+    assert next_effect(mut runtime)? is .Call { call: .GetWindows, .. }
+}
+
+priv fn check_tree_watch(mut runtime: Runtime, expected: str, watch: i32)
+    needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Call { call: .WatchDirectory { path, watch_id, recursive, .. }, .. } = next_effect(mut runtime)?
+    assert path == expected
+    assert watch_id == watch
+    assert !recursive
+}
+
+priv fn tree_row_action(mut runtime: Runtime, action: str, row: PanelRow)
+    needs { PluginHost } fails { Error, std.json.Bad } {
+    // Panel events use serde's snake_case spelling for PanelRowKind.
+    let raw = std.json.encode(TreeEventRow { call: row.clone() }.recorded())
+    let data = raw.replace("\"kind\":\"File\"", "\"kind\":\"file\"")
+        .replace("\"kind\":\"Directory\"", "\"kind\":\"directory\"")
+    tree_action(mut runtime, "{\"action\":\"$action\",\"row\":$data}")?
+}

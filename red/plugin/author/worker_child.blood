@@ -1,0 +1,196 @@
+// Child-only draft execution from src/plugin/author/worker.rs and src/plugin/lua/agent.rs.
+// The agent has no editor runtime, so its coroutine can dispatch only read-only helpers.
+namespace red.plugin
+
+// Enforce this on the serialized result before adding the response envelope.
+priv const AUTHOR_AGENT_RESULT_LIMIT: u64 = 64 * 1024
+
+priv fn author_run_job(
+    move input: AuthorInput
+) -> std.json.Value needs { AuthorWorker } fails { Error } {
+    let AuthorInput { path, job } = move input
+    let check = job is .Check
+    match move job {
+        .Agent(call) => author_run_agent(move call)?,
+        .Try { command, args, fixture } => {
+            let bundled = red.assets.Bundled.open() ?? fail Error { message: "invalid bundled index" }
+            let package = author_load(mut bundled, path)?
+            let plugin = author_prepare_entry(package)?
+            let scenario = author_try_fixture(move plugin, move command, move args, fixture)?
+            RunFixture.run(package.id, package.path, package.source, move scenario)?
+        },
+        .Check | .Test => author_check_or_test(path, check)?,
+    }
+}
+
+priv fn author_check_or_test(
+    path: str,
+    check: bool
+) -> std.json.Value needs { AuthorWorker } fails { Error } {
+    let bundled = red.assets.Bundled.open() ?? fail Error { message: "invalid bundled index" }
+    let package = author_load(mut bundled, path)?
+    let plugin = author_prepare_entry(package)?
+    defer LuaPlugin.close(move plugin)
+    let catalog = lua_catalog(mut bundled)
+    let languages = red.syntax.highlighter.LanguageStore.bundled()
+    defer red.syntax.highlighter.LanguageStore.close(move languages)
+    plugin.validate_sources(catalog, languages)?
+    if check {
+        author_check_report(plugin, package, catalog, languages, mut bundled)?
+    } else {
+        author_test_report(mut plugin, package, catalog, languages, mut bundled)?
+    }
+}
+
+priv fn author_prepare_entry(package: AuthorPackage) -> LuaPlugin needs { Loading } fails { Error } {
+    let observed = PluginInputs {}
+    let plugin = LuaPlugin.prepare(package.id, package.path, package.source, mut observed)?
+    errdefer LuaPlugin.close(move plugin)
+    if package.manifest is .Some(manifest) { plugin.validate_manifest(manifest)? }
+    move plugin
+}
+
+priv fn author_try_fixture(
+    move plugin: LuaPlugin,
+    move command: Option<str>,
+    move args: std.json.Value,
+    fixture: std.json.Value
+) -> Fixture needs { lua.Vm } fails { Error } {
+    defer LuaPlugin.close(move plugin)
+    let scenario = author_fixture(fixture)?
+    if command.is_some() { scenario.command = move command }
+    if !args.is_null() { scenario.args = move args }
+    move scenario
+}
+
+priv fn author_check_report(
+    plugin: LuaPlugin,
+    package: AuthorPackage,
+    catalog: red.assets.lua_catalog.Catalog,
+    languages: red.syntax.highlighter.LanguageStore,
+    mut bundled: red.assets.Bundled
+) -> std.json.Value needs { AuthorWorker } fails { Error } {
+    let fields = lua_description_fields(plugin, package.id)
+    fields.push(table_field("entry", .String(package.path.clone())))
+    let files: Vec<lua.Data> = []
+    for test_source in author_tests(package, mut bundled)? {
+        let tests = LuaPlugin.prepare_test(package.id, package.path, test_source)?
+        defer LuaPlugin.close(move tests)
+        tests.validate_sources(catalog, languages)?
+        files.push(.Object([
+            table_field("names", lua_test_names(tests)),
+            table_field("source", .String(test_source.0.clone())),
+        ]))
+    }
+    fields.push(table_field("test_files", .Array(move files)))
+    // serde_json::Value writes object keys in lexical order.
+    fields.sort_by { left, right => left.name.cmp(right.name) }
+    data_to_json(.Object(move fields))
+}
+
+priv fn author_test_report(
+    mut plugin: LuaPlugin,
+    package: AuthorPackage,
+    catalog: red.assets.lua_catalog.Catalog,
+    languages: red.syntax.highlighter.LanguageStore,
+    mut bundled: red.assets.Bundled
+) -> std.json.Value needs { AuthorWorker } fails { Error } {
+    let passed = plugin.run_tests(package.id, package.path, package.source)?
+    for test_source in author_tests(package, mut bundled)? {
+        let tests = LuaPlugin.prepare_test(package.id, package.path, test_source)?
+        defer LuaPlugin.close(move tests)
+        tests.validate_sources(catalog, languages)?
+        passed.append_move(tests.run_tests(package.id, package.path, package.source)?)
+    }
+    if passed.is_empty() {
+        fail Error { message: "no red.test declarations found. Add a test under tests/ or next to the command" }
+    }
+    let report = std.json.object()
+    report.push("id", .Str(package.id.clone()))
+    report.push("passed", std.json.Value.from_u64(passed.len()))
+    report.push("tests", data_to_json(string_array(passed)))
+    report.finish()
+}
+
+priv fn author_run_agent(move call: Invocation) -> std.json.Value needs { Loading } fails { Error } {
+    let observed = PluginInputs {}
+    let plugin = prepare_with("snapshot.lua", "snapshot.lua", call.source,
+        Inputs.frozen(move call.modules), mut observed)?
+    defer LuaPlugin.close(move plugin)
+    let .Some(index) = plugin.commands.find_index({ cmd => cmd.agent && cmd.name == call.command }) else {
+        fail Error { message: "no agent declaration" }
+    }
+    let command: view Command = plugin.commands[index]
+    let arguments = command.arguments(call.arguments)?
+    plugin.readonly = true
+    let values: Vec<lua.Value> = [.Table(plugin.red), .Data(data_from_json(arguments))]
+    let result = author_agent_drive(mut plugin.state, command.run, values, call.info) catch {
+        lua.Error { message } => fail Error { message },
+        _ => ?,
+    }
+    command.check_result(result)?
+    if result.encode().len() > AUTHOR_AGENT_RESULT_LIMIT {
+        fail Error { message: "agent result exceeds 64 KiB" }
+    }
+    let report = std.json.object()
+    report.push("command", .Str(move call.command))
+    report.push("generation", std.json.Value.from_u64(call.generation))
+    report.push("owner", .Str(move call.owner))
+    report.push("result", result)
+    report.finish()
+}
+
+priv fn author_agent_drive(
+    mut state: lua.State,
+    run: lua.Handle,
+    arguments: [lua.Value],
+    info: std.json.Value
+) -> std.json.Value needs { lua.Vm } fails { Error, lua.Error } {
+    state.begin_turn()?
+    let turn = state.start(run, arguments)?
+    for index in 0..MAX_HOST_CALLS {
+        match move turn {
+            .Finished(values) => return data_to_json(finished_value(mut state, values)?),
+            .Waiting { thread, values, .. } => {
+                let answer = author_agent_answer(mut state, move values, info) catch {
+                    error => {
+                        release_root(mut state, thread)
+                        fail error
+                    }
+                }
+                if index + 1 == MAX_HOST_CALLS {
+                    release_root(mut state, thread)
+                    break
+                }
+                turn = state.resume(thread, [.Data(move answer)])?
+            },
+        }
+    }
+    fail Error { message: "too many host calls in one turn" }
+}
+
+priv fn author_agent_answer(
+    mut state: lua.State,
+    move values: Vec<lua.Value>,
+    info: std.json.Value
+) -> lua.Data needs { lua.Vm } fails { Error } {
+    defer release_values(mut state, values)
+    let op = take_operation_name(mut values)?
+    let name = take_operation_name(mut values)?
+    require_readonly(op, name)?
+    let args = read_arguments(mut state, std.mem.take(mut values))?
+    match name {
+        "editor_info" => data_from_json(info),
+        "document_symbol_chain" => symbol_chain(args)?,
+        "blend_color" => blend_color(args),
+        "is_light_color" => {
+            let .Some((r, g, b)) = helper_color(args, 0) else { return .Bool(false) }
+            .Bool(red.theme.Color.Rgb { r, g, b }.is_light())
+        },
+        "trim" => .String(helper_trim(helper_string(args, "red::trim")?).to_owned()),
+        "lower" => .String(red.text.buffer.lowercase_name(helper_string(args, "red::lower")?)),
+        "is_whitespace" => .Bool(helper_trim(helper_string(args, "red::is_whitespace")?).is_empty()),
+        "utf8_byte_to_char_index" => byte_to_char_index(args)?,
+        _ => fail Error { message: "unknown Red host function `red::$name`" },
+    }
+}

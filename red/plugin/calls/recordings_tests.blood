@@ -1,0 +1,315 @@
+// Replay the Lua arguments from tools/recorder/red_parts/plugins/calls.rs.
+// Compare at the boundary between src/plugin/lua/mod.rs and runtime.rs.
+namespace red.plugin
+
+@derive(Copy)
+priv struct CallCounts {
+    priv read: u64 = 0
+    priv before_read: u64 = 0
+    priv differences: u64 = 0
+}
+
+priv enum CallRefusal {
+    MissingHandlers
+    ExpectedTable
+    EmptyPicker
+    EmptyComposer
+    ExpectedFunction(str)
+    Data(str)
+}
+
+// Keep counting after the first ten diagnostics.
+priv const CALL_DIFFERENCES: u64 = 10
+
+test "recorded editor calls" {
+    provide { std.sys.Host, lua.Vm } { check_calls(.Editor, 1476, 165)? }
+}
+
+test "recorded dialog calls" {
+    provide { std.sys.Host, lua.Vm } { check_calls(.Dialog, 3453, 426)? }
+}
+
+test "recorded surface calls" {
+    provide { std.sys.Host, lua.Vm } { check_calls(.Surface, 2746, 135)? }
+}
+
+test "recorded panel calls" {
+    provide { std.sys.Host, lua.Vm } { check_calls(.Panel, 3925, 240)? }
+}
+
+test "recorded agent calls" {
+    provide { std.sys.Host, lua.Vm } { check_calls(.Agent, 1125, 170)? }
+}
+
+test "recorded request calls" {
+    provide { std.sys.Host, lua.Vm } { check_calls(.Request, 3599, 170)? }
+}
+
+priv fn check_calls(
+    reader: CallReader,
+    read: u64,
+    before_read: u64
+) needs { std.sys.Fs, std.sys.Stdio, lua.Vm }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let counts = CallCounts {}
+    for line in std.sys.Fs.read_text(CALL_RECORDINGS)?.lines() {
+        let row = std.json.Cursor.new(line)
+        let name = row.field("name")?.as_str()?
+        let .Some(spec) = host_call(name) else { fail NotFound {} }
+        if spec.reader != reader { continue }
+
+        let cases = row.field("cases")?
+        while cases.next_elem()? is .Some(pair) {
+            let source = pair.index(0)?.as_str()?
+            let expected = pair.index(1)?.decode<std.json.Value>()?
+            let difference = check_call(spec, source, expected, mut counts) catch {
+                lua.Error { message } => .Some("Lua setup failed: $message"),
+                NotFound { .. } => .Some("unexpected recording: ${expected.encode()}"),
+            }
+            if difference is .Some(reason) {
+                if counts.differences < CALL_DIFFERENCES {
+                    std.sys.Stdio.eprintln("$name($source) — $reason")
+                }
+                counts.differences += 1
+            }
+        }
+    }
+    assert counts.differences == 0
+    assert counts.read == read
+    assert counts.before_read == before_read
+}
+
+// These are all the refusals in calls.jsonl before Runtime sees the data.
+// The single-plugin recordings contain no cross-owner failures.
+priv fn before_call(
+    expected: std.json.Value,
+    refusal: CallRefusal,
+    mut counts: CallCounts
+) -> Option<str> {
+    counts.before_read += 1
+    let message = match refusal {
+        .MissingHandlers => "missing handler table",
+        .ExpectedTable => "expected a handler table",
+        .EmptyPicker => "expected a picker callback",
+        .EmptyComposer => "expected a composer callback",
+        .ExpectedFunction(kind) => "error converting Lua $kind to function",
+        .Data(reason) => {
+            if !(reason is "cannot pass function as editor data"
+                | "item [1]: cannot pass function as editor data"
+                | "cannot pass number as editor data"
+                | "runtime error: expected a dense array"
+                | "error converting Lua string to &str (invalid utf-8 sequence of 1 bytes from index 0)") {
+                return .Some("unexpected Lua refusal: $reason")
+            }
+            reason.clone()
+        },
+    }
+    if expected == recorded_tag("error", .Str(message.clone())) { return .None }
+    .Some("expected ${expected.encode()}, got Lua refusal ${std.json.encode(message)}")
+}
+
+// ProcessManager::spawn runs after a successful decode. These diagnostics
+// require the plugin permissions and OS, so the reader must accept the call.
+priv fn after_spawn(message: str) -> bool {
+    message is "plugin `cases` failed to spawn `true`: No such file or directory (os error 2)"
+        | "plugin `cases` failed to spawn `no-such-program`: No such file or directory (os error 2)"
+        | "plugin `cases` is not allowed to run `text`"
+        | "plugin `cases` is not allowed to run `false`"
+        | "plugin process environment variable `PATH` is not allowed"
+}
+
+priv fn check_call(
+    spec: CallSpec,
+    source: str,
+    expected: std.json.Value,
+    mut counts: CallCounts
+) -> Option<str> needs { lua.Vm } fails { lua.Error, NotFound } {
+    // Closing this state drops all roots, including ignored extra arguments.
+    let state = lua.State.open(lua.Limits {})?
+    defer lua.State.close(move state)
+    let values = call_values(mut state, source)?
+    let handlers = call_handlers(mut state, spec, mut values) catch {
+        lua.Error { message } => fail lua.Error { message },
+        refusal => return before_call(expected, refusal, mut counts),
+    }
+    let args: Vec<lua.Data> = []
+    for value in values {
+        let arg = state.from_lua(value) catch {
+            lua.Error { message } => fail lua.Error { message },
+            refusal => {
+                let reason = if refusal.runtime {
+                    "runtime error: ${refusal.message()}"
+                } else {
+                    refusal.message()
+                }
+                return before_call(expected, .Data(move reason), mut counts)
+            },
+        }
+        args.push(move arg)
+    }
+
+    counts.read += 1
+    let result = if handlers is .Some(callbacks) {
+        try read_call(spec, args, .Some(callbacks))
+    } else {
+        try read_call(spec, args, .None)
+    }
+    compare_call(spec, expected, move result)?
+}
+
+// calls.rs appends a function for a request. The SDK consumes it before
+// conversion, so only the original expressions belong in the return list.
+// Lua preserves nil slots, table markers and the distinction between 2 and 2.0.
+priv fn call_values(
+    mut state: lua.State,
+    source: str
+) -> Vec<lua.Value> needs { lua.Vm } fails { lua.Error } {
+    let environment = state.base_environment()?
+    let red_table = state.create_table()?
+    state.install_data(red_table)?
+    state.set(environment, .Data(.String("red")), .Table(red_table), .Raw)?
+    let function = state.load("local function f() end\nreturn $source", "@cases.lua", environment)?
+    state.begin_turn()?
+    state.call(function, [])?
+}
+
+// dialog_handlers replaces the table by nil in place. OpenConfirm still
+// reads the options after that slot.
+priv fn call_handlers(
+    mut state: lua.State,
+    spec: CallSpec,
+    mut values: Vec<lua.Value>
+) -> Option<DialogHandlers> needs { lua.Vm } fails { lua.Error, CallRefusal } {
+    let .Some(index) = spec.handlers else { return .None }
+    let .Some(slot) = values.get_view(index) else { fail CallRefusal.MissingHandlers }
+    let .Table(table) = slot else { fail CallRefusal.ExpectedTable }
+    values[index] = .Data(.Nil)
+    if spec.name is "OpenPicker" | "OpenConfirm" {
+        let handlers = PickerHandlers {
+            selected: call_handler(mut state, table, "selected")?,
+            changed: call_handler(mut state, table, "changed")?,
+            query: call_handler(mut state, table, "query")?,
+            action: call_handler(mut state, table, "action")?,
+            cancelled: call_handler(mut state, table, "cancelled")?,
+        }
+        if handlers.is_empty() { fail CallRefusal.EmptyPicker }
+        return .Some(.Picker(move handlers))
+    }
+    let handlers = ComposerHandlers {
+        submitted: call_handler(mut state, table, "submitted")?,
+        cancelled: call_handler(mut state, table, "cancelled")?,
+    }
+    if handlers.is_empty() { fail CallRefusal.EmptyComposer }
+    .Some(.Composer(move handlers))
+}
+
+priv fn call_handler(
+    mut state: lua.State,
+    table: lua.Handle,
+    key: str
+) -> Option<Handler> needs { lua.Vm } fails { lua.Error, CallRefusal } {
+    match state.get(table, .Data(.String(key.clone())), .Raw)? {
+        .Data(.Nil) => .None,
+        .Function(function) => .Some(Handler {
+            dynamic: false, owner: "cases", generation: 1,
+            target: .Function { function, context: false }
+        }),
+        .Table(_) => fail CallRefusal.ExpectedFunction("table"),
+        .Data(.Int(_)) => fail CallRefusal.ExpectedFunction("integer"),
+        .Data(.Float(_)) => fail CallRefusal.ExpectedFunction("number"),
+        .Data(.Null) => fail CallRefusal.ExpectedFunction("lightuserdata"),
+        .Data(.Bool(_)) => fail CallRefusal.ExpectedFunction("boolean"),
+        .Data(.String(_)) | .Bytes(_) => fail CallRefusal.ExpectedFunction("string"),
+        _ => fail lua.Error { message: "unexpected handler in $key" },
+    }
+}
+
+priv fn compare_call(
+    spec: CallSpec,
+    expected: std.json.Value,
+    move result: Result<HostCall, Error>
+) -> Option<str> fails { NotFound } {
+    let spawned = spec.name == "SpawnProcess" && after_spawn(recorded_text(expected, "error"))
+    match move result {
+        .Err(error) => {
+            if !spawned && expected == recorded_tag("error", .Str(error.message.clone())) {
+                return .None
+            }
+            let wanted = if spawned { "successful decoding" } else { expected.encode() }
+            .Some("expected $wanted, got error ${std.json.encode(error.message)}")
+        },
+        .Ok(call) => {
+            if call.label() != spec.name { return .Some("got call ${call.label()}") }
+            if spawned { return .None }
+            let actual = recorded_requests(move call, spec.kind)
+            if expected.is_object() {
+                return .Some("expected ${expected.encode()}, got ${actual.encode()}")
+            }
+            let requests = without_runtime_id(spec, expected)?
+            call_difference(requests, actual, "requests")
+        },
+    }
+}
+
+// Drop only the generated number and the recorder's final echo of it.
+// In particular AgentPermissionResponse.request_id and numeric picker IDs
+// in update operations are arguments and stay in the comparison.
+priv fn without_runtime_id(
+    spec: CallSpec,
+    expected: std.json.Value
+) -> std.json.Value fails { NotFound } {
+    if spec.kind != .Request && spec.handlers.is_none() && spec.name != "OpenThemeBrowser" {
+        return expected.clone()
+    }
+    let first = expected.at(0)?
+    let .Object { keys, values } = first else { fail NotFound {} }
+    if keys.len() != 1 || expected.len() != 2 { fail NotFound {} }
+    let name = keys[0]
+    let payload = values[0]
+    let (id, request) = if spec.name == "GetEditorInfo" {
+        (payload.clone(), std.json.Value.Str(name.clone()))
+    } else if spec.name == "OpenThemeBrowser" {
+        let theme = payload.get("ThemeBrowser")?
+        if payload.len() != 1 || theme.len() != 1 { fail NotFound {} }
+        (theme.get("Open")?, recorded_tag(name, recorded_tag("ThemeBrowser", .Str("Open"))))
+    } else {
+        let key = if spec.kind == .Request { "request_id" } else { "handle" }
+        let fields = std.json.object()
+        let .Object { keys: names, values: items } = payload else { fail NotFound {} }
+        for i in 0..names.len() {
+            if names[i] != key { fields.push(names[i], items[i]) }
+        }
+        (payload.get(key)?, recorded_tag(name, fields.finish()))
+    }
+    let echo = recorded_tag("Action", recorded_tag("Print", .Str(id.encode())))
+    if id.as_i64().is_none() || expected.at(1)? != echo { fail NotFound {} }
+    recorded_list([move request])
+}
+
+// serde_json orders object keys. Compare by key, preserving array order,
+// numeric spelling and the distinction between null and an absent field.
+priv fn call_difference(
+    expected: std.json.Value,
+    actual: std.json.Value,
+    path: str
+) -> Option<str> {
+    if expected == actual { return .None }
+    if expected is .Object { keys, values } && actual.is_object() {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            let .Some(item) = actual.get_view(key) else { return .Some("missing $path.$key") }
+            let difference = call_difference(values[i], item, "$path.$key")
+            if difference.is_some() { return difference }
+        }
+        if actual.len() == keys.len() { return .None }
+    }
+    if expected is .List(items) && actual.is_array() && actual.len() == items.len() {
+        for i in 0..items.len() {
+            let .Some(item) = actual.at_view(i) else { return .Some("missing $path[$i]") }
+            let difference = call_difference(items[i], item, "$path[$i]")
+            if difference.is_some() { return difference }
+        }
+        return .None
+    }
+    .Some("$path expected ${expected.encode()}, got ${actual.encode()}")
+}

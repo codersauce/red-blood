@@ -1,0 +1,268 @@
+// Discovery and reloading from tests/rpc_connection.rs:153–314,401–519,
+// tests/rpc_connection/editor.rs:733 and src/plugin/registry.rs:4224.
+// Poll the staged connection where the Rust registry awaits activation.
+namespace red.plugin
+
+priv const RPC_TEST_DECLARATIONS: str = r#"{"protocol_version":1,"events":["file:saved"],"commands":[{"name":"RpcFail"},{"name":"RpcHello","metadata":{"title":"RPC hello","arguments":true}}]}"#
+
+test "Registry discovers and lazily executes an RPC command" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    let environment = std.sys.EnvMap.from([
+        ("PATH", "/fixture/bin"), ("RED_RPC_TEST_ALLOWED", "allowed"), ("RED_RPC_TEST_DENIED", "denied")
+    ])?
+    provide { RpcTestHost, std.sys.Env.Fixed(move environment), RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let permissions: std.BTreeMap<str, red.config.PluginPermissions> = std.BTreeMap.new()
+        permissions.insert("rpc-alias", red.config.PluginPermissions { inherit_env: ["RED_RPC_TEST_ALLOWED"] })
+        let runtime = Runtime.new(move permissions, red.assets.Bundled.open()?)
+        defer Runtime.close(move runtime)
+        let root = folder(dir, "rpc-alias")?
+        let marker = root.join_str("executed.json").to_str_lossy()
+        let source = rpc_test_package(marker)
+        let path = rpc_test_add(mut runtime, dir, "rpc-alias", source)?
+        rpc_test_lazy(mut runtime, script)?
+        rpc_test_environment(script, root, marker)?
+        rpc_test_execute(mut runtime, script)?
+        assert registry_status(runtime, "rpc-alias")? == .Active
+
+        std.sys.write_text(path, "not valid toml = [")?
+        runtime.reload()?
+        assert registry_status(runtime, "rpc-alias")? is .ActiveWithReloadError { .. }
+        std.sys.write_text(path, source)?
+        runtime.deactivate_all()?
+        rpc_test_retire(mut runtime, script, 0)
+        assert !runtime.has_rpc_retirements()
+    }
+}
+
+test "Registry rejects mismatched commands before initialized or execution" {
+    let source = rpc_test_package("executed.json").replace("RpcHello", "RpcMismatch")
+    provide { RpcTestHost, std.sys.Env.Empty } {
+        let script = RpcTestScript {}
+        defer rpc_test_release(move script)
+        provide { RpcTestPrograms(script) } {
+            let dir = package_test_root()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let runtime = registry_runtime()?
+            defer Runtime.close(move runtime)
+            let _ = rpc_test_add(mut runtime, dir, "rpc-alias", source)?
+            runtime.initialize()?
+            runtime.execute("RpcMismatch")?
+            rpc_test_handshake(mut runtime, script)?
+            assert registry_diagnostic(runtime, "rpc-alias", "activation")?.contains("commands do not match")
+            rpc_test_quiet(script, 0)
+        }
+    }
+}
+
+test "Registry rejects mismatched events and unsupported event names" {
+    for event in ["editor:ready", "cursor:moved"] {
+        let source = rpc_test_package("executed.json").replace("file:saved", event)
+        let script = RpcTestScript {}
+        defer rpc_test_release(move script)
+        provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+            let dir = package_test_root()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let runtime = registry_runtime()?
+            defer Runtime.close(move runtime)
+            let _ = rpc_test_add(mut runtime, dir, "rpc-alias", source)?
+            runtime.initialize()?
+            runtime.notify(event, recorded_object([]))?
+            if event == "editor:ready" {
+                rpc_test_handshake(mut runtime, script)?
+                runtime.execute("RpcHello")?
+                assert registry_diagnostic(runtime, "rpc-alias", "activation")?.contains("events do not match")
+                rpc_test_quiet(script, 0)
+            } else {
+                let assert .Quarantined { diagnostic, .. } = registry_status(runtime, "rpc-alias")?
+                assert diagnostic.contains("not supported by protocol version 1")
+                assert script.programs.with({ programs => programs.is_empty() })
+            }
+        }
+    }
+}
+
+test "Metadata quarantine watches missing RPC executable" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        write_file(root, "red-plugin.toml", """
+            [plugin]
+            id="probe"
+            name="Probe"
+            red_api="$CURRENT_API"
+            version="0.1.0"
+            [rpc]
+            command="bin/tool"
+            """)?
+        let record = PluginRecord {
+            name: "probe", path: dir.join("red-plugin.toml")?, kind: .JsonRpc
+        }
+        defer close_record(move .Some(move record))
+        let bundled = red.assets.Bundled.open()?
+        assert (try inspect_plugin(mut record, mut bundled)).is_err()
+        assert !record.inputs.changed()
+        write_file(root, "bin/tool", "")?
+        assert record.inputs.changed()
+        assert (try inspect_plugin(mut record, mut bundled)).is_ok()
+    }
+}
+
+test "Reload initialization and retirement keep input responsive" {
+    let script = RpcTestScript {}
+    defer rpc_test_release(move script)
+    provide { RpcTestHost, std.sys.Env.Empty, RpcTestPrograms(script) } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let path = rpc_test_editor(mut runtime, dir)?
+        rpc_test_active(mut runtime, script, "RpcWait")?
+        let source = std.sys.Fs.read_text(path)?
+        let generation = source.replace(r#""--editor-fixture""#, r#""--editor-fixture","--generation=B""#)
+        replace_registry_file(path, "$generation\n# Delayed lifecycle reload.\n")?
+        registry_poll(mut runtime)
+        rpc_test_poll(mut runtime)
+        let _ = rpc_test_method(script, 1, "initialize")
+        rpc_test_generation(script, 1, "B")?
+
+        // B has not answered. A can still run its second command.
+        let old = rpc_test_start(mut runtime, "RpcWait")?
+        rpc_test_done(mut runtime, script, 0, "RpcWait")
+        assert !old.is_pending(runtime.registry())
+        replace_registry_file(path, generation.replace("--generation=B", "--generation=C"))?
+        registry_poll(mut runtime)
+        rpc_test_activate(mut runtime, script, 2, RPC_TEST_SLOW)
+        rpc_test_generation(script, 2, "C")?
+        assert !old.is_current(runtime.registry())
+        assert runtime.has_rpc_retirements()
+        assert script.programs.with({ programs => !programs[0].writes.is_empty() })
+
+        // A has not answered shutdown. C can already run its first command.
+        let current = rpc_test_start(mut runtime, "RpcWait")?
+        rpc_test_done(mut runtime, script, 2, "RpcWait")
+        assert !current.is_pending(runtime.registry())
+        rpc_test_retire(mut runtime, script, 0)
+        assert !runtime.has_rpc_retirements()
+    }
+}
+
+priv fn rpc_test_package(marker: str) -> str {
+    let source = package_header("rpc-test", "RPC Test", "0.1.0", "^0.19.0")
+    source.push("""
+        [rpc]
+        command = "rpc-test"
+        args = ["--registry-fixture", ${std.json.encode(marker)}]
+
+        [activation]
+        commands = ["RpcFail", "RpcHello"]
+        events = ["file:saved"]
+        """)
+    move source
+}
+
+priv fn rpc_test_lazy(
+    mut runtime: Runtime,
+    script: RpcTestScript
+) needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    runtime.initialize()?
+    runtime.reload()?
+    assert registry_status(runtime, "rpc-alias")? == .Pending
+    runtime.notify("editor:ready", recorded_object([]))?
+    assert registry_status(runtime, "rpc-alias")? == .Pending
+    assert script.programs.with({ programs => programs.is_empty() })
+
+    let payload = std.json.Value.parse(r#"{"file":"notes.txt","buffer_index":2,"document_id":7}"#)?
+    runtime.notify("file:saved", payload)?
+    assert registry_status(runtime, "rpc-alias")? == .Pending
+    // An event started this activation, so a command cannot queue behind it.
+    rpc_test_handshake(mut runtime, script)?
+    rpc_test_frame(rpc_test_notification(script, 0, "initialized"), "{}")
+    let event = rpc_test_notification(script, 0, "event/notify")
+    assert event.get("name")? == .Str("file:saved")
+    assert same_host_json(payload, event.get("payload")?)
+    assert registry_status(runtime, "rpc-alias")? == .Active
+}
+
+priv fn rpc_test_handshake(
+    mut runtime: Runtime,
+    script: RpcTestScript
+) needs { PluginHost, std.r#test.Asserts } fails { NotFound } {
+    rpc_test_poll(mut runtime)
+    let frame = rpc_test_method(script, 0, "initialize")
+    let params = frame.get("params")?
+    assert params.get("plugin_id")? == .Str("rpc-test")
+    let methods: Vec<str> = [
+        "red/DocumentCreate", "red/DocumentShow", "red/DocumentWatch",
+        "red/DocumentUnwatch", "red/DocumentSnapshot", "red/DocumentApply",
+        "red/DocumentUndo", "red/ConfigGet", "red/StorageGet", "red/StorageSet",
+        "red/StorageDelete", "red/TextPanelCreate", "red/TextPanelSetActions",
+        "red/TextPanelSetContent", "red/TextPanelFocus", "red/TextPanelDispose",
+        "red/ClipboardWrite", "red/MessageShow", "red/IssuePublish", "red/IssueResolve",
+        "red/StatuslineSet", "red/StatuslineClear", "red/PickerOpen"
+    ]
+    assert params.get("host_methods")? == recorded_scalar(methods)
+    rpc_test_reply(script, 0, frame, RPC_TEST_DECLARATIONS)
+    rpc_test_poll(mut runtime)
+}
+
+priv fn rpc_test_environment(
+    script: RpcTestScript,
+    root: std.path.OsPath,
+    marker: str
+) needs { std.r#test.Asserts } fails { std.Malformed } {
+    let spec = script.programs.with { programs => programs[0].spec.clone() }
+    assert spec.cwd == .Some(root.clone())
+    assert [arg.to_str()? for arg in spec.argv] == ["rpc-test", "--registry-fixture", marker.clone()]
+    let assert .Replace(entries) = spec.env
+    let variables: Map<str, str> = []
+    for entry in entries { variables.insert(entry.key.to_str()?, entry.value.to_str()?) }
+    assert variables.lookup("RED_RPC_TEST_ALLOWED") == .Some("allowed")
+    assert !variables.contains("RED_RPC_TEST_DENIED")
+    assert variables.contains("PATH")
+}
+
+priv fn rpc_test_execute(
+    mut runtime: Runtime,
+    script: RpcTestScript
+) needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound } {
+    runtime.execute("RpcHello one two")?
+    rpc_test_poll(mut runtime)
+    let hello = rpc_test_method(script, 0, "command/execute")
+    rpc_test_frame(hello.get("params")?, r#"{"name":"RpcHello","args":["one","two"],"raw_args":"one two"}"#)
+    rpc_test_send(script, 0, """
+        {"jsonrpc":"2.0","id":"plugin-document","method":"red/DocumentSnapshot","params":{}}
+        """.trim())
+    rpc_test_poll(mut runtime)
+    let response = rpc_test_receive(script, 0)
+    assert response.get("id")? == .Str("plugin-document")
+    assert response.get("error")?.get("code")?.as_i64() == .Some(-32601)
+    rpc_test_reply(script, 0, hello, r#"{"message":"hello from RPC"}"#)
+    rpc_test_poll(mut runtime)
+    expect_registry_print(mut runtime, "hello from RPC")
+    assert registry_status(runtime, "rpc-alias")? == .Active
+
+    runtime.execute("RpcFail")?
+    rpc_test_poll(mut runtime)
+    let command = rpc_test_method(script, 0, "command/execute")
+    assert command.get("params")?.get("name")? == .Str("RpcFail")
+    let id = command.get("id")?.encode()
+    rpc_test_send(script, 0, """
+        {"jsonrpc":"2.0","id":$id,"error":{"code":-32001,"message":"fixture failure"}}
+        """.trim())
+    rpc_test_poll(mut runtime)
+    // src/plugin/registry.rs:1784–1788 and src/plugin/rpc.rs:104–106
+    assert registry_warning(mut runtime) == "RPC error -32001: fixture failure"
+}
+
+priv fn rpc_test_generation(
+    script: RpcTestScript,
+    id: u64,
+    generation: str
+) needs { std.r#test.Asserts } fails { std.Malformed } {
+    let argv = script.programs.with { programs => programs[id].spec.argv.clone() }
+    assert argv[2].to_str()? == "--generation=$generation"
+}

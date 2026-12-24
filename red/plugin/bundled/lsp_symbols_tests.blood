@@ -1,0 +1,488 @@
+// LSP symbols tests from src/plugin/runtime.rs.
+namespace red.plugin
+
+@derive(Copy)
+priv enum SymbolSource { Document, References, Workspace }
+
+priv struct SymbolBatch {
+    priv items: Vec<red.config.PickerItem> = []
+    priv status: Option<str> = .None
+    priv busy: bool = true
+}
+
+test "LSP symbols annotations preserve all command discovery metadata" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        let commands = runtime.registered_commands()
+        let names = [command.name.clone() for command in commands]
+        assert names == ["LspDocumentSymbols", "LspReferences", "LspWorkspaceSymbols"]
+        assert commands[0].plugin == "lsp_symbols"
+        assert commands[0].metadata.title == .Some("Show document symbols")
+        assert commands[0].metadata.category == .Some("LSP")
+        assert commands[0].metadata.description == .Some("Find symbols in the current document")
+        assert commands[0].metadata.aliases == ["outline", "symbols"]
+        assert commands[1].metadata.aliases == ["usages", "references"]
+        assert commands[2].metadata.aliases == ["symbols"]
+        assert commands[0].metadata.r#scope == .Global
+        assert commands[1].metadata.r#scope == .Editor
+        assert commands[2].metadata.r#scope == .Global
+    }
+}
+
+test "LSP symbols requests document symbols and opens picker" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspDocumentSymbols")?
+        let assert .Call { call: .DocumentSymbols(.None), reply: .Result(id), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, id, sample_symbol_payload(false))?
+        let assert .Call { owner, call: .OpenPicker { title, items, options }, reply: .Picker(handle) } = next_effect(mut runtime)?
+        assert owner == "lsp_symbols"
+        assert title == "Document Symbols"
+        assert options.item_layout == .LabelFirst
+        assert items[0].label == "main"
+        assert items[0].annotation == .Some("fn()")
+        assert items[0].detail == .Some("5:4")
+        assert items[0].kind == .Some("Function")
+        assert items[0].data.get("tree")? == .Bool(true)
+        let symbol = items[0].data.get("symbol")?
+        assert symbol.get("id")? == .Str("root:0:main")
+        assert (symbol.get("parent_id") ?? .Null) == .Null
+        assert runtime.picker_plugin(handle) == .Some("lsp_symbols")
+    }
+}
+
+test "LSP document symbols preserve nested picker tree metadata" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspDocumentSymbols")?
+        let assert .Call { call: .DocumentSymbols(_), reply: .Result(id), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, id, sample_symbol_payload(true))?
+        let assert .Call { call: .OpenPicker { items, .. }, .. } = next_effect(mut runtime)?
+        assert items.len() == 2
+        assert items[0].data.get("tree")? == .Bool(true)
+        assert items[0].data.get("symbol")?.get("id")? == .Str("root:0:main")
+        assert items[1].label == "helper"
+        assert items[1].detail == .Some("13:4")
+        assert items[1].data.get("tree")? == .Bool(true)
+        assert items[1].data.get("symbol")?.get("id")? == .Str("root:0:main:0:helper")
+        assert items[1].data.get("symbol")?.get("parent_id")? == .Str("root:0:main")
+    }
+}
+
+test "LSP document symbols warns when no symbols are available" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspDocumentSymbols")?
+        let assert .Call { call: .DocumentSymbols(_), reply: .Result(id), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, id, symbol_payload(0))?
+        let assert .Action(.Messages(.PrintWarning(message))) = next_effect(mut runtime)?
+        assert message == "No document symbols found"
+    }
+}
+
+test "LSP symbols batches pathological document symbol results" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspDocumentSymbols")?
+        let assert .Call { call: .DocumentSymbols(_), reply: .Result(id), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, id, symbol_payload(4097))?
+        let assert .Call { call: .OpenPicker { items, options, .. }, reply: .Picker(handle), .. } = next_effect(mut runtime)?
+        assert items.is_empty()
+        assert options.status == .Some("Loading 0/4097 symbols")
+        assert options.item_layout == .LabelFirst
+        let result = symbol_batches(mut runtime, handle, .Document)?
+        assert result.items.len() == 4096
+        assert result.items[4095].label == "symbol_4095"
+        assert result.items[4095].detail == .Some("4096:4")
+        assert result.status == .Some("4096 symbols (results truncated: first 4096 of 4097)")
+
+        let count = pending_timeout_count(runtime)
+        call_command(mut runtime, "LspDocumentSymbols")?
+        expect_picker_close(mut runtime, handle)
+        let assert .Call { call: .DocumentSymbols(_), reply: .Result(second), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, second, symbol_payload(65))?
+        let replacement = open_picker_handle(mut runtime)?
+        assert pending_timeout_count(runtime) == count + 1
+        let _ = call_picker(mut runtime, replacement, .Cancelled)?
+        assert pending_timeout_count(runtime) == count
+        assert runtime.picker_plugin(replacement).is_none()
+        assert !call_picker(mut runtime, replacement, .Cancelled)?
+    }
+}
+
+test "LSP references waits for active server progress before requesting" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        symbol_progress(mut runtime, "begin")?
+        call_command(mut runtime, "LspReferences")?
+        let assert .Call { call: .OpenPicker { items, options, .. }, reply: .Picker(handle), .. } = next_effect(mut runtime)?
+        assert items.is_empty()
+        assert options.status == .Some("Waiting for language server…")
+        assert options.busy
+        assert runtime.try_recv_request().is_none()
+        symbol_progress(mut runtime, "end")?
+        check_picker_status(mut runtime, handle, .Some("Fetching references…"))?
+        check_busy(mut runtime, handle, true)?
+        assert next_effect(mut runtime)? is .Call { call: .References(true), .. }
+    }
+}
+
+test "LSP references warns after a final empty result" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspReferences")?
+        let handle = open_picker_handle(mut runtime)?
+        let assert .Call { call: .References(_), reply: .Result(id), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, id, reference_payload(0))?
+        expect_picker_close(mut runtime, handle)
+        let assert .Action(.Messages(.PrintWarning(message))) = next_effect(mut runtime)?
+        assert message == "No references found"
+    }
+}
+
+test "LSP references retries empty and timed out results after progress" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspReferences")?
+        let handle = open_picker_handle(mut runtime)?
+        let assert .Call { call: .References(_), reply: .Result(id), .. } = next_effect(mut runtime)?
+        let request = id
+        for response in [reference_payload(0), r#"{"ok":false,"error":"LSP request timed out after 30s"}"#] {
+            symbol_progress(mut runtime, "begin")?
+            resolve(mut runtime, request, response)?
+            check_picker_status(mut runtime, handle, .Some("Waiting for language server…"))?
+            check_busy(mut runtime, handle, true)?
+            symbol_progress(mut runtime, "end")?
+            check_picker_status(mut runtime, handle, .None)?
+            check_busy(mut runtime, handle, true)?
+            let assert .Call { call: .References(_), reply: .Result(retry), .. } = next_effect(mut runtime)?
+            request = retry
+        }
+        assert call_picker(mut runtime, handle, .Cancelled)?
+    }
+}
+
+test "LSP symbols batches pathological reference results" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspReferences")?
+        let assert .Call { call: .OpenPicker { title, items, options }, reply: .Picker(handle), .. } = next_effect(mut runtime)?
+        assert title == "References"
+        assert items.is_empty()
+        assert options.status == .Some("Fetching references…")
+        assert options.busy
+        assert options.item_layout == .LabelFirst
+        let assert .Call { call: .References(true), reply: .Result(id), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, id, reference_payload(4097))?
+        check_picker_status(mut runtime, handle, .Some("Loading 0/4097 references"))?
+        let result = symbol_batches(mut runtime, handle, .References)?
+        assert result.items.len() == 4096
+        assert result.items[4095].label == "reference_4095.rs:4096:2"
+        assert result.items[4095].annotation == .Some("src")
+        assert result.items[4095].data.get("search_path")? == .Str("src/reference_4095.rs:4096:2")
+        assert result.status == .Some("4096 references (results truncated: first 4096 of 4097)")
+        assert !result.busy
+        assert runtime.poll_timer_callbacks().is_empty()
+        assert call_picker(mut runtime, handle, .Cancelled)?
+    }
+}
+
+test "LSP symbols workspace query updates picker" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        let count = pending_timeout_count(runtime)
+        call_command(mut runtime, "LspWorkspaceSymbols")?
+        let assert .Call { call: .OpenPicker { title, options, .. }, reply: .Picker(handle), .. } = next_effect(mut runtime)?
+        assert title == "Workspace Symbols"
+        assert !options.external_filter
+        assert options.busy
+        assert options.item_layout == .LabelFirst
+        let assert .Call { call: .WorkspaceSymbols(query), reply: .Result(initial), .. } = next_effect(mut runtime)?
+        assert query == ""
+        let _ = call_picker(mut runtime, handle, .Query("mai"))?
+        let _ = call_picker(mut runtime, handle, .Query("main"))?
+        assert pending_timeout_count(runtime) == count + 1
+        assert runtime.try_recv_request().is_none()
+        resolve(mut runtime, initial, symbol_payload(2))?
+        assert runtime.try_recv_request().is_none()
+
+        let searching = Option.Some("Searching workspace symbols")
+        let id = workspace_query(mut runtime, handle, "main", searching)?
+        resolve(mut runtime, id, sample_symbol_payload(false))?
+        let items = picker_items(mut runtime, handle)?
+        assert items[0].label == "main"
+        assert items[0].kind == .Some("Function")
+        assert items[0].detail == .Some("src/main.rs:5:4")
+        assert items[0].data.get("tree")? == .Bool(false)
+        check_picker_status(mut runtime, handle, .Some("1 symbols"))?
+        check_busy(mut runtime, handle, false)?
+
+        let _ = call_picker(mut runtime, handle, .Query("later"))?
+        let late = workspace_query(mut runtime, handle, "later", searching)?
+        let _ = call_picker(mut runtime, handle, .Cancelled)?
+        resolve(mut runtime, late, sample_symbol_payload(false))?
+        assert runtime.picker_plugin(handle).is_none()
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "LSP symbols workspace symbols survive results larger than the picker" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        let result = settle_workspace_symbols(mut runtime, 20000)?
+        assert result.items.len() == 4096
+        assert result.items[4095].label == "symbol_4095"
+        assert result.status == .Some("4096 symbols (results truncated: first 4096 of 20000; type to narrow)")
+    }
+}
+
+test "Workspace symbols that barely fit the plugin heap are trimmed before delivery" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        let result = settle_workspace_symbols(mut runtime, 28000)?
+        assert result.items.len() == 4096
+        assert result.status == .Some("4096 symbols (results truncated: first 4096 of 28000; type to narrow)")
+    }
+}
+
+test "Workspace symbols larger than the plugin heap are trimmed before delivery" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        let result = settle_workspace_symbols(mut runtime, 60000)?
+        assert result.items.len() == 4096
+        assert result.items[4095].label == "symbol_4095"
+        assert result.status == .Some("4096 symbols (results truncated: first 4096 of 60000; type to narrow)")
+    }
+}
+
+test "LSP symbols workspace batch keeps previous items until replacement arrives" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspWorkspaceSymbols")?
+        let handle = open_picker_handle(mut runtime)?
+        let assert .Call { call: .WorkspaceSymbols(_), reply: .Result(initial), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, initial, sample_symbol_payload(false))?
+        assert picker_items(mut runtime, handle)?.len() == 1
+        check_picker_status(mut runtime, handle, .None)?
+        check_busy(mut runtime, handle, false)?
+        let _ = call_picker(mut runtime, handle, .Query("symbol"))?
+        let id = workspace_query(mut runtime, handle, "symbol", .None)?
+        resolve(mut runtime, id, symbol_payload(65))?
+        check_picker_status(mut runtime, handle, .Some("Loading 0/65 symbols"))?
+        assert runtime.try_recv_request().is_none()
+        for count in [64u64, 65] {
+            single_timer(mut runtime)?
+            assert picker_items(mut runtime, handle)?.len() == count
+            check_picker_status(mut runtime, handle, .None)?
+        }
+        check_busy(mut runtime, handle, false)?
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "LSP symbols picker selection opens symbol location" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspDocumentSymbols")?
+        let assert .Call { call: .DocumentSymbols(_), reply: .Result(id), .. } = next_effect(mut runtime)?
+        resolve(mut runtime, id, sample_symbol_payload(false))?
+        let (handle, item) = expect_picker(mut runtime)
+        let _ = call_picker(mut runtime, handle, .Selected(move item))?
+        let assert .Call { call: .OpenLocation { location, target }, .. } = next_effect(mut runtime)?
+        assert location.path == "src/main.rs"
+        assert location.line == 4
+        assert location.column == 3
+        assert location.column_encoding == .Utf16
+        assert target == .Current
+        assert runtime.picker_plugin(handle).is_none()
+    }
+}
+
+test "LSP symbols reference picker ignores replaced request and opens selection" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = symbol_runtime()?
+        defer Runtime.close(move runtime)
+        call_command(mut runtime, "LspReferences")?
+        let stale = open_picker_handle(mut runtime)?
+        let assert .Call { call: .References(true), reply: .Result(old), .. } = next_effect(mut runtime)?
+        call_command(mut runtime, "LspReferences")?
+        expect_picker_close(mut runtime, stale)
+        let handle = open_picker_handle(mut runtime)?
+        let assert .Call { call: .References(_), reply: .Result(id), .. } = next_effect(mut runtime)?
+        let payload = """
+            {"ok":true,"file":"src/main.rs","position":{"line":4,"character":3},"total":3,
+            "references":[{"file":"src/main.rs","range":{"start":{"line":4,"character":3},
+            "end":{"line":4,"character":7}}},{"file":"src/lib.rs","range":{"start":{"line":8,
+            "character":2},"end":{"line":8,"character":6}}},{"file":"tests/example.rs",
+            "range":{"start":{"line":12,"character":1},"end":{"line":12,"character":5}}}]}
+            """
+        resolve(mut runtime, old, payload)?
+        assert runtime.try_recv_request().is_none()
+        resolve(mut runtime, id, payload)?
+        let items = picker_items(mut runtime, handle)?
+        assert items.len() == 2
+        assert items[0].label == "lib.rs:9:3"
+        assert items[0].annotation == .Some("src")
+        assert items[0].data.get("search_path")? == .Str("src/lib.rs:9:3")
+        let item = items[0].clone()
+        check_picker_status(mut runtime, handle, .Some("2 references"))?
+        check_busy(mut runtime, handle, false)?
+        let _ = call_picker(mut runtime, handle, .Selected(move item))?
+        let assert .Call { call: .OpenLocation { location, target }, .. } = next_effect(mut runtime)?
+        assert location.path == "src/lib.rs"
+        assert location.line == 8
+        assert location.column == 2
+        assert location.column_encoding == .Utf16
+        assert target == .Current
+        assert runtime.picker_plugin(handle).is_none()
+    }
+}
+
+priv fn symbol_runtime() -> Runtime
+    needs { PluginHost, std.r#test.Asserts } fails { Error, std.json.Bad, std.Malformed } {
+    let runtime = test_runtime()?
+    errdefer Runtime.close(move runtime)
+    load_bundled(mut runtime, "lsp_symbols")?
+    let id = expect_config(mut runtime, "plugin_config")
+    resolve(mut runtime, id, r#"{"value":{"lsp_symbols":{"icons":{"enabled":true,"overrides":{}}}}}"#)?
+    move runtime
+}
+
+priv fn sample_symbol_payload(nested: bool) -> str {
+    let child = if nested {
+        """
+            ,{"id":"root:0:main:0:helper","parent_id":"root:0:main","name":"helper",
+            "detail":"fn()","kind":12,"kind_name":"Function","file":"src/main.rs",
+            "range":{"start":{"line":4,"character":0},"end":{"line":6,"character":1}},
+            "selection_range":{"start":{"line":12,"character":3},"end":{"line":4,"character":7}},"depth":1}
+            """
+    } else { "" }
+    """
+        {"ok":true,"total":1,"symbols":[{"id":"root:0:main","parent_id":null,"name":"main",
+        "detail":"fn()","kind":12,"kind_name":"Function","file":"src/main.rs",
+        "range":{"start":{"line":4,"character":0},"end":{"line":6,"character":1}},
+        "selection_range":{"start":{"line":4,"character":3},"end":{"line":4,"character":7}},"depth":0}$child]}
+        """
+}
+
+// Bound generation at the largest heap-pressure case in runtime.rs.
+priv fn symbol_payload(count: u64) -> str requires count <= 60_000 {
+    let result = "{\"ok\":true,\"total\":$count,\"symbols\":["
+    for i in 0..count {
+        if i > 0 { result.push(",") }
+        result.push("""
+            {"id":"root:$i:symbol_$i","parent_id":null,"name":"symbol_$i","detail":"fn()",
+            "kind":12,"kind_name":"Function","file":"src/editor.rs",
+            "range":{"start":{"line":$i,"character":0},"end":{"line":$i,"character":10}},
+            "selection_range":{"start":{"line":$i,"character":3},"end":{"line":$i,"character":9}},
+            "depth":0}
+            """)
+    }
+    result.push("]}")
+    move result
+}
+
+priv fn reference_payload(count: u64) -> str requires count <= 4097 {
+    let rows: Vec<str> = []
+    for i in 0..count {
+        rows.push("""
+            {"file":"src/reference_$i.rs","range":{"start":{"line":$i,"character":1},
+            "end":{"line":$i,"character":4}}}
+            """)
+    }
+    """
+        {"ok":true,"file":"src/main.rs","position":{"line":0,"character":0},
+        "total":$count,"references":[${std.text.join(rows, ",")}]}
+        """
+}
+
+priv fn symbol_progress(mut runtime: Runtime, kind: str) needs { PluginHost } fails { Error, std.json.Bad } {
+    notify(mut runtime, "lsp:progress", """
+        {"token":"index","kind":"$kind","lsp_client":{"name":"rust_analyzer","workspace_root":"/repo"}}
+        """)?
+}
+
+priv fn workspace_query(
+    mut runtime: Runtime,
+    handle: red.config.PickerHandle,
+    expected: str,
+    status: Option<str>
+) -> RequestId needs { PluginHost, std.sys.Clock.TestControl, std.r#test.Asserts }
+    fails { Error, NotFound, std.json.Bad } {
+    std.sys.Clock.Test.advance(std.time.millis(120))
+    single_timer(mut runtime)?
+    check_busy(mut runtime, handle, true)?
+    check_picker_status(mut runtime, handle, status)?
+    let assert .Call { call: .WorkspaceSymbols(query), reply: .Result(id), .. } = next_effect(mut runtime)?
+    assert query == expected
+    id
+}
+
+priv fn settle_workspace_symbols(mut runtime: Runtime, count: u64) -> SymbolBatch
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    call_command(mut runtime, "LspWorkspaceSymbols")?
+    let handle = open_picker_handle(mut runtime)?
+    let assert .Call { call: .WorkspaceSymbols(query), reply: .Result(id), .. } = next_effect(mut runtime)?
+    assert query == ""
+    assert answer_request(mut runtime, id, std.json.Value.parse(symbol_payload(count))?)?
+    let result = symbol_batches(mut runtime, handle, .Workspace)?
+    assert !result.busy
+    assert call_picker(mut runtime, handle, .Cancelled)?
+    move result
+}
+
+priv fn symbol_batches(
+    mut runtime: Runtime,
+    handle: red.config.PickerHandle,
+    source: SymbolSource
+) -> SymbolBatch needs { PluginHost, std.r#test.Asserts } fails { Error, std.json.Bad } {
+    let result = SymbolBatch {}
+    // Workspace results may finish on delivery. The other pickers require a timer per batch.
+    for _ in 0u64..80 {
+        if !(source is .Workspace) {
+            let callbacks = runtime.poll_timer_callbacks()
+            assert !callbacks.is_empty()
+            for callback in callbacks {
+                let assert .TimeoutCallback(timer) = callback
+                notify(mut runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(timer)}}")?
+            }
+        }
+        while runtime.try_recv_request() is .Some(request) {
+            match move request {
+                .Call { call: .UpdatePickerItems { id, items }, .. } => {
+                    assert id == handle.value
+                    result.items = move items
+                },
+                .Call { call: .UpdatePickerStatus { id, status }, .. } => {
+                    assert id == handle.value
+                    result.status = move status
+                },
+                .Call { call: .UpdatePickerBusy { id, busy }, .. } if !(source is .Document) => {
+                    assert id == handle.value
+                    result.busy = busy
+                },
+                _ => { assert false },
+            }
+        }
+        if source is .Workspace {
+            if !result.busy { break }
+            notify_due_timers(mut runtime)?
+        } else if result.items.len() == 4096 { break }
+    }
+    move result
+}

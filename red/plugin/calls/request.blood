@@ -1,0 +1,473 @@
+// Request arguments from src/plugin/runtime.rs. See CallReader.Request.
+// The nested snapshot readers follow src/plugin/host.rs, window.rs and plugin/panel.rs.
+namespace red.plugin
+
+priv fn read_request_call(name: str, args: [lua.Data]) -> HostCall fails { Error } {
+    match name {
+        "GetViewportLayout" => .GetViewportLayout,
+        "InlayHints" => {
+            if args.len() == 0 { return .InlayHints(.None) }
+            .InlayHints(.Some(decode_range(args[0])?))
+        },
+        "GetEditorInfo" => .GetEditorInfo,
+        "EditHistory" => .EditHistory(string_arg(args, 0)),
+        "GetCursorPosition" => .GetCursorPosition,
+        "GetCursorDisplayColumn" => .GetCursorDisplayColumn,
+        "GetBufferText" => .GetBufferText {
+            start_line: u64_arg(args, 0), end_line: u64_arg(args, 1)
+        },
+        "GetSelection" => .GetSelection,
+        "GetAgentContext" => .GetAgentContext,
+        "OpenScratchBuffer" => .OpenScratchBuffer {
+            name: text_arg(args, 0), text: text_arg(args, 1),
+            syntax: argument_field(args, 2, "syntax"),
+            submit_command: argument_field(args, 2, "submit"),
+            cancel_command: argument_field(args, 2, "cancel")
+        },
+        "OpenReadonlySplit" => readonly_split(args)?,
+        "GetConfig" => .GetConfig(string_arg(args, 0)),
+        "GetStorage" => .GetStorage(require_string_arg(args, 0, "GetStorage requires a storage key")?),
+        "GetEditorState" => .GetEditorState,
+        "RestoreEditorState" => {
+            let snapshot = require_arg(args, 0, "RestoreEditorState requires a snapshot")?
+            .RestoreEditorState(decode_editor_state(snapshot)?)
+        },
+        "GetWindows" => .GetWindows,
+        _ => read_display_request(name, args)?,
+    }
+}
+
+priv fn read_display_request(name: str, args: [lua.Data]) -> HostCall fails { Error } {
+    match name {
+        "DocumentSymbols" => .DocumentSymbols(u64_arg(args, 0)),
+        "WorkspaceSymbols" => .WorkspaceSymbols(text_arg(args, 0)),
+        "References" => .References(bool_arg(args, 0, true)),
+        "ResolveThemeStyle" => {
+            let spec = require_arg(args, 0, "ResolveThemeStyle requires a style spec")?
+            .ResolveThemeStyle(decode_theme_style(spec)?)
+        },
+        "ListRuntimeAssets" => {
+            let kind = string_arg(args, 0) ?? "themes"
+            match kind {
+                "plugin" | "plugins" => .ListRuntimeAssets(.Plugin),
+                "theme" | "themes" => .ListRuntimeAssets(.Theme),
+                _ => fail Error { message: "unsupported runtime asset kind: $kind" },
+            }
+        },
+        "GetTextDisplayWidth" => .GetTextDisplayWidth(text_arg(args, 0)),
+        "CharIndexToDisplayColumn" => .CharIndexToDisplayColumn {
+            x: u64_arg(args, 0) ?? 0, y: u64_arg(args, 1) ?? 0
+        },
+        "DisplayColumnToCharIndex" => .DisplayColumnToCharIndex {
+            column: u64_arg(args, 0) ?? 0, y: u64_arg(args, 1) ?? 0
+        },
+        _ => read_workspace_request(name, args)?,
+    }
+}
+
+priv fn read_workspace_request(name: str, args: [lua.Data]) -> HostCall fails { Error } {
+    match name {
+        "ListDirectory" => .ListDirectory(string_arg(args, 0) ?? "."),
+        "SearchWorkspacePaths" => .SearchWorkspacePaths {
+            path: required_string(args, 0, name)?, query: required_string(args, 1, name)?,
+            directories_only: bool_arg(args, 2, false)
+        },
+        "SearchWorkspaceContent" => {
+            let options = require_arg(args, 0, "SearchWorkspaceContent requires options")?
+            .SearchWorkspaceContent(decode_workspace_search(options)?)
+        },
+        "GetGitStatus" => .GetGitStatus(string_arg(args, 0) ?? "."),
+        "FileOperation" => .FileOperation(json_arg(args, 0)),
+        "CompanionCall" => .CompanionCall {
+            method: require_string_arg(args, 0, "CompanionCall requires a method")?,
+            params: json_arg(args, 1), timeout_ms: u64_arg(args, 2)
+        },
+        "DocumentSnapshot" => .DocumentSnapshot(string_arg(args, 0)),
+        "DocumentApply" => document_apply(require_arg(args, 0, "DocumentApply requires options")?)?,
+        "DocumentUndo" => {
+            let options = require_arg(args, 0, "DocumentUndo requires options")?
+            let .Some(transaction_id) = field_string(options, "transaction_id") else {
+                fail Error { message: "DocumentUndo requires transaction_id" }
+            }
+            .DocumentUndo { path: field_string(options, "path"), transaction_id }
+        },
+        _ => fail Error { message: "unsupported Red host request: $name" },
+    }
+}
+
+priv fn readonly_split(args: [lua.Data]) -> HostCall fails { Error } {
+    let preview = require_arg(args, 0, "OpenReadonlySplit requires a preview")?
+    let .Some(key) = nonempty(field_string(preview, "key")) else {
+        fail Error { message: "OpenReadonlySplit requires a nonempty key" }
+    }
+    let .Some(text) = field_string(preview, "text") else {
+        fail Error { message: "OpenReadonlySplit requires text" }
+    }
+    .OpenReadonlySplit {
+        key, text, name: nonempty(field_string(preview, "name")) ?? "[preview]",
+        line: unsigned_field(preview, "line") ?? 0,
+        syntax: nonempty(field_string(preview, "syntax")),
+        side: nonempty(field_string(preview, "side"))
+    }
+}
+
+// JSON as_u64 does not coerce strings or integral floats.
+priv fn unsigned_field(value: lua.Data, name: str) -> Option<u64> {
+    let .Int(n) = value_field(value, name)? else { return .None }
+    if n < 0 { return .None }
+    .Some(n.to_u64())
+}
+
+// Each flatten layer buffers unrecognized fields until its own fields are complete.
+priv fn decode_workspace_search(value: lua.Data) -> WorkspaceSearchOptions fails { Error } {
+    if !(value is .Object(_)) { fail invalid_type(value, "struct WorkspaceSearchOptions") }
+    let options = WorkspaceSearchOptions { query: red.search.Query { pattern: "", regex: false } }
+    let outer = DecodeSchema { name: "WorkspaceSearchOptions", fields: ["generation", "preview"] }
+    decode_fields(value, outer) { key, field =>
+        if key == "generation" { options.generation = decode_i64(field)? }
+        else { options.preview = decode_bool(field)? }
+    }?
+    let query = DecodeSchema {
+        name: "Query", fields: ["pattern", "regex"], required: ["pattern", "regex"]
+    }
+    decode_fields(value, query) { key, field =>
+        if key == "pattern" { options.query.pattern = decode_str(field)? }
+        else { options.query.regex = decode_bool(field)? }
+    }?
+    let visibility = DecodeSchema { name: "Visibility", fields: ["hidden", "ignored", "follow"] }
+    decode_fields(value, visibility) { key, field =>
+        let flag = decode_bool(field)?
+        match key {
+            "hidden" => options.query.visibility.hidden = flag,
+            "ignored" => options.query.visibility.ignored = flag,
+            "follow" => options.query.visibility.follow = flag,
+            _ => { assert false },
+        }
+    }?
+    move options
+}
+
+priv fn document_apply(options: lua.Data) -> HostCall fails { Error } {
+    let .Some(expected_revision) = unsigned_field(options, "expected_revision") else {
+        fail Error { message: "DocumentApply requires expected_revision" }
+    }
+    let .Some(edits) = value_field(options, "edits") else {
+        fail Error { message: "DocumentApply requires edits" }
+    }
+    .DocumentApply {
+        path: field_string(options, "path"), expected_revision,
+        label: field_string(options, "label") ?? "plugin edit",
+        edits: decode_list(edits, decode_document_edit)?
+    }
+}
+
+priv fn decode_document_edit(value: lua.Data) -> DocumentEdit fails { Error } {
+    let edit = DocumentEdit { range: red.text.undo.TextRange.default(), text: "" }
+    let schema = DecodeSchema {
+        name: "DocumentEdit", fields: ["range", "text", "expected_text"],
+        required: ["range", "text"], positional: ["expected_text"], deny_unknown_fields: true
+    }
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "range" => edit.range = decode_text_range(field, "TextRange", "TextPosition")?,
+            "text" => edit.text = decode_str(field)?,
+            "expected_text" => edit.expected_text = decode_optional_str(field)?,
+            _ => { assert false },
+        }
+    }?
+    move edit
+}
+
+// LSP and undo ranges have the same wire fields but use different units and type names.
+priv fn decode_range(value: lua.Data) -> red.lsp.Range fails { Error } {
+    let range = decode_text_range(value, "Range", "Position")?
+    red.lsp.Range {
+        start: red.lsp.Position { line: range.start.line, character: range.start.character },
+        end: red.lsp.Position { line: range.end.line, character: range.end.character }
+    }
+}
+
+priv fn decode_text_range(
+    value: lua.Data,
+    name: str,
+    position_name: str
+) -> red.text.undo.TextRange fails { Error } {
+    let range = red.text.undo.TextRange.default()
+    let schema = DecodeSchema {
+        name: name.clone(), fields: ["start", "end"], required: ["start", "end"]
+    }
+    decode_fields(value, schema) { key, field =>
+        let position = decode_text_position(field, position_name)?
+        if key == "start" { range.start = position } else { range.end = position }
+    }?
+    range
+}
+
+priv fn decode_text_position(
+    value: lua.Data,
+    name: str
+) -> red.text.undo.TextPosition fails { Error } {
+    let position = red.text.undo.TextPosition.default()
+    let schema = DecodeSchema {
+        name: name.clone(), fields: ["line", "character"], required: ["line", "character"]
+    }
+    decode_fields(value, schema) { key, field =>
+        if key == "line" { position.line = decode_usize(field)? }
+        else { position.character = decode_usize(field)? }
+    }?
+    position
+}
+
+priv fn decode_editor_state(value: lua.Data) -> EditorStateSnapshot fails { Error } {
+    let schema = DecodeSchema {
+        name: "EditorStateSnapshot",
+        fields: ["version", "cwd", "saved_at", "buffers", "current_buffer_index", "window_layout", "panels"],
+        required: ["version", "cwd", "saved_at", "buffers", "current_buffer_index", "window_layout"],
+        aliases: [("savedAt", "saved_at"), ("currentBufferIndex", "current_buffer_index"),
+                  ("windowLayout", "window_layout")]
+    }
+    let version: u32 = 0
+    let cwd = ""
+    let saved_at: u64 = 0
+    let buffers: Vec<BufferStateSnapshot> = []
+    let current_buffer_index: u64 = 0
+    let layout: Option<red.editing.window.WindowManagerSnapshot> = .None
+    let panels = PanelManagerSnapshot {}
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "version" => version = decode_u32(field)?,
+            "cwd" => cwd = decode_str(field)?,
+            "saved_at" => saved_at = decode_u64(field)?,
+            "buffers" => buffers = decode_list(field, decode_buffer_state)?,
+            "current_buffer_index" => current_buffer_index = decode_usize(field)?,
+            "window_layout" => layout = .Some(decode_window_layout(field)?),
+            "panels" => panels = decode_panel_manager(field)?,
+            _ => { assert false },
+        }
+    }?
+    let .Some(window_layout) = layout else { fail missing_field("window_layout") }
+    EditorStateSnapshot { version, cwd, saved_at, buffers, current_buffer_index, window_layout, panels }
+}
+
+priv fn decode_buffer_state(value: lua.Data) -> BufferStateSnapshot fails { Error } {
+    let schema = DecodeSchema {
+        name: "BufferStateSnapshot", fields: ["index", "path", "dirty", "cursor", "viewport_top"],
+        required: ["index", "path", "dirty", "cursor", "viewport_top"],
+        aliases: [("viewportTop", "viewport_top")]
+    }
+    let buffer = BufferStateSnapshot {
+        index: 0, path: "", dirty: false, cursor: CursorStateSnapshot { x: 0, y: 0 }, viewport_top: 0
+    }
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "index" => buffer.index = decode_usize(field)?,
+            "path" => buffer.path = decode_str(field)?,
+            "dirty" => buffer.dirty = decode_bool(field)?,
+            "cursor" => buffer.cursor = decode_cursor_state(field)?,
+            "viewport_top" => buffer.viewport_top = decode_usize(field)?,
+            _ => { assert false },
+        }
+    }?
+    move buffer
+}
+
+priv fn decode_cursor_state(value: lua.Data) -> CursorStateSnapshot fails { Error } {
+    let schema = DecodeSchema { name: "CursorStateSnapshot", fields: ["x", "y"], required: ["x", "y"] }
+    let cursor = CursorStateSnapshot { x: 0, y: 0 }
+    decode_fields(value, schema) { key, field =>
+        if key == "x" { cursor.x = decode_usize(field)? } else { cursor.y = decode_usize(field)? }
+    }?
+    cursor
+}
+
+priv fn decode_window_layout(
+    value: lua.Data
+) -> red.editing.window.WindowManagerSnapshot fails { Error } {
+    let schema = DecodeSchema {
+        name: "WindowManagerSnapshot", fields: ["active_window_id", "root"],
+        required: ["active_window_id", "root"], aliases: [("activeWindowId", "active_window_id")]
+    }
+    let active_window_id: u64 = 0
+    let split: Option<red.editing.window.SplitSnapshot> = .None
+    decode_fields(value, schema) { key, field =>
+        if key == "active_window_id" { active_window_id = decode_usize(field)? }
+        else { split = .Some(decode_split(field, false)?) }
+    }?
+    let .Some(root) = split else { fail missing_field("root") }
+    red.editing.window.WindowManagerSnapshot { active_window_id, root }
+}
+
+// Serde reads the tag before the payload. Children come from its buffered content
+// deserializer, which also recognizes unsigned variant indices.
+priv fn split_kind(value: lua.Data, buffered: bool) -> str fails { Error } {
+    let tag = match value {
+        .Object(_) => value_field(value, "kind"),
+        .Array(items) => items.get_view(0),
+        _ => fail invalid_type(value, "internally tagged enum SplitSnapshot"),
+    }
+    let .Some(kind) = tag else { fail missing_field("kind") }
+    let variants = ["window", "horizontal", "vertical"]
+    if buffered && kind is .Int(index) && index >= 0 {
+        if index.to_u64() >= variants.len() {
+            fail invalid_value(kind, "variant index 0 <= i < 3")
+        }
+        return variants[index.to_u64()].clone()
+    }
+    let .String(name) = kind else { fail invalid_type(kind, "variant identifier") }
+    for variant in variants {
+        if name == variant { return name.clone() }
+    }
+    fail unknown_variant(name, variants)
+}
+
+priv fn decode_split(
+    value: lua.Data,
+    buffered: bool
+) -> red.editing.window.SplitSnapshot fails { Error } {
+    let kind = split_kind(value, buffered)?
+    if kind == "window" { return decode_window(value)? }
+
+    let horizontal = kind == "horizontal"
+    let fields: Vec<str> = if horizontal {
+        ["ratio", "top", "bottom"]
+    } else {
+        ["ratio", "left", "right"]
+    }
+    let schema = DecodeSchema {
+        name: if horizontal { "SplitSnapshot::Horizontal" } else { "SplitSnapshot::Vertical" },
+        fields: move fields, internally_tagged: true
+    }
+    let ratio: f32 = 0.0
+    let first: Option<red.editing.window.SplitSnapshot> = .None
+    let second: Option<red.editing.window.SplitSnapshot> = .None
+    // Keep recursive calls outside the field callback (Blood 0.0.20 reports bad_callback).
+    let cursor = DecodeFields {}
+    while decode_next(mut cursor, schema, value)? is .Some((index, field)) {
+        match schema.fields[index] {
+            "ratio" => ratio = match field {
+                .Float(n) => n.to_f32(),
+                .Int(n) => n.to_f32(),
+                _ => fail invalid_type(field, "f32"),
+            },
+            "top" | "left" => first = .Some(decode_split(field, true)?),
+            "bottom" | "right" => second = .Some(decode_split(field, true)?),
+            _ => { assert false },
+        }
+    }
+    for i in 0..schema.fields.len() { decode_required(cursor, schema, value, i)? }
+    let .Some(first_child) = first else { fail missing_field(schema.fields[1]) }
+    let .Some(second_child) = second else { fail missing_field(schema.fields[2]) }
+    if horizontal { return .Horizontal { ratio, top: move first_child, bottom: move second_child } }
+    .Vertical { ratio, left: move first_child, right: move second_child }
+}
+
+priv fn decode_window(value: lua.Data) -> red.editing.window.SplitSnapshot fails { Error } {
+    let schema = DecodeSchema {
+        name: "SplitSnapshot::Window", internally_tagged: true,
+        fields: ["buffer_index", "vtop", "vleft", "skipcol", "wrap", "cx", "cy",
+                 "scroll_lines", "scroll_height", "vx"],
+        required: ["buffer_index", "vtop", "vleft", "cx", "cy", "vx"],
+        aliases: [("bufferIndex", "buffer_index")]
+    }
+    let buffer_index: u64 = 0
+    let vtop: u64 = 0
+    let vleft: u64 = 0
+    let skipcol: u64 = 0
+    let wrap = true
+    let cx: u64 = 0
+    let cy: u64 = 0
+    let scroll_lines: Option<u16> = .None
+    let scroll_height: u16 = 0
+    let vx: u64 = 0
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "buffer_index" => buffer_index = decode_usize(field)?,
+            "vtop" => vtop = decode_usize(field)?,
+            "vleft" => vleft = decode_usize(field)?,
+            "skipcol" => skipcol = decode_usize(field)?,
+            "wrap" => wrap = decode_bool(field)?,
+            "cx" => cx = decode_usize(field)?,
+            "cy" => cy = decode_usize(field)?,
+            "scroll_lines" => if !(field is .Null | .Nil) { scroll_lines = .Some(decode_u16(field)?) },
+            "scroll_height" => scroll_height = decode_u16(field)?,
+            "vx" => vx = decode_usize(field)?,
+            _ => { assert false },
+        }
+    }?
+    .Window { buffer_index, vtop, vleft, skipcol, wrap, cx, cy, scroll_lines, scroll_height, vx }
+}
+
+priv fn decode_panel_manager(value: lua.Data) -> PanelManagerSnapshot fails { Error } {
+    let schema = DecodeSchema { name: "PanelManagerSnapshot", fields: ["panels", "focused"] }
+    let manager = PanelManagerSnapshot {}
+    decode_fields(value, schema) { key, field =>
+        if key == "panels" { manager.panels = decode_list(field, decode_panel_session)? }
+        else { manager.focused = decode_optional_str(field)? }
+    }?
+    move manager
+}
+
+priv fn decode_panel_session(value: lua.Data) -> PanelSessionSnapshot fails { Error } {
+    let schema = DecodeSchema {
+        name: "PanelSessionSnapshot",
+        fields: ["id", "kind", "visible", "z_index", "side", "vertical_size", "horizontal_size",
+                 "selected_row_id", "row_scroll", "text"],
+        required: ["id", "kind", "side"]
+    }
+    let panel = PanelSessionSnapshot { id: "", kind: .Row, side: .Left }
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "id" => panel.id = decode_str(field)?,
+            "kind" => {
+                let kind = decode_variant(field, ["row", "text"])?
+                panel.kind = if kind == "row" { .Row } else { .Text }
+            },
+            "visible" => panel.visible = decode_bool(field)?,
+            "z_index" => panel.z_index = decode_optional_usize(field)?,
+            "side" => panel.side = decode_panel_side(field)?,
+            "vertical_size" => panel.vertical_size = decode_optional_usize(field)?,
+            "horizontal_size" => panel.horizontal_size = decode_optional_usize(field)?,
+            "selected_row_id" => panel.selected_row_id = decode_optional_str(field)?,
+            "row_scroll" => panel.row_scroll = decode_usize(field)?,
+            "text" => if !(field is .Nil | .Null) { panel.text = .Some(decode_text_session(field)?) },
+            _ => { assert false },
+        }
+    }?
+    move panel
+}
+
+priv fn decode_text_session(value: lua.Data) -> TextPanelSessionSnapshot fails { Error } {
+    let schema = DecodeSchema {
+        name: "TextPanelSessionSnapshot",
+        fields: ["follow_tail", "scroll_anchor", "cursor", "focus", "composer"]
+    }
+    let session = TextPanelSessionSnapshot.default()
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "follow_tail" => session.follow_tail = decode_bool(field)?,
+            "scroll_anchor" => session.scroll_anchor = decode_optional_usize(field)?,
+            "cursor" => session.cursor = decode_usize(field)?,
+            "focus" => {
+                let focus = decode_variant(field, ["scrollback", "composer"])?
+                session.focus = if focus == "composer" { .Composer } else { .Scrollback }
+            },
+            "composer" => if !(field is .Nil | .Null) {
+                session.composer = .Some(decode_composer_snapshot(field)?)
+            },
+            _ => { assert false },
+        }
+    }?
+    move session
+}
+
+priv fn decode_composer_snapshot(value: lua.Data) -> TextPanelComposerSnapshot fails { Error } {
+    let schema = DecodeSchema {
+        name: "TextPanelComposerSnapshot", fields: ["text", "cursor"], required: ["text", "cursor"]
+    }
+    let composer = TextPanelComposerSnapshot.default()
+    decode_fields(value, schema) { key, field =>
+        if key == "text" { composer.text = decode_str(field)? }
+        else { composer.cursor = decode_usize(field)? }
+    }?
+    move composer
+}

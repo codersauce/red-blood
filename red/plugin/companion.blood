@@ -1,0 +1,488 @@
+// Lazy native companions for trusted external plugins from src/plugin/companion.rs.
+// Improvement 3 replaces the lock held across await with a FIFO per owner.
+// The editor receives completions on wakes and polls at the earliest deadline.
+namespace red.plugin
+
+/// Outgoing JSON may add one LF. Incoming Lines counts the LF in the limit.
+priv const MAX_FRAME_BYTES: u64 = 8 * 1024 * 1024
+/// Keep a rolling stderr suffix even if stdout closes before stderr.
+priv const MAX_DIAGNOSTIC_BYTES: u64 = red.system.children.MAX_DIAGNOSTIC_BYTES
+/// Monotonic request budget, starting after launch and including the write.
+priv const DEFAULT_TIMEOUT_NS: u64 = 120_000_000_000
+priv const MAX_TIMEOUT_NS: u64 = 600_000_000_000
+/// One full mailbox plus control events per turn. Continuous output from
+/// one companion must leave the editor free to service the other owners.
+priv const COMPANION_MESSAGES: u64 = 16
+priv const COMPANION_TURN: u64 = COMPANION_MESSAGES + 6
+
+pub bundle CompanionCalls = { Mailboxes, red.assets.plugin_manifest.Files, std.sys.Clock }
+
+/// One successful companion response and any progress frames received before it.
+@derive(Eq, std.Json)
+pub struct CompanionCallResult {
+    pub result: std.json.Value
+    pub progress: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct CompanionRequest {
+    priv id: u64
+    priv method: str
+    priv params: std.json.Value
+}
+
+@derive(std.Json)
+priv struct CompanionResponse {
+    priv id: u64
+    priv result: std.json.Value = .Null
+    priv error: Option<CompanionResponseError> = .None
+    priv progress: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct CompanionResponseError {
+    priv code: Option<str> = .None
+    priv message: str
+}
+
+priv struct TerminalResponse {
+    priv result: Result<CompanionCallResult, Error>
+    priv reusable: bool
+}
+
+/// Identifies the caller across restarts. Wire request IDs restart at one.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CompanionTicket {
+    priv number: u64
+}
+
+pub struct CompanionCompletion {
+    pub owner: red.assets.plugin_contract.PluginId
+    pub ticket: CompanionTicket
+    pub result: Result<CompanionCallResult, Error>
+}
+
+priv struct QueuedCall {
+    priv ticket: CompanionTicket
+    priv method: str
+    priv params: std.json.Value
+    priv timeout_ns: u64
+}
+
+priv struct ActiveCall {
+    priv ticket: CompanionTicket
+    priv request_id: u64
+    priv method: str
+    priv timeout_ns: u64
+    priv deadline_ns: Option<u64> = .None
+    /// Retain the frame until write accepts it. Written acknowledges the ticket.
+    priv frame: Vec<u8>
+    priv write_ticket: Option<u64> = .None
+    priv written: bool = false
+    priv progress: Vec<std.json.Value> = []
+    /// A response cannot succeed before the request write succeeds.
+    priv terminal: Option<TerminalResponse> = .None
+}
+
+priv struct CompanionProcess {
+    priv program: PluginProgram
+    priv launch_error: str
+    priv started: bool = false
+    priv diagnostics: Vec<u8> = []
+    priv diagnostic_start: u64 = 0
+    priv next_request_id: u64 = 1
+    priv active: Option<ActiveCall> = .None
+}
+
+/// Keep waiting calls across a failed launch, timeout or broken protocol.
+priv struct CompanionQueue {
+    priv waiting: std.VecDeque<QueuedCall> = std.VecDeque.new()
+    priv process: Option<CompanionProcess> = .None
+}
+
+/// Owns lazily spawned companion children for one editor instance.
+/// Defer shutdown inside the same PluginPrograms layer.
+pub linear struct CompanionManager {
+    priv packages: PluginPackageManager
+    priv processes: std.BTreeMap<red.assets.plugin_contract.PluginId, CompanionQueue> = std.BTreeMap.new()
+    priv next_ticket: u64 = 1
+    priv completed: Vec<CompanionCompletion> = []
+}
+
+/// Creates an idle manager. Construction performs no process or network work.
+pub fn CompanionManager.new(config_dir: std.path.OsPath) -> CompanionManager {
+    CompanionManager { packages: PluginPackageManager.new(config_dir) }
+}
+
+/// Reject blank methods before parsing the owner. Start or queue one call.
+/// Serialize $cancel with earlier requests. At the head it releases the child
+/// and returns {"cancelled":true} without spawning. No waiting on pipes.
+pub fn CompanionManager.call(
+    mut manager: CompanionManager,
+    owner: str,
+    method: str,
+    move params: std.json.Value,
+    timeout_ns: Option<u64>
+) -> CompanionTicket needs { CompanionCalls } fails { Error } {
+    if catalog_blank(method) { fail Error { message: "companion method is empty" } }
+    let id = red.assets.plugin_contract.PluginId.parse(owner) catch {
+        error => fail Error { message: error.message }
+    }
+    let ticket = CompanionTicket { number: manager.next_ticket }
+    manager.next_ticket += 1
+    let queue = manager.processes.remove(id) ?? CompanionQueue {}
+    queue.waiting.push_back(QueuedCall {
+        ticket, method: method.clone(), params: move params,
+        timeout_ns: std.num.min(timeout_ns ?? DEFAULT_TIMEOUT_NS, MAX_TIMEOUT_NS)
+    })
+    advance_companion(mut manager, move id, move queue)
+    ticket
+}
+
+/// Poll after admission, on service wakes and at next_deadline. Deliver one
+/// completion per accepted ticket unless its owner is unloaded. Advance each
+/// FIFO after a terminal response or failure. Release the child on timeout,
+/// transport or protocol error so a later call cannot consume an old frame.
+pub fn CompanionManager.poll_events(
+    mut manager: CompanionManager
+) -> Vec<CompanionCompletion> needs { CompanionCalls } {
+    for owner in move manager.processes.keys_cloned() {
+        let assert .Some(queue) = manager.processes.remove(owner)
+        advance_companion(mut manager, move owner, move queue)
+    }
+    std.mem.take(mut manager.completed)
+}
+
+/// Earliest active deadline in monotonic nanoseconds. Time in the FIFO is free.
+pub fn CompanionManager.next_deadline(manager: CompanionManager) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    manager.processes.for_each { _, queue =>
+        if queue.process is .Some(process) && process.active is .Some(call)
+            && call.deadline_ns is .Some(deadline) {
+            earliest = .Some(std.num.min(earliest ?? deadline, deadline))
+        }
+    }
+    earliest
+}
+
+/// Before replacement, release this owner's child and discard its active,
+/// waiting and completed calls. Other owners keep their children and queues.
+pub fn CompanionManager.shutdown_plugin(
+    mut manager: CompanionManager,
+    owner: red.assets.plugin_contract.PluginId
+) needs { Mailboxes } {
+    if manager.processes.remove(owner) is .Some(queue) && queue.process is .Some(process) {
+        PluginPrograms.release(process.program)
+    }
+    manager.completed.retain { completion => completion.owner != owner }
+}
+
+/// Stops all companion children owned by this editor instance.
+pub fn CompanionManager.shutdown(move manager: CompanionManager) needs { Mailboxes } {
+    let CompanionManager { processes, .. } = move manager
+    while processes.pop_first() is .Some(entry) {
+        if entry.1.process is .Some(process) { PluginPrograms.release(process.program) }
+    }
+}
+
+// Take one owner out of the map so polling, launching and completion delivery
+// can move requests and replies without copying their JSON.
+priv fn advance_companion(
+    mut manager: CompanionManager,
+    move owner: red.assets.plugin_contract.PluginId,
+    move queue: CompanionQueue
+) needs { CompanionCalls } {
+    let remaining = COMPANION_TURN
+    loop {
+        if queue.process.take() is .Some(child) {
+            let process = move child
+            let reusable = poll_companion(mut process, owner, mut remaining, mut manager.completed)
+            if process.active.is_some() {
+                queue.process = .Some(move process)
+                break
+            }
+            if reusable && companion_running(mut process, mut remaining) {
+                queue.process = .Some(move process)
+            } else {
+                PluginPrograms.release(process.program)
+            }
+        }
+        let .Some(next) = queue.waiting.pop_front() else { break }
+        start_companion_call(mut manager, owner, mut queue, move next)
+    }
+    if queue.process.is_some() {
+        manager.processes.insert(move owner, move queue)
+    }
+}
+
+// Keep an unfinished request in place. A completed one yields its ticket
+// exactly once, including application errors that allow the process to stay.
+priv fn poll_companion(
+    mut process: CompanionProcess,
+    owner: red.assets.plugin_contract.PluginId,
+    mut remaining: u64,
+    mut completed: Vec<CompanionCompletion>
+) -> bool needs { CompanionCalls } {
+    let .Some(active) = process.active.take() else { return true }
+    let call = move active
+    let terminal = poll_response(mut process, mut call, mut remaining) catch {
+        error => .Some(TerminalResponse { result: .Err(error), reusable: false })
+    }
+    let .Some(reply) = terminal else {
+        process.active = .Some(move call)
+        return true
+    }
+    completed.push(CompanionCompletion { owner: owner.clone(), ticket: call.ticket, result: move reply.result })
+    reply.reusable
+}
+
+priv fn start_companion_call(
+    mut manager: CompanionManager,
+    owner: red.assets.plugin_contract.PluginId,
+    mut queue: CompanionQueue,
+    move call: QueuedCall
+) needs { CompanionCalls } {
+    let ticket = call.ticket
+    if call.method == "$$cancel" {
+        if queue.process.take() is .Some(process) { PluginPrograms.release(process.program) }
+        let value = std.json.object()
+        value.push("cancelled", .Bool(true))
+        manager.completed.push(CompanionCompletion {
+            owner: owner.clone(), ticket, result: .Ok(CompanionCallResult { result: value.finish(), progress: [] })
+        })
+        return
+    }
+    begin_request(manager, owner, mut queue, move call) catch {
+        error => manager.completed.push(CompanionCompletion { owner: owner.clone(), ticket, result: .Err(error) })
+    }
+}
+
+priv fn begin_request(
+    manager: CompanionManager,
+    owner: red.assets.plugin_contract.PluginId,
+    mut queue: CompanionQueue,
+    move call: QueuedCall
+) needs { CompanionCalls } fails { Error } {
+    let id = if queue.process is .Some(child) { child.next_request_id } else { 1 }
+    let frame = red.system.framing.json_line(CompanionRequest {
+        id, method: call.method.clone(), params: move call.params
+    })
+    if frame.len() > MAX_FRAME_BYTES + 1 {
+        fail Error { message: "companion request exceeds $MAX_FRAME_BYTES bytes" }
+    }
+
+    let process = queue.process.take() ?? manager.spawn(owner)?
+    process.next_request_id = id.saturating_add(1)
+    process.active = .Some(ActiveCall {
+        ticket: call.ticket, request_id: id, method: move call.method, timeout_ns: call.timeout_ns,
+        frame: move frame
+    })
+    queue.process = .Some(move process)
+}
+
+/// Check framing.json_line size before spawn. Require an enabled installed
+/// package, select its platform command and verify the canonical file is inside
+/// its root before creating the data directory. That directory survives failure.
+/// Use Own, inherited environment with RED_PLUGIN_* overrides, Pipe, Lines
+/// with Close and stderr Chunks. A request timeout must not time out idle reuse.
+priv fn CompanionManager.spawn(
+    manager: CompanionManager,
+    owner: red.assets.plugin_contract.PluginId
+) -> CompanionProcess needs { CompanionCalls } fails { Error } {
+    let (installed, manifest) = require_package(manager.packages, owner) catch {
+        error => fail Error { message: error.message }
+    }
+    if !installed.enabled { fail Error { message: "plugin `$owner` is disabled" } }
+    let root = move installed.package_root
+    let .Some(command) = manifest.companion_command(root) else {
+        fail Error { message: "plugin `$owner` has no companion for this platform" }
+    }
+    ensure_executable_in_package(command, root)?
+    let data_dir = manager.packages.data_dir(owner)
+    let directory = data_dir.to_str_lossy()
+    std.sys.Fs.make_dir_all(directory) catch {
+        std.sys.IoError { .. } => fail Error { message: "failed to create $directory" }
+    }
+
+    let launch_error = "failed to start companion for `$owner` from ${command.to_str_lossy()}"
+    let spec = red.system.children.Spec {
+        argv: [std.path.OsPath.into_bytes(move command)],
+        cwd: .Some(move root),
+        env: .Inherit([
+            std.sys.EnvEntryBytes { key: program_bytes("RED_PLUGIN_ID"), value: program_bytes(owner.as_str()) },
+            std.sys.EnvEntryBytes { key: program_bytes("RED_PLUGIN_PROTOCOL"), value: program_bytes("1") },
+            std.sys.EnvEntryBytes {
+                key: program_bytes("RED_PLUGIN_DATA_DIR"), value: std.path.OsPath.into_bytes(move data_dir)
+            }
+        ]),
+        group: .Own,
+        stdin: .Pipe { messages: 1, bytes: MAX_FRAME_BYTES + 1 },
+        stdout: .Lines { limit: MAX_FRAME_BYTES, overflow: .Close },
+        stderr: .Chunks, events: COMPANION_MESSAGES
+    }
+    let program = PluginPrograms.start(move spec) catch {
+        _error => fail Error { message: launch_error }
+    }
+    CompanionProcess { program, launch_error }
+}
+
+priv fn ensure_executable_in_package(
+    command: std.path.OsPath,
+    package_root: std.path.OsPath
+) needs { red.assets.plugin_manifest.Files } fails { Error } {
+    let executable = package_real_path(command) catch {
+        red.system.publication.Error { .. } =>
+            fail Error { message: "failed to resolve companion ${command.to_str_lossy()}" }
+    }
+    let root = package_real_path(package_root) catch {
+        red.system.publication.Error { .. } =>
+            fail Error { message: "failed to resolve package ${package_root.to_str_lossy()}" }
+    }
+    if !package_contains(root, executable) {
+        fail Error { message: "companion executable escapes its plugin package" }
+    }
+    if !package_file(executable) { fail Error { message: "companion executable is not a file" } }
+}
+
+// An idle process can still write diagnostics or exit. Never hand an
+// unsolicited response or a closed stdout to the next caller.
+priv fn companion_running(
+    mut process: CompanionProcess,
+    mut remaining: u64
+) -> bool needs { Mailboxes } {
+    while remaining > 0 {
+        let .Ok(event) = try PluginPrograms.next(process.program) else { return false }
+        let .Some(next) = event else { break }
+        remaining -= 1
+        match next {
+            .Output { stream: .Stderr, message } => retain_diagnostics(mut process, message.bytes),
+            .Closed { stream: .Stderr, leader: .None, .. } | .Written(_) => (),
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn poll_response(
+    mut process: CompanionProcess,
+    mut call: ActiveCall,
+    mut remaining: u64
+) -> Option<TerminalResponse> needs { CompanionCalls } fails { Error } {
+    loop {
+        // Even if Started or the previous reply used the last read, begin
+        // the next write and arm its deadline before returning to the editor.
+        if process.started { send_request(process.program, mut call)? }
+        if remaining == 0 { break }
+        let next = PluginPrograms.next(process.program) catch {
+            _error => fail Error { message: "failed to read companion response" }
+        }
+        let .Some(event) = next else { break }
+        remaining -= 1
+        match event {
+            .Started => process.started = true,
+            .Written(ticket) => {
+                if call.write_ticket is .Some(sent) && ticket >= sent { call.written = true }
+            }
+            .InputFailed(error) => fail Error { message: program_error(error) },
+            .Output { stream: .Stderr, message } => retain_diagnostics(mut process, message.bytes),
+            .Output { stream: .Stdout, message } => {
+                if call.terminal.is_none() { call.terminal = read_response(mut call, message)? }
+            }
+            .Closed { stream: .Stderr, .. } => (),
+            .Closed { stream: .Stdout, error, .. } => {
+                if error.is_some() { fail Error { message: "failed to read companion response" } }
+                // A terminal frame may be waiting for its write acknowledgement.
+                let .Some(reply) = call.terminal.take() else {
+                    let _ = companion_running(mut process, mut remaining)
+                    fail companion_eof(process)
+                }
+                call.terminal = .Some(TerminalResponse { result: move reply.result, reusable: false })
+            }
+            .Finished(_) => {
+                if !process.started { fail Error { message: process.launch_error.clone() } }
+                fail companion_eof(process)
+            }
+        }
+        if call.written && call.terminal.is_some() { return call.terminal.take() }
+    }
+    .None
+}
+
+priv fn send_request(
+    program: PluginProgram,
+    mut call: ActiveCall
+) needs { Mailboxes, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let deadline = call.deadline_ns ?? now.saturating_add(call.timeout_ns)
+    call.deadline_ns = .Some(deadline)
+    if now >= deadline {
+        let ms = call.timeout_ns / 1_000_000
+        fail Error { message: "companion request `${call.method}` timed out after $ms ms" }
+    }
+    if call.write_ticket.is_some() { return }
+    let ticket = PluginPrograms.write(program, call.frame) catch {
+        red.system.children.Error.Full => return,
+        error => fail Error { message: program_error(error) }
+    }
+    call.write_ticket = .Some(ticket)
+    call.frame = []
+}
+
+priv fn retain_diagnostics(mut process: CompanionProcess, bytes: [u8]) {
+    let limit = MAX_DIAGNOSTIC_BYTES
+    if bytes.len() >= limit {
+        process.diagnostics.clear()
+        process.diagnostics.push_bytes(bytes[bytes.len() - limit..])
+        process.diagnostic_start = 0
+        return
+    }
+    let fill = std.num.min(limit - process.diagnostics.len(), bytes.len())
+    process.diagnostics.push_bytes(bytes[..fill])
+    if fill == bytes.len() { return }
+
+    // Once full, overwrite the oldest bytes. Unwrap the ring only on an early exit.
+    let start = process.diagnostic_start
+    let count = bytes.len() - fill
+    let first = std.num.min(limit - start, count)
+    process.diagnostics.copy_from_slice(start, bytes, fill, first)
+    process.diagnostics.copy_from_slice(0, bytes, fill + first, count - first)
+    process.diagnostic_start = (start + count) % limit
+}
+
+priv fn companion_eof(process: CompanionProcess) -> Error {
+    let diagnostics = std.bytes.Bytes.with_capacity(process.diagnostics.len())
+    diagnostics.push_bytes(process.diagnostics[process.diagnostic_start..])
+    diagnostics.push_bytes(process.diagnostics[..process.diagnostic_start])
+    let detail = bounded_stderr(move diagnostics)
+    if detail.is_empty() { return Error { message: "companion exited before responding" } }
+    Error { message: "companion exited before responding: $detail" }
+}
+
+/// Validate the ID before accepting progress. Progress takes precedence over
+/// error and result. Only LF-terminated terminal frames permit reuse, even
+/// for application errors. A final partial terminal frame can still succeed.
+priv fn read_response(
+    mut call: ActiveCall,
+    message: red.system.children.Message
+) -> Option<TerminalResponse> fails { Error } {
+    if message.boundary == .Limit {
+        fail Error { message: "companion response exceeds $MAX_FRAME_BYTES bytes" }
+    }
+    let response = std.json.decode_bytes<CompanionResponse>(message.bytes) catch {
+        std.json.Bad { .. } => fail Error { message: "companion returned invalid JSON" }
+    }
+    if response.id != call.request_id {
+        fail Error { message: "companion response id ${response.id} does not match request ${call.request_id}" }
+    }
+    if response.progress.take() is .Some(value) && !value.is_null() {
+        call.progress.push(move value)
+        return .None
+    }
+    let result: Result<CompanionCallResult, Error> = if response.error is .Some(error) {
+        let code = error.code ?? "companion_error"
+        .Err(Error { message: "$code: ${error.message}" })
+    } else {
+        .Ok(CompanionCallResult { result: move response.result, progress: std.mem.take(mut call.progress) })
+    }
+    .Some(TerminalResponse { result, reusable: message.boundary == .Complete })
+}

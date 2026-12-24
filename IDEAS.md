@@ -48,3 +48,30 @@ You want this one, later, as a change of its own in red.
 - **Could break:** nothing that shows. A queue for it needs a limit.
 - **Effort:** small.
 - **My advice:** only if a real server turns out to send that much. rust-analyzer's lists stay below 1 MB.
+
+## One reader for JSON that words its errors as Rust does
+
+- **Where:** `red/theme/vscode/decode`, `red/language/language_tools/store`, `red/plugin/source` with `metadata`, `red/plugin/calls/decode` and `pkg/lua/json`
+- **Today:** each of them rebuilds the messages of Rust's JSON library, such as "EOF while parsing a list at line 3 column 7", because users and plugins see them. The parts overlap: where a message points, how a value is named, and what a missing field says.
+- **Simpler:** one package that reads JSON with these messages, and one description of the fields for each type.
+- **Could break:** the exact texts. All of them have recordings.
+- **Effort:** medium.
+- **My advice:** yes, after phase 7, when it's clear what all of them need.
+
+## One copy of the line diff
+
+- **Where:** `red/editing/diff.blood` and `red/plugin/workspace/word_diff.blood`
+- **Today:** both hold the same algorithm, from Rust's `similar`. The first compares lines, the second words, with a time limit.
+- **Simpler:** one function that compares two lists of numbers, with an optional time limit. Both number their lines or words first.
+- **Could break:** nothing that shows. Both have recordings.
+- **Effort:** small.
+- **My advice:** yes, once the jobs in `red/editing` are finished.
+
+## Say why a plugin's program ended
+
+- **Where:** `red/plugin/registry/rpc_events.blood`, and red
+- **Today:** when the program of a JSON-RPC plugin ends on its own, both only say "RPC connection closed".
+- **Better:** add its exit code or signal, and the last line that it wrote to stderr.
+- **Could break:** nothing but that message.
+- **Effort:** small. The program service already knows both.
+- **My advice:** yes, it helps whoever writes such a plugin.

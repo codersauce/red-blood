@@ -1,0 +1,194 @@
+// Bidirectional fixture from tests/rpc_connection.rs:62–151 and protocol
+// conformance from src/plugin/rpc.rs:1089. Child events replace real pipes.
+namespace red.plugin
+
+test "Bounded reader rejects a frame before growing past the limit" {
+    let reader = red.system.framing.Reader.default()
+    let bytes: Vec<u8> = []
+    let sent = false
+    let end = red.system.framing.read_line(mut reader, mut bytes, 8) { chunk =>
+        if sent { return 0 }
+        sent = true
+        chunk.push_str("123456789")
+        9
+    }
+    assert end == .Limit
+    assert bytes.len() <= 8
+
+    // The protocol receives Limit from the reader. Its public limit is fixed.
+    let connection = RpcConnection.new(1, "rpc-test")
+    connection.advance(move .Child(.Output {
+        stream: .Stdout, message: red.system.children.Message { bytes, boundary: .Limit }
+    }), 0)
+    // src/plugin/rpc.rs:823
+    rpc_test_stopped(mut connection, "RPC frame exceeds 8388608 bytes", 0)
+}
+
+test "The eight MiB line limit counts CR and LF" {
+    let connection = rpc_test_ready()?
+    let body = r#"{"jsonrpc":"2.0","method":"event"}"#
+    for extra in 0..2 {
+        let reader = red.system.framing.Reader.default()
+        let bytes: Vec<u8> = []
+        let sent = false
+        let end = red.system.framing.read_line(mut reader, mut bytes, RPC_TEST_FRAME) { chunk =>
+            if sent { return 0 }
+            sent = true
+            chunk.push_str(body)
+            chunk.push_str(" ".repeat(RPC_TEST_FRAME - body.len() - 2 + extra))
+            chunk.push_str("\r\n")
+            chunk.len()
+        }
+        assert bytes.len() == RPC_TEST_FRAME
+        let boundary: red.system.children.Boundary = if extra == 0 { .Complete } else { .Limit }
+        connection.advance(move .Child(.Output {
+            stream: .Stdout, message: red.system.children.Message { bytes, boundary }
+        }), 0)
+        if extra == 0 {
+            assert end == .Newline
+            let assert .Some(.Notification(event)) = connection.take_incoming()
+            assert event.method == "event"
+        } else {
+            assert end == .Limit
+            // src/plugin/rpc.rs:823
+            rpc_test_stopped(mut connection, "RPC frame exceeds 8388608 bytes", 0)
+        }
+    }
+}
+
+test "Protocol v1 envelope conformance" {
+    // tests/fixtures/rpc_v1_envelopes.jsonl, including both kinds of unknown answer.
+    rpc_test_envelope("request", r#"{"jsonrpc":"2.0","id":"plugin-1","method":"red/DocumentSnapshot","params":{}}"#)?
+    rpc_test_envelope("request", r#"{"jsonrpc":"2.0","id":1,"method":"red/StatuslineClear","params":{}}"#)?
+    rpc_test_envelope("notification", r#"{"jsonrpc":"2.0","method":"initialized"}"#)?
+    rpc_test_envelope("notification", r#"{"jsonrpc":"2.0","method":"event/notify","params":{"name":"editor:ready","payload":{}}}"#)?
+    rpc_test_envelope("response", r#"{"jsonrpc":"2.0","id":"1","result":null}"#)?
+    rpc_test_envelope("response", r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params"}}"#)?
+    rpc_test_envelope("invalid", r#"[]"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"1.0","id":"1","method":"initialize"}"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"2.0","id":null,"method":"red/DocumentSnapshot","params":{}}"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"2.0","id":"1","method":"","params":{}}"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"2.0","method":"event/notify","params":[]}"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"2.0","id":"1","method":"red/DocumentSnapshot","result":null}"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"2.0","result":null}"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"2.0","id":"1"}"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"2.0","id":"1","result":null,"error":{"code":-32000,"message":"both"}}"#)?
+    rpc_test_envelope("invalid", r#"{"jsonrpc":"2.0","id":"1","error":{"code":"-32602","message":"invalid params"}}"#)?
+}
+
+priv fn rpc_test_envelope(
+    expected: str,
+    text: str
+) needs { std.r#test.Asserts } fails { Error, std.json.Bad } {
+    // Unknown responses produce no effect. Check their classification at
+    // the shared protocol boundary too, so dropping them cannot pass.
+    let actual = match (try red.system.json_rpc.decode(red.system.json_rpc.PLUGIN, text)) {
+        .Ok(.Some(.Request { .. })) => "request",
+        .Ok(.Some(.Notification { .. })) => "notification",
+        .Ok(.Some(.Answer { .. })) | .Ok(.Some(.Error { .. })) => "response",
+        .Ok(.None) => "ignored",
+        .Err(_) => "invalid",
+    }
+    assert actual == expected
+    let connection = rpc_test_ready()?
+    rpc_test_line(mut connection, text, 0)
+    match expected {
+        "request" => { assert connection.take_incoming() is .Some(.Request(_)) },
+        "notification" => { assert connection.take_incoming() is .Some(.Notification(_)) },
+        "response" => { assert connection.take_incoming().is_none() },
+        _ => {
+            // src/plugin/rpc.rs:859–865 echoes even an invalid ID.
+            let id = std.json.Value.parse(text)?.get("id") ?? .Null
+            let response = rpc_test_write(mut connection, 3, 0)
+            rpc_test_frame(response, """
+                {"jsonrpc":"2.0","id":${id.encode()},"error":{"code":-32600,"message":"invalid request"}}
+                """)
+            assert connection.next_effect() is .Some(.Stop)
+            return
+        },
+    }
+    assert connection.phase() == .Ready
+    assert connection.next_effect().is_none()
+}
+
+test "Exercises bidirectional requests and shutdown" {
+    let connection = rpc_test_ready()?
+    let params = std.json.Value.parse(r#"{"value":2}"#)?
+    let key = connection.begin_request("test/nested", move params, RPC_TEST_TIMEOUT, 0)?
+    let nested = rpc_test_write(mut connection, 3, 0)
+    assert nested.get("method")? == .Str("test/nested")
+    assert nested.get("id")? == .Str("2")
+    let args = nested.get("params")?
+    rpc_test_line(mut connection, """
+        {"jsonrpc":"2.0","id":"plugin-1","method":"red/Test","params":${args.encode()}}
+        """.trim(), 0)
+    let assert .Some(.Request(host)) = connection.take_incoming()
+    assert host.method == "red/Test"
+    let value = host.params.get("value")?.as_u64().get()?
+    connection.respond(host.reply, move .Ok(std.json.Value.from_u64(value + 1)))?
+    let callback = rpc_test_write(mut connection, 4, 0)
+    assert callback.get("id")? == .Str("plugin-1")
+    rpc_test_answer(mut connection, "2", recorded_tag("callback", callback.get("result")?).encode(), 0)
+    rpc_test_frame(rpc_test_result_for(mut connection, key), r#"{"callback":3}"#)
+    rpc_test_concurrent(mut connection)?
+    rpc_test_graceful(mut connection, 5, 7)?
+}
+
+priv fn rpc_test_concurrent(
+    mut connection: RpcConnection
+) needs { std.r#test.Asserts } fails { Error, NotFound } {
+    let first = connection.begin_request("test/first", move .Null, RPC_TEST_TIMEOUT, 0)?
+    let second = connection.begin_request("test/second", move .Null, RPC_TEST_TIMEOUT, 0)?
+    let a = rpc_test_write(mut connection, 5, 0)
+    let b = rpc_test_write(mut connection, 6, 0)
+    for frame in [b, a] {
+        let id = frame.get("id")?.as_str().get()?
+        rpc_test_answer(mut connection, id, recorded_tag("method", frame.get("method")?).encode(), 0)
+    }
+    assert rpc_test_result_for(mut connection, second).get("method")? == .Str("test/second")
+    assert rpc_test_result_for(mut connection, first).get("method")? == .Str("test/first")
+}
+
+test "Deadline failure reaps the plugin and fails its peers" {
+    let connection = rpc_test_ready()?
+    let first = rpc_test_request(mut connection, "test/timeout", 2, 100_000_000)?
+    let peer = rpc_test_request(mut connection, "test/peer", 3, 10_000_000_000)?
+    assert connection.deadline() == .Some(100_000_000)
+    connection.advance(move .Tick, 99_999_999)
+    assert connection.next_effect().is_none()
+    connection.advance(move .Tick, 100_000_000)
+    assert connection.next_effect() is .Some(.Stop)
+    connection.advance(move .Child(rpc_test_output(.Stderr, "fixture stalled\n", .Complete)), 100_000_001)
+    connection.advance(move .Child(rpc_test_finished(.Signal(9))), 100_000_002)
+    // src/plugin/rpc.rs:710–715,726,1079
+    let expected = "RPC request `test/timeout` timed out after 100 ms: fixture stalled"
+    let failed: Set<str> = []
+    for _ in 0..2 {
+        let assert .Some(.Response { key, outcome: .Disconnected(reason) }) = connection.next_effect()
+        assert reason == expected
+        assert failed.insert(move key)
+    }
+    assert failed.contains(first) && failed.contains(peer)
+    rpc_test_close_error(mut connection, expected)
+}
+
+test "Stalled reader rejects bounded writes without blocking" {
+    let connection = rpc_test_ready()?
+    let payload = recorded_tag("bytes", .Str("x".repeat(7 * 1024 * 1024)))
+    let rejected = ""
+    for ticket in 3..11 {
+        if (try connection.notify("test/event", payload.clone())) is .Err(error) {
+            rejected = error.message
+            break
+        }
+        let _ = rpc_test_bytes(mut connection)
+        connection.advance(move .Submitted(.Ok(ticket)), 0)
+    }
+    assert rejected.contains("budget") || rejected.contains("queue")
+    let assert .Err(peer) = try connection.begin_request("test/peer", move .Null, 10_000_000_000, 0)
+    assert !peer.message.is_empty()
+    assert connection.next_effect() is .Some(.Stop)
+    connection.advance(move .Child(rpc_test_output(.Stderr, "fixture stalled\n", .Complete)), 0)
+    connection.advance(move .Child(rpc_test_finished(.Signal(9))), 0)
+    rpc_test_close_error(mut connection, "$rejected: fixture stalled")
+}

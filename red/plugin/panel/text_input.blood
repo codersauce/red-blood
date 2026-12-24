@@ -1,0 +1,293 @@
+// Composer and picker lifecycle, turn actions and draft confirmation. From src/plugin/panel.rs.
+namespace red.plugin
+
+// The turn menu shows only the start of the prompt's first line.
+priv const TURN_PREVIEW_COLUMNS: u64 = 52
+
+pub fn PanelManager.focused_text_for_copy(
+    mut manager: PanelManager,
+    all: bool,
+    terminal_width: u64
+) -> Option<str> needs { red.syntax.highlighter.Queries } {
+    let id = manager.focused_panel_id()?
+    let index = text_panel_index(manager, id)?
+    if all { return .Some(text_panel_copy_all(manager.text_panels[index])) }
+
+    let width = manager.text_panel_width(id, terminal_width)
+    text_panel_layout(mut manager.text_panels[index], width)
+    let panel: view TextPanel = manager.text_panels[index]
+    if text_panel_selected_prompt(panel) is .Some(selected) {
+        return text_panel_turn_text(panel, panel.current.layout.blocks[selected].source.id, .Answer)
+    }
+    text_panel_copy_last_agent(panel)
+}
+
+pub fn PanelManager.selected_text_turn(
+    mut manager: PanelManager,
+    terminal_width: u64
+) -> Option<TextPanelTurnTarget> needs { red.syntax.highlighter.Queries } {
+    let id = manager.focused_panel_id()?
+    let index = text_panel_index(manager, id)?
+    let width = manager.text_panel_width(id, terminal_width)
+    text_panel_layout(mut manager.text_panels[index], width)
+    let panel: view TextPanel = manager.text_panels[index]
+    let selected = text_panel_selected_prompt(panel)?
+    let blocks = panel.current.layout.blocks.view_of()
+    let prompt: view TextPanelBlock = blocks[selected].source
+    let number: u64 = 0
+    for block in blocks[..selected + 1] {
+        if block.source.kind == .User { number += 1 }
+    }
+    let line = red.ui.first_prompt_line(prompt.text)
+    .Some(TextPanelTurnTarget {
+        panel_id: panel.id.clone(),
+        prompt_id: prompt.id.clone(),
+        number,
+        preview: red.text.unicode_utils.truncate_display_width(line, TURN_PREVIEW_COLUMNS),
+        has_answer: text_panel_turn_text(panel, prompt.id, .Answer).is_some(),
+        can_reuse: panel.current.composer is .Some(composer) && composer.input.enabled
+    })
+}
+
+pub fn PanelManager.text_turn_for_copy(
+    manager: PanelManager,
+    panel_id: str,
+    prompt_id: str,
+    part: red.config.TextPanelTurnPart
+) -> Option<str> {
+    let index = text_panel_index(manager, panel_id)?
+    text_panel_turn_text(manager.text_panels[index], prompt_id, part)
+}
+
+pub fn PanelManager.reuse_text_panel_prompt(
+    mut manager: PanelManager,
+    panel_id: str,
+    prompt_id: str,
+    expected_draft: Option<red.config.TextPanelDraftRevision>
+) -> TextPanelReuseOutcome needs { red.editing.AreaEditServices } fails { TextPanelDraftError } {
+    let .Some(text) = manager.text_turn_for_copy(panel_id, prompt_id, .Prompt) else {
+        fail TextPanelDraftError { message: "selected prompt is no longer available" }
+    }
+    manager.load_text_panel_draft(panel_id, text, expected_draft)?
+}
+
+/// Loads reviewable text without sending it or overwriting an unapproved draft.
+pub fn PanelManager.load_text_panel_draft(
+    mut manager: PanelManager,
+    panel_id: str,
+    text: str,
+    expected_draft: Option<red.config.TextPanelDraftRevision>
+) -> TextPanelReuseOutcome needs { red.editing.AreaEditServices } fails { TextPanelDraftError } {
+    if !manager.z_order.contains(panel_id) {
+        fail TextPanelDraftError { message: "conversation pane is no longer visible" }
+    }
+    let .Some(index) = text_panel_index(manager, panel_id) else {
+        fail TextPanelDraftError { message: "conversation is no longer available" }
+    }
+    let normalized = red.ui.normalize_prompt_newlines(text)
+    if normalized.len() > red.ui.PROMPT_MAX_BYTES {
+        fail TextPanelDraftError { message: "selected prompt exceeds 128 KiB" }
+    }
+    let .Some(composer) = manager.text_panels[index].current.composer.take() else {
+        fail TextPanelDraftError { message: "conversation composer is unavailable" }
+    }
+    // Restore the composer before propagating a failed or unconfirmed replacement.
+    let result = try load_composer_draft(mut composer, normalized, expected_draft)
+    manager.text_panels[index].current.composer = .Some(move composer)
+    let outcome = result?
+    if outcome == .Loaded {
+        text_panel_blur_scrollback(mut manager.text_panels[index])
+        manager.text_panels[index].current.last_focused_region = .Composer
+        manager.focused = .Some(panel_id.clone())
+    }
+    outcome
+}
+
+/// Focuses a composer for typing, always in Insert mode.
+pub fn PanelManager.focus_text_panel_composer(mut manager: PanelManager, id: str) -> bool {
+    panel_manager_focus_composer(mut manager, id, true)
+}
+
+pub fn PanelManager.set_text_panel_composer_state(
+    mut manager: PanelManager,
+    id: str,
+    enabled: bool,
+    move status: Option<str>
+) -> bool {
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    let .Some(composer) = manager.text_panels[index].current.composer.take() else { return false }
+    composer.input.enabled = enabled
+    composer.input.status = move status
+    if !enabled {
+        composer.input.focused = false
+        let _ = composer.input.prompt.cancel_history_search()
+    }
+    manager.text_panels[index].current.composer = .Some(move composer)
+    true
+}
+
+/// Temporarily replaces a text panel's contents and composer while retaining its UI state.
+pub fn PanelManager.enter_text_panel_context(
+    mut manager: PanelManager,
+    id: str,
+    move placeholder: str,
+    ids: red.text.buffer.BufferIds
+) -> bool needs { red.editing.AreaEditServices } {
+    manager.enter_text_panel_context_with_options(
+        id, move placeholder, TextPanelContextOptions.default(), ids
+    )
+}
+
+/// Restores the workspace-specific picker selection while preserving the conversation.
+pub fn PanelManager.enter_text_panel_context_with_options(
+    mut manager: PanelManager,
+    id: str,
+    move placeholder: str,
+    move options: TextPanelContextOptions,
+    ids: red.text.buffer.BufferIds
+) -> bool needs { red.editing.AreaEditServices } {
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    if !text_panel_enter_temporary_context(
+        mut manager.text_panels[index], move placeholder, move options, ids
+    ) { return false }
+    text_panel_blur_scrollback(mut manager.text_panels[index])
+    manager.focused = .Some(id.clone())
+    true
+}
+
+/// Restores the panel state retained by `enter_text_panel_context`.
+pub fn PanelManager.exit_text_panel_context(mut manager: PanelManager, id: str) -> bool {
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    text_panel_exit_temporary_context(mut manager.text_panels[index])
+}
+
+/// Changes an embedded picker's read-only detail without replacing conversation blocks.
+pub fn PanelManager.set_text_panel_preview(
+    mut manager: PanelManager,
+    id: str,
+    move preview: Option<TextPanelPreview>,
+    panel_height: u64,
+    terminal_width: u64
+) -> bool needs { red.syntax.highlighter.Queries } {
+    let width = manager.text_panel_width(id, terminal_width)
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    let height = panel_manager_text_height(manager, index, panel_height)
+    let .Some(context) = manager.text_panels[index].temporary_context.take() else { return false }
+    let changed = context.preview != preview
+    if changed { context.preview = move preview }
+    manager.text_panels[index].temporary_context = .Some(move context)
+    if !changed { return false }
+
+    invalidate_text_panel_layout(mut manager.text_panels[index].current.layout)
+    text_panel_sync_picker_selection(mut manager.text_panels[index], height, width)
+    true
+}
+
+pub fn PanelManager.set_text_panel_composer_history(
+    mut manager: PanelManager,
+    id: str,
+    move history: Vec<str>
+) -> bool {
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    let .Some(composer) = manager.text_panels[index].current.composer.take() else { return false }
+    composer.input.prompt.set_history(move history)
+    manager.text_panels[index].current.composer = .Some(move composer)
+    true
+}
+
+pub fn PanelManager.set_text_panel_status(
+    mut manager: PanelManager,
+    id: str,
+    move status: Option<TextPanelStatus>
+) -> bool needs { std.sys.Clock } {
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    text_panel_set_status(mut manager.text_panels[index], move status, std.sys.Clock.now())
+    true
+}
+
+/// Advance spinner/elapsed state for visible busy panels.
+///
+/// Returns true when the animation moved and the screen needs a repaint.
+pub fn PanelManager.poll_animation(mut manager: PanelManager) -> bool needs { std.sys.Clock } {
+    poll_panel_animation(mut manager, std.sys.Clock.now())
+}
+
+pub fn PanelManager.clear_text_panel_composer(
+    mut manager: PanelManager,
+    id: str,
+    ids: red.text.buffer.BufferIds
+) -> bool {
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    let .Some(composer) = manager.text_panels[index].current.composer.take() else { return false }
+    composer.input.prompt.clear(ids)
+    composer.input.validation = .None
+    manager.text_panels[index].current.composer = .Some(move composer)
+    true
+}
+
+/// Moves focus to a composer. `insert` is for explicit "let me type" requests
+/// such as Space A; switching regions keeps the composer's own mode.
+priv fn panel_manager_focus_composer(mut manager: PanelManager, id: str, insert: bool) -> bool {
+    if !manager.z_order.contains(id) { return false }
+    let .Some(index) = text_panel_index(manager, id) else { return false }
+    let .Some(composer) = manager.text_panels[index].current.composer.take() else { return false }
+    let enabled = composer.input.enabled
+    if enabled {
+        if insert { composer.input.prompt.set_mode(.Insert) }
+        composer.input.focused = true
+    }
+    manager.text_panels[index].current.composer = .Some(move composer)
+    if !enabled { return false }
+
+    text_panel_blur_scrollback(mut manager.text_panels[index])
+    manager.text_panels[index].current.last_focused_region = .Composer
+    manager.focused = .Some(id.clone())
+    true
+}
+
+priv fn poll_panel_animation(mut manager: PanelManager, now_ns: u64) -> bool {
+    let state: Vec<(str, u8, u64)> = []
+    for id in manager.z_order {
+        let .Some(index) = text_panel_index(manager, id) else { continue }
+        let current: view TextPanelView = manager.text_panels[index].current
+        let .Some(status) = current.status else { continue }
+        if !status.busy { continue }
+        let .Some(start) = current.busy_since else { continue }
+        let elapsed_ms = now_ns.saturating_sub(start) / 1_000_000
+        let frame = elapsed_ms / red.ui.SPINNER_FRAME_INTERVAL_MS % TEXT_PANEL_SPINNER_FRAME_COUNT
+        state.push((id.clone(), frame.to_u8(), elapsed_ms / 1000))
+    }
+    state.sort()
+    if state == manager.animation_state { return false }
+    manager.animation_state = move state
+    true
+}
+
+priv fn load_composer_draft(
+    mut composer: TextPanelComposer,
+    text: str,
+    expected: Option<red.config.TextPanelDraftRevision>
+) -> TextPanelReuseOutcome needs { red.editing.AreaEditServices } fails { TextPanelDraftError } {
+    if !composer.input.enabled {
+        fail TextPanelDraftError { message: "conversation composer is unavailable" }
+    }
+    let buffer = composer.input.prompt.buffer()
+    let revision = red.config.TextPanelDraftRevision {
+        buffer_id: red.config.BufferId { value: buffer.id().as_u64() },
+        revision: buffer.revision()
+    }
+    if expected is .Some(approved) && approved != revision {
+        fail TextPanelDraftError { message: "composer draft changed; choose reuse again" }
+    }
+    let current = composer.input.prompt.text()
+    if current != text {
+        if !current.is_empty() && expected.is_none() { return .Confirm(revision) }
+        if !composer.input.prompt.replace_draft(text) {
+            fail TextPanelDraftError { message: "could not load the selected prompt" }
+        }
+    }
+    composer.input.prompt.set_mode(.Insert)
+    composer.input.validation = .None
+    composer.input.focused = true
+    .Loaded
+}

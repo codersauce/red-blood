@@ -1,0 +1,273 @@
+// Docked and zoomed rectangles, dividers and frame dispatch. From src/plugin/panel.rs.
+// The editor owns the performance trace. PanelFrameServices has no logger for Rust's panel:paint span.
+namespace red.plugin
+
+@derive(Eq, Show)
+pub struct PanelPlacement {
+    pub id: str
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show)
+pub struct PanelDivider {
+    pub id: str
+    pub side: red.onboarding.preferences.PanelSide
+}
+
+/// Remaining edges after placing each docked pane and its separator.
+@derive(Copy)
+priv struct PanelEdges {
+    priv left_x: u64
+    priv right_x: u64
+    priv top_y: u64
+    priv bottom_y: u64
+    priv reserved_top: u64
+    priv reserved_bottom: u64
+    priv content_height: u64
+    priv side_height: u64
+}
+
+// The editor keeps its status and command rows below all panes.
+priv const PANEL_FOOTER_ROWS: u64 = 2
+
+pub fn PanelManager.panel_at_position(
+    manager: PanelManager,
+    x: u64,
+    y: u64,
+    terminal_width: u64,
+    terminal_height: u64
+) -> Option<PanelPlacement> {
+    if y >= terminal_height.saturating_sub(PANEL_FOOTER_ROWS) { return .None }
+    let placements = panel_placements(manager, terminal_width, terminal_height)
+    for placement in move placements {
+        if panel_rect(placement).contains(x, y) { return .Some(move placement) }
+    }
+    .None
+}
+
+/// Finds a visible pane divider without treating the pane contents as a grab target.
+pub fn PanelManager.panel_divider_at_position(
+    manager: PanelManager,
+    x: u64,
+    y: u64,
+    terminal_width: u64,
+    terminal_height: u64
+) -> Option<PanelDivider> {
+    if !(manager.presentation is .Docked) { return .None }
+    if x >= terminal_width || y >= terminal_height.saturating_sub(PANEL_FOOTER_ROWS) {
+        return .None
+    }
+
+    let point = red.ui.Point.new(x, y)
+    let placements = panel_placements(manager, terminal_width, terminal_height)
+    for placement in move placements {
+        let .Some(config) = panel_config(manager, placement.id) else { continue }
+        if on_panel_divider(panel_rect(placement), config.side, point) {
+            return .Some(PanelDivider { id: move placement.id, side: config.side })
+        }
+    }
+    .None
+}
+
+pub fn PanelManager.render(
+    mut manager: PanelManager,
+    mut buffer: red.ui.RenderBuffer,
+    theme: red.theme.Theme
+) needs { PanelFrameServices } {
+    manager.render_with_active_dividers(mut buffer, theme, [], false)
+}
+
+/// Paints pane chrome while accenting the dividers captured by the editor.
+pub fn PanelManager.render_with_active_dividers(
+    mut manager: PanelManager,
+    mut buffer: red.ui.RenderBuffer,
+    theme: red.theme.Theme,
+    active_dividers: [str],
+    use_ascii: bool
+) needs { PanelFrameServices } {
+    for placement in panel_placements(manager, buffer.width, buffer.height) {
+        let .Some(config) = panel_config(manager, placement.id) else { continue }
+        let text_index = text_panel_index(manager, placement.id)
+        if manager.presentation is .Docked {
+            let active = active_dividers.any { id => id == placement.id }
+            render_panel_divider(
+                mut buffer, placement, config, theme, active, text_index.is_some(), use_ascii
+            )
+        }
+
+        if row_panel_index(manager, placement.id) is .Some(index) {
+            let position = red.ui.Point.new(placement.x, placement.y)
+            render_panel_at(
+                mut buffer, manager.panels[index], position, placement.width, placement.height, theme
+            )
+        } else if text_index is .Some(index) {
+            render_text_panel(mut buffer, mut manager.text_panels[index], panel_rect(placement), theme)
+        }
+    }
+}
+
+priv fn panel_placements(
+    manager: PanelManager,
+    terminal_width: u64,
+    terminal_height: u64
+) -> Vec<PanelPlacement> {
+    match manager.presentation {
+        .Hidden => []
+        .Zoomed { id, .. } => {
+            if !manager.is_visible(id) { return [] }
+            [PanelPlacement {
+                id: id.clone(), x: 0, y: 0, width: terminal_width,
+                height: terminal_height.saturating_sub(PANEL_FOOTER_ROWS)
+            }]
+        }
+        .Docked => docked_panel_placements(manager, terminal_width, terminal_height)
+    }
+}
+
+priv fn docked_panel_placements(
+    manager: PanelManager,
+    terminal_width: u64,
+    terminal_height: u64
+) -> Vec<PanelPlacement> {
+    let edges = panel_placement_edges(manager, terminal_width, terminal_height)
+    let widths = panel_manager_side_panel_widths(manager, terminal_width)
+    let side_widths: std.BTreeMap<str, Option<u64>> = std.BTreeMap.new()
+    for entry in move widths {
+        side_widths.insert(move entry.0, entry.2)
+    }
+
+    // Stable partition keeps fixed panes at the outside edge and conversation
+    // panes beside the editor, preserving z-order within each group.
+    let placements: Vec<PanelPlacement> = []
+    for conversations in [false, true] {
+        for id in manager.z_order {
+            let .Some(config) = panel_config(manager, id) else { continue }
+            let side_panel = config.side is .Left | .Right
+            if (side_panel && config.composer.is_some()) != conversations { continue }
+            let side_width: u64 = 0
+            if side_widths.get_cloned(id) is .Some(allocation) {
+                let .Some(width) = allocation else { continue }
+                side_width = width
+            }
+
+            let rect = place_docked_panel(mut edges, config, terminal_width, side_width)
+            if rect.width > 0 && rect.height > 0 {
+                placements.push(PanelPlacement {
+                    id: id.clone(), x: rect.x, y: rect.y, width: rect.width, height: rect.height
+                })
+            }
+        }
+    }
+    move placements
+}
+
+priv fn panel_placement_edges(
+    manager: PanelManager,
+    terminal_width: u64,
+    terminal_height: u64
+) -> PanelEdges {
+    let content_height = terminal_height.saturating_sub(PANEL_FOOTER_ROWS)
+    let reserved_top = std.num.min(manager.reserved_top_height(), content_height)
+    let remaining = content_height.saturating_sub(reserved_top)
+    let reserved_bottom = std.num.min(manager.reserved_bottom_height(), remaining)
+    PanelEdges {
+        left_x: 0,
+        right_x: terminal_width,
+        top_y: 0,
+        bottom_y: content_height,
+        reserved_top,
+        reserved_bottom,
+        content_height,
+        side_height: remaining.saturating_sub(reserved_bottom)
+    }
+}
+
+priv fn place_docked_panel(
+    mut edges: PanelEdges,
+    config: PanelConfig,
+    terminal_width: u64,
+    side_width: u64
+) -> red.ui.ScreenRect {
+    match config.side {
+        .Left => {
+            let width = std.num.min(side_width, edges.right_x.saturating_sub(edges.left_x))
+            let x = edges.left_x
+            edges.left_x = x.saturating_add(width.saturating_add(1))
+            red.ui.ScreenRect { x, y: edges.reserved_top, width, height: edges.side_height }
+        }
+        .Right => {
+            let width = std.num.min(side_width, edges.right_x.saturating_sub(edges.left_x))
+            let x = edges.right_x.saturating_sub(width)
+            edges.right_x = x.saturating_sub(1)
+            red.ui.ScreenRect { x, y: edges.reserved_top, width, height: edges.side_height }
+        }
+        .Top => {
+            let height = std.num.min(config.width, edges.reserved_top.saturating_sub(edges.top_y))
+            let y = edges.top_y
+            edges.top_y = y.saturating_add(height.saturating_add(1))
+            red.ui.ScreenRect { x: 0, y, width: terminal_width, height }
+        }
+        .Bottom => {
+            let start = edges.content_height.saturating_sub(edges.reserved_bottom)
+            let height = std.num.min(config.width, edges.bottom_y.saturating_sub(start))
+            let y = edges.bottom_y.saturating_sub(height)
+            edges.bottom_y = y.saturating_sub(1)
+            red.ui.ScreenRect { x: 0, y, width: terminal_width, height }
+        }
+    }
+}
+
+priv fn panel_rect(placement: PanelPlacement) -> red.ui.ScreenRect {
+    red.ui.ScreenRect {
+        x: placement.x, y: placement.y, width: placement.width, height: placement.height
+    }
+}
+
+priv fn render_panel_divider(
+    mut buffer: red.ui.RenderBuffer,
+    placement: PanelPlacement,
+    config: PanelConfig,
+    theme: red.theme.Theme,
+    active: bool,
+    text_panel: bool,
+    use_ascii: bool
+) {
+    let border: Option<view red.theme.ThemeStyleSpec> =
+        if config.border is .Some(spec) { .Some(spec) } else { .None }
+    let style = panel_style(theme, border)
+    if active {
+        let surface: Option<view red.theme.ThemeStyleSpec> =
+            if config.surface is .Some(spec) { .Some(spec) } else { .None }
+        style = theme.active_divider_style(style, panel_style(theme, surface))
+    }
+    let separator = if active || config.border.is_some() || text_panel {
+        match config.side {
+            .Left | .Right => if use_ascii { "|" } else { "│" }
+            .Top | .Bottom => if use_ascii { "-" } else { "─" }
+        }
+    } else {
+        " "
+    }
+    let position = red.ui.Point.new(placement.x, placement.y)
+    render_panel_separator(
+        mut buffer, position, placement.width, placement.height, config.side, style, separator
+    )
+}
+
+priv fn on_panel_divider(
+    rect: red.ui.ScreenRect,
+    side: red.onboarding.preferences.PanelSide,
+    point: red.ui.Point
+) -> bool {
+    let right = rect.x.saturating_add(rect.width)
+    let bottom = rect.y.saturating_add(rect.height)
+    match side {
+        .Left => point.x == right && point.y >= rect.y && point.y < bottom
+        .Right => rect.x > 0 && point.x == rect.x - 1 && point.y >= rect.y && point.y < bottom
+        .Top => point.y == bottom && point.x >= rect.x && point.x < right
+        .Bottom => rect.y > 0 && point.y == rect.y - 1 && point.x >= rect.x && point.x < right
+    }
+}
