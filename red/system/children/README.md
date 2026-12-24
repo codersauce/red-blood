@@ -21,7 +21,7 @@ No reaper lives past serve. The OS takes over when red exits.
 Own makes a new group. Shared keeps terminal access in red's group.
 Stops target the whole new group or just the shared group's leader.
 Kill acts now. Interrupt sends SIGINT. Finish flushes writes and closes stdin.
-After grace, kill any survivors before reaping. A deadline or rejected sink
+The grace ends with the leader. Then kill any survivors before reaping. A deadline or rejected sink
 requests Kill. A framing limit follows the stream's policy.
 Release discards events and stops a running job, even during launch.
 Quit stops all running jobs. Only a naturally ended, still-owned keep group
