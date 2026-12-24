@@ -17,6 +17,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** give both functions the terminal's real width, as all the others get it.
 - **The port** will do that. Found by the recorder for panels.
 
+### red 0.17.0: a plugin that closes its own buffer can throw away your unsaved file
+
+- **Where:** `CloseScratchBuffer` in `src/editor.rs:10762`. It deletes the active buffer with `force` if its number fits, without checking that a plugin opened it. Numbers move up when an earlier buffer closes, and get used again.
+- **What happens:** the Git plugin remembers the number of the buffer with the commit message, and closes that number later. Open a commit message, close it with `:bd!` instead of `:q`, then open and change another file. If you now run "Cancel Git message" or "Submit Git message", red closes that file, and your changes are gone.
+- **Shortest test:** change a file that's the only buffer, then let a plugin call `red.buffers.close_scratch(0)`. An empty buffer is left.
+- **Status:** the call is confirmed with the recorder's copy of Rust red. The way through the Git plugin is read from its code (`plugins/git/commit.lua:288`), not tried.
+- **Fix:** only close a buffer that's in `scratch_buffers`.
+- **The port** does that. No recording shows the difference. Found by Ada.
+
 ### red 0.17.0: `o`, an arrow key and Escape crash the editor
 
 - **Where:** `cleanup_generated_indent` in `src/editor.rs:18177`, called when Insert mode ends. It removes the indentation of a line that stayed empty. An arrow key has already ended the undo step by then, and `replace_observing` in `src/buffer/history.rs:41` panics if text changes outside one. It's an `assert!`, so release builds have it too.
