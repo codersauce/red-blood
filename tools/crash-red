@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Kills the port at random moments while it edits, resumes it, and compares the text.
+
+    tools/crash-red [--runs 200] [--from SEED] [--at-once 8] [--keep]
+
+Each run types random keys into red in a terminal of its own with an empty home, for up to eight seconds, so that some
+runs cross a snapshot. This red is a copy of the port, built here, that writes a mark before and after each key it
+handles. Then it gets SIGKILL, or the key F12, which traps in this copy. `red --resume`, from the real ./red-blood, has
+to show the text after every key that was marked as done, and nothing of a key that was never started. Rust red says
+what that text is (run `tools/recorder/setup` first). Undoing everything has to lead back to the file as it was opened.
+
+In one run of six the first --resume is killed as well. The next one may then show the last snapshot instead, but it
+has to say so and keep the journal. The files stay in .rust/crash-red, those of runs that pass only with --keep.
+"""
+import argparse
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pty
+import random
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("compare_keys", str(ROOT / "tools/compare-keys"))
+compare = importlib.util.module_from_spec(importlib.util.spec_from_loader("compare_keys", loader))
+loader.exec_module(compare)
+WORK = ROOT / ".rust/crash-red"
+WATCHED = WORK / "red-watched"
+START = "alpha beta\ngamma delta epsilon\n\nzeta\n"
+NOTICE = "red stopped unexpectedly. Run red --resume to get your edits back."
+MARKS = 9  # A copy of the port writes "<" to this file before a key and ">" after it.
+HANDLE = "pub fn Editor.process_editor_event("
+WATCH = """pub fn Editor.process_editor_event(
+    mut editor: Editor,
+    event: tty.Event,
+    services: Services
+) -> ProcessedEvent needs { ActionServices } fails { Error } {
+    let key = event is .Key(_)
+    if key { let _ = try std.os.Libc.write(9, "<") }
+    if event is .Key(pressed) && pressed.code == .F(12) { assert false }
+    let result = try editor.handle_editor_event(event, services)
+    if key { let _ = try std.os.Libc.write(9, ">") }
+    (move result)?
+}
+
+priv fn Editor.handle_editor_event("""
+SENT = {"Escape": "\x1b[27u", "Enter": "\r", "Tab": "\t", "Backspace": "\x7f", "Left": "\x1b[D", "Down": "\x1b[B", "Up": "\x1b[A",
+        "Home": "\x1b[H", "End": "\x1b[F", "write": ":w\r"}
+
+
+def random_keys(rng):
+    """The edits of tools/compare-keys, with ":w" in between as one key, because it doesn't change the text."""
+    return [key for _ in range(rng.randint(2, 25)) for key in ((["write"] if rng.random() < 0.1 else []) + compare.edit(rng))]
+
+
+def sent(key):
+    """Writes Escape and Control as a Kitty terminal does, because a plain Escape right before a key means Alt."""
+    return f"\x1b[{ord(key[2])};5u" if key.startswith("C-") else SENT.get(key, key)
+
+
+def red_texts(runs):
+    """Rust red's text before the first key and after each one, for all runs. Drops the keys after an error in red."""
+    recorder = compare.recorder()
+    asked = WORK / "asked"
+    for folder in (asked, WORK / "played"):
+        shutil.rmtree(folder, ignore_errors=True)
+    asked.mkdir()
+    recorder.WORK = WORK
+    files = []
+    for seed, keys in runs.items():
+        typed = [key for key in keys if key != "write"]
+        files.append(asked / f"{seed}.json")
+        files[-1].write_text(json.dumps(compare.recording(str(seed), START, (160, 24), compare.default_config(), typed)))
+    into = recorder.replay_all(compare.REPLAY, files, "played")
+    texts = {}
+    for file in files:
+        steps = iter(json.loads((into / file.name).read_text())["steps"])  # Each has only what changed.
+        texts[int(file.stem)] = all_texts = [START]
+        keys = runs[int(file.stem)]
+        for n, key in enumerate(keys):
+            step = {"state": {}} if key == "write" else next(steps)
+            if step.get("result"):  # Rust red ends here with an error, so nothing after it can be compared.
+                del keys[n:]
+                break
+            all_texts.append(step["state"].get("buffers", {}).get("0", {}).get("text", all_texts[-1]))
+    return texts
+
+
+class Window:
+    """One red in a terminal, which answers the questions that red asks at the start."""
+
+    def __init__(self, binary, home, *args):
+        self.seen = b""
+        self.answered = 0
+        self.pid, self.terminal = pty.fork()
+        if self.pid == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 160, 0, 0))
+            os.chdir(home)
+            marks = os.open(home / "marks", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+            os.dup2(marks, MARKS)
+            os.set_inheritable(MARKS, True)  # dup2 does nothing if the file already has this number.
+            os.environ.update(HOME=str(home), XDG_CONFIG_HOME=f"{home}/.config", TERM="xterm-256color")
+            os.execv(binary, ["red", *args])
+
+    def read(self, seconds):
+        end = time.time() + seconds
+        while (left := end - time.time()) > 0:
+            if select.select([self.terminal], [], [], left)[0]:
+                try:
+                    data = os.read(self.terminal, 1 << 16)
+                except OSError:
+                    return False
+                if not data:
+                    return False
+                self.seen += data
+                while self.answered < self.seen.count(b"\x1b[c"):
+                    os.write(self.terminal, b"\x1b[?0u\x1b[?62;22c")
+                    self.answered += 1
+        return True
+
+    def wait_for(self, pattern, seconds=20):
+        end = time.time() + seconds
+        while not re.search(pattern, self.seen):
+            if time.time() > end or not self.read(0.05):
+                return bool(re.search(pattern, self.seen))
+        return True
+
+    def type(self, keys):
+        os.write(self.terminal, keys.encode())
+
+    def freeze(self):
+        """Stops red where it is, takes what it drew until then, and says how many typed bytes it hasn't read."""
+        os.kill(self.pid, signal.SIGSTOP)
+        os.waitpid(self.pid, os.WUNTRACED)
+        self.read(0.05)
+        inside = os.open(os.ptsname(self.terminal), os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        unread = struct.unpack("i", fcntl.ioctl(inside, termios.FIONREAD, b"\0" * 4))[0]
+        os.close(inside)
+        return unread
+
+    def end(self, sign=signal.SIGKILL):
+        if sign:
+            os.kill(self.pid, sign)
+        for _ in range(200):
+            self.read(0.02)
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                break
+        else:
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+            status = None
+        os.close(self.terminal)
+        return status
+
+
+def written(window, path, before=""):
+    window.type(f"{before}:w! {path}\r")
+    end = time.time() + 15
+    while time.time() < end:
+        window.read(0.05)
+        if path.exists() and b"written" in window.seen:
+            window.read(0.05)
+            return path.read_text()
+    raise AssertionError(f"{path.name} was never written")
+
+
+def run(seed, keys, texts):
+    rng = random.Random(-seed)
+    home = WORK / f"run-{seed}"
+    shutil.rmtree(home, ignore_errors=True)
+    config = home / ".config/red"
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text("[clipboard]\nenabled = false\n[formatting]\non_paste = false\n")
+    (config / "preferences.json").write_text('{"last_seen_version":"0.17.0","welcome_completed":true}')
+    (config / "preferences.json").chmod(0o600)
+    file = home / "text"
+    file.write_text(START)
+    traps, interrupts = rng.random() < 0.4, rng.random() < 1 / 6
+
+    window = Window(WATCHED, home, str(file))
+    assert window.wait_for(rb"NORMAL"), "red never drew its first screen"
+    window.read(0.3)
+    pause = rng.choice([0, 0.002, 0.02, 7.0 / len(keys)])
+    stop = rng.randint(1, len(keys))
+    for key in keys[:stop]:
+        window.type(sent(key))
+        window.read(pause * rng.uniform(0.3, 1.5))
+    if rng.random() < 0.5:
+        window.read(0.3)
+    unread = 0
+    if traps:
+        window.type("\x1b[24~")
+        status = window.end(None)
+        assert status is not None and os.WEXITSTATUS(status) == 101, f"the trap ended red with {status}"
+        assert NOTICE.encode() in window.seen, "the crash notice is missing"
+        assert window.seen.rfind(NOTICE.encode()) > window.seen.rfind(b"\x1b[?1049l"), "the notice is on the wrong screen"
+    else:
+        unread = window.freeze()
+        window.end()
+    marks = (home / "marks").read_bytes()
+    ends = [0]
+    for key in keys[:stop]:
+        ends.append(ends[-1] + (3 if key == "write" else 1))  # The marks up to the end of each key.
+    done = max(n for n, end in enumerate(ends) if end <= marks.count(b">"))
+    started = min((n for n, end in enumerate(ends) if end >= marks.count(b"<")), default=stop)
+    assert done == stop or not traps, "a key before the trap was never handled"
+    (home / "terminal").write_bytes(window.seen)
+    shutil.copytree(config / "sessions", home / "sessions-at-the-crash")
+    if interrupts:
+        early = Window(ROOT / "red-blood", home, "--resume")
+        early.read(rng.uniform(0, 0.4))
+        early.end()
+    window = Window(ROOT / "red-blood", home, "--resume")
+    assert window.wait_for(rb"NORMAL"), f"--resume shows no text: {window.seen[-300:]!r}"
+    window.read(0.2)
+    text = written(window, home / "resumed")
+    aside = list((config / "failed-journals").glob("*"))
+    if aside:
+        assert interrupts, "the journal was set aside without a crash during --resume"
+        assert b"Recovered snapshot generation" in window.seen, "nothing says that later edits are missing"
+        assert text in texts[:stop + 1], "the snapshot shows a text that never was"
+    else:
+        assert text in texts[done:started + 1], f"lost work: {text!r} instead of {texts[done]!r} to {texts[started]!r}"
+    window.seen = b""
+    undone = written(window, home / "undone", "300u")
+    assert undone == START, f"undo ends at {undone!r}"
+    window.type(":q!\r")
+    status = window.end(None)
+    assert status == 0, f"quitting ended with {status}: {window.seen[-300:]!r}"
+    return traps, bool(aside), stop - started, unread
+
+
+def build_watched():
+    """Builds the copy of the port that marks its keys and traps on F12."""
+    source = WORK / "source"
+    shutil.rmtree(source, ignore_errors=True)
+    names = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, capture_output=True, check=True).stdout
+    for name in names.decode().split("\0"):
+        if name and "/fixtures/" not in name and (ROOT / name).is_file():
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, source / name)
+    file = source / "red/editor/events/process.blood"
+    text = file.read_text()
+    assert text.count(HANDLE) == 1, f"{file.name} changed, so tools/crash-red needs a new place for its marks"
+    file.write_text(text.replace(HANDLE, WATCH))
+    subprocess.run(["blood", "build", "red", "-o", str(WATCHED)], cwd=source, check=True, capture_output=True, text=True)
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument("--runs", type=int, default=200)
+    options.add_argument("--from", type=int, default=1, dest="first")
+    options.add_argument("--at-once", type=int, default=8)
+    options.add_argument("--keep", action="store_true")
+    options = options.parse_args()
+    WORK.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["blood", "build", "red", "-o", "red-blood"], cwd=ROOT, check=True, capture_output=True, text=True)
+        build_watched()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"The build failed:\n{error.stderr[-2000:]}")
+
+    runs = {seed: random_keys(random.Random(seed)) for seed in range(options.first, options.first + options.runs)}
+    texts = red_texts(runs)
+
+    def attempt(seed):
+        try:
+            return seed, run(seed, runs[seed], texts[seed]), None
+        except Exception as error:  # Every kind of failure belongs in the report.
+            return seed, None, f"{type(error).__name__}: {error}"
+
+    traps = aside = failed = busy = missed = unread = 0
+    with ThreadPoolExecutor(options.at_once) as pool:
+        for seed, result, error in pool.map(attempt, runs):
+            if error:
+                failed += 1
+                print(f"seed {seed}: {error[:600]}", flush=True)
+                continue
+            traps += result[0]
+            aside += result[1]
+            busy += result[2] > 0
+            missed += result[2]
+            unread += result[3]
+            if not options.keep:
+                shutil.rmtree(WORK / f"run-{seed}", ignore_errors=True)
+    print(f"{options.runs} crashes, {traps} of them traps, {aside} resumed from a snapshot after a crash during --resume, {failed} failed")
+    print(f"{busy} kills came before red had started on {missed} of the typed keys. {unread} bytes were still in the terminal.")
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()

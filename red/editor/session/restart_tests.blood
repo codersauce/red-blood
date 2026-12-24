@@ -1,0 +1,105 @@
+// A journal that missed a change, from its first snapshot to a resume after a crash. The journal has no
+// counterpart in Rust, but Rust red never stops taking snapshots either.
+namespace red.editor
+
+priv bundle RestartHost = {
+    std.sys.SystemFs, std.sys.Env.Test, red.assets.Data, red.filetype.Callback.Disabled, Clipboard.Memory,
+    std.sys.Clock.Fixed, std.sys.Random.Live, std.os.Libc, RenameHost, std.tasks.PoolTasks
+}
+
+/// Writes whole snapshots, which is all that red.session_writer does when every part has changed.
+priv fn write_whole_snapshots(
+    requests: std.sync.Channel<WriterRequest>,
+    replies: std.sync.Sink<WriterReply>
+) needs { SessionStorage } {
+    defer replies.close()
+    let .Ok(.Start(writer)) = try requests.recv() else { return }
+    while (try requests.recv()) is .Ok(request) {
+        let .Snapshot(job) = move request else { continue }
+        let SnapshotJob { ticket, reason, revisions, buffers, metadata, .. } = move job
+        let snapshot = move metadata
+        let binding = snapshot.journal.take() ?? return
+        binding.buffers = [
+            red.session.JournalBuffer.capture(each.id, each.image.index, each.image.undo_history) for each in buffers
+        ]
+        snapshot.journal = .Some(move binding)
+        for each in move buffers { snapshot.buffers.push(move each.image) }
+        let written = try writer.write_changed(mut snapshot, revisions, reason, { _ => () })
+        let outcome: SnapshotOutcome = match move written {
+            .Err(error) => .Failed(move error),
+            .Ok(_) => if snapshot.journal.take() is .Some(checkpoint) { .Published(move checkpoint) } else { .Skipped },
+        }
+        if replies.send(.Snapshot(SnapshotReply { ticket, outcome: move outcome })).is_err() { return }
+    }
+}
+
+priv fn insert_as_action(
+    mut editor: Editor,
+    services: Services,
+    text: str
+) needs { SessionStorage } {
+    editor.documents.buffers[0].insert_str(0, 0, text)
+    stage_test_changes(mut editor.documents, 0)
+    finish_journal_action(mut editor, services)
+}
+
+test "session a journal that missed a change starts over with the next snapshot" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = config.join_str("sessions")
+        let host = SessionHost.new()
+        let edited = try miss_a_change(host, config, root)
+        SessionHost.close(move host)?
+        (move edited)?
+
+        let ids = red.text.buffer.BufferIds.new()
+        let (owner, base) = red.session.SessionStore.resume_for_editor(root)?
+        let recovered = try recover_session_journal(owner, config, ids, move base, { _ => () })
+        red.session.EditorClaim.release(move owner)?
+        let (snapshot, first) = (move recovered)?
+        assert first is .Replayed { .. }
+        assert snapshot.buffers[0].contents == "three two one value\n"
+    }
+}
+
+priv fn miss_a_change(
+    host: SessionHost,
+    config: std.path.OsPath,
+    root: std.path.OsPath
+) needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let editor = input_editor(services)?
+    let claim = red.session.SessionStore.for_owner(root, "editor-restart")?.for_editor() catch {
+        error => fail session_error(error)
+    }
+    editor.set_session_store(services, move claim, config, root, .None, .Initial)?
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    assert requests.try_send(.Start(host.writer()?)).is_ok()
+    scope {
+        let task = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move task)
+        defer requests.close()
+        persist_session_snapshot(mut editor, services, .Periodic)?
+        insert_as_action(mut editor, services, "one ")
+        let assert .Some(before) = editor.sessions
+        let stream = before.position.stream
+
+        // Nobody tells the journal about this one.
+        editor.documents.buffers[0].insert_str(0, 0, "two ")
+        assert journal_lost_track(editor)
+        services.now.monotonic += DEFAULT_SESSION_SNAPSHOT_INTERVAL
+        persist_session_snapshot(mut editor, services, .Periodic)?
+        let assert .Some(journal) = editor.documents.journal
+        assert journal.failure.is_none() && journal.warning.is_none()
+        let assert .Some(after) = editor.sessions
+        assert after.position.stream == stream
+
+        insert_as_action(mut editor, services, "three ")
+    }
+}
