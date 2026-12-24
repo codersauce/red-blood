@@ -17,7 +17,7 @@ BLOOD_PACKAGES = "third_party/blood-packages"
 PACKAGES_IN_JAIL = ".tmp/home/.blood/pkgs"
 
 CHECK_MINUTES = 20
-CHECK_GB = 8  # of memory, for a check and everything it starts
+CHECK_GB = 16  # of memory, for a check and everything it starts
 WAIT_SECONDS = 20  # before trying again when the jail is full or can't be reached
 PATIENCE = 15  # how many times to try again
 LONG_FILE = 500  # lines. The result mentions longer files, so somebody decides whether to split them.
