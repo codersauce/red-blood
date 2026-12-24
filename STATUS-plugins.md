@@ -54,7 +54,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | H. JSON-RPC plugins | messages | done | next | - |
 | K. Tools for authors | - | - | - | - |
 
-- `RED_ONLY=plugins tools/recorder/record-parts` records all six fixtures again. A run with the release build and two with the quick one gave the same files.
+- `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.
 - The signatures of the prompt field are in `main` since f514de3. The first session writes their code next.
 - Not run yet on this branch: `blood test`, `tools/play-recordings`, `tools/check-linux`.
 

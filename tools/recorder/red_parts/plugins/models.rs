@@ -3,7 +3,7 @@
 //! Each line is one walk. A step is what was done, with the arguments a plugin would send, and what can be seen afterwards.
 use serde_json::{json, Value};
 
-use super::printed;
+use super::told;
 use crate::{
     plugin::{overlay::PluginOverlay, Decoration, DecorationManager, GutterSign, GutterSignManager, OverlayConfig, OverlayManager, WindowBarConfig, WindowBarManager, WindowBarSegment},
     recorder::{ui::screen, Random},
@@ -36,10 +36,6 @@ fn style(random: &mut Random) -> Value {
         _ => json!({"Rgba": {"r": 1, "g": random.below(256), "b": 3, "a": 128}}),
     };
     json!({"fg": color(random), "bg": color(random), "bold": random.below(2) == 0, "italic": random.below(4) == 0, "underline": random.below(4) == 0})
-}
-
-fn told<T: std::fmt::Debug>(value: &T) -> Value {
-    printed::to_json(&format!("{value:?}"))
 }
 
 fn sorted(buffers: std::collections::HashSet<usize>) -> Vec<usize> {

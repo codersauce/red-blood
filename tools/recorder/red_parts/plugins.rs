@@ -12,6 +12,11 @@ mod samples;
 mod screens;
 mod workspaces;
 
+/// What Rust prints for a value, as JSON.
+pub(crate) fn told<T: std::fmt::Debug>(value: &T) -> serde_json::Value {
+    printed::to_json(&format!("{value:?}"))
+}
+
 pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(folder)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -19,6 +24,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("lifecycle.jsonl"), super::lines(runtime.block_on(lifecycle::answers())?))?;
     std::fs::write(folder.join("models.jsonl"), super::lines(models::answers()?))?;
     std::fs::write(folder.join("panels.jsonl"), super::lines(panels::answers()?))?;
+    std::fs::write(folder.join("rpc.jsonl"), super::lines(runtime.block_on(crate::editor::recorder::rpc::answers())?))?;
     std::fs::write(folder.join("workspaces.jsonl"), super::lines(workspaces::answers()?))?;
     Ok(())
 }

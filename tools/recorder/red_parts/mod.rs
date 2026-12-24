@@ -9,7 +9,7 @@ mod explore;
 pub(crate) mod lsp;
 mod markdown;
 mod palette;
-mod plugins;
+pub(crate) mod plugins;
 mod rendered;
 pub mod samples;
 pub mod structure;

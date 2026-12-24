@@ -6,7 +6,7 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
 
-use super::{printed, screens::Screens};
+use super::{screens::Screens, told};
 use crate::{
     highlighter::Highlighter,
     plugin::{
@@ -505,10 +505,6 @@ impl<'a> Walk<'a> {
 
 fn is_text(id: &str) -> bool {
     matches!(id, "chat" | "log")
-}
-
-fn told<T: std::fmt::Debug>(value: &T) -> Value {
-    printed::to_json(&format!("{value:?}"))
 }
 
 fn event(name: &str) -> Event {
