@@ -1,0 +1,263 @@
+// Release archives from strangers. Rust's own extract_catalog_archive (src/plugin/package.rs,
+// with tar 0.4.46 and flate2 1.1.9) answered every archive here first.
+namespace red.plugin
+
+priv const TAR_BLOCK: u64 = 512
+priv const REGULAR: u8 = '0'
+priv const FOLDER: u8 = '5'
+
+/// One header as it is, which a tar library may refuse to write.
+priv struct RawEntry {
+    priv name: str
+    priv flag: u8 = REGULAR
+    priv link: str = ""
+    priv mode: str = "0000644"
+    priv size: Option<u64> = .None
+    priv data: str = ""
+}
+
+priv fn raw(name: str, data: str) -> RawEntry { RawEntry { name: name.clone(), data: data.clone() } }
+
+priv fn special(name: str, flag: u8) -> RawEntry { RawEntry { name: name.clone(), flag } }
+
+priv fn put(mut block: [u8], at: u64, text: [u8]) {
+    for i in 0..text.len() { block[at + i] = text[i] }
+}
+
+priv fn octal(value: u64, digits: u64) -> str {
+    let text = ""
+    for i in 0..digits { text.push_byte('0' + (value >> (3 * (digits - 1 - i)) & 7).to_u8()) }
+    text
+}
+
+priv fn append_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    for byte in bytes { out.push(byte) }
+}
+
+priv fn append_entry(mut out: Vec<u8>, entry: RawEntry) {
+    let header: [u8; 512] = [0; 512]
+    put(mut header, 0, entry.name)
+    put(mut header, 100, entry.mode)
+    put(mut header, 108, "0000000")
+    put(mut header, 116, "0000000")
+    put(mut header, 124, octal(entry.size ?? entry.data.len(), 11))
+    put(mut header, 136, "00000000000")
+    put(mut header, 148, "        ")
+    header[156] = entry.flag
+    put(mut header, 157, entry.link)
+    put(mut header, 257, "ustar\x0000")
+    let sum: u64 = 0
+    for byte in header { sum += byte.to_u64() }
+    put(mut header, 148, "${octal(sum, 6)}\0 ")
+    append_bytes(mut out, header)
+    append_bytes(mut out, entry.data)
+    while out.len() % TAR_BLOCK != 0 { out.push(0) }
+}
+
+/// The manifest comes first, so that every bad entry follows a file already written.
+priv fn tar_with_manifest(entries: [RawEntry]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    append_entry(mut out, raw(red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE, "x"))
+    for entry in entries { append_entry(mut out, entry) }
+    out
+}
+
+priv fn end_of_archive(mut out: Vec<u8>) {
+    for _ in 0..2 * TAR_BLOCK { out.push(0) }
+}
+
+priv fn extraction(
+    archive: [u8],
+    stage: std.path.OsPath
+) -> str needs { red.assets.plugin_manifest.Files } {
+    match (try extract_catalog_archive(archive, stage)) {
+        .Ok(_) => "",
+        .Err(error) => error.message.clone(),
+    }
+}
+
+priv fn check_archive(
+    case: str,
+    archive: [u8],
+    expected: str
+) needs { PackageFiles, std.r#test.Asserts } fails { std.sys.IoError } {
+    let root = package_test_root()?
+    defer std.r#test.TempDir.close_quiet(move root)
+    let stage = folder(root, "stage")?
+    let answer = extraction(archive, stage)
+    let agrees = if expected.is_empty() { answer.is_empty() } else { answer.contains(expected) }
+    if !agrees { std.r#test.fail_msg("$case: got '$answer', Rust says '$expected'") }
+    assert names_in(std.path.OsPath.from_str(root.path()))? == ["stage"]
+}
+
+priv fn check_entries(
+    case: str,
+    entries: [RawEntry],
+    expected: str
+) needs { PackageFiles, std.r#test.Asserts } fails { std.sys.IoError } {
+    let archive = tar_with_manifest(entries)
+    end_of_archive(mut archive)
+    check_archive(case, std.compress.gzip.compress(archive), expected)?
+}
+
+test "An archive can't leave its folder by a path" {
+    provide { PackageFiles } {
+        for name in ["../evil", "a/../evil", "/tmp/red-evil"] {
+            check_entries(name, [raw(name, "x")], "contains unsafe path $name")?
+        }
+        // Both ways to write a long name replace the short one before the check.
+        let pax = RawEntry { name: "x", flag: 'x', data: "16 path=../evil\n" }
+        check_entries("pax path", [pax, raw("fine", "x")], "contains unsafe path ../evil")?
+        let gnu = RawEntry { name: "././@LongLink", flag: 'L', data: "../evil\0" }
+        check_entries("long name", [gnu, raw("fine", "x")], "contains unsafe path ../evil")?
+        for entry in [raw("", "x"), special("./", FOLDER)] {
+            check_entries("no name", [entry.clone()], "contains an empty path")?
+        }
+    }
+}
+
+test "An archive holds only files and folders" {
+    provide { PackageFiles } {
+        let symlink = RawEntry { name: "odd", flag: '2', link: "/etc" }
+        check_entries("symlink", [symlink], "contains unsupported entry odd")?
+        let hardlink = RawEntry { name: "odd", flag: '1', link: red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE }
+        check_entries("hard link", [hardlink], "contains unsupported entry odd")?
+        // Character and block devices, a pipe, a contiguous file and an unknown kind.
+        let flags: [u8; 5] = ['3', '4', '6', '7', 'Z']
+        for flag in flags {
+            check_entries("kind $flag", [special("odd", flag)], "contains unsupported entry odd")?
+        }
+        // `git archive` writes this one. Rust red doesn't take such an archive.
+        let global = RawEntry { name: "pax_global_header", flag: 'g', data: "16 comment=abcd\n" }
+        check_entries("global", [global], "contains unsupported entry pax_global_header")?
+        check_entries("sparse", [special("odd", 'S')], "failed to read catalog package entry")?
+        check_entries("old regular file", [special("fine", 0)], "")?
+    }
+}
+
+test "An archive names every path once and never Red's own record" {
+    provide { PackageFiles } {
+        check_entries("same", [raw("a", "x"), raw("a", "y")], "archive repeats a")?
+        check_entries("same with a dot", [raw("a", "x"), raw("./a", "y")], "archive repeats a")?
+        check_entries("same folder", [special("d/", FOLDER), special("d/", FOLDER)], "archive repeats d")?
+        check_entries("record", [raw("./.red-install.json", "{}")], "Red's reserved install record")?
+        check_entries("record folder", [special(".red-install.json/", FOLDER)], "Red's reserved install record")?
+        check_entries("record further down", [raw("a/.red-install.json", "{}")], "")?
+        check_entries("folder after its file", [raw("a/b", "x"), special("a/", FOLDER)], "")?
+        check_entries("file on a folder", [raw("a/b", "x"), raw("a", "x")], "failed to create catalog package file")?
+    }
+}
+
+test "A file can't have files below it" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let stage = folder(root, "stage")?
+        let archive = tar_with_manifest([raw("a", "x"), raw("a/b", "y")])
+        assert !extraction(std.compress.gzip.compress(archive), stage).is_empty()
+        assert read_file(stage, "a")? == "x"
+    }
+}
+
+test "An archive holds at most 1,024 entries, with folders" {
+    provide { PackageFiles } {
+        let limit = "archive exceeds the 1024 file safety limit"
+        for flag in [REGULAR, FOLDER] {
+            let entries = [special("e$i", flag) for i in 0u64..1023]
+            check_entries("1024 of $flag", entries, "")?
+            entries.push(special("last", flag))
+            check_entries("1025 of $flag", entries, limit)?
+        }
+    }
+}
+
+test "The size in the header counts before anything gets unpacked" {
+    provide { PackageFiles } {
+        let limit = "archive exceeds the 268435456 byte unpacked safety limit"
+        // Together with the one byte of the manifest, this is one byte too many.
+        let bomb = RawEntry { name: "big", size: .Some(MAX_PACKAGE_UNPACKED_BYTES) }
+        check_entries("over the limit", [bomb], limit)?
+        let short = RawEntry { name: "big", size: .Some(MAX_PACKAGE_UNPACKED_BYTES - 1) }
+        check_entries("at the limit but short", [short], "entry big has an invalid size")?
+        let lie = tar_with_manifest([RawEntry { name: "lie", size: .Some(700), data: "short" }])
+        check_archive("shorter than it says", std.compress.gzip.compress(lie), "entry lie has an invalid size")?
+    }
+}
+
+test "An archive without a manifest in its root is refused" {
+    provide { PackageFiles } {
+        let missing = "archive has no root red-plugin.toml"
+        for entry in [raw("other", "x"), special("red-plugin.toml/", FOLDER)] {
+            let archive: Vec<u8> = []
+            append_entry(mut archive, entry)
+            end_of_archive(mut archive)
+            check_archive(entry.name, std.compress.gzip.compress(archive), missing)?
+        }
+        let empty: Vec<u8> = []
+        end_of_archive(mut empty)
+        check_archive("no entries", std.compress.gzip.compress(empty), missing)?
+    }
+}
+
+test "Reading stops at the end of the archive, whatever follows" {
+    provide { PackageFiles } {
+        let open_end = tar_with_manifest([])
+        check_archive("no end mark", std.compress.gzip.compress(open_end), "")?
+        for blocks in [1u64, 2] {
+            let archive = open_end.clone()
+            for _ in 0..blocks * TAR_BLOCK { archive.push(0) }
+            append_entry(mut archive, raw("../late", "x"))
+            check_archive("$blocks empty blocks", std.compress.gzip.compress(archive), "")?
+        }
+        let archive = open_end.clone()
+        end_of_archive(mut archive)
+        let packed = std.compress.gzip.compress(archive)
+        let trailing = packed.clone()
+        append_bytes(mut trailing, "trailing")
+        check_archive("bytes after gzip", trailing, "")?
+        // tar stops reading before gzip's checksum, so nobody looks at it.
+        check_archive("no gzip checksum", packed[..packed.len() - 8], "")?
+        let wrong = packed.clone()
+        wrong[packed.len() - 8] ^= 1
+        check_archive("wrong gzip checksum", wrong, "")?
+        // The second part of a file in two gzip parts isn't read.
+        let parts = std.compress.gzip.compress(open_end)
+        let second: Vec<u8> = []
+        append_entry(mut second, raw("../second", "x"))
+        append_bytes(mut parts, std.compress.gzip.compress(second))
+        check_archive("two gzip parts", parts, "")?
+    }
+}
+
+test "Damaged archives are refused" {
+    provide { PackageFiles } {
+        let unreadable = "failed to read catalog package entry"
+        check_archive("empty", "", unreadable)?
+        check_archive("not gzip", "hello world, not gzip at all", unreadable)?
+        let archive = tar_with_manifest([])
+        archive[0] = 'q'
+        end_of_archive(mut archive)
+        check_archive("wrong header checksum", std.compress.gzip.compress(archive), unreadable)?
+    }
+}
+
+test "Files keep the mode of the archive without its special bits" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let stage = folder(root, "stage")?
+        let tool = RawEntry { name: "bin/tool", mode: "0004755", data: "run" }
+        let archive = tar_with_manifest([tool])
+        assert extraction(std.compress.gzip.compress(archive), stage) == ""
+        assert std.sys.Fs.stat_os(stage.join_str("bin/tool"))?.mode & 0o7777 == 0o755
+        assert read_file(stage, "bin/tool")? == "run"
+    }
+}
+
+test "Catalog archive paths reject escape and absolute components" {
+    for name in ["../red-plugin.toml", "/red-plugin.toml"] {
+        assert (try safe_archive_path(std.path.OsPath.from_str(name))).is_err()
+    }
+    let path = safe_archive_path(std.path.OsPath.from_str("./queries/highlights.scm"))?
+    assert path.eq_bytes("queries/highlights.scm")
+}

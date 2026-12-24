@@ -1,0 +1,284 @@
+// Reader actions and full views from src/explore/mod.rs, via tools/recorder/red_parts/explore.rs.
+namespace red.syntax.explore
+
+priv struct ProjectFile {
+    priv key: str
+    priv language: str
+    priv buffer: red.text.buffer.Buffer
+}
+
+@derive(Default)
+priv struct Reader {
+    priv session: Session
+    priv file: str
+    priv line: u64
+    priv column: u64
+}
+
+test "every Explore action, answer and resulting view agrees with Rust" {
+    provide { red.syntax.recordings.Playback } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let report = red.syntax.recordings.Report.default()
+        let lines = red.syntax.recordings.lines("explore_sessions", 12)?
+        for i in 0..lines.len() {
+            let row = std.json.Value.parse(lines[i])?
+            let ids = red.text.buffer.BufferIds.new()
+            let files = project_files(ids, row)?
+            let reader = Reader.default()
+            reader.session.enabled = true
+            let documents = red.syntax.document.Documents.new(0)
+            defer red.syntax.document.Documents.close(move documents)
+            let steps = row.get_view("steps").get()?
+            assert steps.len() == 60
+            for j in 0..steps.len() {
+                let step = steps.at_view(j).get()?
+                let action = step.get_view("action").get()?
+                let answer = play_action(mut reader, store, mut documents, ids, mut files, action)?
+                let result = reader.session.view_at(reader.line, reader.column)
+                let actual = "$answer ${recorded_view(result)}"
+                let expected = step.get_view("answer").get()?.encode()
+                let expected_view = step.get_view("view").get()?.encode()
+                let label = "session $i ${reader.file} ${action.encode()}"
+                report.compare(label, j, actual, "$expected $expected_view")
+            }
+        }
+        report.check(720)
+    }
+}
+
+priv fn project_files(
+    ids: red.text.buffer.BufferIds,
+    row: std.json.Value
+) -> Vec<ProjectFile> needs { std.sys.Fs } fails { NotFound, std.sys.IoError, std.Malformed } {
+    let files: Vec<ProjectFile> = []
+    let saved = row.get_view("files").get()?
+    for i in 0..saved.len() {
+        let file = saved.at_view(i).get()?
+        let source = red.syntax.recordings.string(file, 2)?.to_owned()
+        files.push(ProjectFile {
+            key: red.syntax.recordings.string(file, 0)?.to_owned(),
+            language: red.syntax.recordings.string(file, 1)?.to_owned(),
+            buffer: red.text.buffer.Buffer.new(ids, move .None, move source)
+        })
+    }
+    let sample = red.syntax.recordings.source(red.syntax.recordings.text(row, "sample")?)?
+    files.push(ProjectFile {
+        key: "src/sample.rs", language: "rust",
+        buffer: red.text.buffer.Buffer.new(ids, move .None, move sample)
+    })
+    files
+}
+
+priv fn play_action(
+    mut reader: Reader,
+    store: red.syntax.highlighter.LanguageStore,
+    mut documents: red.syntax.document.Documents,
+    ids: red.text.buffer.BufferIds,
+    mut files: Vec<ProjectFile>,
+    action: view std.json.Value
+) -> str needs { std.sys.Fs, langpack.Runtime } fails { NotFound } {
+    let name = red.syntax.recordings.string(action, 0)?
+    let line = reader.line
+    let column = reader.column
+    match name {
+        "sync" | "edit" | "ingest" => {
+            let key = red.syntax.recordings.string(action, 1)?
+            let index = files.find_index { file => file.key == key }.get()?
+            play_file(mut reader, store, mut documents, ids, mut files[index], action)?
+        },
+        "move" => {
+            reader.line = red.syntax.recordings.number(action, 1)?
+            reader.column = red.syntax.recordings.number(action, 2)?
+        },
+        "skeleton" => reader.session.skeleton = !reader.session.skeleton,
+        "jump" => {
+            let from_jump = saved_jump(action.at_view(1).get()?)?
+            let to = saved_jump(action.at_view(2).get()?)?
+            reader.session.record_jump(move from_jump, move to)
+        },
+        "follow" => {
+            let result = reader.session.toggle_follow(line, column) catch { Error { message } => message }
+            return std.json.encode(result)
+        },
+        "reference" => {
+            let forward = action.at_view(1).get()?.as_bool().get()?
+            return jumped(try reader.session.step_reference(line, column, forward))
+        },
+        "definition" => return jumped(try reader.session.definition_jump(line, column)),
+        "type" => return jumped(try reader.session.type_jump(line, column)),
+        "back" => return optional_jump(reader.session.back()),
+        "forward" => return optional_jump(reader.session.forward()),
+        _ => fail NotFound {},
+    }
+    "null"
+}
+
+priv fn play_file(
+    mut reader: Reader,
+    store: red.syntax.highlighter.LanguageStore,
+    mut documents: red.syntax.document.Documents,
+    ids: red.text.buffer.BufferIds,
+    mut file: ProjectFile,
+    action: view std.json.Value
+) needs { std.sys.Fs, langpack.Runtime } fails { NotFound } {
+    let name = red.syntax.recordings.string(action, 0)?
+    if name == "ingest" {
+        reader.session.ingest_source(store, mut documents, file.key, file.buffer, file.language)
+        return
+    }
+
+    // Rust numbers syncs across the project. Restore that revision on open,
+    // then apply edits to the open buffer so Documents can reuse its tree.
+    let revision = red.syntax.recordings.number(action, 2)?
+    if name == "edit" {
+        assert file.key == reader.file
+        red.syntax.recordings.edit_buffer(mut file.buffer, action, 3)?
+    }
+    if file.buffer.revision() != revision {
+        let source = file.buffer.contents()
+        file.buffer = red.text.buffer.Buffer.from_session_snapshot(
+            ids, move .None, move source, move .None, false, revision, red.text.undo.UndoHistory.default()
+        )
+    }
+    reader.file = file.key.clone()
+    let input = SyncInput { key: file.key, language: .Some(file.language), buffer: file.buffer }
+    reader.session.sync(store, mut documents, input)
+}
+
+priv fn saved_jump(row: view std.json.Value) -> Jump fails { NotFound } {
+    Jump {
+        label: red.syntax.recordings.string(row, 0)?.to_owned(),
+        file: red.syntax.recordings.string(row, 1)?.to_owned(),
+        line: red.syntax.recordings.number(row, 2)?,
+        column: red.syntax.recordings.number(row, 3)?
+    }
+}
+
+priv fn jumped(answer: Result<Jump, Error>) -> str {
+    match answer {
+        .Ok(jump) => {
+            let out = std.json.Writer.new()
+            write_jump(mut out, jump)
+            std.json.Writer.finish(move out)
+        },
+        .Err(error) => std.json.encode(error.message),
+    }
+}
+
+priv fn optional_jump(answer: Option<Jump>) -> str {
+    let .Some(jump) = answer else { return "null" }
+    let out = std.json.Writer.new()
+    write_jump(mut out, jump)
+    std.json.Writer.finish(move out)
+}
+
+priv fn write_jump(mut out: std.json.Writer, jump: Jump) {
+    out.array { row =>
+        row.str(jump.label)
+        row.str(jump.file)
+        row.u64(jump.line)
+        row.u64(jump.column)
+    }
+}
+
+priv fn recorded_view(found: View) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_array("badges") { items =>
+        for badge in found.badges {
+            items.array { row =>
+                row.u64(badge.0)
+                row.u64(badge.1)
+            }
+        }
+    }
+    write_definition(mut out, found.definition)
+    write_dim(mut out, found.dim)
+    out.field_str("file", found.in_file)
+    out.field_array("follow_spans") { items =>
+        for span in found.follow_spans { write_span(mut items, span) }
+    }
+    out.field("following", found.following)
+    out.field("function", found.in_function)
+    out.field_array("index") { item =>
+        item.str(found.pr_summary)
+        item.str(found.index_summary)
+        item.str(found.index_note)
+    }
+    out.field_str("key", found.file_key)
+    out.field_str("language", found.language)
+    out.field_u64("line_starts", found.line_starts.len())
+    out.field_array("name") { item =>
+        item.value(found.cursor_name)
+        item.str(found.cursor_role)
+        item.str(found.cursor_syntax)
+        item.u64(found.in_function_count)
+    }
+    out.field_str("note", found.note)
+    write_navigation(mut out, found)
+    out.end_object()
+    std.json.Writer.finish(move out)
+}
+
+priv fn write_definition(mut out: std.json.Writer, definition: Option<ViewDef>) {
+    let .Some(item) = definition else {
+        out.field_null("definition")
+        return
+    }
+    out.field_array("definition") { row =>
+        row.str(item.label)
+        row.str(item.kind)
+        row.str(item.file)
+        row.u64(item.line)
+        row.u64(item.column)
+        row.str(item.signature)
+        row.u64(item.refs)
+    }
+}
+
+priv fn write_dim(mut out: std.json.Writer, zone: Option<DimZone>) {
+    let .Some(dim) = zone else {
+        out.field_null("dim")
+        return
+    }
+    out.field_array("dim") { row =>
+        write_span(mut row, dim.zone)
+        row.array { items => for span in dim.keep { write_span(mut items, span) } }
+        row.array { items => for span in dim.holes { write_span(mut items, span) } }
+    }
+}
+
+priv fn write_navigation(mut out: std.json.Writer, found: View) {
+    if found.outline is .Some(headings) {
+        out.field_array("outline") { items =>
+            for heading in headings {
+                items.array { row =>
+                    row.str(heading.title)
+                    row.u64(heading.line)
+                }
+            }
+        }
+    } else {
+        out.field_null("outline")
+    }
+    out.field("outline_active", found.outline_active)
+    out.field_bool("pr_mode", found.pr_mode)
+    out.field_array("references") { items =>
+        for reference in found.references {
+            items.array { row =>
+                row.str(reference.label)
+                row.str(reference.file)
+                row.u64(reference.line)
+                row.u64(reference.column)
+                row.str(reference.detail)
+                row.bool(reference.current)
+            }
+        }
+    }
+    out.field_bool("skeleton", found.skeleton)
+    out.field_array("trail") { items =>
+        for jump in found.trail { write_jump(mut items, jump) }
+    }
+    out.field_u64("trail_at", found.trail_at)
+}

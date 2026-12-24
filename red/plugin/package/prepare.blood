@@ -40,7 +40,22 @@ priv fn prepare_github(
 ) -> PreparedInstallation
 needs { Preparation }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:866 prepare_github")
+    red.assets.plugin_contract.validate_repository(repository, "GitHub plugin source") catch {
+        error => fail manifest_error(error.message)
+    }
+    let stage = staging_dir(manager)?
+    errdefer discard_stage(.Some(move stage))
+    git_clone(repository, requested_version, stage.path)?
+    let manifest = PluginPackageManifest.load(stage.path)?
+    validate_script_package(manifest, stage.path)?
+    install_companion_artifact(manager, manifest, stage.path)?
+    install_rpc_artifact(manager, manifest, stage.path)?
+    let grammars = prepare_language_artifacts(manager, manifest, stage.path)?
+    PreparedInstallation {
+        local_root: .None, manifest: move manifest, stage: move stage,
+        source: .GitHub { repository: repository.clone(), requested_version: requested_version.clone() },
+        grammars: move grammars, digests: .None
+    }
 }
 
 /// Worker only. May wait for curl.
@@ -51,7 +66,10 @@ priv fn prepare_catalog(
 ) -> PreparedInstallation
 needs { Preparation }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:926 prepare_catalog")
+    ensure_external_pack(catalog_url, id)?
+    let catalog = PluginCatalog.fetch(catalog_url)?
+    let package = catalog.installable(id, host_target())?
+    prepare_catalog_package(manager, catalog_url, package)?
 }
 
 /// The caller excludes the retired pack first. Check URL, package, API and host artifact in order.
@@ -63,7 +81,18 @@ priv fn prepare_catalog_package(
 ) -> PreparedInstallation
 needs { Preparation }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:949 prepare_catalog_package")
+    validate_catalog_url(catalog_url)?
+    validate_catalog_package(package)?
+    if !supports_current_red_release(package)? {
+        let versions = [v.clone() for v in red.assets.plugin_contract.SUPPORTED_HOST_API_VERSIONS]
+        fail manifest_error("language pack `${package.id}` requires Red API `${package.red_api}`, but this release supports ${std.text.join(versions, ", ")}")
+    }
+    let target = host_target()
+    let .Some(artifact) = package.artifact(target) else {
+        fail manifest_error("language pack `${package.id}` has no release for `$target`")
+    }
+    let bytes = download_catalog_artifact(artifact)?
+    prepare_catalog_archive(manager, catalog_url, package, artifact, bytes)?
 }
 
 /// Worker only. May wait for curl.
@@ -93,7 +122,23 @@ priv fn prepare_catalog_archive(
 ) -> PreparedInstallation
 needs { Preparation }
 fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:990 prepare_catalog_archive")
+    verify_catalog_artifact_bytes(artifact, bytes)?
+    let stage = staging_dir(manager)?
+    errdefer discard_stage(.Some(move stage))
+    extract_catalog_archive(bytes, stage.path)?
+    let manifest = PluginPackageManifest.load(stage.path)?
+    validate_catalog_manifest(package, artifact, manifest, stage.path)?
+    validate_script_package(manifest, stage.path)?
+    let grammars = prepare_language_artifacts(manager, manifest, stage.path)?
+    PreparedInstallation {
+        local_root: .None, manifest: move manifest, stage: move stage,
+        source: .Catalog {
+            catalog_url: catalog_url.clone(), package: package.id.clone(), version: package.version.clone(),
+            resolved_commit: package.resolved_commit.clone(), artifact_url: artifact.url.clone(),
+            artifact_sha256: artifact.sha256.clone()
+        },
+        grammars: move grammars, digests: .Some(artifact.grammars.clone())
+    }
 }
 
 priv fn validate_local_destination(
@@ -101,5 +146,43 @@ priv fn validate_local_destination(
     source: std.path.OsPath,
     id: red.assets.plugin_contract.PluginId
 ) needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/package.rs:1022 validate_local_destination")
+    let destination = package_real_path(manager.packages_dir())?.join_str(id.as_str())
+    if (try package_real_path(destination)) is .Ok(real) && package_contains(real, source) {
+        fail manifest_error("plugin installation would replace its local source ${source.to_str_lossy()}")
+    }
+}
+
+// Attach the branch value and end option parsing before either positional argument.
+priv fn git_clone(
+    repository: str,
+    version: Option<str>,
+    stage: std.path.OsPath
+) needs { Preparation } fails { red.system.publication.Error } {
+    let command = std.sys.command("git")
+    command.args = ["clone", "--depth", "1"]
+    if version is .Some(branch) { command.args.push("--branch=$branch") }
+    command.args.push("--")
+    command.args.push("https://github.com/$repository.git")
+    command.args.push(package_path_text(stage)?)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options) catch {
+        error => fail manifest_error("failed to launch git for plugin install: ${red.assets.read_error_message(error.kind)}")
+    }
+    let stderr = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let .Some(active) = child.abort_if_cancelled() else { fail manifest_error("git clone cancelled") }
+        child = move active
+        chunk.clear()
+        let count = child.read_stderr_some(mut chunk) catch {
+            error => {
+                child.abort()
+                fail package_io(error)
+            }
+        }
+        if count == 0 { break }
+        stderr.push_bytes(chunk.view_of()[..std.num.min(count, MAX_STDERR_BYTES - stderr.len())])
+    }
+    let status = child.wait() catch { error => fail package_io(error) }
+    if !(status is .Code(0)) { fail manifest_error("git clone failed: ${bounded_stderr(stderr)}") }
 }

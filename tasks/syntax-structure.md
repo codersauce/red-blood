@@ -4,6 +4,7 @@ kind: translate
 write: red/syntax/textobjects/service.blood
 write: red/syntax/textobjects/patterns.blood
 write: red/syntax/textobjects/captures.blood
+write: red/syntax/highlighter/query.blood
 write: red/syntax/syntax_indent/events.blood
 write: red/syntax/syntax_indent/indentation.blood
 check: blood check && blood lint red/syntax && tools/limited --gb 6 --seconds 300 -- blood test red/syntax -k red.syntax.textobjects -k red.syntax.syntax_indent
@@ -14,6 +15,7 @@ Fill in the bodies of the files above. The Rust is `rust/red/src/textobjects.rs`
 
 - `red/syntax/document.blood` owns the tree of the buffer (improvement 15 in `IMPROVEMENTS.md`), so nothing here parses. The limits of the queries stay: 150 ms and the widening windows for text objects, 15 ms and 100,000 events for indentation.
 - Positions are lines and characters in the editor and bytes in tree-sitter. Convert through the rope, never by copying the file.
+- `scoped_query` in `red/syntax/highlighter/query.blood` already splits a query by kind for the language store. Move that code to `structural_query` in `patterns.blood`, and let the store call it, so that there's only one. Change nothing else in `query.blood`.
 - Ask `edits_since` before reusing captures of an older revision. If you're not sure that they still hold, ask the query again.
 
 The tests are in `red/syntax/recorded/` and beside the code, and the recordings in `red/syntax/fixtures`. All tests of these two areas pass at the end.

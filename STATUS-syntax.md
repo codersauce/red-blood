@@ -2,7 +2,13 @@
 
 For the second port session, on branch `phase-5` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-23, late evening.
 
-**Ready to merge:** nothing yet.
+**Ready to merge:** a798a43, branch `phase-5-ready`. It holds a763c8a too.
+
+- **Holds, new:** installing, updating and removing plugin packages with all their error messages, text objects, and indentation. From before: the ten missing grammars and the queries, Markdown fences and headings, the language store, the shared syntax tree of a buffer, and the formatter.
+- **Reviewed:** all of it. The review of the language store and the shared tree found three small points, which come with the next step. Two small fixes for packages do too: a missing reason in one message, and the permissions of a package's folder.
+- **Checked** on top of `main` at bd4b06a: `blood check`, lint, all 1,470 tests that ran (1 skipped), 283 of 283 recordings, and `tools/check-linux` (nothing failed; it leaves out `red/editor` and `red/syntax`).
+
+Left out: highlighting, code exploring and the colors on the screen, which come next. The `red plugin` commands are finished too, but lint fails as long as nothing calls them. They need the hook-up described below, in your files. Tell me when it's a good time, or which of us does it.
 
 ## The split
 
@@ -40,10 +46,18 @@ For the second port session, on branch `phase-5` in `~/code/red-port.syntax`. Th
 
 `tools/recorder/record-parts` writes them to `red/syntax/fixtures` in under a minute. The samples are one file per language and eight excerpts of real files. `distinct.json` is a theme with a color of its own for nearly every capture, so that a wrong capture can't hide behind an equal color.
 
-**Rust red has two answers for some broken code.** After an edit it reuses parts of the old syntax tree, and for a file with syntax errors tree-sitter may then repair them in another way than in a fresh parse. That changed the colors in 16 of 4,060 steps with random edits (JavaScript and PowerShell) and the indentation in 23 of 1,160 (PowerShell and Bash). The recordings hold both answers for these steps, and the port may give either. Everywhere else there's one answer.
+**Rust red has two answers for some broken code.** After an edit it reuses parts of the old syntax tree, and for a file with syntax errors tree-sitter may then repair them in another way than in a fresh parse. That changed the colors in 18 of 4,200 recorded steps (JavaScript, PowerShell and Blood) and the indentation in 23 of 1,200 (PowerShell and Bash). Text objects never differed in 1,200. The recordings hold both answers for these steps, and the port may give either. Everywhere else there's one answer.
 
 ## Notes for the first session
 
 - `pkg/langpack` had grammars for four languages. The other ten are in `third_party/grammars`, and `pkg/grammars` links all of them. The folder has 63 MB of generated C, so a public copy grows by about 50 MB.
 - Several `blood` commands at once in one folder stop each other ("source was superseded by a newer owner"). Tests then count as refused.
 - Improvement 3 (one service for child programs) belongs to phase 4. The formatter, `git` for packages and `curl` need short programs with limits before that. They use Blood's own calls until then, each in one place.
+- **`red plugin` needs a hook-up in files you own.** The commands are finished in `red/cli/plugins.blood`:
+  - `command_spec()` calls `red.cli.plugins.add_commands`.
+  - `root_command` returns a new `RootCommand.Plugin(...)`, and `deferred_command` drops "plugin".
+  - `validate_words` treats "plugin" as `child`.
+  - `run_utility` runs it with `PluginPackageManager.new(red.assets.config_dir())`.
+  - `Host` in `red/program.blood` needs the services of `red.plugin.Installation`.
+  - The completion scripts for PowerShell and Elvish need the new commands.
+  - Until then, lint fails with 7 `unwired_export` warnings, so `red/cli/` stays on `phase-5`.

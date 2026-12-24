@@ -1,0 +1,182 @@
+// Approval of native grammars, bound to the bytes that the user saw. From src/plugin/package.rs.
+namespace red.plugin
+
+priv fn from_github() -> PluginInstallSource { .GitHub { repository: "owner/test", requested_version: .None } }
+
+/// A download that arrived and still has to be activated.
+priv fn staged_oversized(
+    manager: PluginPackageManager,
+    version: str
+) -> PreparedInstallation needs { red.assets.plugin_manifest.Files } fails {
+    red.system.publication.Error, std.sys.IoError
+} {
+    let stage = staging_dir(manager)?
+    errdefer discard_stage(.Some(move stage))
+    write_oversized_package(stage.path, version)?
+    let manifest = PluginPackageManifest.load(stage.path)?
+    PreparedInstallation {
+        local_root: .None, manifest, stage: move stage, source: from_github(), grammars: [], digests: .None
+    }
+}
+
+test "An update restores the previous installation when its grammar can't be approved" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let previous = folder(root, "package")?
+        write_package(previous, "build-languages", "1.0.0", "")?
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let original = manager.install_path(previous)?
+        let result = try activate(manager, move staged_oversized(manager, "2.0.0")?, true, .None)
+        assert result is .Err(error) && error.message.contains("safety limit")
+        let restored = manager.installed(original.id)?.get()?
+        assert restored.version.to_str() == "1.0.0"
+        assert restored.package_root == previous
+        assert names_in(manager.packages_dir())? == ["build-languages"]
+    }
+}
+
+test "A new installation isn't published when its grammar can't be approved" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let result = try activate(manager, move staged_oversized(manager, "1.0.0")?, true, .None)
+        assert result is .Err(error) && error.message.contains("safety limit")
+        assert names_in(manager.packages_dir())?.is_empty()
+        assert manager.list()?.is_empty()
+    }
+}
+
+test "A reviewed installation rolls back if any grammar changes before it's activated" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let checkout = folder(root, "package")?
+        write_native_package(checkout, "1.0.0", "first")?
+        let source = read_file(checkout, red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE)?
+        source.push("\n[languages.helper.grammar]\npath = \"grammars/helper.so\"\nsymbol = \"tree_sitter_helper\"\n")
+        write_file(checkout, red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE, source)?
+        write_file(checkout, "grammars/helper.so", "second")?
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let review = manager.review_path(checkout)?
+        let count = review.grammar_count()
+        let written = try write_file(checkout, "grammars/helper.so", "replaced before activation")
+        let result = try manager.activate_review(move review, true)
+        assert count == 2 && written.is_ok()
+        assert result is .Err(error) && error.message.contains("changed since confirmation")
+        assert manager.list()?.is_empty()
+        assert !on_disk(manager.config_dir.join_str("trusted-grammars.json"))
+    }
+}
+
+test "A review keeps earlier refusals and withdrawn approvals" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let checkout = folder(root, "package")?
+        write_native_package(checkout, "1.0.0", "first")?
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let id = manager.install_path(checkout)?.id
+        assert reviewed(manager, id)? == (false, true)
+        let _ = manager.activate_review(move manager.review_update(id)?, true)?
+        assert reviewed(manager, id)? == (false, false)
+
+        let store = red.lsp.grammar.GrammarTrustStore.new(manager.config_dir)
+        let grammar = checkout.join_str("grammars/buildspec.so")
+        write_file(checkout, "grammars/buildspec.so", "new local build")?
+        assert reviewed(manager, id)?.0
+        let _ = manager.activate_review(move manager.review_update(id)?, true)?
+        assert store.is_approved(grammar)?
+        store.revoke_path(grammar)?
+        assert reviewed(manager, id)?.1
+    }
+}
+
+/// Whether the grammars changed, and whether an earlier refusal stands.
+priv fn reviewed(
+    manager: PluginPackageManager,
+    id: red.assets.plugin_contract.PluginId
+) -> (bool, bool) needs { Preparation } fails { red.system.publication.Error } {
+    let review: Option<PackageReview> = .Some(manager.review_update(id)?)
+    defer PackageReview.discard(move review)
+    if review is .Some(pending) { (pending.changed(), pending.preserve_unapproved()) } else { (false, false) }
+}
+
+priv fn from_catalog(
+    url: str,
+    package: red.assets.plugin_contract.PluginId,
+    version: semver.Version
+) -> PluginInstallSource {
+    .Catalog {
+        catalog_url: url.clone(), package: package.clone(), version: version.clone(),
+        resolved_commit: "", artifact_url: "", artifact_sha256: ""
+    }
+}
+
+priv fn update_approval(
+    manager: PluginPackageManager,
+    id: red.assets.plugin_contract.PluginId
+) -> Approval needs { Preparation } fails { red.system.publication.Error } {
+    let review: Option<PackageReview> = .Some(manager.review_update(id)?)
+    defer PackageReview.discard(move review)
+    if review is .Some(pending) { pending.approval(ApprovalOptions {}) } else { .Ask }
+}
+
+test "Only new native code from outside Red's own catalog needs an answer" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let checkout = folder(root, "package")?
+        write_native_package(checkout, "1.0.0", "first")?
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let id = plugin_id("build-languages")?
+        let version = semver.Version.parse("1.0.0")?
+        let review = manager.review_path(checkout)?
+        assert review.approval(ApprovalOptions {}) == .Ask
+        assert review.approval(ApprovalOptions { approve: true }) == .Grant
+        assert review.approval(ApprovalOptions { skip: true }) == .Skip
+        assert review.approval(ApprovalOptions { approve: true, skip: true }) == .Skip
+        assert review.grammar_languages() == ["buildspec"]
+        assert review.approval_notice() == "Approve 1 grammar. Native code runs inside Red."
+
+        let local = review.prepared.source.clone()
+        review.prepared.source = from_catalog(DEFAULT_PLUGIN_CATALOG_URL, id, version)
+        assert review.approval(ApprovalOptions {}) == .Grant
+        review.prepared.source = from_catalog("https://example.com/catalog.json", id, version)
+        assert review.approval(ApprovalOptions {}) == .Ask
+        review.prepared.source = move local
+
+        // Unchanged approved bytes need no second answer. Changed bytes do.
+        let _ = manager.activate_review(move review, true)?
+        assert update_approval(manager, id)? == .Grant
+        write_file(checkout, "grammars/buildspec.so", "second")?
+        assert update_approval(manager, id)? == .Ask
+        let _ = manager.activate_review(move manager.review_update(id)?, false)?
+        let store = red.lsp.grammar.GrammarTrustStore.new(manager.config_dir)
+        store.revoke_path(checkout.join_str("grammars/buildspec.so"))?
+        assert update_approval(manager, id)? == .Skip
+    }
+}
+
+test "The approval of an installed grammar is bound to the digest the user confirmed" {
+    provide { PackageFiles } {
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let checkout = folder(root, "package")?
+        let original = "original native grammar"
+        write_native_package(checkout, "1.0.0", original)?
+        let manager = PluginPackageManager.new(folder(root, "config")?)
+        let id = manager.install_path(checkout)?.id
+        let digests = manager.package_grammar_digests(id)?
+        assert digests.get_cloned("buildspec") == .Some(red.system.publication.hex_digest(original))
+
+        write_file(checkout, "grammars/buildspec.so", "changed after confirmation")?
+        let result = try manager.trust_package_grammars_exact(id, digests)
+        assert result is .Err(error) && error.message.contains("changed since confirmation")
+        write_file(checkout, "grammars/buildspec.so", original)?
+        manager.trust_package_grammars_exact(id, digests)?
+        let store = red.lsp.grammar.GrammarTrustStore.new(manager.config_dir)
+        assert store.is_approved(checkout.join_str("grammars/buildspec.so"))?
+    }
+}

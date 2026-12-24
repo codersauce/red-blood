@@ -42,9 +42,19 @@ lp_handle lp_load(uint32_t bundled, const uint8_t *path, size_t path_len,
         if (!library) return failure(error, diagnostic, LP_LIBRARY, dlerror());
 
         char *name = terminated(symbol, symbol_len);
+        // A null symbol need not set an error. Discard any earlier
+        // diagnostic and copy this lookup's message before dlclose.
+        dlerror();
         const TSLanguage *(*entry)(void) = dlsym(library, name);
+        const char *cause = dlerror();
+        if (cause || !entry) {
+            failure(error, diagnostic, LP_SYMBOL, cause ? cause : "Grammar entry point is NULL");
+            ts_free(name);
+            dlclose(library);
+            return 0;
+        }
         ts_free(name);
-        if (entry) language = entry();
+        language = entry();
     }
     if (!language) {
         *error = LP_SYMBOL;

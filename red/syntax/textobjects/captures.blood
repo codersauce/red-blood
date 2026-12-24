@@ -1,0 +1,193 @@
+// Collect structural ranges and synthesize missing interiors. From src/textobjects.rs.
+// Keep the first node of a repeated capture only for the duration of its match.
+namespace red.syntax.textobjects
+
+@derive(Copy)
+priv struct Group {
+    priv start: u64
+    priv end: u64
+    priv first: u64
+}
+
+priv fn collect_captures(
+    mut cache: DocumentCaptures,
+    buffer: red.text.buffer.Buffer,
+    tree: langpack.Tree,
+    query: langpack.Query,
+    kind: SyntaxObjectKind,
+    search: red.syntax.document.ByteRange,
+    deadline: Option<u64>
+) needs { Structural } fails { red.syntax.highlighter.Error } {
+    let source = red.syntax.document.Source.from_buffer(buffer)
+    let cursor = langpack.QueryCursor.new()
+    let options = langpack.QueryOptions {
+        bytes: .Some((search.start.to_u32(), search.end.to_u32())),
+        match_limit: .Some(STRUCTURAL_MATCH_LIMIT),
+        timeout_micros: remaining_micros(deadline)?
+    }
+    let captures: Vec<Capture> = []
+    let status = query.metadata { names, _ =>
+        cursor.matches(query, tree.root_node(), source, options) { found =>
+            collect_match(mut captures, buffer, kind, names, found)
+            captures.len() <= MAX_STRUCTURAL_CAPTURES
+        }
+    }
+    if captures.len() > MAX_STRUCTURAL_CAPTURES {
+        fail structural_error("structural query produced too many captures")
+    }
+    if status.cancelled { fail structural_error("structural query exceeded its time budget") }
+    let _ = remaining_micros(deadline)?
+
+    if kind == .Comment { synthesize_comment_interiors(buffer, mut captures) }
+    if kind == .Function && cache.language_id == "fish" {
+        synthesize_fish_function_interiors(buffer, mut captures)
+    }
+    merge_captures(mut cache, kind, move captures)?
+    cache.searched.push_entry(kind, search)
+}
+
+/// Each requested kind has at most two capture IDs, one per scope.
+priv fn collect_match(
+    mut captures: Vec<Capture>,
+    buffer: red.text.buffer.Buffer,
+    kind: SyntaxObjectKind,
+    names: [str],
+    found: langpack.QueryMatch
+) needs { langpack.Runtime } {
+    let inner: Option<Group> = .None
+    let outer: Option<Group> = .None
+    for i in 0..found.capture_count() {
+        let capture = found.capture(i)
+        let .Some((object, scope)) = from_capture(names[capture.index]) else { continue }
+        if object != kind { continue }
+        let extent = capture.node.range()
+        if scope == .Inner { inner = extend_group(inner, extent, i) }
+        else { outer = extend_group(outer, extent, i) }
+    }
+    for scope in [vimlet.TextObjectScope.Inner, vimlet.TextObjectScope.Around] {
+        let group = if scope == .Inner { inner } else { outer }
+        let .Some(Group { start, end, first }) = group else { continue }
+        let .Some(range) = byte_range(buffer, start, end) else { continue }
+        let container = capture_container(kind, found.capture(first).node)
+        captures.push(Capture { kind, scope, range, start, end, container })
+    }
+}
+
+priv fn extend_group(group: Option<Group>, extent: langpack.Range, index: u64) -> Option<Group> {
+    let start = extent.start_byte.to_u64()
+    let end = extent.end_byte.to_u64()
+    let .Some(old) = group else { return .Some(Group { start, end, first: index }) }
+    .Some(Group {
+        start: std.num.min(start, old.start),
+        end: std.num.max(end, old.end),
+        first: old.first
+    })
+}
+
+priv fn byte_range(
+    buffer: red.text.buffer.Buffer,
+    start: u64,
+    end: u64
+) -> Option<red.text.undo.TextRange> {
+    let first = buffer.byte_idx_to_position(start)?
+    let last = buffer.byte_idx_to_position(end)?
+    .Some(red.text.undo.TextRange.new(first, last))
+}
+
+priv fn capture_container(
+    kind: SyntaxObjectKind,
+    node: langpack.Node
+) -> Option<Container> needs { langpack.Runtime } {
+    let parent = node.parent()
+    while parent is .Some(candidate) {
+        if kind != .Parameter || parameter_container(candidate.info().kind) {
+            let extent = candidate.range()
+            return .Some(Container { start: extent.start_byte.to_u64(), end: extent.end_byte.to_u64() })
+        }
+        parent = candidate.parent()
+    }
+    .None
+}
+
+priv fn parameter_container(name: str) -> bool {
+    name is "arguments" | "parameters" | "formal_parameters" | "argument_list"
+        | "parameter_list" | "type_parameters" | "type_arguments" | "class_method_parameter_list"
+        | "object_type" | "interface_body" | "array" | "inline_table" | "table_constructor"
+}
+
+priv fn merge_captures(
+    mut cache: DocumentCaptures,
+    kind: SyntaxObjectKind,
+    move captures: Vec<Capture>
+) fails { red.syntax.highlighter.Error } {
+    let existing = cache.captures.take_or_default(kind)
+    existing.append_move(move captures)
+    let seen: Set<(bool, u64, u64)> = Set.new()
+    existing.retain { capture =>
+        seen.insert((capture.scope == .Around, capture.start, capture.end))
+    }
+    // Rust retains the merged captures on overflow, but only successful
+    // windows are marked searched. The failed window will be queried again.
+    if existing.len() > MAX_STRUCTURAL_CAPTURES {
+        cache.captures.insert(kind, move existing)
+        fail structural_error("structural query produced too many captures")
+    }
+    existing.sort_by_key { capture => (capture.start, capture.end) }
+    cache.captures.insert(kind, move existing)
+}
+
+priv fn synthesize_comment_interiors(buffer: red.text.buffer.Buffer, mut captures: Vec<Capture>) {
+    let inner = [capture.range for capture in captures if capture.scope == .Inner]
+    let text = buffer.contents_snapshot()
+    for i in 0..captures.len() {
+        let outer = captures[i].clone()
+        if outer.scope != .Around || inner.any({ range => contains_range(outer.range, range) }) {
+            continue
+        }
+        let .Some(comment) = text.get_byte_slice(outer.start, outer.end) else { continue }
+        // Only the first four characters can participate in a delimiter.
+        let prefix = comment.slice(0, std.num.min(4, comment.len_chars())).to_str()
+        let .Some((left, right)) = comment_delimiters(prefix) else { continue }
+        let start = outer.start + left
+        let end = outer.end.saturating_sub(right)
+        let .Some(body) = text.get_byte_slice(start, end) else { continue }
+        if body.get_char(0) is .Some(c) && c == ' ' { start += 1 }
+        add_interior(buffer, mut captures, outer, start, end)
+    }
+}
+
+priv fn comment_delimiters(prefix: str) -> Option<(u64, u64)> {
+    if prefix.starts_with("--[[") { return .Some((4, 2)) }
+    if prefix.starts_with("/*") || prefix.starts_with("<#") { return .Some((2, 2)) }
+    if prefix.starts_with("//") || prefix.starts_with("--") { return .Some((2, 0)) }
+    if prefix.starts_with("#") { return .Some((1, 0)) }
+    .None
+}
+
+priv fn synthesize_fish_function_interiors(
+    buffer: red.text.buffer.Buffer,
+    mut captures: Vec<Capture>
+) {
+    let text = buffer.contents_snapshot()
+    for i in 0..captures.len() {
+        let outer = captures[i].clone()
+        if outer.scope != .Around { continue }
+        let .Some(body) = text.get_byte_slice(outer.start, outer.end) else { continue }
+        if body.len_lines() < 3 { continue }
+        let start = outer.start + body.line_to_byte(1)
+        let end = outer.start + body.line_to_byte(body.len_lines() - 1) - 1
+        add_interior(buffer, mut captures, outer, start, end)
+    }
+}
+
+priv fn add_interior(
+    buffer: red.text.buffer.Buffer,
+    mut captures: Vec<Capture>,
+    outer: Capture,
+    start: u64,
+    end: u64
+) {
+    if start >= end { return }
+    let .Some(range) = byte_range(buffer, start, end) else { return }
+    captures.push(Capture { kind: outer.kind, scope: .Inner, start, end, range, container: outer.container })
+}

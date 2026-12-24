@@ -1,0 +1,492 @@
+// Viewport tests from src/editor.rs. Only the buffer, theme and window are needed
+// here because the editor resolves the language before calling viewport_highlight_spans.
+namespace red.syntax.highlighter
+
+priv bundle WindowFiles = {
+    std.sys.MemFs, std.sys.Env.Test, Queries, red.filetype.Callback.Disabled
+}
+
+priv linear struct TestWindow {
+    priv ids: red.text.buffer.BufferIds
+    priv buffer: red.text.buffer.Buffer
+    priv filetypes: red.language.Filetypes
+    priv store: LanguageStore
+    priv window: Viewport
+    priv highlighter: Highlighter
+}
+
+@derive(Copy, Eq, Show)
+priv struct SpanShape {
+    priv start: u64
+    priv end: u64
+    priv style: red.theme.Style
+}
+
+priv const YAML_FILE: str = "/tmp/red-highlight-test.yml"
+priv const RUST_FILE: str = "/tmp/red-highlight-test.rs"
+priv const POWERSHELL_LINE: str = "$$retainedvalue = 123456789; \"retained\"\n"
+priv const WORKFLOW: str = r#"jobs:
+  test:
+    name: Test Suite
+    runs-on: >-
+      ${{
+        (
+          github.event_name != 'pull_request'
+        ) && matrix.platform.warp || matrix.platform.standard
+      }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - standard: ubuntu-latest
+            warp: warp-ubuntu-latest-x64-32x
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        run: cargo test
+"#
+
+test "a scrolled highlight slice matches a fresh parse" {
+    provide { WindowFiles } {
+        let scrolled = rust_window(200)?
+        defer TestWindow.close(move scrolled)
+        let _ = scrolled.render(25, 20)?
+        let sliced = scrolled.render(30, 20)?
+        let fresh = rust_window(200)?
+        defer TestWindow.close(move fresh)
+        let parsed = fresh.render(30, 20)?
+        assert !parsed.is_empty()
+        assert span_shape(sliced) == span_shape(parsed)
+    }
+}
+
+test "an edit invalidates viewport highlighting" {
+    provide { WindowFiles } {
+        let editor = rust_window(100)?
+        defer TestWindow.close(move editor)
+        let before = editor.render(10, 20)?
+        assert !before.is_empty()
+        editor.buffer.insert_str(0, 10, "// ")
+        let after = editor.render(10, 20)?
+        assert span_shape(before) != span_shape(after)
+    }
+}
+
+test "viewport highlighting distinguishes reopened buffers with the same name" {
+    provide { WindowFiles } {
+        let editor = rust_window(1)?
+        defer TestWindow.close(move editor)
+        let original = editor.render(0, 1)?
+        let replacement = "// the replacement is entirely a comment\n"
+        editor.buffer = red.text.buffer.Buffer.new(editor.ids, move .Some(RUST_FILE), replacement.clone())
+        let reopened = editor.render(0, 1)?
+        let fresh = rust_window(1)?
+        defer TestWindow.close(move fresh)
+        fresh.buffer = red.text.buffer.Buffer.new(fresh.ids, move .Some(RUST_FILE), move replacement)
+        let expected = fresh.render(0, 1)?
+        assert span_shape(original) != span_shape(reopened)
+        assert span_shape(reopened) == span_shape(expected)
+    }
+}
+
+test "offscreen shebang edits and manual Fish selection change viewport highlighting" {
+    provide { WindowFiles } {
+        let editor = rust_window(100)?
+        defer TestWindow.close(move editor)
+        let source = "#!/bin/bash\n"
+        source.push("if true; then echo hello; fi\n".repeat(100))
+        editor.buffer = red.text.buffer.Buffer.new(editor.ids, move .Some("script"), move source)
+        assert !editor.render(60, 20)?.is_empty()
+        assert editor.parsed_language()? == .Some("bash")
+        editor.buffer.insert_str(0, 0, "#")
+        assert editor.render(60, 20)?.is_empty()
+        editor.buffer.set_syntax_selection(move .Language("fish"))
+        let _ = editor.render(60, 20)?
+        assert editor.parsed_language()? == .Some("fish")
+        editor.buffer.set_syntax_selection(move .Off)
+        assert editor.render(60, 20)?.is_empty()
+    }
+}
+
+test "viewport highlighting follows the buffer syntax selection" {
+    provide { WindowFiles } {
+        let editor = rust_window(100)?
+        defer TestWindow.close(move editor)
+        editor.buffer.file = .Some("notes.txt")
+        assert editor.render(10, 20)?.is_empty()
+        assert editor.parsed_language()? == .None
+        editor.buffer.set_syntax_selection(move .Language("rust"))
+        assert !editor.render(10, 20)?.is_empty()
+        assert editor.parsed_language()? == .Some("rust")
+        editor.buffer.set_syntax_selection(move .Off)
+        assert editor.render(10, 20)?.is_empty()
+        assert editor.parsed_language()? == .None
+    }
+}
+
+test "Markdown keeps an offscreen fence language after an edit" {
+    provide { WindowFiles } {
+        for marker in ["```powershell", "~~~powershell", "   ```powershell"] {
+            let contents = "## heading\n\n$marker\n${POWERSHELL_LINE.repeat(160)}\n```\n"
+            let theme = red.syntax.recordings.theme("mocha.json")?
+            let editor = test_window("fenced-source.md", move contents, theme)
+            defer TestWindow.close(move editor)
+            let before = editor.render(100, 20)?
+            assert editor.extent()?.start_line == 2
+            assert before.any { span => span.start == 28 && span.end == 38 }
+            editor.buffer.insert_str(7, 100, "xy")
+            let after = editor.render(100, 20)?
+            assert editor.extent()?.start_line == 2
+            assert after.any { span => span.start == 30 && span.end == 40 }
+        }
+    }
+}
+
+test "Markdown fence lookback stops at closing markers and bounds deep documents" {
+    provide { WindowFiles } {
+        let theme = red.syntax.recordings.theme("mocha.json")?
+        let contents = "```powershell\n$$retainedvalue = 1;\n```\n"
+        contents.push("ordinary retained markdown text\n".repeat(120))
+        let closed = test_window("closed-source.md", move contents, theme)
+        defer TestWindow.close(move closed)
+        let _ = closed.render(80, 20)?
+        assert closed.extent()?.start_line == 60
+
+        let text = "```powershell\n"
+        text.push(POWERSHELL_LINE.repeat(MAX_MARKDOWN_FENCE_LOOKBACK_LINES + 80))
+        let deep = test_window("deep-source.md", move text, theme)
+        defer TestWindow.close(move deep)
+        let _ = deep.render(300, 20)?
+        assert deep.extent()?.start_line == 280
+    }
+}
+
+test "Fish highlights the command and argument after a multiline string" {
+    provide { WindowFiles } {
+        let editor = rust_window(1)?
+        defer TestWindow.close(move editor)
+        let source = "set query 'query {\n"
+        source.push("    field\n".repeat(12))
+        source.push("}'\nrun_task \"$$path\"\n")
+        editor.buffer = red.text.buffer.Buffer.new(editor.ids, move .Some("script.fish"), move source)
+        // A four-line lookback would start inside the query.
+        let spans = editor.render(14, 4)?
+        let tokens: [(str, u64, str); 2] = [("run_task", 0, "function"), ("\"$$path\"", 9, "string")]
+        for token in tokens {
+            let color = editor.highlighter.theme.get_style(token.2).get()?.fg
+            assert spans.any { span =>
+                span.start == token.1 && span.end == token.1 + token.0.len() && span.style.fg == color
+            }
+        }
+    }
+}
+
+test "Python highlights the next definition after a multiline docstring" {
+    provide { WindowFiles } {
+        let editor = rust_window(1)?
+        defer TestWindow.close(move editor)
+        let source = "\"\"\"Docs\n"
+        source.push("text\n".repeat(12))
+        source.push("\"\"\"\ndef greet():\n    pass\n")
+        editor.buffer = red.text.buffer.Buffer.new(editor.ids, move .Some("script.py"), move source)
+        let spans = editor.render(14, 4)?
+        let keyword = editor.highlighter.theme.get_style("keyword").get()?.fg
+        assert spans.any { span => span.start == 0 && span.end == 3 && span.style.fg == keyword }
+    }
+}
+
+test "YAML highlighting keeps document context after an edit" {
+    provide { WindowFiles } {
+        let theme = red.syntax.recordings.theme("mocha.json")?
+        let editor = test_window(YAML_FILE, move WORKFLOW, theme)
+        defer TestWindow.close(move editor)
+        let height = editor.buffer.len()
+        let _ = editor.render(0, height)?
+        assert !editor.render(12, 10)?.is_empty()
+        let column = editor.buffer.line_char_len_without_ending(17)
+        editor.buffer.insert_str(column, 17, " ")
+        let contents = editor.buffer.contents()
+        let after = editor.render(12, 10)?
+
+        let fresh = test_window(YAML_FILE, move contents, theme)
+        defer TestWindow.close(move fresh)
+        let full_height = fresh.buffer.len()
+        let _ = fresh.render(0, full_height)?
+        let expected = fresh.render(12, 10)?
+        assert !after.is_empty()
+        assert span_shape(after) == span_shape(expected)
+        assert editor.extent()?.start_line == 0
+    }
+}
+
+test "forced YAML highlighting keeps the required document prefix" {
+    provide { WindowFiles } {
+        let text = "root:\n"
+        for i in 0u64..80 { text.push("  key_${i}: value_$i\n") }
+        let editor = test_window(YAML_FILE, move text, red.syntax.recordings.theme("mocha.json")?)
+        defer TestWindow.close(move editor)
+        editor.buffer.file = .Some("notes.txt")
+        editor.buffer.set_syntax_selection(move .Language("yaml"))
+        assert !editor.render(30, 20)?.is_empty()
+        assert editor.parsed_language()? == .Some("yaml")
+        assert editor.extent()?.start_line == 0
+    }
+}
+
+test "context-independent highlighting keeps the small edit margin" {
+    provide { WindowFiles } {
+        let editor = rust_window(100)?
+        defer TestWindow.close(move editor)
+        let _ = editor.render(30, 20)?
+        editor.buffer.insert_str(0, 30, "// ")
+        let _ = editor.render(30, 20)?
+        assert editor.extent()?.start_line == 30 - 8
+    }
+}
+
+test "YAML skips an oversized required prefix" {
+    provide { WindowFiles } {
+        let oversized = "x".repeat(MAX_HIGHLIGHT_SLICE_BYTES)
+        let text = "root:\n  oversized: $oversized\n  visible: value\n"
+        let editor = test_window(YAML_FILE, move text, red.syntax.recordings.theme("mocha.json")?)
+        defer TestWindow.close(move editor)
+        assert editor.render(2, 1)?.is_empty()
+        assert editor.window.entry.is_none()
+    }
+}
+
+test "viewport highlighting handles a view past the end of the buffer" {
+    provide { WindowFiles } {
+        let editor = rust_window(5)?
+        defer TestWindow.close(move editor)
+        assert editor.render(10, 20)?.is_empty()
+        assert !editor.render(0, 20)?.is_empty()
+    }
+}
+
+test "viewport highlighting skips an oversized physical line" {
+    provide { WindowFiles } {
+        let value = "x".repeat(MAX_HIGHLIGHT_SLICE_BYTES)
+        let text = "{\"value\":\"$value\"}\n"
+        let editor = test_window("large.json", move text, red.theme.Theme.default())
+        defer TestWindow.close(move editor)
+        assert editor.render(0, 22)?.is_empty()
+        assert editor.window.entry.is_none()
+    }
+}
+
+test "viewport highlighting drops the margin before skipping a normal viewport" {
+    provide { WindowFiles } {
+        let editor = rust_window(1)?
+        defer TestWindow.close(move editor)
+        let margin = "x".repeat(MAX_HIGHLIGHT_SLICE_BYTES)
+        let text = "// $margin\nfn visible() { let value = \"highlighted\"; }\n"
+        editor.buffer = red.text.buffer.Buffer.new(editor.ids, move .Some("margin.rs"), move text)
+        assert !editor.render(1, 1)?.is_empty()
+        let extent = editor.extent()?
+        assert extent.start_line == 1
+        assert extent.end_line - extent.start_line + 1 == 2
+    }
+}
+
+priv fn rust_window(lines: u64) -> TestWindow needs { WindowFiles } fails { std.Malformed, red.theme.Error } {
+    let contents = ""
+    for i in 0..lines { contents.push("fn func_$i() { let value_$i = \"text $i\"; }\n") }
+    test_window(RUST_FILE, move contents, red.syntax.recordings.theme("mocha.json")?)
+}
+
+priv fn test_window(
+    name: str,
+    move text: str,
+    theme: red.theme.Theme
+) -> TestWindow needs { WindowFiles } {
+    let ids = red.text.buffer.BufferIds.new()
+    let buffer = red.text.buffer.Buffer.new(ids, move .Some(name.clone()), move text)
+    TestWindow {
+        ids: move ids, buffer: move buffer, store: LanguageStore.bundled(),
+        window: Viewport.new(), highlighter: Highlighter.new(theme), filetypes: red.language.Filetypes.default()
+    }
+}
+
+priv fn TestWindow.close(move editor: TestWindow) needs { langpack.Runtime } {
+    let TestWindow { store, window, .. } = move editor
+    Viewport.close(move window)
+    LanguageStore.close(move store)
+}
+
+priv fn TestWindow.render(
+    mut editor: TestWindow,
+    top: u64,
+    height: u64
+) -> Vec<HighlightSpan> needs { WindowFiles } fails { Error } {
+    let registry = editor.store.registry()
+    let work = red.filetype.Work.new()
+    let language = match editor.buffer.syntax_selection() {
+        .Off => Option<view str>.None,
+        .Language(id) => registry.language_id_for_name(id),
+        .Auto => {
+            let decision = editor.filetypes.get(editor.buffer, registry, mut work)
+            if decision.detection.syntax_name() is .Some(name) {
+                registry.provider_for(name)
+            } else { Option<view str>.None }
+        },
+    }
+    viewport_highlight_spans(
+        mut editor.window, mut editor.highlighter, editor.store, editor.buffer, language, top, height
+    )?
+}
+
+priv fn TestWindow.extent(editor: TestWindow) -> ParseExtent fails { NotFound } {
+    let .Some(entry) = editor.window.entry else { fail NotFound {} }
+    entry.extent
+}
+
+priv fn TestWindow.parsed_language(editor: TestWindow) -> Option<str> fails { NotFound } {
+    let .Some(entry) = editor.window.entry else { fail NotFound {} }
+    entry.language_id.clone()
+}
+
+priv fn span_shape(spans: [HighlightSpan]) -> Vec<SpanShape> {
+    [SpanShape { start: span.start, end: span.end, style: span.style } for span in spans]
+}
+
+test "viewport trees agree with cold windows after random edits and scrolls" {
+    provide { red.syntax.recordings.Playback } {
+        let seed: u64 = 6173
+        std.sys.Stdio.eprintln("viewport seed $seed")
+        let store = LanguageStore.bundled()
+        defer LanguageStore.close(move store)
+        let highlighter = Highlighter.new(red.syntax.recordings.theme("distinct")?)
+        let files = std.sys.Fs.list("red/syntax/fixtures/samples")?
+        assert files.len() == 22
+        for file in files {
+            let parts = file.name.split(".")
+            let sample = red.syntax.recordings.source("samples/${file.name}")?
+            assert sample.len() < 4096
+            let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), sample.repeat(3))
+            check_random_viewport(store, mut highlighter, mut buffer, parts[0], seed)?
+        }
+    }
+}
+
+priv fn check_random_viewport(
+    store: LanguageStore,
+    mut highlighter: Highlighter,
+    mut buffer: red.text.buffer.Buffer,
+    id: str,
+    seed: u64
+) needs { red.syntax.recordings.Playback, std.r#test.Asserts } fails { Error, NotFound } {
+    let kept = Viewport.new()
+    defer Viewport.close(move kept)
+    let height: u64 = 10
+    let top = buffer.len() / 2
+    let repairs: u64 = 0
+    // Bound both the number of edits and the input to each native parse.
+    for step in 0u64..40 {
+        if kept.entry is .Some(previous) {
+            top = change_viewport(mut buffer, previous.extent, top, height, seed + step)
+        }
+        assert buffer.byte_len() < 16_384
+        let actual = viewport_highlight_spans(
+            mut kept, mut highlighter, store, buffer, .Some(id), top, height
+        )?
+        let .Some(entry) = kept.entry else { fail NotFound {} }
+
+        // Cold starts normally choose a different margin. Pin the same
+        // source so a clipped construct has the same context in both trees.
+        let cold = Viewport.new()
+        defer Viewport.close(move cold)
+        update_viewport(mut cold, store, buffer, .Some(id), entry.extent)?
+        let expected = viewport_highlight_spans(
+            mut cold, mut highlighter, store, buffer, .Some(id), top, height
+        )?
+        let .Some(fresh) = cold.entry else { fail NotFound {} }
+        assert fresh.extent == entry.extent
+        if !same_viewport_spans(actual, expected) {
+            let .Some(left) = entry.tree else { fail NotFound {} }
+            let .Some(right) = fresh.tree else { fail NotFound {} }
+            assert left.root_node().range() == right.root_node().range()
+            assert left.root_node().info().has_error || right.root_node().info().has_error
+            assert different_viewport_trees(left, right)
+            repairs += 1
+        }
+    }
+    if repairs > 0 { std.sys.Stdio.eprintln("$id: $repairs different syntax repairs") }
+}
+
+priv fn change_viewport(
+    mut buffer: red.text.buffer.Buffer,
+    extent: ParseExtent,
+    top: u64,
+    height: u64,
+    seed: u64
+) -> u64 {
+    let row = std.num.min(top + std.rand.splitmix_word(seed, 1) % height, buffer.len() - 1)
+    let column = std.rand.splitmix_word(seed, 2) % (buffer.line_char_len_without_ending(row) + 1)
+    let choices = ["é", "中", "\r\n", "\n", "}", "(", " ", "x", "\""]
+    let text = choices[std.rand.splitmix_word(seed, 3) % choices.len()]
+    let choice = std.rand.splitmix_word(seed, 0) % 12
+    let boundary = if choice == 5 { extent.start_line } else { extent.end_line }
+    match choice {
+        0 => return std.rand.splitmix_word(seed, 4) % buffer.len()
+        1 => return std.num.min(top + 1, buffer.len() - 1)
+        2 => return top.saturating_sub(1)
+        3 => {
+            // Both replacements precede the next draw. The second uses
+            // coordinates relative to the shifted slice.
+            buffer.insert_str(0, 0, "é\n")
+            buffer.insert_str(column, row + 1, text)
+            return top + 1
+        }
+        4 if buffer.len() > 1 => buffer.remove(column, row)
+        5 | 6 if boundary > 0 && boundary < buffer.len() && buffer.len() > 3 => {
+            buffer.remove_range(0, boundary - 1, 0, boundary + 1)
+        }
+        9 => {
+            // A long batch loses the revision at which the window last drew.
+            for _ in 0..=red.text.buffer.MAX_RECENT_CHANGES { buffer.insert_str(0, 0, "x") }
+        }
+        _ => buffer.insert_str(column, row, text)
+    }
+    std.num.min(top, buffer.len() - 1)
+}
+
+priv fn same_viewport_spans(left: [HighlightSpan], right: [HighlightSpan]) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        let a = left[i]
+        let b = right[i]
+        if a.start != b.start || a.end != b.end || a.order != b.order
+            || a.priority != b.priority || a.style != b.style { return false }
+    }
+    true
+}
+
+priv fn different_viewport_trees(
+    left: langpack.Tree,
+    right: langpack.Tree
+) -> bool needs { langpack.Runtime } {
+    let a = left.root_node().walk()
+    defer langpack.TreeCursor.close(move a)
+    let b = right.root_node().walk()
+    defer langpack.TreeCursor.close(move b)
+    loop {
+        let x = a.node().info()
+        let y = b.node().info()
+        if x.kind != y.kind || x.child_count != y.child_count || x.missing != y.missing
+            || x.named != y.named || x.extra != y.extra || x.has_error != y.has_error
+            || a.node().range() != b.node().range() || a.field_name() != b.field_name() { return true }
+        if a.goto_first_child() {
+            if !b.goto_first_child() { return true }
+            continue
+        }
+        while !a.goto_next_sibling() {
+            if !a.goto_parent() { return false }
+            if !b.goto_parent() { return true }
+        }
+        if !b.goto_next_sibling() { return true }
+    }
+}

@@ -1,0 +1,231 @@
+// Single-member gzip and tar headers from src/plugin/package.rs.
+// tar.Reader consumes global PAX records. Rust exposes them as unsupported entries.
+namespace red.plugin
+
+priv const HEADER_BYTES: u64 = 512
+// Keep compressed input and file writes bounded independently of the declared size.
+priv const ARCHIVE_CHUNK: u64 = 64 * 1024
+
+priv struct PackageArchive {
+    priv decoder: std.compress.gzip.Decoder
+    priv offset: u64 = 0
+}
+
+priv struct PackageHeader {
+    priv path: std.path.OsPath
+    priv kind: u8
+    priv size: u64
+    priv mode: Vec<u8>
+}
+
+priv struct HeaderExtensions {
+    priv name: Option<std.path.OsPath> = .None
+    priv link: bool = false
+    priv pax: Option<Vec<u8>> = .None
+}
+
+// Demand only the bytes tar asks for. One zero block ends the archive even
+// if the gzip trailer is missing or corrupt. At EOF without that block,
+// the decoder must finish normally.
+priv fn archive_read(
+    mut input: PackageArchive,
+    bytes: [u8],
+    count: u64
+) -> Vec<u8> fails { red.system.publication.Error } {
+    let out: Vec<u8> = []
+    while out.len() < count {
+        let remaining = count - out.len()
+        let (_, drained) = input.decoder.push_bounded(b"", remaining, mut out) catch {
+            _ => {
+                if input.decoder.members() > 0 { break }
+                fail unreadable_archive()
+            }
+        }
+        if drained > 0 { continue }
+        if input.decoder.members() > 0 { break }
+        if input.offset == bytes.len() || first_member_ends(input, bytes) {
+            input.offset = bytes.len()
+            let made = input.decoder.finish_bounded(remaining, mut out) catch {
+                _ => fail unreadable_archive()
+            }
+            if made == 0 { break }
+            continue
+        }
+        let end = gzip_chunk_end(bytes, input.offset)
+        let _ = input.decoder.push_bounded(bytes[input.offset..end], remaining, mut out) catch {
+            _ => {
+                if input.decoder.members() > 0 { break }
+                fail unreadable_archive()
+            }
+        }
+        input.offset = end
+    }
+    move out
+}
+
+// Short final deflate blocks can remain buffered until finish. At a possible
+// member boundary try EOF on a snapshot. A magic sequence inside compressed
+// data must leave the original decoder ready for more input.
+priv fn first_member_ends(input: PackageArchive, bytes: [u8]) -> bool {
+    let at = input.offset
+    if at == 0 || bytes.len() - at < 3 || !bytes[at..at + 3].eq(b"\x1f\x8b\x08") { return false }
+    let probe = input.decoder.clone()
+    let scratch: Vec<u8> = []
+    while !probe.is_finished() {
+        scratch.clear()
+        if (try probe.finish_bounded(ARCHIVE_CHUNK, mut scratch)).is_err() { return false }
+    }
+    probe.members() == 1
+}
+
+// The decoder accepts concatenated members. Stop feeding before any possible
+// next gzip header so we can observe completion of the first member.
+priv fn gzip_chunk_end(bytes: [u8], start: u64) -> u64 {
+    let end = std.num.min(start + ARCHIVE_CHUNK, bytes.len())
+    for i in start + 1..end {
+        if bytes[i] == 0x1f && i + 1 < bytes.len() && bytes[i + 1] == 0x8b { return i }
+    }
+    end
+}
+
+priv fn archive_padding(size: u64) -> u64 {
+    (HEADER_BYTES - size % HEADER_BYTES) % HEADER_BYTES
+}
+
+priv fn skip_archive_bytes(
+    mut input: PackageArchive,
+    bytes: [u8],
+    size: u64
+) fails { red.system.publication.Error } {
+    let remaining = size
+    while remaining > 0 {
+        let count = std.num.min(remaining, ARCHIVE_CHUNK)
+        if archive_read(mut input, bytes, count)?.len() != count { fail unreadable_archive() }
+        remaining -= count
+    }
+}
+
+priv fn archive_header(
+    mut input: PackageArchive,
+    bytes: [u8]
+) -> Option<PackageHeader> fails { red.system.publication.Error } {
+    let extensions = HeaderExtensions {}
+    loop {
+        let block = archive_read(mut input, bytes, HEADER_BYTES)?
+        if !block.is_empty() && block.len() != HEADER_BYTES { fail unreadable_archive() }
+        if block.all({ byte => byte == 0 }) {
+            if extensions.name.is_some() || extensions.link || extensions.pax.is_some() { fail unreadable_archive() }
+            return .None
+        }
+        check_header_checksum(block)?
+        let size = archive_size(block[124..136])?
+        let kind = block[156]
+        let ustar = block[257..265].eq(b"ustar\x0000")
+        let gnu = block[257..265].eq(b"ustar  \x00")
+        if (ustar || gnu) && kind is 'L' | 'K' | 'x' {
+            read_extension(mut extensions, mut input, bytes, kind, size)?
+            continue
+        }
+        if kind == 'S' && !gnu { fail unreadable_archive() }
+        let path = header_path(block, ustar, extensions)?
+        return .Some(PackageHeader { path: move path, kind, size, mode: block.slice(100, 108) })
+    }
+}
+
+priv fn read_extension(
+    mut extensions: HeaderExtensions,
+    mut input: PackageArchive,
+    bytes: [u8],
+    kind: u8,
+    size: u64
+) fails { red.system.publication.Error } {
+    if size > MAX_PACKAGE_UNPACKED_BYTES { fail unreadable_archive() }
+    if kind == 'K' {
+        if extensions.link { fail unreadable_archive() }
+        extensions.link = true
+        skip_archive_bytes(mut input, bytes, size)?
+    } else {
+        let data = archive_read(mut input, bytes, size)?
+        if data.len() != size { fail unreadable_archive() }
+        if kind == 'L' {
+            if extensions.name.is_some() { fail unreadable_archive() }
+            let end = if size > 0 && data[size - 1] == 0 { size - 1 } else { size }
+            extensions.name = .Some(std.path.OsPath.from_bytes(data[..end]))
+        } else {
+            if extensions.pax.is_some() { fail unreadable_archive() }
+            extensions.pax = .Some(move data)
+        }
+    }
+    skip_archive_bytes(mut input, bytes, archive_padding(size))?
+}
+
+priv fn header_path(
+    block: [u8],
+    ustar: bool,
+    extensions: HeaderExtensions
+) -> std.path.OsPath fails { red.system.publication.Error } {
+    if extensions.name is .Some(path) { return path.clone() }
+    if extensions.pax is .Some(data) && pax_path(data)? is .Some(path) { return path.clone() }
+    let name = archive_field(block[..100])
+    if ustar && block[345] != 0 {
+        let prefix = std.bytes.Bytes.new()
+        prefix.push_bytes(archive_field(block[345..500]))
+        prefix.push_byte('/')
+        prefix.push_bytes(name)
+        return std.path.OsPath.from_owned_bytes(move prefix)
+    }
+    std.path.OsPath.from_bytes(name)
+}
+
+priv fn pax_path(data: [u8]) -> Option<std.path.OsPath> fails { red.system.publication.Error } {
+    let start: u64 = 0
+    while start < data.len() {
+        let space = start
+        while space < data.len() && std.text.is_ascii_digit(data[space]) { space += 1 }
+        if space == start || space == data.len() || data[space] != ' ' { fail unreadable_archive() }
+        let length = std.num.parse_u64(std.text.from_utf8_lossy(data[start..space])) ?? 0
+        if length <= space - start + 2 || length > data.len() - start { fail unreadable_archive() }
+        let end = start + length
+        if data[end - 1] != '\n' { fail unreadable_archive() }
+        let field = data[space + 1..end - 1]
+        if field.len() >= 5 && field[..5].eq(b"path=") {
+            return .Some(std.path.OsPath.from_bytes(field[5..]))
+        }
+        start = end
+    }
+    .None
+}
+
+priv fn archive_field(bytes: [u8]) -> [u8] from { bytes } {
+    for i in 0..bytes.len() { if bytes[i] == 0 { return bytes[..i] } }
+    bytes
+}
+
+priv fn check_header_checksum(block: [u8]) fails { red.system.publication.Error } {
+    let sum: u64 = 8 * 32
+    for byte in block[..148] { sum += byte.to_u64() }
+    for byte in block[156..] { sum += byte.to_u64() }
+    if sum != archive_octal(block[148..156])? { fail unreadable_archive() }
+}
+
+priv fn archive_size(field: [u8]) -> u64 fails { red.system.publication.Error } {
+    if field[0] & 0x80 == 0 { return archive_octal(field)? }
+    let value: u64 = 0
+    for byte in field[field.len() - 8..] { value = (value << 8) | byte.to_u64() }
+    value
+}
+
+priv fn archive_octal(bytes: [u8]) -> u64 fails { red.system.publication.Error } {
+    let field = std.text.from_utf8_lossy(archive_field(bytes)).trim()
+    if field.is_empty() { fail unreadable_archive() }
+    let value: u64 = 0
+    for c in field.chars() {
+        if c < '0' || c > '7' { fail unreadable_archive() }
+        value = value * 8 + (c - '0').to_u64()
+    }
+    value
+}
+
+priv fn unreadable_archive() -> red.system.publication.Error {
+    manifest_error("failed to read catalog package entry")
+}

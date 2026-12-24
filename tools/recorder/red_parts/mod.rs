@@ -10,6 +10,7 @@ pub mod structure;
 mod syntax;
 mod text;
 mod ui;
+mod walks;
 
 use std::path::Path;
 
@@ -49,6 +50,8 @@ fn languages(folder: &Path) -> anyhow::Result<()> {
     told("objects and indentation");
     explore::run(folder)?;
     told("explore");
+    walks::run(folder)?;
+    told("walks");
     crate::editor::recorder::viewport::run(folder)?;
     told("viewports");
     Ok(())

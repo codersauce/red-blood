@@ -1,0 +1,135 @@
+// Repository discovery and review diffs from src/explore/index.rs.
+namespace red.syntax.explore
+
+pub bundle Git = { std.sys.SystemProcess }
+
+// Prefer upstream branches to their local counterparts.
+priv const REVIEW_BASES: [str; 4] = ["origin/main", "origin/master", "main", "master"]
+
+// Rust buffers the whole reply. Reserve a guard only for runaway Git output.
+priv const MAX_GIT_BYTES: u64 = 1024 * 1024 * 1024
+
+priv fn repo_root(
+    start: std.path.OsPath
+) -> Option<std.path.OsPath> needs { Files, Git } fails { Error } {
+    let dir = if (try std.sys.Fs.stat_follow_os(start)) is .Ok(stat) && stat.kind == .File {
+        std.path.OsPath.from_bytes(start.parent()?)
+    } else { start.clone() }
+    let .Some(path) = git(dir, ["rev-parse", "--show-toplevel"])? else { return .None }
+    .Some(std.path.OsPath.from_str(path))
+}
+
+priv fn resolve_base(
+    root: std.path.OsPath,
+    requested: Option<view str>
+) -> str needs { Git } fails { Error } {
+    if requested is .Some(value) {
+        let base = trim_space(value)
+        if !base.is_empty() { return base.to_owned() }
+    }
+    for candidate in REVIEW_BASES {
+        if git(root, ["rev-parse", "--verify", "--quiet", candidate.clone()])?.is_some() {
+            return candidate.clone()
+        }
+    }
+    "HEAD"
+}
+
+priv fn changed_files(
+    root: std.path.OsPath,
+    base: str,
+    registry: red.syntax.highlighter.LanguageRegistry,
+    mut work: red.filetype.Work
+) -> Vec<std.path.OsPath> needs { Git, Detection } fails { Error } {
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    add_changed(mut names, review_diff(root, base, move ["diff", "--name-only", "--diff-filter=ACMR"])?)
+    add_changed(mut names, git(root, ["diff", "--name-only", "--diff-filter=ACMR"])?)
+    add_changed(mut names, git(root, ["diff", "--name-only", "--cached", "--diff-filter=ACMR"])?)
+    if names.is_empty() && git(root, ["rev-parse", "--is-inside-work-tree"])?.is_none() {
+        fail Error { message: "not a git repository" }
+    }
+    let paths: Vec<std.path.OsPath> = []
+    while names.pop_first() is .Some(name) {
+        let path = root.join_str(name)
+        if index_candidate(registry, mut work, path) { paths.push(move path) }
+    }
+    paths
+}
+
+priv fn diff_summary(root: std.path.OsPath, base: str) -> str needs { Git } fails { Error } {
+    let .Some(output) = review_diff(root, base, move ["diff", "--numstat"])? else { return "" }
+    let added: u64 = 0
+    let removed: u64 = 0
+    for line in output.lines_views() {
+        let parts = line.split_whitespace()
+        if parts.len() < 2 { continue }
+        let add = std.num.parse_u64(parts[0]) ?? continue
+        let del = std.num.parse_u64(parts[1]) ?? continue
+        added += add
+        removed += del
+    }
+    if added == 0 && removed == 0 { "" } else { "+$added −$removed" }
+}
+
+priv fn review_diff(
+    root: std.path.OsPath,
+    base: str,
+    move args: Vec<str>
+) -> Option<str> needs { Git } fails { Error } {
+    if base.starts_with("-") { args.push("--end-of-options") }
+    args.push("$base...HEAD")
+    git(root, args)?
+}
+
+priv fn git(root: std.path.OsPath, args: [str]) -> Option<str> needs { Git } fails { Error } {
+    git_with_limit(root, args, MAX_GIT_BYTES)?
+}
+
+// Raw argv keeps the directory byte-for-byte. Git consumes it directly after -C.
+priv fn git_with_limit(
+    root: std.path.OsPath,
+    args: [str],
+    limit: u64
+) -> Option<str> needs { Git } fails { Error } {
+    let argv: Vec<std.bytes.Bytes> = [git_word("git"), git_word("-C"), git_word(root.view_of())]
+    for arg in args { argv.push(git_word(arg)) }
+    let command = std.sys.RawCommand.new(move argv)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_stdout_raw(command, options) ?? return .None
+
+    let output = std.bytes.Bytes.new()
+    loop {
+        let read = child.read_some(mut output) catch {
+            std.sys.IoError { .. } => {
+                std.sys.ReadPipeChild.abort(move child)
+                return .None
+            },
+        }
+        if read == 0 { break }
+        if output.len() > limit {
+            std.sys.ReadPipeChild.abort(move child)
+            fail Error { message: "Git output exceeded the $limit byte limit." }
+        }
+    }
+
+    let status = std.sys.ReadPipeChild.close(move child) ?? return .None
+    if status != .Code(0) { return .None }
+    let text = std.bytes.Bytes.into_str_lossy(move output)
+    .Some(trim_space(text).to_owned())
+}
+
+priv fn git_word(bytes: [u8]) -> std.bytes.Bytes {
+    let word = std.bytes.Bytes.with_capacity(bytes.len())
+    word.push_bytes(bytes)
+    word
+}
+
+priv fn add_changed(mut names: std.BTreeSet<str>, output: Option<str>) {
+    let .Some(text) = output else { return }
+    for line in text.lines_views() {
+        let name = trim_space(line)
+        if !name.is_empty() { let _ = names.insert(name.to_owned()) }
+    }
+}

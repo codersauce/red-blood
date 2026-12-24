@@ -17,6 +17,11 @@ This code writes into the user's config folder and approves native code that lat
 - `red.system.publication` has the transaction, `red.system.private_storage` the lock and `red.lsp.grammar` the approvals. Use them, and don't write a second version of any.
 - Rust red 0.17.0 and the port use the same folders, records and approvals. Each must be able to update and remove what the other installed.
 
+- `trust.blood` was written before `red.lsp.grammar` had its code. Drop its own copy of the size limit and use that module's.
+- `Approving` in `installation.blood` is what a step needs that writes approvals.
+- Lua packages need the Lua runtime for `validate_script_package`, which comes in phase 8. Leave `todo.port` there for Lua only. A package without a script returns before that.
+- Archives: `tests/archives_tests.blood` holds the answers of Rust's own function. Some may surprise you. `tar.Reader` hides a global header, but Rust refuses it. Rust stops reading at the first empty block, so nobody checks gzip's checksum or what follows. If the `tar` package can't give those answers, read the headers yourself with the same strictness.
+
 The tests are in `red/plugin/package/tests/`. All pass at the end. Don't change them. If one is wrong, stop there and say why.
 
 In your reply, list the steps of an installation in order, with what's on disk after each if the machine stops there.
