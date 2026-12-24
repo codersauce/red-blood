@@ -1,0 +1,125 @@
+// Reads projects and long files for `:explore` without holding up the editor. From spawn_index and
+// spawn_buffer_parse in src/explore/mod.rs, which start a thread for each. Here two workers take them in turn
+// (improvement 3), so a big project doesn't hold up a long file.
+namespace red.editor
+
+pub bundle ExploreWorkers = {
+    std.sys.Fs, std.os.Libc, red.filetype.Callback, langpack.Runtime, red.system.children.Host, tty.WakeSys
+}
+
+priv linear struct IndexJob {
+    priv origin: red.syntax.explore.IndexOrigin
+    priv store: red.syntax.highlighter.LanguageStore
+    priv review: bool
+    priv base: Option<str>
+}
+
+priv linear struct ParseRequest {
+    priv key: str
+    priv job: red.syntax.document.ParseJob
+}
+
+priv linear struct ParseAnswer {
+    priv parsed: red.syntax.explore.ParsedBuffer
+    priv job: red.syntax.document.ParseJob
+}
+
+/// One per running editor. Shut it down before joining `run`, then close it.
+pub struct ExploreHost {
+    priv indexes: std.sync.Channel<IndexJob>
+    priv events: std.sync.Channel<red.syntax.explore.IndexEvent>
+    priv unparsed: std.sync.Channel<ParseRequest>
+    priv parsed: std.sync.Channel<ParseAnswer>
+    priv stopping: Atomic<bool>
+}
+
+pub fn ExploreHost.new() -> ExploreHost {
+    ExploreHost {
+        indexes: std.sync.Channel.unbounded(), events: std.sync.Channel.unbounded(),
+        unparsed: std.sync.Channel.unbounded(), parsed: std.sync.Channel.unbounded(),
+        stopping: Atomic.new(false)
+    }
+}
+
+/// Runs until `shutdown`.
+pub fn ExploreHost.run(
+    host: ExploreHost,
+    children: red.system.children.Service,
+    waker: tty.Waker
+) needs { ExploreWorkers, std.tasks.Tasks } {
+    scope {
+        let indexing = fork {
+            // A worker can't read the live environment, only the copy from the start.
+            provide { std.sys.Env.Snapshot, red.system.children.Programs.Shared(children) } {
+                while (try host.indexes.recv()) is .Ok(job) {
+                    run_index_job(host, move job) { => waker.wake() }
+                }
+            }
+        }
+        let parsing = fork {
+            while (try host.unparsed.recv()) is .Ok(request) {
+                run_parse_job(host, move request)
+                waker.wake()
+            }
+        }
+        std.tasks.Task.join_ok(move indexing)
+        std.tasks.Task.join_ok(move parsing)
+    }
+}
+
+/// Without workers, as in a replay, the caller does what's waiting.
+priv fn ExploreHost.run_waiting(host: ExploreHost) needs { red.syntax.explore.Indexing, std.os.Libc } {
+    while host.indexes.try_recv() is .Ok(job) { run_index_job(host, move job) { => () } }
+    while host.unparsed.try_recv() is .Ok(request) { run_parse_job(host, move request) }
+}
+
+/// Only signals. A project that's being read ends at the next file, and nobody hears about it.
+pub fn ExploreHost.shutdown(host: ExploreHost) {
+    host.stopping.store(true, .Release)
+    host.indexes.close()
+    host.unparsed.close()
+}
+
+pub fn ExploreHost.close(move host: ExploreHost) needs { langpack.Runtime } {
+    let ExploreHost { indexes, events, unparsed, parsed, .. } = move host
+    std.sync.Channel.close_drain(move indexes) { move job => close_index_job(move job) }
+    std.sync.Channel.release(move events)
+    std.sync.Channel.close_drain(move unparsed) { move request => close_parse_request(move request) }
+    std.sync.Channel.close_drain(move parsed) { move answer => close_parse_answer(move answer) }
+}
+
+priv fn run_index_job(
+    host: ExploreHost,
+    move job: IndexJob,
+    wake: () -> ()
+) needs { red.syntax.explore.Indexing, std.os.Libc } {
+    let IndexJob { origin, store, review, base } = move job
+    defer red.syntax.highlighter.LanguageStore.close(move store)
+    let wanted: Option<view str> = if base is .Some(name) { .Some(name) } else { .None }
+    red.syntax.explore.run_index(origin, store, review, wanted, host.stopping) { move event =>
+        let _ = host.events.send(move event)
+        wake()
+    }
+}
+
+priv fn run_parse_job(host: ExploreHost, move request: ParseRequest) needs { langpack.Runtime } {
+    let ParseRequest { key, job } = move request
+    let parsed = red.syntax.explore.run_buffer_parse(move key, mut job)
+    let sent = host.parsed.send(ParseAnswer { parsed: move parsed, job: move job })
+    if move sent is .Err(.Closed(answer) | .Full(answer)) { close_parse_answer(move answer) }
+}
+
+priv fn close_index_job(move job: IndexJob) needs { langpack.Runtime } {
+    let IndexJob { store, .. } = move job
+    red.syntax.highlighter.LanguageStore.close(move store)
+}
+
+priv fn close_parse_request(move request: ParseRequest) needs { langpack.Runtime } {
+    let ParseRequest { job, .. } = move request
+    red.syntax.document.ParseJob.close(move job)
+}
+
+priv fn close_parse_answer(move answer: ParseAnswer) needs { langpack.Runtime } {
+    let ParseAnswer { job, .. } = move answer
+    red.syntax.document.ParseJob.close(move job)
+}

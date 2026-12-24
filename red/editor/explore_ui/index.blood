@@ -1,0 +1,123 @@
+// Reads the project, or what a review changes, for `:explore index` and `:explore pr`. From src/editor/explore_ui.rs.
+namespace red.editor
+
+priv const INDEX_RUNS: str = "An index is already running."
+
+priv struct IndexRun {
+    priv notification: red.config.NotificationId
+    priv review: bool
+}
+
+/// What arrived since the last look. Only the newest progress counts.
+priv struct IndexNews {
+    priv progress: Option<(u64, u64)> = .None
+    priv ready: Option<(Box<red.syntax.explore.Index>, red.syntax.explore.ScanStats)> = .None
+    priv failed: Option<str> = .None
+}
+
+priv fn start_explore_index(
+    mut editor: Editor,
+    review: bool,
+    base: Option<view str>,
+    services: Services
+) -> str needs { ActionServices } fails { Error } {
+    if editor.explore.index.is_some() { return INDEX_RUNS }
+    let label = index_label(review)
+    let .Some(host) = services.explore else { fail Error { message: "the service for code explore is unavailable" } }
+    let notification = editor.notifications.notifications.begin_progress(
+        .Editor, .Text("explore-index"), red.config.MessageContent.new("Indexing $label"), .UserInitiated, services.now
+    ) ?? return INDEX_RUNS
+    let .Some(store) = red.syntax.Trees.share_languages() else {
+        fail Error { message: "the languages for code explore are unavailable" }
+    }
+    let sent = host.indexes.send(IndexJob {
+        origin: red.syntax.explore.IndexOrigin.from_key(explore_file_key(editor.documents)), store: move store, review,
+        base: if base is .Some(name) { .Some(name.to_owned()) } else { .None }
+    })
+    if move sent is .Err(.Closed(job) | .Full(job)) { close_index_job(move job) }
+    editor.explore.index = .Some(IndexRun { notification, review })
+    "Indexing $label."
+}
+
+priv fn index_label(review: bool) -> str { if review { "review" } else { "project" } }
+
+/// Takes what the workers have found.
+priv fn service_explore(mut editor: Editor, services: Services) needs { ActionServices } {
+    let .Some(host) = services.explore else { return }
+    let changed = poll_explore_index(mut editor, host, services.now)
+    if poll_buffer_parse(mut editor, host) { changed = true }
+    if changed { note_change(mut editor.changes, .Everything) }
+}
+
+priv fn poll_explore_index(
+    mut editor: Editor,
+    host: ExploreHost,
+    now: red.config.NotificationTime
+) -> bool needs { ActionServices } {
+    let .Some(IndexRun { notification, review }) = editor.explore.index else { return false }
+    let news = receive_index_news(host)
+    if news.progress is .Some((done, total)) {
+        let text = "Indexing ${index_label(review)} · $done/$total"
+        let percentage: Option<u8> = if total > 0 { .Some(std.num.min(done * 100 / total, 100).to_u8()) } else { .None }
+        let _ = editor.notifications.notifications.update_progress(
+            notification, red.config.MessageContent.new(text.clone()), percentage, now
+        ) ?? false
+        set_quiet_message(mut editor.notifications, .Some(move text), now.monotonic)
+    }
+    let result: Option<(red.config.ProgressOutcome, str)> = .None
+    if move news.ready is .Some((found, stats)) {
+        editor.documents.explore.index = found.take()
+        editor.documents.explore.pr_mode = review
+        index_open_buffers(mut editor)
+        result = .Some((.Succeeded, describe_index(review, stats)))
+    } else if move news.failed is .Some(reason) { result = .Some((.Failed, move reason)) }
+    let .Some((outcome, message)) = move result else { return news.progress.is_some() }
+    let _ = editor.notifications.notifications.finish_progress(
+        notification, outcome, red.config.MessageContent.new(message.clone()), now
+    ) ?? ()
+    set_quiet_message(mut editor.notifications, .Some(move message), now.monotonic)
+    editor.explore.index = .None
+    true
+}
+
+priv fn receive_index_news(host: ExploreHost) -> IndexNews {
+    let news = IndexNews {}
+    loop {
+        match host.events.try_recv() {
+            .Ok(.Progress { done, total }) => news.progress = .Some((done, total)),
+            .Ok(.Ready { index, stats }) => {
+                news.ready = .Some((move index, move stats))
+                return news
+            },
+            .Ok(.Failed { message }) => {
+                news.failed = .Some(move message)
+                return news
+            },
+            .Err(.Closed) => {
+                news.failed = .Some("Index stopped before it finished.")
+                return news
+            },
+            .Err(_) => return news,
+        }
+    }
+}
+
+priv fn describe_index(review: bool, stats: red.syntax.explore.ScanStats) -> str {
+    let files = if stats.files == 1 { "file" } else { "files" }
+    let capped = if stats.truncated { " (capped)" } else { "" }
+    "Indexed ${stats.files} ${index_label(review)} $files$capped. ${stats.message}"
+}
+
+/// Their text can be newer than what's on the disk.
+priv fn index_open_buffers(mut editor: Editor) needs { ExploreSync } {
+    let session = std.mem.replace(mut editor.documents.explore, not_exploring())
+    for index in 0..editor.documents.buffers.len() {
+        let .Some(file) = editor.documents.buffers[index].file.clone() else { continue }
+        if editor.documents.buffers[index].byte_len() > red.syntax.explore.INLINE_PARSE_BYTES { continue }
+        let found = highlight_language_id_for_buffer_index(editor.documents, mut editor.syntax, index)
+        let .Some(language) = found else { continue }
+        let key = red.syntax.explore.normalize_path(file)
+        red.syntax.Trees.index_buffer(mut session, key, editor.documents.buffers[index], language)
+    }
+    editor.documents.explore = move session
+}
