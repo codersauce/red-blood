@@ -1,0 +1,220 @@
+// File macro dispatch from src/editor.rs and src/editor/rpc_commands.rs.
+// Only the interactive loop owns the reader and painter. Detached callers
+// drain the same stack synchronously, without terminal access.
+namespace red.editor
+
+priv struct FileMacroPlayback {
+    priv stopped: bool = false
+    priv previous_edit: Option<str> = .None
+    priv keys: vimlet.MacroPlayback<tty.Event>
+}
+
+// Resume a mapped sequence only after its top-level invocation drains.
+priv struct MacroMapping {
+    priv actions: Vec<red.config.Action>
+    priv next: u64 = 0
+    priv rounds: u16
+}
+
+// Red's bounds apply to the entire invocation, including nested registers.
+priv const MACRO_MAX_REPLAY_DEPTH: u64 = 20
+priv const MACRO_MAX_REPLAY_EVENTS: u64 = 10_000
+
+/// A count belongs to one frame, not to independent invocations.
+priv fn dispatch_macro_binding(
+    mut editor: Editor,
+    event: tty.Event,
+    action: red.config.KeyAction,
+    services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    if action is .Repeating(times, inner) && inner.view() is .Single(.Edits(.PlayMacro(name))) {
+        editor.input.repeater = .None
+        if times == 0 { return false }
+        let parent = editor.changes.replay
+        let result = try execute_action_inner(mut editor, .Edits(.PlayMacro(name)), services, true, times)
+        return finish_replay_scope(mut editor, parent, move result, services)?
+    }
+    if editor.input.live_macro_input {
+        if action is .Multiple(actions) && contains_macro_action(actions) {
+            return resume_macro_mapping(mut editor, MacroMapping { actions: actions.clone(), rounds: 1 }, services)?
+        }
+        if action is .Repeating(times, inner) && inner.view() is .Multiple(actions) && contains_macro_action(actions) {
+            editor.input.repeater = .None
+            return resume_macro_mapping(mut editor, MacroMapping { actions: actions.clone(), rounds: times }, services)?
+        }
+    }
+    handle_resolved_key_action(mut editor, event, action, services)?
+}
+
+priv fn contains_macro_action(actions: [red.config.Action]) -> bool {
+    for action in actions {
+        if action is .Edits(.PlayMacro(_)) { return true }
+    }
+    false
+}
+
+priv fn resume_macro_mapping(
+    mut editor: Editor,
+    move mapping: MacroMapping,
+    services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    let live = editor.input.live_macro_input
+    editor.input.live_macro_input = true
+    defer { editor.input.live_macro_input = live }
+    while mapping.rounds > 0 {
+        let first = mapping.next
+        while mapping.next < mapping.actions.len() {
+            mapping.next += 1
+            if mapping.actions[mapping.next - 1] is .Edits(.PlayMacro(_)) { break }
+        }
+        if execute_key_actions(mut editor, mapping.actions[first..mapping.next], services)? { return true }
+        if editor.notifications.unported { return false }
+        if editor.screen.output.suspend_requested {
+            for action in mapping.actions[mapping.next..] {
+                editor.screen.output.after_suspend.push(action.clone())
+            }
+            return false
+        }
+        if mapping.next == mapping.actions.len() {
+            mapping.next = 0
+            mapping.rounds -= 1
+        }
+        if editor.input.macro_playback.is_some() {
+            if mapping.rounds > 0 { editor.input.after_macro = .Some(move mapping) }
+            return false
+        }
+    }
+    false
+}
+
+priv fn play_macro(
+    mut editor: Editor,
+    register: std.text.Char,
+    count: u16,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let .Some(keys) = editor.input.file_vim.session.macro_keys(register) else {
+        let message = if register == '@' { "no previously played macro" }
+            else { "macro register @${std.text.from_scalar(register)} is empty" }
+        stop_macro(mut editor, move message, services.now.monotonic)
+        return
+    }
+    let nested = editor.input.macro_playback.is_some()
+    if !nested {
+        editor.input.macro_playback = .Some(FileMacroPlayback {
+            keys: vimlet.MacroPlayback.with_limits(vimlet.Limits {
+                macro_depth: MACRO_MAX_REPLAY_DEPTH, macro_steps: MACRO_MAX_REPLAY_EVENTS,
+                ..vimlet.Limits.default()
+            })
+        })
+    }
+    // A malformed key can fail before the first push. Keep the empty
+    // stack for the loop to unwind, including any queued mapping tail.
+    let events = prepare_macro_events(move keys) catch {
+        error => {
+            stop_macro(mut editor, error.message.clone(), services.now.monotonic)
+            if editor.input.live_macro_input { return }
+            if !nested { close_macro(mut editor, true, services)? }
+            fail error
+        },
+    }
+
+    let assert .Some(playback) = editor.input.macro_playback.take()
+    let pushed = try playback.keys.push(move events, count.to_u64())
+    editor.input.macro_playback = .Some(move playback)
+    if pushed.is_err() {
+        stop_macro(mut editor, "macro recursion limit ($MACRO_MAX_REPLAY_DEPTH) reached", services.now.monotonic)
+    } else if !nested && !editor.input.live_macro_input {
+        drain_macro_replay(mut editor, services)?
+    }
+}
+
+priv fn prepare_macro_events(move keys: Vec<vimlet.Key>) -> Vec<tty.Event> fails { Error } {
+    let events: Vec<tty.Event> = Vec.with_capacity(keys.len())
+    for key in move keys {
+        match move key {
+            .Text(text) => events.push(.Paste(move text)),
+            other => macro_events_from_notation(mut events, file_macro_notation(other))?,
+        }
+    }
+    move events
+}
+
+priv fn stop_macro(mut editor: Editor, move message: str, now: u64) {
+    if editor.input.macro_playback.take() is .Some(playback) {
+        let playback = move playback
+        playback.stopped = true
+        playback.keys.cancel()
+        editor.input.macro_playback = .Some(move playback)
+    }
+    set_legacy_message(mut editor.notifications, .Some(move message), now)
+    note_change(mut editor.changes, .Cursor)
+}
+
+priv fn drain_macro_replay(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    let result = try drain_detached_macro(mut editor, services)
+    let cleanup = try close_macro(mut editor, result.is_err(), services)
+    (move result)?
+    (move cleanup)?
+}
+
+priv fn drain_detached_macro(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    while replay_macro_key(mut editor, services)? {
+        match macro_checkpoint(mut editor.changes, services.now.monotonic) {
+            .Continue => {},
+            .Cancelled => break,
+            .Yield => publish_macro_slice(mut editor, services)?,
+        }
+    }
+}
+
+/// Leave a successful unfinished insert open for the next physical key.
+/// On failure discard pending input and close the step without masking the
+/// original error or a limit message. Ctrl-C uses finish_replay_scope.
+priv fn close_macro(mut editor: Editor, failed: bool, services: Services) needs { ActionServices } fails { Error } {
+    let assert .Some(playback) = editor.input.macro_playback.take()
+    if !failed && !playback.stopped { return }
+    editor.input.after_macro = .None
+    editor.input.pending_semantic_change = .None
+    if !is_normal(editor.input.mode) || is_waiting_for_key_sequence(editor.input, editor.marks)
+        || transaction_active(current_buffer(editor.documents)) {
+        let message = editor.notifications.last_error.clone()
+        interrupt_replay(mut editor, services)?
+        set_legacy_message(mut editor.notifications, move message, services.now.monotonic)
+    }
+}
+
+/// Restore the frame before dispatch. Even its last event can invoke
+/// another register. Synthetic input bypasses physical recording.
+priv fn replay_macro_key(mut editor: Editor, services: Services) -> bool needs { ActionServices } fails { Error } {
+    let assert .Some(playback) = editor.input.macro_playback.take()
+    let next = try playback.keys.next_key()
+    editor.input.macro_playback = .Some(move playback)
+    let .Ok(event) = next else {
+        stop_macro(mut editor, "macro instruction limit ($MACRO_MAX_REPLAY_EVENTS) reached", services.now.monotonic)
+        return false
+    }
+    let .Some(key) = event else { return false }
+    // The edits of the whole macro become one undo step, as long as they're in the same buffer.
+    let assert .Some(playing) = editor.input.macro_playback.take()
+    let index = active_index(editor.documents)
+    let id = editor.documents.buffers[index].id()
+    editor.documents.buffers[index].start_joining(playing.previous_edit.take())
+    editor.input.macro_playback = .Some(move playing)
+    defer keep_macro_edit(mut editor.documents, mut editor.input, id)
+
+    if editor.handle_event_with_runtime(key, .Some(services), services.now)? is .Some(action) {
+        if dispatch_macro_binding(mut editor, key, action, services)? {
+            fail Error { message: "macro attempted to quit the editor" }
+        }
+    }
+    true
+}
+
+priv fn keep_macro_edit(mut documents: Documents, mut input: Input, id: red.text.buffer.BufferId) {
+    let .Some(index) = documents.buffers.find_index({ buffer => buffer.id() == id }) else { return }
+    let previous = documents.buffers[index].stop_joining()
+    let .Some(playback) = input.macro_playback.take() else { return }
+    playback.previous_edit = move previous
+    input.macro_playback = .Some(move playback)
+}
