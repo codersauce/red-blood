@@ -794,7 +794,7 @@ From phase 5:
 - If a language's color query fails, the text is shown without colors, and a message says why. In Rust red, the error ends the editor's current action.
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
 - `red plugin install` doesn't suggest optional language tools afterwards. That comes in phase 6, with the language tools.
-- Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
+- Packages with Husk are refused.
 
 From phase 6:
 
@@ -810,6 +810,11 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+
+From phase 7:
+
+- **Packages:** if another red replaces a package while you decide about it, the port asks again or refuses. Rust red removes or approves whatever is there by then (`BUGS.md`).
+- When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 
 ## Which Blood files each big Rust file becomes
 

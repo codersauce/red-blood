@@ -6,13 +6,13 @@ On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session own
 
 **Merged into `main`:** all of `phase-7` (PR #2, 5ead1e21): panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
-**Now:** the screens of the package manager and of the language tools, on `phase-7-packages`.
+**Now:** `phase-7-packages`, two parts that go to `main` together, as soon as PR #3 (`phase-6-reload`) is there. That branch is merged in already.
 
-- The code and the translated tests are written, and `blood check` and `blood lint` pass. Ada reviews it.
-- With a trial version of the language reload, 46 of the 47 recorded sessions match Rust red in every step. The last one is question 1 below.
-- **It waits for `phase-6-reload`.** Without it 25 sessions match, because after a change the port says that the reload failed.
+- **The screens of the package manager and of the language tools.** Ada's seven findings are fixed. 46 of the 47 recorded sessions match Rust red in every step. The last one is question 1 below.
+- **What plugins ask of language servers:** symbols, references, inlay hints, and the four plain actions such as hover. All 22 recorded sessions match, with 815 steps. Ada reviews it.
+- **A gap from before is closed:** after `o` or `O`, plugins only heard of the text. Now they also hear of the mode and the cursor, as in Rust red.
 
-**Next:** what plugins ask of language servers, once I've read what the second session has connected.
+**Next:** what's left of phase 7: `.FilePicker`, the old sessions that packages brought along, and the last places that still say "not ported yet".
 
 ## Files I'm changing
 
@@ -21,13 +21,13 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - **New in `red/editor`:** `plugin_manager/`, `package_actions/`, `pack_tools/`
 - **A few lines each in `red/editor`:** `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices,host_tests}.blood`, `plugin_recordings/`, `recordings/suite.blood`
 - **Elsewhere:** `red/plugin/`, and `red/system/private_storage.blood`, where a lock is opened inside its folder now
-- Not yet: calls to language servers
+- **For calls to language servers:** new `plugins/{server_requests,server_answers}.blood` and `red/plugin/calls/language.blood`, and a few lines in `language_servers/{documents,requests}.blood`, `lookups/state.blood`, `plugins/{requests,background}.blood`, `recordings/{servers,suite,play}.blood`, `file_vim/{apply,commands}.blood` and `events/finish.blood`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
 ## For the other sessions
 
-- **Second:** `setup_language_server` in `pack_tools/setup.blood` is what your hint can call. `reload_package_languages` in `pack_tools/dialogs.blood` waits for your `reload_languages`.
+- **Second:** `setup_language_server` in `pack_tools/setup.blood` is what your hint can call. The package screens call your `reload_languages`.
 - **Second:** `Later.WorkspaceIndex` in `red/config/later.blood` has no use any more.
 - **Fourth:** `state/pickers.blood` and `plugins/{dialogs,requests}.blood` are yours for the composer.
 
@@ -66,6 +66,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **The history of edits in the recording `edits` has the fixed date now.** The user agreed. Only three texts changed, from "356d ago" to "just now". Commit 0382e4a.
 - **The spinner in the recording `conversation` has the recorder's clock now.** The user agreed. Rust red read the real clock there, so after 200 ms the recording still showed the first picture. One row in one step changed, step 23. All other sessions are the same to the byte. Commit b1ab4ed4.
 - **I corrected my recording of a program's storage.** It couldn't show that a plugin removed something. One step changed, in the session `storage`. Commit dfb0c74e.
+
+- **If a package changes while you decide about it, the port asks again or refuses.** Rust red approves or removes whatever is there by then, without a word (`BUGS.md`). Ada found it in the review. No recording shows the difference, because it takes a second editor. Commit 671062ce.
 
 ## Questions for you
 

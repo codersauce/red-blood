@@ -311,6 +311,13 @@ Read in the code by Ada, not tried in red.
 - **Status:** confirmed for the function, but red's settings don't run into it. They're written with `toml_edit`, which turns every `\r\n` into `\n` first.
 - **The port** keeps the line endings as they are. Found by Ada in the job `signatures-system`.
 
+### red 0.17.0: a package that's replaced at the wrong moment gets another one's approval, or is removed
+
+- **Where:** `Action::PluginManagerTrustConsent` in `src/editor/package_actions.rs:381`, and `apply_plugin_manager_operation` in `src/editor.rs:341`.
+- **What happens:** the question about native grammars reads the package's name first and the digests of its files second. If another red installs a different version in between, the question shows the old name with the new files, and "Approve exact bytes" approves the new ones. "Remove" and "Disable" only know the package's ID, so they also hit a version that arrived after you opened the list.
+- **Status:** suspected. It takes two editors, and for the first one a moment of a few milliseconds.
+- **The port** asks again if the package has just changed, and refuses to remove or switch off another version than the one you chose. Found by Ada in the review of the package screens.
+
 ### red 0.17.0: an empty preview can be edited
 
 - **Where:** `insert_str` in `src/buffer.rs:1009`. It takes another path for an empty text, which doesn't ask whether the buffer is read-only, while line 1098 does.
@@ -860,3 +867,11 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **What happens:** a notification that was borrowed with `Option.get()` had wrong contents when it was read.
 - **Status:** suspected, not confirmed by a small test yet.
 - **The port** matches on the value with `is .Some(...)` instead.
+
+### A failed `let assert` inside a loop over moved values reports a double free
+
+- **Where:** the compiler, in the cleanup before the program ends
+- **What happens:** in `for note in move notes()`, inside `if note is .Event(event)`, a `let assert` that fails frees the note twice. The program ends anyway, but the message says `double_free` instead of which `let assert` failed. Leaving the loop with `return`, `break`, `fail` or a call's error is fine, and so is a plain `assert`.
+- **Shortest test:** an enum with a text in it, a `Vec` of three such values, and `let assert` on another case of the enum in that loop.
+- **Status:** confirmed in 0.0.22 with a small test. No issue filed.
+- **The port** needs nothing, since the program ends in both cases.
