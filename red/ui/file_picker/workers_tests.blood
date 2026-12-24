@@ -1,0 +1,178 @@
+// Live picker lifecycle and wakeups from src/ui/file_picker/{index,search}.rs.
+namespace red.ui
+
+// The same five-second deadline as the Rust discovery and search harnesses.
+priv const PICKER_TEST_TIMEOUT: u64 = 5_000_000_000
+
+priv fn load_test_root(workers: PickerWorkers, id: u64, root: std.path.OsPath) {
+    Shared.with_mutex(workers.inbox) { inbox =>
+        let assert .Some(i) = inbox.sessions.index_of_opt(id)
+        let boxes = inbox.sessions.values_view_mut()
+        boxes[i].search.request.load_generation = 1
+        boxes[i].load = .Some(ScanRequest {
+            root: root.clone(), visibility: FilePickerVisibility.default(), refresh: false, generation: 1
+        })
+    }
+    workers.wake.wake()
+}
+
+priv fn wait_test_answer(workers: PickerWorkers, mut editor: std.sys.Poller, id: u64)
+    -> SearchResult needs { PickerWorker } {
+    let deadline = std.sys.Clock.now() + PICKER_TEST_TIMEOUT
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        assert now < deadline
+        let assert .Ok(_) = try std.sys.Poll.wait(mut editor, mut events, .Some(deadline - now))
+        if take_test_result(workers, id) is .Some(answer) && answer.done { return move answer }
+        continue
+    }
+}
+
+priv fn reopen_files(
+    workers: PickerWorkers,
+    editor_slot: Mutex<Option<std.sys.Poller>>,
+    root: std.path.OsPath
+) needs { PickerWorker } {
+    let assert .Some(editor) = editor_slot.with { pending => pending.take() }
+    let editor = move editor
+    let first = workers.attach()
+    let old = first.id()
+    load_test_root(workers, old, root)
+    let answer = wait_test_answer(workers, mut editor, old)
+    let scan = answer.items.next.scan
+    let pending = search_request(workers, old)
+    workers.detach(move first)
+    let assert .Some(request) = pending
+    assert result_paths(answer, .None) == ["a.py"]
+
+    let second = workers.attach()
+    let current = second.id()
+    load_test_root(workers, second.id(), root)
+    let rejected = !publish_search(workers, old, request, move answer)
+    let next = wait_test_answer(workers, mut editor, second.id())
+    workers.detach(move second)
+    assert current != old && rejected
+    assert next.items.next.scan == scan
+    assert result_paths(next, .None) == ["a.py"]
+    workers.shutdown()
+    let assert .Ok(_) = try std.sys.Poll.close(mut editor)
+}
+
+test "successive picker sessions reuse discovery but never receive each other's replies" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        let PickerRig { workers, driver, editor, root, temp, workspace } = move rig
+        defer std.r#test.TempDir.close_quiet(move temp)
+        defer PickerWorkers.close(move workers)
+        let driver = move driver
+        defer std.sys.Poll.close(mut driver)?
+        let slot = Mutex.new<Option<std.sys.Poller>>(.Some(move editor))
+        let assert .Ok(_) = try std.sys.write_text(root.join_str("a.py").to_str_lossy(), "")
+        scope {
+            let ui = fork { reopen_files(workers, slot, root) }
+            let assert .Ok(_) = try workers.serve(mut driver, workspace)
+            std.tasks.Task.join_ok(move ui)
+        }
+        assert Mutex.into_inner(move slot).is_none()
+    }
+}
+
+// The first stat canonicalizes the cache key. The second is inside
+// Walker.open_paths. Stop there without relying on folder size or a sleep.
+priv layer Fs.StopPicker(workers: PickerWorkers, move calls: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if calls.fetch_add(1, .Relaxed) == 1 { workers.shutdown() }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    ..
+}
+
+test "shutdown during a workspace walk cancels and joins the producer" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        std.sys.write_text(rig.temp.join("a.py")?, "")?
+        let session = rig.workers.attach()
+        load_test_root(rig.workers, session.id(), rig.root)
+        let started = std.sys.Clock.now()
+        let calls = Atomic.new<u64>(0)
+        provide { Fs.StopPicker(rig.workers, move calls) } {
+            let assert .Ok(_) = try rig.workers.serve(mut rig.driver, rig.workspace)
+        }
+        rig.workers.detach(move session)
+        assert picker_stopping(rig.workers)
+        assert std.sys.Clock.now() - started < PICKER_TEST_TIMEOUT
+    }
+}
+
+test "a result published just before poll remains ready" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let session = rig.workers.attach()
+        defer rig.workers.detach(move session)
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move lease)
+        let search = file_search_new(lease)
+        append_scan(mut cache, lease.scan, prepare_file_picker_items(["alpha.py", "beta.py"]))
+        let id = session.id()
+        assert take_test_result(rig.workers, id).is_none()
+        let generation = request_test_query(rig.workers, id, "beta")
+        run_search(mut search, rig.workers, id, file_scan_snapshot(cache, lease.scan), .None, 0)
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut rig.editor, mut events, .Some(PICKER_TEST_TIMEOUT))?
+        assert !events.is_empty()
+        let assert .Some(answer) = take_test_result(rig.workers, id)
+        assert answer.generation == generation
+        assert result_paths(answer, .None) == ["beta.py"]
+    }
+}
+
+priv fn controlled_walk(
+    workers: PickerWorkers,
+    id: u64,
+    cancel: std.tasks.CancelSource,
+    gate: std.sync.Channel<bool>
+) {
+    let assert .Ok(_) = gate.recv_timeout(PICKER_TEST_TIMEOUT)
+    assert cancel.is_cancelled()
+    queue_index_event(workers, .Finished(id, .Some("File discovery cancelled")))
+}
+
+test "detaching between batches cancels an unleased walk and rejects late files" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let workers: view PickerWorkers = rig.workers
+        let session = workers.attach()
+        let id = session.id()
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        let scan = lease.scan
+        append_scan(mut cache, scan, prepare_file_picker_items(["a.py"]))
+        let search = file_search_new(lease)
+        let subscriptions: Vec<Subscription> = Vec.new_linear()
+        subscriptions.push_linear(Subscription { id, lease, search })
+        let gate = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move gate)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let task = fork { controlled_walk(workers, scan, cancel, gate) }
+            let tasks: Vec<PickerTask> = Vec.new_linear()
+            tasks.push_linear(PickerTask { key: .Walk(scan), cancel: cancel.share(), task })
+            let driver = PickerDriver { cache, subscriptions, jobs: [] }
+            workers.detach(move session)
+            let (_, mail) = drain_picker(workers)
+            update_subscriptions(mut driver, mail, tasks)
+            assert gate.try_send(true).is_ok()
+            append_scan(mut driver.cache, scan, prepare_file_picker_items(["b.py"]))
+            assert indexed_scan(driver.cache, scan).cancelled
+            assert file_scan_snapshot(driver.cache, scan).items.len == 1
+            assert search_request(workers, id).is_none()
+            finish_picker(move driver, move tasks)
+        }
+    }
+}

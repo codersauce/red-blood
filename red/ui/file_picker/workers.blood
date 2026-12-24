@@ -3,7 +3,7 @@
 namespace red.ui
 
 /// Services used only in the loop's scoped picker driver.
-pub bundle PickerWorker = { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+pub bundle PickerWorker = { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks }
 
 /// Unique within a driver, even across replacement by a picker with the same
 /// plugin ID. Keep the linear ticket alongside the dialog in the loop.
@@ -11,7 +11,8 @@ pub linear struct PickerSession {
     priv id: u64
 }
 
-pub linear struct PickerWorkers {
+// The three handles make this structurally linear and shareable across forks.
+pub struct PickerWorkers {
     priv inbox: Shared<Mutex<PickerInbox>>
     priv wake: std.sys.Waker
     priv editor: std.sys.Waker
@@ -42,11 +43,14 @@ priv struct ScanRequest {
 }
 
 priv enum IndexEvent {
+    PreviewDone(u64, u64)
     Batch(u64, Vec<red.config.PickerItem>)
     Finished(u64, Option<str>)
     Invalidate(std.path.OsPath)
     Saved(std.path.OsPath)
     Retired(PickerItems)
+    Detached(PickerMailbox)
+    Obsolete(SearchResult)
 }
 
 /// Improvement 12. Tag externally scheduled syntax work with this ID.
@@ -70,12 +74,17 @@ pub fn PickerWorkers.serve(
     mut poller: std.sys.Poller,
     workspace: red.search.WorkspaceSearch
 ) needs { PickerWorker } fails { std.sys.IoError } {
-    fail todo.port<std.sys.IoError>("improvement 13 src/ui/file_picker/search.rs:164 serve")
+    serve_picker(workers, mut poller, workspace)?
 }
 
 /// Improvement 12. Allocate a fresh mailbox before the first frame.
 pub fn PickerWorkers.attach(workers: PickerWorkers) -> PickerSession {
-    let id: u64 = todo.port("improvement 12 src/ui/file_picker.rs:130 attach")
+    let id: u64 = Shared.with_mutex(workers.inbox) { inbox =>
+        assert !inbox.stopping
+        inbox.next_id += 1
+        inbox.sessions.insert(inbox.next_id, PickerMailbox.default())
+        inbox.next_id
+    }
     PickerSession { id }
 }
 
@@ -83,22 +92,27 @@ pub fn PickerWorkers.attach(workers: PickerWorkers) -> PickerSession {
 /// Defer at attach. Closing a dialog must never join or perform file I/O.
 pub fn PickerWorkers.detach(workers: PickerWorkers, move session: PickerSession) {
     let PickerSession { id } = move session
-    todo.port("improvement 12 src/ui/file_picker/search.rs:158 detach")
+    Shared.with_mutex(workers.inbox) { inbox =>
+        let assert .Some(box) = inbox.sessions.remove(id)
+        inbox.events.push(.Detached(move box))
+    }
+    workers.wake.wake()
 }
 
 /// Improvement 13. Queue cache invalidation even when no dialog is open.
 pub fn PickerWorkers.invalidate(workers: PickerWorkers, path: std.path.OsPath) {
-    todo.port("improvement 13 src/ui/file_picker/index.rs:178 invalidate")
+    queue_index_event(workers, .Invalidate(path.clone()))
 }
 
 /// Improvement 13. Queue a save for the coordinator's narrower dirty check.
 pub fn PickerWorkers.file_saved(workers: PickerWorkers, path: std.path.OsPath) {
-    todo.port("improvement 13 src/ui/file_picker/index.rs:193 file_saved")
+    queue_index_event(workers, .Saved(path.clone()))
 }
 
 /// Improvement 13. Stop accepting work, cancel tasks and wake serve before join.
 pub fn PickerWorkers.shutdown(workers: PickerWorkers) {
-    todo.port("improvement 13 src/ui/file_picker/search.rs:158 shutdown")
+    Shared.with_mutex(workers.inbox) { inbox => inbox.stopping = true }
+    workers.wake.wake()
 }
 
 /// Improvement 13. Release the mailbox and both wake handles after join.
@@ -119,7 +133,22 @@ pub fn FilePicker.service(
     session: PickerSession,
     now_ns: u64
 ) -> bool {
-    todo.port("improvement 13 src/ui/file_picker.rs:322 service")
+    let (notify, result) = Shared.with_mutex(workers.inbox) { inbox =>
+        submit_files(mut inbox, session.id, files)
+    }
+    if notify { workers.wake.wake() }
+    let changed = result.is_some()
+    if move result is .Some(answer) { install_files(mut files, workers, move answer, now_ns) }
+    files.picker.service(workers, session) || changed
+}
+
+/// Before discarding the dialog, move its installed rows to the driver.
+pub fn FilePicker.retire(mut files: FilePicker, workers: PickerWorkers) {
+    if files.picker.dynamic_items.take() is .Some(items) {
+        files.picker.list.set_item_count(0)
+        queue_index_event(workers, .Retired(move items))
+    }
+    files.installed = .None
 }
 
 /// Improvement 12. Drain a changed visibility slot to the editor's saver.
@@ -127,7 +156,10 @@ pub fn FilePicker.take_save(
     mut files: FilePicker,
     mut preferences: red.onboarding.preferences.PreferencesStore
 ) -> Option<red.system.save.Job<red.onboarding.preferences.Change>> {
-    todo.port("improvement 12 src/ui/file_picker.rs:271 take_save")
+    if !files.save_visibility { return .None }
+    files.save_visibility = false
+    let assert .Ok(value) = try std.json.decode<std.json.Value>(std.json.encode(files.visibility))
+    files.filter_slot.save(mut preferences, move value)
 }
 
 /// Improvement 6. Forward syntax preparation without exposing the inner
@@ -149,4 +181,97 @@ pub fn FilePicker.apply_highlights(
     move spans: Vec<red.syntax.highlighter.HighlightSpan>
 ) -> bool {
     files.picker.apply_highlights(move request, move spans)
+}
+
+priv fn queue_index_event(workers: PickerWorkers, move event: IndexEvent) {
+    let pending: Option<IndexEvent> = .Some(move event)
+    Shared.with_mutex(workers.inbox) { inbox =>
+        if !inbox.stopping {
+            let assert .Some(next) = pending.take()
+            inbox.events.push(move next)
+        }
+    }
+    workers.wake.wake()
+}
+
+priv fn submit_files(
+    mut inbox: PickerInbox,
+    id: u64,
+    files: FilePicker
+) -> (bool, Option<SearchResult>) {
+    if inbox.stopping { return (false, .None) }
+    let assert .Some(slot) = inbox.sessions.index_of_opt(id)
+    let boxes = inbox.sessions.values_view_mut()
+    let load = boxes[slot].search.request.load_generation != files.load_generation
+    let query = boxes[slot].search.request.generation != files.query_generation
+    if load {
+        boxes[slot].load = .Some(ScanRequest {
+            root: files.root_path.clone(), visibility: files.visibility,
+            refresh: files.refresh, generation: files.load_generation
+        })
+    }
+    if load || query {
+        boxes[slot].search.request.query = files.picker.query().to_owned()
+        // Several keys may have been handled between service calls.
+        boxes[slot].search.request.generation = files.query_generation
+        boxes[slot].search.request.load_generation = files.load_generation
+        boxes[slot].search.request.installed = files.installed
+    }
+    let .Some(answer) = file_search_take_result(mut boxes[slot].search) else {
+        return (load || query, .None)
+    }
+    if answer.load_generation != files.load_generation || answer.generation != files.query_generation {
+        inbox.events.push(.Obsolete(move answer))
+        return (true, .None)
+    }
+    assert answer.items.base.is_none() || answer.items.base == files.installed
+    boxes[slot].search.request.installed = .Some(answer.items.next)
+    (true, .Some(move answer))
+}
+
+priv fn install_files(
+    mut files: FilePicker,
+    workers: PickerWorkers,
+    move result: SearchResult,
+    now_ns: u64
+) {
+    let previous = files.picker.selected_item()
+    let selected: Option<u64> = if files.preserve_selection && previous is .Some(path) {
+        let base: Option<view PickerItems> = if files.picker.dynamic_items is .Some(rows) {
+            .Some(rows)
+        } else { .None }
+        file_search_selection(result, base, path)
+    } else { .None }
+
+    files.loading = !result.done
+    files.query_pending = false
+    if !result.order.is_empty() { files.first_results = true }
+    let failed = result.error.is_some()
+    let status: Option<str> = if result.error is .Some(error) {
+        .Some("Incomplete: $error")
+    } else if !result.done {
+        let verb = if result.refreshing { "Refreshing…" } else { "Scanning…" }
+        .Some("$verb ${result.discovered} files")
+    } else { .None }
+
+    // Retirement hides the old row from apply_background_items. Preserve
+    // preview scroll when the replacement still selects that same path.
+    let replacing = result.items.base.is_none()
+    let scroll = files.picker.preview_scroll
+    let range = files.picker.preview_scroll_range
+    if replacing { files.retire(workers) }
+    files.installed = .Some(result.items.next)
+    let root = files.root_path.clone()
+    picker_apply_background_items(mut files.picker, move result.items, move result.order, move root, selected)
+    if replacing {
+        files.picker.preview_scroll = scroll
+        files.picker.preview_scroll_range = range
+        let _ = picker_reset_preview_scroll_if_selection_changed(mut files.picker, move previous)
+    }
+    files.picker.set_status(move status)
+    let loading = files.loading
+    files.picker.set_busy(loading, now_ns)
+    if failed { files.picker.set_empty_error("Could not load files") }
+    else if loading { files.picker.set_empty_message(.Some("Loading files…")) }
+    else { files.picker.set_empty_message(.Some("No matching files")) }
 }

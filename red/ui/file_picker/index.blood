@@ -3,7 +3,7 @@
 // so scoring can borrow immutable snapshots without holding a mailbox lock.
 namespace red.ui
 
-priv bundle Discovery = { std.sys.Fs, std.tasks.Tasks }
+priv bundle Discovery = { std.sys.Fs, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
 
 // A clean completed scan is fresh for 30 seconds. Prune unused roots by age
 // under the independent count and byte limits.
@@ -42,6 +42,7 @@ priv struct FileScan {
     priv data: ScanData
     priv cancelled: bool
     priv leases: u64
+    priv pins: u64
 }
 
 @derive(Default)
@@ -74,31 +75,111 @@ priv fn file_picker_acquire(
     refresh: bool,
     now_ns: u64
 ) -> ScanLease {
-    let ids: (u64, Option<u64>) = todo.port("src/ui/file_picker/index.rs:37 acquire")
-    ScanLease { scan: ids.0, fallback: ids.1 }
+    let key = CacheKey { root: root.clone(), visibility }
+    let position = cache.entries.find_index { entry => entry.key == key }
+    let previous: Option<u64> = .None
+    if position is .Some(i) {
+        let id = cache.entries[i].scan
+        previous = cache.entries[i].previous
+        let live = indexed_scan(cache, id)
+        let finished = live.data.finished
+        let fresh = finished is .Some(time) && now_ns.saturating_sub(time) < CACHE_AGE
+        let running = !live.data.done && !live.cancelled
+        if !refresh && !cache.entries[i].dirty && (fresh || running) {
+            cache.entries[i].used = now_ns
+            return retain_scan(mut cache, id, previous)
+        }
+        if finished.is_some() { previous = .Some(id) }
+    }
+
+    cache.next_id += 1
+    let scan = cache.next_id
+    cache.scans.insert(scan, FileScan.default())
+    let entry = CacheEntry { key, scan, previous, used: now_ns, dirty: false }
+    if position is .Some(i) { cache.entries[i] = move entry }
+    else { cache.entries.push(move entry) }
+    let lease = retain_scan(mut cache, scan, previous)
+    file_picker_prune(mut cache)
+    move lease
 }
 
 /// Return the unfinished scan ID to cancel when the last lease leaves.
 priv fn file_picker_release(mut cache: FilePickerCache, move lease: ScanLease) -> Option<u64> {
     let ScanLease { scan, fallback } = move lease
-    todo.port("src/ui/file_picker/index.rs:220 release")
+    if fallback is .Some(id) { unpin_scan(mut cache, id) }
+    let slot = scan_slot(cache, scan)
+    let scans = cache.scans.values_view_mut()
+    scans[slot].leases -= 1
+    if scans[slot].leases != 0 { return .None }
+    scans[slot].cancelled = true
+    let running = !scans[slot].data.done
+    if scans[slot].data.finished.is_none() {
+        for entry in mut cache.entries {
+            if entry.scan == scan && entry.previous is .Some(previous) {
+                entry.scan = previous
+                entry.previous = .None
+                entry.dirty = true
+            }
+        }
+    }
+    file_picker_prune(mut cache)
+    if running { .Some(scan) } else { .None }
 }
 
 priv fn file_picker_invalidate(mut cache: FilePickerCache, absolute: std.path.OsPath) {
-    todo.port("src/ui/file_picker/index.rs:178 invalidate")
+    for entry in mut cache.entries {
+        if picker_relative(absolute, entry.key.root).is_some()
+            || picker_relative(entry.key.root, absolute).is_some() {
+            entry.dirty = true
+        }
+    }
 }
 
 /// Only new names and ignore-policy files require rediscovery.
 priv fn file_picker_file_saved(mut cache: FilePickerCache, absolute: std.path.OsPath) {
-    todo.port("src/ui/file_picker/index.rs:193 file_saved")
+    if red.system.workspace_paths.is_ignore_file(absolute) {
+        let parent = if absolute.parent() is .Some(bytes) {
+            std.path.OsPath.from_bytes(bytes)
+        } else { absolute.clone() }
+        file_picker_invalidate(mut cache, parent)
+        return
+    }
+    for i in 0..cache.entries.len() {
+        let .Some(relative) = picker_relative(absolute, cache.entries[i].key.root) else { continue }
+        let path = red.system.workspace_paths.display_path(relative)
+        if !scan_contains(file_scan_snapshot(cache, cache.entries[i].scan), path) {
+            cache.entries[i].dirty = true
+        }
+    }
 }
 
 priv fn file_picker_prune(mut cache: FilePickerCache) {
-    todo.port("src/ui/file_picker/index.rs:249 prune")
+    while cache.entries.len() > CACHE_ROOTS || cache_bytes(cache) > CACHE_BYTES {
+        let oldest: Option<u64> = .None
+        for i in 0..cache.entries.len() {
+            if indexed_scan(cache, cache.entries[i].scan).leases > 0 { continue }
+            if oldest is .Some(j) && cache.entries[j].used <= cache.entries[i].used { continue }
+            oldest = .Some(i)
+        }
+        let .Some(index) = oldest else { break }
+        let assert .Ok(_) = try cache.entries.swap_remove(index)
+    }
+    // Replaced scans can still be leased or displayed by another session.
+    for id in cache.scans.keys() {
+        let scan = indexed_scan(cache, id)
+        if scan.leases > 0 || scan.pins > 0 { continue }
+        if cache.entries.any({ entry => entry.scan == id || entry.previous == .Some(id) }) { continue }
+        let _ = cache.scans.remove(id)
+    }
 }
 
 priv fn file_scan_snapshot(cache: FilePickerCache, scan: u64) -> IndexSnapshot from { cache } {
-    todo.port("src/ui/file_picker/index.rs:356 snapshot")
+    let source = indexed_scan(cache, scan)
+    let data: view ScanData = source.data
+    let error: Option<view str> = if data.error is .Some(e) { .Some(e) } else { .None }
+    let order: Option<[u64]> = if data.empty_order is .Some(ids) { .Some(ids.view_of()) } else { .None }
+    IndexSnapshot { scan, items: data.items, revision: data.revision, done: data.done,
+        error, empty_order: order }
 }
 
 /// Improvement 13. Stream workspace_paths batches using red.search visibility.
@@ -112,11 +193,179 @@ priv fn discover_picker_files(
     visibility: red.search.Visibility,
     cancel: std.tasks.CancelSource
 ) needs { Discovery } {
-    todo.port("improvement 13 src/ui/file_picker/index.rs:95 discover_picker_files")
+    let scope_flags = red.search.PathVisibility { hidden: visibility.hidden, ignored: visibility.ignored }
+    let outcome = try red.system.workspace_paths.stream_workspace_files(
+        workspace, root, scope_flags, cancel
+    ) { move batch =>
+        let paths: Vec<str> = Vec.with_capacity(batch.len())
+        for entry in move batch { paths.push(move entry.path) }
+        queue_index_event(workers, .Batch(scan, prepare_file_picker_items(move paths)))
+        !cancel.is_cancelled()
+    }
+    let error: Option<str> = match move outcome {
+        .Ok(true) => .None,
+        .Ok(false) => .Some("File discovery cancelled"),
+        .Err(reason) => .Some(reason.message.clone()),
+    }
+    queue_index_event(workers, .Finished(scan, move error))
 }
 
 /// Resolve existing ancestors even when a deleted file no longer exists.
 priv fn canonical_event_path(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } {
-    let _metadata = try std.sys.Fs.stat_follow_os(path)
-    todo.port("src/ui/file_picker/index.rs:294 canonical_event_path")
+    let absolute = if path.is_absolute() { path.clone() } else {
+        std.path.OsPath.from_str(std.sys.Fs.resolve(".") ?? "").join_path(path)
+    }
+    let ancestor = absolute.clone()
+    if !((try std.sys.Fs.stat_follow_os(absolute)) is .Ok(stat) && stat.kind is .Dir) {
+        if absolute.parent() is .Some(parent) { ancestor = std.path.OsPath.from_bytes(parent) }
+    }
+    loop {
+        if picker_canonical(ancestor) is .Some(resolved) {
+            let assert .Some(tail) = picker_relative(absolute, ancestor)
+            return resolved.join_path(tail)
+        }
+        let .Some(parent) = ancestor.parent() else { break }
+        if parent.len() >= ancestor.len() { break }
+        ancestor = std.path.OsPath.from_bytes(parent)
+        continue
+    }
+    absolute
+}
+
+priv fn picker_canonical(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() { return .None }
+    let text = (try path.to_str()).ok()?
+    let resolved = (try std.sys.Fs.resolve(text)).ok()?
+    .Some(std.path.OsPath.from_str(resolved))
+}
+
+priv fn picker_relative(path: std.path.OsPath, root: std.path.OsPath) -> Option<std.path.OsPath> {
+    if !path.starts_with_bytes(root.view_of()) { return .None }
+    let start = root.len()
+    let bytes = path.view_of()
+    if start < bytes.len() && start > 0 && bytes[start - 1] != '/' && bytes[start] != '/' {
+        return .None
+    }
+    while start < bytes.len() && bytes[start] == '/' { start += 1 }
+    .Some(std.path.OsPath.from_bytes(bytes[start..]))
+}
+
+priv fn indexed_scan(cache: FilePickerCache, id: u64) -> view FileScan from { cache } {
+    let assert .Some(scan) = cache.scans.get_view(id)
+    scan
+}
+
+priv fn scan_slot(cache: FilePickerCache, id: u64) -> u64 {
+    let assert .Some(i) = cache.scans.index_of_opt(id)
+    i
+}
+
+priv fn retain_scan(mut cache: FilePickerCache, scan: u64, fallback: Option<u64>) -> ScanLease {
+    let i = scan_slot(cache, scan)
+    cache.scans.with_value_mut(i) { live => live.leases += 1 }
+    if fallback is .Some(id) {
+        let j = scan_slot(cache, id)
+        cache.scans.with_value_mut(j) { previous => previous.pins += 1 }
+    }
+    ScanLease { scan, fallback }
+}
+
+priv fn unpin_scan(mut cache: FilePickerCache, id: u64) {
+    let i = scan_slot(cache, id)
+    cache.scans.with_value_mut(i) { previous => previous.pins -= 1 }
+}
+
+priv fn cache_bytes(cache: FilePickerCache) -> u64 {
+    let bytes: u64 = 0
+    for entry in cache.entries {
+        bytes += indexed_scan(cache, entry.scan).data.bytes
+        if entry.previous is .Some(id) { bytes += indexed_scan(cache, id).data.bytes }
+    }
+    bytes
+}
+
+priv fn scan_contains(snapshot: IndexSnapshot, path: str) -> bool {
+    let .Some(order) = snapshot.empty_order else { return false }
+    let low: u64 = 0
+    let high = order.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        match scan_item(snapshot.items, order[mid]).id.cmp(path) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return true,
+        }
+    }
+    false
+}
+
+priv fn scan_item(items: PickerItems, index: u64) -> view red.config.PickerItem from { items } {
+    let chunk = file_chunk(items.ends, index)
+    let start = if chunk == 0 { 0 } else { items.ends[chunk - 1] }
+    let assert .Some(batch) = items.chunks.get_view(chunk)
+    let assert .Some(item) = batch.get_view(index - start)
+    item
+}
+
+priv fn file_chunk(ends: [u64], index: u64) -> u64 {
+    let low: u64 = 0
+    let high = ends.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if ends[mid] <= index { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn append_scan(mut cache: FilePickerCache, id: u64, move items: Vec<red.config.PickerItem>) {
+    let .Some(slot) = cache.scans.index_of_opt(id) else { return }
+    let scans = cache.scans.values_view_mut()
+    if scans[slot].cancelled || scans[slot].data.done { return }
+    let bytes: u64 = 0
+    for item in items {
+        bytes += std.mem.size_of<red.config.PickerItem>() + item.id.len() + item.label.len() + 8
+        if item.annotation is .Some(parent) { bytes += parent.len() }
+    }
+    scans[slot].data.bytes += bytes
+    scans[slot].data.revision += 1
+    let count = scans[slot].data.items.len + items.len()
+    scans[slot].data.items.len = count
+    scans[slot].data.items.ends.push(count)
+    scans[slot].data.items.chunks.push(move items)
+}
+
+priv fn finish_scan(
+    mut cache: FilePickerCache,
+    workers: PickerWorkers,
+    id: u64,
+    move error: Option<str>
+) needs { std.sys.Clock } {
+    let .Some(slot) = cache.scans.index_of_opt(id) else { return }
+    if indexed_scan(cache, id).cancelled && error.is_none() { return }
+    if error.is_none() {
+        let .Some(order) = scan_order(indexed_scan(cache, id).data.items, workers) else { return }
+        let scans = cache.scans.values_view_mut()
+        scans[slot].data.empty_order = .Some(move order)
+        scans[slot].data.finished = .Some(std.sys.Clock.now())
+        for entry in mut cache.entries {
+            if entry.scan == id { entry.previous = .None }
+        }
+    }
+    let scans = cache.scans.values_view_mut()
+    scans[slot].data.done = true
+    scans[slot].data.error = move error
+    scans[slot].data.revision += 1
+    file_picker_prune(mut cache)
+}
+
+priv fn scan_order(items: PickerItems, workers: PickerWorkers) -> Option<Vec<u64>> {
+    let order: Vec<u64> = Vec.with_capacity(items.len)
+    for i in 0..items.len { order.push(i) }
+    let comparisons: u64 = 0
+    let sorted = try order.sort_by { left, right =>
+        comparisons += 1
+        if comparisons % SORT_CHECK == 0 && picker_stopping(workers) { fail NotFound {} }
+        scan_item(items, left).id.cmp(scan_item(items, right).id)
+    }
+    if sorted.is_err() { .None } else { .Some(move order) }
 }

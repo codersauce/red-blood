@@ -1,0 +1,296 @@
+// Cache leases and real folder discovery from src/ui/file_picker/index.rs
+// and the visibility cases from src/ui/file_picker.rs.
+namespace red.ui
+
+priv bundle PickerTestHost = {
+    std.sys.SystemFs, std.sys.Env.Empty, std.os.Libc, std.sys.Poll.Live,
+    std.sys.Clock.Live, std.tasks.PoolTasks
+}
+
+priv struct PickerRig {
+    priv workers: PickerWorkers
+    priv driver: std.sys.Poller
+    priv editor: std.sys.Poller
+    priv temp: std.r#test.TempDir
+    priv root: std.path.OsPath
+    priv workspace: red.search.WorkspaceSearch
+}
+
+priv fn picker_rig() -> PickerRig needs { PickerWorker, std.sys.Env } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/ui/file_picker")?, "scan")?
+    errdefer std.r#test.TempDir.close_quiet(move temp)
+    let root = std.path.OsPath.from_str(temp.path())
+    let driver = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut driver) }
+    let editor = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut editor) }
+    let wake = driver.waker(std.sys.Token { raw: 1 })?
+    defer std.sys.Waker.release(move wake)
+    let notify = editor.waker(std.sys.Token { raw: 2 })?
+    defer std.sys.Waker.release(move notify)
+    let workers = PickerWorkers.new(wake, notify)
+    PickerRig { workers, driver, editor, temp, root, workspace: red.search.WorkspaceSearch.from_env() }
+}
+
+priv fn close_rig(move rig: PickerRig) needs { PickerWorker } {
+    let PickerRig { workers, driver, editor, temp, .. } = move rig
+    std.r#test.TempDir.close_quiet(move temp)
+    PickerWorkers.close(move workers)
+    let driver = move driver
+    let editor = move editor
+    let assert .Ok(_) = try std.sys.Poll.close(mut driver)
+    let assert .Ok(_) = try std.sys.Poll.close(mut editor)
+}
+
+priv fn acquire_test_scan(mut cache: FilePickerCache, rig: PickerRig) -> ScanLease {
+    file_picker_acquire(mut cache, rig.root, FilePickerVisibility.default(), false, 0)
+}
+
+priv fn finish_test_scan(mut cache: FilePickerCache, rig: PickerRig, id: u64) needs { PickerWorker } {
+    let assert .Some(i) = cache.entries.find_index { entry => entry.scan == id }
+    let visibility = cache.entries[i].key.visibility
+    let flags = red.search.Visibility { hidden: visibility.hidden, ignored: visibility.ignored }
+    let cancel = std.tasks.CancelSource.new()
+    discover_picker_files(rig.workers, rig.workspace, id, cache.entries[i].key.root, flags, cancel)
+    std.tasks.CancelSource.close(move cancel)
+    let (events, _) = drain_picker(rig.workers)
+    for event in move events {
+        match move event {
+            .Batch(scan, items) => append_scan(mut cache, scan, move items),
+            .Finished(scan, error) => finish_scan(mut cache, rig.workers, scan, move error),
+            _ => assert false,
+        }
+    }
+    assert file_scan_snapshot(cache, id).done
+}
+
+priv fn scan_paths(cache: FilePickerCache, id: u64) -> Vec<str> {
+    let snapshot = file_scan_snapshot(cache, id)
+    let assert .Some(order) = snapshot.empty_order
+    [scan_item(snapshot.items, i).id.clone() for i in order]
+}
+
+test "cache_reuses_complete_indexes_and_coalesces_live_requests" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        std.sys.write_text(rig.temp.join("a.py")?, "")?
+        let cache = FilePickerCache.default()
+        let first = acquire_test_scan(mut cache, rig)
+        let id = first.scan
+        let second = acquire_test_scan(mut cache, rig)
+        assert id == second.scan
+        assert file_picker_release(mut cache, move second).is_none()
+        assert !indexed_scan(cache, id).cancelled
+        finish_test_scan(mut cache, rig, id)
+        assert file_scan_snapshot(cache, id).items.len == 1
+        let _ = file_picker_release(mut cache, move first)
+        let reopened = acquire_test_scan(mut cache, rig)
+        assert reopened.scan == id
+        assert file_scan_snapshot(cache, id).done
+        let _ = file_picker_release(mut cache, move reopened)
+    }
+}
+
+test "refresh_and_invalidation_keep_old_results_until_replacement_finishes" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        std.sys.write_text(rig.temp.join("a.py")?, "")?
+        let cache = FilePickerCache.default()
+        let first = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move first)
+        finish_test_scan(mut cache, rig, first.scan)
+        std.sys.write_text(rig.temp.join("b.py")?, "")?
+        file_picker_invalidate(mut cache, canonical_event_path(rig.root.join_str("b.py")))
+        let next = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move next)
+        assert first.scan != next.scan
+        let assert .Some(old) = next.fallback
+        assert file_scan_snapshot(cache, old).items.len == 1
+        finish_test_scan(mut cache, rig, next.scan)
+        assert file_scan_snapshot(cache, next.scan).items.len == 2
+        let refresh = file_picker_acquire(mut cache, rig.root, FilePickerVisibility.default(), true, 0)
+        assert refresh.scan != next.scan
+        let assert .Some(previous) = refresh.fallback
+        assert file_scan_snapshot(cache, previous).items.len == 2
+        release_test_scan(mut cache, move refresh)
+    }
+}
+
+test "cache_expires_and_separates_roots_and_visibility" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        std.sys.write_text(rig.temp.join("a.py")?, "")?
+        std.sys.write_text(rig.temp.join(".hidden.py")?, "")?
+        let other = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/ui/file_picker")?, "other")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let cache = FilePickerCache.default()
+        let first = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move first)
+        finish_test_scan(mut cache, rig, first.scan)
+        let flags = FilePickerVisibility.default()
+        let assert .Some(finished) = indexed_scan(cache, first.scan).data.finished
+        let expired = file_picker_acquire(mut cache, rig.root, flags, false, finished + CACHE_AGE)
+        defer release_test_scan(mut cache, move expired)
+        assert expired.scan != first.scan
+        let all = FilePickerVisibility { hidden: true, ignored: true }
+        let hidden = file_picker_acquire(mut cache, rig.root, all, false, CACHE_AGE)
+        defer release_test_scan(mut cache, move hidden)
+        finish_test_scan(mut cache, rig, hidden.scan)
+        assert file_scan_snapshot(cache, hidden.scan).items.len == 2
+        let empty = file_picker_acquire(mut cache, std.path.OsPath.from_str(other.path()), flags, false, CACHE_AGE)
+        finish_test_scan(mut cache, rig, empty.scan)
+        assert file_scan_snapshot(cache, empty.scan).items.len == 0
+        release_test_scan(mut cache, move empty)
+    }
+}
+
+test "closing_last_subscriber_cancels_and_oversized_cache_entries_are_evicted" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        let id = lease.scan
+        finish_test_scan(mut cache, rig, id)
+        // Pin the scan like the test's extra Arc so cancellation remains observable.
+        cache.scans.with_value_mut(0) { scan =>
+            scan.data.bytes = CACHE_BYTES + 1
+            scan.pins += 1
+        }
+        file_picker_prune(mut cache)
+        assert cache.entries.len() == 1
+        release_test_scan(mut cache, move lease)
+        assert indexed_scan(cache, id).cancelled
+        assert cache.entries.is_empty()
+        unpin_scan(mut cache, id)
+    }
+}
+
+test "failed_scans_are_terminal_and_are_not_reused" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        let missing = rig.root.join_str("missing")
+        let cache = FilePickerCache.default()
+        let flags = FilePickerVisibility.default()
+        let first = file_picker_acquire(mut cache, missing, flags, false, 0)
+        defer release_test_scan(mut cache, move first)
+        finish_test_scan(mut cache, rig, first.scan)
+        assert file_scan_snapshot(cache, first.scan).error.is_some()
+        std.sys.Fs.make_dir_all(rig.temp.join("missing")?)?
+        let retry = file_picker_acquire(mut cache, missing, flags, false, 0)
+        assert retry.scan != first.scan
+        finish_test_scan(mut cache, rig, retry.scan)
+        assert file_scan_snapshot(cache, retry.scan).error.is_none()
+        release_test_scan(mut cache, move retry)
+    }
+}
+
+test "saves_invalidate_new_names_and_ignore_rules_but_not_existing_contents" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        std.sys.write_text(rig.temp.join("file.py")?, "")?
+        let cache = FilePickerCache.default()
+        let first = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move first)
+        finish_test_scan(mut cache, rig, first.scan)
+        file_picker_file_saved(mut cache, canonical_event_path(rig.root.join_str("file.py")))
+        let unchanged = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move unchanged)
+        assert unchanged.scan == first.scan
+        let created = rig.root.join_str("new.py")
+        std.sys.write_text(rig.temp.join("new.py")?, "")?
+        file_picker_file_saved(mut cache, canonical_event_path(created))
+        let refreshed = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move refreshed)
+        assert refreshed.scan != first.scan
+        finish_test_scan(mut cache, rig, refreshed.scan)
+        std.sys.Fs.remove_os(created)?
+        file_picker_invalidate(mut cache, canonical_event_path(created))
+        let deleted = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move deleted)
+        finish_test_scan(mut cache, rig, deleted.scan)
+        assert file_scan_snapshot(cache, deleted.scan).items.len == 1
+        std.sys.write_text(rig.temp.join(".gitignore")?, "")?
+        file_picker_file_saved(mut cache, canonical_event_path(rig.root.join_str(".gitignore")))
+        let ignored = acquire_test_scan(mut cache, rig)
+        assert deleted.scan != ignored.scan
+        release_test_scan(mut cache, move ignored)
+    }
+}
+
+test "cancelled_refresh_preserves_the_last_complete_index" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        std.sys.write_text(rig.temp.join("file.py")?, "")?
+        let cache = FilePickerCache.default()
+        let first = acquire_test_scan(mut cache, rig)
+        defer release_test_scan(mut cache, move first)
+        finish_test_scan(mut cache, rig, first.scan)
+        let refresh = file_picker_acquire(mut cache, rig.root, FilePickerVisibility.default(), true, 0)
+        let pending = refresh.scan
+        let joined = acquire_test_scan(mut cache, rig)
+        assert joined.scan == pending
+        release_test_scan(mut cache, move joined)
+        assert refresh.fallback == .Some(first.scan)
+        assert file_scan_snapshot(cache, first.scan).items.len == 1
+        assert file_picker_release(mut cache, move refresh) == .Some(pending)
+        assert cache.entries[0].scan == first.scan
+        assert cache.entries[0].dirty
+        let reopened = acquire_test_scan(mut cache, rig)
+        let assert .Some(old) = reopened.fallback
+        assert file_scan_snapshot(cache, old).items.len == 1
+        finish_test_scan(mut cache, rig, reopened.scan)
+        assert file_scan_snapshot(cache, reopened.scan).items.len == 1
+        release_test_scan(mut cache, move reopened)
+    }
+}
+
+test "file_discovery_honors_hidden_and_ignore_filters" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        for folder in [".git", ".bare", ".hidden-dir", "nested"] {
+            std.sys.Fs.make_dir_all(rig.temp.join(folder)?)?
+        }
+        std.sys.write_text(rig.temp.join(".gitignore")?, "ignored.log\n/root-only.txt\n")?
+        std.sys.write_text(rig.temp.join("nested/.gitignore")?, "*.tmp\n!important.tmp\n")?
+        for file in ["visible.txt", ".hidden.txt", ".hidden-dir/secret.txt", "ignored.log",
+            "root-only.txt", "nested/root-only.txt", "nested/drop.tmp", "nested/important.tmp",
+            ".git/config", ".bare/data"] {
+            std.sys.write_text(rig.temp.join(file)?, file)?
+        }
+        let cache = FilePickerCache.default()
+        let lease = acquire_test_scan(mut cache, rig)
+        finish_test_scan(mut cache, rig, lease.scan)
+        assert scan_paths(cache, lease.scan) == ["nested/important.tmp", "nested/root-only.txt", "visible.txt"]
+        release_test_scan(mut cache, move lease)
+    }
+}
+
+test "expanded_file_discovery_includes_hidden_and_ignored_but_not_vcs_metadata" {
+    provide { PickerTestHost } {
+        let rig = picker_rig()?
+        defer close_rig(move rig)
+        for folder in [".git", ".bare"] { std.sys.Fs.make_dir_all(rig.temp.join(folder)?)? }
+        std.sys.write_text(rig.temp.join(".gitignore")?, "ignored.log\n")?
+        for file in [".hidden.txt", "ignored.log", "visible.txt", ".git/config", ".bare/data"] {
+            std.sys.write_text(rig.temp.join(file)?, file)?
+        }
+        let cache = FilePickerCache.default()
+        let all = FilePickerVisibility { hidden: true, ignored: true }
+        let lease = file_picker_acquire(mut cache, rig.root, all, false, 0)
+        finish_test_scan(mut cache, rig, lease.scan)
+        assert scan_paths(cache, lease.scan) == [".gitignore", ".hidden.txt", "ignored.log", "visible.txt"]
+        release_test_scan(mut cache, move lease)
+    }
+}
+
+priv fn release_test_scan(mut cache: FilePickerCache, move lease: ScanLease) {
+    let _ = file_picker_release(mut cache, move lease)
+}

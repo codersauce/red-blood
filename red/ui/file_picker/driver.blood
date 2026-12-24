@@ -1,0 +1,294 @@
+// Scoped discovery and preview tasks for src/ui/file_picker/{index,search}.rs.
+// A fork borrows the dispatch slot, never the driver's changing list of leases.
+namespace red.ui
+
+priv struct Subscription {
+    priv id: u64
+    priv lease: ScanLease
+    priv search: FileSearch
+}
+
+@derive(Copy, Eq)
+priv enum JobKey {
+    Walk(u64)
+    Read(u64, u64)
+}
+
+priv enum PickerJob {
+    Walk(u64, std.path.OsPath, red.search.Visibility)
+    Read(u64, PreviewRequest)
+}
+
+priv struct Dispatch {
+    priv job: PickerJob
+    priv cancel: std.tasks.CancelSource
+}
+
+priv struct PickerTask {
+    priv key: JobKey
+    priv cancel: std.tasks.CancelSource
+    priv task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+priv struct PickerDriver {
+    priv cache: FilePickerCache
+    priv subscriptions: Vec<Subscription>
+    priv jobs: Vec<PickerJob>
+}
+
+priv struct Mail {
+    priv id: u64
+    priv load: Option<ScanRequest>
+    priv preview: Option<PreviewRequest>
+    priv preview_generation: u64
+}
+
+priv fn serve_picker(
+    workers: PickerWorkers,
+    mut poller: std.sys.Poller,
+    workspace: red.search.WorkspaceSearch
+) needs { PickerWorker } fails { std.sys.IoError } {
+    let slot = Mutex.new<Option<Dispatch>>(.None)
+    defer assert_dispatch_empty(Mutex.into_inner(move slot))
+    drive_picker(workers, mut poller, workspace, slot)?
+}
+
+priv fn drive_picker(
+    workers: PickerWorkers,
+    mut poller: std.sys.Poller,
+    workspace: red.search.WorkspaceSearch,
+    slot: Mutex<Option<Dispatch>>
+) needs { PickerWorker } fails { std.sys.IoError } {
+    let error: Option<std.sys.IoError> = .None
+    scope {
+        let driver = PickerDriver {
+            cache: FilePickerCache.default(), subscriptions: Vec.new_linear(),
+            jobs: []
+        }
+        let tasks: Vec<PickerTask> = Vec.new_linear()
+        let ready: Vec<std.sys.PollEvent> = []
+        while !picker_stopping(workers) {
+            if std.tasks.scope_cancelled() {
+                workers.shutdown()
+                break
+            }
+            let (events, mail) = drain_picker(workers)
+            update_subscriptions(mut driver, mail, tasks)
+            for event in move events {
+                if picker_stopping(workers) { break }
+                accept_index_event(mut driver, mut tasks, workers, move event)
+            }
+            if picker_stopping(workers) { break }
+            for message in move mail { schedule_picker(mut driver, move message) }
+            if dispatch_picker(mut driver.jobs, slot) is .Some(ticket) {
+                let (key, cancel) = move ticket
+                let task = fork { execute_picker_job(workers, workspace, slot) }
+                tasks.push_linear(PickerTask { key, cancel, task })
+            }
+            let timeout = search_subscriptions(mut driver, workers)
+            let _ = std.sys.Poll.wait(mut poller, mut ready, timeout) catch { reason => {
+                error = .Some(reason)
+                workers.shutdown()
+                break
+            } }
+        }
+        finish_picker(move driver, move tasks)
+    }
+    let _ = Shared.with_mutex(workers.inbox) { inbox => std.mem.take(mut inbox.events) }
+    if error is .Some(reason) { fail reason }
+}
+
+priv fn picker_stopping(workers: PickerWorkers) -> bool {
+    Shared.with_mutex(workers.inbox) { inbox => inbox.stopping }
+}
+
+priv fn drain_picker(workers: PickerWorkers) -> (Vec<IndexEvent>, Vec<Mail>) {
+    Shared.with_mutex(workers.inbox) { inbox =>
+        let mail: Vec<Mail> = []
+        inbox.sessions.for_each_mut { id, box =>
+            mail.push(Mail {
+                id, load: box.load.take(), preview: box.preview.take(),
+                preview_generation: box.preview_generation
+            })
+        }
+        (std.mem.take(mut inbox.events), move mail)
+    }
+}
+
+priv fn update_subscriptions(mut driver: PickerDriver, mail: Vec<Mail>, tasks: Vec<PickerTask>) {
+    let i = driver.subscriptions.len_linear()
+    while i > 0 {
+        i -= 1
+        let id = driver.subscriptions.view_linear()[i].id
+        if mail.any({ m => m.id == id && m.load.is_none() }) { continue }
+        let assert .Ok(old) = try driver.subscriptions.swap_remove(i)
+        let Subscription { lease, .. } = move old
+        let _ = file_picker_release(mut driver.cache, move lease)
+    }
+    for running in tasks.view_linear() {
+        if !picker_job_needed(driver.cache, mail, running.key) { running.cancel.cancel() }
+    }
+    let jobs = std.mem.take(mut driver.jobs)
+    for job in move jobs {
+        if picker_job_needed(driver.cache, mail, picker_job_key(job)) { driver.jobs.push(move job) }
+    }
+}
+
+priv fn picker_job_needed(cache: FilePickerCache, mail: Vec<Mail>, key: JobKey) -> bool {
+    match key {
+        .Walk(scan) => cache.scans.get_view(scan) is .Some(source) && !source.cancelled,
+        .Read(id, generation) => mail.any { m => m.id == id && m.preview_generation == generation },
+    }
+}
+
+priv fn picker_job_key(job: PickerJob) -> JobKey {
+    match job {
+        .Walk(scan, _, _) => .Walk(scan),
+        .Read(id, request) => .Read(id, request.generation),
+    }
+}
+
+priv fn schedule_picker(mut driver: PickerDriver, move message: Mail) needs { PickerWorker } {
+    let Mail { id, load, preview, .. } = move message
+    if move load is .Some(request) {
+        let root = picker_canonical(request.root) ?? request.root.clone()
+        let last = driver.cache.next_id
+        let lease = file_picker_acquire(
+            mut driver.cache, root, request.visibility, request.refresh, std.sys.Clock.now()
+        )
+        if lease.scan > last {
+            let visibility = red.search.Visibility {
+                hidden: request.visibility.hidden, ignored: request.visibility.ignored
+            }
+            driver.jobs.push(.Walk(lease.scan, move root, visibility))
+        }
+        let search = file_search_new(lease)
+        search.load_generation = request.generation
+        driver.subscriptions.push_linear(Subscription { id, lease, search })
+    }
+    if move preview is .Some(request) { driver.jobs.push(.Read(id, move request)) }
+}
+
+priv fn search_subscriptions(mut driver: PickerDriver, workers: PickerWorkers)
+    -> Option<u64> needs { PickerWorker } {
+    let deadline: Option<u64> = .None
+    for sub in mut driver.subscriptions {
+        let scan = sub.lease.scan
+        if indexed_scan(driver.cache, scan).data.finished.is_some() {
+            if sub.lease.fallback.take() is .Some(id) {
+                unpin_scan(mut driver.cache, id)
+                file_picker_prune(mut driver.cache)
+            }
+        }
+        let live = file_scan_snapshot(driver.cache, scan)
+        let previous: Option<IndexSnapshot> = if sub.lease.fallback is .Some(id) {
+            .Some(file_scan_snapshot(driver.cache, id))
+        } else { .None }
+        let now = std.sys.Clock.now()
+        run_search(mut sub.search, workers, sub.id, live, previous, now)
+        if sub.search.published == .Some(now) { sub.search.published = .Some(std.sys.Clock.now()) }
+        if sub.search.deadline is .Some(due) {
+            deadline = .Some(std.num.min(deadline ?? due, due))
+        }
+    }
+    if deadline is .Some(due) { .Some(due.saturating_sub(std.sys.Clock.now())) } else { .None }
+}
+
+priv fn execute_picker_job(
+    workers: PickerWorkers,
+    workspace: red.search.WorkspaceSearch,
+    slot: Mutex<Option<Dispatch>>
+) needs { PickerWorker } {
+    let assert .Some(dispatch) = slot.with { pending => pending.take() }
+    workers.wake.wake()
+    let Dispatch { job, cancel } = move dispatch
+    defer std.tasks.CancelSource.close(move cancel)
+    match move job {
+        .Walk(id, root, visibility) => discover_picker_files(workers, workspace, id, root, visibility, cancel),
+        .Read(id, request) => {
+            if !cancel.is_cancelled() {
+                publish_preview(workers, id, request.read(cancel))
+            }
+            queue_index_event(workers, .PreviewDone(id, request.generation))
+        },
+    }
+}
+
+priv fn publish_preview(workers: PickerWorkers, id: u64, move result: PreviewResult) {
+    let generation = result.generation
+    let pending: Option<PreviewResult> = .Some(move result)
+    Shared.with_mutex(workers.inbox) { inbox =>
+        if !inbox.stopping && inbox.sessions.index_of_opt(id) is .Some(slot) {
+            let boxes = inbox.sessions.values_view_mut()
+            if boxes[slot].preview_generation == generation {
+                std.mem.swap(mut boxes[slot].ready, mut pending)
+            }
+        }
+    }
+    if pending.is_none() { workers.editor.wake() }
+}
+
+priv fn accept_index_event(
+    mut driver: PickerDriver,
+    mut tasks: Vec<PickerTask>,
+    workers: PickerWorkers,
+    move event: IndexEvent
+) needs { PickerWorker } {
+    match move event {
+        .Batch(id, items) => append_scan(mut driver.cache, id, move items),
+        .Finished(id, error) => {
+            join_picker_job(mut tasks, .Walk(id))
+            finish_scan(mut driver.cache, workers, id, move error)
+        },
+        .PreviewDone(id, generation) => join_picker_job(mut tasks, .Read(id, generation)),
+        .Invalidate(path) => file_picker_invalidate(mut driver.cache, canonical_event_path(path)),
+        .Saved(path) => file_picker_file_saved(mut driver.cache, canonical_event_path(path)),
+        .Retired(_) | .Obsolete(_) | .Detached(_) => (),
+    }
+}
+
+priv fn join_picker_job(mut tasks: Vec<PickerTask>, key: JobKey) needs { std.tasks.Tasks } {
+    for i in 0..tasks.len_linear() {
+        if tasks.view_linear()[i].key != key { continue }
+        let assert .Ok(task) = try tasks.swap_remove(i)
+        join_picker_task(move task)
+        return
+    }
+}
+
+priv fn join_picker_task(move running: PickerTask) needs { std.tasks.Tasks } {
+    let PickerTask { task, cancel, .. } = move running
+    std.tasks.Task.join_ok(move task)
+    std.tasks.CancelSource.close(move cancel)
+}
+
+priv fn finish_picker(move driver: PickerDriver, move tasks: Vec<PickerTask>) needs { std.tasks.Tasks } {
+    let PickerDriver { subscriptions, cache, .. } = move driver
+    for task in tasks.view_linear() { task.cancel.cancel() }
+    Vec.drain_with(move tasks) { move task => join_picker_task(move task) }
+    let cache = move cache
+    Vec.drain_with(move subscriptions) { move sub =>
+        let Subscription { lease, .. } = move sub
+        let _ = file_picker_release(mut cache, move lease)
+    }
+}
+
+priv fn assert_dispatch_empty(move pending: Option<Dispatch>) {
+    if move pending is .Some(dispatch) {
+        let Dispatch { cancel, .. } = move dispatch
+        std.tasks.CancelSource.close(move cancel)
+        assert false
+    }
+}
+
+priv fn dispatch_picker(mut jobs: Vec<PickerJob>, slot: Mutex<Option<Dispatch>>)
+    -> Option<(JobKey, std.tasks.CancelSource)> {
+    if jobs.is_empty() || (slot.with { pending => pending.is_some() }) { return .None }
+    let assert .Ok(job) = try jobs.remove(0)
+    let key = picker_job_key(job)
+    let cancel = std.tasks.CancelSource.new()
+    let pending: Option<Dispatch> = .Some(Dispatch { job, cancel: cancel.share() })
+    slot.with { next => std.mem.swap(mut next, mut pending) }
+    assert_dispatch_empty(move pending)
+    .Some((key, move cancel))
+}
