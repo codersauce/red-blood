@@ -11,6 +11,9 @@ priv struct Template {
     priv command: Option<str>
 }
 
+// A random sibling name must be unique even for concurrent package creation.
+priv const AUTHOR_STAGE_BYTES: u64 = 16
+
 priv const AUTHOR_TEMPLATES: [(str, Option<str>); 7] = [
     ("command", .Some("SayHello")),
     ("picker", .Some("JumpBuffer")),
@@ -25,7 +28,15 @@ priv fn author_find_template(
     mut bundled: red.assets.Bundled,
     name: str
 ) -> Template needs { red.assets.Data } fails { Error } {
-    fail todo.port<Error>("src/plugin/author/templates.rs:33 find")
+    for (key, command) in AUTHOR_TEMPLATES {
+        if name == key {
+            let code = red.assets.lua_template(mut bundled, "$key.lua").to_owned()
+            let tests = red.assets.lua_template(mut bundled, "$key.test.lua").to_owned()
+            return Template { name: key.clone(), code, r#test: move tests, command: command.clone() }
+        }
+    }
+    let choices = std.text.join(author_template_names(), ", ")
+    fail Error { message: "unknown template $name. Choose $choices" }
 }
 
 /// Stage beside the destination and publish the complete directory without replacement.
@@ -35,5 +46,113 @@ priv fn author_create(
     path: str,
     name: str
 ) -> std.json.Value needs { red.assets.Data, AuthorPublishing } fails { Error } {
-    fail todo.port<Error>("src/plugin/author/templates.rs:46 create")
+    let template = author_find_template(mut bundled, name)?
+    let destination = std.path.OsPath.from_str(path)
+    let .Some(leaf) = destination.file_name() else {
+        fail Error { message: "expected a new directory name" }
+    }
+    let id = std.text.from_utf8_lossy(leaf)
+    let _ = red.assets.plugin_contract.PluginId.parse(id) catch {
+        error => fail Error { message: error.message }
+    }
+    if (try std.sys.Fs.stat_follow_os(destination)).is_ok() {
+        fail Error { message: "$path already exists" }
+    }
+    let title = author_title(id)
+    let command = title.replace(" ", "")
+    let root = if destination.parent() is .Some(parent) { std.text.from_utf8_lossy(parent) } else { "." }
+
+    let staged = author_stage(if root.is_empty() { "." } else { root })?
+    errdefer { let _ = try std.sys.Fs.remove_tree(staged) }
+    author_fill_package(catalog, mut bundled, staged, template, id, title, command) catch {
+        error => fail author_io(error.kind)
+    }
+    // A dangling link passes Path::exists but cannot be replaced by a directory.
+    if author_symlink(path) { fail author_io(.NotDir) }
+    red.system.file_io.rename_new(std.path.OsPath.from_str(staged), destination) catch {
+        error => fail author_io(error.kind)
+    }
+
+    let result = std.json.object()
+    result.push("command", if template.command.is_some() { .Str(move command) } else { .Null })
+    result.push("next", .Str("red plugin test $path"))
+    result.push("path", .Str(path.clone()))
+    result.push("template", .Str(name.clone()))
+    result.finish()
+}
+
+priv fn author_template_names() -> Vec<str> {
+    [pair.0.clone() for pair in AUTHOR_TEMPLATES]
+}
+
+// PluginId has already restricted these words to ASCII.
+priv fn author_title(id: str) -> str {
+    let words: Vec<str> = []
+    for word in id.replace("_", "-").split("-") {
+        if word.is_empty() { continue }
+        let first = std.text.ascii_upper(word.byte(0))
+        words.push("${std.text.from_scalar(first.to_u32())}${word[1..]}")
+    }
+    std.text.join(words, " ")
+}
+
+priv fn author_stage(root: str) -> str needs { AuthorPublishing } fails { Error } {
+    author_create_directories(root) catch { error => fail author_io(error.kind) }
+    // Reserve a fresh sibling before writing. Never clean up a name we didn't create.
+    let random = std.sys.Random.bytes(AUTHOR_STAGE_BYTES) catch {
+        std.os.Errno { code } => fail author_io(.Other(code))
+    }
+    let leaf = ".red-"
+    std.enc.push_hex(mut leaf, random, random.len())
+    let path = std.path.join(root, leaf)
+    std.sys.Fs.create_dir(path) catch { error => fail author_io(error.kind) }
+    move path
+}
+
+priv fn author_fill_package(
+    catalog: red.assets.lua_catalog.Catalog,
+    mut bundled: red.assets.Bundled,
+    base: str,
+    template: Template,
+    id: str,
+    title: str,
+    command: str
+) needs { std.sys.Fs, red.assets.Data } fails { std.sys.IoError } {
+    let manifest = """
+        [plugin]
+        id = "$id"
+        name = "$title"
+        version = "0.1.0"
+        red_api = "^0.23.0"
+        entry = "init.lua"
+
+        """
+    author_write_new(std.path.join(base, red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE), manifest)?
+    author_write_new(std.path.join(base, "init.lua"), author_adapt(template.code, template.command, command))?
+    std.sys.Fs.create_dir(std.path.join(base, "tests"))?
+    let tests = author_adapt(template.r#test, template.command, command)
+    author_write_new(std.path.join(base, "tests/main.lua"), tests)?
+    if template.name == "picker" {
+        let fixture = red.assets.lua_template(mut bundled, "two-buffers.json")
+        author_write_new(std.path.join(base, "tests/two-buffers.json"), fixture)?
+    }
+
+    // The ignored SDK cache keeps the package portable across installations.
+    std.sys.Fs.create_dir(std.path.join(base, ".red-sdk"))?
+    author_write_new(std.path.join(base, ".red-sdk/red.lua"), catalog.declarations(mut bundled))?
+    author_write_new(std.path.join(base, ".gitignore"), ".red-sdk/\n")?
+    let config = """
+        {
+          "runtime.version": "Lua 5.5",
+          "workspace.library": [".red-sdk"],
+          "workspace.checkThirdParty": false
+        }
+
+        """
+    author_write_new(std.path.join(base, ".luarc.json"), config)?
+}
+
+priv fn author_adapt(text: str, previous: Option<str>, command: str) -> str {
+    if previous is .Some(old) { return text.replace(old, command) }
+    text.clone()
 }
