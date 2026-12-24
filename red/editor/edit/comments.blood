@@ -4,6 +4,9 @@ namespace red.editor
 // Improvement 6. Resolve current_language_id through Syntax once. The vimlet
 // target resolver already has that language and can lend it to the same queries.
 
+// Only gq with a configured width of zero caps the window width.
+priv const MAX_FALLBACK_COMMENT_WIDTH: u64 = 79
+
 priv fn comment_text_object_range(
     documents: Documents,
     settings: Settings,
@@ -12,7 +15,17 @@ priv fn comment_text_object_range(
     mut notifications: Notifications,
     now: u64
 ) -> Option<red.text.undo.TextRange> {
-    todo.port("src/editor.rs:26639 comment_text_object_range")
+    let comments = comment_syntax(documents, settings, language, mut notifications, now)?
+    let buffer = current_buffer(documents)
+    let line = buffer_line(screen)
+    if !is_commented_line(buffer, comments, line) { return .None }
+
+    let first = line
+    while first > 0 && is_commented_line(buffer, comments, first - 1) { first -= 1 }
+    let last = line
+    let final_line = last_navigable_line(documents)
+    while last < final_line && is_commented_line(buffer, comments, last + 1) { last += 1 }
+    .Some(comment_line_range(documents, first, last, final_line))
 }
 
 /// Improvement 9. Apply the inclusive lines resolved by vimlet in one transaction.
@@ -28,7 +41,39 @@ priv fn toggle_comment_lines(
     start_line: u64,
     last_line: u64
 ) -> bool needs { LanguageLookup, TransactionServices } {
-    todo.port("src/editor.rs:26670 toggle_comment_lines")
+    let language = current_language_id(documents, settings, mut syntax)
+    let .Some(comments) = comment_syntax(documents, settings, language, mut notifications, now)
+        else { return false }
+    let final_line = last_navigable_line(documents)
+    let first = std.num.min(start_line, final_line)
+    let last = std.num.min(last_line, final_line)
+    if first > last { return false }
+
+    let originals: Vec<str> = []
+    for line in first..=last {
+        if current_buffer(documents).line_without_ending(line) is .Some(text) {
+            originals.push(text.to_str())
+        }
+    }
+    let replacements = comments.toggle_lines(originals)
+    if originals == replacements { return false }
+
+    current_buffer_mut(mut documents) { mut buffer =>
+        begin_transaction(mut buffer, screen, "toggle comments")
+        let offset = originals.len()
+        while offset > 0 {
+            offset -= 1
+            if originals[offset] == replacements[offset] { continue }
+            let range = line_scalar_range(first + offset, 0, originals[offset].char_count())
+            let _ = replace_range(mut buffer, mut marks, mut screen, range, replacements[offset])
+        }
+    }
+    let start = red.text.undo.TextPosition.new(first, 0)
+    move_after_edit(documents, settings, mut syntax, mut layout, mut screen, .Normal, start, false)
+    current_buffer_mut(mut documents) { mut buffer =>
+        let _ = commit_transaction(mut buffer, cursor_snapshot(screen))
+    }
+    true
 }
 
 /// Reflow whole lines through red.editing.reflow_text. Exclude a final column-zero boundary.
@@ -43,7 +88,42 @@ priv fn format_text_range(
     now: u64,
     range: red.text.undo.TextRange
 ) -> bool needs { LanguageLookup, TransactionServices } {
-    todo.port("src/editor.rs:26711 format_text_range")
+    let final_line = last_navigable_line(documents)
+    let first = std.num.min(range.start.line, final_line)
+    let end = range.end
+    let inclusive = if end.line > first && end.character == 0 { end.line - 1 } else { end.line }
+    let last = std.num.min(inclusive, final_line)
+    if first > last { return false }
+
+    let full_range = comment_line_range(documents, first, last, final_line)
+    let original = current_buffer(documents).text_in_range(full_range)
+    let language = current_language_id(documents, settings, mut syntax)
+    let comments = configured_comment_syntax(documents, settings, language)
+    if comments is .Some(rules) {
+        for line in original.lines_views() {
+            if rules.is_unclosed_wrapping_start(line) {
+                let message = "multiline block comment formatting is not supported yet"
+                set_legacy_message(mut notifications, .Some(move message), now)
+                return false
+            }
+        }
+    }
+
+    let width = comment_text_width(documents, settings, language, screen)
+    let indent = indentation_for_language(settings.indentation, language, current_buffer(documents).file_type())
+    let formatted = reflow_with_comments(original, width, indent.tab_stops, comments)
+    if formatted == original { return false }
+
+    let cursor = format_cursor(first, formatted)
+    current_buffer_mut(mut documents) { mut buffer =>
+        begin_transaction(mut buffer, screen, "format text")
+        let _ = replace_range(mut buffer, mut marks, mut screen, full_range, formatted)
+    }
+    move_after_edit(documents, settings, mut syntax, mut layout, mut screen, .Normal, cursor, false)
+    current_buffer_mut(mut documents) { mut buffer =>
+        let _ = commit_transaction(mut buffer, cursor_snapshot(screen))
+    }
+    true
 }
 
 /// Reflows an over-width line comment inside the active insert transaction.
@@ -55,7 +135,37 @@ priv fn auto_wrap_current_comment_line(
     mut screen: Screen,
     mut marks: Marks
 ) -> bool needs { LanguageLookup } {
-    todo.port("src/editor.rs:26591 auto_wrap_current_comment_line")
+    if !settings.config.commenting.auto_wrap { return false }
+    let language = current_language_id(documents, settings, mut syntax)
+    let width = configured_comment_text_width(settings, language)
+    if width == 0 { return false }
+    let comments = configured_comment_syntax(documents, settings, language)
+    let .Some(rules) = comments else { return false }
+
+    let line = buffer_line(screen)
+    let buffer = current_buffer(documents)
+    let .Some(text) = buffer.line_text(line) else { return false }
+    let source = text.as_str()
+    let indent = indentation_for_language(settings.indentation, language, buffer.file_type())
+    if window(screen).cx != red.text.unicode_utils.grapheme_len(source)
+        || rules.continuation_prefix(source).is_none()
+        || red.text.unicode_utils.display_width_with_tabs(source, indent.tab_stops) <= width {
+        return false
+    }
+
+    // Insert can reach the empty row after a final newline.
+    let range = comment_line_range(documents, line, line, buffer.len())
+    let original = buffer.text_in_range(range)
+    let formatted = reflow_with_comments(original, width, indent.tab_stops, comments)
+    if formatted == original { return false }
+
+    let cursor_text = red.text.unicode_utils.trim_line_ending(formatted)
+    let cursor = offset_text_position(range.start, cursor_text, std.u64.MAX)
+    current_buffer_mut(mut documents) { mut target =>
+        let _ = replace_range(mut target, mut marks, mut screen, range, formatted)
+    }
+    move_after_edit(documents, settings, mut syntax, mut layout, mut screen, .Insert, cursor, true)
+    true
 }
 
 priv fn comment_continuation_prefix(
@@ -64,7 +174,8 @@ priv fn comment_continuation_prefix(
     language: Option<str>,
     line: str
 ) -> Option<str> {
-    todo.port("src/editor.rs:26585 comment_continuation_prefix")
+    let comments = configured_comment_syntax(documents, settings, language)?
+    comments.continuation_prefix(red.text.unicode_utils.trim_line_ending(line))
 }
 
 priv fn comment_template_for_language(
@@ -72,7 +183,25 @@ priv fn comment_template_for_language(
     settings: Settings,
     language: str
 ) -> Option<view str> from { settings } {
-    todo.port("src/editor.rs:26523 comment_template_for_language")
+    let buffer = current_buffer(documents)
+    // An explicit :syntax overrides the file extension. Automatic detection defers to it.
+    let templates: view std.BTreeMap<str, str> = settings.config.commenting.languages
+    let template = templates.get_view(language)
+    if buffer.syntax_selection() is .Language(_) && template.is_some() { return template }
+    if buffer.file_type() is .Some(name) {
+        prefer_comment_extension(mut template, templates, name)
+    }
+    template
+}
+
+// Only the map lends the template. The extension is a temporary lookup key.
+priv fn prefer_comment_extension(
+    mut result: Option<view str>,
+    templates: std.BTreeMap<str, str>,
+    name: str
+) {
+    let template = templates.get_view(name)
+    if template.is_some() { result = template }
 }
 
 priv fn configured_comment_syntax(
@@ -80,7 +209,8 @@ priv fn configured_comment_syntax(
     settings: Settings,
     language: Option<str>
 ) -> Option<red.editing.CommentSyntax> {
-    todo.port("src/editor.rs:26543 configured_comment_syntax")
+    let template = comment_template_for_language(documents, settings, language?)?
+    red.editing.CommentSyntax.parse(template)
 }
 
 priv fn comment_syntax(
@@ -90,11 +220,27 @@ priv fn comment_syntax(
     mut notifications: Notifications,
     now: u64
 ) -> Option<red.editing.CommentSyntax> {
-    todo.port("src/editor.rs:26549 comment_syntax")
+    let .Some(id) = language else {
+        set_legacy_message(mut notifications, .Some("no comment syntax configured for unnamed buffer"), now)
+        return .None
+    }
+    let .Some(template) = comment_template_for_language(documents, settings, id) else {
+        set_legacy_message(mut notifications, .Some("no comment syntax configured for $id"), now)
+        return .None
+    }
+    let comments = red.editing.CommentSyntax.parse(template)
+    if comments.is_none() {
+        let message = "invalid comment syntax configured for $id: expected exactly one %s placeholder"
+        set_legacy_message(mut notifications, .Some(move message), now)
+    }
+    move comments
 }
 
 priv fn configured_comment_text_width(settings: Settings, language: Option<str>) -> u64 {
-    todo.port("src/editor.rs:26569 configured_comment_text_width")
+    if language is .Some(id) && settings.config.languages.get_view(id) is .Some(config) {
+        if config.text_width is .Some(width) { return width }
+    }
+    settings.config.commenting.text_width
 }
 
 priv fn comment_text_width(
@@ -103,5 +249,58 @@ priv fn comment_text_width(
     language: Option<str>,
     screen: Screen
 ) -> u64 {
-    todo.port("src/editor.rs:26576 comment_text_width")
+    let width = configured_comment_text_width(settings, language)
+    if width == 0 { std.num.clamp(active_content_width(documents, screen), 1, MAX_FALLBACK_COMMENT_WIDTH) }
+    else { width }
+}
+
+priv fn is_commented_line(
+    buffer: red.text.buffer.Buffer,
+    comments: red.editing.CommentSyntax,
+    line: u64
+) -> bool {
+    buffer.line_text(line) is .Some(text) && comments.is_commented(text.as_str())
+}
+
+// Include the separator only when another reachable line follows.
+priv fn comment_line_range(
+    documents: Documents,
+    first: u64,
+    last: u64,
+    final_line: u64
+) -> red.text.undo.TextRange {
+    let end = if last < final_line { red.text.undo.TextPosition.new(last + 1, 0) }
+        else { red.text.undo.TextPosition.new(last, line_character_len(documents, last)) }
+    red.text.undo.TextRange.new(red.text.undo.TextPosition.new(first, 0), end)
+}
+
+priv fn reflow_with_comments(
+    original: str,
+    width: u64,
+    tabs: red.text.tab_stops.TabStops,
+    comments: Option<red.editing.CommentSyntax>
+) -> str {
+    red.editing.reflow_text(original, width, tabs) { line =>
+        if comments is .Some(rules) && rules.reflow_line(line) is .Some(parts) { move parts }
+        else { red.editing.plain_line(line) }
+    }
+}
+
+priv fn format_cursor(first: u64, formatted: str) -> red.text.undo.TextPosition {
+    let lines = formatted.lines_views()
+    let character: u64 = 0
+    if !lines.is_empty() {
+        for c in lines[lines.len() - 1].chars() {
+            if !std.text.is_whitespace(c) { break }
+            character += 1
+        }
+    }
+    red.text.undo.TextPosition.new(first + lines.len().saturating_sub(1), character)
+}
+
+priv fn comment_split_suffix(text: str) -> view str from { text } {
+    for (byte, c) in text.char_indices() {
+        if !std.text.is_whitespace(c) { return text[byte..] }
+    }
+    text[text.len()..]
 }
