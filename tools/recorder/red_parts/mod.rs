@@ -21,6 +21,7 @@ mod syntax;
 mod text;
 mod ui;
 mod walks;
+mod welcome;
 
 use std::path::Path;
 

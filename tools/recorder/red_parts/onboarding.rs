@@ -11,7 +11,7 @@ use crate::learn::{practice_action_allowed, Lesson, PracticeStep, PracticeView, 
 use crate::tutorial::{TutorialController, TutorialLesson, TutorialProgress, TutorialTrack, PRACTICE_CONTENTS};
 use crate::window::{SplitSnapshot, WindowManagerSnapshot};
 
-const STEPS: [PracticeStep; 17] = [
+pub(super) const STEPS: [PracticeStep; 17] = [
     PracticeStep::Insert, PracticeStep::Type, PracticeStep::Normal, PracticeStep::Undo, PracticeStep::EditMove, PracticeStep::EditDelete,
     PracticeStep::EditUndo, PracticeStep::EditRedo, PracticeStep::CommandOpen, PracticeStep::CommandRun, PracticeStep::CommandHelp,
     PracticeStep::CommandReturn, PracticeStep::SaveEdit, PracticeStep::SaveWrite, PracticeStep::SaveEditAgain, PracticeStep::SaveWriteAgain,
@@ -24,6 +24,7 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(&folder)?;
     std::fs::write(folder.join("tutorial.jsonl"), lines(tutorial_texts().into_iter().chain((0..100).map(tutorial_runs))))?;
     std::fs::write(folder.join("lessons.jsonl"), lines(lessons().into_iter().chain((0..200).map(practice_runs))))?;
+    super::welcome::run(&root.join("red/ui/fixtures"))?;
     crate::whats_new::recorder::run(&folder)
 }
 
@@ -49,7 +50,7 @@ fn actions() -> Vec<Action> {
     found
 }
 
-fn controller(progress: TutorialProgress) -> TutorialController {
+pub(super) fn controller(progress: TutorialProgress) -> TutorialController {
     let window = json!({"active_window_id": 0, "root": {"kind": "window"}});
     let layout = serde_json::from_value(window).unwrap_or_else(|_| WindowManagerSnapshot {
         active_window_id: 0,
