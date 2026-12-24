@@ -1,0 +1,23 @@
+//! What red's agent layer answers without the editor and without a real agent, for `red/agent/fixtures`.
+mod history;
+mod ledger;
+mod tools;
+
+use std::path::Path;
+
+pub fn run(root: &Path) -> anyhow::Result<()> {
+    let folder = root.join("red/agent/fixtures");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(folder.join("ledger.jsonl"), super::lines(ledger::sessions()?))?;
+    std::fs::write(folder.join("definitions.jsonl"), super::lines(tools::definitions()))?;
+    std::fs::write(folder.join("calls.jsonl"), super::lines(tools::calls()))?;
+    std::fs::write(folder.join("inline_results.jsonl"), super::lines(tools::inline_results()))?;
+    std::fs::write(folder.join("edits.jsonl"), super::lines(tools::edits()))?;
+    std::fs::write(folder.join("activities.jsonl"), super::lines(tools::activities()))?;
+    std::fs::write(folder.join("tool_errors.jsonl"), super::lines(tools::errors()))?;
+    std::fs::write(folder.join("inline_histories.jsonl"), super::lines(history::histories()))?;
+    std::fs::write(folder.join("change_summaries.jsonl"), super::lines(history::change_summaries()))?;
+    std::fs::write(folder.join("conversations.jsonl"), super::lines(history::conversations()))?;
+    std::fs::write(folder.join("typed_prompts.jsonl"), super::lines(history::typed_prompts()))?;
+    Ok(())
+}
