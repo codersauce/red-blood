@@ -251,6 +251,8 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/ui/signature_help.rs:198` | If a server marks an overload that doesn't exist, such as the third of two, the popup says `2/2` and shows the first one. The port does the same. Confirmed with recordings. |
+| `src/ui/signature_help.rs:46` | If a server names one parameter by its place and the next by its text, and both are called the same, the popup marks the first one twice. For `f(x,x)` with the labels `[2, 3]` and `"x"` the second `x` never lights up. The port does the same. Confirmed with recordings. |
 | `src/window.rs:1361` | Restoring a layout with one missing file loses the whole layout. The comment at line 1624 says that only happens when every file is missing. |
 | `src/window.rs:1540` | After an edit in another window, a wrapped line can stay scrolled past the cursor, as in recording 346 of `follow_edits.jsonl`. |
 | `src/window.rs:1810` | `set_active` with a number that doesn't exist leaves no window marked as active. |
