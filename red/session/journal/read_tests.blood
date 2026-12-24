@@ -1,0 +1,151 @@
+// Real-file framing, ranking and replay tests from PLAN.md, Crash safety.
+namespace red.session
+
+priv fn test_marker(
+    claim: EditorClaim,
+    snapshot: SessionSnapshot
+) -> ReplayMarker needs { red.system.file_io.TestFiles } fails { Error } {
+    let .Replay(marker) = begin_replay(claim, snapshot, { _ => () })? else {
+        fail .Journal("expected marked replay")
+    }
+    marker
+}
+
+priv fn replay_test_actions(
+    claim: EditorClaim,
+    snapshot: SessionSnapshot
+) -> JournalEnd needs { std.r#test.Asserts, red.system.file_io.TestFiles } fails { Error } {
+    let marker = test_marker(claim, snapshot)?
+    read_test_actions(claim, marker)?
+}
+
+priv fn read_test_actions(
+    claim: EditorClaim,
+    marker: ReplayMarker
+) -> JournalEnd needs { std.r#test.Asserts, std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(base) = marker.position else { fail .Journal("missing base") }
+    let sequence = base.sequence
+    let reader = JournalReader.open(claim, marker, { _ => () })?
+    {
+        errdefer JournalReader.close(move reader)
+        while reader.next({ _ => () })? is .Some(action) {
+            sequence += 1
+            assert sequence <= 4
+            assert action.position == JournalPosition { sequence, ..base }
+            assert action.unsaved_work == (sequence % 2 == 0)
+            assert action.records.len() == 2
+            assert action.records[0].buffer_id == 1 && action.records[1].buffer_id == 1
+            assert action.records[0].event is .Save { path: .None, revision } && revision == sequence
+            assert action.records[1].event is .Change(.SelectBranch(true))
+        }
+    }
+    let end = JournalReader.finish(move reader, claim, { _ => () })?
+    assert end.position.sequence == sequence
+    end
+}
+
+// Bound both the input and the number of mutations independently of the codec.
+priv const MAX_SWEEP_BYTES: u64 = 512
+
+test "every cut and byte flip yields only intact actions or an error" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let boundaries: Vec<u64> = []
+        {
+            let writer = start_test_journal(claim)?
+            defer JournalWriter.close(move writer)?
+            boundaries.push(regular_len(writer.file)?)
+            for sequence in 1u64..=3 {
+                test_append(mut writer, claim, sequence)?
+                boundaries.push(regular_len(writer.file)?)
+            }
+        }
+        let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+        assert journal_work(claim.store, snapshot) == .Clean
+        let marker = test_marker(claim, snapshot)?
+        assert journal_work(claim.store, snapshot) == .Unknown
+        let file = open_append_file(claim.directory)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert boundaries[3] <= MAX_SWEEP_BYTES
+        let original = std.sys.Fs.read(dir.join(JOURNAL_NAME)?)?
+        check_cuts(claim, marker, file, boundaries)?
+        std.sys.Fs.write_all(file, original)?
+        check_flips(claim, marker, file, original, boundaries)?
+    }
+}
+
+priv fn check_cuts(
+    claim: EditorClaim,
+    marker: ReplayMarker,
+    file: std.os.Fd,
+    boundaries: [u64]
+) needs { std.r#test.Asserts, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for removed in 0..=boundaries[3] {
+        let length = boundaries[3] - removed
+        std.sys.Fs.truncate(file, length)?
+        let result = try read_test_actions(claim, marker)
+        if length < boundaries[0] {
+            assert result.is_err()
+            continue
+        }
+        let assert .Ok(end) = result
+        let last: u64 = 0
+        while last < 3 && boundaries[last + 1] <= length { last += 1 }
+        assert end.position.sequence == last
+        assert end.valid_bytes == boundaries[last]
+        assert (end.tail == .Complete) == (length == boundaries[last])
+    }
+}
+
+priv fn check_flips(
+    claim: EditorClaim,
+    marker: ReplayMarker,
+    file: std.os.Fd,
+    original: [u8],
+    boundaries: [u64]
+) needs { std.r#test.Asserts, std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    for at in 0..original.len() {
+        assert file.pwrite_non_append([original[at] ^ 1], at)? == 1
+        let result = try read_test_actions(claim, marker)
+        if at < boundaries[2] + FRAME_HEADER_BYTES {
+            assert result.is_err()
+        } else {
+            let assert .Ok(end) = result
+            assert end.tail == .Incomplete && end.position.sequence == 2 && end.valid_bytes == boundaries[2]
+        }
+        assert file.pwrite_non_append(original[at..at + 1], at)? == 1
+    }
+}
+
+test "replay requires an acknowledgment and reopen repairs a torn tail" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        {
+            let writer = start_test_journal(claim)?
+            defer JournalWriter.close(move writer)?
+            test_append(mut writer, claim, 1)?
+            std.sys.Fs.write_all(writer.file, b"REDJ")?
+        }
+        let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+        let marker = test_marker(claim, snapshot)?
+        let reader = JournalReader.open(claim, marker, { _ => () })?
+        assert (try JournalReader.finish(move reader, claim, { _ => () })).is_err()
+        let end = read_test_actions(claim, marker)?
+        assert end.tail == .Incomplete
+        assert (try finish_replay(claim, marker, end, snapshot.generation, { _ => () })).is_err()
+        let saved = journal_snapshot(1)
+        save_journal_snapshot(claim, mut saved)?
+        finish_replay(claim, marker, end, saved.generation, { _ => () })?
+        let writer = JournalWriter.open(claim, test_binding(saved), { _ => () })?
+        defer JournalWriter.close(move writer)?
+        assert regular_len(writer.file)? == end.valid_bytes
+        test_append(mut writer, claim, 2)?
+        assert replay_test_actions(claim, saved)?.position.sequence == 2
+    }
+}
