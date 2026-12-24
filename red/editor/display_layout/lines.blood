@@ -28,7 +28,7 @@ pub fn layout_lines(lines: [str], line_count: u64, config: LayoutConfig) -> Disp
 
 /// Use Draw rows. Apply skipcol only at vtop. Stamp physical row and cumulative
 /// viewport byte offset on output segments, including line endings in the offset.
-/// Table, image, block and concealment inputs join in phase 8.
+/// Anonymous sources have no projection indexes.
 priv fn layout_lines_with_tables(
     source: RowSource,
     mut cache: RowCache,
@@ -84,20 +84,46 @@ priv fn display_rows(
     limit: u64,
     visit: (LineSegment, u64) -> bool
 ) -> WalkResult {
+    let first = first_draw_row(source, mut cache, count, config, origin)
+    walk_display(source, config.height, origin, limit, move first, .None, { row, _ =>
+        next_draw_row(source, mut cache, count, config, row)
+    }, { row, _, physical => visit(row, physical) })
+}
+
+/// The step function keeps a line-local ordinal. Only the visitor gets
+/// physical coordinates. Ordinary rows carry no allocation or payload lookup.
+@inline
+priv fn walk_display(
+    source: RowSource,
+    height: u64,
+    origin: RowPosition,
+    limit: u64,
+    move next: Option<LineSegment>,
+    move data: Option<Box<TextDecoration>>,
+    step: (LineSegment, mut Option<Box<TextDecoration>>) -> Option<LineSegment>,
+    visit: (LineSegment, mut Option<Box<TextDecoration>>, u64) -> bool
+) -> WalkResult {
     let result = empty_walk(origin)
-    let next = first_draw_row(source, mut cache, count, config, origin)
+    let line = origin.line
     let offset: u64 = 0
     while next is .Some(local) {
+        if line < local.line {
+            if source is .Buffer(buffer) {
+                offset += buffer.line_range_byte_len(line, local.line)
+            } else {
+                offset += source_line_bytes(source, line)
+            }
+            line = local.line
+        }
         let row = local.clone()
         row.row = result.physical
-        row.source_offset = offset
-        let more = visit(row, result.physical)
+        row.source_offset += offset
+        let more = visit(row, mut data, result.physical)
         result.segment = .Some(move row)
-        if !more || result.moved == limit || result.physical + 1 >= config.height { break }
+        if !more || result.moved == limit || result.physical + 1 >= height { break }
 
-        let following = next_draw_row(source, mut cache, count, config, local)
+        let following = step(local, mut data)
         let .Some(reached) = following else { break }
-        if reached.line != local.line { offset += source_line_bytes(source, local.line) }
         result.position = row_position(reached)
         result.moved += 1
         result.physical += 1
@@ -122,12 +148,138 @@ priv fn source_line_bytes(source: RowSource, line: u64) -> u64 {
 /// order. Navigate uses source for pictures and skips hidden block lines.
 /// Tables precede concealed prose. Source bypasses every projection.
 priv fn markdown_line_kind(rows: MarkdownRows, purpose: RowUse, line: u64) -> MarkdownLineKind {
-    todo.port("improvement 8 markdown_line_kind")
+    if purpose == .Source { return .Source }
+    if purpose == .Draw && block_kind(rows, line) is .Some(kind) { return kind }
+    let raw = false
+    if rows.window.images is .Some(images) {
+        raw = images.raw_lines.contains(line)
+        if images.rows.contains(line) {
+            if purpose == .Navigate { return .Source }
+            return .Image(raw && purpose == .Draw)
+        }
+    }
+    if purpose != .Draw && block_kind(rows, line) is .Some(kind) {
+        if purpose == .Navigate && kind == .Block { return .Hidden(line) }
+        return kind
+    }
+    let key: view MarkdownRowKey = rows.window.key
+    if rows.tables is .Some(tables) && tables.lines.get_view(line) is .Some(projected) {
+        let revealed = key.reveal is .Some(range)
+            && range.start < projected.table.end && projected.table.start < range.end
+        if !revealed { return .Table }
+    }
+    if raw || revealed_line(key.reveal, line) || revealed_line(key.conceal_reveal, line) { return .Source }
+    if rows.inline_source is .Some(inline) && inline.lines.lines.get_view(line) is .Some(hidden) {
+        if !hidden.swaps.is_empty() || !hidden.hidden_bytes.is_empty() { return .Concealed }
+    }
+    .Source
 }
 
-/// Improvement 8. Use the same display walk as layout_lines_with_tables.
-/// Preserve offsets over hidden lines and advance through virtual rows even
-/// in nowrap or when both columns are equal. Copy visible decorations only.
+priv fn revealed_line(range: Option<MarkdownRange>, line: u64) -> bool {
+    range is .Some(r) && r.start <= line && line < r.end
+}
+
+/// covered is indexed by anchor only. Blood's BTreeMap has no reverse
+/// range iterator. Search successively wider intervals for the predecessor.
+priv fn block_kind(rows: MarkdownRows, line: u64) -> Option<MarkdownLineKind> {
+    let blocks = rows.blocks?
+    if blocks.rows.contains(line) { return .Some(.Block) }
+    if blocks.covered.is_empty() { return .None }
+    let high = line
+    let distance: u64 = 1
+    loop {
+        let low = high.saturating_sub(distance)
+        let nearest: Option<MarkdownRange> = .None
+        blocks.covered.for_each_range(.Included(low), .Included(high)) { _, range =>
+            nearest = .Some(range)
+        }
+        if nearest is .Some(range) {
+            if line < range.end { return .Some(.Hidden(range.start)) }
+            return .None
+        }
+        if low == 0 { return .None }
+        high = low - 1
+        distance = distance.saturating_mul(2)
+        continue
+    }
+}
+
+/// Transfer only visible decorations out of evictable pages.
 priv fn layout_markdown_rows(viewport: RowViewport, mut cache: RowCache) -> DisplayLayout {
-    todo.port("improvement 8 layout_markdown_rows")
+    let .Some(rows) = viewport.markdown else {
+        return layout_lines_with_tables(.Buffer(viewport.buffer), mut cache, viewport.line_count, viewport.config)
+    }
+    let layout = DisplayLayout.default()
+    layout.markdown_generation = rows.window.generation
+    let _ = display_markdown(viewport, mut cache, display_walk(viewport)) { segment, decoration, _ =>
+        let row = segment.clone()
+        if std.mem.take(mut decoration) is .Some(boxed) {
+            let data = move boxed
+            layout.decorations.push(data.take())
+            row.payload = payload_index(layout.decorations.len())
+        }
+        layout.rows.push(move row)
+        true
+    }
+    layout
+}
+
+priv fn display_markdown(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    walk: RowWalk,
+    visit: (LineSegment, mut Option<Box<TextDecoration>>, u64) -> bool
+) -> WalkResult {
+    let first = first_markdown_draw(viewport, mut cache, viewport.line_count, walk.origin)
+    let .Some(local) = first else { return empty_walk(walk.origin) }
+    walk_display(
+        .Buffer(viewport.buffer), viewport.config.height, walk.origin, walk.limit,
+        .Some(local.segment.clone()), move local.decoration, { row, data =>
+            let next = next_markdown_draw(viewport, mut cache, viewport.line_count, row)
+            if move next is .Some(item) {
+                let segment = item.segment.clone()
+                data = move item.decoration
+                .Some(move segment)
+            } else { .None }
+        }, { row, data, physical => visit(row, mut data, physical) }
+    )
+}
+
+priv fn first_markdown_draw(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    count: u64,
+    top: RowPosition
+) -> Option<MarkdownRow> {
+    if viewport.config.height == 0 || viewport.config.content_width == 0 { return .None }
+    let line = top.line
+    while line < count {
+        let skip = if line == top.line { top.column } else { 0u64 }
+        let row = cached_markdown_row(viewport, mut cache, .Draw, line, .Top(skip))
+        if row.is_some() { return row }
+        // A collapsed source range can extend far beyond the painted window.
+        let assert .Some(rows) = viewport.markdown
+        if rows.blocks is .Some(blocks) && block_kind(rows, line) is .Some(.Hidden(anchor)) {
+            let assert .Some(range) = blocks.covered.get_view(anchor)
+            line = range.end
+        } else { line += 1 }
+    }
+    .None
+}
+
+priv fn next_markdown_draw(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    count: u64,
+    row: LineSegment
+) -> Option<MarkdownRow> {
+    let assert .Some(rows) = viewport.markdown
+    // The last declaration segment can still have picture rows below it.
+    let picture = rows.window.images is .Some(images) && images.rows.contains(row.line)
+    if !row.last_segment || (picture && row.kind == .Text) {
+        let lookup: RowLookup = if row.kind == .Image { .Top(row.row + 1) } else { .Index(row.row + 1) }
+        let next = cached_markdown_row(viewport, mut cache, .Draw, row.line, lookup)
+        if next.is_some() { return next }
+    }
+    first_markdown_draw(viewport, mut cache, count, RowPosition { line: row.line + 1, column: 0 })
 }
