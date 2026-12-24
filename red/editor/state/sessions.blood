@@ -51,6 +51,9 @@ priv struct SessionManager {
     priv sessions_root: std.path.OsPath
     priv first: Option<FirstSnapshot>
     priv position: red.session.JournalPosition
+    priv force_due: bool = false
+    priv active_window: Option<red.editing.window.WindowId> = .None
+    priv window_order: Vec<red.editing.window.WindowId> = []
     priv last_snapshot_at: u64
     priv snapshot_interval: u64 = DEFAULT_SESSION_SNAPSHOT_INTERVAL
     priv revisions: red.session.Revisions
@@ -59,6 +62,10 @@ priv struct SessionManager {
     priv serial: u64
     /// Last winning cursor and viewport per ID, including now-hidden views.
     priv positions: Map<red.text.buffer.BufferId, (u64, u64, u64)>
+    priv indices: Map<red.text.buffer.BufferId, u64> = Map.new()
+    priv paths: Map<red.text.buffer.BufferId, Option<str>> = Map.new()
+    priv cwd: std.path.OsPath = std.path.OsPath.from_str("")
+    priv revised_position: Option<red.session.JournalPosition> = .None
     priv saved: Option<SnapshotTicket>
     priv in_flight: Option<SnapshotTicket>
     priv next_ticket: u64
@@ -69,6 +76,8 @@ priv struct SessionManager {
 /// Acknowledgment belongs to one freeze, even if more actions ran meanwhile.
 priv struct SnapshotTicket {
     priv number: u64
+    /// Startup and quit must surface the writer's error to the caller.
+    priv required: bool = false
     priv serial: u64
     priv revisions: red.session.Revisions
 }
@@ -96,20 +105,245 @@ pub fn SessionHost.new() -> SessionHost {
 pub fn SessionHost.writer(
     host: SessionHost
 ) -> red.session.SnapshotWriter needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: writer")
-    SessionHost.writer(host)?
+    let result = host.files.with { files => try session_writer_target(files) }
+    (move result)?
 }
 
 /// After joining, release the queues, sync and close the journal, then release
 /// workspace and editor claims. Attempt all releases and report every failure.
 /// On startup failure consume only occupied slots. Never remove recovery files.
 pub fn SessionHost.close(move host: SessionHost) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: close")
-    SessionHost.close(move host)?
+    let SessionHost { files, requests, replies } = move host
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+    let SessionFiles { journal, workspace, claim } = Mutex.into_inner(move files)
+    let failures: Vec<str> = []
+    if move journal is .Some(writer) {
+        if claim is .Some(owner) {
+            if (try writer.sync(owner, { _ => () })) is .Err(error) {
+                failures.push(move session_error(error).message)
+            }
+        } else {
+            failures.push("cannot sync journal without editor claim")
+        }
+        collect_session_error(mut failures, try red.session.JournalWriter.close(move writer))
+    }
+    if move workspace is .Some(handle) {
+        collect_session_error(mut failures, try red.session.WorkspaceSession.release(move handle))
+    }
+    if move claim is .Some(owner) {
+        collect_session_error(mut failures, try red.session.EditorClaim.release(move owner))
+    }
+    if !failures.is_empty() { fail Error { message: std.text.join(failures, "\n") } }
 }
 
 /// Preserve the path and OS reason, publication stage, busy store or
 /// verification error for startup, persistent warnings and shutdown.
 pub fn session_error(error: red.session.Error) -> Error {
-    todo.port("PLAN.md Crash safety: session_error")
+    let message = match error {
+        .Io(io) => "${io.path}: ${document_io_message(io.kind)}",
+        .Invalid(reason) | .Unsupported(reason) | .Journal(reason) => reason.clone(),
+        .Busy(path) => "Session is in use: $path",
+        .Write(write) => {
+            let reason = match write.cause {
+                .Io(io) => "${io.path}: ${document_io_message(io.kind)}",
+                .TooLarge { size, limit } => "$size bytes exceeds the $limit byte limit",
+                .Rejected(message) => message.clone(),
+            }
+            "${write.path.to_str_lossy()} (${red.text.variant_name.variant_name(write.step)}): $reason"
+        },
+    }
+    Error { message }
+}
+
+priv fn collect_session_error(mut failures: Vec<str>, result: Result<(), red.session.Error>) {
+    if result is .Err(error) { failures.push(move session_error(error).message) }
+}
+
+priv fn session_writer_target(
+    files: SessionFiles
+) -> red.session.SnapshotWriter needs { std.sys.Fs } fails { Error } {
+    let .Some(claim) = files.claim else { fail Error { message: "missing editor claim" } }
+    claim.writer() catch { error => fail session_error(error) }
+}
+
+priv fn open_session_journal(
+    mut files: SessionFiles,
+    first: FirstSnapshot,
+    checkpoint: red.session.JournalCheckpoint
+) needs { SessionStorage } fails { red.session.Error } {
+    if files.journal.is_some() { fail .Journal("journal already open") }
+    let assert .Some(claim) = files.claim
+    let generation = checkpoint.generation
+    match first {
+        .Initial => {},
+        .Replayed { marker, end } => red.session.finish_replay(claim, marker, end, generation, { _ => () })?,
+        .Archived { marker, .. } => red.session.finish_set_aside(claim, marker, generation, { _ => () })?,
+    }
+    let writer = red.session.JournalWriter.open(claim, checkpoint, { _ => () })?
+    install_journal_writer(mut files, move writer)?
+}
+
+priv fn trim_session_journal(
+    mut files: SessionFiles
+) needs { SessionStorage } fails { red.session.Error } {
+    let assert .Some(writer) = files.journal.take()
+    let result = try trim_session_writer(mut writer, files.claim)
+    install_journal_writer(mut files, move writer)?
+    (move result)?
+}
+
+priv fn trim_session_writer(
+    mut writer: red.session.JournalWriter,
+    claim: Option<red.session.EditorClaim>
+) needs { SessionStorage } fails { red.session.Error } {
+    let assert .Some(owner) = claim
+    let _ = writer.trim(owner, { _ => () })?
+}
+
+priv fn trim_after_snapshot(mut editor: Editor, services: Services) needs { SessionStorage } {
+    let .Some(journal) = editor.documents.journal.take() else { return }
+    let assert .Some(host) = services.session
+    if journal.failure.is_none() {
+        let result = host.files.with { files => try trim_session_journal(mut files) }
+        if result is .Err(error) {
+            journal.failure = .Some(.Maintenance)
+            journal.retry_at = .Some(services.now.monotonic.saturating_add(DEFAULT_SESSION_SNAPSHOT_INTERVAL))
+            let message = session_error(error).message
+            journal.warning = .Some(message.clone())
+            report_issue(mut editor.notifications, "session-journal", message, services.now)
+            note_change(mut editor.changes, .Everything)
+        }
+    }
+    editor.documents.journal = .Some(move journal)
+}
+
+/// Claim a timer tick even for a skipped or failed attempt. A blocked
+/// journal must be retried even if no owner has raised a new change flag.
+priv fn session_capture_due(
+    mut editor: Editor,
+    reason: red.session.Capture,
+    now: u64
+) -> bool {
+    let .Some(manager) = editor.sessions.take() else { return false }
+    let forced = manager.first.is_some() || reason != .Periodic
+    let due = forced || manager.force_due || now.saturating_sub(manager.last_snapshot_at) >= manager.snapshot_interval
+    let attempt = due && manager.in_flight.is_none()
+    if attempt {
+        manager.last_snapshot_at = now
+        manager.force_due = false
+    }
+    let current = manager.saved is .Some(saved) && saved.serial == manager.serial
+    let blocked = editor.documents.journal is .Some(journal) &&
+        (journal.failure.is_some() || !journal.waiting.is_empty() || !journal.action.is_empty())
+    editor.sessions = .Some(move manager)
+    attempt && (forced || !current || blocked)
+}
+
+priv fn submit_session_snapshot(
+    mut editor: Editor,
+    services: Services,
+    reason: red.session.Capture,
+    position: red.session.JournalPosition
+) needs { SessionStorage } fails { Error } {
+    let .Some(host) = services.session else { fail Error { message: "missing session host" } }
+    let assert .Some(manager) = editor.sessions
+    let ticket = SnapshotTicket {
+        number: manager.next_ticket, required: manager.first.is_some() || reason != .Periodic,
+        serial: manager.serial, revisions: manager.revisions.clone()
+    }
+    let job = durable_session_snapshot(editor, ticket, reason, position, services.now)?
+    if host.requests.try_send(.Snapshot(move job)).is_err() {
+        fail Error { message: "session writer stopped before submission" }
+    }
+    let assert .Some(active) = editor.sessions.take()
+    active.next_ticket += 1
+    active.in_flight = .Some(move ticket)
+    editor.sessions = .Some(move active)
+}
+
+priv fn session_snapshot_failed(
+    mut editor: Editor,
+    services: Services,
+    error: Error
+) needs { std.sys.Fs } {
+    let assert .Some(manager) = editor.sessions.take()
+    // The encoded cache may still have the last good stamps. Invalidate
+    // those too, even when a forced write failed on an unchanged editor.
+    for part in manager.revisions.parts.keys_cloned() { change_session_part(mut manager, part) }
+    manager.saved = .None
+    manager.in_flight = .None
+    manager.warning = .Some(SESSION_SNAPSHOT_WARNING)
+    editor.sessions = .Some(move manager)
+    log_session_error(editor.settings, services.now, "session_snapshot_failed", error.message)
+
+    if editor.notifications.persistent_notification_messages[1].is_some() { return }
+    let notice = red.config.Notice.new(move .Editor, .Warning, SESSION_SNAPSHOT_WARNING.clone())
+        .with_key(.Text("session-snapshot"))
+    if (try editor.publish_notification(move notice, services.now)).is_ok() {
+        editor.notifications.persistent_notification_messages[1] = .Some(SESSION_SNAPSHOT_WARNING)
+    } else {
+        editor.notifications.notification_fallback = .Some(SESSION_SNAPSHOT_WARNING)
+    }
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn clear_snapshot_warning(mut editor: Editor) {
+    resolve_issue(mut editor.notifications, .Editor, "session-snapshot")
+    editor.notifications.persistent_notification_messages[1] = .None
+    if editor.notifications.notification_fallback == .Some(SESSION_SNAPSHOT_WARNING) {
+        editor.notifications.notification_fallback = .None
+    }
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn log_session_error(
+    settings: Settings,
+    now: red.config.NotificationTime,
+    event: str,
+    message: str
+) needs { std.sys.Fs } {
+    let .Some(path) = settings.config.log_file else { return }
+    let logger = red.system.logger.Logger.try_new(std.path.OsPath.from_str(path)) ?? return
+    defer logger.close()
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: now.wall.ns })
+        logger.log("$event: $message")
+    }
+}
+
+priv fn report_session_cleanup(
+    mut editor: Editor,
+    services: Services,
+    result: Result<red.session.CleanupReport, red.session.Error>
+) needs { std.sys.Fs } {
+    match result {
+        .Err(error) => session_cleanup_warning(mut editor, services, session_error(error).message),
+        .Ok(report) => for failure in report.failures {
+            let message = "${failure.path.to_str_lossy()}: ${session_error(failure.error).message}"
+            session_cleanup_warning(mut editor, services, message)
+        },
+    }
+}
+
+priv fn session_cleanup_warning(
+    mut editor: Editor,
+    services: Services,
+    message: str
+) needs { std.sys.Fs } {
+    log_session_error(editor.settings, services.now, "session_cleanup_failed", message)
+    set_routine_warning(mut editor.notifications, .Some("Session cleanup failed: $message"), services.now.monotonic)
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn install_journal_writer(
+    mut files: SessionFiles,
+    move writer: red.session.JournalWriter
+) needs { std.sys.Fs } fails { red.session.Error } {
+    let slot = Option.Some(move writer)
+    std.mem.swap(mut files.journal, mut slot)
+    if move slot is .Some(duplicate) {
+        red.session.JournalWriter.close(move duplicate)?
+        fail .Journal("duplicate journal writer")
+    }
 }

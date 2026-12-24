@@ -10,6 +10,11 @@ priv struct SessionWriter {
     priv revisions: Option<red.session.Revisions>
 }
 
+priv struct SnapshotCache {
+    priv images: Map<u64, red.session.SessionBufferSnapshot>
+    priv histories: Map<u64, red.session.JournalBuffer>
+}
+
 /// Require exactly one Start before any other request.
 /// Receive in order until the channel closes. Invoke write_session for
 /// snapshots and cleanup_old_sessions for the one cleanup request.
@@ -20,8 +25,21 @@ priv fn write_sessions(
     replies: std.sync.Sink<red.editor.WriterReply>,
     waker: tty.Waker
 ) needs { red.editor.SessionStorage, tty.WakeSys } {
-    todo.port<()>("PLAN.md Crash safety: write_sessions")
-    write_sessions(requests, replies, waker)
+    defer waker.wake()
+    defer replies.close()
+    let .Ok(.Start(writer)) = try requests.recv() else { return }
+    let state = SessionWriter { writer: move writer, image: .None, revisions: .None }
+    while (try requests.recv()) is .Ok(request) {
+        let reply: red.editor.WriterReply = match move request {
+            .Start(_) => return,
+            .Snapshot(job) => .Snapshot(write_session(mut state, move job, { _ => () })),
+            .Cleanup { config_dir, sessions_root } => {
+                .Cleanup(try red.session.cleanup_old_sessions(config_dir, sessions_root, { _ => () }))
+            },
+        }
+        if replies.send(move reply).is_err() { return }
+        waker.wake()
+    }
 }
 
 /// Check needs_snapshot, assemble the full image, then call write_changed.
@@ -33,8 +51,34 @@ priv fn write_session(
     move job: red.editor.SnapshotJob,
     observe: red.session.Step -> ()
 ) -> red.editor.SnapshotReply needs { red.editor.SessionStorage } {
-    todo.port<()>("src/editor.rs:28029 write_session")
-    write_session(mut state, move job, observe)
+    let ticket = job.ticket
+    let reason = job.reason
+    if !state.writer.needs_snapshot(job.revisions, reason) {
+        return red.editor.SnapshotReply { ticket, outcome: .Skipped }
+    }
+    let revisions = job.revisions.clone()
+    let result = try {
+        let snapshot = assemble_session(mut state, move job)?
+        let written = state.writer.write_changed(mut snapshot, revisions, reason, observe)?
+        if !written { return red.editor.SnapshotReply { ticket, outcome: .Skipped } }
+        let .Some(checkpoint) = snapshot.journal else { fail red.session.Error.Journal("missing published checkpoint") }
+        if checkpoint.generation != snapshot.generation || checkpoint.position.stream.base_generation == 0 {
+            fail red.session.Error.Journal("unbound published checkpoint")
+        }
+        let published = checkpoint.clone()
+        state.image = .Some(move snapshot)
+        state.revisions = .Some(move revisions)
+        move published
+    }
+    let outcome: red.editor.SnapshotOutcome = match move result {
+        .Ok(checkpoint) => .Published(move checkpoint),
+        .Err(error) => {
+            state.image = .None
+            state.revisions = .None
+            .Failed(move error)
+        },
+    }
+    red.editor.SnapshotReply { ticket, outcome: move outcome }
 }
 
 /// Move unchanged groups and buffers out of the previous image by key.
@@ -45,8 +89,30 @@ priv fn assemble_session(
     mut state: SessionWriter,
     move job: red.editor.SnapshotJob
 ) -> red.session.SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { red.session.Error } {
-    todo.port<()>("IMPROVEMENTS.md 28: assemble_session")
-    assemble_session(mut state, move job)?
+    let red.editor.SnapshotJob { metadata, order, buffers, revisions, .. } = move job
+    let .Some(binding) = metadata.journal.take() else { fail .Journal("missing snapshot checkpoint") }
+    if !metadata.buffers.is_empty() { fail .Invalid("unexpected inline buffers") }
+    validate_session_revisions(revisions, order.len())?
+    if state.image.is_none() && state.revisions.is_some() {
+        fail .Invalid("missing previous session image")
+    }
+    let cache = SnapshotCache { images: [], histories: [] }
+    if state.image.take() is .Some(previous) {
+        reuse_session_parts(mut metadata, mut previous, revisions, state.revisions)
+        cache_session_buffers(mut cache, move previous)?
+    }
+    let changed: Set<u64> = []
+    for frozen in move buffers {
+        let key = frozen.id
+        if !changed.insert(key) { fail .Invalid("duplicate frozen buffer") }
+        let (image, history) = finish_frozen_buffer(move frozen)
+        cache.images.insert(key, move image)
+        let _ = cache.histories.remove(key)
+        if history is .Some(live) { cache.histories.insert(key, move live) }
+    }
+    order_session_buffers(mut cache, mut metadata, mut binding, order, mut changed, revisions, state.revisions)?
+    metadata.journal = .Some(move binding)
+    move metadata
 }
 
 /// For ordinary documents call JournalBuffer.capture on the frozen live
@@ -56,6 +122,138 @@ priv fn assemble_session(
 priv fn finish_frozen_buffer(
     move frozen: red.editor.FrozenBuffer
 ) -> (red.session.SessionBufferSnapshot, Option<red.session.JournalBuffer>) needs { std.sys.Fs, std.os.Libc } {
-    todo.port<()>("src/editor.rs:28030 finish_frozen_buffer")
-    finish_frozen_buffer(move frozen)
+    let red.editor.FrozenBuffer { id, image, fingerprint } = move frozen
+    if image.directory.is_some() { return (move image, .None) }
+
+    let live = red.session.JournalBuffer.capture(id, image.index, image.undo_history)
+    let cursor = red.text.undo.CursorSnapshot.new(image.cursor_x, image.cursor_y, image.viewport_top)
+    let _ = image.undo_history.commit_transaction(cursor)
+    image.disk_contents = if image.path is .Some(path) && fingerprint is .Some(expected) {
+        (try red.session.read_session_disk_contents(std.path.OsPath.from_str(path), expected)).ok()
+    } else { .None }
+    (move image, .Some(move live))
+}
+
+// An empty changed group is a deletion. A missing revision is an
+// incomplete job, and must never authorize dropping a saved group.
+priv fn validate_session_revisions(
+    revisions: red.session.Revisions,
+    count: u64
+) fails { red.session.Error } {
+    let groups: [red.session.SnapshotPart; 12] = [
+        .Workspace, .Layout, .Panels, .Registers, .Jumps, .Marks, .VisualSelections,
+        .Agent, .InlineHistory, .Plugins, .LegacyExtensions, .Journal
+    ]
+    for group in groups {
+        if !revisions.parts.contains(group) { fail .Invalid("missing snapshot group revision") }
+    }
+    if count == 0 || revisions.parts.len() != count + groups.len() {
+        fail .Invalid("incomplete snapshot buffer revisions")
+    }
+}
+
+priv fn cache_session_buffers(
+    mut cache: SnapshotCache,
+    move previous: red.session.SessionSnapshot
+) fails { red.session.Error } {
+    let .Some(binding) = previous.journal.take() else { fail .Journal("unbound cached generation") }
+    let keys: Map<u64, u64> = []
+    for entry in move binding.buffers {
+        let id = entry.id
+        keys.insert(entry.index, id)
+        cache.histories.insert(id, move entry)
+    }
+    for buffer in move previous.buffers {
+        let key = keys.lookup(buffer.index) ?? buffer.index
+        cache.images.insert(key, move buffer)
+    }
+}
+
+priv fn order_session_buffers(
+    mut cache: SnapshotCache,
+    mut snapshot: red.session.SessionSnapshot,
+    mut binding: red.session.JournalCheckpoint,
+    order: [u64],
+    mut changed: Set<u64>,
+    revisions: red.session.Revisions,
+    previous: Option<red.session.Revisions>
+) fails { red.session.Error } {
+    let keys: Map<u64, u64> = []
+    for entry in binding.buffers {
+        if keys.contains(entry.index) || entry.id >= binding.next_buffer_id {
+            fail .Journal("invalid frozen buffer binding")
+        }
+        keys.insert(entry.index, entry.id)
+    }
+    binding.buffers.clear()
+    for index in 0..order.len() {
+        let key = order[index]
+        if !revisions.parts.contains(.Buffer(key)) ||
+            (!changed.remove(key) && !reusable_part(revisions, previous, .Buffer(key))) {
+            fail .Invalid("missing frozen buffer revision")
+        }
+        let .Some(image) = cache.images.remove(key) else { fail .Invalid("missing or repeated buffer") }
+        if image.index != index { fail .Invalid("stale snapshot buffer index") }
+        if image.directory.is_none() {
+            let .Some(entry) = cache.histories.remove(key) else { fail .Journal("missing live history") }
+            if keys.remove(index) != .Some(key) || entry.index != index {
+                fail .Journal("incorrect live history binding")
+            }
+            binding.buffers.push(move entry)
+        } else if key != index { fail .Invalid("incorrect directory index") }
+        snapshot.buffers.push(move image)
+    }
+    if !keys.is_empty() || !changed.is_empty() { fail .Invalid("extra frozen buffer") }
+}
+
+priv fn reusable_part(
+    revisions: red.session.Revisions,
+    previous: Option<red.session.Revisions>,
+    part: red.session.SnapshotPart
+) -> bool {
+    let .Some(saved) = previous else { return false }
+    let .Some(stamp) = saved.parts.get_cloned(part) else { return false }
+    revisions.parts.get_cloned(part) == .Some(stamp)
+}
+
+priv fn reuse_session_parts(
+    mut snapshot: red.session.SessionSnapshot,
+    mut old: red.session.SessionSnapshot,
+    revisions: red.session.Revisions,
+    previous: Option<red.session.Revisions>
+) {
+    if reusable_part(revisions, previous, .Workspace) { std.mem.swap(mut snapshot.cwd, mut old.cwd) }
+    if reusable_part(revisions, previous, .Layout) {
+        snapshot.current_buffer_index = old.current_buffer_index
+        std.mem.swap(mut snapshot.window_layout, mut old.window_layout)
+    }
+    if reusable_part(revisions, previous, .Registers) { std.mem.swap(mut snapshot.registers, mut old.registers) }
+    if reusable_part(revisions, previous, .Jumps) {
+        snapshot.jump_index = old.jump_index
+        std.mem.swap(mut snapshot.jumps, mut old.jumps)
+        std.mem.swap(mut snapshot.window_jumps, mut old.window_jumps)
+    }
+    if reusable_part(revisions, previous, .Marks) {
+        std.mem.swap(mut snapshot.local_marks, mut old.local_marks)
+        std.mem.swap(mut snapshot.global_marks, mut old.global_marks)
+        std.mem.swap(mut snapshot.special_marks, mut old.special_marks)
+    }
+    if reusable_part(revisions, previous, .VisualSelections) {
+        std.mem.swap(mut snapshot.last_visual_selections, mut old.last_visual_selections)
+    }
+    if reusable_part(revisions, previous, .Panels) { std.mem.swap(mut snapshot.panels, mut old.panels) }
+    if reusable_part(revisions, previous, .Agent) {
+        std.mem.swap(mut snapshot.agent_transcript, mut old.agent_transcript)
+        std.mem.swap(mut snapshot.agent_conversation, mut old.agent_conversation)
+        std.mem.swap(mut snapshot.legacy_agent_workspace, mut old.legacy_agent_workspace)
+    }
+    if reusable_part(revisions, previous, .InlineHistory) {
+        std.mem.swap(mut snapshot.inline_history, mut old.inline_history)
+    }
+    if reusable_part(revisions, previous, .Plugins) {
+        std.mem.swap(mut snapshot.plugin_extensions, mut old.plugin_extensions)
+    }
+    if reusable_part(revisions, previous, .LegacyExtensions) {
+        std.mem.swap(mut snapshot.legacy_extensions, mut old.legacy_extensions)
+    }
 }
