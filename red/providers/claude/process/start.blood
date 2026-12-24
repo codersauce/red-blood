@@ -1,0 +1,130 @@
+// The start of Claude Code: its version, then its greeting and its settings. From src/claude/launch.rs:98 and 263.
+namespace red.providers
+
+/// All of it has to happen within 30 seconds.
+pub struct ClaudeStart {
+    priv program: std.path.OsPath
+    priv root: std.path.OsPath
+    priv purpose: ClaudePurpose
+    priv pipe: ClaudePipe
+    priv stage: ClaudeStage
+    priv outgoing: std.VecDeque<std.json.Value> = std.VecDeque.new()
+}
+
+priv enum ClaudeStage {
+    /// What `claude --version` printed so far.
+    Version(str)
+    /// red introduced itself.
+    Greeting
+    /// The answer to the greeting, while red asks for the model.
+    Settings(std.json.Value)
+}
+
+/// How far a start got.
+pub enum ClaudeReadiness {
+    Waiting
+    Ready(ClaudeCatalog)
+    Failed(str)
+}
+
+priv const CLAUDE_TOO_OLD: str = "Red requires Claude Code 2.1.322 or newer. Update Claude Code and retry."
+priv const CLAUDE_GREETING_ID: str = "red-initialize"
+priv const CLAUDE_SETTINGS_ID: str = "red-settings"
+
+pub fn ClaudeStart.new(
+    launch: ClaudeLaunch, root: std.path.OsPath, move purpose: ClaudePurpose
+) -> ClaudeStart needs { red.system.json_rpc.MessagePrograms, std.sys.Fs, std.sys.Env } fails { ClaudeFault } {
+    let .Some(program) = red.system.utils.find_executable(launch.command) else {
+        fail ClaudeFault { message: "Claude Code was not found. Install it and run `claude auth login`." }
+    }
+    let pipe = ClaudePipe.start(claude_version_spec(program)) catch {
+        _ => fail ClaudeFault { message: "Cannot check the Claude Code version" }
+    }
+    ClaudeStart {
+        program: move program, root: root.clone(), purpose: move purpose, pipe: move pipe, stage: .Version("")
+    }
+}
+
+/// Goes as far as it can without waiting.
+pub fn ClaudeStart.advance(
+    mut start: ClaudeStart, now: u64
+) -> ClaudeReadiness needs { red.system.json_rpc.MessagePrograms } {
+    if start.stage is .Version(_) {
+        let asked = start.finish_version() catch { ClaudeFault { message } => return .Failed(message) }
+        if !asked { return .Waiting }
+    }
+    loop {
+        if start.pipe.send(mut start.outgoing, now) is .Some(problem) { return .Failed(problem) }
+        match start.pipe.next() {
+            .Nothing => return .Waiting,
+            .Progress => {},
+            .Damaged => return .Failed(CLAUDE_DAMAGED.clone()),
+            .Gone(problem) => return .Failed(problem.clone()),
+            .Frame(frame) => {
+                let done = start.take_frame(frame) catch { ClaudeFault { message } => return .Failed(message) }
+                if move done is .Some(catalog) { return .Ready(move catalog) }
+            },
+        }
+    }
+}
+
+/// Starts the real program once the version is known to be new enough. False while it isn't known.
+priv fn ClaudeStart.finish_version(
+    mut start: ClaudeStart
+) -> bool needs { red.system.json_rpc.MessagePrograms } fails { ClaudeFault } {
+    loop {
+        let next = red.system.json_rpc.MessagePrograms.next(start.pipe.program) catch {
+            _ => fail ClaudeFault { message: "Cannot check the Claude Code version" }
+        }
+        match next {
+            .None => return false,
+            .Some(.Other(.Output { stream: .Stdout, message })) => {
+                start.stage = .Version(std.text.from_utf8_lossy(message.bytes))
+            },
+            .Some(.Other(.Finished(completion))) => {
+                if completion.error is .Some(.Spawn(_)) {
+                    fail ClaudeFault { message: "Cannot check the Claude Code version" }
+                }
+                let .Version(version) = start.stage else { return false }
+                if completion.status != .Some(.Code(0)) || !is_supported_claude(version) {
+                    fail ClaudeFault { message: CLAUDE_TOO_OLD.clone() }
+                }
+                start.greet()?
+                return true
+            },
+            .Some(_) => {},
+        }
+    }
+}
+
+priv fn ClaudeStart.greet(
+    mut start: ClaudeStart
+) needs { red.system.json_rpc.MessagePrograms } fails { ClaudeFault } {
+    if start.purpose is .Conversation { model: .Some(choice), .. } { check_model(choice)? }
+    start.pipe.release()
+    start.pipe = ClaudePipe.start(start.purpose.spec(start.program, start.root)) catch {
+        _ => fail ClaudeFault { message: "Cannot start Claude Code" }
+    }
+    start.stage = .Greeting
+    start.outgoing.push_back(control_request(CLAUDE_GREETING_ID, json_object([
+        ("subtype", json_text("initialize")), ("sdkMcpServers", json_list([json_text("red")]))
+    ])))
+}
+
+/// The models, once Claude told everything.
+priv fn ClaudeStart.take_frame(
+    mut start: ClaudeStart, frame: std.json.Value
+) -> Option<ClaudeCatalog> fails { ClaudeFault } {
+    let request = if start.stage is .Greeting { CLAUDE_GREETING_ID } else { CLAUDE_SETTINGS_ID }
+    let answer = match hear_answer(frame, request, mut start.outgoing) {
+        .Nothing => return .None,
+        .Refused(reason) => fail ClaudeFault { message: reason.clone() },
+        .Answer(response) => response.clone(),
+    }
+    if start.stage is .Settings(greeting) { return .Some(claude_catalog(greeting, applied_model(answer)?)?) }
+    start.stage = .Settings(answer)
+    start.outgoing.push_back(control_request(CLAUDE_SETTINGS_ID, json_object([("subtype", json_text("get_settings"))])))
+    .None
+}
+
+pub fn ClaudeStart.release(start: ClaudeStart) needs { red.system.json_rpc.MessagePrograms } { start.pipe.release() }

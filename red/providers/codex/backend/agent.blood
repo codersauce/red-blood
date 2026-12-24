@@ -1,0 +1,135 @@
+// What the editor does with Codex: commands in, events and tool calls out. From src/codex/backend.rs:395.
+namespace red.providers
+
+pub bundle CodexStart = { CodexNeeds, std.sys.Env }
+
+/// Hands a command to Codex, and starts it first if the command may do that.
+pub fn CodexBackend.run(
+    mut backend: CodexBackend, move command: red.agent.Command, now: u64
+) needs { CodexStart } fails { red.agent.AgentError } {
+    match command {
+        .Ensure { root } => return backend.ensure(root, now)?,
+        .Restore { cwd, saved } => {
+            if backend.continuity(saved) is .Foreign {
+                fail .Unavailable("This conversation belongs to another agent and Codex cannot restore it")
+            }
+            backend.start_if_stopped(cwd, now)?
+        },
+        .NewSession { cwd, .. } | .InlineStart { cwd, .. } | .Ask { query: .CommitMessage { cwd, .. }, .. } => {
+            backend.start_if_stopped(cwd, now)?
+        },
+        // Nothing runs that it could stop.
+        .Stop { .. } if backend.running.is_none() => return,
+        _ => {},
+    }
+    if backend.running.is_none() { fail .Gone(NOT_RUNNING.clone()) }
+    if backend.has_ended() { fail .Gone(backend.take_lost()) }
+    let asked = Option.Some(move command)
+    backend.change_running { mut running =>
+        if asked.take() is .Some(wanted) { running.process.run(move wanted) }
+    }
+}
+
+/// One program serves one workspace.
+priv fn CodexBackend.ensure(
+    mut backend: CodexBackend, wanted: std.path.OsPath, now: u64
+) needs { CodexStart } fails { red.agent.AgentError } {
+    let root = red.system.utils.absolutize_file_path(wanted) catch {
+        error => fail .Unavailable(red.system.utils.io_message(error.kind))
+    }
+    let .Some(running) = backend.running else { return backend.start(root, now)? }
+    if running.root == root { return }
+    let (asked, active) = (root.to_str_lossy(), running.root.to_str_lossy())
+    fail .Unavailable("Codex session root `$asked` does not match the active agent workspace `$active`")
+}
+
+/// The editor calls `Ensure` itself if it wants the workspace checked.
+priv fn CodexBackend.start_if_stopped(
+    mut backend: CodexBackend, cwd: std.path.OsPath, now: u64
+) needs { CodexStart } fails { red.agent.AgentError } {
+    if backend.running.is_none() { backend.ensure(cwd, now)? }
+}
+
+priv fn CodexBackend.start(
+    mut backend: CodexBackend, root: std.path.OsPath, now: u64
+) needs { CodexStart } fails { red.agent.AgentError } {
+    let .Some(executable) = red.system.utils.find_executable(backend.launch.command) else {
+        fail .Unavailable(CODEX_NOT_FOUND.clone())
+    }
+    backend.runs += 1
+    let process = CodexProcess.start(backend.launch, executable, root, backend.runs, now) catch {
+        error => fail .Unavailable("Cannot start Codex: $error")
+    }
+    backend.running = .Some(RunningCodex { process: move process, root: root.clone() })
+}
+
+/// Takes what Codex said and sends what's due. True if there's more to do right away.
+pub fn CodexBackend.advance(mut backend: CodexBackend, now: u64) -> bool needs { CodexNeeds } {
+    let more = false
+    backend.change_running { mut running => more = running.process.advance(now) }
+    more
+}
+
+/// The next event. `Lost` comes after everything that Codex said before its end.
+pub fn CodexBackend.next_event(mut backend: CodexBackend) -> Option<red.agent.Event> needs { CodexNeeds } {
+    let event: Option<red.agent.Event> = .None
+    backend.change_running { mut running => event = running.process.worker.next_event() }
+    if event.is_some() || !backend.has_ended() { return move event }
+    .Some(.Lost(red.agent.Lost { r#scope: .Backend, message: backend.take_lost(), had_sessions: false }))
+}
+
+/// Forgets a program that ended, with everything that it still had to say, and tells how it ended.
+priv fn CodexBackend.take_lost(mut backend: CodexBackend) -> str needs { CodexNeeds } {
+    backend.collect_notes()
+    let .Some(running) = backend.running.take() else { return red.agent.unexplained_loss(.Codex) }
+    let gone = move running
+    gone.process.release()
+    let .Some(.Some(problem)) = gone.process.outcome() else { return red.agent.unexplained_loss(.Codex) }
+    backend.notes.push_back("Codex app-server task failed: $problem")
+    bounded_failure("Codex app-server failed: $problem")
+}
+
+priv fn bounded_failure(message: str) -> str {
+    let start = red.text.unicode_utils.truncate_chars(message, MAX_FAILURE_MESSAGE_CHARS)
+    if start.len() == message.len() { return message.clone() }
+    "$start… (full details are in the Red log)"
+}
+
+/// The next tool call for the editor.
+pub fn CodexBackend.next_tool(
+    mut backend: CodexBackend
+) -> Option<(ToolTicket, red.agent.EditorToolRequest)> {
+    let request: Option<(ToolTicket, red.agent.EditorToolRequest)> = .None
+    backend.change_running { mut running => request = running.process.worker.tools.next_request() }
+    move request
+}
+
+/// Whether the editor may still do what this call asks for.
+pub fn CodexBackend.is_tool_live(backend: CodexBackend, ticket: ToolTicket) -> bool {
+    backend.running is .Some(running) && running.process.worker.tools.is_live(ticket)
+}
+
+pub fn CodexBackend.answer_tool(
+    mut backend: CodexBackend, ticket: ToolTicket, move result: Result<std.json.Value, str>
+) {
+    let answer = Option.Some(move result)
+    backend.change_running { mut running =>
+        if answer.take() is .Some(value) { running.process.worker.tools.answer(ticket, move value) }
+    }
+}
+
+/// Ends Codex at once.
+pub fn CodexBackend.shutdown(mut backend: CodexBackend) needs { CodexNeeds } {
+    backend.collect_notes()
+    let .Some(running) = backend.running.take() else { return }
+    let gone = move running
+    if gone.process.outcome() is .Some(.Some(problem)) {
+        backend.notes.push_back("Codex app-server shutdown failed: $problem")
+    }
+    gone.process.release()
+}
+
+/// Lets Codex end by itself when red ends. Call `advance` until `has_ended`, then `shutdown`.
+pub fn CodexBackend.finish(mut backend: CodexBackend, now: u64) needs { CodexNeeds } {
+    backend.change_running { mut running => running.process.finish(now) }
+}

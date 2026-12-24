@@ -1,0 +1,104 @@
+// What the editor asks of Codex. From src/codex/mod.rs:971 and src/codex/backend.rs:395.
+namespace red.providers
+
+/// How a saved conversation comes back.
+pub fn CodexPolicy.continuity(policy: CodexPolicy, saved: red.agent.SavedSession) -> red.agent.Continuity {
+    if saved.backend != .Codex { return .Foreign }
+    if saved.contract == .Some(policy.contract()) { .Rejoin } else { .Fork }
+}
+
+/// The version of the tools that a conversation knows. Codex's own tools make it another one.
+pub fn CodexPolicy.contract(policy: CodexPolicy) -> red.agent.ContractStamp {
+    let version = if policy.native { red.agent.NATIVE_CODEX_CONTRACT } else { red.agent.AGENT_TOOL_CONTRACT_VERSION }
+    red.agent.ContractStamp { value: version }
+}
+
+pub fn CodexWorker.run(mut worker: CodexWorker, move command: red.agent.Command) needs { std.sys.Fs } {
+    match move command {
+        // The backend started the app-server in this folder.
+        .Ensure { .. } => {},
+        .NewSession { cwd, model } => {
+            worker.request_thread(SessionRequest { cwd: move cwd, model: move model, launch: .New })
+        },
+        .Restore { cwd, saved } => {
+            let session = saved.session.raw.clone()
+            if worker.policy.continuity(saved) is .Rejoin {
+                worker.request_thread(SessionRequest { cwd: move cwd, launch: .Resume { session: move session } })
+            } else {
+                worker.read_history(.Continue { cwd: move cwd }, session)
+            }
+        },
+        .Prompt { session, turn, prompt } => {
+            worker.live.insert(session.raw.clone(), LiveTurn { turn })
+            worker.start_turn(session.raw, .Some(turn), prompt_input(prompt))
+        },
+        .Stop { session, turn } => {
+            // The worker stops whatever the session runs, so a stop for an earlier turn must not get there.
+            if worker.live.get_cloned(session.raw) is .Some(live) && live.turn == turn && !live.closing {
+                worker.stop_session(session.raw, false)
+            }
+        },
+        .Close { session } => {
+            if worker.live.get_cloned(session.raw) is .Some(live) {
+                worker.live.insert(session.raw.clone(), LiveTurn { turn: live.turn, closing: true })
+            }
+            worker.stop_session(session.raw, true)
+        },
+        .Ask { id, query } => worker.answer_query(id, move query),
+        .InlineStart { request, cwd, prompt, context } => worker.request_thread(SessionRequest {
+            cwd: move cwd, launch: .Inline { request: move request, prompt: move prompt, context: move context }
+        }),
+        .InlineFollowup { request, session, prompt, context } => {
+            worker.follow_up(request, session.raw, inline_input(prompt, context))
+        },
+    }
+}
+
+priv fn CodexWorker.answer_query(
+    mut worker: CodexWorker, id: red.agent.QueryId, move query: red.agent.Query
+) needs { std.sys.Fs } {
+    match move query {
+        .DefaultModel { cwd } => worker.read_default_model(id, cwd),
+        .ListModels => worker.list_models(ModelSearch { id, purpose: .Catalog }, .None),
+        .SetModel { session, selection } => worker.set_model(id, session.raw, selection),
+        .ListSessions(wanted) => worker.list_sessions(SessionSearch { id, query: move wanted }),
+        .PreviewSession { session, .. } => worker.read_history(.Preview { id }, session.raw),
+        .CommitMessage { cwd, prompt } => worker.request_thread(SessionRequest {
+            cwd: move cwd, launch: .CommitMessage { id, prompt: move prompt }
+        }),
+    }
+}
+
+/// The editor's context goes along as a part of its own, so that a transcript can leave it out.
+priv fn prompt_input(prompt: red.agent.Prompt) -> Vec<std.json.Value> {
+    let text = if prompt.recap is .Some(recap) {
+        "${red.agent.RECAP_PREFIX}\n$recap${red.agent.RECAP_FOLLOW_UP}${prompt.text}"
+    } else {
+        prompt.text.clone()
+    }
+    let parts: Vec<std.json.Value> = [text_part(text)]
+    if prompt.context is .Some(context) {
+        let shown = "${red.agent.EDITOR_CONTEXT_PREFIX}${context.uri}:\n\n```text\n${context.text}\n```"
+        parts.push(text_part(shown))
+    }
+    move parts
+}
+
+priv fn CodexWorker.follow_up(
+    mut worker: CodexWorker, request: str, session: str, move input: Vec<std.json.Value>
+) {
+    let problem = if worker.sessions.get_view(session) is .Some(found) {
+        if found.work is .Inline { .. } { "" } else { "Inline follow-up referenced an agent session" }
+    } else {
+        "Inline-assist session was not found"
+    }
+    if !problem.is_empty() {
+        return worker.tell_inline(.Failed {
+            request: .Some(request.clone()), session: .Some(session_id(session)), message: move problem
+        })
+    }
+    worker.change_session(session) { mut found, mut _permits =>
+        found.work = .Inline { request: request.clone(), result: .None }
+    }
+    worker.start_turn(session, .None, move input)
+}

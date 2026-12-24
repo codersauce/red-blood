@@ -1,0 +1,213 @@
+// Lists, searches, reads and compares files in the folders that Rust red was asked about. The recorder describes
+// the rows in tools/recorder/red_parts/agents/project.rs.
+namespace red.agent
+
+priv bundle ProjectHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, red.system.children.Native, std.tasks.PoolTasks
+}
+
+priv bundle ProjectNeeds = {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Env, red.system.children.Programs, std.r#test.Asserts
+}
+
+test "projects without a repository read like in the recordings" {
+    provide { ProjectHost } { replay_projects(false)? }
+}
+
+test "projects in a repository read like in the recordings" {
+    provide { ProjectHost } { replay_projects(true)? }
+}
+
+test "calls of the pane's own tools are read like in the recordings" {
+    provide { std.sys.Host } {
+        for row in agent_rows("pane_calls", 98)? {
+            let tool = text_at(row, 0)?
+            if tool == "list_files" && at(row, 2)?.get_view("files").is_some() { continue }
+            check_agent_row(row, pane_answer(tool, at(row, 1)?), at(row, 2)?)
+        }
+    }
+}
+
+test "red's own settings for Git replace the user's" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GIT_NO_LAZY_FETCH", "0"), ("GIT_DIR", "/x"), ("GIT_TERMINAL_PROMPT", "1"), ("KEPT", "yes")])?) } {
+        let variables = ["${entry.key.to_str()?}=${entry.value.to_str()?}" for entry in git_environment()]
+        assert variables == ["KEPT=yes", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0"]
+    }
+}
+
+/// What the recorder's editor answers, at revision 5.
+priv fn pane_answer(tool: str, arguments: std.json.Value) -> std.json.Value {
+    let parsed = AgentTool.parse(tool, arguments) catch { error => return refused(error) }
+    let .Editor { call, expected_revision } = parsed else { return refused(search_refusal(parsed)) }
+    let asked: Vec<std.json.Value> = match call {
+        .ReadFile { path, start_line, line_count } =>
+            [.Str("read_file"), .Str(path.clone()), std.json.Value.from_u64(start_line), std.json.Value.from_u64(line_count)],
+        .WriteFile { path, expected_revision: revision, content } =>
+            [.Str("write_file"), .Str(path.clone()), std.json.Value.from_u64(revision), .Str(content.clone())],
+        _ => [.Str("editor")],
+    }
+    let page = std.json.object()
+    page.push("revision", std.json.Value.from_u64(5))
+    page.push("asked", json_list(move asked))
+    let answer = page.finish()
+    check_read_revision(answer, expected_revision) catch { error => return refused(error) }
+    answer
+}
+
+/// The recorded searches have a query that's refused.
+priv fn search_refusal(tool: AgentTool) -> ToolError {
+    let .SearchFiles { query } = tool else { return ToolError { message: "not a search" } }
+    check_search_query(query) catch { error => return error }
+    ToolError { message: "a good query" }
+}
+
+priv fn refused(error: ToolError) -> std.json.Value {
+    let answer = std.json.object()
+    answer.push("refused", .Str(error.message.clone()))
+    answer.finish()
+}
+
+priv fn replay_projects(
+    in_repository: bool
+) needs { ProjectHost, std.r#test.Asserts } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno, red.system.children.Error, ToolError
+} {
+    let service = red.system.children.Service.open()?
+    defer red.system.children.Service.close(move service)?
+    play_projects(service, in_repository)?
+}
+
+priv fn play_projects(service: red.system.children.Service, in_repository: bool) needs { ProjectHost, std.r#test.Asserts } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno, ToolError
+} {
+    let settings = std.r#test.TempDir.with_prefix("red-settings")?
+    defer std.r#test.TempDir.close_quiet(move settings)
+    std.sys.Fs.make_dir_all(settings.join("git")?)?
+    std.sys.write_text(settings.join("git/ignore")?, "everywhere.txt\n")?
+    let environment = project_environment(settings.path())?
+    let played: u64 = 0
+    provide { red.system.children.Programs.Alone(service), std.sys.Env.Fixed(move environment) } {
+        for row in agent_rows("projects", 95)? {
+            if at(row, 0)?.is_null() == in_repository { continue }
+            played += 1
+            play_project(row)?
+        }
+    }
+    assert played > 20
+}
+
+/// The same author, dates and settings as for the recordings, so that commits have the same names.
+priv fn project_environment(settings: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent"), ("XDG_CONFIG_HOME", settings.clone()), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z"), ("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z"),
+    ])?
+}
+
+priv fn play_project(row: std.json.Value) needs { ProjectNeeds } fails {
+    NotFound, std.sys.IoError, std.os.Errno, ToolError
+} {
+    let folder = std.r#test.TempDir.with_prefix("red-project")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let base = std.sys.Fs.resolve(folder.path())?
+    if at(row, 0)? is .List(committed) {
+        let place = std.path.OsPath.from_str(base)
+        let _ = context_git(place, ["init", "-q", "-b", "main"], 4096)?
+        if committed.len() > 0 {
+            write_project_files(base, at(row, 0)?)?
+            let _ = context_git(place, ["add", "-A", "-f"], 4096)?
+            let _ = context_git(place, [
+                "-c", "user.name=Red Test", "-c", "user.email=red@example.invalid", "commit", "-qm", "first",
+            ], 4096)?
+        }
+    }
+    write_project_files(base, at(row, 1)?)?
+    let root = std.path.OsPath.from_str(if text_at(row, 2)?.is_empty() { base } else { std.path.join(base, text_at(row, 2)?) })
+    let steps = at(row, 5)?
+    for i in 0..steps.len() { check_project_step(row, base, root, at(steps, i)?)? }
+}
+
+priv fn check_project_step(
+    row: std.json.Value, base: str, root: std.path.OsPath, step: std.json.Value
+) needs { ProjectNeeds } fails { NotFound } {
+    let tool = text_at(step, 0)?
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let engine = red.search.WorkspaceSearch.from_env()
+    let allow_sensitive_paths = at(row, 4)?.as_bool().get()?
+    let snapshot = InlineContextSnapshot {
+        root: root.clone(), visible: open_texts(at(row, 3)?)?, allow_sensitive_paths, engine: engine.clone()
+    }
+    check_project_answer(row, step, base, inline_answer(snapshot, tool, at(step, 1)?, cancel), at(step, 2)?)
+    if at(step, 3)?.is_null() { return }
+    let workspace = AgentWorkspace { root: root.clone(), allow_sensitive_paths, engine: move engine }
+    check_project_answer(row, step, base, workspace_answer(workspace, tool, at(step, 1)?, cancel), at(step, 3)?)
+}
+
+priv fn inline_answer(
+    snapshot: InlineContextSnapshot, tool: str, arguments: std.json.Value, cancel: std.tasks.CancelSource
+) -> std.json.Value needs { ProjectNeeds } {
+    let call = InlineContextCall.parse(tool, arguments) catch { error => return refused(error) }
+    snapshot.execute(call, cancel) catch { error => refused(error) }
+}
+
+priv fn workspace_answer(
+    workspace: AgentWorkspace, tool: str, arguments: std.json.Value, cancel: std.tasks.CancelSource
+) -> std.json.Value needs { ProjectNeeds } {
+    let parsed = AgentTool.parse(tool, arguments) catch { error => return refused(error) }
+    let answered: Result<std.json.Value, ToolError> = match parsed {
+        .ListFiles { offset, limit } => try list_workspace_files(workspace, offset, limit, cancel),
+        .SearchFiles { query } => try search_workspace_files(workspace, query, cancel),
+        .Editor { .. } => .Err(ToolError { message: "not for a worker" }),
+    }
+    match move answered {
+        .Ok(value) => move value,
+        .Err(error) => refused(error),
+    }
+}
+
+priv fn check_project_answer(
+    row: std.json.Value, step: std.json.Value, base: str, actual: std.json.Value, expected: std.json.Value
+) needs { std.r#test.Asserts } {
+    // Refusals name the project's folder, and one of them the folder above it.
+    let named = actual.encode().replace(base, "ROOT").replace(std.path.parent(base) ?? "", "ABOVE")
+    let shown = std.json.Value.parse(named) ?? .Null
+    if same_json(shown, expected) { return }
+    std.r#test.assert_msg(false, "${first_characters(step.encode(), 100)} gave ${first_characters(shown.encode(), 500)}\nin ${first_characters(row.encode(), 1500)}")
+}
+
+priv fn open_texts(open: std.json.Value) -> std.BTreeMap<str, Option<VisibleText>> fails { NotFound } {
+    let texts = std.BTreeMap.new<str, Option<VisibleText>>()
+    for i in 0..open.len() {
+        let entry = at(open, i)?
+        let text: Option<VisibleText> = if at(entry, 1)?.as_str() is .Some(content) {
+            .Some(VisibleText { content, revision: at(entry, 2)?.as_u64().get()?, dirty: at(entry, 3)?.as_bool().get()? })
+        } else {
+            .None
+        }
+        texts.insert(text_at(entry, 0)?, move text)
+    }
+    move texts
+}
+
+/// The recorder's `write_files` describes the four forms of a file.
+priv fn write_project_files(base: str, files: std.json.Value) needs { std.sys.Fs, std.os.Libc } fails {
+    NotFound, std.sys.IoError, std.os.Errno
+} {
+    for i in 0..files.len() {
+        let file = at(files, i)?
+        let path = std.path.join(base, text_at(file, 0)?)
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        let _ = try std.sys.Fs.remove(path)
+        if file.len() == 1 {
+            std.sys.Fs.write(path, b"needle \xff\xfe\n")?
+        } else if at(file, 1)?.as_str() is .Some(text) {
+            let times = if file.at_view(2) is .Some(count) { count.as_u64().get()? } else { 1 }
+            let content = std.bytes.Bytes.new()
+            for _ in 0..times { content.push_str(text) }
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move content))?
+        } else {
+            std.os.symlink(text_at(file, 2)?, path)?
+        }
+    }
+}

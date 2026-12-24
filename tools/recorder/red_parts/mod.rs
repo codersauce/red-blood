@@ -1,5 +1,6 @@
 //! Asks red's private code and writes the answers down. Part of `tools/recorder`, not of red.
 //! `setup` puts it at `src/recorder/mod.rs`.
+mod agents;
 pub mod colors;
 mod config;
 mod detach;
@@ -13,6 +14,7 @@ mod main_attach;
 mod markdown;
 mod palette;
 pub(crate) mod plugins;
+mod providers;
 mod rendered;
 pub mod samples;
 pub mod structure;
@@ -27,6 +29,7 @@ use std::path::Path;
 /// installing them, RED_ONLY=dialogs about pickers and panels, RED_ONLY=palette about commands and shortcuts, RED_ONLY=completion about snippets and words,
 /// RED_ONLY=cache about reported problems that red keeps for its next start,
 /// RED_ONLY=plugins about plugins, RED_ONLY=rendered about Markdown, code and diffs in panels,
+/// RED_ONLY=agents about the agent layer, RED_ONLY=providers about Codex and Claude Code,
 /// RED_ONLY=pictures about pictures and formulas in Markdown, RED_ONLY=ipc about detached sessions, and
 /// RED_ONLY=everyday about comments, reflow, selections and project paths.
 pub fn run(root: &Path) -> anyhow::Result<()> {
@@ -67,6 +70,12 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "everyday") {
         return everyday::run(root);
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "agents") {
+        return agents::run(root);
+    }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "providers") {
+        return providers::run(root);
+    }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "pictures") {
         return crate::editor::recorder::graphics::questions(root);
     }
@@ -88,6 +97,8 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         crate::editor::recorder::diagnostic_cache::run(&root.join("red/editor/fixtures/diagnostic_cache.jsonl"))?;
         rendered::run(root)?;
         everyday::run(root)?;
+        agents::run(root)?;
+        providers::run(root)?;
         palette::run(root)?;
         crate::editor::recorder::graphics::questions(root)?;
         ipc::run(root)?;
