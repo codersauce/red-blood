@@ -1,0 +1,350 @@
+// Dialog sessions and per-row screen changes from tools/recorder/red_parts/dialogs.rs.
+// Improvement 12 passes the active theme to draw and moves the dialog through each event.
+namespace red.ui
+
+@derive(Copy)
+priv struct SessionState {
+    priv size: SurfaceView
+    priv theme: u64 = 0
+    priv now_ns: u64 = 0
+}
+
+@derive(Default)
+priv struct Shown {
+    priv rows: Vec<ShownRow>
+}
+
+priv struct ShownRow {
+    priv text: str
+    priv styles: Vec<(u64, str)>
+}
+
+// A wait breaks a double click. No time passes between other events.
+priv const SESSION_WAIT_NS: u64 = 500_000_000
+
+priv fn session_themes() -> Vec<red.theme.Theme> needs { std.sys.Fs, red.assets.Data }
+    fails { std.Malformed, red.theme.Error } {
+    let bundled = red.assets.Bundled.open()?
+    let roots = red.assets.Roots { config_dir: std.path.OsPath.from_str("/nonexistent"), runtime_dir: .None }
+    [
+        red.theme.load(mut bundled, "red.json", roots)?,
+        red.theme.load(mut bundled, "github-light.json", roots)?,
+    ]
+}
+
+priv fn session_size(row: std.json.Value) -> SurfaceView fails { NotFound } {
+    let size = row.get_view("size").get()?
+    let (width, height) = ui_pair(size)?
+    SurfaceView { width, height }
+}
+
+// Pass this for ordinary panels. Picker tests supply a handler that returns the updated dialog.
+priv fn no_session_update(
+    move dialog: Dialog,
+    input: std.json.Value,
+    now_ns: u64
+) -> Option<Dialog> {
+    .None
+}
+
+// Count each answer, cursor, context and action list once, plus the screen checks below.
+priv fn play_session(
+    label: str,
+    row: std.json.Value,
+    move initial: Dialog,
+    themes: [red.theme.Theme],
+    other: (move Dialog, std.json.Value, u64) -> Option<Dialog>
+) -> u64 needs { std.r#test.Asserts } fails { NotFound, std.json.Bad } {
+    let played = row.get_view("played").get()?
+    let steps = played.get_view("steps").get()?
+    std.r#test.assert_msg(played.len() == 3 && steps.is_array() && steps.len() > 0, "$label invalid session")
+    let state = SessionState { size: session_size(row)? }
+    let dialog = move initial
+    let shown = Shown.default()
+    let compared: u64 = 0
+    for i in 0..steps.len() {
+        let step = steps.at_view(i).get()?
+        let input = step.at_view(0).get()?
+        let path = "$label step $i ${input.encode()}"
+        std.r#test.assert_msg(step.len() == 4, "$path expected input, answer, cursor and screen")
+        std.r#test.assert_msg((i == 0) == (ui_string(input, 0)? == "start"), "$path misplaced start")
+        let answer: std.json.Value = .Null
+        dialog = session_step(path, move dialog, input, mut state, mut answer, other)?
+        let expected_answer = step.at_view(1).get()?
+        compared += check_ui_value("$path.answer", expected_answer, answer)
+
+        let theme: view red.theme.Theme = themes[state.theme]
+        let buffer = RenderBuffer.new(state.size.width, state.size.height, theme.style)
+        Component.draw(dialog, mut buffer, theme)
+        let cursor = Component.cursor_position(dialog)
+        let position: Option<Vec<u64>> = if cursor is .Some(point) { .Some([point.0, point.1]) } else { .None }
+        let expected_cursor = step.at_view(2).get()?
+        compared += check_ui_answer("$path.cursor", expected_cursor, position)?
+        let screen = step.at_view(3).get()?
+        compared += check_session_screen(path, screen, buffer, mut shown)?
+    }
+    let end = "$label after step ${steps.len() - 1}"
+    compared += check_ui_field(end, played, "context", Component.shortcut_context(dialog))?
+    compared += check_ui_field(end, played, "actions", Component.surface_actions(dialog))?
+    compared
+}
+
+priv fn session_step(
+    path: str,
+    move dialog: Dialog,
+    input: std.json.Value,
+    mut state: SessionState,
+    mut answer: std.json.Value,
+    other: (move Dialog, std.json.Value, u64) -> Option<Dialog>
+) -> Dialog needs { std.r#test.Asserts } fails { NotFound } {
+    match ui_string(input, 0)? {
+        "start" if input.len() == 1 => {},
+        "wait" if input.len() == 1 => { state.now_ns += SESSION_WAIT_NS },
+        "theme" if input.len() == 2 => {
+            state.theme = ui_number(input, 1)?
+            std.r#test.assert_msg(state.theme <= 1, "$path unknown theme")
+        },
+        "resize" if input.len() == 3 => {
+            let width = ui_number(input, 1)?
+            let height = ui_number(input, 2)?
+            state.size = SurfaceView { width, height }
+            let changed = false
+            let updated = Component.resize(move dialog, width, height, mut changed)
+            answer = .Bool(changed)
+            return updated
+        },
+        "key" | "mouse" | "paste" => {
+            let event = session_event(input) catch {
+                NotFound {} => {
+                    std.r#test.fail_msg("$path unknown event")
+                    fail NotFound {}
+                }
+            }
+            let reply: DialogReply = .MenuClosed
+            let updated = Component.handle_event(move dialog, event, state.now_ns, mut reply)
+            answer = session_answer(path, reply)
+            return updated
+        },
+        _ => {
+            let .Some(updated) = other(move dialog, input, state.now_ns) else {
+                std.r#test.fail_msg("$path unknown dialog step")
+                fail NotFound {}
+            }
+            return updated
+        },
+    }
+    move dialog
+}
+
+priv fn session_answer(
+    path: str,
+    reply: DialogReply
+) -> std.json.Value needs { std.r#test.Asserts } {
+    match reply {
+        .Unhandled => .Null,
+        .Action(action) => action.to_json() catch {
+            red.config.ActionError { message } => {
+                // serde skips the install commands. The recorder falls back to Debug for these.
+                if action is .Single(.Messages(.MessageHistory(command)))
+                    && command is .Install | .ConfirmInstall | .CancelInstall {
+                    let object = std.json.object()
+                    let name = red.text.variant_name.variant_name(command)
+                    object.push("debug", .Str("Some(Single(MessageHistory($name)))"))
+                    return object.finish()
+                }
+                std.r#test.fail_msg("$path cannot encode reply: $message")
+                .Null
+            }
+        },
+        .MenuClosed | .MenuSelection(_) => {
+            std.r#test.fail_msg("$path unexpected action menu reply")
+            .Null
+        },
+    }
+}
+
+priv fn session_event(input: std.json.Value) -> tty.Event fails { NotFound } {
+    let value = ui_string(input, 1)?
+    match ui_string(input, 0)? {
+        "key" if input.len() == 3 => {
+            let bits = ui_number(input, 2)?
+            if bits > std.u8.MAX { fail NotFound {} }
+            let modifiers = tty.KeyModifiers { bits: bits.to_u8() }
+            .Key(tty.KeyEvent.new(session_key(value)?, modifiers))
+        },
+        "mouse" if input.len() == 4 => {
+            let kind: tty.MouseEventKind = match value {
+                "Down(Left)" => .Down(.Left),
+                "Down(Right)" => .Down(.Right),
+                "Moved" => .Moved,
+                "ScrollDown" => .ScrollDown,
+                "ScrollUp" => .ScrollUp,
+                _ => fail NotFound {},
+            }
+            let x = ui_number(input, 2)?
+            let y = ui_number(input, 3)?
+            if x > std.u16.MAX || y > std.u16.MAX { fail NotFound {} }
+            ui_mouse(kind, x, y)
+        },
+        "paste" if input.len() == 2 => .Paste(value.to_owned()),
+        _ => fail NotFound {},
+    }
+}
+
+priv fn session_key(name: str) -> tty.KeyCode fails { NotFound } {
+    match name {
+        "Up" => .Up,
+        "Down" => .Down,
+        "Left" => .Left,
+        "Right" => .Right,
+        "BackTab" => .BackTab,
+        "F(1)" => .F(1),
+        "F(2)" => .F(2),
+        "F(6)" => .F(6),
+        // Rust Debug escapes the combining acute accent in the prompt alphabet.
+        "Char('\\u{301}')" => .Char(std.text.Char(0x301)),
+        _ if name.starts_with("Char('") && name.ends_with("')") => {
+            let character: view str = name[6..name.len() - 2]
+            if character.char_count() != 1 { fail NotFound {} }
+            .Char(character.decode_char(0).c)
+        },
+        _ => action_named_key(name).get()?,
+    }
+}
+
+// Check both sets of changed row numbers, each changed string and both fields of every run.
+// A resize drops old rows outside the new screen without reporting them as changes.
+priv fn check_session_screen(
+    path: str,
+    expected: std.json.Value,
+    buffer: RenderBuffer,
+    mut shown: Shown
+) -> u64 needs { std.r#test.Asserts } fails { NotFound } {
+    let rows = expected.get_view("rows").get()?
+    let styles = expected.get_view("styles").get()?
+    std.r#test.assert_msg(expected.len() == 2 && rows.is_object() && styles.is_object(), "$path invalid screen")
+    let next: Vec<ShownRow> = []
+    let changed_rows: u64 = 0
+    let changed_styles: u64 = 0
+    let compared: u64 = 0
+    for y in 0..buffer.height {
+        let start = y * buffer.width
+        let cells = buffer.cells[start..start + buffer.width]
+        let row = session_row(cells)
+        let old = shown.rows.get_view(y)
+        let same_text = old is .Some(previous) && previous.text == row.text
+        let same_styles = old is .Some(previous) && previous.styles == row.styles
+        let key = "$y"
+        let text = rows.get_view(key)
+        let runs = styles.get_view(key)
+        if text is .Some(value) {
+            let want = value.as_str_view().get()?
+            if want != row.text {
+                let x = session_cell(cells, want)
+                screen_difference("$path cell ($x,$y)", y, want, row.text)
+            }
+            std.r#test.assert_msg(!same_text, "$path cell (0,$y) recorded a redundant row")
+            compared += 1
+            changed_rows += 1
+        } else if !same_text {
+            let want: view str = if old is .Some(previous) { previous.text } else { "" }
+            let x = session_cell(cells, want)
+            screen_difference("$path cell ($x,$y) unexpected change", y, want, row.text)
+        }
+
+        if runs is .Some(value) {
+            compared += check_session_styles(path, y, value, row.styles)?
+            std.r#test.assert_msg(!same_styles, "$path cell (0,$y) recorded redundant styles")
+            changed_styles += 1
+        } else if !same_styles {
+            let x = if old is .Some(previous) { session_style_cell(previous.styles, row.styles) } else { 0 }
+            std.r#test.fail_msg("$path cell ($x,$y) unexpected style change")
+        }
+        next.push(move row)
+    }
+    std.r#test.assert_msg(rows.len() == changed_rows, "$path unexpected row outside screen")
+    std.r#test.assert_msg(styles.len() == changed_styles, "$path unexpected style outside screen")
+    shown.rows = move next
+    compared + 2
+}
+
+// Unlike the full-grid recorder, Shown starts a new run at each row boundary.
+priv fn session_row(cells: [Cell]) -> ShownRow {
+    let text = ""
+    let styles: Vec<(u64, str)> = []
+    let previous: Option<red.theme.Style> = .None
+    for cell in cells {
+        if cell.text.char_count() == 1 { text.push(cell.text) }
+        else { text.push("\x01${cell.text}\x01") }
+        if previous == .Some(cell.style) {
+            let last = styles.len() - 1
+            styles[last].0 += 1
+            continue
+        }
+        previous = .Some(cell.style)
+        let style = screen_style(cell.style)
+        if !styles.is_empty() && styles[styles.len() - 1].1 == style {
+            let last = styles.len() - 1
+            styles[last].0 += 1
+        } else { styles.push((1, move style)) }
+    }
+    ShownRow { text, styles }
+}
+
+// One recorded cell can contain zero, one or several Unicode scalars.
+priv fn session_cell(cells: [Cell], expected: str) -> u64 {
+    let at: u64 = 0
+    for x in 0..cells.len() {
+        let text: view str = cells[x].text
+        let wrapped = text.char_count() != 1
+        if wrapped {
+            if at >= expected.len() || expected.byte(at) != 1 { return x }
+            at += 1
+        }
+        if !expected[at..].starts_with(text) { return x }
+        at += text.len()
+        if wrapped {
+            if at >= expected.len() || expected.byte(at) != 1 { return x }
+            at += 1
+        }
+    }
+    cells.len()
+}
+
+priv fn session_style_cell(previous: [(u64, str)], current: [(u64, str)]) -> u64 {
+    let x: u64 = 0
+    for i in 0..std.num.min(previous.len(), current.len()) {
+        if previous[i].1 != current[i].1 { break }
+        x += std.num.min(previous[i].0, current[i].0)
+        if previous[i].0 != current[i].0 { break }
+    }
+    x
+}
+
+priv fn check_session_styles(
+    path: str,
+    y: u64,
+    expected: std.json.Value,
+    runs: [(u64, str)]
+) -> u64 needs { std.r#test.Asserts } fails { NotFound } {
+    let x: u64 = 0
+    std.r#test.assert_msg(expected.is_array(), "$path cell (0,$y) expected style runs")
+    for i in 0..runs.len() {
+        let .Some(run) = expected.at_view(i) else {
+            std.r#test.fail_msg("$path cell ($x,$y) unexpected run ${runs[i].1}")
+            return 0
+        }
+        let count = ui_number(run, 0)?
+        let style = ui_string(run, 1)?
+        let length = runs[i].0
+        let actual: view str = runs[i].1
+        if run.len() != 2 || style != actual || count != length {
+            if style == actual { x += std.num.min(count, length) }
+            std.r#test.fail_msg("$path cell ($x,$y) got [$length, $actual], expected ${run.encode()}")
+            return 0
+        }
+        x += length
+    }
+    std.r#test.assert_msg(expected.len() == runs.len(), "$path cell ($x,$y) missing style run")
+    runs.len() * 2
+}
