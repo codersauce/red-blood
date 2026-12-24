@@ -2,7 +2,20 @@
 
 On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-24, night.
 
-**Ready to merge:** READYLINE
+**Ready to merge:** a215104, branch `phase-6-ready`, on top of `main` at d1c3850. It holds the program service, the move of the formatter and of Explore's `git` to it, and the JSON-RPC connection.
+
+**Second part, needs a change in your files:** 1d0350a, branch `phase-6-downloads`, on top of the first. It moves `curl` and the `git clone` of packages. Merge it together with `git apply tasks/hookup-downloads.patch`, as described under "For the hook-up".
+
+**Checked,** on exactly these commits:
+
+| | macOS | Linux |
+|---|---|---|
+| `blood check`, lint | nothing found | nothing found |
+| Tests | 1,748, all pass | all pass; `red/editor` is left out there, since it has unported parts |
+| 283 recordings of whole sessions | all match | - |
+| Second part with the patch | 251 tests of plugins, command line and system, and 18 real packs | not run |
+
+One test on each system hit its time limit because the Mac was busy: `rust indents after edits agree with Rust` on macOS and `An archive holds at most 1,024 entries, with folders` on Linux. Both pass alone. Neither has anything to do with this work.
 
 # Phase 6, "Language servers", and the program service
 
@@ -36,6 +49,8 @@ All five steps are done.
 | H. Copilot | `copilot.rs` | `red/lsp/copilot/` | S, B |
 
 E is in `red/lsp/`, not in `red/editor/lsp/`, because it needs nothing from the editor, and the caller says what a request is for with a type of its own.
+
+**Where they stand:** A to F are done and merged on `phase-6`. They come with the next handover. G and H are next, then step 5 below.
 
 ### Recordings
 
