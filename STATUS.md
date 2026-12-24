@@ -51,7 +51,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **A click in Visual mode finds the text that's on the screen, in all of Markdown.** Rust red does that only for tables. With tables off, it looks at the rows as they will be after Visual mode ends, and can hit another character.
 - **A detached session never waits for a special file.** Rust red hangs if a FIFO is in the place of a session's PID file. The port refuses anything but a regular file there.
 - **A detached session that ended with unsaved text keeps it when you start one with the same name.** The new session uses another folder, and `red --resume` brings the old text back. Rust red deletes it (`BUGS.md`, at the top).
-- **With pictures switched off, a picture's text no longer says "not found" or "unsupported image".** The plan says that nothing gets read from disk then (improvement 19), and without reading, nobody knows. The recorder's copy of Rust red follows the same rule, so the recordings with pictures off change.
+- **With pictures switched off, a picture's text no longer says "not found" or "unsupported image".** The plan says that nothing gets read from disk then (improvement 19), and without reading, nobody knows. The recorder's copy of Rust red follows the same rule, so five recordings with pictures off changed (68b17153).
 - **Quitting the editor inside an attached session ends without an error.** Rust red's client says `Broken pipe` and ends with status 1, because nobody tells it that the session is over. The port's owner does.
 - **Files given to `--detach` can't be mistaken for options.** Rust red passes them on as they are, so a file named `plugin` would start something else.
 
