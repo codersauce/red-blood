@@ -1,0 +1,268 @@
+// Makes the rules for turns, queries and losses true for every provider. From src/agent_backend/ledger.rs.
+// The Rust wraps a provider. Here the ledger only keeps the books, and its owner talks to the provider.
+namespace red.agent
+
+/// Send a command like this:
+///
+///     let .Some(sent) = ledger.begin(command, running, now) else { return }
+///     let result = try provider.send(move command)
+///     ledger.settle(move sent, result)
+///
+/// Then pass each event to `receive`, and read what's left of them with `next`:
+///
+/// 1. An event for a turn that is not open is late or bogus and gets dropped.
+/// 2. `Accepted` marks the turn's delivery. `End` closes the turn, so a second
+///    one falls under rule 1. A failed end takes its delivery from what the
+///    ledger saw, not from what the provider claimed.
+/// 3. A reply for a query that is not open gets dropped.
+/// 4. A loss becomes, in the order they were sent, a failed end for each open
+///    turn in scope, a failed reply for each open query if the whole provider
+///    was lost, and then the `Lost`. Until a command succeeds again, stray
+///    session and inline events and a second loss get dropped.
+///
+/// A command that fails with `Gone` counts as that loss too. The events are
+/// queued at once, but the editor only acts on a loss when it reads `Lost`.
+///
+/// Not covered: a live provider that forgets to end a turn.
+pub struct Ledger {
+    priv turns: Vec<Turn>
+    priv queries: Vec<(QueryId, QueryKind)>
+    priv worker_use: WorkerUse
+    priv lost: bool
+    priv backlog: std.VecDeque<Event>
+}
+
+/// A command on its way. The ledger has to hear how it went.
+pub linear struct Sent {
+    priv opens: Opens
+    priv was_running: bool
+    priv worker_use: WorkerUse
+}
+
+/// What a command leaves open if it succeeds.
+priv enum Opens {
+    Nothing
+    Turn(Turn)
+    Query(QueryId, QueryKind)
+    /// Counts as a conversation if it's the first use of the program.
+    Inline
+}
+
+/// What the current program is known to have been used for.
+@derive(Copy, Eq)
+priv enum WorkerUse {
+    /// Nothing yet, since the start or the last loss.
+    Idle
+    /// A query about models or sessions started the program, and no
+    /// conversation was created or restored since.
+    QueriesOnly
+    /// Something other than such a query started the program, or a
+    /// conversation was created or restored in it.
+    Conversations
+}
+
+pub fn Ledger.new() -> Ledger {
+    Ledger { turns: [], queries: [], worker_use: .Idle, lost: false, backlog: std.VecDeque.new() }
+}
+
+/// Call this right before the command goes to the provider. None means that
+/// there's nothing to send, because the turn to stop isn't running anymore.
+/// `running` is what the provider says about itself.
+pub fn Ledger.begin(mut ledger: Ledger, command: Command, running: bool, now: u64) -> Option<Sent> {
+    let sent = Sent {
+        opens: .Nothing, was_running: ledger.is_running(running), worker_use: ledger.worker_use
+    }
+    match command {
+        // Asking for a conversation ends a query-only use, also if the command then fails.
+        .NewSession { .. } | .Restore { .. } => ledger.worker_use = .Conversations,
+        .Prompt { session, turn, .. } => {
+            sent.opens = .Turn(Turn { session: session.clone(), id: turn, started_at: now })
+        },
+        .Stop { session, turn } => {
+            if !stop_turn(mut ledger, session, turn) {
+                let Sent { .. } = move sent
+                return .None
+            }
+        },
+        .Close { session } => close_turns(mut ledger, session),
+        .Ask { id, query } => sent.opens = .Query(id, query.kind()),
+        .InlineStart { .. } | .InlineFollowup { .. } => sent.opens = .Inline,
+        .Ensure { .. } => (),
+    }
+    .Some(move sent)
+}
+
+/// How the command went. `Gone` only costs a program that was running: a
+/// command refused because nothing was started is the caller's to report.
+pub fn Ledger.settle(mut ledger: Ledger, move sent: Sent, result: Result<(), AgentError>) {
+    let Sent { opens, was_running, worker_use } = move sent
+    if result is .Err(error) {
+        if error is .Gone(message) && was_running { lose(mut ledger, .Backend, message) }
+        // Nothing had used the ledger, so a failed command leaves it unused.
+        if worker_use == .Idle { ledger.worker_use = .Idle }
+        return
+    }
+    ledger.lost = false
+    match move opens {
+        .Nothing => (),
+        .Turn(turn) => open_turn(mut ledger, move turn),
+        .Query(id, kind) => {
+            note_use(mut ledger, if kind == .CommitMessage { .Conversations } else { .QueriesOnly })
+            ledger.queries.push((id, kind))
+        },
+        .Inline => note_use(mut ledger, .Conversations),
+    }
+}
+
+/// Applies the rules to one event of the provider.
+pub fn Ledger.receive(mut ledger: Ledger, move event: Event) {
+    match move event {
+        .Turn(turn_event) => receive_turn(mut ledger, move turn_event),
+        .Reply { id, kind, result } => {
+            let open = ledger.queries.find_index { query => query.0 == id }
+            if open is .Some(index) {
+                let _ = ledger.queries.try_remove(index)
+                ledger.backlog.push_back(.Reply { id, kind, result: move result })
+            }
+        },
+        .Lost(lost) => if !ledger.lost { lose(mut ledger, lost.r#scope, lost.message) },
+        other => if !ledger.lost { ledger.backlog.push_back(move other) },
+    }
+}
+
+/// The next event for the editor. Its turn is over once this returns its end,
+/// except that a lost turn keeps its session busy until the `Lost` itself.
+pub fn Ledger.next(mut ledger: Ledger) -> Option<Event> {
+    let event = ledger.backlog.pop_front()?
+    match event {
+        .Turn(turn_event) => if turn_event.kind is .End(end) && !(end is .Failed(failure) && failure.cause == .BackendLost) {
+            ledger.turns.retain { turn => turn.id != turn_event.turn || turn.session != turn_event.session }
+        },
+        .Lost(lost) => ledger.turns.retain { turn => turn.phase != .Ended || !lost.r#scope.contains(turn.session) },
+        _ => (),
+    }
+    .Some(move event)
+}
+
+/// Whether a program runs whose loss hasn't been reported.
+pub fn Ledger.is_running(ledger: Ledger, running: bool) -> bool {
+    running && !ledger.lost
+}
+
+/// Whether the provider was lost and the editor hasn't read that yet.
+pub fn Ledger.has_unread_loss(ledger: Ledger) -> bool {
+    for i in 0..ledger.backlog.len() {
+        if ledger.backlog.get(i) is .Some(.Lost(lost)) && lost.r#scope is .Backend { return true }
+    }
+    false
+}
+
+pub fn Ledger.has_events(ledger: Ledger) -> bool { !ledger.backlog.is_empty() }
+
+/// The turn that a session is busy with.
+pub fn Ledger.turn(ledger: Ledger, session: SessionId) -> Option<view Turn> from { ledger } {
+    let index = ledger.turns.find_index { turn => turn.session == session && turn_is_awaited(turn) }?
+    ledger.turns.get_view(index)
+}
+
+/// Every turn that some session is busy with, in the order they were sent.
+pub fn Ledger.turns(ledger: Ledger) -> [Turn] from { ledger } { ledger.turns.view_of() }
+
+/// After the provider was shut down. Nothing gets reported.
+pub fn Ledger.reset(mut ledger: Ledger) {
+    ledger = Ledger.new()
+}
+
+pub fn LostScope.contains(lost: LostScope, session: SessionId) -> bool {
+    match lost {
+        .Backend => true,
+        .Session(only) => only == session,
+    }
+}
+
+// Only the first use counts: it's what started the program.
+priv fn note_use(mut ledger: Ledger, wanted: WorkerUse) {
+    if ledger.worker_use == .Idle { ledger.worker_use = wanted }
+}
+
+priv fn open_turn(mut ledger: Ledger, move turn: Turn) {
+    let known = ledger.turns.find_index { open => open.id == turn.id && turn_is_open(open) }
+    if known.is_none() { ledger.turns.push(move turn) }
+}
+
+// A second stop is sent again, because the agent may have refused the first.
+priv fn stop_turn(mut ledger: Ledger, session: SessionId, id: TurnId) -> bool {
+    let .Some(index) = find_open(ledger, session, id) else { return false }
+    if ledger.turns[index].phase == .Closing { return false }
+    ledger.turns[index].phase = .Stopping
+    true
+}
+
+priv fn close_turns(mut ledger: Ledger, session: SessionId) {
+    for i in 0..ledger.turns.len() {
+        if ledger.turns[i].session == session && turn_is_open(ledger.turns[i]) {
+            ledger.turns[i].phase = .Closing
+        }
+    }
+}
+
+priv fn find_open(ledger: Ledger, session: SessionId, id: TurnId) -> Option<u64> {
+    ledger.turns.find_index { turn => turn.id == id && turn.session == session && turn_is_open(turn) }
+}
+
+priv fn receive_turn(mut ledger: Ledger, move event: TurnEvent) {
+    let .Some(index) = find_open(ledger, event.session, event.turn) else { return }
+    if ledger.turns[index].phase == .Closing {
+        if event.kind is .StopRequested | .End(_) { let _ = ledger.turns.try_remove(index) }
+        if event.kind is .StopRequested { ledger.backlog.push_back(.Turn(move event)) }
+        return
+    }
+    let seen = move event
+    seen.kind = match move seen.kind {
+        .Accepted => {
+            ledger.turns[index].delivery = .Accepted
+            .Accepted
+        },
+        .StopFailed(message) => {
+            ledger.turns[index].phase = .Running
+            .StopFailed(move message)
+        },
+        .End(end) => {
+            ledger.turns[index].phase = .Ended
+            .End(end_as_seen(move end, ledger.turns[index].delivery))
+        },
+        other => move other,
+    }
+    ledger.backlog.push_back(.Turn(move seen))
+}
+
+priv fn end_as_seen(move end: TurnEnd, delivery: Delivery) -> TurnEnd {
+    match move end {
+        .Failed(failure) => .Failed(Failure { message: failure.message.clone(), cause: failure.cause, delivery }),
+        other => move other,
+    }
+}
+
+/// Queues the closing events for a loss, then the loss itself.
+priv fn lose(mut ledger: Ledger, lost: LostScope, message: str) {
+    let had_sessions = ledger.worker_use == .Conversations
+    // The editor has already let go of a closed turn, so it just disappears.
+    ledger.turns.retain { turn => turn.phase != .Closing || !lost.contains(turn.session) }
+    for i in 0..ledger.turns.len() {
+        let turn: view Turn = ledger.turns[i]
+        if !turn_is_open(turn) || !lost.contains(turn.session) { continue }
+        let failure = Failure { message: message.clone(), cause: .BackendLost, delivery: turn.delivery }
+        ledger.backlog.push_back(.Turn(TurnEvent {
+            session: turn.session.clone(), turn: turn.id, kind: .End(.Failed(failure))
+        }))
+        ledger.turns[i].phase = .Ended
+    }
+    if lost is .Backend {
+        for (id, kind) in std.mem.take(mut ledger.queries) {
+            ledger.backlog.push_back(.Reply { id, kind, result: .Err(message.clone()) })
+        }
+        ledger.worker_use = .Idle
+        ledger.lost = true
+    }
+    ledger.backlog.push_back(.Lost(Lost { r#scope: lost.clone(), message: message.clone(), had_sessions }))
+}

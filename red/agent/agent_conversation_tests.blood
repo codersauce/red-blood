@@ -1,0 +1,139 @@
+// From the tests in src/agent_conversation.rs.
+namespace red.agent
+
+test "a prompt shows without the context and recap that red sent with it" {
+    assert typed_prompt("Fix it") == "Fix it"
+    assert typed_prompt("Fix itActive editor context from file:///a: code") == "Fix it"
+    assert typed_prompt("${RECAP_PREFIX}\nUser: a$RECAP_FOLLOW_UP b \n") == " b"
+    assert typed_prompt("${RECAP_PREFIX}\nUser: a${RECAP_FOLLOW_UP}b${RECAP_FOLLOW_UP}c\n") == "c"
+    assert typed_prompt("$RECAP_PREFIX cut off") == ""
+}
+
+test "an inline request gets the recent discussion of its own folder" {
+    provide { std.sys.Host } {
+        let workspace = std.r#test.TempDir.with_prefix("red-agent")?
+        defer std.r#test.TempDir.close_quiet(move workspace)
+        let other = std.r#test.TempDir.with_prefix("red-agent")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let folder = std.path.OsPath.from_str(workspace.path())
+        let conversation = AgentConversationSnapshot.new("current-thread", workspace.path())
+        assert conversation.inline_discussion(folder).is_none()
+        for number in 0..10 { conversation.append_user("$number", "request-$number") }
+
+        let recent = conversation.inline_discussion(folder) ?? ""
+        assert !recent.contains("request-1")
+        assert recent.contains("request-2")
+        assert recent.contains("request-9")
+        assert recent.contains("current-thread")
+        assert conversation.inline_discussion(std.path.OsPath.from_str(other.path())).is_none()
+
+        conversation.append_agent_delta("last", "界".repeat(10_000))
+        let long = conversation.inline_discussion(folder) ?? ""
+        assert long.len() < 17 * 1024
+        assert long.contains("Earlier discussion")
+    }
+}
+
+test "a conversation from before the tools had a version can't rejoin its thread" {
+    let old = std.json.decode<AgentConversationSnapshot>("{\"thread_id\":\"old\",\"cwd\":\"/w\"}")?
+    assert old.tool_contract_version == 0
+    assert old.backend.is_none()
+    assert AgentConversationSnapshot.new("new", "/w").tool_contract_version == AGENT_TOOL_CONTRACT_VERSION
+}
+
+test "the transcript's limit counts characters, not bytes" {
+    let conversation = AgentConversationSnapshot.new("thread", "/w")
+    conversation.append_user("unicode", "界".repeat(MAX_TRANSCRIPT_CHARACTERS / 2))
+    conversation.append_agent_delta("answer", "Still within the limit")
+    assert conversation.items.len() == 2
+}
+
+test "the transcript drops the oldest messages" {
+    let conversation = AgentConversationSnapshot.new("thread", "/w")
+    for number in 0..MAX_TRANSCRIPT_ITEMS + 4 { conversation.append_user("$number", "message") }
+    assert conversation.items.len() == MAX_TRANSCRIPT_ITEMS
+    assert conversation.items[0].id == "red-user-4"
+}
+
+test "a message is dropped whole" {
+    let conversation = AgentConversationSnapshot.new("thread", "/w")
+    conversation.append_user("full", "a".repeat(MAX_TRANSCRIPT_CHARACTERS))
+    conversation.append_agent_delta("answer", "界")
+    assert conversation.items.len() == 1
+    assert conversation.items[0].text == "界"
+}
+
+test "a provider's messages replace red's own" {
+    let conversation = AgentConversationSnapshot.new("thread", "/w")
+    conversation.append_user("local", "Fix the parser")
+    conversation.append_agent_delta("local", "Done.")
+    conversation.reconcile(test_history(false, "native", [
+        .User { id: .Some("user"), text: .Some("Fix the parser") },
+        .Agent { id: .Some("first"), text: "Done." },
+        .Agent { id: .Some("second"), text: "" },
+        .Agent { id: .None, text: "Really." },
+    ]))
+    assert conversation.flat_transcript() == "You: Fix the parser\nAgent: Done.\n\nReally.\n"
+    assert conversation.items[0].id == "user"
+    assert conversation.items[1].id == "first"
+    assert conversation.items[1].turn_id == .Some("native")
+
+    conversation.reconcile(test_history(false, "empty", []))
+    assert conversation.items.len() == 2
+}
+
+test "annotations come back from the history, and dismissed ones don't" {
+    let conversation = AgentConversationSnapshot.new("thread", "/w")
+    conversation.reconcile(test_history(false, "turn", [
+        test_annotations([test_draft("a", .Some(1), "First"), test_draft("b", .Some(4), "Second"), test_draft("c", .None, "No start")]),
+        .Annotations(.Dismissed { ids: ["a"] }),
+    ]))
+    assert conversation.annotations.len() == 1
+    let record = conversation.annotations[0].clone()
+    assert record.id == "b"
+    assert record.session_id == "thread"
+    assert record.turn_id == "turn"
+    assert record.path == "original.rs"
+    assert record.start_line == 4
+    assert record.end_line == 4
+}
+
+test "red's own annotation knows better where it is" {
+    let conversation = AgentConversationSnapshot.new("thread", "/w")
+    conversation.annotations.push(test_annotation_record("a"))
+    conversation.reconcile(test_history(false, "turn", [test_annotations([test_draft("a", .Some(1), "Note")])]))
+    assert conversation.annotations == [test_annotation_record("a")]
+}
+
+test "the newest turns alone only fill an empty record" {
+    let recent = test_history(true, "turn", [test_annotations([test_draft("recent", .Some(3), "Note")])])
+    let saved = AgentConversationSnapshot.new("thread", "/w")
+    saved.annotations.push(test_annotation_record("saved"))
+    saved.reconcile(recent)
+    assert saved.annotations.len() == 1
+    assert saved.annotations[0].id == "saved"
+
+    let empty = AgentConversationSnapshot.new("thread", "/w")
+    empty.reconcile(recent)
+    assert empty.annotations.len() == 1
+    assert empty.annotations[0].id == "recent"
+}
+
+priv fn test_history(truncated: bool, turn: str, move items: Vec<RestoredItem>) -> RestoredHistory {
+    RestoredHistory { truncated, turns: [RestoredTurn { id: .Some(turn.clone()), items: move items }] }
+}
+
+priv fn test_annotations(move annotations: Vec<AnnotationDraft>) -> RestoredItem {
+    .Annotations(.Added { path: .Some("original.rs"), annotations: move annotations })
+}
+
+priv fn test_draft(id: str, start_line: Option<u64>, message: str) -> AnnotationDraft {
+    AnnotationDraft { id: id.clone(), start_line, end_line: .None, message: .Some(message.clone()) }
+}
+
+priv fn test_annotation_record(id: str) -> AgentAnnotationRecord {
+    AgentAnnotationRecord {
+        id: id.clone(), session_id: "thread", turn_id: "earlier", path: "renamed.rs", start_line: 8, end_line: 9,
+        message: "Note", expected_fingerprint: .Some(Vec.filled(32, 7))
+    }
+}

@@ -1,0 +1,243 @@
+// Random sessions recorded from src/agent_backend/ledger.rs, and what the port adds to it.
+// The recorder describes the steps in tools/recorder/red_parts/agents/ledger.rs.
+namespace red.agent
+
+/// A provider that a recording scripts.
+priv struct Replayed {
+    priv ledger: Ledger
+    priv running: bool
+    priv inbox: std.VecDeque<Event>
+}
+
+test "the ledger answers like every recorded session" {
+    provide { std.sys.Host } {
+        let sessions = agent_rows("ledger", 600)?
+        for number in 0..sessions.len() {
+            replay_session(number, sessions[number])?
+        }
+    }
+}
+
+test "a session is busy from its prompt until the editor has read the end" {
+    let ledger = Ledger.new()
+    let session = SessionId { raw: "a" }
+    send_test_command(mut ledger, test_prompt("a", 1))
+    assert ledger.turn(session) is .Some(turn) && turn.phase == .Running && turn.started_at == 7
+
+    send_test_command(mut ledger, .Stop { session: session.clone(), turn: test_turn(1) })
+    assert ledger.turn(session) is .Some(turn) && turn.phase == .Stopping
+    ledger.receive(test_turn_event("a", 1, .StopFailed("no")))
+    assert ledger.turn(session) is .Some(turn) && turn.phase == .Running
+
+    ledger.receive(test_turn_event("a", 1, .End(.Stopped)))
+    assert ledger.turn(session).is_some()
+    while !(ledger.next() is .Some(.Turn(event)) && event.kind is .End(_)) {}
+    assert ledger.turn(session).is_none()
+}
+
+test "a lost turn keeps its session busy until the loss itself is read" {
+    let ledger = Ledger.new()
+    let session = SessionId { raw: "a" }
+    send_test_command(mut ledger, test_prompt("a", 1))
+    send_test_command(mut ledger, test_prompt("b", 2))
+    ledger.receive(.Lost(Lost { r#scope: .Session(session.clone()), message: "gone" }))
+    assert ledger.next() is .Some(.Turn(_))
+    assert ledger.turn(session) is .Some(turn) && turn.phase == .Ended
+    assert ledger.next() is .Some(.Lost(_))
+    assert ledger.turn(session).is_none()
+    assert ledger.turn(SessionId { raw: "b" }).is_some()
+}
+
+test "the editor lets go of a closed session at once" {
+    let ledger = Ledger.new()
+    let session = SessionId { raw: "a" }
+    send_test_command(mut ledger, test_prompt("a", 1))
+    send_test_command(mut ledger, .Close { session: session.clone() })
+    assert ledger.turn(session).is_none()
+}
+
+priv fn replay_session(number: u64, session: std.json.Value) needs { std.r#test.Asserts } fails { NotFound } {
+    let agent = Replayed { ledger: Ledger.new(), running: false, inbox: std.VecDeque.new() }
+    for i in 0..session.len() {
+        let step = at(session, i)?
+        let seen = replay_step(mut agent, step)?
+        let expected = at(step, step.len() - 1)?.encode()
+        let has_events = agent.ledger.has_events() || !agent.inbox.is_empty()
+        let actual = "[${agent.ledger.is_running(agent.running)},${agent.ledger.has_unread_loss()},$has_events]"
+        std.r#test.assert_msg(seen, "session $number, step $i: ${step.encode()}")
+        std.r#test.assert_msg(actual == expected, "session $number, step $i: ${step.encode()} gave $actual")
+    }
+}
+
+/// Whether the ledger did what the recording says.
+priv fn replay_step(mut agent: Replayed, step: std.json.Value) -> bool fails { NotFound } {
+    match text_at(step, 0)? {
+        "runs" => agent.running = at(step, 1)?.as_bool().get()?,
+        "event" => agent.inbox.push_back(recorded_event(at(step, 1)?)?),
+        "shutdown" => {
+            agent.inbox.clear()
+            agent.ledger.reset()
+        },
+        "read" | "drain" => {
+            let expected = at(step, 1)?
+            let told: Vec<str> = []
+            while text_at(step, 0)? == "drain" || told.is_empty() {
+                let .Some(event) = next_replayed(mut agent) else { break }
+                told.push(tell_event(event))
+            }
+            if told.len() != expected.len() { return false }
+            for i in 0..told.len() {
+                if told[i] != at(expected, i)?.encode() { return false }
+            }
+        },
+        _ => return replay_command(mut agent, step)?,
+    }
+    true
+}
+
+priv fn next_replayed(mut agent: Replayed) -> Option<Event> {
+    loop {
+        if agent.ledger.next() is .Some(event) { return .Some(event.clone()) }
+        let event = agent.inbox.pop_front()?
+        agent.ledger.receive(move event)
+    }
+}
+
+priv fn replay_command(mut agent: Replayed, step: std.json.Value) -> bool fails { NotFound } {
+    let went = at(step, step.len() - 2)?
+    let command = recorded_command(step)?
+    let result: Result<(), AgentError> = match went {
+        .List(_) => {
+            let text = text_at(went, 1)?
+            .Err(if text_at(went, 0)? == "gone" { .Gone(text) } else { .Unavailable(text) })
+        },
+        _ => .Ok(()),
+    }
+    let sent = agent.ledger.begin(command, agent.running, 7)
+    let .Some(open) = move sent else { return went.is_null() }
+    agent.ledger.settle(move open, result)
+    !went.is_null()
+}
+
+priv fn recorded_command(step: std.json.Value) -> Command fails { NotFound } {
+    let cwd = std.path.OsPath.from_str("/w")
+    match text_at(step, 0)? {
+        "ensure" => .Ensure { root: cwd },
+        "new" => .NewSession { cwd, model: .None },
+        "restore" => .Restore { cwd, saved: SavedSession { session: test_session("a"), backend: .Codex, contract: .None, model: .None } },
+        "prompt" => test_prompt(text_at(step, 1)?, at(step, 2)?.as_u64().get()?),
+        "stop" => .Stop { session: test_session(text_at(step, 1)?), turn: test_turn(at(step, 2)?.as_u64().get()?) },
+        "close" => .Close { session: test_session(text_at(step, 1)?) },
+        "inline" => .InlineStart { request: "r", cwd, prompt: "p", context: "c" },
+        _ => {
+            let query: Query = match recorded_kind(text_at(step, 2)?) {
+                .DefaultModel => .DefaultModel { cwd },
+                .ListModels => .ListModels,
+                .SetModel => .SetModel { session: test_session("a"), selection: ModelSelection { model: "m", effort: .None } },
+                .ListSessions => .ListSessions(SessionQuery { cwd, r#scope: .All, query: "", exclude_session_id: .None, search_contents: false }),
+                .PreviewSession => .PreviewSession { cwd, session: test_session("a") },
+                .CommitMessage => .CommitMessage { cwd, prompt: "p" },
+            }
+            .Ask { id: QueryId { number: at(step, 1)?.as_i64().get()? }, query: move query }
+        },
+    }
+}
+
+priv fn recorded_event(told: std.json.Value) -> Event fails { NotFound } {
+    match text_at(told, 0)? {
+        "created" => .Session(.Created { session: test_session(text_at(told, 1)?) }),
+        "inline" => .Inline(.AnswerDelta { request: "r", text: "t" }),
+        "reply" => .Reply {
+            id: QueryId { number: at(told, 1)?.as_i64().get()? },
+            kind: recorded_kind(text_at(told, 2)?), result: .Err(text_at(told, 3)?)
+        },
+        "lost" => {
+            let lost: LostScope = if at(told, 1)?.is_null() { .Backend } else { .Session(test_session(text_at(told, 1)?)) }
+            .Lost(Lost { r#scope: move lost, message: text_at(told, 2)?, had_sessions: at(told, 3)?.as_bool().get()? })
+        },
+        _ => test_turn_event(text_at(told, 1)?, at(told, 2)?.as_u64().get()?, recorded_turn_kind(told)?),
+    }
+}
+
+priv fn recorded_turn_kind(told: std.json.Value) -> TurnEventKind fails { NotFound } {
+    match text_at(told, 3)? {
+        "accepted" => .Accepted,
+        "delta" => .Delta("d"),
+        "message" => .MessageDone("m"),
+        "activity" => .Activity(.Thought),
+        "stopping" => .StopRequested,
+        "refused" => .StopFailed("s"),
+        "done" => .End(.Completed(.EndTurn)),
+        "done otherwise" => .End(.Completed(.Other("why"))),
+        "stopped" => .End(.Stopped),
+        _ => .End(.Failed(Failure {
+            message: text_at(told, 4)?, cause: .Agent,
+            delivery: if at(told, 6)?.as_bool().get()? { .Accepted } else { .Unconfirmed }
+        })),
+    }
+}
+
+priv fn recorded_kind(name: str) -> QueryKind {
+    match name {
+        "DefaultModel" => .DefaultModel,
+        "ListModels" => .ListModels,
+        "SetModel" => .SetModel,
+        "ListSessions" => .ListSessions,
+        "PreviewSession" => .PreviewSession,
+        _ => .CommitMessage,
+    }
+}
+
+/// An event as the recorder writes it.
+priv fn tell_event(event: Event) -> str {
+    match event {
+        .Session(.Created { session }) => "[\"created\",\"${session.raw}\"]",
+        .Inline(_) => "[\"inline\"]",
+        .Reply { id, kind, result } => {
+            let message = if result is .Err(text) { text.clone() } else { "" }
+            "[\"reply\",${id.number},\"${red.text.variant_name.variant_name(kind)}\",\"$message\"]"
+        },
+        .Lost(lost) => {
+            let where_lost = if lost.r#scope is .Session(session) { "\"${session.raw}\"" } else { "null" }
+            "[\"lost\",$where_lost,\"${lost.message}\",${lost.had_sessions}]"
+        },
+        .Turn(turn) => "[\"turn\",\"${turn.session.raw}\",${turn.turn.uuid.lo},${tell_turn_kind(turn.kind)}]",
+        _ => "unexpected",
+    }
+}
+
+priv fn tell_turn_kind(kind: TurnEventKind) -> str {
+    let name = match kind {
+        .Accepted => "accepted",
+        .Delta(_) => "delta",
+        .MessageDone(_) => "message",
+        .Activity(_) => "activity",
+        .StopRequested => "stopping",
+        .StopFailed(_) => "refused",
+        .End(.Completed(.EndTurn)) => "done",
+        .End(.Completed(.Other(_))) => "done otherwise",
+        .End(.Stopped) => "stopped",
+        .End(.Failed(failure)) => {
+            return "\"failed\",\"${failure.message}\",${failure.cause == .BackendLost},${failure.delivery == .Accepted}"
+        },
+    }
+    "\"$name\""
+}
+
+priv fn send_test_command(mut ledger: Ledger, move command: Command) {
+    let .Some(sent) = ledger.begin(command, true, 7) else { return }
+    ledger.settle(move sent, .Ok(()))
+}
+
+priv fn test_prompt(session: str, turn: u64) -> Command {
+    let prompt = Prompt { text: "p", context: .None, recap: .None }
+    .Prompt { session: test_session(session), turn: test_turn(turn), prompt: move prompt }
+}
+
+priv fn test_turn_event(session: str, turn: u64, move kind: TurnEventKind) -> Event {
+    .Turn(TurnEvent { session: test_session(session), turn: test_turn(turn), kind: move kind })
+}
+
+priv fn test_session(raw: str) -> SessionId { SessionId { raw: raw.clone() } }
+
+priv fn test_turn(number: u64) -> TurnId { TurnId { uuid: std.Uuid { hi: 0, lo: number } } }

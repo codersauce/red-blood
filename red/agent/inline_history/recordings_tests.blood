@@ -1,0 +1,142 @@
+// Compares saved inline conversations and transcripts with recordings of Rust red. The recorder describes
+// the rows in tools/recorder/red_parts/agents/history.rs.
+namespace red.agent
+
+test "inline histories are checked, described and saved like in the recordings" {
+    provide { std.sys.Host } {
+        let rows = agent_rows("inline_histories", 700)?
+        for i in 0..rows.len() { check_history(i, rows[i])? }
+    }
+}
+
+test "a change is summed up like in the recordings, and a lone CR doesn't crash" {
+    provide { std.sys.Host } {
+        let crashes: u64 = 0
+        for row in agent_rows("change_summaries", 300)? {
+            let summary = InlineChangeSummary.new(text_at(row, 0)?, text_at(row, 1)?)
+            if at(row, 2)?.is_null() {
+                crashes += 1
+                continue
+            }
+            // Rust red also counts wrong when a lone CR doesn't crash it.
+            if text_at(row, 1)?.contains("c\r") { continue }
+            check_agent_row(row, agent_json(summary), at(row, 2)?)
+        }
+        assert crashes > 0
+    }
+}
+
+test "conversations grow and come back like in the recordings" {
+    provide { std.sys.Host } {
+        for row in agent_rows("conversations", 400)? {
+            let conversation = std.json.decode<AgentConversationSnapshot>(at(row, 0)?.encode())?
+            let steps = at(row, 1)?
+            for i in 0..steps.len() { replay_conversation(mut conversation, at(steps, i)?)? }
+            check_agent_row(row, agent_json(conversation), at(row, 2)?)
+            check_agent_row(row, .Str(conversation.flat_transcript()), at(row, 3)?)
+        }
+    }
+}
+
+test "prompts lose what red added like in the recordings" {
+    provide { std.sys.Host } {
+        for row in agent_rows("typed_prompts", 200)? {
+            check_agent_row(row, .Str(typed_prompt(text_at(row, 0)?)), at(row, 1)?)
+        }
+    }
+}
+
+priv fn check_history(
+    number: u64, row: std.json.Value
+) needs { std.r#test.Asserts } fails { NotFound, std.json.Bad } {
+    let saved = at(row, 0)?
+    let expected = at(row, 2)?
+    let history = undecoded_history(saved)?
+    let refusal: std.json.Value = match (try history.validate()) {
+        .Ok(_) => .Null,
+        .Err(error) => .Str(error.message),
+    }
+    std.r#test.assert_msg(same_json(refusal, expected), "history $number: ${refusal.encode()}, expected ${expected.encode()}")
+    std.r#test.assert_msg(history.saved_bytes() == at(row, 1)?.as_u64().get()?, "history $number has ${history.saved_bytes()} bytes")
+    std.r#test.assert_msg(history.encode().len() == history.saved_bytes(), "history $number counts its bytes wrong")
+    let encoded = std.json.Value.parse(history.encode())?
+    std.r#test.assert_msg(same_json(encoded, saved), "history $number: ${encoded.encode()}")
+
+    let shown = at(row, 3)?
+    let index: u64 = 0
+    for conversation in history.conversations() {
+        for turn in conversation.turns {
+            let actual = tell_inline_turn(turn)
+            let told = at(shown, index)?
+            std.r#test.assert_msg(same_json(actual, told), "history $number, turn $index:\n${actual.encode()}\n${told.encode()}")
+            index += 1
+        }
+    }
+    history.recover()
+    std.r#test.assert_msg(same_json(std.json.Value.parse(history.encode())?, at(row, 4)?), "history $number after a start")
+}
+
+/// Like `decode`, but takes invalid ones too.
+priv fn undecoded_history(saved: std.json.Value) -> InlineHistory fails { std.json.Bad } {
+    let wire = std.json.decode<SavedInlineHistory>(saved.encode())?
+    let history = InlineHistory.default()
+    for conversation in wire.conversations { history.add_conversation(conversation.clone()) }
+    wire.sources.for_each { id, source => add_history_source(mut history, id, source) }
+    move history
+}
+
+priv fn tell_inline_turn(turn: InlineHistoryTurn) -> std.json.Value {
+    let parent: std.json.Value = match turn.parent_comment {
+        .Some(context) => json_list([.Str(context.agent_context()), .Str(context.prompt_context())]),
+        .None => .Null,
+    }
+    json_list([
+        .Str(turn.status()), .Str(turn.answer_text()), .Str(turn.proposal_description()), .Str(turn.change_diff()),
+        .Bool(turn.has_code_change()), parent,
+        json_list([std.json.Value.from_u64(outcome.change_count()) for outcome in turn.agent_outcomes]),
+    ])
+}
+
+priv fn replay_conversation(
+    mut conversation: AgentConversationSnapshot, step: std.json.Value
+) fails { NotFound } {
+    match text_at(step, 0)? {
+        "user" => conversation.append_user(text_at(step, 1)?, text_at(step, 2)?),
+        "agent" => conversation.append_agent_delta(text_at(step, 1)?, text_at(step, 2)?),
+        _ => {
+            let turns: Vec<RestoredTurn> = []
+            let told = at(step, 2)?
+            for i in 0..told.len() {
+                let turn = at(told, i)?
+                let items: Vec<RestoredItem> = []
+                for j in 0..at(turn, 1)?.len() { items.push(recorded_item(at(at(turn, 1)?, j)?)?) }
+                turns.push(RestoredTurn { id: at(turn, 0)?.as_str(), items: move items })
+            }
+            let truncated = at(step, 1)?.as_bool().get()?
+            conversation.reconcile(RestoredHistory { truncated, turns: move turns })
+        },
+    }
+}
+
+priv fn recorded_item(told: std.json.Value) -> RestoredItem fails { NotFound } {
+    match text_at(told, 0)? {
+        "user" => .User { id: at(told, 1)?.as_str(), text: at(told, 2)?.as_str() },
+        "agent" => .Agent { id: at(told, 1)?.as_str(), text: text_at(told, 2)? },
+        "added" => {
+            let annotations: Vec<AnnotationDraft> = []
+            for i in 0..at(told, 2)?.len() {
+                let draft = at(at(told, 2)?, i)?
+                annotations.push(AnnotationDraft {
+                    id: text_at(draft, 0)?, start_line: at(draft, 1)?.as_u64(), end_line: at(draft, 2)?.as_u64(),
+                    message: at(draft, 3)?.as_str()
+                })
+            }
+            .Annotations(.Added { path: at(told, 1)?.as_str(), annotations: move annotations })
+        },
+        _ => {
+            let ids: Vec<str> = []
+            for i in 0..at(told, 1)?.len() { ids.push(text_at(at(told, 1)?, i)?) }
+            .Annotations(.Dismissed { ids: move ids })
+        },
+    }
+}

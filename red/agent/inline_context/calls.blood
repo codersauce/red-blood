@@ -1,0 +1,152 @@
+// What an inline request may read, and how the pane describes it. From src/inline_context.rs.
+namespace red.agent
+
+/// The only tools of an inline request besides the ones that submit its result.
+@derive(Eq)
+pub enum InlineContextCall {
+    ListFiles
+    SearchFiles { query: str }
+    /// Lines count from one.
+    ReadFile { path: str, start_line: u64, line_count: u64 }
+    ReadGitDiff { path: str }
+}
+
+priv const INLINE_READ_LINES: u64 = 200
+priv const MAX_CONTEXT_QUERY_BYTES: u64 = 1024
+
+/// Texts longer than this get cut in a description.
+priv const MAX_DESCRIPTION_BYTES: u64 = 512
+
+pub fn InlineContextCall.parse(name: str, arguments: std.json.Value) -> InlineContextCall fails { ToolError } {
+    if !arguments.is_object() { fail ToolError { message: "inline context arguments must be an object" } }
+    if arguments.get_view("tool").is_some() {
+        fail ToolError { message: "inline context arguments cannot override the tool name" }
+    }
+    let call = read_context_call(name, arguments) catch {
+        ArgumentError { .. } => fail ToolError { message: "unsupported or invalid inline context tool" }
+    }
+    match call {
+        .SearchFiles { query } if query.is_empty() || query.len() > MAX_CONTEXT_QUERY_BYTES => {
+            fail ToolError { message: "invalid search query" }
+        },
+        .ReadFile { start_line, line_count, .. } if start_line == 0 || line_count == 0 || line_count > INLINE_READ_LINES => {
+            fail ToolError { message: "read_file requires a positive start_line and 1–200 lines" }
+        },
+        _ => {},
+    }
+    move call
+}
+
+pub fn InlineContextCall.path(call: InlineContextCall) -> Option<str> {
+    match call {
+        .ReadFile { path, .. } => .Some(path.clone()),
+        .ReadGitDiff { path } => .Some(path.clone()),
+        _ => .None,
+    }
+}
+
+/// One line for the user about what the agent looked at.
+pub fn InlineContextCall.describe_result(call: InlineContextCall, value: std.json.Value) -> str {
+    let source = if value.get_view("revision") is .Some(field) && field.as_u64() is .Some(revision) {
+        "editor revision $revision"
+    } else {
+        "disk"
+    }
+    let path = json_text(value, "path") ?? ""
+    let description = match call {
+        .ListFiles => "Listed project files",
+        .SearchFiles { query } => "Searched project for ${red.text.debug_string(query)}",
+        .ReadFile { .. } => "Read $path:${json_shown(value, "start_line")}–${json_shown(value, "end_line")} · $source",
+        .ReadGitDiff { .. } => {
+            let commit = json_text(value, "base_commit") ?? ""
+            "Compared $path with HEAD ${first_characters(commit, 12)} · $source"
+        },
+    }
+    let line = red.text.unicode_utils.first_prompt_line(bounded_prefix(description, MAX_DESCRIPTION_BYTES))
+    without_hidden_characters(line)
+}
+
+/// The tools of `parse`, as a provider announces them.
+pub fn inline_context_definitions() -> Vec<std.json.Value> {
+    [
+        tool_definition(
+            "list_files",
+            "List readable project files without changing editor focus. Respects ignores and sensitive-file exclusions.",
+            "{}",
+            .None
+        ),
+        tool_definition(
+            "search_files",
+            "Search literal text in project files. Unsaved editor buffers override disk. Results use one-based file lines and may be truncated.",
+            "{\"query\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": 1024}}",
+            .Some(["query"])
+        ),
+        tool_definition(
+            "read_file",
+            "Read up to 200 lines of a project file without opening it. Unsaved buffer text is authoritative. Returned line numbers are file-relative, not target-relative.",
+            """
+            {"path": {"type": "string"},
+             "start_line": {"type": "integer", "minimum": 1},
+             "line_count": {"type": "integer", "minimum": 1, "maximum": 200}}
+            """,
+            .Some(["path"])
+        ),
+        tool_definition(
+            "read_git_diff",
+            "Compare one tracked file at HEAD with its current editor text, including unsaved changes. Returns a bounded unified diff and the exact base commit. Does not modify Git or the editor.",
+            "{\"path\": {\"type\": \"string\"}}",
+            .Some(["path"])
+        ),
+    ]
+}
+
+priv fn read_context_call(name: str, arguments: std.json.Value) -> InlineContextCall fails { ArgumentError } {
+    match name {
+        "list_files" => {
+            read_shape(arguments, tool_shape([], [])) { _, _ => {} }?
+            .ListFiles
+        },
+        "search_files" => .SearchFiles { query: read_only_text(arguments, "query")? },
+        "read_file" => {
+            let path = ""
+            let start_line: u64 = 1
+            let line_count = INLINE_READ_LINES
+            let optional: Vec<str> = ["start_line", "line_count"]
+            read_shape(arguments, tool_shape(["path", "start_line", "line_count"], move optional)) { name, field =>
+                match name {
+                    "path" => path = read_text(field)?,
+                    "start_line" => start_line = read_usize(field)?,
+                    _ => line_count = read_usize(field)?,
+                }
+            }?
+            .ReadFile { path: move path, start_line, line_count }
+        },
+        "read_git_diff" => .ReadGitDiff { path: read_only_text(arguments, "path")? },
+        _ => fail unknown_argument("variant", name, []),
+    }
+}
+
+/// Cuts at a whole character.
+priv fn bounded_prefix(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    text[..text.floor_char_boundary(limit)].clone()
+}
+
+priv fn without_hidden_characters(text: str) -> str {
+    let result = ""
+    for c in text.chars() {
+        if c != '\n' && !is_hidden_character(c) { result.push_char(c) }
+    }
+    move result
+}
+
+priv fn json_text(value: std.json.Value, name: str) -> Option<str> {
+    let .Some(.Str(text)) = value.get_view(name) else { return .None }
+    .Some(text.clone())
+}
+
+/// A missing value reads as null, as when serde_json indexes one.
+priv fn json_shown(value: std.json.Value, name: str) -> str {
+    let .Some(field) = value.get_view(name) else { return "null" }
+    field.encode()
+}
