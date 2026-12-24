@@ -1,0 +1,235 @@
+// Project search tests from src/plugin/runtime.rs.
+namespace red.plugin
+
+test "Project search cancels pending debounce when picker closes" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let count = pending_timeout_count(runtime)
+        load_bundled(mut runtime, "project_search")?
+        let handle = open_project_search(mut runtime, "null", [])?
+        let _ = call_picker(mut runtime, handle, .Query("needle"))?
+        assert pending_timeout_count(runtime) == count + 1
+        let assert .Call { call: .UpdatePickerItems { id, items }, .. } = next_effect(mut runtime)?
+        assert id == handle.value && items.is_empty()
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePickerStatus { id: status, .. }, .. } && status == handle.value
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePickerBadges { id: badges, .. }, .. } && badges == handle.value
+        let _ = call_picker(mut runtime, handle, .Cancelled)?
+        assert pending_timeout_count(runtime) == count
+        assert runtime.picker_plugin(handle).is_none()
+        assert !call_picker(mut runtime, handle, .Query("stale"))?
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Project search recreates a restored export without stealing focus" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "project_search")?
+        notify(mut runtime, "editor:panes_restore", r#"{"panels":[{"id":"project-search-results","visible":true}]}"#)?
+        let storage = storage_request(mut runtime, "project_search", "exported_panel")
+        resolve(mut runtime, storage, """
+            {"value":{"items":[],"query":"needle","hidden":false,"ignored":false,"follow":false,
+            "regex":true,"preview":true,"truncated":false}}
+            """)?
+        let assert .Call { call: .CreatePanel { id, .. }, .. } = next_effect(mut runtime)?
+        assert id == "project-search-results"
+        let assert .Call { call: .UpdatePanel { id: updated, .. }, .. } = next_effect(mut runtime)?
+        assert updated == "project-search-results"
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Project search deactivation cancels debounce and releases picker" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let count = pending_timeout_count(runtime)
+        load_bundled(mut runtime, "project_search")?
+        let handle = open_project_search(mut runtime, "null", [])?
+        let _ = call_picker(mut runtime, handle, .Query("needle"))?
+        assert pending_timeout_count(runtime) == count + 1
+        run_deactivate_all(mut runtime)?
+        assert pending_timeout_count(runtime) == count
+        assert runtime.picker_plugin(handle).is_none()
+        drain_requests(mut runtime)
+    }
+}
+
+test "Project search native query supersedes an owned request" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "project_search")?
+        let handle = open_project_search(mut runtime, "null", [])?
+        let id = search_query(mut runtime, handle, "first")?
+        let _ = call_picker(mut runtime, handle, .Query("second"))?
+        assert collect_requests(mut runtime).any({ request =>
+            request is .Call { call: .CancelWorkspaceSearch(cancelled), .. } && cancelled == id
+        })
+        assert !answer_request(mut runtime, id, std.json.Value.parse("{}")?)?
+        let _ = call_picker(mut runtime, handle, .Cancelled)?
+        drain_requests(mut runtime)
+    }
+}
+
+test "Project search badges follow scope toggles before any query" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "project_search")?
+        let handle = open_project_search(mut runtime, "null", [])?
+        let toggles: Vec<(str, Vec<str>)> = [
+            ("toggle_hidden", ["+hidden"]),
+            ("toggle_ignored", ["+hidden", "+ignored"]),
+            ("toggle_all", []),
+            ("toggle_all", ["+hidden", "+ignored"]),
+            ("toggle_regex", ["literal", "+hidden", "+ignored"]),
+            ("toggle_follow", ["literal", "+hidden", "+ignored", "+symlinks"]),
+            ("reset_filters", [])
+        ]
+        for toggle in toggles {
+            picker_action(mut runtime, handle, toggle.0, .None, "")?
+            let last: Option<Vec<str>> = .None
+            for request in collect_requests(mut runtime) {
+                if request is .Call { call: .UpdatePickerBadges { id, badges }, .. } && id == handle.value {
+                    last = .Some(badges.clone())
+                }
+            }
+            assert last.get()? == toggle.1
+        }
+        let _ = call_picker(mut runtime, handle, .Cancelled)?
+        drain_requests(mut runtime)
+    }
+}
+
+test "Project search restores filters and resets the current query" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "project_search")?
+        let filters = r#"{"hidden":true,"ignored":true,"follow":true,"regex":false}"#
+        let handle = open_project_search(mut runtime, filters, ["literal", "+hidden", "+ignored", "+symlinks"])?
+        let _ = call_picker(mut runtime, handle, .Query("needle"))?
+        drain_requests(mut runtime)
+        picker_action(mut runtime, handle, "reset_filters", .None, "needle")?
+        let requests = collect_requests(mut runtime)
+        let cleared = std.json.Value.parse(r#"{"hidden":false,"ignored":false,"follow":false,"regex":true}"#)?
+        assert requests.any({ request =>
+            request is .Call { owner, call: .SetStorage { key, value }, .. }
+                && owner == "project_search" && key == "filters" && same_host_json(cleared, value)
+        })
+        assert requests.any({ request =>
+            request is .Call { call: .SearchWorkspaceContent(options), .. }
+                && options.query.pattern == "needle" && options.query.regex
+                && options.query.visibility == red.search.Visibility {}
+        })
+    }
+}
+
+test "Project search displays workspace results without process permissions" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "project_search")?
+        let handle = open_project_search(mut runtime, "null", [])?
+        let request = search_query(mut runtime, handle, "needle")?
+        let path = std.path.join(std.path.resolve(".")?, "notes.txt")
+        let preview = """
+            {"path":${std.json.encode(path)},"line":2,"column":5,"matches":[[5,11]]}
+            """
+        let row = """
+            {"id":"test-row","label":"notes.txt","kind":"FileMatch","annotation":":3:6",
+            "detail":"😀 needle","detail_matches":[[2,8]],"preview":$preview,
+            "data":{"preview":$preview,"location":{"path":${std.json.encode(path)},
+            "line":2,"column":5,"column_encoding":"utf8-byte"}}}
+            """
+        let first = std.json.Value.parse("{\"request_id\":${request.get()},\"item\":$row}")?
+        assert run_plugin_listeners(mut runtime, "project_search", "workspace_search:first_match", first).is_empty()
+        assert collect_requests(mut runtime).any({ effect =>
+            effect is .Call { call: .UpdatePickerItems { id, items }, .. }
+                && id == handle.value && items.len() == 1 && items[0].id == "test-row"
+        })
+        resolve(mut runtime, request, """
+            {"preview_enabled":true,"items":[$row],"total":1,"truncated":false,"error":""}
+            """)?
+        let item = completed_search_item(collect_requests(mut runtime), handle)?
+        assert item.label == "notes.txt"
+        assert item.preview.is_some()
+        picker_action(mut runtime, handle, "toggle_preview", .Some(item.clone()), "needle")?
+        check_search_preview(mut runtime, handle)?
+        let _ = call_picker(mut runtime, handle, .Selected(move item))?
+        let saved = expect_storage(mut runtime, "project_search", "history_by_cwd")
+        assert same_host_json(std.json.Value.parse(r#"{".":["needle"]}"#)?, saved)
+        expect_picker_close(mut runtime, handle)
+        let assert .Call { call: .OpenLocation { location, target }, .. } = next_effect(mut runtime)?
+        assert location.path == path
+        assert target == .Current
+        assert runtime.picker_plugin(handle).is_none()
+        assert !call_picker(mut runtime, handle, .Query("stale"))?
+    }
+}
+
+priv fn open_project_search(
+    mut runtime: Runtime,
+    filters: str,
+    expected: Vec<str>
+) -> red.config.PickerHandle needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    call_command(mut runtime, "ProjectSearch")?
+    let cwd = expect_config(mut runtime, "cwd")
+    resolve(mut runtime, cwd, r#"{"value":"."}"#)?
+    let history = storage_request(mut runtime, "project_search", "history_by_cwd")
+    resolve(mut runtime, history, r#"{"value":{}}"#)?
+    let saved = storage_request(mut runtime, "project_search", "filters")
+    resolve(mut runtime, saved, "{\"value\":$filters}")?
+    let assert .Call { owner, call: .OpenPicker { title, items, options }, reply: .Picker(handle) }
+        = next_effect(mut runtime)?
+    assert owner == "project_search"
+    assert title == "Find in Files"
+    assert items.is_empty()
+    assert options.external_filter
+    assert options.badges == expected
+    assert options.actions.any({ action => action.action == "export" })
+    handle
+}
+
+priv fn search_query(
+    mut runtime: Runtime,
+    handle: red.config.PickerHandle,
+    query: str
+) -> RequestId needs { PluginHost, std.sys.Clock.TestControl } fails { Error, NotFound, std.json.Bad } {
+    let _ = call_picker(mut runtime, handle, .Query(query.clone()))?
+    std.sys.Clock.Test.advance(std.time.millis(120))
+    notify_due_timers(mut runtime)?
+    for request in collect_requests(mut runtime) {
+        if request is .Call { call: .SearchWorkspaceContent(options), reply: .Result(id), .. }
+            && options.query.pattern == query { return id }
+    }
+    fail NotFound {}
+}
+
+priv fn completed_search_item(
+    requests: Vec<PluginRequest>,
+    handle: red.config.PickerHandle
+) -> red.config.PickerItem fails { NotFound } {
+    for request in requests {
+        if request is .Call { call: .UpdatePickerItems { id, items }, .. }
+            && id == handle.value && !items.is_empty() { return items[0].clone() }
+    }
+    fail NotFound {}
+}
+
+priv fn check_search_preview(
+    mut runtime: Runtime,
+    handle: red.config.PickerHandle
+) needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Call { call: .UpdatePickerItems { id, items }, .. } = next_effect(mut runtime)?
+    assert id == handle.value
+    assert items.all({ item => item.preview.is_none() })
+    let assert .Call { call: .UpdatePickerStatus { id: status, .. }, .. } = next_effect(mut runtime)?
+    assert status == handle.value
+    let assert .Call { call: .UpdatePickerBadges { id: updated, badges }, .. } = next_effect(mut runtime)?
+    assert updated == handle.value
+    assert badges.is_empty()
+}

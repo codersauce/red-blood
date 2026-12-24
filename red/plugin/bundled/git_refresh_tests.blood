@@ -1,0 +1,462 @@
+// Git scheduler tests from src/plugin/git_refresh_tests.rs. A scripted mailbox
+// replaces the shell executable and its release file. Timers are delivered by ID.
+namespace red.plugin
+
+priv const GOOD_STATUS: str = "# branch.oid abcd\0# branch.head main\0? pending.txt\0"
+// Each poll can dispatch another Git job. A missing event must fail the test.
+priv const REFRESH_POLLS: u64 = 100
+
+priv struct RefreshPlan {
+    priv starts: u64 = 0
+    priv completions: u64 = 0
+    priv stats: Vec<str> = []
+    priv blocked: Set<u64> = Set.new()
+    priv released: bool = false
+    priv missing: bool = false
+    priv response: str
+    priv code: u8 = 0
+    priv next_root: str = ""
+}
+
+priv linear struct GitHarness {
+    priv root: std.r#test.TempDir
+    priv runtime: Runtime
+    priv plan: Shared<Mutex<RefreshPlan>>
+    priv dashboard: Option<WorkspaceModel> = .None
+}
+
+priv layer RefreshPrograms(
+    move script: Shared<Mutex<ProgramScript>>,
+    move plan: Shared<Mutex<RefreshPlan>>
+): PluginPrograms needs { PluginPrograms } {
+    fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error } {
+        let args = [arg.to_str() ?? "" for arg in spec.argv[1..]]
+        let cwd = if spec.cwd is .Some(dir) { dir.to_str_lossy() } else { "." }
+        let program = PluginPrograms.start(move spec)?
+        let assert .Recorded(id) = program
+        plan.with_mutex { state => fake_git(mut state, script, id, args, cwd) }
+        program
+    }
+
+    fn next(program: PluginProgram) -> Option<red.system.children.Event> fails { red.system.children.Error } {
+        let assert .Recorded(id) = program
+        plan.with_mutex { state =>
+            if state.released && state.blocked.remove(id) {
+                status_response(mut state, script, id)
+            }
+        }
+        PluginPrograms.next(program)?
+    }
+
+    fn stop(program: PluginProgram) {
+        let assert .Recorded(id) = program
+        if plan.with_mutex({ state => state.blocked.remove(id) }) {
+            finish_fake_git(script, id, .Signal(9))
+        }
+        PluginPrograms.stop(program)
+    }
+
+    ..
+}
+
+test "Git refresh slow scan survives poll ticks and finishes" {
+    let script = Shared.new_mutex(ProgramScript {})
+    let plan = Shared.new_mutex(RefreshPlan { response: GOOD_STATUS })
+    provide { BundledHost, RecordedPrograms(script.share()), RefreshPrograms(move script, plan.share()) } {
+        let h = GitHarness.new(move plan)?
+        defer GitHarness.close(move h)
+        let stale_poll = h.text("poll_timer")?
+        h.refresh()?
+        h.wait { harness, _ => harness.starts() == 1 }?
+        let process = h.state("process")?
+        notify(mut h.runtime, "test:age", r#"{"ms":20000}"#)?
+        for _ in 0u64..4 { h.timer(stale_poll)? }
+        assert h.state("process")? == process
+        assert h.text("poll_timer")? == ""
+        assert h.state("refresh_pending")? == .Bool(false)
+        assert h.starts() == 1
+        h.release()?
+        assert h.completions() == 1
+        assert h.state("state")?.get("head")? == .Str("main")
+        assert h.delay()? >= 180000
+        assert h.text("poll_timer")? != ""
+        run_deactivate_all(mut h.runtime)?
+    }
+}
+
+test "Git refresh coalesces explicit and debounced requests" {
+    let script = Shared.new_mutex(ProgramScript {})
+    let plan = Shared.new_mutex(RefreshPlan { response: GOOD_STATUS })
+    provide { BundledHost, RecordedPrograms(script.share()), RefreshPrograms(move script, plan.share()) } {
+        let h = GitHarness.new(move plan)?
+        defer GitHarness.close(move h)
+        h.refresh()?
+        h.wait { harness, _ => harness.starts() == 1 }?
+        let process = h.state("process")?
+        for _ in 0u64..20 {
+            h.refresh()?
+            notify(mut h.runtime, "file:saved", "{}")?
+        }
+        let timer = h.text("refresh_timer")?
+        h.timer(timer)?
+        assert h.state("process")? == process
+        assert h.state("refresh_pending")? == .Bool(true)
+        assert h.starts() == 1
+        h.release()?
+        assert h.starts() == 2
+        assert h.completions() == 2
+        assert h.state("refresh_pending")? == .Bool(false)
+        h.timer(timer)?
+        assert h.starts() == 2
+        run_deactivate_all(mut h.runtime)?
+    }
+}
+
+test "Git refresh idle polls back off and explicit refresh is immediate" {
+    let script = Shared.new_mutex(ProgramScript {})
+    let plan = Shared.new_mutex(RefreshPlan { response: GOOD_STATUS })
+    provide { BundledHost, RecordedPrograms(script.share()), RefreshPrograms(move script, plan.share()) } {
+        let h = GitHarness.new(move plan)?
+        defer GitHarness.close(move h)
+        h.refresh()?
+        h.release()?
+        let delay = h.delay()?
+        assert delay >= 5000
+        for _ in 0u64..5 {
+            let minimum_delay = std.num.min(delay * 2, 60000)
+            let timer = h.text("poll_timer")?
+            h.timer(timer)?
+            h.idle()?
+            delay = h.delay()?
+            assert delay >= minimum_delay
+        }
+        let starts = h.starts()
+        h.refresh()?
+        h.idle()?
+        assert h.starts() == starts + 1
+        assert h.delay()? >= 5000
+        run_deactivate_all(mut h.runtime)?
+    }
+}
+
+test "Git refresh only scans statistics for sections with tracked changes" {
+    let script = Shared.new_mutex(ProgramScript {})
+    let plan = Shared.new_mutex(RefreshPlan { response: GOOD_STATUS })
+    provide { BundledHost, RecordedPrograms(script.share()), RefreshPrograms(move script, plan.share()) } {
+        let h = GitHarness.new(move plan)?
+        defer GitHarness.close(move h)
+        call_command(mut h.runtime, "GitDashboard")?
+        h.release()?
+        assert h.stats() == 0
+        let cases: Vec<(str, bool, u64)> = [("M.", true, 1), (".M", false, 2)]
+        for entry in cases {
+            let (code, cached, count) = entry
+            h.plan.with_mutex { state =>
+                state.response = "# branch.head main\01 $code N... 100644 100644 100644 abc def tracked.txt\0"
+            }
+            h.refresh()?
+            h.wait { harness, state =>
+                harness.stats() == count && state.get_view("stats_process") is .Some(.Str(""))
+            }?
+            assert h.plan.with_mutex({ state => state.stats[state.stats.len() - 1].contains("--cached") }) == cached
+        }
+        h.plan.with_mutex { state => state.response = "# branch.head main\0" }
+        h.refresh()?
+        h.idle()?
+        assert h.text("stats_process")? == ""
+        assert h.stats() == 2
+        run_deactivate_all(mut h.runtime)?
+    }
+}
+
+test "Git refresh failed output preserves the last successful status" {
+    let script = Shared.new_mutex(ProgramScript {})
+    let plan = Shared.new_mutex(RefreshPlan { response: GOOD_STATUS })
+    provide { BundledHost, RecordedPrograms(script.share()), RefreshPrograms(move script, plan.share()) } {
+        let h = GitHarness.new(move plan)?
+        defer GitHarness.close(move h)
+        call_command(mut h.runtime, "GitDashboard")?
+        h.release()?
+        let good = h.state("state")?
+        let output = h.state("status_output")?
+        let previous_delay = h.delay()?
+        h.plan.with_mutex { state =>
+            state.response = "# branch.head wrong\0"
+            state.code = 1
+        }
+        h.refresh()?
+        h.idle()?
+        assert h.state("state")? == good
+        assert h.state("status_output")? == output
+        assert h.delay()? >= std.num.min(previous_delay * 2, 60000)
+        let assert .Some(dashboard) = h.dashboard
+        assert dashboard.status.starts_with("Git status stale:")
+        assert dashboard.rows.any({ row => row.path == .Some("pending.txt") })
+
+        h.plan.with_mutex { state => state.code = 0 }
+        h.refresh()?
+        let process = h.text("process")?
+        notify(mut h.runtime, "process:$process", """
+            {"type":"error","plugin_name":"git","process_id":"$process",
+            "message":"raw process output exceeds the limit"}
+            """)?
+        h.idle()?
+        assert h.state("state")? == good
+        assert h.dashboard is .Some(stale) && stale.status.contains("raw process output")
+        recover_status(mut h, good)?
+        run_deactivate_all(mut h.runtime)?
+    }
+}
+
+test "Git refresh spawn failure keeps a retry timer" {
+    let script = Shared.new_mutex(ProgramScript {})
+    let plan = Shared.new_mutex(RefreshPlan { response: GOOD_STATUS })
+    provide { BundledHost, RecordedPrograms(script.share()), RefreshPrograms(move script, plan.share()) } {
+        let h = GitHarness.new(move plan)?
+        defer GitHarness.close(move h)
+        h.refresh()?
+        h.release()?
+        let good = h.state("state")?
+        h.plan.with_mutex { state => state.missing = true }
+        // Use a structured failure so the blocked runtime is closed on mismatch.
+        if (try h.refresh()).is_ok() {
+            fail Error { message: "GitRefresh accepted the missing fake-git executable" }
+        }
+        assert h.text("process")? == ""
+        assert h.text("poll_timer")? != ""
+        assert h.state("state")? == good
+        h.plan.with_mutex { state => state.missing = false }
+        let poll = h.text("poll_timer")?
+        h.timer(poll)?
+        h.idle()?
+        assert h.completions() == 2
+        run_deactivate_all(mut h.runtime)?
+    }
+}
+
+test "Git refresh repository change and shutdown discard stale events" {
+    let script = Shared.new_mutex(ProgramScript {})
+    let plan = Shared.new_mutex(RefreshPlan { response: GOOD_STATUS })
+    provide { BundledHost, RecordedPrograms(script.share()), RefreshPrograms(move script, plan.share()) } {
+        let h = GitHarness.new(move plan)?
+        defer GitHarness.close(move h)
+        let old_poll = h.text("poll_timer")?
+        h.refresh()?
+        h.wait { harness, _ => harness.starts() == 1 }?
+        let old = h.text("process")?
+        let next = bundled_directory()?
+        defer std.r#test.TempDir.close_quiet(move next)
+        std.sys.Fs.make_dir_all(next.join(".git")?)?
+        h.plan.with_mutex { state => state.next_root = next.path().clone() }
+        notify(mut h.runtime, "test:root", "{\"value\":${std.json.encode(next.path())}}")?
+        h.refresh()?
+        notify(mut h.runtime, "process:$old", """
+            {"type":"stdout","plugin_name":"git","process_id":"$old","line":"# branch.head stale\\u0000"}
+            """)?
+        notify(mut h.runtime, "process:$old", """
+            {"type":"exit","plugin_name":"git","process_id":"$old","code":1}
+            """)?
+        h.wait { _, state =>
+            state.get_view("state") is .Some(status) && status.get_view("head") is .Some(.Str("next"))
+        }?
+        assert std.path.resolve(h.text("root")?)? == std.path.resolve(next.path())?
+        h.timer(old_poll)?
+        let poll = h.text("poll_timer")?
+        run_deactivate_all(mut h.runtime)?
+        h.timer(poll)?
+        wait_shutdown(mut h.runtime, false)?
+    }
+}
+
+test "Git refresh shutdown cancels a blocked scan and pending refresh" {
+    let script = Shared.new_mutex(ProgramScript {})
+    let plan = Shared.new_mutex(RefreshPlan { response: GOOD_STATUS })
+    provide { BundledHost, RecordedPrograms(script.share()), RefreshPrograms(move script, plan.share()) } {
+        let h = GitHarness.new(move plan)?
+        defer GitHarness.close(move h)
+        h.refresh()?
+        h.wait { harness, _ => harness.starts() == 1 }?
+        h.refresh()?
+        notify(mut h.runtime, "file:saved", "{}")?
+        assert h.state("refresh_pending")? == .Bool(true)
+        run_deactivate_all(mut h.runtime)?
+        wait_shutdown(mut h.runtime, true)?
+        assert h.starts() == 1
+        assert h.completions() == 0
+    }
+}
+
+priv fn fake_git(
+    mut state: RefreshPlan,
+    script: Shared<Mutex<ProgramScript>>,
+    id: u64,
+    args: Vec<str>,
+    cwd: str
+) {
+    // Like PluginPrograms.Live, report ENOENT through the child mailbox.
+    if state.missing {
+        launch_failed(script, id)
+        return
+    }
+    program_event(script, id, .Started)
+    match args[0] {
+        "rev-parse" => program_line(script, id, if args.len() > 1 && args[1] == "--show-toplevel" { cwd } else { ".git" }),
+        "status" => {
+            if cwd == state.next_root {
+                program_event(script, id, .Output {
+                    stream: .Stdout,
+                    message: red.system.children.Message { bytes: b"# branch.head next\0", boundary: .Complete }
+                })
+            } else {
+                state.starts += 1
+                let _ = state.blocked.insert(id)
+                return
+            }
+        },
+        "diff" if args.len() > 1 && args[1] == "--numstat" => state.stats.push(std.text.join(args, " ")),
+        _ => {},
+    }
+    finish_fake_git(script, id, .Code(0))
+}
+
+priv fn status_response(mut state: RefreshPlan, script: Shared<Mutex<ProgramScript>>, id: u64) {
+    program_event(script, id, .Output {
+        stream: .Stdout,
+        message: red.system.children.Message { bytes: std.bytes.of_str(state.response), boundary: .Complete }
+    })
+    state.completions += 1
+    finish_fake_git(script, id, .Code(state.code))
+}
+
+priv fn finish_fake_git(script: Shared<Mutex<ProgramScript>>, id: u64, status: std.sys.Exit) {
+    program_event(script, id, .Finished(red.system.children.Completion {
+        status: .Some(status), error: .None, input_error: .None,
+        stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+    }))
+}
+
+priv fn GitHarness.new(move plan: Shared<Mutex<RefreshPlan>>) -> GitHarness
+    needs { PluginHost } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    errdefer Shared.release_mutex(move plan)
+    let root = bundled_directory()?
+    errdefer std.r#test.TempDir.close_quiet(move root)
+    std.sys.Fs.make_dir_all(root.join(".git")?)?
+    let command = root.join("fake-git")?
+    let permissions: std.BTreeMap<str, red.config.PluginPermissions> = std.BTreeMap.new()
+    permissions.insert("git", red.config.PluginPermissions { process: [command.clone()] })
+    let runtime = Runtime.new(move permissions, red.assets.Bundled.open()?)
+    errdefer Runtime.close(move runtime)
+    let path = "red-bundled:///plugins/git.lua"
+    let source = red.assets.bundled_plugin_contents(mut runtime.bundled, path).get()?.to_owned()
+    let entry = source.replace("program = \"git\"", "program = ${std.json.encode(command)}")
+    entry.push("\n")
+    entry.push("""
+        red.on("test:age",function(_,event) red.state.status_started_ms = red.time.now() - event.ms end)
+        red.on("test:root",function(_,event) M.git_cwd_loaded(event) end)
+        """)
+    runtime.load_lua_at("git", path, entry)?
+    configure_git(mut runtime, root.path())?
+    GitHarness { runtime: move runtime, root: move root, plan: move plan }
+}
+
+priv fn GitHarness.close(move h: GitHarness) needs { PluginHost } {
+    let GitHarness { runtime, plan, root, .. } = move h
+    Runtime.close(move runtime)
+    Shared.release_mutex(move plan)
+    std.r#test.TempDir.close_quiet(move root)
+}
+
+priv fn GitHarness.state(mut h: GitHarness, key: str) -> std.json.Value
+    needs { lua.Vm } fails { Error, NotFound } {
+    lua_state(mut h.runtime, "git")?.get(key)?
+}
+
+priv fn GitHarness.text(mut h: GitHarness, key: str) -> str needs { lua.Vm } fails { Error, NotFound } {
+    h.state(key)?.as_str().get()?
+}
+
+priv fn GitHarness.delay(mut h: GitHarness) -> i64 needs { lua.Vm } fails { Error, NotFound } {
+    h.state("poll_delay_ms")?.as_i64().get()?
+}
+
+priv fn GitHarness.starts(h: GitHarness) -> u64 { h.plan.with_mutex { state => state.starts } }
+
+priv fn GitHarness.completions(h: GitHarness) -> u64 { h.plan.with_mutex { state => state.completions } }
+
+priv fn GitHarness.stats(h: GitHarness) -> u64 { h.plan.with_mutex { state => state.stats.len() } }
+
+priv fn GitHarness.timer(mut h: GitHarness, id: str) needs { PluginHost } fails { Error, std.json.Bad } {
+    notify(mut h.runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(id)}}")?
+}
+
+priv fn GitHarness.refresh(mut h: GitHarness) needs { PluginHost } fails { Error } {
+    call_command(mut h.runtime, "GitRefresh")?
+}
+
+priv fn GitHarness.wait(mut h: GitHarness, ready: (GitHarness, std.json.Value) -> bool)
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound } {
+    for _ in 0u64..REFRESH_POLLS {
+        pump_process_events(mut h.runtime)?
+        while h.runtime.try_recv_request() is .Some(request) {
+            if request is .Call { call: .UpdateWorkspace { id, model }, .. } {
+                assert id == "git-dashboard"
+                h.dashboard = .Some(model.clone())
+            }
+        }
+        let state = lua_state(mut h.runtime, "git")?
+        if ready(h, state) { return }
+    }
+    fail Error { message: "Git scheduler did not settle" }
+}
+
+priv fn GitHarness.idle(mut h: GitHarness)
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound } {
+    h.wait { _, state => state.get_view("process") is .Some(.Str("")) }?
+}
+
+priv fn GitHarness.release(mut h: GitHarness)
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound } {
+    h.plan.with_mutex { state => state.released = true }
+    h.idle()?
+}
+
+// Even identical output must clear the stale banner after a failed recovery launch.
+priv fn recover_status(mut h: GitHarness, good: std.json.Value)
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    h.plan.with_mutex { state =>
+        state.response = GOOD_STATUS
+        state.missing = true
+    }
+    let poll = h.text("poll_timer")?
+    let failed = try {
+        h.timer(poll)?
+        false
+    } catch {
+        Error { .. } => true,
+        _ => ?,
+    }
+    if !failed {
+        fail Error { message: "poll callback accepted the missing fake-git executable" }
+    }
+    assert h.text("status_error")? != ""
+    h.plan.with_mutex { state => state.missing = false }
+    let retry = h.text("poll_timer")?
+    h.timer(retry)?
+    h.idle()?
+    assert h.state("state")? == good
+    assert h.text("status_error")? == ""
+    assert h.dashboard is .Some(dashboard) && !dashboard.status.contains("stale")
+}
+
+priv fn wait_shutdown(mut runtime: Runtime, check_timers: bool)
+    needs { PluginHost, std.r#test.Asserts } fails { Error } {
+    for _ in 0u64..REFRESH_POLLS {
+        pump_process_events(mut runtime)?
+        if check_timers {
+            assert runtime.host.detached_timers.is_empty()
+            assert pending_timeout_count(runtime) == 0
+        }
+        if runtime.processes.active_process_count("git") == 0 { return }
+    }
+    fail Error { message: "shutdown left a Git process alive" }
+}

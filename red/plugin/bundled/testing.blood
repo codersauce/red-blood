@@ -1,0 +1,459 @@
+// Bundled Lua fixtures from src/plugin/runtime.rs. Each runtime has its own dispatcher.
+namespace red.plugin
+
+priv bundle BundledHost = {
+    ModuleTestFiles, lua.Vm, std.sys.Clock.Test, PluginClock.Live, TimerRandom, std.sys.Env.Empty
+}
+
+@derive(Copy)
+priv enum GitStart { Cwd, Config, Info }
+
+@derive(Recorded)
+priv struct DashboardRow { priv call: WorkspaceRow }
+
+@derive(Recorded)
+priv struct DashboardLine { priv call: WorkspaceDocumentLine }
+
+priv fn load_bundled(mut runtime: Runtime, name: str) needs { PluginHost } fails { Error } {
+    let path = "red-bundled:///plugins/$name.lua"
+    let .Some(source) = red.assets.bundled_plugin_contents(mut runtime.bundled, path) else {
+        fail Error { message: "Missing bundled plugin $path" }
+    }
+    let entry = source.to_owned()
+    runtime.load_lua_at(name, path, entry)?
+}
+
+priv fn notify(
+    mut runtime: Runtime,
+    event: str,
+    payload: str
+) needs { PluginHost } fails { Error, std.json.Bad } {
+    for failure in run_listeners(mut runtime, event, std.json.Value.parse(payload)?) {
+        fail failure.1.clone()
+    }
+}
+
+priv fn resolve(
+    mut runtime: Runtime,
+    id: RequestId,
+    payload: str
+) needs { PluginHost } fails { Error, std.json.Bad } {
+    let _ = answer_request(mut runtime, id, std.json.Value.parse(payload)?)?
+}
+
+priv fn drain_requests(mut runtime: Runtime) {
+    while runtime.try_recv_request().is_some() {}
+}
+
+priv fn lua_state(mut runtime: Runtime, name: str) -> std.json.Value
+    needs { lua.Vm } fails { Error, NotFound } {
+    let slot = lua_slot(runtime.registry, name).get()?
+    let .Some(record) = exchange_record(mut runtime.registry, slot, .None) else { fail NotFound {} }
+    defer close_record(exchange_record(mut runtime.registry, slot, .Some(move record)))
+    let .Some(plugin) = record.plugin.take() else { fail NotFound {} }
+    defer restore_plugin(mut record, move plugin)
+    let value = lua_field(mut plugin.state, plugin.red, "state")?
+    defer release_value(mut plugin.state, value)
+    data_to_json(read_data(mut plugin.state, value)?)
+}
+
+priv fn fire_timeout(mut runtime: Runtime, id: str) needs { PluginHost } fails { Error, std.json.Bad } {
+    cancel_test_timeout(mut runtime, id)
+    notify(mut runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(id)}}")?
+}
+
+priv fn picker_action(
+    mut runtime: Runtime,
+    handle: red.config.PickerHandle,
+    action: str,
+    item: Option<red.config.PickerItem>,
+    query: str
+) needs { PluginHost } fails { Error } {
+    let _ = call_picker(mut runtime, handle, .Action {
+        action: action.clone(), item: item.clone(), query: query.clone()
+    })?
+}
+
+priv fn sample_indent_layout() -> ViewportLayout {
+    ViewportLayout {
+        width: 80, height: 24, content_top: 0, content_start: 0, content_width: 80,
+        vtop: 0, vleft: 0, skipcol: 0, wrap: false,
+        cursor: PluginCursor { x: 0, y: 2, lsp_character: 0 }, screen_row: 0,
+        indentation: ViewportIndentation { shift_width: 4, tab_width: 4, shift_stops: .None },
+        indentation_key: "", line_count: 5, revision: 1, file: .None
+    }
+}
+
+priv fn sample_indent_rows() -> Vec<ViewportRow> {
+    indent_rows(["fn main() {", "    if ok {", "        call();", "    }", "}"])
+}
+
+// Rust's partial JSON omits indent_width. The typed snapshot requires it.
+// The sample rows use spaces only, so the leading byte count gives their width.
+priv fn indent_rows(lines: Vec<str>) -> Vec<ViewportRow> {
+    let rows: Vec<ViewportRow> = []
+    for line in lines {
+        let row = snapshot_row(rows.len(), line, line.len())
+        while row.indent_width < line.len() && line.byte(row.indent_width) == ' ' {
+            row.indent_width += 1
+        }
+        rows.push(move row)
+    }
+    move rows
+}
+
+priv fn publish_layout(mut runtime: Runtime, layout: ViewportLayout, rows: Vec<ViewportRow>) {
+    runtime.set_viewport_snapshot(ViewportSnapshot {
+        buffer_index: 3, window_id: .None, layout: .Some(layout.clone()), rows: rows.clone()
+    })
+}
+
+priv fn publish_theme(mut runtime: Runtime, theme: red.theme.Theme) {
+    runtime.set_editor_snapshot(EditorSnapshot {
+        buffers: [], size: (80, 24), vtop: 0, vleft: 0, skipcol: 0,
+        wrap: false, cx: 0, cy: 0, vx: 0
+    }, theme)
+}
+
+priv fn storage_request(
+    mut runtime: Runtime,
+    plugin: str,
+    expected: str
+) -> RequestId needs { std.r#test.Asserts } {
+    let assert .Some(.Call { owner, call: .GetStorage(key), reply: .Result(id) }) = runtime.try_recv_request()
+    assert owner == plugin
+    assert key == expected
+    id
+}
+
+priv fn collect_requests(mut runtime: Runtime) -> Vec<PluginRequest> {
+    let requests: Vec<PluginRequest> = []
+    while runtime.try_recv_request() is .Some(request) { requests.push(move request) }
+    move requests
+}
+
+priv fn notify_due_timers(mut runtime: Runtime) needs { PluginHost } fails { Error, std.json.Bad } {
+    for callback in runtime.poll_timer_callbacks() {
+        if callback is .TimeoutCallback(id) {
+            notify(mut runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(id)}}")?
+        }
+    }
+}
+
+priv fn open_picker_handle(mut runtime: Runtime) -> red.config.PickerHandle
+    needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Call { call: .OpenPicker { .. }, reply: .Picker(handle), .. } = next_effect(mut runtime)?
+    handle
+}
+
+priv fn check_busy(
+    mut runtime: Runtime,
+    handle: red.config.PickerHandle,
+    expected: bool
+) needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Call { call: .UpdatePickerBusy { id, busy }, .. } = next_effect(mut runtime)?
+    assert id == handle.value
+    assert busy == expected
+}
+
+priv fn check_picker_status(
+    mut runtime: Runtime,
+    handle: red.config.PickerHandle,
+    expected: Option<str>
+) needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Call { call: .UpdatePickerStatus { id, status }, .. } = next_effect(mut runtime)?
+    assert id == handle.value
+    if expected.is_some() { assert status == expected }
+}
+
+priv fn picker_items(mut runtime: Runtime, handle: red.config.PickerHandle) -> Vec<red.config.PickerItem>
+    needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Call { call: .UpdatePickerItems { id, items }, .. } = next_effect(mut runtime)?
+    assert id == handle.value
+    items
+}
+
+priv fn single_timer(mut runtime: Runtime)
+    needs { PluginHost, std.r#test.Asserts } fails { Error, std.json.Bad } {
+    let callbacks = runtime.poll_timer_callbacks()
+    assert callbacks.len() == 1
+    let assert .TimeoutCallback(id) = callbacks[0]
+    notify(mut runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(id)}}")?
+}
+
+// Find the first matching request without consuming the requests after it.
+priv fn find_reply(
+    mut runtime: Runtime,
+    matches: HostCall -> bool
+) -> RequestId fails { NotFound } {
+    while runtime.try_recv_request() is .Some(request) {
+        if request is .Call { call, reply: .Result(id), .. } && matches(call) { return id }
+    }
+    fail NotFound {}
+}
+
+priv fn tree_action(mut runtime: Runtime, payload: str)
+    needs { PluginHost } fails { Error, std.json.Bad } {
+    notify(mut runtime, "panel:event:neotree", payload)?
+}
+
+priv fn listing_request(mut runtime: Runtime, expected: str) -> RequestId fails { NotFound } {
+    find_reply(mut runtime, { call => call is .ListDirectory(path) && path == expected })?
+}
+
+priv fn tree_rows(mut runtime: Runtime) -> Vec<PanelRow> needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Call { call: .UpdatePanel { id, rows }, .. } = next_effect(mut runtime)?
+    assert id == "neotree"
+    rows
+}
+
+priv fn padded_index(index: u64, width: u64) -> str {
+    let value = ""
+    value.push_u64_pad_start(index, width, std.text.Char('0'))
+    move value
+}
+
+priv fn bundled_directory() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/plugin/bundled")?, "workspace")?
+}
+
+priv fn git_runtime() -> Runtime needs { red.assets.Data } fails { std.Malformed } {
+    let permissions: std.BTreeMap<str, red.config.PluginPermissions> = std.BTreeMap.new()
+    permissions.insert("git", red.config.PluginPermissions { process: ["git"] })
+    Runtime.new(move permissions, red.assets.Bundled.open()?)
+}
+
+priv fn load_git_runtime(root: str) -> Runtime
+    needs { PluginHost } fails { Error, NotFound, std.json.Bad, std.Malformed } {
+    let runtime = git_runtime()?
+    errdefer Runtime.close(move runtime)
+    load_bundled(mut runtime, "git")?
+    configure_git(mut runtime, root)?
+    move runtime
+}
+
+priv fn git_start_request(request: PluginRequest) -> (GitStart, RequestId) fails { NotFound } {
+    let .Call { call, reply: .Result(id), .. } = request else { fail NotFound {} }
+    match call {
+        .GetConfig(.Some("cwd")) => (.Cwd, id),
+        .GetConfig(.None) => (.Config, id),
+        .GetEditorInfo => (.Info, id),
+        _ => fail NotFound {},
+    }
+}
+
+priv fn git_requests(mut runtime: Runtime) -> (RequestId, RequestId, RequestId)
+    fails { NotFound } {
+    let cwd: Option<RequestId> = .None
+    let config: Option<RequestId> = .None
+    let info: Option<RequestId> = .None
+    for _ in 0u64..3 {
+        let request = next_effect(mut runtime)?
+        let (kind, id) = git_start_request(request)?
+        match kind {
+            .Cwd => cwd = .Some(id),
+            .Config => config = .Some(id),
+            .Info => info = .Some(id),
+        }
+    }
+    (cwd.get()?, config.get()?, info.get()?)
+}
+
+priv fn configure_git(mut runtime: Runtime, root: str)
+    needs { PluginHost } fails { Error, NotFound, std.json.Bad } {
+    configure_git_options(mut runtime, root, r#"{"value":{"executable":"red","plugin_config":{}}}"#)?
+}
+
+priv fn configure_git_options(mut runtime: Runtime, root: str, options: str)
+    needs { PluginHost } fails { Error, NotFound, std.json.Bad } {
+    let (cwd, config, info) = git_requests(mut runtime)?
+    resolve(mut runtime, cwd, "{\"value\":${std.json.encode(root)}}")?
+    resolve(mut runtime, config, options)?
+    resolve(mut runtime, info, """
+        {"theme":{"style":{"fg":null,"bg":null,"bold":false,"italic":false},
+        "ui_style":{"muted":{"fg":null,"bg":null,"bold":false,"italic":false},
+        "popup_title":{"fg":null,"bg":null,"bold":false,"italic":false}},"colors":{}}}
+        """)?
+}
+
+priv fn pump_process_events(mut runtime: Runtime) needs { PluginHost } fails { Error } {
+    for event in runtime.poll_process_events() {
+        let .Some(id) = json_text_field(event, "process_id") else { continue }
+        for failure in run_listeners(mut runtime, "process:$id", event) {
+            fail failure.1.clone()
+        }
+    }
+}
+
+// A worker notifies the editor when a child has output. Bound both a missing
+// wakeup and a loop that keeps receiving events without reaching its goal.
+priv const GIT_WAKE_LIMIT: u64 = 1000
+
+priv fn git_wake(wake: std.sync.Channel<bool>) fails { Error } {
+    if wake.recv_timeout(EXIT_WAIT_NS).is_err() {
+        fail Error { message: "timed out waiting for Git" }
+    }
+}
+
+priv fn git_effect(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    matches: PluginRequest -> bool
+) -> PluginRequest needs { PluginHost } fails { Error } {
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        while runtime.try_recv_request() is .Some(request) {
+            if matches(request) { return move request }
+        }
+        git_wake(wake)?
+    }
+    fail Error { message: "Git request did not arrive" }
+}
+
+priv fn git_model(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    matches: WorkspaceModel -> bool
+) -> WorkspaceModel needs { PluginHost, std.r#test.Asserts } fails { Error } {
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        while runtime.try_recv_request() is .Some(request) {
+            if request is .Call { call: .UpdateWorkspace { id, model }, .. } {
+                assert id == "git-dashboard"
+                if matches(model) { return model.clone() }
+            }
+        }
+        git_wake(wake)?
+    }
+    fail Error { message: "Git dashboard did not reach expected state" }
+}
+
+priv fn git_idle(mut runtime: Runtime, wake: std.sync.Channel<bool>) needs { PluginHost } fails { Error } {
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        drain_requests(mut runtime)
+        if runtime.processes.active_process_count("git") == 0 { return }
+        git_wake(wake)?
+    }
+    fail Error { message: "Git did not finish" }
+}
+
+priv fn git_run(root: str, move args: Vec<str>) needs { std.sys.Process }
+    fails { Error, std.Malformed, std.sys.IoError } {
+    let _ = git_output(root, move args)?
+}
+
+priv fn git_output(root: str, move args: Vec<str>) -> str needs { std.sys.Process }
+    fails { Error, std.Malformed, std.sys.IoError } {
+    let command = std.sys.command("git")
+    command.args = move args
+    command.cwd = root.clone()
+    command.timeout_ns = EXIT_WAIT_NS
+    let output = std.sys.run_bytes(command, 0)?
+    if output.status != .Code(0) || output.truncated {
+        fail Error { message: "git ${std.text.join(command.args, " ")}: ${std.text.from_utf8_lossy(output.stderr)}" }
+    }
+    std.text.from_utf8(output.stdout)?
+}
+
+priv fn git_initial_commit(root: str, subject: str) needs { std.sys.Process }
+    fails { Error, std.Malformed, std.sys.IoError } {
+    git_run(root, [
+        "-c", "user.name=Red Test", "-c", "user.email=red@example.test", "commit", "-qm", subject.clone()
+    ])?
+}
+
+priv fn git_row_action(mut runtime: Runtime, action: str, row: WorkspaceRow)
+    needs { PluginHost } fails { Error, std.json.Bad } {
+    let data = DashboardRow { call: row.clone() }.recorded()
+    notify(mut runtime, "workspace:event:git-dashboard", """
+        {"action":"$action","focus":"rows","row":${std.json.encode(data)}}
+        """)?
+}
+
+priv fn git_menu(mut runtime: Runtime, action: str) needs { PluginHost } fails { Error, std.json.Bad } {
+    notify(mut runtime, "workspace:event:git-dashboard", "{\"action\":\"$action\",\"row\":null}")?
+}
+
+priv fn git_picker(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    expected: str
+) -> (red.config.PickerHandle, Vec<red.config.PickerItem>, PickerOptions)
+    needs { GitTest } fails { Error } {
+    let effect = git_effect(mut runtime, wake, { r => r is .Call { call: .OpenPicker { .. }, .. } })?
+    let assert .Call { owner, call: .OpenPicker { title, items, options }, reply: .Picker(handle) } = effect
+    assert owner == "git"
+    assert title == expected
+    (handle, move items, move options)
+}
+
+priv fn choose_git(mut runtime: Runtime, title: str, choice: str)
+    needs { GitTest } fails { NotFound, Error } {
+    let assert .Call { call: .OpenPicker { title: actual, items, .. }, reply: .Picker(handle), .. }
+        = next_effect(mut runtime)?
+    assert actual == title
+    let index = items.find_index({ item => item.id == choice }).get()?
+    let _ = call_picker(mut runtime, handle, .Selected(items[index].clone()))?
+}
+
+priv fn dashboard_row(model: WorkspaceModel, id: str) -> WorkspaceRow fails { NotFound } {
+    let i = model.rows.find_index({ row => row.id == id }).get()?
+    model.rows[i].clone()
+}
+
+priv fn git_commit(root: str, subject: str) needs { std.sys.Process }
+    fails { Error, std.Malformed, std.sys.IoError } {
+    git_run(root, [
+        "-c", "user.name=Red Test", "-c", "user.email=red@example.test",
+        "-c", "commit.gpgsign=false", "commit", "-qm", subject.clone()
+    ])?
+}
+
+priv fn open_git_dashboard_commit(mut runtime: Runtime, wake: std.sync.Channel<bool>, subject: str)
+    needs { GitTest } fails { Error, NotFound, std.json.Bad } {
+    git_idle(mut runtime, wake)?
+    notify(mut runtime, "workspace:event:git-dashboard", r#"{"action":"l","focus":"rows","row":null}"#)?
+    let (log, commits, _) = git_picker(mut runtime, wake, "Git log")?
+    let index = commits.find_index({ item => item.label.contains(subject) }).get()?
+    assert call_picker(mut runtime, log, .Selected(commits[index].clone()))?
+    let (handle, actions, _) = git_picker(mut runtime, wake, commits[index].label)?
+    assert actions[0].id == "Open"
+    assert actions.any({ item => item.id == "Cherry-pick" })
+    assert actions.any({ item => item.id == "Revert" })
+    assert !actions.any({ item => item.id == "Show details" })
+    assert call_picker(mut runtime, handle, .Selected(actions[0].clone()))?
+}
+
+priv fn select_git_dashboard_commit_file(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    row: WorkspaceRow
+) -> WorkspaceDocument needs { GitTest } fails { Error, NotFound, std.json.Bad } {
+    git_row_action(mut runtime, "down", row)?
+    std.sys.Clock.Test.advance(std.time.millis(70))
+    notify_due_timers(mut runtime)?
+    let path = row.path.clone().get()?
+    let model = git_model(mut runtime, wake, { m =>
+        m.detail_document is .Some(doc) && doc.path == path
+    })?
+    model.detail_document.get()?
+}
+
+// Several Git tests check the last update in a single process poll.
+priv fn dashboard_update(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    matches: WorkspaceModel -> bool
+) needs { GitTest } fails { Error } {
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        let found = false
+        while runtime.try_recv_request() is .Some(request) {
+            if request is .Call { call: .UpdateWorkspace { model, .. }, .. } { found = matches(model) }
+        }
+        if found { return }
+        git_wake(wake)?
+    }
+    fail Error { message: "missing Git dashboard update" }
+}

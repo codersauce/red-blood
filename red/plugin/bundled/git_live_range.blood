@@ -1,0 +1,129 @@
+// GitDiff from src/plugin/runtime.rs. Hold delivery of cat-file events instead
+// of sleeping in a shell wrapper, so the bundled program can run unchanged.
+namespace red.plugin
+
+priv layer HoldBlob(move blob: Shared<Mutex<Option<PluginProgram>>>): PluginPrograms needs { PluginPrograms } {
+    fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error } {
+        let hold = spec.argv.len() > 1 && (spec.argv[1].to_str() ?? "") == "cat-file"
+        let program = PluginPrograms.start(move spec)?
+        if hold { blob.with_mutex { slot => slot = .Some(program) } }
+        program
+    }
+
+    fn next(program: PluginProgram) -> Option<red.system.children.Event> fails { red.system.children.Error } {
+        if blob.with_mutex({ slot => slot == .Some(program) }) { return .None }
+        PluginPrograms.next(program)?
+    }
+
+    ..
+}
+
+priv fn check_diff_range(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q", "-b", "main"])?
+    let notes = repository.join("notes.txt")?
+    let other = repository.join("z.txt")?
+    std.sys.write_text(notes, "alpha\nbeta\n")?
+    git_run(root, ["add", "notes.txt"])?
+    std.sys.write_text(other, "alpha\nBETA\n")?
+    git_run(root, ["add", "z.txt"])?
+    git_commit(root, "base")?
+    std.sys.write_text(notes, "alpha\nBETA\n")?
+    git_run(root, ["add", "notes.txt"])?
+    git_commit(root, "head")?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDiff HEAD~1 HEAD -- notes.txt")?
+    preview_before(mut runtime, wake, root)?
+    leave_range(mut runtime, wake)?
+    std.sys.write_text(notes, "alpha\nBETA\ngamma\n")?
+    std.sys.write_text(other, "alpha\nBETA\nother file\n")?
+    call_command(mut runtime, "GitDiff working")?
+    preview_after(mut runtime, wake, root, notes)?
+}
+
+priv fn preview_before(mut runtime: Runtime, wake: std.sync.Channel<bool>, root: str)
+    needs { GitTest } fails { Error, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let model = git_model(mut runtime, wake, { m =>
+        m.paired_columns && m.rows.any({ row => row.id == "range:notes.txt" })
+            && m.detail_document is .Some(doc) && doc.path == "notes.txt"
+            && doc.lines.any({ l => l.kind == "removed" && l.text == "beta" })
+            && doc.lines.any({ l => l.kind == "added" && l.text == "BETA" })
+    })?
+    assert model.header.any({ s => s.text.contains("HEAD~1 HEAD") })
+    assert model.actions.any({ a => a.hint.id == "p" })
+    assert !model.actions.any({ a => a.hint.id == "s" })
+
+    let before = git_output(root, ["status", "--porcelain=v1", "-z"])?
+    notify(mut runtime, "workspace:event:git-dashboard", r#"{"action":"v","focus":"detail","row":null}"#)?
+    pump_process_events(mut runtime)?
+    assert git_output(root, ["status", "--porcelain=v1", "-z"])? == before
+    notify(mut runtime, "workspace:event:git-dashboard", """
+        {"action":"p","focus":"detail","detail_side":"before","detail_layout":"paired",
+        "detail_line":{"kind":"removed","old_line":2,"text":"beta"},"row":null}
+        """)?
+    let assert .Call { call: .OpenReadonlySplit { text, side, name, syntax, .. }, .. }
+        = git_preview(mut runtime, wake)?
+    assert text == "alpha\nbeta\n"
+    assert side == .Some("before")
+    assert name.starts_with("[Git before] notes.txt@")
+    assert syntax == .Some("notes.txt")
+    assert git_output(root, ["status", "--porcelain=v1", "-z"])? == before
+}
+
+priv fn leave_range(mut runtime: Runtime, wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, std.json.Bad } {
+    notify(mut runtime, "workspace:event:git-dashboard", r#"{"action":"q","focus":"rows","row":null}"#)?
+    let restored = git_model(mut runtime, wake, { m =>
+        !m.paired_columns && !m.rows.any({ row => row.id.starts_with("range:") })
+            && m.actions.any({ a => a.hint.id == "s" })
+    })?
+    assert restored.rows.any({ row =>
+        row.id == "clean" || row.segments.any({ s => s.text.contains("clean") })
+    })
+}
+
+priv fn preview_after(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    root: str,
+    notes: str
+) needs { GitTest } fails { Error, std.json.Bad, NotFound, std.Malformed, std.sys.IoError } {
+    let model = git_model(mut runtime, wake, { m =>
+        m.paired_columns && m.rows.any({ row => row.id == "range:notes.txt" })
+            && m.detail_document is .Some(doc)
+            && doc.lines.any({ l => l.kind == "added" && l.text == "gamma" })
+    })?
+    let during = git_output(root, ["status", "--porcelain=v1", "-z"])?
+    let index = git_output(root, ["ls-files", "--stage", "-z"])?
+    provide { HoldBlob(Shared.new_mutex(Option<PluginProgram>.None)) } {
+        notify(mut runtime, "workspace:event:git-dashboard", """
+            {"action":"p","focus":"detail","detail_side":"after","detail_layout":"unified",
+            "detail_line":{"kind":"added","new_line":3,"text":"gamma"},"row":null}
+            """)?
+        git_row_action(mut runtime, "down", dashboard_row(model, "range:z.txt")?)?
+        let timer = lua_state(mut runtime, "git")?.get("detail_timer")?
+        notify(mut runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(timer)}}")?
+        let _ = git_model(mut runtime, wake, { m =>
+            m.detail_document is .Some(doc) && doc.path == "z.txt"
+                && doc.lines.any({ line => line.text == "other file" })
+        })?
+    }
+
+    let assert .Call { call: .OpenReadonlySplit { text, side, name, .. }, .. } = git_preview(mut runtime, wake)?
+    assert text == "alpha\nBETA\ngamma\n"
+    assert git_output(root, ["ls-files", "--stage", "-z"])? == index
+    assert std.sys.Fs.read(notes)? == std.bytes.of_str(text)
+    assert side == .Some("after")
+    assert name.starts_with("[Git after] notes.txt@")
+    assert git_output(root, ["status", "--porcelain=v1", "-z"])? == during
+}
+
+priv fn git_preview(mut runtime: Runtime, wake: std.sync.Channel<bool>) -> PluginRequest
+    needs { GitTest } fails { Error } {
+    git_effect(mut runtime, wake, { r => r is .Call { call: .OpenReadonlySplit { .. }, .. } })?
+}
