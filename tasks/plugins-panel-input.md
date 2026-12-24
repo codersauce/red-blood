@@ -7,11 +7,11 @@ write: red/plugin/panel/composer_keys.blood
 write: red/plugin/panel/mouse.blood
 write: red/plugin/panel/focus.blood
 write: red/plugin/panel/cursor.blood
-check: ! grep -n "todo.port" red/plugin/panel/keymap.blood red/plugin/panel/text_input.blood red/plugin/panel/composer_keys.blood red/plugin/panel/mouse.blood red/plugin/panel/focus.blood red/plugin/panel/cursor.blood && blood check && blood lint red/plugin
+check: ! grep -n "todo.port" red/plugin/panel/keymap.blood red/plugin/panel/text_input.blood red/plugin/panel/composer_keys.blood red/plugin/panel/mouse.blood red/plugin/panel/focus.blood red/plugin/panel/cursor.blood && blood check && blood lint red/plugin && ! blood test red/plugin/panel --timeout 120 2>&1 | grep '^  fail' | grep -v 'not ported yet'
 
 # Prompts, mouse, focus and the cursor in red's plugin panels
 
-Write every body in these six files. The Rust is `rust/red/src/plugin/panel.rs`, and each stub names its line. The panels themselves, their sizes, the rows, the view, the geometry and the layout are written already, so read them first and use what's there. Two other jobs fill in the rest at the same time. The tests are there too, but many need the other jobs' code or a prompt, whose bodies another session is writing, so they can't pass yet. Run those that can, and list in your reply which ones you ran and what stopped the others. Compare every branch with the Rust, because the check can't show most mistakes yet.
+Write every body in these six files. The Rust is `rust/red/src/plugin/panel.rs`, and each stub names its line. The panels themselves, their sizes, the rows, the view, the geometry and the layout are written already, so read them first and use what's there. Two other jobs fill in the rest at the same time. The tests are there too, but many need the other jobs' code, so they can't pass yet. Run those that can (`blood test red/plugin/panel --timeout 120`), and list in your reply which ones you ran and what stopped the others. Compare every branch with the Rust, because the check can't show most mistakes yet.
 
 Improvement 24 in `IMPROVEMENTS.md` is included, and no other one.
 
