@@ -24,7 +24,7 @@ const PATTERNS: &[&str] = &[
 pub fn record() {
     let mut random = Random(11);
     for pattern in PATTERNS {
-        search(pattern, ROWS.iter().map(|row| row.to_string()).collect());
+        search(pattern, ROWS.iter().map(|row| row.to_string()).collect(), false);
     }
     for number in 0..500 {
         let pieces = if number < 350 { PIECES } else { LETTERS };
@@ -34,13 +34,27 @@ pub fn record() {
             let parts = 1 + random.below(12);
             random.text(pieces, parts)
         });
-        search(&pattern, rows.collect());
+        search(&pattern, rows.collect(), false);
+    }
+    // Completions ignore case, even if the pattern has capitals.
+    for pattern in PATTERNS {
+        search(pattern, ROWS.iter().map(|row| row.to_string()).collect(), true);
+    }
+    for _ in 0..200 {
+        let (parts, count) = (1 + random.below(4), 5 + random.below(25));
+        let pattern = random.text(PIECES, parts);
+        let rows = (0..count).map(|_| {
+            let parts = 1 + random.below(12);
+            random.text(PIECES, parts)
+        });
+        search(&pattern, rows.collect(), true);
     }
 }
 
 /// The score alone and the score with positions come from different code in the library, and can differ.
-fn search(pattern: &str, rows: Vec<String>) {
-    let (scoring, finding) = (SkimMatcherV2::default(), SkimMatcherV2::default());
+fn search(pattern: &str, rows: Vec<String>, ignore_case: bool) {
+    let matcher = || if ignore_case { SkimMatcherV2::default().ignore_case() } else { SkimMatcherV2::default() };
+    let (scoring, finding) = (matcher(), matcher());
     let scores = rows.iter().map(|row| match scoring.fuzzy_match(row, pattern) {
         Some(score) => score.to_string(),
         None => "null".into(),
@@ -53,11 +67,12 @@ fn search(pattern: &str, rows: Vec<String>) {
         None => "null".into(),
     });
     println!(
-        r#"{{"pattern":{},"rows":{},"scores":{},"found":{}}}"#,
+        r#"{{"pattern":{},"rows":{},"scores":{},"found":{}{}}}"#,
         quote(pattern),
         list(rows.iter().map(|row| quote(row))),
         list(scores),
         list(found),
+        if ignore_case { r#","ignore_case":true"# } else { "" },
     );
 }
 

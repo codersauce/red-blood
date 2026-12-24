@@ -21,7 +21,7 @@ mod walks;
 use std::path::Path;
 
 /// Writes the fixtures below the port's root. RED_ONLY=lsp only asks about language servers, RED_ONLY=tools about
-/// installing them, RED_ONLY=dialogs about pickers and panels, RED_ONLY=palette about commands and shortcuts,
+/// installing them, RED_ONLY=dialogs about pickers and panels, RED_ONLY=palette about commands and shortcuts, RED_ONLY=completion about snippets and words,
 /// RED_ONLY=plugins about plugins, RED_ONLY=rendered about Markdown, code and diffs in panels,
 /// and RED_ONLY=everyday about comments, reflow, selections and project paths.
 pub fn run(root: &Path) -> anyhow::Result<()> {
@@ -53,6 +53,9 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "dialogs") {
         return dialogs::run(&root.join("red/ui/fixtures"));
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "completion") {
+        return crate::editor::recorder::completion::run(&root.join("red/editor/fixtures"));
+    }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "everyday") {
         return everyday::run(root);
     }
@@ -66,6 +69,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         editing::run(&root.join("red/editing/fixtures"))?;
         ui::run(&root.join("red/ui/fixtures"))?;
         dialogs::run(&root.join("red/ui/fixtures"))?;
+        crate::editor::recorder::completion::run(&root.join("red/editor/fixtures"))?;
         rendered::run(root)?;
         everyday::run(root)?;
         palette::run(root)?;

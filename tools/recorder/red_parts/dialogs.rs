@@ -46,6 +46,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("key_hints.jsonl"), lines((0..60).map(|seed| key_hints(seed, &themes))))?;
     std::fs::write(folder.join("shortcuts.jsonl"), lines((0..60).map(|seed| shortcuts(seed, &themes))))?;
     std::fs::write(folder.join("diagnostic_infos.jsonl"), lines((0..90).map(|seed| diagnostic_info(seed, &themes))))?;
+    std::fs::write(folder.join("completions.jsonl"), lines((0..170).map(|seed| completion(seed, &themes))))?;
     Ok(())
 }
 
@@ -499,4 +500,71 @@ fn diagnostic_info(seed: u64, themes: &[Theme; 2]) -> Value {
     let letters = ['j', 'k', 'g', 'G', 'q', 'x', 'j', 'j', 'G'];
     let played = session(random, &mut info, size, themes, &letters, place);
     json!({"with": {"diagnostics": given, "anchor": [anchor.0, anchor.1], "offset": offset}, "size": [size.0, size.1], "played": played})
+}
+
+const NAMES: [&str; 22] = [
+    "open", "openFile", "OpenOptions", "open_file", "• push_str", "  println!", "世界", "naïve", "Größe", "é", "👨‍👩‍👧family", "a", "A", "ab", "aB", "x\ty",
+    "into_iter", "iter", "Iterator", "a_very_long_name_that_does_not_fit_into_the_popup_whatever_the_size_of_it_is_or_was", "", "STRASSE",
+];
+const DETAILS: [&str; 7] = ["(self)", "(…) -> Option<&str>", " as Größe", "std::fs", "core::iter::traits::collect", "世界", "a description that goes on and on until nobody reads it"];
+
+fn candidate(random: &mut Random) -> Value {
+    let name = |random: &mut Random| NAMES[random.below(NAMES.len())];
+    let detail = |random: &mut Random| DETAILS[random.below(DETAILS.len())];
+    let mut item = json!({"label": name(random)});
+    if random.below(2) == 0 {
+        item["labelDetails"] = json!({"detail": some(random, 2, detail), "description": some(random, 2, detail)});
+    }
+    if random.below(4) > 0 {
+        item["kind"] = json!(1 + random.below(25));
+    }
+    for (field, one_in) in [("sortText", 3), ("filterText", 6), ("insertText", 4)] {
+        if random.below(one_in) == 0 {
+            item[field] = json!(name(random));
+        }
+    }
+    for (field, one_in) in [("deprecated", 6), ("preselect", 15)] {
+        if random.below(one_in) == 0 {
+            item[field] = json!(random.below(4) > 0);
+        }
+    }
+    if random.below(5) == 0 {
+        item["commitCharacters"] = json!([([".", "("][random.below(2)]), ";", "ab", ""]);
+    }
+    item
+}
+
+/// The popup with completions. The editor also gives it new items or another filter, and asks where it is and what's selected.
+fn completion(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let filters = ["", "", "o", "op", "OP", "it", "é", "世", "zz", "strasse", "a", "_"];
+    let items = |random: &mut Random| -> Value { (0..[0, 1, 3, 8, 14, 40][random.below(6)]).map(|_| candidate(random)).collect() };
+    let given = items(random);
+    let filter = filters[random.below(filters.len())];
+    let anchor = (random.below(size.0), random.below(size.1));
+    let bounded = random.below(5) > 0;
+    let mut popup = CompletionUI::with_theme(&themes[0]);
+    let read = |given: &Value| serde_json::from_value::<Vec<crate::lsp::types::CompletionResponseItem>>(given.clone()).unwrap();
+    if bounded {
+        popup.show_filtered_with_bounds(read(&given), filter, anchor.0, anchor.1, size.0, size.1);
+    } else {
+        popup.show(read(&given), anchor.0, anchor.1);
+    }
+    let shown = asked(&popup);
+    let other = |random: &mut Random, dialog: &mut dyn Component| {
+        if random.below(3) == 0 {
+            let (given, filter) = (items(random), filters[random.below(filters.len())]);
+            dialog.update_completion(read(&given), filter);
+            return Some(json!(["update", given, filter, asked(dialog)]));
+        }
+        Some(json!(["ask", asked(dialog)]))
+    };
+    let letters = ['o', 'p', 'e', 'n', 'i', 't', '.', '(', ';', 'a', 'é', '_', 'O'];
+    let played = session(random, &mut popup, size, themes, &letters, other);
+    json!({"with": {"items": given, "filter": if bounded { filter } else { "" }, "anchor": [anchor.0, anchor.1], "bounded": bounded}, "shown": shown, "size": [size.0, size.1], "played": played})
+}
+
+fn asked(popup: &dyn Component) -> Value {
+    json!({"bounds": popup.completion_popup_bounds(), "selected": popup.selected_completion(), "empty": popup.is_empty_completion(), "shortcuts": popup.has_shortcut_context()})
 }
