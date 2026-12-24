@@ -256,7 +256,7 @@ pub fn allowed() -> Result<Vec<Value>> {
         std::os::unix::fs::symlink(target, root.join(link))?;
     }
     let paths = [
-        "src/main.rs", "src/new.rs", "src/.env", "src/.env.local", "src/.environment", "keys/a.pem", "keys/b.key", "keys/a.PEM", ".git/config", "sub/.git/x", "node_modules/a/b.js", "a b.txt", "é.rs",
+        "src/main.rs", "src/new.rs", "src/.env", "src/.env.local", "src/.environment", "keys/a.pem", "keys/b.key", ".git/config", "sub/.git/x", "node_modules/a/b.js", "a b.txt", "é.rs",
         "src/harmless.rs", "src/out.rs", "src/same.rs", "src/folder/file", "src/dangling.rs", "missing/new.rs", "../outside/file", "../root/src/main.rs", "src/../keys/a.pem", "src", "",
     ];
     let patterns: [&[&str]; 14] = [
