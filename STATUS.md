@@ -8,16 +8,13 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
 - **In `red/editor`, several jobs at the same time.** Each owns its files and connects them with a few lines in shared ones, mostly in `events/`, `rendering/`, `input/`, `actions/dispatch.blood` and `service_background.blood`:
-  - `actions/pickers.blood`, `state/{pickers,dialog_settings}.blood`, and how events and drawing reach a dialog
-  - `keyboard_shortcuts.blood`, `input/keymap_hints.blood`
-  - `prompt/{completion,picker_history}.blood`
-  - `directory/`, `external_url.blood`
-  - `state/children.blood`, the one owner of child programs, and its part of the main loop
-  - `workspace_search.blood`, `state/workspace_search.blood`
-  - next: `theme_browser.blood`, `actions/messages.blood`, `notifications/{browser,persistent}.blood`, `config_problems.blood`, `shell_command/`
-  - merged: macros, comments, the mouse, multiple cursors, `:s`, resizing panes
+  - `actions/pickers.blood`, `state/{pickers,dialog_settings}.blood`, and how events and drawing reach a dialog. **This one gets merged first, because both other sessions need it.**
+  - `shell_command/`, then `red/program.blood`, which starts the child programs
+  - `actions/messages.blood`, `notifications/{browser,persistent}.blood`, `config_problems.blood`
+  - next: `theme_browser.blood`
+  - merged: folder listings, Git counts and opening links, diagnostics from Port syntax, macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
 
-  Port syntax may keep working in `actions/` and `file_vim/`. I resolve the conflicts when I merge.
+  Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
 
 ## Decided overnight
 
@@ -34,9 +31,13 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 They also wait in `QUESTIONS.md`.
 
-1. **May I list three recordings in `later.tsv`?** Of the 23 I first asked about, 20 pass by now, plus the one that waited for phase 4. What's left:
+1. **May I list seven recordings in `later.tsv`?** Of the 23 I first asked about, 20 pass by now, plus the one that waited for phase 4. The first three below are left of those. The other four came with the diagnostics:
    - two tests of `editor.markdown_tables` in `lib.jsonl`, for phase 8
    - `comment_templates_follow_the_active_language-6`, as "never": it opens a Husk file, and the port leaves Husk out
+   - `a_missing_program`, `it_never_gets_ready` and `random_18` in `servers.jsonl`, for phase 6: they need formatting or removing spaces before a save, which Port syntax is working on
+   - `damaged_reports` in `servers.jsonl`, as "never": Rust red says that a server stopped but keeps reading it, and the port stops it
+
+   Port syntax had listed these four already. I took them out again when I merged, because that list is yours to decide. **Until then one test fails on purpose:** "phase 6 replays servers.jsonl, first third".
 2. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 
 ## In short
@@ -49,14 +50,14 @@ They also wait in `QUESTIONS.md`.
 
 ### Checks
 
-Tests and recordings are from the current phase 4. The crash and random-key checks are from the end of phase 3.
+The first two rows and the recordings of 3c are from phase 4, at the commit named in each. The rest is from the end of phase 3.
 
 | Check | Result |
 |---|---|
-| Tests on macOS (5f53cab) | red 2,188, vimlet 19, tty 20, langpack 5, grammars 1, all passed, 1 skipped |
+| Tests on macOS (15a1aa7) | red 2,879 of 2,883, vimlet 19, tty 20, langpack 5, grammars 1, 1 skipped. Four plugin tests fail on purpose until `red plugin test` and `try` work. |
 | Linux arm64 (5f53cab) | All packages passed, now with `red/editor` and `red/ui` |
 | Recordings of 3a and 3b | 285 of 285 |
-| Recordings of 3c (df9e2e6) | 886 of 888. The other two draw Markdown tables, which comes in phase 8. |
+| Recordings of 3c (d91dae1) | 961 of 963, with the new ones of dialogs and the prompt. The other two draw Markdown tables, which comes in phase 8. |
 | Killing the editor while someone types | 200 of 200 runs brought everything back, 67 of them after a trap |
 | The other crash tests in `PLAN.md` | All passed: a record that crashes the replay, one of an unknown kind, one that doesn't fit the text, and old sessions that have to stay |
 | Session files next to Rust red's | 200 of 200 agree. Rust red runs without plugins there, because with them it scrolls one row further in two runs. |

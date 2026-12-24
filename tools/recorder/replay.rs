@@ -8,10 +8,11 @@ mod mock_lsp;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use red::buffer::Buffer;
+use red::buffer::{load_startup_buffers, Buffer};
 use red::config::Config;
-use red::editor::recorder::{plugins, Recording};
+use red::editor::recorder::{plugins, use_scripted_servers, Recording};
 use red::editor::Editor;
+use red::lsp::{LspClient, LspManager};
 use red::theme::Theme;
 
 /// Rust red's biggest functions need a lot of stack in debug builds.
@@ -19,6 +20,7 @@ const STACK: usize = 64 << 20;
 
 fn main() {
     let mut failed = false;
+    let home = std::env::current_dir().unwrap();
     for path in std::env::args().skip(1) {
         let text = std::fs::read_to_string(&path).expect("a recording");
         // The recorder names its file after the thread.
@@ -28,7 +30,9 @@ fn main() {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(replay(&text))
         });
-        if !matches!(done.unwrap().join(), Ok(Ok(()))) {
+        let result = done.unwrap().join();
+        std::env::set_current_dir(&home).unwrap(); // Some recordings start red in their own folder.
+        if !matches!(result, Ok(Ok(()))) {
             eprintln!("failed: {path}");
             failed = true;
         }
@@ -88,7 +92,15 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, text)?;
     }
-    let buffers = start.buffers.iter().map(|(file, text)| Buffer::new(file.clone(), text.clone())).collect();
+    let stand_ins = start.folder.is_some() && !plugins::wanted(&recording);
+    let buffers = if stand_ins {
+        // Like a user who starts red with these files. The recordings of one process are played one after the other.
+        std::env::set_current_dir(folder.path())?;
+        let files: Vec<_> = start.buffers.iter().filter_map(|(file, _)| file.clone()).collect();
+        load_startup_buffers(&files).await?
+    } else {
+        start.buffers.iter().map(|(file, text)| Buffer::new(file.clone(), text.clone())).collect()
+    };
     let mut config = start.config.clone().map(serde_json::from_value).transpose()?.unwrap_or_else(Config::default);
     if let Some(servers) = start.config.as_ref().and_then(|config| config["lsp"]["servers"].as_object()) {
         // Reading a config adds the built-in servers again, also those that the test left out.
@@ -100,7 +112,13 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         None => Theme::default(),
     };
     let (width, height) = (start.size.0.into(), start.size.1.into());
-    let mut editor = Editor::test_with_size(Box::new(mock_lsp::MockLsp), width, height, config, theme, buffers)?;
+    let lsp: Box<dyn LspClient> = if stand_ins {
+        use_scripted_servers();
+        Box::new(LspManager::new(config.lsp.clone()))
+    } else {
+        Box::new(mock_lsp::MockLsp)
+    };
+    let mut editor = Editor::test_with_size(lsp, width, height, config, theme, buffers)?;
     editor.test_disable_terminal_output();
     editor.replay_set(&start.state)?;
     if plugins::wanted(&recording) {

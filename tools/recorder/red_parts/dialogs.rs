@@ -45,6 +45,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("prompts.jsonl"), lines((0..200).map(prompt)))?;
     std::fs::write(folder.join("key_hints.jsonl"), lines((0..60).map(|seed| key_hints(seed, &themes))))?;
     std::fs::write(folder.join("shortcuts.jsonl"), lines((0..60).map(|seed| shortcuts(seed, &themes))))?;
+    std::fs::write(folder.join("diagnostic_infos.jsonl"), lines((0..90).map(|seed| diagnostic_info(seed, &themes))))?;
     Ok(())
 }
 
@@ -453,4 +454,49 @@ fn shortcuts(seed: u64, themes: &[Theme; 2]) -> Value {
         steps.push(json!([name, answer, shown.paint(size, &themes[0], |buffer| list.render(buffer, &themes[0]))]));
     }
     json!({"with": given, "topic": topic, "size": [first_size.0, first_size.1], "steps": steps})
+}
+
+fn diagnostic(random: &mut Random) -> Value {
+    let messages = [
+        "unused variable: `one`", "", "mismatched types\nexpected `u8`, found `&str`", "first\r\nsecond\r\n\r\nlast  ", "世界 👨‍👩‍👧 e\u{301}clair", "tab\there",
+        "a message that goes on and on, further than most windows are wide, and-it-has/some.words_that::are<very>long,so(they)have to be broken in the middle",
+        "ends with its own code [E0308]", "    indented\n        more", "averyveryveryveryveryveryveryveryveryveryveryveryveryverylongwordwithoutanyspace",
+    ];
+    let mut value = json!({"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 4}}, "message": messages[random.below(messages.len())]});
+    let related = |random: &mut Random| {
+        let uri = ["file:///work/src/b.rs", "file:///work/a%20b%C3%A9.rs", "untitled:Untitled-1", "file:///"][random.below(4)];
+        json!({"location": {"uri": uri, "range": {"start": {"line": random.below(200), "character": random.below(90)}, "end": {"line": 200, "character": 0}}}, "message": word(random)})
+    };
+    let fields = [
+        ("severity", some(random, 1, |r| json!(1 + r.below(4))).filter(|_| random.below(6) > 0)),
+        ("code", some(random, 2, |r| [json!("E0308"), json!(17), json!(""), json!("世")][r.below(4)].clone())),
+        ("relatedInformation", some(random, 3, |r| (0..r.below(3)).map(|_| related(r)).collect())),
+    ];
+    for (name, given) in fields {
+        if let Some(given) = given {
+            value[name] = given;
+        }
+    }
+    value
+}
+
+/// The popup that shows the diagnostics of a line. It stays at the cursor when the window gets another place.
+fn diagnostic_info(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let given: Value = (0..1 + random.below(5)).map(|_| diagnostic(random)).collect();
+    let (anchor, offset) = ((random.below(size.0), random.below(size.1)), random.below(3));
+    let surface = SurfaceView { theme: &themes[0], width: size.0, height: size.1 };
+    let mut info = DiagnosticInfo::for_view(AnchoredView { surface, anchor, offset }, serde_json::from_value(given.clone()).unwrap());
+    let place = |random: &mut Random, dialog: &mut dyn Component| {
+        let (x, y) = (random.below(20), random.below(6));
+        let (width, height) = (random.below(90), random.below(24));
+        let anchor = (x + random.below(width + 3), y + random.below(height + 3));
+        let layout = OverlayLayout { viewport: ScreenRect { x, y, width, height }, anchor, avoid_rows: None, protected_rows: None };
+        dialog.update_overlay_layout(layout);
+        Some(json!(["place", x, y, width, height, anchor.0, anchor.1]))
+    };
+    let letters = ['j', 'k', 'g', 'G', 'q', 'x', 'j', 'j', 'G'];
+    let played = session(random, &mut info, size, themes, &letters, place);
+    json!({"with": {"diagnostics": given, "anchor": [anchor.0, anchor.1], "offset": offset}, "size": [size.0, size.1], "played": played})
 }

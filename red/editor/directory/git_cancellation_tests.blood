@@ -1,0 +1,84 @@
+// Cancellation and timeout of a live Git stand-in from src/editor.rs:41895–41950.
+namespace red.editor
+
+test "git_status_timeout_and_cancellation_stop_the_child" {
+    provide { GitTestHost } {
+        for cancel in [false, true] {
+            let directory = listing_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let pid_file = directory.join("pid")?
+            let service = red.system.children.Service.open()?
+            defer red.system.children.Service.close(move service)?
+            scope {
+                let worker = fork { try service.serve({ => () }) }
+                defer {
+                    let pending = std.tasks.Task.join_ok(move worker)
+                    assert pending == .Ok([])
+                }
+                defer service.shutdown()
+                let pid = check_git_stop(service, pid_file, cancel)?
+                assert git_process_reaped(pid)
+                assert service.counts().programs == 0
+            }
+        }
+    }
+}
+
+priv fn check_git_stop(
+    service: red.system.children.Service,
+    pid_file: str,
+    cancel: bool
+) -> i32 needs { red.system.children.Worker, std.sys.Fs, std.r#test.Asserts } fails { Error } {
+    let timeout: u64 = if cancel { 30_000_000_000 } else { 250_000_000 }
+    let pid: i32 = 0
+    scope {
+        let task = fork { git_sleep_result(service, pid_file, timeout) }
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while std.sys.Clock.now() < deadline {
+            let text: Option<str> = try std.sys.Fs.read_text(pid_file)
+            if text is .Some(value) {
+                pid = std.num.parse_i32(value.trim()) ?? 0
+                if pid > 0 { break }
+            }
+            let _ = try std.tasks.sleep(std.time.millis(10))
+        }
+        if cancel || pid <= 0 {
+            std.tasks.Task.cancel(move task)
+        } else {
+            let message = std.tasks.Task.join_ok(move task)
+            assert message.contains("timed out")
+        }
+    }
+    if pid <= 0 { fail Error { message: "Git stand-in did not publish its PID" } }
+    pid
+}
+
+priv fn git_sleep_result(
+    service: red.system.children.Service,
+    pid_file: str,
+    timeout: u64
+) -> str needs { red.system.children.Host } {
+    let spec = red.system.children.Spec {
+        argv: [
+            program_argument("/bin/sh"), program_argument("-c"),
+            program_argument(r#"echo $$ > "$1"; exec sleep 60"#),
+            program_argument("red-git-test"), program_argument(pid_file)
+        ]
+    }
+    provide { red.system.children.Programs.Shared(service) } {
+        let _ = git_status_output(move spec, timeout) catch { Error { message } => return move message }
+        "unexpected success"
+    }
+}
+
+// The kernel may report the PID for a short time after cancellation.
+priv fn git_process_reaped(pid: i32) -> bool needs { std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if (try std.sys.ProcSys.send_signal(pid, 0)) is .Err(error) && error.code == std.os.ESRCH {
+            return true
+        }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    false
+}

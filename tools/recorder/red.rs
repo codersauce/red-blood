@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::lsp::client::recorder::scripted;
 
 pub mod plugins;
 pub mod rpc;
@@ -48,8 +49,8 @@ pub struct Start {
     pub buffers: Vec<(Option<String>, String)>,
     pub state: Value,
     pub screen: Vec<Row>,
-    /// Where red was started, for a recording with plugins. Red shows the path of a file and shortens it, so it has to be
-    /// the same in every run. The names of files begin here.
+    /// Where red was started, for a recording with plugins or stand-in language servers. Red shows the path of a file and
+    /// shortens it, so it has to be the same in every run. The names of files begin here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
 }
@@ -67,6 +68,9 @@ pub struct Step {
     /// Changed files. `None` stands for a deleted one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, Option<String>>,
+    /// What red sent to its language servers. Each message comes with the server's number, in the order they started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<(usize, Value)>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -81,7 +85,18 @@ pub enum Input {
     Background,
     /// The plugins start. Always the first input of a recording with plugins.
     Plugins,
-    /// The clock of the plugins' timers goes on by this many milliseconds, and a round of background work follows.
+    /// A stand-in language server writes a message, and a round of background work follows. `to` is the number of the
+    /// request it answers, in the order red sent them to this server, from 1.
+    Server {
+        server: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<usize>,
+        message: Value,
+    },
+    /// The connection to a server breaks, and a round of background work follows.
+    ServerFails { server: usize, reason: String },
+    /// The clock of the servers or of the plugins' timers goes on by this many milliseconds, and a round of background
+    /// work follows.
     Wait(u64),
     /// The test itself changed these parts of the state.
     Set(Value),
@@ -92,6 +107,11 @@ const SETTABLE: [&str; 11] = [
     "mode", "size", "windows", "buffers", "selection", "selection_start", "registers", "command", "search", "count",
     "screen_cursor",
 ];
+
+/// Lets this thread's editors talk to stand-in language servers instead of real ones.
+pub fn use_scripted_servers() {
+    scripted::enable();
+}
 
 /// The time in every recording, 2026-01-01 12:00:00 UTC.
 pub fn now() -> SystemTime {
@@ -121,6 +141,10 @@ pub(super) struct Recorder {
     root: Option<PathBuf>,
     /// Where red was started, if that's always the same folder.
     started: Option<PathBuf>,
+    /// The input that a round of background work belongs to.
+    asked: Option<Input>,
+    /// When the last input was done. The servers' clock stands still until the next one.
+    done: Option<Instant>,
 }
 
 impl Recorder {
@@ -162,13 +186,15 @@ impl Editor {
         } else {
             self.record_direct_change();
         }
+        let input = self.recorder.asked.take().unwrap_or_else(input);
         if let Some(recording) = &mut self.recorder.recording {
             recording.steps.push(Step {
-                input: input(),
+                input,
                 result: None,
                 state: Value::Null,
                 screen: Vec::new(),
                 files: BTreeMap::new(),
+                sent: Vec::new(),
             });
         }
         true
@@ -201,6 +227,7 @@ impl Editor {
             state: Value::Null,
             screen: Vec::new(),
             files: BTreeMap::new(),
+            sent: Vec::new(),
         });
         self.record_step(None);
     }
@@ -234,6 +261,7 @@ impl Editor {
             step.state = changed_state;
             step.screen = screen;
             step.files = changed_files;
+            step.sent = scripted::sent();
         }
     }
 
@@ -244,8 +272,14 @@ impl Editor {
             .iter()
             .map(|buffer| (buffer.file.clone(), buffer.contents()))
             .collect();
-        let found = || buffers.iter().find_map(|(file, _)| own_folder(file.as_deref()?));
-        self.recorder.root = self.recorder.root.take().or_else(found);
+        // plugins::play already knows the folder.
+        if self.recorder.started.is_none() {
+            self.recorder.root = if self.scripted_manager().is_some() {
+                std::env::current_dir().ok()
+            } else {
+                buffers.iter().find_map(|(file, _)| own_folder(file.as_deref()?))
+            };
+        }
         let state = self.recorded_state();
         let files = self.recorded_files();
         if test == "main" && std::env::var_os("RED_REPLAY").is_none()
@@ -267,7 +301,10 @@ impl Editor {
                 buffers,
                 state: state.clone(),
                 screen: Vec::new(),
-                folder: self.recorder.started.clone(),
+                folder: match self.scripted_manager() {
+                    Some(_) => std::env::current_dir().ok(),
+                    None => self.recorder.started.clone(),
+                },
             },
             steps: Vec::new(),
             styles: Vec::new(),
@@ -428,17 +465,51 @@ impl Editor {
         Ok(())
     }
 
+    fn scripted_manager(&mut self) -> Option<&mut crate::lsp::LspManager> {
+        let lsp: &mut dyn std::any::Any = &mut *self.lsp;
+        lsp.downcast_mut().filter(|_| scripted::enabled())
+    }
+
     #[doc(hidden)]
     pub async fn replay_input(&mut self, input: Input) -> anyhow::Result<()> {
-        match input {
+        let idle = self.recorder.done.map(|done| done.elapsed());
+        if let (Some(idle), Some(manager)) = (idle, self.scripted_manager()) {
+            crate::lsp::manager::recorder::postpone(manager, idle, true);
+        }
+        let result = self.replay_one(input).await;
+        self.recorder.done = Some(Instant::now());
+        result
+    }
+
+    async fn replay_one(&mut self, input: Input) -> anyhow::Result<()> {
+        match input.clone() {
             Input::Action(action) => self.test_execute_production_action(action).await,
             Input::Event(event) => self.test_execute_event(event).await,
             Input::Lookup(event) => self.test_handle_event_with_runtime(event, &Runtime::new()).map(|_| ()),
             Input::Background => self.test_service_background().await,
-            Input::Plugins | Input::Wait(_) => anyhow::bail!("recorder::plugins plays these"),
+            Input::Plugins => anyhow::bail!("recorder::plugins plays these"),
+            Input::Server { server, to, message } => {
+                scripted::say(server, message, to).await;
+                self.background_after(input).await
+            }
+            Input::ServerFails { server, reason } => {
+                scripted::fail(server, reason).await;
+                self.background_after(input).await
+            }
+            Input::Wait(time) => {
+                if let Some(manager) = self.scripted_manager() {
+                    crate::lsp::manager::recorder::postpone(manager, Duration::from_millis(time), false);
+                }
+                self.background_after(input).await
+            }
             // The next input notices the change and records it.
             Input::Set(state) => self.replay_set(&state),
         }
+    }
+
+    async fn background_after(&mut self, input: Input) -> anyhow::Result<()> {
+        self.recorder.asked = Some(input);
+        self.test_service_background().await
     }
 }
 

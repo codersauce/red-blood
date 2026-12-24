@@ -1,0 +1,234 @@
+// Push and pull reports of every language server, combined only for display. From src/editor/diagnostics.rs.
+//
+// A server can publish compiler problems and return its own ones from a pull request.
+// An empty report clears only the channel that it came through.
+namespace red.editor
+
+@derive(Copy)
+priv enum DiagnosticReportKind { Push, Pull }
+
+/// Documents by URI. A report about a file that isn't open waits until it is.
+@derive(Default)
+priv struct DiagnosticReports {
+    priv documents: Map<str, DocumentReports>
+}
+
+@derive(Default)
+priv struct DocumentReports {
+    /// Ordered by server, which is also the order for the screen.
+    priv producers: Vec<ProducerReports>
+    /// All of them without duplicates. Each server's pushed ones come first.
+    priv merged: Vec<red.lsp.Diagnostic>
+    /// Positions in `merged`, by first line. The most severe one of a line comes first.
+    priv by_line: Vec<u64>
+    priv errors: u64
+    priv warnings: u64
+}
+
+priv struct ProducerReports {
+    priv producer: str
+    priv push: Vec<red.lsp.Diagnostic> = []
+    priv pull: Vec<red.lsp.Diagnostic> = []
+}
+
+/// None while no server has reported anything about the document, not even that it's fine.
+priv fn document_reports(
+    reports: DiagnosticReports,
+    uri: Option<view str>
+) -> Option<view DocumentReports> from { reports } {
+    reports.documents.get_view(uri?)
+}
+
+priv fn update_reports(
+    mut reports: DiagnosticReports,
+    uri: str,
+    producer: str,
+    kind: DiagnosticReportKind,
+    move diagnostics: Vec<red.lsp.Diagnostic>
+) {
+    let document = reports.documents.remove(uri) ?? DocumentReports.default()
+    let document = move document
+    let index = document.producers.view_of().partition_point { known => known.producer < producer }
+    if index == document.producers.len() || document.producers[index].producer != producer {
+        insert_producer(mut document.producers, index, producer)
+    }
+    match kind {
+        .Push => document.producers[index].push = move diagnostics,
+        .Pull => document.producers[index].pull = move diagnostics,
+    }
+    merge_reports(mut document)
+    reports.documents.insert(uri.clone(), move document)
+}
+
+priv fn insert_producer(mut producers: Vec<ProducerReports>, index: u64, producer: str) {
+    let reports = ProducerReports { producer: producer.clone() }
+    let assert .Ok(_) = try producers.insert(index, move reports)
+}
+
+/// A server is gone, and with it everything it said.
+priv fn remove_server_reports(mut reports: DiagnosticReports, producer: str) {
+    for uri in reports.documents.keys_view().to_vec() {
+        let _ = retain_producers(mut reports, uri) { known => known != producer }
+    }
+}
+
+/// After a rename, keep only what comes from servers that also look after the new file. True if something went.
+priv fn keep_reports_of(mut reports: DiagnosticReports, uri: str, producers: [str]) -> bool {
+    retain_producers(mut reports, uri) { known => producers.any { kept => kept == known } }
+}
+
+priv fn remove_reports(mut reports: DiagnosticReports, uri: str) {
+    let _ = reports.documents.remove(uri)
+}
+
+priv fn rename_reports(mut reports: DiagnosticReports, previous: str, current: Option<str>) {
+    if reports.documents.remove(previous) is .Some(document) && current is .Some(uri) {
+        reports.documents.insert(uri.clone(), move document)
+    }
+}
+
+/// Move untouched ranges with their text and drop the edited ones. True if a dropped one can be
+/// on the screen outside the edited lines. Undo drops everything, as in src/editor.rs:27182.
+priv fn follow_edits(
+    mut reports: DiagnosticReports,
+    uri: str,
+    edits: [red.text.buffer.Change]
+) -> bool {
+    let .Some(found) = reports.documents.remove(uri) else { return false }
+    let document = move found
+    let dropped = false
+    let moved = false
+    for change in edits {
+        match change {
+            .Replay { .. } => return !document.merged.is_empty(),
+            .Replace(edit) if !(edit.source is .Replay) => {
+                if document.merged.any({ known => is_moved(known.range, edit) }) {
+                    dropped = rebase_document(mut document, edit) || dropped
+                    moved = true
+                }
+            },
+            _ => {},
+        }
+    }
+    if moved { index_lines(mut document) }
+    reports.documents.insert(uri.clone(), move document)
+    dropped
+}
+
+/// The problems that start on a line, as positions in `merged`.
+priv fn reports_on_line(document: DocumentReports, line: u64) -> [u64] from { document } {
+    let order = document.by_line.view_of()
+    let first = order.partition_point { at => document.merged[at].range.start.line < line }
+    let end = order.partition_point { at => document.merged[at].range.start.line <= line }
+    order[first..end]
+}
+
+/// No severity counts as an error.
+priv fn diagnostic_priority(severity: Option<red.lsp.DiagnosticSeverity>) -> u64 {
+    match severity {
+        .Some(.Warning) => 30,
+        .Some(.Information) => 20,
+        .Some(.Hint) => 15,
+        .Some(.Error) | .None => 40,
+    }
+}
+
+priv fn retain_producers(mut reports: DiagnosticReports, uri: str, keep: str -> bool) -> bool {
+    let .Some(found) = reports.documents.remove(uri) else { return false }
+    let document = move found
+    let before = document.producers.len()
+    document.producers.retain { known => keep(known.producer) }
+    let changed = document.producers.len() != before
+    if document.producers.is_empty() { return changed }
+    if changed { merge_reports(mut document) }
+    reports.documents.insert(uri.clone(), move document)
+    changed
+}
+
+priv fn merge_reports(mut document: DocumentReports) {
+    let merged: Vec<red.lsp.Diagnostic> = []
+    for reports in document.producers {
+        for diagnostic in reports.push { push_new(mut merged, diagnostic) }
+        for diagnostic in reports.pull { push_new(mut merged, diagnostic) }
+    }
+    document.merged = move merged
+    index_lines(mut document)
+}
+
+priv fn push_new(mut merged: Vec<red.lsp.Diagnostic>, diagnostic: red.lsp.Diagnostic) {
+    if !merged.contains(diagnostic) { merged.push(diagnostic.clone()) }
+}
+
+priv fn index_lines(mut document: DocumentReports) {
+    document.errors = 0
+    document.warnings = 0
+    let order: Vec<(u64, u64, u64)> = []
+    for at in 0..document.merged.len() {
+        let diagnostic: view red.lsp.Diagnostic = document.merged[at]
+        order.push((diagnostic.range.start.line, 100 - diagnostic_priority(diagnostic.severity), at))
+        if diagnostic.severity == .Some(.Error) { document.errors += 1 }
+        if diagnostic.severity == .Some(.Warning) { document.warnings += 1 }
+    }
+    order.sort()
+    document.by_line = [at for (_, _, at) in order]
+}
+
+/// Both channels and the merged list move together, so that a later report
+/// through one channel can't bring back an old position from another.
+priv fn rebase_document(mut document: DocumentReports, edit: red.text.buffer.RecentEdit) -> bool {
+    for reports in mut document.producers {
+        let _ = rebase_list(mut reports.push, edit)
+        let _ = rebase_list(mut reports.pull, edit)
+    }
+    rebase_list(mut document.merged, edit)
+}
+
+priv fn rebase_list(mut list: Vec<red.lsp.Diagnostic>, edit: red.text.buffer.RecentEdit) -> bool {
+    let elsewhere = false
+    let old = std.mem.take(mut list)
+    for diagnostic in move old {
+        let diagnostic = move diagnostic
+        if rebase_range(diagnostic.range, edit) is .Some(range) {
+            diagnostic.range = range
+            list.push(move diagnostic)
+        } else if diagnostic.range.start.line != edit.start.line {
+            elsewhere = true
+        }
+    }
+    elsewhere
+}
+
+/// Most edits come after most problems. Those need no work at all.
+priv fn is_moved(range: red.lsp.Range, edit: red.text.buffer.RecentEdit) -> bool {
+    rebase_range(range, edit) != .Some(range)
+}
+
+priv fn rebase_range(reported: red.lsp.Range, edit: red.text.buffer.RecentEdit) -> Option<red.lsp.Range> {
+    let start = position_key(reported.start)
+    // A server can write a range backwards. Shifting such an end by itself could go below zero.
+    let range = if position_key(reported.end) < start {
+        red.lsp.Range { start: reported.start, end: reported.start }
+    } else { reported }
+    let end = position_key(range.end)
+    let first = (edit.start.line, edit.start.utf16_column)
+    let last = (edit.old_end.line, edit.old_end.utf16_column)
+    let insertion = first == last
+    let point = start == end
+    let intersects = if insertion { start < first && first < end }
+        else if point { first <= start && start < last }
+        else { start < last && first < end }
+    if intersects { return .None }
+    if end <= first && !(point && insertion && start == first) { return .Some(range) }
+    if start < last { return .None }
+    .Some(red.lsp.Range { start: shift_position(range.start, edit), end: shift_position(range.end, edit) })
+}
+
+priv fn shift_position(position: red.lsp.Position, edit: red.text.buffer.RecentEdit) -> red.lsp.Position {
+    let line = edit.new_end.line + position.line - edit.old_end.line
+    let character = if position.line == edit.old_end.line {
+        edit.new_end.utf16_column + position.character - edit.old_end.utf16_column
+    } else { position.character }
+    red.lsp.Position { line, character }
+}
+
+priv fn position_key(position: red.lsp.Position) -> (u64, u64) { (position.line, position.character) }

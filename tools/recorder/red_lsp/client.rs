@@ -7,6 +7,7 @@ use crate::lsp::ParsedNotification;
 use crate::recorder::lines;
 use crate::recorder::lsp::{bodies, Stream};
 
+pub(crate) mod scripted;
 mod sessions;
 
 pub fn run(lsp: &Path, rpc: &Path) -> anyhow::Result<()> {

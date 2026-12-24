@@ -340,6 +340,9 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 
 - The number of Git changes in the status line can show up a moment after the rest of the screen.
 - A plugin hears sooner that a program ended, if that program left another one running.
+- After a report that makes no sense, a language server really stops, and the message about it comes once. Rust red says so too, but lets the server run.
+- If a server reports problems for a closed file, opening it shows their signs at once. In Rust red they only appear with the next report.
+- Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.
 
 ### What stays as it is

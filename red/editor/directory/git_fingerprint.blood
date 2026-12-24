@@ -1,0 +1,123 @@
+// Cache validation for plugin Git listings from src/editor.rs.
+namespace red.editor
+
+/// Hash sorted raw paths and lstat metadata, then index, HEAD, config,
+/// packed-refs, info/exclude and the HEAD reference. Respect gitdir and commondir.
+priv fn git_status_fingerprint(root: std.path.OsPath) -> Option<u64> needs { RawDirectoryScan } {
+    let bytes = std.bytes.Bytes.new()
+    let pending: Vec<std.path.OsPath> = [std.path.OsPath.new()]
+    let inspected: u64 = 0
+    while (try pending.pop()) is .Ok(relative) {
+        let entries = git_worktree_entries(root.join_path(relative), mut inspected)?
+        for name in entries {
+            let path = relative.join_path(name)
+            hash_git_path(path.view_of(), mut bytes)
+            let absolute = root.join_path(path)
+            let metadata = std.os.lstat_bytes(absolute.view_of()) ?? return .None
+            hash_git_status_metadata(metadata, mut bytes)
+            if std.sys.stat_meta(metadata).kind == .Dir { pending.push(move path) }
+        }
+    }
+    let directory = git_metadata_directory(root)?
+    let pointer: Option<str> = try std.sys.Fs.read_text_os(directory.join_str("commondir"))
+    let common = if pointer is .Some(target) {
+        directory.join_str(ex_trim(target))
+    } else { directory.clone() }
+    let head = directory.join_str("HEAD")
+    for path in [
+        directory.join_str("index"), head.clone(), common.join_str("config"),
+        common.join_str("packed-refs"), common.join_str("info/exclude")
+    ] {
+        hash_git_path(path.view_of(), mut bytes)
+        match (try std.os.lstat_bytes(path.view_of())) {
+            .Ok(metadata) => hash_git_status_metadata(metadata, mut bytes),
+            .Err(error) if error.code == std.os.ENOENT => bytes.push_byte(0),
+            .Err(_) => return .None,
+        }
+    }
+    let source: Option<str> = try std.sys.Fs.read_text_os(head)
+    if source is .Some(contents) {
+        bytes.push_str(contents)
+        bytes.push_byte(0xff)
+        let value = ex_trim(contents)
+        if value.starts_with("ref: ") {
+            let reference = common.join_str(value["ref: ".len()..])
+            if (try std.os.lstat_bytes(reference.view_of())) is .Ok(metadata) {
+                hash_git_status_metadata(metadata, mut bytes)
+            }
+        }
+    }
+    .Some(std.crypto.siphash13(0, 0, bytes))
+}
+
+/// Serialize Rust Hash inputs in order for zero-key SipHash-1-3.
+priv fn hash_git_status_metadata(metadata: std.sys.CStat, mut bytes: std.bytes.Bytes) {
+    let info = std.sys.stat_meta(metadata)
+    bytes.push_u64_le(info.len)
+    bytes.push_byte(if info.kind == .Dir { 1 } else { 0 })
+    bytes.push_byte(if info.kind == .Symlink { 1 } else { 0 })
+    bytes.push_byte(if info.mode & 0o222 == 0 { 1 } else { 0 })
+    // SystemTime hashes the nanoseconds as u32. Unix MetadataExt returns i64.
+    let modified = std.sys.stat_mtime(metadata)
+    bytes.push_u64_le(modified.sec.to_u64())
+    bytes.push_u32_le(modified.nsec.to_u32())
+    bytes.push_u64_le(info.dev)
+    bytes.push_u64_le(info.inode)
+    let changed = std.sys.stat_ctime(metadata)
+    bytes.push_u64_le(changed.sec.to_u64())
+    bytes.push_u64_le(changed.nsec.to_u64())
+    bytes.push_u32_le(info.mode.to_u32())
+}
+
+
+// A directory has a common parent, so comparing raw names orders the full paths.
+// Count before sorting to bound temporary storage even for a very wide worktree.
+priv fn git_worktree_entries(
+    directory: std.path.OsPath,
+    mut inspected: u64
+) -> Option<Vec<std.path.OsPath>> needs { std.os.Libc } {
+    let dir = std.os.DirFd.open_dir_bytes(directory.view_of()) ?? return .None
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let entries: Vec<std.path.OsPath> = []
+    while (cursor.next(dir, mut buffer, DIRECTORY_CHUNK_BYTES) ?? return .None) is .Some(entry) {
+        let name = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        if name.eq(b".git") { continue }
+        inspected += 1
+        if inspected > MAX_GIT_STATUS_FINGERPRINT_ENTRIES { return .None }
+        entries.push(std.path.OsPath.from_bytes(name))
+    }
+    entries.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+    .Some(move entries)
+}
+
+priv fn git_metadata_directory(root: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let marker = root.join_str(".git")
+    if (try std.sys.Fs.stat_follow_os(marker)) is .Ok(info) && info.kind == .Dir {
+        return .Some(marker)
+    }
+    let contents = std.sys.Fs.read_text_os(marker) ?? return .None
+    let pointer = ex_trim(contents)
+    if !pointer.starts_with("gitdir:") { return .None }
+    let target = root.join_str(ex_trim(pointer["gitdir:".len()..]))
+    let _ = std.sys.Fs.stat_follow_os(target) ?? return .None
+    let resolved = std.sys.Fs.resolve(target.to_str() ?? return .None) ?? return .None
+    .Some(std.path.OsPath.from_str(resolved))
+}
+
+// Rust Path::hash omits separators and interior CurDir components. The trailing
+// word distinguishes equal payloads split at different component boundaries.
+priv fn hash_git_path(path: [u8], mut bytes: std.bytes.Bytes) {
+    let start: u64 = 0
+    let chunk_bits: u64 = 0
+    while start < path.len() {
+        let end = std.bytes.find_byte(path, start, path.len(), '/')
+        if end > start && !(start > 0 && end == start + 1 && path[start] == '.') {
+            chunk_bits = chunk_bits.wrapping_add(end - start).rotate_right(2)
+            bytes.push_bytes(path[start..end])
+        }
+        start = end + 1
+    }
+    bytes.push_u64_le(chunk_bits)
+}
