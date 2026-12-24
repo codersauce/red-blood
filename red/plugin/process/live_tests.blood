@@ -1,0 +1,325 @@
+// Real programs from src/plugin/process.rs and src/plugin/companion.rs.
+// Improvement 3 wakes the test through the editor channel. Only deadlines use time.
+namespace red.plugin
+
+priv bundle LivePrograms = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys,
+    red.system.children.Native, std.tasks.PoolTasks
+}
+
+priv bundle ProgramHost = {
+    red.system.children.Worker, std.sys.Env, std.sys.Random, std.sys.Fs, std.r#test.Asserts
+}
+
+priv struct ShellRun {
+    priv id: str
+    priv events: Vec<ProcessEvent>
+    priv active: u64
+}
+
+priv struct CompanionRun {
+    priv first: Result<CompanionCallResult, Error>
+    priv second: Result<CompanionCallResult, Error>
+    priv third: Result<CompanionCallResult, Error>
+    priv last: Result<CompanionCallResult, Error>
+    priv cancelled: Result<CompanionCallResult, Error>
+}
+
+// Rust allows five seconds for Exit and two for the first overflow report.
+priv const EXIT_WAIT_NS: u64 = 5_000_000_000
+priv const OVERFLOW_WAIT_NS: u64 = 2_000_000_000
+
+test "Streams stdout, stderr and exit" {
+    provide { LivePrograms } {
+        let run = run_shell(stdout_stderr_exit_options())?
+        let first = run.events.find_index({ e => e == process_stdout(run.id, "first") }).get()?
+        let second = run.events.find_index({ e => e == process_stdout(run.id, "second") }).get()?
+        assert first < second
+        assert run.events.contains(.Stderr { plugin_name: "test", process_id: run.id.clone(), line: "problem" })
+        assert run.events.contains(.Exit { plugin_name: "test", process_id: run.id.clone(), code: .Some(7) })
+        assert run.events[run.events.len() - 1] is .Exit { .. }
+        assert run.active == 0
+    }
+}
+
+test "Child rejection preserves stderr instead of reporting broken stdin" {
+    provide { LivePrograms } {
+        let options = stdout_stderr_exit_options()
+        // More than a pipe can hold. The shell exits without reading it.
+        options.stdin = .Some("x".repeat(512 * 1024))
+        let run = run_shell(move options)?
+        assert run.events.contains(.Stderr { plugin_name: "test", process_id: run.id.clone(), line: "problem" })
+        assert run.events.contains(.Exit { plugin_name: "test", process_id: run.id.clone(), code: .Some(7) })
+        for event in run.events { assert !(event is .Error { .. }) }
+    }
+}
+
+test "Writes stdin and allows restricted environment" {
+    provide { LivePrograms } {
+        let options = shell_options(r#"read value; printf '%s:%s\n' "$value" "$GIT_PAGER""#)
+        options.stdin = .Some("patch-data\n")
+        options.env.insert("GIT_PAGER", "cat")
+        let run = run_shell(move options)?
+        assert run.events.contains(process_stdout(run.id, "patch-data:cat"))
+    }
+}
+
+test "Does not inherit unrelated environment variables" {
+    provide { LivePrograms } {
+        // Both Service.open and spawn must see the token, without changing the test runner.
+        let patch = std.sys.EnvPatch.new().set("RED_PROCESS_TEST_PRIVATE_TOKEN", "must-not-be-inherited")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let options = shell_options(r#"printf '%s\n' "${RED_PROCESS_TEST_PRIVATE_TOKEN:-missing}""#)
+            let run = run_shell(move options)?
+            assert run.events.contains(process_stdout(run.id, "missing"))
+        }
+    }
+}
+
+test "Reports an oversized output line and continues streaming" {
+    provide { LivePrograms } {
+        let size = MAX_PROCESS_LINE_BYTES + 1
+        let options = shell_options("dd if=/dev/zero bs=$size count=1 2>/dev/null | tr '\\000' x; printf '\\nnext\\n'")
+        let run = run_shell(move options)?
+        assert run.events.any({ e => e is .Error { message, .. } && message.contains("process output line exceeds") })
+        assert run.events.contains(process_stdout(run.id, "next"))
+    }
+}
+
+test "Reports bounded raw output without stalling the process" {
+    provide { LivePrograms } {
+        let size = MAX_PROCESS_RAW_OUTPUT_BYTES + 1
+        let options = shell_options("dd if=/dev/zero bs=$size count=1 2>/dev/null")
+        options.raw_output = true
+        let run = run_shell(move options)?
+        assert run.events.any({ e => e is .Error { message, .. } && message.contains("raw process output exceeds") })
+        assert run.events.any({ e => e is .Exit { .. } })
+    }
+}
+
+test "Reports raw output overflow before the stream closes" {
+    provide { LivePrograms } {
+        let error = overflow_before_close(MAX_PROCESS_RAW_OUTPUT_BYTES + 1, true)?
+        assert error.contains("raw process output exceeds")
+    }
+}
+
+test "Reports unterminated line overflow before the stream closes" {
+    provide { LivePrograms } {
+        let error = overflow_before_close(MAX_PROCESS_LINE_BYTES + 1, false)?
+        assert error.contains("process output line exceeds")
+    }
+}
+
+test "Drains output while a child is waiting to consume large stdin" {
+    provide { LivePrograms } {
+        let options = shell_options(r"dd if=/dev/zero bs=524288 count=1 2>/dev/null; cat >/dev/null; printf 'done\n' >&2")
+        options.stdin = .Some("x".repeat(512 * 1024))
+        let run = run_shell(move options)?
+        assert run.events.contains(.Stderr { plugin_name: "test", process_id: run.id.clone(), line: "done" })
+    }
+}
+
+test "Raw output preserves NUL and newline bytes" {
+    provide { LivePrograms } {
+        let run = run_shell(raw_output_options())?
+        assert run.events.contains(process_stdout(run.id, "one\0two\nthree"))
+    }
+}
+
+test "Only terminal responses allow companion reuse" {
+    provide { LivePrograms } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let helper = companion_package(config, "test")?
+        let run = with_plugin_service({ children, wake =>
+            companion_on_service(children, wake, config, helper)?
+        })?
+
+        let assert .Err(error) = run.first
+        assert error.message == "companion_error: unavailable"
+        let assert .Ok(reply) = run.second
+        assert reply.progress == [std.json.Value.parse("1")?]
+        assert reply.result == std.json.Value.parse("2")?
+        let assert .Err(overflow) = run.third
+        assert overflow.message.contains("exceeds")
+        let assert .Ok(last) = run.last
+        assert last.result == std.json.Value.parse("4")?
+        assert run.cancelled.is_err()
+    }
+}
+
+priv fn companion_on_service(
+    children: red.system.children.Service,
+    wake: std.sync.Channel<bool>,
+    config: std.path.OsPath,
+    helper: std.path.OsPath
+) -> CompanionRun needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    provide { PluginPrograms.Live(children) } {
+        let manager = CompanionManager.new(config)
+        defer CompanionManager.shutdown(move manager)
+        write_companion(helper, """
+        read -r request
+        echo '{"id":1,"error":{"message":"unavailable"}}'
+        read -r request
+        echo '{"id":2,"progress":1}'
+        echo '{"id":2,"result":2}'
+        read -r request
+        printf '{"id":3,"progress":"%${MAX_FRAME_BYTES}s"}\\n' x
+        echo '{"id":3,"result":3}'
+        """)?
+        let first = live_reply(mut manager, wake, "first", .None)?
+        let second = live_reply(mut manager, wake, "second", .None)?
+        let third = live_reply(mut manager, wake, "third", .None)?
+        check_no_companion(manager)?
+
+        write_companion(helper, r#"read request; printf '{"id":1,"result":4}'"#)?
+        let last = live_reply(mut manager, wake, "last", .None)?
+        check_no_companion(manager)?
+
+        // The Rust test drops the future after 20 ms. Here the manager owns the deadline.
+        write_companion(helper, "read request; read next")?
+        let timeout: u64 = 20_000_000
+        let earliest = std.sys.Clock.now() + timeout
+        let cancelled = live_reply(mut manager, wake, "cancel", .Some(timeout))?
+        if std.sys.Clock.now() < earliest {
+            fail Error { message: "the unanswered call ended before its timeout" }
+        }
+        check_no_companion(manager)?
+        CompanionRun { first, second, third, last, cancelled }
+    }
+}
+
+priv fn check_no_companion(manager: CompanionManager) fails { Error } {
+    if !manager.processes.is_empty() {
+        fail Error { message: "companion retained after a non-reusable response" }
+    }
+}
+
+priv fn live_reply(
+    mut manager: CompanionManager,
+    wake: std.sync.Channel<bool>,
+    method: str,
+    timeout: Option<u64>
+) -> Result<CompanionCallResult, Error> needs { CompanionCalls } fails { Error } {
+    let ticket = manager.call("test", method, .Null, timeout)?
+    let end = std.sys.Clock.now() + EXIT_WAIT_NS
+    loop {
+        let completions = manager.poll_events()
+        if !completions.is_empty() {
+            if completions.len() != 1 || completions[0].owner.as_str() != "test" || completions[0].ticket != ticket {
+                fail Error { message: "unexpected completion for $method" }
+            }
+            let assert .Ok(reply) = try completions.pop()
+            return move reply.result
+        }
+        let now = std.sys.Clock.now()
+        if now >= end { fail Error { message: "no completion for $method" } }
+        let until = std.num.min(end, manager.next_deadline() ?? end)
+        if until > now { let _ = wake.recv_timeout(until - now) }
+    }
+}
+
+priv fn run_shell(
+    move options: ProcessSpawnOptions
+) -> ShellRun needs { ProgramHost } fails { red.system.children.Error, Error } {
+    with_plugin_service({ children, wake =>
+        shell_on_service(children, wake, move options)?
+    })?
+}
+
+priv fn shell_on_service(
+    children: red.system.children.Service,
+    wake: std.sync.Channel<bool>,
+    move options: ProcessSpawnOptions
+) -> ShellRun needs { std.sys.Clock, std.sys.Env, std.sys.Random } fails { Error } {
+    provide { PluginPrograms.Live(children) } {
+        let manager = manager_with_commands(["/bin/sh"])
+        defer ProcessManager.shutdown(move manager)
+        let id = manager.spawn("test", move options)?
+        let events = collect_until_exit(mut manager, wake)?
+        ShellRun { id, events, active: manager.active_process_count("test") }
+    }
+}
+
+priv fn overflow_before_close(
+    size: u64,
+    raw: bool
+) -> str needs { ProgramHost } fails { red.system.children.Error, Error } {
+    with_plugin_service({ children, wake =>
+        overflow_on_service(children, wake, size, raw)?
+    })?
+}
+
+priv fn overflow_on_service(
+    children: red.system.children.Service,
+    wake: std.sync.Channel<bool>,
+    size: u64,
+    raw: bool
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Random } fails { Error } {
+    provide { PluginPrograms.Live(children) } {
+        let manager = manager_with_commands(["/bin/sh"])
+        defer ProcessManager.shutdown(move manager)
+        // Like BlocksAfterOutput, hold stdout open until the reader reports overflow.
+        // Release kills the stopped shell even if the deadline expires.
+        let options = shell_options("dd if=/dev/zero bs=$size count=1 2>/dev/null | tr '\\000' x; kill -STOP $$$$")
+        options.raw_output = raw
+        let _ = manager.spawn("test", move options)?
+        let end = std.sys.Clock.now() + OVERFLOW_WAIT_NS
+        loop {
+            let events = manager.poll_events()
+            if !events.is_empty() {
+                let .Error { message, .. } = events[0] else {
+                    fail Error { message: "expected an overflow before EOF" }
+                }
+                break message.clone()
+            }
+            wait_for_program(wake, end)?
+        }
+    }
+}
+
+priv fn collect_until_exit(
+    mut manager: ProcessManager,
+    wake: std.sync.Channel<bool>
+) -> Vec<ProcessEvent> needs { Mailboxes, std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now() + EXIT_WAIT_NS
+    let events: Vec<ProcessEvent> = []
+    loop {
+        let batch = manager.poll_events()
+        let full = batch.len() == PROCESS_BATCH
+        let exited = batch.any({ event => event is .Exit { .. } })
+        events.append_move(move batch)
+        if exited {
+            // Finished follows the write result. Include any late manager event as in Rust.
+            events.append_move(manager.poll_events())
+            return move events
+        }
+        if std.sys.Clock.now() >= end { fail Error { message: "process did not exit before timeout" } }
+        if !full { wait_for_program(wake, end)? }
+    }
+}
+
+priv fn wait_for_program(wake: std.sync.Channel<bool>, end: u64) needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= end || wake.recv_timeout(end - now).is_err() {
+        fail Error { message: "timed out waiting for the plugin program" }
+    }
+}
+
+@inline
+priv fn with_plugin_service<T>(
+    body: (red.system.children.Service, std.sync.Channel<bool>) -> T fails E
+) -> T needs { ProgramHost } fails { E, red.system.children.Error } {
+    let children = red.system.children.Service.open()?
+    defer red.system.children.Service.close(move children)?
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    scope {
+        let worker = fork { try children.serve({ => { let _ = wake.try_send(true) } }) }
+        defer { assert std.tasks.Task.join_ok(move worker) == .Ok([]) }
+        defer children.shutdown()
+        body(children, wake)?
+    }
+}
