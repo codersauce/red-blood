@@ -2,7 +2,9 @@
 namespace red.lsp.grammar
 
 pub bundle Files = { std.sys.SystemFs }
-pub bundle Approvals = { Files, std.os.Libc, red.system.file_io.RenameSys }
+/// Wire alongside Libc and the host RenameSys layer when installing native grammars.
+pub bundle Approvals = { Files, Storage.Live }
+priv bundle NativeFiles = { Files, std.os.Libc, red.system.file_io.RenameSys }
 
 priv const TRUST_STORE_FILENAME: str = "trusted-grammars.json"
 priv const LOCK_FILENAME: str = ".trusted-grammars.lock"
@@ -43,6 +45,37 @@ pub linear struct ApprovedGrammar {
     priv symbol: str
 }
 
+// Only the host can wire Libc. Tests supply filesystem operations at this boundary.
+priv shareable service Storage {
+    fn acquire(path: std.path.OsPath) -> red.system.private_storage.WorkspaceLock fails { std.sys.IoError }
+    fn replace(path: std.path.OsPath, bytes: [u8]) fails { red.system.save.Error }
+    fn cache(path: std.path.OsPath) fails { red.system.private_storage.Error }
+    fn write_cache(
+        path: std.path.OsPath,
+        bytes: [u8],
+        options: red.system.save.Options
+    ) fails { red.system.save.Error }
+}
+
+priv layer Storage.Live: Storage needs { NativeFiles } {
+    fn acquire(path: std.path.OsPath) -> red.system.private_storage.WorkspaceLock fails { std.sys.IoError } {
+        red.system.private_storage.WorkspaceLock.acquire(path)?
+    }
+    fn replace(path: std.path.OsPath, bytes: [u8]) fails { red.system.save.Error } {
+        red.system.private_storage.replace_contents(path, bytes)?
+    }
+    fn cache(path: std.path.OsPath) fails { red.system.private_storage.Error } {
+        red.system.private_storage.ensure_private_directory(path, "grammar cache")?
+    }
+    fn write_cache(
+        path: std.path.OsPath,
+        bytes: [u8],
+        options: red.system.save.Options
+    ) fails { red.system.save.Error } {
+        red.system.save.write(path, bytes, options)?
+    }
+}
+
 /// Returns the Rust target triple understood by portable language packages.
 pub fn host_target() -> str {
     let .Some(arch) = std.os.host_arch_raw() else { return "unsupported" }
@@ -65,7 +98,9 @@ pub fn GrammarTrustStore.trust_path(
     store: GrammarTrustStore,
     path: std.path.OsPath
 ) -> str needs { Approvals } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:64 trust_path")
+    let grammar = inspect(path)?
+    approve(store, [approval(grammar)])?
+    grammar.digest
 }
 
 /// Approves a complete package grammar set in one durable trust-store update.
@@ -73,13 +108,16 @@ pub fn GrammarTrustStore.trust_paths(
     store: GrammarTrustStore,
     paths: [std.path.OsPath]
 ) needs { Approvals } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:71 trust_paths")
+    let approvals: Vec<(str, str)> = []
+    for path in paths { approvals.push(approval(inspect(path)?)) }
+    approve(store, approvals)?
 }
 
 pub fn GrammarTrustStore.path_digest(
     path: std.path.OsPath
 ) -> str needs { Files } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:79 path_digest")
+    let grammar = inspect(path)?
+    grammar.digest
 }
 
 /// Approves paths only when every current digest matches the reviewed bytes.
@@ -87,7 +125,16 @@ pub fn GrammarTrustStore.trust_paths_exact(
     store: GrammarTrustStore,
     paths: [(std.path.OsPath, str)]
 ) needs { Approvals } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:84 trust_paths_exact")
+    let approvals: Vec<(str, str)> = []
+    for entry in paths {
+        let grammar = inspect(entry.0)?
+        if !grammar.digest.eq_ignore_ascii_case(entry.1) {
+            let name = grammar.path.to_str_lossy()
+            fail problem("native grammar $name changed since confirmation: expected ${entry.1}, got ${grammar.digest}")
+        }
+        approvals.push(approval(grammar))
+    }
+    approve(store, approvals)?
 }
 
 /// Revoke the approval associated with one canonical grammar path.
@@ -95,7 +142,11 @@ pub fn GrammarTrustStore.revoke_path(
     store: GrammarTrustStore,
     path: std.path.OsPath
 ) needs { Approvals } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:110 revoke_path")
+    let key = resolve(path)?.to_str_lossy()
+    change(store, { data =>
+        let _ = data.grammars.remove(key)
+        .Ok(())
+    })?
 }
 
 /// A mutable local checkout can already contain the next build. For the
@@ -104,7 +155,9 @@ pub fn GrammarTrustStore.last_approval(
     store: GrammarTrustStore,
     path: std.path.OsPath
 ) -> Option<str> needs { Files } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:122 last_approval")
+    let canonical = canonicalize(path) catch { error => fail io_problem(error) }
+    let data = load(store)?
+    data.grammars.get_cloned(canonical.to_str_lossy())
 }
 
 /// Check an existing approval without staging, approving or loading native code.
@@ -112,7 +165,8 @@ pub fn GrammarTrustStore.is_approved(
     store: GrammarTrustStore,
     path: std.path.OsPath
 ) -> bool needs { Files } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:132 is_approved")
+    let grammar = inspect(path)?
+    check_digest(grammar, load(store)?)?
 }
 
 /// Load a digest-bound approval. Configuration consent can establish the
@@ -123,7 +177,21 @@ pub fn GrammarTrustStore.approved_grammar_path(
     symbol: str,
     explicitly_trusted: bool
 ) -> ApprovedGrammar needs { Approvals } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:138 approved_grammar_path")
+    let grammar = inspect(path)?
+    if !check_digest(grammar, load(store)?)? {
+        if !explicitly_trusted {
+            let name = grammar.path.to_str_lossy()
+            fail problem("native grammar $name is not approved; run `red language trust $name` or set grammar.trusted = true explicitly")
+        }
+        // A competing approval must match this snapshot before consent can persist.
+        change(store, { data => try first_approval(mut data, grammar) })?
+    }
+
+    let cached = stage(move grammar, store.config_dir.join_str(CACHE_DIRECTORY))?
+    let staged = cached.to_str() catch {
+        std.Malformed { .. } => fail problem("staged native grammar path is not UTF-8")
+    }
+    ApprovedGrammar { staged, symbol: symbol.clone() }
 }
 
 /// The loader accepts UTF-8. Reject an unrepresentable staged path before
@@ -141,53 +209,279 @@ priv fn approve(
     store: GrammarTrustStore,
     approvals: [(str, str)]
 ) needs { Approvals } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:99 approve")
+    if approvals.is_empty() { return }
+    change(store, { data =>
+        for entry in approvals { data.grammars.insert(entry.0.clone(), entry.1.clone()) }
+        .Ok(())
+    })?
 }
 
-/// Acquire red.system.private_storage.WorkspaceLock before re-reading the
-/// approvals. Defer release across recheck, atomic replacement and errors.
+priv fn first_approval(mut data: GrammarTrustData, grammar: NativeGrammar) fails { Error } {
+    if !check_digest(grammar, data)? {
+        let (key, digest) = approval(grammar)
+        data.grammars.insert(move key, move digest)
+    }
+}
+
+/// The lock covers the fresh read, recheck and atomic replacement, including
+/// updates by Rust red. The config directory itself is caller-managed.
 priv fn change(
     store: GrammarTrustStore,
     apply: (mut GrammarTrustData) -> Result<(), Error>
 ) needs { Approvals } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:159 change")
+    create_directories(store.config_dir) catch { error => fail io_problem(error) }
+    let lock = store.config_dir.join_str(LOCK_FILENAME)
+    let claim = Storage.acquire(lock) catch {
+        error => fail context("lock native grammar approvals ${lock.to_str_lossy()}", io_problem(error))
+    }
+    defer { let _ = try red.system.private_storage.WorkspaceLock.release(move claim) }
+
+    let data = load(store)?
+    if apply(mut data) is .Err(error) { fail error }
+    let path = store.config_dir.join_str(TRUST_STORE_FILENAME)
+    Storage.replace(path, encode_approvals(data)) catch {
+        error => fail context("failed to update native-grammar trust store ${path.to_str_lossy()}", write_problem(error))
+    }
 }
 
+// Like private_storage.create_directories, without tightening the config directory's mode.
+priv fn create_directories(
+    directory: std.path.OsPath
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let missing: Vec<std.path.OsPath> = []
+    let current = directory.clone()
+    while !current.is_empty() {
+        match (try std.sys.Fs.create_dir_os(current)) {
+            .Ok(_) => break
+            .Err(error) if error.kind == .NotFound => {
+                let .Some(parent) = current.parent() else { fail error }
+                let next = std.path.OsPath.from_bytes(parent)
+                missing.push(move current)
+                current = move next
+            }
+            .Err(error) => {
+                if !is_directory(current) { fail error }
+                break
+            }
+        }
+    }
+
+    while (try missing.pop()).ok() is .Some(path) {
+        std.sys.Fs.create_dir_os(path) catch {
+            error => { if !is_directory(path) { fail error } }
+        }
+    }
+}
+
+priv fn is_directory(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(metadata) && metadata.kind == .Dir
+}
+
+// Rust follows links here and imposes no size limit. Only a missing record
+// is empty. A damaged one must also block writes.
 priv fn load(store: GrammarTrustStore) -> GrammarTrustData needs { Files } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:176 load")
+    let path = store.config_dir.join_str(TRUST_STORE_FILENAME)
+    let bytes = std.sys.Fs.read_os(path) catch {
+        error => {
+            if error.kind == .NotFound { return GrammarTrustData {} }
+            fail context("failed to read native-grammar trust store ${path.to_str_lossy()}", io_problem(error))
+        }
+    }
+    decode_approvals(bytes) catch {
+        error => fail context("invalid native-grammar trust store ${path.to_str_lossy()}", error)
+    }
 }
 
-/// BTreeMap has no std.Json implementation. Keep the strict object schema
-/// and sorted, pretty representation used by trusted-grammars.json.
+/// Serde accepts a struct as named fields or a positional sequence.
+/// Repeated map keys take the last digest, but repeated struct fields fail.
 priv fn decode_approvals(bytes: [u8]) -> GrammarTrustData fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:176 load")
+    let cursor = std.json.Cursor.new(bytes)
+    let data = GrammarTrustData {}
+    try {
+        if cursor.kind()? == .Array {
+            if cursor.next_elem()? is .Some(entries) { decode_entries(mut data, entries)? }
+            if cursor.next_elem()?.is_some() { fail problem("unexpected approval field") }
+        } else {
+            let seen = false
+            while cursor.next_field()? is .Some(field) {
+                let key = field.key_str()?
+                if key != "grammars" { fail problem("unknown field `$key`, expected `grammars`") }
+                if seen { fail problem("duplicate field `grammars`") }
+                seen = true
+                decode_entries(mut data, field.value)?
+            }
+        }
+        if !cursor.at_end() { fail problem("trailing characters") }
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let error = std.json.Bad { at, field, expected, found }
+            fail problem(error.format_in(bytes))
+        }
+        _ => ?
+    }
+    data
 }
 
-priv fn encode_approvals(data: GrammarTrustData) -> Vec<u8> fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:159 change")
+priv fn decode_entries(mut data: GrammarTrustData, entries: std.json.Cursor) fails { std.json.Bad } {
+    let cursor = entries
+    while cursor.next_field()? is .Some(field) {
+        data.grammars.insert(field.key_str()?, field.value.as_str()?)
+    }
+}
+
+/// Match serde_json's sorted, two-space pretty format, including the empty map.
+priv fn encode_approvals(data: GrammarTrustData) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"grammars\": {")
+    let first = true
+    data.grammars.for_each { key, digest =>
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\n    ")
+        std.json.push_str_with(mut out, key, std.json.PutStrOptions {})
+        out.push_str(": ")
+        std.json.push_str_with(mut out, digest, std.json.PutStrOptions {})
+    }
+    if !first { out.push_str("\n  ") }
+    out.push_str("}\n}")
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn inspect(path: std.path.OsPath) -> NativeGrammar needs { Files } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:201 inspect")
+    read(resolve(path)?)?
 }
 
+priv fn resolve(path: std.path.OsPath) -> std.path.OsPath needs { Files } fails { Error } {
+    canonicalize(path) catch {
+        error => fail context("failed to resolve native grammar ${path.to_str_lossy()}", io_problem(error))
+    }
+}
+
+// Fs.resolve accepts missing components and only takes UTF-8. Require an
+// existing path and preserve raw names beyond the last resolvable prefix.
+// Never open the lossy spelling used as the JSON key.
+priv fn canonicalize(path: std.path.OsPath) -> std.path.OsPath needs { Files } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.stat_follow_os(path)?
+    let prefix = path.clone()
+    let suffix: Vec<std.path.OsPath> = []
+    while (try prefix.to_str()).is_err() {
+        let .Some(name) = prefix.file_name() else { fail std.sys.io_of(std.os.EINVAL, path.to_str_lossy()) }
+        suffix.push(std.path.OsPath.from_bytes(name))
+        let .Some(parent) = prefix.parent() else { fail std.sys.io_of(std.os.EINVAL, path.to_str_lossy()) }
+        prefix = std.path.OsPath.from_bytes(parent)
+    }
+    let base = if prefix.is_empty() { "." } else { prefix.to_str_lossy() }
+    let canonical = std.path.OsPath.from_str(std.sys.Fs.resolve(base)?)
+    while (try suffix.pop()).ok() is .Some(name) {
+        canonical.push_path(name)
+        if std.sys.Fs.stat_os(canonical)?.kind == .Symlink {
+            // Fs cannot resolve a link with a non-UTF-8 pathname.
+            fail std.sys.io_of(std.os.EINVAL, path.to_str_lossy())
+        }
+    }
+    canonical
+}
+
+// A source replacement before open can change this snapshot. A leaf link
+// is refused. Even edits during the read must pass the digest check on
+// the resulting bytes. No later step opens the plugin's file.
 priv fn read(move path: std.path.OsPath) -> NativeGrammar needs { Files } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:208 read")
+    let file = red.system.private_storage.open_regular(path, "native grammar") catch {
+        error => fail storage_problem(error)
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let contents = try {
+        let size = std.sys.Fs.stat_fd(file)?.len
+        red.system.file_io.read_bounded_bytes(file, size, MAX_NATIVE_GRAMMAR_BYTES)?
+    } catch { error => fail io_problem(error) }
+    let .Some(bytes) = contents else {
+        fail problem("native grammar exceeds the $MAX_NATIVE_GRAMMAR_BYTES-byte safety limit")
+    }
+    let digest = red.system.publication.hex_digest(bytes)
+    NativeGrammar { path: move path, bytes: move bytes, digest }
 }
 
 priv fn approval(grammar: NativeGrammar) -> (str, str) {
-    todo.port("src/grammar.rs:225 approval")
+    (grammar.path.to_str_lossy(), grammar.digest.clone())
 }
 
-priv fn is_approved(grammar: NativeGrammar, data: GrammarTrustData) -> bool fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:232 is_approved")
+priv fn check_digest(grammar: NativeGrammar, data: GrammarTrustData) -> bool fails { Error } {
+    let name = grammar.path.to_str_lossy()
+    let .Some(digest) = data.grammars.get_view(name) else { return false }
+    if digest != grammar.digest {
+        fail problem("native grammar $name changed since its approval; run `red language trust $name` to approve its current contents")
+    }
+    true
 }
 
-/// Publish without clobber in a private directory with mode 0500 on Unix.
-/// Sync first, then re-read and verify the cached digest even after a race.
+/// The config tree must be outside the plugin writer's control. Check the
+/// winner even after a racing publish, without resolving a cache leaf link.
 priv fn stage(
-    grammar: NativeGrammar,
+    move grammar: NativeGrammar,
     directory: std.path.OsPath
 ) -> std.path.OsPath needs { Approvals } fails { Error } {
-    fail todo.port<Error>("src/grammar.rs:242 stage")
+    let extension = if grammar.path.extension() is .Some(raw) {
+        std.text.from_utf8_slice(raw) ?? "grammar"
+    } else { "grammar" }
+    Storage.cache(directory) catch {
+        error => fail storage_problem(error)
+    }
+    let staged = directory.join_str("${grammar.digest}.$extension")
+    match (try std.sys.Fs.stat_follow_os(staged)) {
+        .Ok(_) => {}
+        .Err(error) if error.kind == .NotFound => publish(staged, grammar.bytes)?
+        .Err(error) => fail io_problem(error)
+    }
+
+    grammar.bytes = []
+    let cached = read(staged.clone()) catch {
+        error => fail context("failed to verify cached native grammar ${staged.to_str_lossy()}", error)
+    }
+    if cached.digest != grammar.digest {
+        fail problem("cached native grammar ${staged.to_str_lossy()} does not match its approved digest")
+    }
+    staged
+}
+
+priv fn publish(path: std.path.OsPath, bytes: [u8]) needs { Storage } fails { Error } {
+    let options = red.system.save.Options { permissions: .Exact(0o500), replace: false }
+    Storage.write_cache(path, bytes, options) catch {
+        error => {
+            if error.step != .Rename { fail write_problem(error) }
+            if error.cause is .Io(io) && io.kind == .Exists { return }
+            fail context("failed to publish staged native grammar ${path.to_str_lossy()}", write_problem(error))
+        }
+    }
+}
+
+priv fn problem(message: str) -> Error {
+    Error { message: message.clone(), details: message.clone() }
+}
+
+priv fn context(message: str, cause: Error) -> Error {
+    Error { message: message.clone(), details: "$message: ${cause.details}" }
+}
+
+priv fn storage_problem(error: red.system.private_storage.Error) -> Error {
+    match error {
+        .Io(io) => io_problem(io)
+        .Invalid(reason) => problem(reason)
+        .Json(bad) => problem(bad.format())
+        .Write(write) => write_problem(write)
+    }
+}
+
+priv fn write_problem(error: red.system.save.Error) -> Error {
+    match error.cause {
+        .Io(io) => io_problem(io)
+        .Rejected(reason) => problem(reason)
+        .TooLarge { limit, .. } => problem("file is larger than $limit bytes")
+    }
+}
+
+priv fn io_problem(error: std.sys.IoError) -> Error {
+    if error.kind == .Invalid && error.path == "workspace lock must be a regular file" {
+        return problem(error.path)
+    }
+    problem(red.assets.read_error_message(error.kind))
 }
