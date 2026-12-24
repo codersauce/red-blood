@@ -109,21 +109,19 @@ The 24th, `generated_indent_cleans_up_when_insert_mode_moves_to_another_line`, i
 
 ### Known view and cursor differences
 
-`tools/compare-keys --edit` still counts all of these. None of them changes the text, a register or the undo tree. They get fixed at the start of phase 4.
+`tools/compare-keys --edit` still counts all of these. None of them changes the text, a register or the undo tree. All that are left are on purpose.
 
 The seeds are those of `tools/compare-keys --edit`, with the shortest known keys.
 
 | What | Seeds | Keys | Rust red | Port | Cause |
 |---|---|---|---|---|---|
-| Cursor after `gv` | 70146, 70167, 70272, 70341, 70459, 70469, 70531, 70544 | `v U g v` on the last word of a line | also selects the line break | selects the word | On purpose, as in Neovim (`BUGS.md`) |
+| Cursor or sideways scrolling after `gv` | 70146, 70167, 70272, 70341, 70459, 70469, 70482, 70531, 70544 | `v U g v` on the last word of a line | also selects the line break | selects the word | On purpose, as in Neovim (`BUGS.md`) |
 | `skipcol` after `O` or Enter | 70216, 70253 | `o Escape 312a) Escape O`, window 30 by 9, `scrolloff` 99 | the first line starts in its middle | it starts at its beginning | On purpose (`BUGS.md`) |
 | `skipcol` after `0`, `^` or `$` | 70274, 70342, 70381, 70586 | `0` in a partly scrolled line | keeps the offset | goes back to the start | Known since 3b, see `PLAN.md` |
-| Sideways scrolling | 70482 | step 114, `v` | `vleft` 9 | 8 | Not known yet. It follows a `gv`, so probably the same as above. |
-| First line | 70195 | `Ctrl-w s`, then `12u` | `vtop` 3 | 2 | Not known yet |
 
 The other eight aren't differences of this kind. In 70035, 70206, 70244 and 70545, Rust red ends with an error at dot after joining (`BUGS.md`, top) and the port goes on. In 70039, 70083, 70327 and 70572, a text object needs a syntax tree, which comes in phase 5.
 
-Four more that were on this list are fixed: 70023, 70517, and those after `Ctrl-d` followed by a change of mode (`f85c438`).
+Five more that were on this list are fixed: 70195 (`12u` with a split window), 70023, 70517, and those after `Ctrl-d` followed by a change of mode (`f85c438`).
 
 ### Reviews
 
