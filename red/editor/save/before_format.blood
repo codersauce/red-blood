@@ -1,0 +1,174 @@
+// What red itself does to a text before it asks a language server to format it. From src/editor/save.rs.
+// Improvement 2. Everything works on a document's ID, so :wa doesn't have to visit the files.
+namespace red.editor
+
+/// What an external formatter did. The text is its name.
+priv enum ExternalFormat {
+    NotConfigured
+    Unavailable(str)
+    Unchanged(str)
+    Applied(str)
+}
+
+priv struct ExternalFormatOnSave {
+    priv use_lsp: bool
+    priv warning: Option<str>
+}
+
+/// Use the destination's language, or that of the document.
+priv fn should_trim_trailing_whitespace_before_format(
+    buffer: red.text.buffer.Buffer,
+    settings: Settings,
+    mut syntax: Syntax,
+    file: Option<view str>
+) -> bool needs { red.filetype.Callback } {
+    let formatting: view red.config.FormattingConfig = settings.config.formatting
+    if !formatting.trim_trailing_whitespace { return false }
+    let language: Option<str> = .None
+    if file.is_some() {
+        provide { red.filetype.FileFacts.Unavailable } {
+            language = owned_text(syntax.registry.language_id_for_file(mut syntax.work, file))
+        }
+    }
+    let language = move language ?? buffer_language_id(settings, mut syntax, buffer) ?? buffer.file_type()
+        ?? return true
+    !formatting.trim_trailing_whitespace_exclude.any { excluded => excluded.eq_ignore_ascii_case(language) }
+}
+
+priv fn trim_trailing_whitespace_before_format(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    file: Option<view str>,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let index = held_buffer_index(editor.documents, id)
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    if !should_trim_trailing_whitespace_before_format(buffer, editor.settings, mut editor.syntax, file) { return }
+    let .Some(trimmed) = trim_trailing_horizontal_whitespace(buffer.contents()) else { return }
+    let origin = red.text.undo.EditOrigin.Formatter { name: "trailing whitespace" }
+    replace_document_text(mut editor, id, trimmed, "trim trailing whitespace", move origin, services, mut step)?
+}
+
+/// Both formatters replace the whole text. The cursor keeps its line and column as far as they exist.
+priv fn replace_document_text(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    text: str,
+    move label: str,
+    move origin: red.text.undo.EditOrigin,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let metadata = Option.Some((move label, move origin))
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        let index = held_buffer_index(target.documents, id)
+        let assert .Some((name, source)) = metadata.take()
+        begin_transaction_with_origin(
+            mut target.documents.buffers[index], target.screen, move name, move source
+        )
+        let end = target.documents.buffers[index].char_idx_to_position(std.u64.MAX)
+        let whole = red.text.undo.TextRange.new(red.text.undo.TextPosition.new(0, 0), end)
+        let _ = replace_range(
+            mut target.documents.buffers[index], mut target.marks, mut target.screen, whole, text
+        )
+    }
+    if current_buffer(editor.documents).id() == id {
+        let _ = check_editor_bounds(mut editor)
+        refresh_action_goal(mut editor)
+    }
+    let index = held_buffer_index(editor.documents, id)
+    commit_followed_edit(mut editor, index)
+    step.damage = .Everything
+    // The formatter's servers have to know this text, even while an outer edit still hides it from the others.
+    if editor.settings.config.lsp.enabled { notify_document_change(mut editor, index, services)? }
+}
+
+/// None if no line ends with spaces or tabs. Keeps the line endings, also a carriage return.
+priv fn trim_trailing_horizontal_whitespace(contents: str) -> Option<str> {
+    let trimmed = std.text.with_capacity(contents.len())
+    let start: u64 = 0
+    while start < contents.len() {
+        let newline = (try contents.find_from("\n", start)).ok()
+        let end = newline ?? contents.len()
+        let ending = end
+        if end > start && contents.byte(end - 1) == '\r' { ending = end - 1 }
+        let kept = ending
+        while kept > start && contents.byte(kept - 1) is ' ' | '\t' { kept -= 1 }
+        let next = if newline.is_some() { end + 1 } else { end }
+        trimmed.push(contents[start..kept])
+        trimmed.push(contents[ending..next])
+        start = next
+    }
+    if trimmed.len() == contents.len() { .None } else { .Some(move trimmed) }
+}
+
+/// Only names and shebang lines that a language lists explicitly choose a program.
+priv fn formatter_for_file(
+    editor: Editor,
+    buffer: red.text.buffer.Buffer,
+    file: str
+) -> Option<red.config.LanguageFormatterConfig> needs { std.sys.Fs } {
+    let registry = language_registry(editor.syntax)
+    let language: Option<str> = owned_text(registry.tool_language_for_file(file))
+    if language.is_none() {
+        language = if buffer.syntax_selection() is .Language(id) { .Some(id.clone()) } else {
+            let line = buffer.line_prefix_contents(0, 513)
+            if line.char_count() > 512 { .None } else { owned_text(registry.tool_language_for_shebang(line)) }
+        }
+    }
+    let id = move language?
+    let path = std.path.OsPath.from_str(file)
+    let found = red.language.effective_formatter(editor.settings.config, id, .Some(path))?
+    .Some(found.to_owned())
+}
+
+priv fn format_with_external(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    file: str,
+    services: Services,
+    mut step: ActionStep
+) -> ExternalFormat needs { ActionServices } fails { Error } {
+    let index = held_buffer_index(editor.documents, id)
+    let .Some(definition) = formatter_for_file(editor, editor.documents.buffers[index], file) else {
+        return .NotConfigured
+    }
+    let name: str = if definition.name.trim().is_empty() { definition.command.clone() } else { definition.name.clone() }
+    let path = red.system.utils.expand_user_path(file) catch {
+        red.system.utils.PathError { message } => fail Error { message: move message }
+    }
+    if !red.syntax.formatter.is_available(definition, path) {
+        if editor.settings.config.formatting.provider is .External {
+            let message = "Formatter $name is unavailable. Install its executable or change the configured formatter, then retry formatting."
+            report_issue(mut editor.notifications, "formatter:$name", message, services.now)
+        }
+        return .Unavailable(move name)
+    }
+    // Starting it joins with the workers that run shell commands. Until then a save says that it wasn't formatted.
+    fail Error { message: "external formatters are not ported yet: $name" }
+}
+
+priv fn external_format_on_save(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    file: Option<view str>,
+    services: Services,
+    mut step: ActionStep
+) -> ExternalFormatOnSave needs { ActionServices } {
+    let automatic = editor.settings.config.formatting.provider is .Auto
+    let outcome: Result<ExternalFormat, Error> = if file is .Some(name) {
+        try format_with_external(mut editor, id, name, services, mut step)
+    } else { .Ok(.NotConfigured) }
+    let reason: Option<str> = match outcome {
+        .Ok(.Applied(_) | .Unchanged(_)) => .None,
+        .Ok(.Unavailable(_) | .NotConfigured) if automatic => {
+            return ExternalFormatOnSave { use_lsp: true, warning: .None }
+        },
+        .Ok(.Unavailable(name)) => .Some("formatter $name is not installed or not executable"),
+        .Ok(.NotConfigured) => .Some("no external formatter is configured for this language"),
+        .Err(error) => .Some(error.message.clone()),
+    }
+    let warning: Option<str> = if reason is .Some(text) { .Some(format_fallback(text)) } else { .None }
+    ExternalFormatOnSave { use_lsp: false, warning: move warning }
+}

@@ -122,6 +122,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** reserve the space for the longer file before writing, or keep a copy until the save is complete, as Vim does.
 - **The port** keeps the old file whole, as you approved. It writes the part beyond the old end first, and puts the old bytes back if a later step fails. If even that fails, it says that the file is damaged, the text counts as unsaved until it's written again, and a plain `:w` repairs the file. Found by Ada in the job `signatures-editor-save`.
 
+### red 0.17.0: saving a file can write the text of another buffer
+
+- **Where:** `complete_failed_format_save` in `src/editor/save.rs:304`. After formatting it looks for the buffer by its file's name, and two buffers can have the same name.
+- **What happens:** with format on save, a `:w other.rs` waits for the formatter. Open the first file again in the meantime. If the formatter's answer is no good, red cancels the save and gives the first buffer its old name back, so now two buffers have that file. Saving the second one writes the text of the first to disk. The message says "saved unformatted", and the second buffer still counts as unsaved, so quitting warns you. If you trust the message, the file has the wrong text.
+- **Shortest test:** a server that answers `5` when asked to format. In `a.rs`: `x`, `:w b.rs`, `:e a.rs` before the answer, `xx`, then `:w`, with an answer that has an edit.
+- **Status:** confirmed by a recording with Rust red.
+- **Fix:** remember the buffer's number, not its name, as the rest of the save already does. Rust red also sends servers wrong changes for such a pair, because it compares each buffer with the other one's text.
+- **The port** saves the right buffer without formatting it and says why, and it sends servers the whole text. Found by Ada in the job `syntax-edits-review`.
+
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
@@ -231,6 +240,8 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/editor.rs:22062` | After `p` or `P` with `formatting.on_paste`, red asks the server to format the pasted lines before it tells the server about them. A server that checks the range against its text can refuse or format other lines. The port sends the same messages in the same order. |
+| `src/editor/buffer_do.rs:67` | `:wa` counts a buffer as written once it no longer looks changed. If you only added spaces at line ends, and another program has changed the file, red removes the spaces, refuses to write, and still says "wrote 1 buffer". `:wqa` then quits. Nothing of yours is lost. The port reports the conflict and stays open. |
 | `src/editor.rs` line 30634, `classify_git_status` | A file that was added to Git and then deleted from the folder counts as a conflict in the file tree. Git reports it as `AD`, which isn't one of its codes for conflicts. The port does the same. |
 | `src/editor/shell_command.rs` line 339, `cancel_child` | Suspected. Ctrl-C on `:!sleep 21 & sleep 20` leaves the program in the background running. red sends the interrupt to the whole group, but shells start such programs so that they ignore it, and red only kills the group if the shell itself doesn't end within a second. |
 | `src/editor/notifications.rs` line 939 | Suspected. `D` in `:jobs` also removes old notices, not just finished jobs, and counts them as jobs. |

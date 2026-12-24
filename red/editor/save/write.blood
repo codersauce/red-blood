@@ -5,28 +5,10 @@
 // write retires earlier saves of the same buffer.
 namespace red.editor
 
-/// Outstanding format requests share the server's request IDs. An edit with
-/// no save continuation must survive a successful foreground write.
 priv struct Saves {
-    priv pending_lsp_edit_requests: Map<i64, PendingLspEdit> = Map.new()
     priv deferred_quit: DeferredQuit = .None
     // The tutorial controller supplies this ID when it creates its practice document.
     priv practice_buffer_id: Option<red.text.buffer.BufferId> = .None
-}
-
-@derive(Show)
-priv struct PendingLspEdit {
-    priv save: Option<PendingLspFormatSave> = .None
-    priv buffer_id: red.text.buffer.BufferId
-    priv revision: u64
-    priv uri: str
-}
-
-@derive(Show)
-priv struct PendingLspFormatSave {
-    priv save_as: Option<str>
-    priv previous_file: Option<str>
-    priv retry_invalid_edits: bool
 }
 
 @derive(Default)
@@ -80,13 +62,7 @@ priv fn save_action(
         write_document(mut editor, id, target, force, services, mut step)?
     }
     let .Some((result, plan)) = move written else { return false }
-    if result.is_ok() && services.pickers is .Some(host) {
-        let index = held_buffer_index(editor.documents, id)
-        if editor.documents.buffers[index].file is .Some(path) {
-            host.workers.file_saved(std.path.OsPath.from_str(path))
-        }
-    }
-    finish_save(mut editor, id, move result, move original, move plan, services.now, mut step)?
+    finish_save(mut editor, id, move result, move original, move plan, services, mut step)?
     true
 }
 
@@ -157,8 +133,7 @@ priv fn check_save_destination(
     true
 }
 
-/// Force, disabled formatting or a build before phase 6 uses the default
-/// plan. None means a pending request or a cancelled save.
+/// A forced write leaves the text as it is. None means that the save now waits for a formatter, or got cancelled.
 priv fn prepare_save(
     mut editor: Editor,
     id: red.text.buffer.BufferId,
@@ -166,12 +141,23 @@ priv fn prepare_save(
     force: bool,
     services: Services,
     mut step: ActionStep
-) -> Option<SavePlan> needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { Error } {
-    if force || !editor.settings.config.formatting.on_save || red.config.disabled(.LanguageServers) {
-        return .Some(SavePlan.default())
+) -> Option<SavePlan> needs { ActionServices } fails { Error } {
+    if force || !editor.settings.config.formatting.on_save { return .Some(SavePlan.default()) }
+    let file = if target.is_some() { owned_text(target) }
+        else { editor.documents.buffers[held_buffer_index(editor.documents, id)].file.clone() }
+    trim_trailing_whitespace_before_format(mut editor, id, borrowed(file), services, mut step)?
+    let plan = SavePlan { warning: .None, using_lsp: true }
+    if editor.settings.config.formatting.provider != .Lsp {
+        let external = external_format_on_save(mut editor, id, borrowed(file), services, mut step)
+        plan = SavePlan { warning: move external.warning, using_lsp: external.use_lsp }
     }
-    todo.port<()>("src/editor/save.rs:906 prepare_save")
-    prepare_save(mut editor, id, target, force, services, mut step)?
+    if plan.using_lsp {
+        match request_format_on_save(mut editor, id, target, services)? {
+            .Save { warning } => if warning.is_some() { plan.warning = warning.clone() },
+            .Pending | .Cancelled => return .None,
+        }
+    }
+    .Some(move plan)
 }
 
 /// A disk error restores a temporary identity, reports the issue and
@@ -183,17 +169,17 @@ priv fn finish_save(
     move result: Result<str, red.text.buffer.Error>,
     move original: Option<SaveIdentity>,
     move plan: SavePlan,
-    now: red.config.NotificationTime,
+    services: Services,
     mut step: ActionStep
-) needs { ServerDocuments } fails { Error } {
+) needs { ActionServices } fails { Error } {
+    let now = services.now
     let index = held_buffer_index(editor.documents, id)
     let message = match move result {
         .Ok(message) => move message,
         .Err(error) => {
             if plan.using_lsp && original is .Some(identity)
-                && save_uri(editor.documents.buffers[index].file)?.is_some() {
-                editor.documents.buffers[index].file = identity.rollback_file.clone()
-                todo.port<()>("src/editor/save.rs:266 restore_lsp_format_save_identity")
+                && save_uri(editor.documents.buffers[index].file)? is .Some(uri) {
+                restore_lsp_format_save_identity(mut editor, id, uri, identity.rollback_file)
             }
             report_save_failure(mut editor.notifications, editor.documents.buffers[index], move error.message, now)
             finish_deferred_quit(
@@ -203,12 +189,19 @@ priv fn finish_save(
         },
     }
 
-    committed_write(mut editor.documents, mut editor.saves, mut editor.notifications, id, now)
+    if services.pickers is .Some(host) && editor.documents.buffers[index].file is .Some(path) {
+        host.workers.file_saved(std.path.OsPath.from_str(path))
+    }
+    committed_write(mut editor.documents, mut editor.saves, mut editor.servers, mut editor.notifications, id, now)
     let severity: red.config.Severity = if plan.warning.is_some() { .Warning } else { .Success }
     let feedback = plan.warning.take() ?? move message
     set_notification_message(mut editor.notifications, severity, .Some(move feedback), now.monotonic)
     step.damage = .Everything
-    if original is .Some(identity) { sync_server_identity(mut editor, identity.uri_to_sync, index)? }
+    if original is .Some(identity)
+        && (try sync_server_identity(mut editor, identity.uri_to_sync, index)) is .Err(error) {
+        if !plan.using_lsp { fail Error { message: error.message.clone() } }
+        set_legacy_message(mut editor.notifications, .Some(format_fallback(error.message)), now.monotonic)
+    }
     notify_server_saved(mut editor, index, now.monotonic)
     note_plugin_saved(mut editor.plugins, editor.documents, index)
 }
@@ -218,11 +211,12 @@ priv fn finish_save(
 priv fn committed_write(
     mut documents: Documents,
     mut saves: Saves,
+    mut servers: LanguageServers,
     mut notifications: Notifications,
     id: red.text.buffer.BufferId,
     now: red.config.NotificationTime
 ) {
-    saves.pending_lsp_edit_requests.retain { _, edit => edit.buffer_id != id || edit.save.is_none() }
+    forget_format_saves(mut servers, id)
     resolve_saved_issues(mut notifications, id)
     finish_deferred_quit(documents, mut saves, mut notifications, id, true, now)
 }
@@ -232,47 +226,4 @@ priv fn resolve_saved_issues(mut notifications: Notifications, id: red.text.buff
         mut notifications.external_file_notifications, mut notifications.notifications, id
     )
     resolve_buffer_issues(mut notifications, id)
-}
-
-/// Use the destination language, falling back to the target document.
-priv fn should_trim_trailing_whitespace_before_format(
-    buffer: red.text.buffer.Buffer,
-    settings: Settings,
-    mut syntax: Syntax,
-    file: Option<view str>
-) -> bool needs { red.filetype.Callback } {
-    todo.port<()>("src/editor/save.rs:477 should_trim_trailing_whitespace_before_format")
-    should_trim_trailing_whitespace_before_format(buffer, settings, mut syntax, file)
-}
-
-/// Improvement 2. Record a formatter transaction on id before requesting
-/// formatting. Refresh bounds and goal and note the edit for finish.
-priv fn trim_trailing_whitespace_before_format(
-    mut editor: Editor,
-    id: red.text.buffer.BufferId,
-    file: Option<view str>,
-    mut step: ActionStep
-) -> bool needs { red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/save.rs:494 trim_trailing_whitespace_before_format")
-    trim_trailing_whitespace_before_format(mut editor, id, file, mut step)?
-}
-
-priv fn trim_trailing_horizontal_whitespace(contents: str) -> Option<str> {
-    todo.port("src/editor.rs:29853 trim_trailing_horizontal_whitespace")
-}
-
-// Free functions let phase 6 consume these continuations from sibling files.
-priv fn is_save_as(edit: PendingLspEdit) -> bool {
-    edit.save is .Some(save) && save.save_as.is_some()
-}
-
-priv fn complete_format_save(
-    move edit: PendingLspEdit,
-    move warning: Option<str>
-) -> Option<red.config.Action> {
-    todo.port("src/editor/save.rs:46 PendingLspEdit.complete")
-}
-
-priv fn rollback_format_save(move edit: PendingLspEdit, move warning: str) -> Option<red.config.Action> {
-    todo.port("src/editor/save.rs:57 PendingLspEdit.rollback")
 }
