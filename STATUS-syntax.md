@@ -1,8 +1,70 @@
-# Phase 5, "Syntax": where the work stands
+# The second port session: where the work stands
 
-For the second port session, on branch `phase-5` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-23, late evening.
+On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-23, night.
 
-**Ready to merge:** 34a8a9f, branch `phase-5-ready`. It holds a798a43 and a763c8a too.
+**Ready to merge:** 34a8a9f, branch `phase-5-ready`. That's phase 5, described further down. Nothing of phase 6 is ready yet.
+
+# Phase 6, "Language servers", and the program service
+
+Everything here works without `red/editor`, `red/program.blood` and the command-line files. What those need is noted under "For the hook-up".
+
+## The split
+
+### First: one service for all child programs (improvement 3)
+
+| Step | What | Who |
+|---|---|---|
+| S1. Design | `red/system/children/`: `spec`, `service`, `output`, `run`, as signatures with their rules | Ada |
+| S2. Checks | Stand-in programs that stop reading, flood their output, ignore the request to stop, leave children behind or die in the middle of a message. Afterwards no process and no open pipe is left. macOS and Linux. | written before S3 |
+| S3. Code | The bodies | Astra |
+| S4. Review | Against the rules of the eight Rust callers and the 15 short ones | Ada, then me |
+| S5. Move | The formatter, `git` for packages, and `curl` in `red/system/download` | Astra |
+
+It gets handed over on its own as soon as S5 is done.
+
+### Then: language servers without the editor
+
+| Area | Rust | Blood | Needs first |
+|---|---|---|---|
+| A. Messages and positions | `lsp/types.rs`, `lsp/mod.rs` 1 to 367, `lsp/uri.rs`, `lsp/edit.rs`, `lsp/capabilities.rs` | `red/lsp/types/`, `messages`, `uri`, `edit`, and the first message as a JSON file (17) | - |
+| B. JSON-RPC connection (5) | `lsp/client.rs` 478 to 680, `plugin/rpc.rs` 772 to 1086, and the readers of Copilot and Codex | `red/system/json_rpc/peer`, `waiting` | - |
+| C. One server | the rest of `lsp/client.rs` | `red/lsp/client/` (17, 18) | S, A, B |
+| D. All servers | `lsp/manager.rs`, `rustup.rs`, `lsp/workspace_settings.rs`, `lsp/workspace_watch.rs` | `red/lsp/manager/`, `rustup`, `workspace/` | C. The settings, the watcher and `rustup` only need S. |
+| E. Waiting requests (16) | 16 fields of `editor.rs`, `lsp/mod.rs` 367 to 931 | `red/lsp/waiting` | A |
+| F. Workspace edits | `lsp/workspace_edit.rs` | `red/lsp/workspace_edit/`, on top of `red/system/save` (4) | A |
+| G. Installing servers | `language_tools/`, with its Python installer | `red/language/language_tools/` | S |
+| H. Copilot | `copilot.rs` | `red/lsp/copilot/` | S, B |
+
+PLAN.md puts E in `red/editor/lsp/`. It goes to `red/lsp/` instead, because it needs nothing from the editor, and the caller says what a request is for with a type of its own.
+
+### Recordings
+
+Rust red comes first here too. `tools/recorder/record-parts` gets these new parts:
+
+- A scripted server that answers from a list. Recorded are all messages that Rust's client sends, and all events it gives the editor. That includes late, wrong, damaged and missing answers, a crash, and a reload.
+- Streams of messages through Rust's four readers, cut at every byte, damaged or too large.
+- The first message for each kind of server, and which features Rust red finds in answers of real servers.
+- Workspace edits with the files before and after, also when one step fails.
+
+### Waits, because it needs keys, windows or `red/editor`
+
+Completion, snippets, hover, signature help, rename, code actions, showing diagnostics, format on save, server setup, the recovery of rust-analyzer, the Copilot sign-in, `red/ui`, and `red language-tools` on the command line.
+
+### Order of work
+
+1. S1. At the same time the recordings for B, A and F, which need no service.
+2. S2 and S3, next to A, B and F.
+3. S4 and S5, then the first handover.
+4. C, E, G and H, then D.
+5. The scripted server against both versions, then rust-analyzer and a TypeScript server in a real project, through a small test program instead of the editor.
+
+## For the hook-up
+
+Nothing yet.
+
+# Phase 5, "Syntax"
+
+On branch `phase-5`, finished on 2026-12-23. Handed over as 34a8a9f, which holds a798a43 and a763c8a too.
 
 - **Holds, new:** highlighting, the colors of the lines on the screen, and code exploring without its UI. Also fixes for the language store (its styles can't outlive a reload) and packages (a missing reason in one message, and a folder's permissions). From before: installing, updating and removing packages, text objects, indentation, the ten missing grammars and the queries, Markdown fences and headings, the shared syntax tree of a buffer, and the formatter.
 - **Reviewed:** all of it. Every finding is fixed.
