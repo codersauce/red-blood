@@ -1,6 +1,9 @@
 // Terminal, workers and start of the interactive editor, from src/main.rs.
 namespace red.program
 
+/// Print on the main screen after tty's emergency inverses.
+priv const CRASH_NOTICE: str = "red stopped unexpectedly. Run red --resume to get your edits back."
+
 // Snapshot only the detector's inputs. Undo history and other buffer state
 // stay on the UI thread. A registry reload cannot affect an in-flight job.
 priv struct DetectionJob {
@@ -177,19 +180,59 @@ priv fn run_editor_inner(
     args: red.cli.Args,
     waker: tty.Waker
 ) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl } fails { red.editor.Error } {
+    if !red.config.disabled(.Sessions) {
+        let host = red.editor.SessionHost.new()
+        let result = try run_prepared_editor(args, waker, .Some(host))
+        let closed = try red.editor.SessionHost.close(move host)
+        if result.is_err() && closed is .Err(error) { print_error(error) }
+        (move result)?
+        (move closed)?
+        return
+    }
+    run_prepared_editor(args, waker, .None)?
+}
+
+/// One scoped writer serves the claimed store. Close its queue before
+/// joining on every path, including failure during terminal entry.
+priv fn run_prepared_editor(
+    args: red.cli.Args,
+    waker: tty.Waker,
+    session: Option<view red.editor.SessionHost>
+) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl } fails { red.editor.Error } {
     let services = red.editor.Services {
+        session,
         buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
         now: red.editor.InputSource.now()
     }
     let (editor, logger) = red.startup.prepare_editor(args, services, .None)?
     defer red.startup.close_logger(move logger)
-    run_with_workers(mut editor, mut services, waker, logger)?
+    let .Some(host) = session else {
+        run_with_workers(mut editor, mut services, waker, logger)?
+        return
+    }
+    let writer = host.writer()?
+    let requests: view std.sync.Channel<red.editor.WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    if requests.try_send(.Start(move writer)).is_err() {
+        fail red.editor.Error { message: "session writer stopped before startup" }
+    }
+    scope {
+        let task = fork { write_sessions(requests, replies, waker) }
+        defer std.tasks.Task.join_ok(move task)
+        defer requests.close()
+        run_with_workers(mut editor, mut services, waker, logger)?
+    }
 }
 
 priv fn enter_terminal(
     mut reader: tty.Reader
 ) -> red.editing.keyboard.KeyboardProtocol needs { tty.InputServices, std.os.ExitCleanup, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    reader.register_cleanup()?
+    if red.config.disabled(.Sessions) {
+        reader.register_cleanup()?
+    } else {
+        register_session_cleanup(mut reader)?
+    }
     let protocol: red.editing.keyboard.KeyboardProtocol = .Legacy
     errdefer { let _ = try leave_terminal(mut reader, protocol) }
     reader.enable_raw_mode()?
@@ -308,4 +351,15 @@ priv fn detect_filetypes(
         if replies.send(move reply).is_err() { return }
         waker.wake()
     }
+}
+
+/// Register tty's exclusive cleanup once, before raw mode. Append CRLF,
+/// CRASH_NOTICE and CRLF after the alternate-screen exit. Preserve
+/// keyboard reset and normal leave/suspend. Requires tty.Reader to
+/// accept a suffix at registration. Never replace an armed slot.
+priv fn register_session_cleanup(
+    mut reader: tty.Reader
+) needs { std.os.ExitCleanup, std.os.Libc } fails { std.sys.IoError } {
+    todo.port<()>("PLAN.md Crash safety: register_session_cleanup")
+    register_session_cleanup(mut reader)?
 }
