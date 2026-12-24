@@ -8,9 +8,6 @@ priv struct LearnSession {
     priv step: red.onboarding.PracticeStep
     priv practice_buffer_id: red.text.buffer.BufferId
     priv workspace: Option<red.onboarding.PracticeWorkspace>
-    priv original_buffer_id: red.text.buffer.BufferId
-    priv original_windows: red.editing.window.WindowManager
-    priv original_zoom: Option<FocusTarget>
     priv original_repeat: Option<SemanticChange>
     priv original_vim: FileVim
     priv original_registers: Map<u32, red.editing.Content>
@@ -115,21 +112,17 @@ priv fn start_learn_lesson(
     } else { .None }
 
     close_onboarding_dialog(mut editor, services)
-    checkpoint_session(mut editor, services)
     let size = (editor.screen.size.0.to_u64(), editor.screen.size.1.to_u64())
     let wrap = window(editor.screen).wrap || lesson == .FindACommand
     let file: Option<str> = if workspace is .Some(folder) { .Some(folder.path("practice.txt")) } else { .None }
     let practice = red.text.buffer.Buffer.new(services.buffer_ids, move file, lesson.contents())
     let practice_buffer_id = practice.id()
-    let original_buffer_id = current_buffer(editor.documents).id()
-    exclude_from_journal(mut editor.documents, .Some(practice_buffer_id))
-    push_buffer(mut editor.documents, move practice)
     remember_window_positions(mut editor.documents, editor.screen)
-    let windows = red.editing.window.WindowManager.new(services.window_ids, practice_buffer_id, size)
+    park_view(mut editor, red.editing.window.WindowManager.new(services.window_ids, practice_buffer_id, size), practice_buffer_id)
+    editor.screen.zoomed_pane = .None
+    push_buffer(mut editor.documents, move practice)
     editor.onboarding.lesson = .Some(LearnSession {
-        lesson, step: lesson.first_step(), practice_buffer_id, workspace: move workspace, original_buffer_id,
-        original_windows: std.mem.replace(mut editor.screen.window_manager, move windows),
-        original_zoom: editor.screen.zoomed_pane.take(),
+        lesson, step: lesson.first_step(), practice_buffer_id, workspace: move workspace,
         original_repeat: editor.input.last_semantic_change.take(),
         original_vim: std.mem.take(mut editor.input.file_vim),
         original_registers: editor.registers.values.clone()
@@ -148,14 +141,8 @@ priv fn finish_learn_lesson(mut editor: Editor, services: Services) needs { Acti
     let practice = session.practice_buffer_id
     close_onboarding_dialog(mut editor, services)
     editor.completion.snapshot = .None
-    forget_practice_buffer(mut editor, practice, services)
-    exclude_from_journal(mut editor.documents, .None)
-    editor.screen.window_manager = move session.original_windows
     editor.screen.lesson_frame = false
-    editor.screen.zoomed_pane = session.original_zoom
-    if buffer_index(editor.documents, session.original_buffer_id) is .Some(index) {
-        let _ = set_active_index(mut editor.documents, index)
-    }
+    return_from_practice(mut editor, practice, services)
     editor.input.last_semantic_change = move session.original_repeat
     editor.input.pending_semantic_change = .None
     editor.input.file_vim = move session.original_vim
@@ -166,61 +153,7 @@ priv fn finish_learn_lesson(mut editor: Editor, services: Services) needs { Acti
     editor.dialogs.keyboard_shortcuts = .None
     editor.input.waiting_key_action = .None
     editor.prompt.command = vimlet.CommandLine.default()
-    return_from_practice(mut editor)
-    checkpoint_session(mut editor, services)
     if move session.workspace is .Some(folder) { remove_practice_folder(editor.settings, move folder, services.now) }
-}
-
-/// Before the windows of the user's own work come back.
-priv fn forget_practice_buffer(
-    mut editor: Editor,
-    id: red.text.buffer.BufferId,
-    services: Services
-) needs { red.syntax.Trees, std.sys.Fs } {
-    let .Some(index) = buffer_index(editor.documents, id) else { return }
-    let _ = editor.servers.names.remove(id)
-    red.syntax.Trees.forget(id)
-    let _ = remove_buffer(mut editor.documents, mut editor.syntax, index)
-    if editor.documents.buffers.is_empty() {
-        push_buffer(mut editor.documents, red.text.buffer.Buffer.new(services.buffer_ids, .None, ""))
-    }
-}
-
-priv fn exclude_from_journal(mut documents: Documents, exercise: Option<red.text.buffer.BufferId>) {
-    let .Some(journal) = documents.journal.take() else { return }
-    journal.exercise = exercise
-    documents.journal = .Some(move journal)
-}
-
-/// Meanwhile a plugin or a program may have closed or changed what the user's windows showed.
-priv fn repair_windows(documents: Documents, mut screen: Screen) {
-    let other = current_buffer(documents)
-    let vx = window(screen).vx
-    screen.window_manager.windows_mut { mut windows =>
-        for pane in mut windows {
-            let .Some(index) = buffer_index(documents, pane.buffer_id) else {
-                pane.show_buffer(other.id(), other.pos, other.vtop, vx)
-                continue
-            }
-            let last = documents.buffers[index].last_navigable_line()
-            if pane.vtop + pane.cy <= last { continue }
-            pane.vtop = std.num.min(pane.vtop, last)
-            pane.cy = last - pane.vtop
-            pane.cx = 0
-            pane.skipcol = 0
-        }
-    }
-}
-
-/// After the windows are back.
-priv fn return_from_practice(mut editor: Editor) {
-    repair_windows(editor.documents, mut editor.screen)
-    select_window_buffer(mut editor.documents, editor.screen)
-    editor.input.mode = .Normal
-    editor.layout.layout_cache.clear()
-    editor.screen.prev_highlight_y = .None
-    editor.screen.force_full_redraw = true
-    note_change(mut editor.changes, .Everything)
 }
 
 /// Rust red deletes the folder when it drops the session, and doesn't mind if that fails.
@@ -239,14 +172,6 @@ priv fn drop_practice_folder(mut editor: Editor, now: red.config.NotificationTim
     let .Some(session) = editor.onboarding.lesson.take() else { return }
     if session.workspace.take() is .Some(folder) { remove_practice_folder(editor.settings, move folder, now) }
     editor.onboarding.lesson = .Some(move session)
-}
-
-/// Doesn't wait for the interval, as a lesson replaces the windows that a later snapshot would save.
-priv fn checkpoint_session(mut editor: Editor, services: Services) needs { SessionStorage } {
-    finish_journal_action(mut editor, services)
-    persist_session_snapshot(mut editor, services, .Quit) catch {
-        error => log_session_error(editor.settings, services.now, "session_snapshot_postponed", error.message)
-    }
 }
 
 /// True if a lesson handled the action, or refused it to protect the user's files.
