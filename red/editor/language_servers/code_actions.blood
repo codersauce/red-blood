@@ -2,6 +2,7 @@
 namespace red.editor
 
 priv const CODE_ACTION_PICKER_ID: i32 = 9104
+priv const STALE_CODE_ACTIONS: str = "code-action response is stale; buffer changed"
 
 /// The open picker waits for its servers. They all have to answer before it shows anything.
 /// The requests themselves are in the manager's table (improvement 16).
@@ -9,11 +10,18 @@ priv struct CodeActionWait {
     priv number: u64
     priv document: PendingLspEdit
     /// How the texts were when red asked.
-    priv revisions: Vec<(str, u64)>
+    priv revisions: Vec<OpenRevision>
     priv position: red.lsp.Position
     priv answers: Vec<CodeActionAnswer> = []
     /// red still looks for the servers of the file.
     priv unsent: bool = false
+}
+
+/// A file that closes and opens again is another buffer, and starts to count its changes anew.
+priv struct OpenRevision {
+    priv uri: str
+    priv buffer: red.text.buffer.BufferId
+    priv revision: u64
 }
 
 priv struct CodeActionAnswer {
@@ -61,9 +69,7 @@ priv fn ask_for_code_actions(
     let file = server_file(uri)
     let problems: Vec<(str, Vec<red.lsp.Diagnostic>)> = []
     for source in editor.servers.manager.request_sources_for_file(file, "textDocument/codeAction") {
-        let reported = producer_reports(editor.servers.reports, uri, source.key)
-        reported.retain { problem => touches_position(problem.range, at) }
-        problems.push((source.key.clone(), move reported))
+        problems.push((source.key.clone(), producer_reports_at(editor.servers.reports, uri, source.key, at)))
     }
     let range = red.lsp.Range { start: at, end: at }
     let sent = editor.servers.manager.code_actions(file, range, problems, task_owner(.CodeActions(number)))?
@@ -83,11 +89,18 @@ priv fn ask_for_code_actions(
 }
 
 /// red knows the servers of the file now. Rust red waits for that before it goes on.
-priv fn resume_code_actions(mut editor: Editor, file: str, now: u64) needs { std.sys.Clock } {
+priv fn resume_code_actions(mut editor: Editor, file: str, now: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let .Some(wait) = editor.servers.code_actions else { return }
     if !wait.unsent || !code_action_picker_is_open(editor) { return }
     let uri = wait.document.uri.clone()
     if server_file(uri) != file || editor.servers.manager.is_discovering(file) { return }
+    note_change(mut editor.changes, .Everything)
+    // The file can have another name by now, or be closed.
+    if !server_edit_is_current(mut editor, wait.document) {
+        close_code_actions(mut editor)
+        set_legacy_message(mut editor.notifications, .Some(STALE_CODE_ACTIONS), now)
+        return
+    }
     if editor.servers.code_actions.take() is .Some(asked) {
         let again = move asked
         again.unsent = false
@@ -99,6 +112,13 @@ priv fn resume_code_actions(mut editor: Editor, file: str, now: u64) needs { std
             report_server_failure(mut editor.notifications, error, now)
         },
     }
+}
+
+/// red couldn't look for the servers of the file, and has already said why. The next request tries again.
+priv fn give_up_code_actions(mut editor: Editor, file: str) {
+    let .Some(wait) = editor.servers.code_actions else { return }
+    if !wait.unsent || server_file(wait.document.uri) != file || !code_action_picker_is_open(editor) { return }
+    close_code_actions(mut editor)
     note_change(mut editor.changes, .Everything)
 }
 
@@ -145,19 +165,20 @@ priv fn offer_code_actions(
 ) -> red.config.Action needs { ActionServices } {
     let now = services.now.monotonic
     if !server_edit_is_current(mut editor, wait.document) {
-        set_legacy_message(mut editor.notifications, .Some("code-action response is stale; buffer changed"), now)
+        set_legacy_message(mut editor.notifications, .Some(STALE_CODE_ACTIONS), now)
         return .App(.CloseDialog)
     }
     let items: Vec<red.config.PickerItem> = []
     let actions: std.BTreeMap<str, red.config.Action> = std.BTreeMap.new()
     let index: u64 = 0
+    let open = open_revisions(editor.documents, mut editor.servers)
     for answer in wait.answers {
         match answer.value {
             .Null => {},
             .List(values) => for at in 0..values.len() {
                 let id = "$index"
                 index += 1
-                let offered = try offered_code_action(mut editor, wait, answer.source, id, values[at])
+                let offered = try offered_code_action(editor.servers, wait, open, answer.source, id, values[at])
                 match move offered {
                     .Ok(.Some((item, action))) => {
                         items.push(move item)
@@ -186,8 +207,9 @@ priv fn offer_code_actions(
 
 /// None for one that's disabled, or that has nothing to show or to do.
 priv fn offered_code_action(
-    mut editor: Editor,
+    servers: LanguageServers,
     wait: CodeActionWait,
+    open: [OpenRevision],
     source: red.lsp.LspRequestSource,
     id: str,
     value: std.json.Value
@@ -209,8 +231,8 @@ priv fn offered_code_action(
         })
     }
     if operations.is_empty() && command.is_none() { return .None }
-    let expected = answered_revisions(editor.documents, mut editor.servers, operations, wait.revisions)?
-    check_edit_origin(editor.servers, operations, wait.document.uri)?
+    let expected = answered_revisions(open, operations, wait.revisions)?
+    check_edit_origin(servers, operations, wait.document.uri)?
 
     let server = source.key[..source.key.find(":") ?? source.key.len()]
     let kind: Option<str> = if value.get_view("kind") is .Some(.Str(text)) { .Some(text.clone()) } else { .None }
@@ -253,29 +275,36 @@ priv fn workspace_edit_action(
 priv fn open_revisions(
     documents: Documents,
     mut servers: LanguageServers
-) -> Vec<(str, u64)> needs { std.sys.Env, std.sys.Fs } {
-    let revisions: Vec<(str, u64)> = []
+) -> Vec<OpenRevision> needs { std.sys.Env, std.sys.Fs } {
+    let revisions: Vec<OpenRevision> = []
     for buffer in documents.buffers {
-        if (try learn_uri(mut servers, buffer)) is .Ok(.Some(uri)) { revisions.push((uri.clone(), buffer.revision())) }
+        if (try learn_uri(mut servers, buffer)) is .Ok(.Some(uri)) {
+            revisions.push(OpenRevision { uri: uri.clone(), buffer: buffer.id(), revision: buffer.revision() })
+        }
     }
     move revisions
 }
 
-/// The revisions that the edits were made for. A file that was opened since has none, so its text is anybody's guess.
+/// The revisions that the edits were made for. If a file was opened or closed since red asked, nobody knows which
+/// text the server means. Rust red goes by the name alone, and puts the edit into the wrong text.
 priv fn answered_revisions(
-    documents: Documents,
-    mut servers: LanguageServers,
+    open: [OpenRevision],
     operations: [red.lsp.WorkspaceEditOperation],
-    asked: [(str, u64)]
+    asked: [OpenRevision]
 ) -> Vec<(str, u64)> needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    let now = open_revisions(documents, mut servers)
     let revisions: Vec<(str, u64)> = []
     for operation in operations {
         let .Document { edit } = operation else { continue }
         let .Ok(uri) = try canonical_uri(edit.uri) else { continue }
-        if !now.any({ open => open.0 == uri }) { continue }
-        let known: Option<u64> = .None
-        for (open, revision) in asked { if open == uri { known = .Some(revision) } }
+        let now = open_position(open, uri)
+        let before = open_position(asked, uri)
+        if now is .None && before is .Some(_) {
+            fail Error { message: "LSP response targets file ${server_file(uri)}, which was closed meanwhile" }
+        }
+        let .Some(at) = now else { continue }
+        let known: Option<u64> = if before is .Some(old) && asked[old].buffer == open[at].buffer {
+            .Some(asked[old].revision)
+        } else { .None }
         let .Some(revision) = known else {
             let message = "LSP response targets open file ${server_file(uri)} without a request-time revision snapshot"
             fail Error { message: move message }
@@ -283,6 +312,11 @@ priv fn answered_revisions(
         revisions.push((edit.uri.clone(), revision))
     }
     move revisions
+}
+
+priv fn open_position(open: [OpenRevision], uri: str) -> Option<u64> {
+    for at in 0..open.len() { if open[at].uri == uri { return .Some(at) } }
+    .None
 }
 
 /// Servers may only touch files of the project that they were asked about.
