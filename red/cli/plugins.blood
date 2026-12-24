@@ -1,0 +1,394 @@
+// red plugin: install, update and remove packages. From src/main.rs, src/cli.rs and src/language_tools_cli.rs.
+namespace red.cli.plugins
+
+/// What a command may touch. Downloads and git run on this thread, because nothing else is waiting.
+pub bundle Host = { red.plugin.Installation, std.sys.Stdio, std.sys.Env }
+
+@derive(Show)
+pub enum PluginCommand {
+    Install(PluginInstallArgs)
+    Catalog { url: Option<str> }
+    List
+    Update(PluginUpdateArgs)
+    Disable(str)
+    Enable(str)
+    Remove { id: str, purge: bool }
+}
+
+@derive(Show)
+pub struct PluginInstallArgs {
+    pub source: PackageSource
+    pub trust_native_grammars: bool = false
+    pub no_trust_native_grammars: bool = false
+}
+
+@derive(Show)
+pub enum PackageSource {
+    /// owner/repository or owner/repository@tag
+    GitHub(str)
+    Path(str)
+    Catalog { id: str, url: Option<str> }
+}
+
+@derive(Show)
+pub struct PluginUpdateArgs {
+    /// None updates every enabled package.
+    pub id: Option<str>
+    pub trust_native_grammars: bool = false
+    pub no_trust_native_grammars: bool = false
+}
+
+priv const SKIP_HELP: str = "Skip native grammar approval even in an interactive terminal"
+priv const UNREVIEWED_PACK: str = "This pack is not from Red's official catalog. Approve only code you trust: it can do anything your user account can."
+
+/// The authoring commands (new, check, test, try, api) come with Lua plugins in phase 7.
+pub fn add_commands(mut spec: cli.Spec, root: cli.CmdId) {
+    let plugin = cli.sub(mut spec, root, "plugin", "Install and manage external plugin packages")
+    let install = cli.sub(mut spec, plugin, "install", "Install a plugin from GitHub or a local development checkout")
+    cli.arg(mut spec, install, "source", .Maybe, .{
+        role: .Positional {}, help: "GitHub repository as owner/repository, optionally followed by @tag",
+        opts: .{ conflicts: ["path", "catalog"] }
+    })
+    cli.arg(mut spec, install, "path", .Maybe, .{
+        help: "Install a package directory for development", opts: .{ conflicts: ["catalog"] }
+    })
+    cli.arg(mut spec, install, "catalog", .Maybe, .{ help: "Install a curated language pack by its catalog id" })
+    cli.arg(mut spec, install, "catalog_url", .Maybe, .{ help: "Override the official catalog URL" })
+    add_approval_flags(mut spec, install, "Approve native grammars without asking")
+
+    let catalog = cli.sub(mut spec, plugin, "catalog", "List curated language packs available for this Red release")
+    cli.arg(mut spec, catalog, "catalog_url", .Maybe, .{ help: "Override the official catalog URL" })
+    let _ = cli.sub(mut spec, plugin, "list", "List installed external plugins")
+
+    let update = cli.sub(mut spec, plugin, "update", "Update one plugin or every enabled plugin")
+    cli.arg(mut spec, update, "id", .Maybe, .{
+        role: .Positional {}, help: "Installed plugin identifier", opts: .{ conflicts: ["all"] }
+    })
+    cli.arg(mut spec, update, "all", .Flag, .{ help: "Update every enabled external plugin" })
+    add_approval_flags(mut spec, update, "Approve the updated bytes of native grammars")
+
+    let remove = cli.sub(mut spec, plugin, "remove", "Remove an installed plugin, preserving its data by default")
+    cli.arg(mut spec, remove, "purge", .Flag, .{ help: "Also delete the plugin's saved data" })
+    let disable = cli.sub(mut spec, plugin, "disable", "Disable an installed plugin without deleting state")
+    let enable = cli.sub(mut spec, plugin, "enable", "Enable a disabled installed plugin")
+    for command in [disable, enable, remove] {
+        cli.arg(mut spec, command, "id", .One, .{ role: .Positional {}, help: "Installed plugin identifier" })
+    }
+}
+
+priv fn add_approval_flags(mut spec: cli.Spec, command: cli.CmdId, help: str) {
+    cli.arg(mut spec, command, "trust_native_grammars", .Flag, .{
+        help: help.clone(), opts: .{ conflicts: ["no_trust_native_grammars"] }
+    })
+    let _ = cli.arg(mut spec, command, "no_trust_native_grammars", .Flag, .{ help: SKIP_HELP })
+}
+
+/// command is the one that add_commands named plugin.
+pub fn parse(parsed: cli.Matches, command: cli.CmdId) -> PluginCommand fails { red.editor.Error } {
+    let chosen = cli.chosen(parsed, command)
+    let trust = cli.count_hits(parsed, chosen, "trust_native_grammars") > 0
+    let skip = cli.count_hits(parsed, chosen, "no_trust_native_grammars") > 0
+    match parsed.spec.command_name(chosen) {
+        "install" => .Install(PluginInstallArgs {
+            source: package_source(parsed, chosen)?, trust_native_grammars: trust, no_trust_native_grammars: skip
+        }),
+        "catalog" => .Catalog { url: option_text(parsed, chosen, "catalog_url") },
+        "list" => .List,
+        "update" => {
+            let id = option_text(parsed, chosen, "id")
+            if id.is_none() && cli.count_hits(parsed, chosen, "all") == 0 { fail missing("<ID>") }
+            .Update(PluginUpdateArgs { id, trust_native_grammars: trust, no_trust_native_grammars: skip })
+        },
+        "disable" => .Disable(required_id(parsed, chosen)?),
+        "enable" => .Enable(required_id(parsed, chosen)?),
+        "remove" => .Remove {
+            id: required_id(parsed, chosen)?, purge: cli.count_hits(parsed, chosen, "purge") > 0
+        },
+        _ => fail red.editor.Error { message: cli.help(parsed.spec, command, .Short) },
+    }
+}
+
+// Rust ignores --catalog-url beside another source, although its help says that it needs --catalog.
+priv fn package_source(parsed: cli.Matches, command: cli.CmdId) -> PackageSource fails { red.editor.Error } {
+    if option_text(parsed, command, "path") is .Some(path) { return .Path(path) }
+    if option_text(parsed, command, "catalog") is .Some(id) {
+        return .Catalog { id, url: option_text(parsed, command, "catalog_url") }
+    }
+    .GitHub(option_text(parsed, command, "source") ?? fail missing("<SOURCE>"))
+}
+
+priv fn required_id(parsed: cli.Matches, command: cli.CmdId) -> str fails { red.editor.Error } {
+    option_text(parsed, command, "id") ?? fail missing("<ID>")
+}
+
+priv fn option_text(parsed: cli.Matches, command: cli.CmdId, field: str) -> Option<str> {
+    let values = cli.texts(parsed, command, field)
+    (try values.pop()).ok()
+}
+
+priv fn missing(argument: str) -> red.editor.Error {
+    red.editor.Error { message: "error: the following required arguments were not provided:\n  $argument" }
+}
+
+pub fn run(
+    command: PluginCommand,
+    manager: red.plugin.PluginPackageManager
+) needs { Host } fails { red.editor.Error } {
+    run_command(command, manager) catch {
+        red.system.publication.Error { message } => fail red.editor.Error { message },
+        red.assets.Error { message, .. } => fail red.editor.Error { message },
+        std.sys.IoError { path, kind, .. } => fail red.editor.Error { message: "$path: ${kind.message()}" },
+    }
+}
+
+priv fn run_command(
+    command: PluginCommand,
+    manager: red.plugin.PluginPackageManager
+) needs { Host } fails { red.system.publication.Error, red.assets.Error, std.sys.IoError } {
+    let color = red.cli.style.color_enabled(1)
+    match command {
+        .Install(options) => {
+            let plugin = install(manager, options)?
+            let place = red.cli.style.paint(red.cli.style.DIM, "(${plugin.package_root})", color)
+            say("Installed ${name(plugin.id, color)} ${plugin.version} $place", color)?
+        },
+        .Catalog { url } => {
+            let catalog = red.plugin.PluginCatalog.fetch(url ?? red.plugin.catalog_url())?
+            std.sys.Stdio.write_out(catalog_table(catalog, color)?)?
+        },
+        .List => {
+            let plugins = manager.list()?
+            std.sys.Stdio.write_out(
+                if plugins.is_empty() { "No external plugins installed.\n" } else { installed_table(plugins, color) }
+            )?
+        },
+        .Update(options) => update(manager, options, color)?,
+        .Disable(text) => {
+            let id = red.assets.plugin_contract.PluginId.parse(text)?
+            manager.set_enabled(id, false)?
+            say("Disabled ${name(id, color)}", color)?
+        },
+        .Enable(text) => {
+            let id = red.assets.plugin_contract.PluginId.parse(text)?
+            manager.set_enabled(id, true)?
+            say("Enabled ${name(id, color)}", color)?
+        },
+        .Remove { id: text, purge } => {
+            let id = red.assets.plugin_contract.PluginId.parse(text)?
+            manager.remove(id, purge)?
+            let detail = if purge { " and purged its saved data" } else { "; saved data was preserved" }
+            say("Removed ${name(id, color)}${red.cli.style.paint(red.cli.style.DIM, detail, color)}", color)?
+        },
+    }
+}
+
+/// On a terminal, native code needs an answer first. Elsewhere it stays inactive unless an option approves it.
+priv fn install(
+    manager: red.plugin.PluginPackageManager,
+    options: PluginInstallArgs
+) -> red.plugin.InstalledPlugin
+needs { Host } fails { red.system.publication.Error, red.assets.Error, std.sys.IoError } {
+    let trust = options.trust_native_grammars
+    if interactive() {
+        let review = match options.source {
+            .Path(path) => manager.review_path(std.path.OsPath.from_str(path))?,
+            .Catalog { id: text, url } => {
+                let id = red.assets.plugin_contract.PluginId.parse(text)?
+                manager.review_catalog(url ?? red.plugin.catalog_url(), id)?
+            },
+            .GitHub(source) => {
+                let (repository, version) = split_version(source)
+                manager.review_github(repository, version)?
+            },
+        }
+        return activate(manager, move review, .{ approve: trust, skip: options.no_trust_native_grammars })?
+    }
+    match options.source {
+        .Path(path) => manager.install_path_with_trust(std.path.OsPath.from_str(path), trust)?,
+        .Catalog { id: text, url } => {
+            let id = red.assets.plugin_contract.PluginId.parse(text)?
+            manager.install_catalog(url ?? red.plugin.catalog_url(), id, trust)?
+        },
+        .GitHub(source) => {
+            let (repository, version) = split_version(source)
+            manager.install_github_with_trust(repository, version, trust)?
+        },
+    }
+}
+
+priv fn split_version(source: str) -> (str, Option<str>) {
+    let .Some(at) = (try source.rfind("@")).ok() else { return (source.clone(), .None) }
+    (source[..at].clone(), .Some(source[at + 1..].clone()))
+}
+
+/// A package that fails among several doesn't stop the others, and red still ends with status 0.
+priv fn update(
+    manager: red.plugin.PluginPackageManager,
+    options: PluginUpdateArgs,
+    color: bool
+) needs { Host } fails { red.system.publication.Error, red.assets.Error, std.sys.IoError } {
+    if options.id is .Some(text) {
+        let id = red.assets.plugin_contract.PluginId.parse(text)?
+        let plugin = if interactive() {
+            let approval = red.plugin.ApprovalOptions {
+                approve: options.trust_native_grammars, skip: options.no_trust_native_grammars
+            }
+            activate(manager, move manager.review_update(id)?, approval)?
+        } else { manager.update_with_trust(id, options.trust_native_grammars)? }
+        say("Updated ${name(plugin.id, color)} to ${plugin.version}", color)?
+        return
+    }
+    let errors_color = red.cli.style.color_enabled(2)
+    for (id, result) in manager.update_all_with_trust(options.trust_native_grammars) {
+        match result {
+            .Ok(plugin) => say("Updated ${name(id, color)} to ${plugin.version}", color)?,
+            .Err(error) => {
+                let failed = red.cli.style.paint(red.cli.style.BOLD_RED, "Failed to update", errors_color)
+                std.sys.Stdio.eprintln("$failed ${name(id, errors_color)}: ${error.message}")
+            },
+        }
+    }
+}
+
+/// Shows what gets installed and asks about its native code, then activates it.
+/// The hints about optional tools of a language need src/language_tools.rs, from phase 6.
+priv fn activate(
+    manager: red.plugin.PluginPackageManager,
+    move review: red.plugin.PackageReview,
+    options: red.plugin.ApprovalOptions
+) -> red.plugin.InstalledPlugin needs { Host } fails { red.system.publication.Error, std.sys.IoError } {
+    let answer = try approve(review, options)
+    if answer is .Err(error) {
+        red.plugin.PackageReview.discard(.Some(move review))
+        fail error.clone()
+    }
+    let trust = answer == .Ok(.Trusted)
+    let declined: Vec<str> = if answer == .Ok(.Declined) { review.grammar_languages() } else { [] }
+    let installed = manager.activate_review(move review, trust)?
+    if !declined.is_empty() {
+        std.sys.Stdio.eprintln("Native code left inactive. To approve it later, run:")
+        for language in declined { std.sys.Stdio.eprintln("  red language trust ${printable(language)}") }
+    }
+    installed
+}
+
+@derive(Copy, Eq)
+priv enum Answer {
+    Trusted
+    Declined
+    /// Nothing to approve, or an option or an earlier refusal settles it.
+    Inactive
+}
+
+priv fn approve(
+    review: red.plugin.PackageReview,
+    options: red.plugin.ApprovalOptions
+) -> Answer needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if review.grammar_count() == 0 { return .Inactive }
+    std.sys.Stdio.eprintln("${review.title()} from ${escaped(review.source())}")
+    match review.approval(options) {
+        .Grant => {
+            std.sys.Stdio.eprintln("${review.approval_notice()} Use --no-trust-native-grammars to skip approval.")
+            .Trusted
+        },
+        .Skip => {
+            std.sys.Stdio.eprintln("No new native grammar approvals.")
+            .Inactive
+        },
+        .Ask => {
+            std.sys.Stdio.eprintln(review.approval_notice())
+            std.sys.Stdio.eprintln(UNREVIEWED_PACK)
+            if confirm("Approve its native code?")? { .Trusted } else { .Declined }
+        },
+    }
+}
+
+/// Red asks only when all three streams are a terminal, and never in CI.
+priv fn interactive() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Env.var_bytes("CI").is_none()
+        && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2)
+}
+
+/// Only y or yes agrees. Enter and the end of the input decline.
+priv fn confirm(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes("$question [y/N] ")?
+    let reply = std.bytes.Bytes.new()
+    while !reply.view_of().ends_with("\n") {
+        if std.sys.Stdio.read_in_max(mut reply, 1)? == 0 { break }
+    }
+    let answer = std.text.lower(std.text.from_utf8_lossy(reply).trim())
+    answer == "y" || answer == "yes"
+}
+
+/// One line that can't move the cursor, as str::escape_debug writes it.
+priv fn escaped(text: str) -> str {
+    let quoted = red.text.debug_string(text).replace("'", "\\'")
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let control = c < 32 || (127 <= c && c < 160)
+        if control && c != '\n' { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+priv fn say(message: str, color: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${red.cli.style.success(message, color)}\n")?
+}
+
+priv fn name(id: red.assets.plugin_contract.PluginId, color: bool) -> str {
+    red.cli.style.paint(red.cli.style.BOLD, id.as_str().to_owned(), color)
+}
+
+priv fn installed_table(plugins: [red.plugin.InstalledPlugin], color: bool) -> str {
+    let rows: Vec<Vec<red.cli.style.Cell>> = []
+    for plugin in plugins {
+        rows.push([
+            red.cli.style.Cell { text: plugin.id.as_str().to_owned(), code: red.cli.style.BOLD },
+            red.cli.style.Cell { text: plugin.version.to_str() },
+            status_cell(if plugin.enabled { "enabled" } else { "disabled" }),
+            status_cell(if plugin.compatible { "compatible" } else { "incompatible" }),
+            red.cli.style.Cell { text: plugin.modality_label(), code: red.cli.style.DIM }
+        ])
+    }
+    red.cli.style.table(["NAME", "VERSION", "STATE", "STATUS", "MODALITY"], rows, color)
+}
+
+/// A missing release for this computer stands out, and packages from others fade.
+priv fn catalog_table(
+    catalog: red.plugin.PluginCatalog,
+    color: bool
+) -> str fails { red.system.publication.Error } {
+    let target = red.syntax.highlighter.host_target()
+    let rows: Vec<Vec<red.cli.style.Cell>> = []
+    for package in catalog.packages {
+        let available = package.artifact(target).is_some()
+        let compatible = red.plugin.supports_current_red_release(package)?
+        rows.push([
+            red.cli.style.Cell { text: package.id.as_str().to_owned(), code: red.cli.style.BOLD },
+            red.cli.style.Cell { text: package.version.to_str() },
+            red.cli.style.Cell {
+                text: package.tier.label(),
+                code: if package.tier == .Official { red.cli.style.CYAN } else { red.cli.style.DIM }
+            },
+            status_cell(if compatible { "compatible" } else { "incompatible" }),
+            red.cli.style.Cell {
+                text: if available { target.clone() } else { "unavailable" },
+                code: if available { red.cli.style.DIM } else { red.cli.style.YELLOW }
+            }
+        ])
+    }
+    red.cli.style.table(["NAME", "VERSION", "TIER", "STATUS", "TARGET"], rows, color)
+}
+
+priv fn status_cell(text: str) -> red.cli.style.Cell {
+    let code = match text {
+        "compatible" | "enabled" => red.cli.style.GREEN,
+        "incompatible" => red.cli.style.RED,
+        _ => red.cli.style.DIM,
+    }
+    red.cli.style.Cell { text: text.clone(), code: code.clone() }
+}
