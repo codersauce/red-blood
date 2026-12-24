@@ -1,0 +1,142 @@
+// What plugins hear of an agent, the receipts of its edits, and the preview that follows it, as in Rust red.
+// Recorded by tools/recorder/editor_agents.rs.
+namespace red.editor
+
+/// `count` guards against a file that got shorter without anyone noticing.
+priv fn agent_rows(name: str, count: u64) -> Vec<std.json.Value> needs { std.sys.Fs, std.r#test.Asserts } fails {
+    std.sys.IoError, std.json.Bad, std.Malformed
+} {
+    let rows: Vec<std.json.Value> = []
+    for line in std.sys.Fs.read_text("red/editor/fixtures/$name.jsonl")?.lines() { rows.push(std.json.Value.parse(line)?) }
+    std.r#test.assert_msg(rows.len() == count, "$name has ${rows.len()} rows, expected $count")
+    rows
+}
+
+priv fn agent_text(row: std.json.Value, at: u64) -> str fails { NotFound } { row.at_view(at).get()?.as_str().get()? }
+priv fn agent_flag(row: std.json.Value, at: u64) -> bool fails { NotFound } { row.at_view(at).get()?.as_bool().get()? }
+priv fn agent_count(row: std.json.Value, at: u64) -> u64 fails { NotFound } { row.at_view(at).get()?.as_u64().get()? }
+
+test "plugins get the same payload for every event" {
+    provide { std.sys.Host } {
+        for row in agent_rows("agent_events", 360)? {
+            let (name, text) = (agent_text(row, 0)?, agent_text(row, 1)?)
+            let payload: Option<(str, std.json.Value)> = match recorded_event(name, text)? {
+                .Session(event) => session_event_payload(event),
+                .Turn(event) => turn_event_payload(event),
+                _ => .None,
+            }
+            let (topic, fields) = payload ?? ("", .Null)
+            assert topic == (row.at_view(2).get()?.as_str() ?? "")
+            std.r#test.assert_msg(fields.encode() == row.at_view(3).get()?.encode(), "$name: ${fields.encode()}")
+        }
+    }
+}
+
+priv fn recorded_event(name: str, text: str) -> red.agent.Event fails { NotFound, std.json.Bad } {
+    let session = red.agent.SessionId { raw: "thread-1" }
+    let changes: Option<red.agent.SessionEvent> = match name {
+        "created" => .Some(.Created { session: .{ raw: text.clone() } }),
+        "create_failed" => .Some(.CreateFailed { message: text.clone() }),
+        "failed" => .Some(.Failed { session: session.clone(), message: text.clone() }),
+        "restored" => .Some(.Restored { session: session.clone(), history: .{} }),
+        "restore_failed" => .Some(.RestoreFailed { requested: session.clone(), message: text.clone() }),
+        "model_changed" => .Some(.ModelChanged {
+            session: session.clone(), model: .{ model: text.clone(), provider: .None, effort: .None }
+        }),
+        "model_changed_fully" => .Some(.ModelChanged {
+            session: session.clone(), model: .{ model: text.clone(), provider: .Some("openai"), effort: .Some("high") }
+        }),
+        "model_rerouted" => .Some(.ModelRerouted { session: session.clone(), model: text.clone() }),
+        _ => .None,
+    }
+    if move changes is .Some(event) { return .Session(move event) }
+    let kind: red.agent.TurnEventKind = match name {
+        "accepted" => .Accepted,
+        "delta" => .Delta(text.clone()),
+        "message_done" => .MessageDone(text.clone()),
+        "thought" => .Activity(.Thought),
+        "stop_requested" => .StopRequested,
+        "stop_failed" => .StopFailed(text.clone()),
+        "end_turn" => .End(.Completed(.EndTurn)),
+        "end_other" => .End(.Completed(.Other(text.clone()))),
+        "stopped" => .End(.Stopped),
+        "turn_failed" => .End(.Failed(.{ message: text.clone(), cause: .Agent, delivery: .Accepted })),
+        _ => {
+            let words = name.split(" ")
+            let tool = red.agent.ToolActivity {
+                tool_call_id: "call-1", kind: std.json.decode("\"${words[1]}\"")?, title: text.clone(),
+                full_title: "$text in full", status: std.json.decode("\"${words[2]}\"")?, detail: text.clone()
+            }
+            if words[0] == "started" { .Activity(.ToolStarted(move tool)) } else { .Activity(.ToolFinished(move tool)) }
+        },
+    }
+    .Turn(.{ session: move session, turn: .{ uuid: std.Uuid.nil() }, kind: move kind })
+}
+
+test "a restored conversation reaches plugins with the same fields" {
+    provide { std.sys.Host } {
+        for row in agent_rows("agent_conversations", 4)? {
+            let saved: red.agent.AgentConversationSnapshot = std.json.decode(row.at_view(0).get()?.encode())?
+            assert conversation_payload(saved).encode() == row.at_view(1).get()?.encode()
+        }
+    }
+}
+
+test "a receipt counts and links the same lines" {
+    provide { std.sys.Host } {
+        let ids = red.text.buffer.BufferIds.new()
+        for row in agent_rows("agent_changes", 71)? {
+            let edit = agent_edit(agent_text(row, 4)?, agent_text(row, 5)?)
+            let buffer = red.text.buffer.Buffer.new(ids, .None, edit.after.clone())
+            let change = file_change(
+                std.path.OsPath.from_str(agent_text(row, 0)?), std.path.OsPath.from_str(agent_text(row, 1)?),
+                agent_flag(row, 2)?, agent_flag(row, 3)?, edit, buffer
+            )
+            let found = std.json.encode(change)
+            std.r#test.assert_msg(found == row.at_view(6).get()?.encode(), "${row.encode()}: $found")
+        }
+    }
+}
+
+test "the preview follows edits, moves and rests as in Rust" {
+    provide { std.sys.Host } {
+        let rows = agent_rows("agent_follow", 45)?
+        let names: Vec<str> = std.json.decode(rows[0].encode())?
+        let ids = red.text.buffer.BufferIds.new()
+        let files = [red.text.buffer.Buffer.new(ids, .None, "").id() for _ in names]
+        for i in 1..rows.len() {
+            let follow = Follow.default()
+            let .List(steps) = rows[i] else { std.r#test.fail_msg("row $i has no steps"); continue }
+            for recorded in steps.view_of() {
+                let step = recorded.at_view(0).get()?
+                let changed: std.json.Value = .Null
+                match agent_text(step, 0)? {
+                    "edit" => {
+                        let file = agent_count(step, 1)?
+                        let target = follow_target(files[file], names[file])
+                        follow_edit(mut follow, move target, agent_count(step, 2)? * NANOSECONDS_PER_MS, agent_flag(step, 3)?)
+                    },
+                    "poll" => changed = .Bool(poll_follow(mut follow, agent_count(step, 1)? * NANOSECONDS_PER_MS, agent_flag(step, 2)?)),
+                    _ => follow = Follow.default(),
+                }
+                let now: Vec<std.json.Value> = [
+                    step.to_owned(), move changed, target_name(follow.current), target_name(follow.primary),
+                    .Bool(follow.start.is_some()), std.json.Value.from_u64(follow.frame)
+                ]
+                let found = std.json.Value.List(move now.items).encode()
+                std.r#test.assert_msg(found == recorded.encode(), "row $i: $found")
+            }
+        }
+    }
+}
+
+priv fn follow_target(id: red.text.buffer.BufferId, name: str) -> FollowTarget {
+    FollowTarget {
+        id, revision: 1, name: name.clone(), created: false, saved: true,
+        lines: [.{ start: 0, end: 2 }, .{ start: 4, end: 6 }], anchor: 0, added: 4, removed: 0
+    }
+}
+
+priv fn target_name(target: Option<FollowTarget>) -> std.json.Value {
+    if target is .Some(shown) { .Str(shown.name.clone()) } else { .Null }
+}
