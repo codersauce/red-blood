@@ -25,6 +25,7 @@ use std::path::Path;
 
 /// Writes the fixtures below the port's root. RED_ONLY=lsp only asks about language servers, RED_ONLY=tools about
 /// installing them, RED_ONLY=dialogs about pickers and panels, RED_ONLY=palette about commands and shortcuts, RED_ONLY=completion about snippets and words,
+/// RED_ONLY=cache about reported problems that red keeps for its next start,
 /// RED_ONLY=plugins about plugins, RED_ONLY=rendered about Markdown, code and diffs in panels,
 /// RED_ONLY=pictures about pictures and formulas in Markdown, RED_ONLY=ipc about detached sessions, and
 /// RED_ONLY=everyday about comments, reflow, selections and project paths.
@@ -60,6 +61,9 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "completion") {
         return crate::editor::recorder::completion::run(&root.join("red/editor/fixtures"));
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "cache") {
+        return crate::editor::recorder::diagnostic_cache::run(&root.join("red/fixtures/diagnostic_cache.jsonl"));
+    }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "everyday") {
         return everyday::run(root);
     }
@@ -81,6 +85,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         ui::run(&root.join("red/ui/fixtures"))?;
         dialogs::run(&root.join("red/ui/fixtures"))?;
         crate::editor::recorder::completion::run(&root.join("red/editor/fixtures"))?;
+        crate::editor::recorder::diagnostic_cache::run(&root.join("red/fixtures/diagnostic_cache.jsonl"))?;
         rendered::run(root)?;
         everyday::run(root)?;
         palette::run(root)?;

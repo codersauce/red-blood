@@ -1,0 +1,201 @@
+// What red finds again after a start, as Rust red's own cache answered in tools/recorder/diagnostic_cache.rs.
+namespace red.editor
+
+priv struct CacheStage {
+    /// Of the recording, for messages.
+    priv name: str
+    priv folder: str
+    /// Where Rust red had the same files.
+    priv recorded_folder: str
+    priv editor: Editor
+    priv services: Services
+    priv loaded: Set<str>
+}
+
+priv fn cache_config(servers: str) -> red.config.Config needs { red.assets.Data } fails { Error } {
+    let bundled = red.assets.Bundled.open() catch { std.Malformed { .. } => fail Error { message: "assets" } }
+    let text = "theme = \"mocha.json\"\n[keys]\n[lsp]\n${servers.replace("[servers.", "[lsp.servers.")}"
+    red.config.Config.from_toml_with_overrides(mut bundled, text, []) catch {
+        red.config.Error { message, .. } => fail Error { message: message.clone() }
+    }
+}
+
+priv fn start_again(mut stage: CacheStage) needs { ReplayServices } fails { Error } {
+    let config = stage.editor.settings.config.clone()
+    stage.editor = Editor.test_with_size(stage.services, 80, 24, move config, move red.theme.Theme.default(), [])?
+    stage.editor.enable_report_cache(std.path.OsPath.from_str("${stage.folder}/cache"))
+    stage.loaded = []
+}
+
+/// Does what the worker would do, and gives what it found as "producer uri".
+priv fn do_all_work(mut stage: CacheStage, last: bool) -> Vec<str> needs { ReplayServices } fails { Error } {
+    let restored: Vec<str> = []
+    for work in move stage.editor.take_report_work(stage.services.now.monotonic, last) {
+        // Every start has its own worker, and so has every step here.
+        let roots = red.lsp.CargoRoots.default()
+        let answer = provide { NoPrograms } { do_report_work(work, mut stage.loaded, mut roots) }
+        match answer {
+            .Loaded { reports, .. } => {
+                for known in reports { restored.push("${known.producer} ${known.uri}") }
+            },
+            .Saved(.Err(error)) => fail Error { message: error.message.clone() },
+            .Saved(.Ok(_)) => {},
+        }
+        stage.editor.finish_report_work(move answer, stage.services)
+    }
+    restored.sort()
+    move restored
+}
+
+priv fn cache_member(object: std.json.Value, name: str) -> str {
+    let .Some(.Str(text)) = object.get_view(name) else { return "" }
+    text.clone()
+}
+
+priv fn stage_text(stage: CacheStage, text: str) -> str { text.replace("{folder}", stage.folder) }
+
+priv fn shown_problems(stage: CacheStage, uri: str) -> str {
+    let messages: Vec<str> = []
+    if document_reports(stage.editor.servers.reports, .Some(uri)) is .Some(document) {
+        for problem in document.merged { messages.push(problem.message.clone()) }
+    }
+    std.json.encode(messages)
+}
+
+priv fn play_cache_step(
+    mut stage: CacheStage,
+    step: std.json.Value
+) needs { ReplayServices, std.r#test.Asserts } fails { Error, std.sys.IoError, std.json.Bad, std.Malformed, NotFound, red.text.buffer.Error } {
+    if step.get_view("write") is .Some(.Str(name)) {
+        let path = "${stage.folder}/$name"
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? stage.folder)?
+        std.sys.write_text(path, cache_member(step, "text"))?
+    } else if step.get_view("delete") is .Some(.Str(name)) {
+        std.sys.Fs.remove("${stage.folder}/$name")?
+    } else if step.get_view("start").is_some() {
+        start_again(mut stage)?
+    } else if step.get_view("open") is .Some(.Str(name)) {
+        let path = "${stage.folder}/$name"
+        let buffer = red.text.buffer.Buffer.load_or_create(stage.services.buffer_ids, .Some(path))?
+        stage.editor.documents.buffers.push(move buffer)
+        stage.editor.servers.cache.wanted = true
+        let restored = do_all_work(mut stage, false)?
+        let expected: Vec<str> = []
+        let list = step.get_view("restored").get()?
+        for at in 0..list.len() {
+            let known: view std.json.Value = list.at_view(at).get()?
+            expected.push("${cache_member(known, "producer")} ${cache_member(known, "uri")}")
+        }
+        expected = [stage_text(stage, line) for line in expected]
+        expected.sort()
+        std.r#test.assert_eq_str(stage.name, std.text.join(restored, "\n"), std.text.join(expected, "\n"))
+        for at in 0..list.len() {
+            let known: view std.json.Value = list.at_view(at).get()?
+            // Rust recorded what shows after each report, so only the last one of a file is final.
+            if at + 1 < list.len() && list.at_view(at + 1).get()?.get_view("uri") == known.get_view("uri") { continue }
+            let uri = stage_text(stage, cache_member(known, "uri"))
+            std.r#test.assert_eq_str(stage.name, shown_problems(stage, uri), known.get_view("shown").get()?.encode())
+        }
+    } else if step.get_view("type") is .Some(.Str(name)) {
+        for buffer in mut stage.editor.documents.buffers {
+            if buffer.file == .Some("${stage.folder}/$name") { buffer.replace_generated_text(cache_member(step, "text")) }
+        }
+    } else if step.get_view("report") is .Some(.Str(name)) {
+        let uri = document_uri("${stage.folder}/$name")
+        let kind: DiagnosticReportKind = if step.get_view("pulled") is .Some(.Bool(true)) { .Pull } else { .Push }
+        let problems = std.json.decode<Vec<red.lsp.Diagnostic>>(step.get_view("items").get()?.encode())?
+        let producer = stage_text(stage, cache_member(step, "producer"))
+        update_reports(mut stage.editor.servers.reports, uri, producer, kind, move problems)
+        std.r#test.assert_eq_str(stage.name, shown_problems(stage, uri), step.get_view("shown").get()?.encode())
+    } else if step.get_view("save").is_some() {
+        stage.editor.servers.reports.unsaved = true
+        let _ = do_all_work(mut stage, true)?
+        let files = step.get_view("files").get()?
+        check_cache_files(stage, files)?
+    } else if step.get_view("damage") is .Some(.Str(field)) {
+        for path in cache_files(stage) {
+            let value = step.get_view("value").get()?.clone()
+            if !field.is_empty() {
+                value = with_member(std.json.Value.parse(std.sys.Fs.read_text(path)?)?, field, value)
+            }
+            std.sys.write_text(path, value.encode())?
+        }
+    } else if step.get_view("config") is .Some(.Str(servers)) {
+        stage.editor.settings.config = cache_config(servers)?
+    } else { fail Error { message: "unknown step" } }
+}
+
+priv fn cache_files(stage: CacheStage) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("${stage.folder}/cache") ?? return []
+    let paths = ["${stage.folder}/cache/${entry.name}" for entry in entries]
+    paths.sort()
+    paths
+}
+
+/// Without the time, and without the hash of the server's settings, which have another form in Rust.
+priv fn comparable_cache(contents: std.json.Value) -> str fails { std.json.Bad, NotFound } {
+    let list = contents.get_view("documents").get()?
+    let documents: Vec<str> = []
+    for at in 0..list.len() {
+        let document = list.at_view(at).get()?
+        documents.push(with_member(document, "server_config_sha256", .Null).encode())
+    }
+    let all = std.json.Value.parse("[${std.text.join(documents, ",")}]")?
+    sorted_json(with_member(with_member(contents, "captured_at_ms", .Null), "documents", all))
+}
+
+/// The names of the files depend on the folder, so they're checked for the recorded one.
+priv fn check_cache_files(
+    stage: CacheStage,
+    expected: std.json.Value
+) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound } {
+    let actual: Vec<str> = []
+    for path in cache_files(stage) {
+        let contents = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        let root = cache_member(contents, "workspace_root")
+        assert path == cache_path(std.path.OsPath.from_str("${stage.folder}/cache"), std.path.OsPath.from_str(root)).to_str_lossy()
+        let recorded_root = std.path.OsPath.from_str(root.replace(stage.folder, stage.recorded_folder))
+        let name = cache_path(std.path.OsPath.from_str("/"), recorded_root).to_str_lossy()
+        actual.push("${name[1..]} ${comparable_cache(contents)?.replace(stage.folder, "{folder}")}")
+    }
+    let wanted: Vec<str> = []
+    for at in 0..expected.len() {
+        let file: view std.json.Value = expected.at_view(at).get()?
+        let contents = file.get_view("contents").get()?
+        wanted.push("${cache_member(file, "name")} ${comparable_cache(contents)?}")
+    }
+    actual.sort()
+    wanted.sort()
+    std.r#test.assert_eq_str(stage.name, std.text.join(actual, "\n"), std.text.join(wanted, "\n"))
+}
+
+test "red finds the reports of its last session as Rust red does" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            // 2026-01-01, and always the same time.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: REPLAY_TIME })
+            let played: u64 = 0
+            for line in std.sys.Fs.read_text("red/fixtures/diagnostic_cache.jsonl")?.lines() {
+                let recording = std.json.Value.parse(line)?
+                let dir = save_test_directory()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let services = save_test_services()
+                let editor = Editor.test_with_size(
+                    services, 80, 24, move cache_config(cache_member(recording, "config"))?, move red.theme.Theme.default(), []
+                )?
+                let stage = CacheStage {
+                    name: cache_member(recording, "name"),
+                    folder: std.sys.Fs.resolve(dir.path())?, recorded_folder: cache_member(recording, "folder"),
+                    editor: move editor, services: move services, loaded: []
+                }
+                let steps = recording.get_view("steps").get()?
+                for at in 0..steps.len() {
+                    let step = steps.at_view(at).get()?
+                    play_cache_step(mut stage, step)?
+                }
+                played += 1
+            }
+            assert played == 28
+        }
+    }
+}

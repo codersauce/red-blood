@@ -17,6 +17,7 @@ use super::*;
 use crate::lsp::client::recorder::scripted;
 
 pub mod completion;
+pub mod diagnostic_cache;
 pub mod graphics;
 pub mod plugins;
 pub mod rpc;

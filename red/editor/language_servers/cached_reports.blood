@@ -1,0 +1,98 @@
+// Shows the problems of the last session until the servers are ready. From src/editor.rs:27318.
+// Rust reads the files before it draws the first frame. Here a worker does it, so the signs come a moment later.
+namespace red.editor
+
+/// Reports come in bursts, so red waits this long before it writes them down.
+priv const REPORTS_WRITE_DELAY_NS: u64 = 2_000_000_000
+
+/// Without a directory, red neither shows nor keeps older reports.
+priv struct ReportCache {
+    priv directory: Option<std.path.OsPath> = .None
+    /// A file has opened, and its project can have a cache that red hasn't read yet.
+    priv wanted: bool = false
+    priv unsaved_since: Option<u64> = .None
+    /// The worker writes one version at a time.
+    priv writing: bool = false
+}
+
+/// Reported problems outlive the editor from now on. Also needs a host that serves the language servers.
+pub fn Editor.enable_report_cache(mut editor: Editor, directory: std.path.OsPath) {
+    editor.servers.cache = ReportCache { directory: .Some(directory.clone()), wanted: true }
+}
+
+/// None if red doesn't keep reports, or doesn't use language servers.
+priv fn report_snapshot(mut editor: Editor) -> Option<ReportSnapshot> needs { ServerDocuments } {
+    if !editor.settings.config.lsp.enabled { return .None }
+    let directory = editor.servers.cache.directory.clone()?
+    let open: Vec<OpenText> = []
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        let .Some(file) = buffer.file else { continue }
+        let .Ok(.Some(uri)) = try learn_uri(mut editor.servers, buffer) else { continue }
+        open.push(OpenText {
+            file: file.clone(), uri: move uri, text: buffer.contents_snapshot().to_owned(), revision: buffer.revision()
+        })
+    }
+    let config = red.language.manager_config(editor.settings.config.lsp)
+    .Some(ReportSnapshot { directory: move directory, config: move config, open: move open })
+}
+
+/// Work for the worker, in this order. `last` is for the end, when nothing waits any longer.
+pub fn Editor.take_report_work(mut editor: Editor, now: u64, last: bool) -> Vec<ReportWork> needs { ServerDocuments } {
+    let work: Vec<ReportWork> = []
+    if std.mem.replace(mut editor.servers.cache.wanted, false) && !last && editor.settings.config.show_diagnostics {
+        if report_snapshot(mut editor) is .Some(snapshot) { work.push(.Load(move snapshot)) }
+    }
+    if std.mem.replace(mut editor.servers.reports.unsaved, false) && editor.servers.cache.unsaved_since.is_none() {
+        editor.servers.cache.unsaved_since = .Some(now)
+    }
+    let .Some(since) = editor.servers.cache.unsaved_since else { return move work }
+    if !last && (editor.servers.cache.writing || now < since.saturating_add(REPORTS_WRITE_DELAY_NS)) { return move work }
+    editor.servers.cache.unsaved_since = .None
+    if report_snapshot(mut editor) is .Some(found) {
+        let snapshot = move found
+        snapshot.reports = known_reports(editor.servers.reports)
+        editor.servers.cache.writing = true
+        work.push(.Save(move snapshot))
+    }
+    move work
+}
+
+/// When take_report_work has something to do again. The answer of the worker wakes red by itself.
+priv fn next_report_work(cache: ReportCache, servers: Option<u64>) -> Option<u64> {
+    if cache.writing || cache.directory.is_none() { return servers }
+    let .Some(since) = cache.unsaved_since else { return servers }
+    let due = since.saturating_add(REPORTS_WRITE_DELAY_NS)
+    .Some(if servers is .Some(round) { std.num.min(round, due) } else { due })
+}
+
+pub fn Editor.finish_report_work(mut editor: Editor, move done: ReportAnswer, services: Services) needs { std.sys.Fs } {
+    match move done {
+        .Loaded { reports, problems } => {
+            for problem in problems {
+                log_session_error(editor.settings, services.now, "ignoring unreadable diagnostic cache", problem)
+            }
+            let changed = false
+            for known in move reports {
+                if still_holds(editor, known) && restore_reports(mut editor.servers.reports, move known) { changed = true }
+            }
+            if changed { note_change(mut editor.changes, .Everything) }
+        },
+        .Saved(result) => {
+            editor.servers.cache.writing = false
+            if result is .Err(error) {
+                editor.servers.reports.unsaved = true
+                log_session_error(editor.settings, services.now, "failed to persist diagnostic cache", error.message)
+            }
+        },
+    }
+}
+
+/// Somebody may have typed since the worker got the text.
+priv fn still_holds(editor: Editor, known: KnownReports) -> bool {
+    for buffer in editor.documents.buffers {
+        if known_uri(editor.servers, buffer) != .Some(known.uri) { continue }
+        return if known.revision is .Some(revision) { buffer.revision() == revision } else { !buffer.is_dirty() }
+    }
+    true
+}
