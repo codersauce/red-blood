@@ -1,4 +1,3 @@
-on: editor-children
 model: astra
 effort: high
 kind: translate
