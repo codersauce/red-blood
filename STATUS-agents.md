@@ -1,20 +1,22 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-editor` in `~/code/red-port.agents`: `phase-10` with Port plugins' `phase-7` (da8e11eb) merged in, for its panels and dialogs. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24, 17:05.
+On branch `phase-10-editor` in `~/code/red-port.agents`, on top of `main` with phase 11. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24, 18:35.
 
-**Ready to merge:** nothing at the moment. Parts 1 to 8 (a2419ed6) are on `main`, on Blood 0.0.22, and so is the CI.
+**Ready to merge:** part 9, once PR_NUMBER has a run without new failures.
 
-**Now:** the editor's part, `red/editor/agent`. The adviser agreed that I start before `phase-7` is on `main`. In this order:
+**Part 9, the PR named "Agents in the editor, part 1":**
 
-1. `payloads`, and what's behind `changes` and `follow`: written, against 480 recorded rows from Rust red.
-2. `edit_decision`, `trust` and `red/ui/agent_composer`.
-3. `pane_host` and the rest. After that `red/editor/inline`.
+- What plugins hear from an agent, the receipts of its edits, and the preview that follows them.
+- What the agent hears about the editor, pages of files, revisions of files on disk, and the prompt for a commit message.
+- The editor's memory of the conversation, with the prompts that wait for a busy session.
+- The question before native Codex works in a workspace for the first time.
+- The agent prompt (`red/ui/agent_composer`). Plugins can open it.
 
-**Hand-over:** through a PR to `main`, which I open only once `phase-7` is there. Otherwise it would show both.
+All of it is checked against recordings from Rust red or with Rust red's own tests. **One file is only compiled so far:** `edit_decision`, the question before an agent writes to a file with unsaved changes. Its tests need the tool calls, which come next. Nothing calls it yet.
+
+**Next, in this order:** the tool calls that read and change files, with the tests of `edit_decision`. Then the commands and events of an agent, `pane_host`, and the rest. After that `red/editor/inline`.
 
 **Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Each push to an open PR starts a run that costs money, so I collect commits and plan with three runs a day. `gitleaks` checks the new commits before every push, and no push is forced.
-
-**The CI's first run on x86-64** (PR 1) had seven failures, all known or explained, and none of them comes from the processor. Two are new: on Linux, programs that red starts get files that red itself inherited. Port syntax has the reproduction.
 
 ## Files I'm changing
 
@@ -32,7 +34,10 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 - `tools/recorder/editor_agents.rs` and `copy-agents` (new), and their lines in `setup`, `record-parts` and `red_parts/mod.rs`
 - `.github/`, `tools/linux/`, `tools/check-linux`: finished for now, and on `main`
 
-Not yet: `red/editor/inline/`. Next: `red/ui/agent_composer.blood` and its tests.
+- `red/ui/agent_composer.blood` with its tests and `red/ui/fixtures/composers.jsonl` (new), one variant in `red/ui/dialogs.blood`, and `tools/recorder/red_parts/dialogs.rs`
+- Agreed with their owners: `red/editor/plugins/{dialogs,requests}.blood` for the agent prompt, one field in `red/editor/state/editor.blood`, and `agent_work_is_open` in `red/editor/onboarding/learning.blood`
+
+Not yet: `red/editor/inline/`.
 
 ## The split
 
@@ -51,7 +56,7 @@ Not yet: `red/editor/inline/`. Next: `red/ui/agent_composer.blood` and its tests
 
 Parts 6 and 7 run on the program service, against scripted stand-ins with a home folder of their own.
 
-**Needs phase 7,** which is merged into this branch:
+**Needs phase 7,** which is on `main` now:
 
 | Part | Needs |
 |---|---|
@@ -86,6 +91,11 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | Claude's requests are numbered "red-1", "red-2" instead of getting random ids | Nobody else sees them, and a recording can be compared. | 59744d22 |
 | Calls that are open when a turn ends are cancelled in their order | Rust red's order changes from run to run. | 59744d22 |
 | The check whether a tool call may still run is part of `AgentProvider` | In Rust red it's in the editor, where every caller has to remember it. | 26b0473f |
+| The agent's programs stay outside the editor, next to the plugin host. The editor only keeps the conversation, waiting prompts and questions. | Improvement 27: the provider has the one record of a running turn, so the editor can't disagree with it. | this PR |
+| The editor's memory came before `edit_decision` and `trust` | Both ask it for the workspace. | this PR |
+| The text field of the agent prompt gets a fixed clock and fixed numbers | It has an undo history, but nobody saves it or sees its times. | this PR |
+| A kept lock is boxed, so it can't be copied and released twice | Found by the linter. | 67ccfa07 |
+| Tests of errors and paths ask the system they run on | Rust red passes on the system's own words, so Linux gives others than the Mac of the recordings. Read in Rust red's source, not run there. | 67ccfa07 |
 
 ## Rules for the editor's part
 
@@ -125,3 +135,4 @@ The first four areas overlap: I worked on them side by side.
 | 6. Codex | 8,650 | 12-24, 12:40 to 13:40 | me | Five mistakes: edits that stayed open after Codex ended, an old answer that could reach a new call, and three about limits and messages: the review by another Claude model |
 | 7. Claude Code | 2,300 | 12-24, 13:40 to 14:16 | me | After 30 quiet seconds, stopping a turn or changing the model ended the conversation at once: the review by another Claude model. My tests had started every clock at 0 |
 | 8. The front and the check | 310 | 12-24, 14:11 to 14:30 | me | Three small ones: a call without a turn counted although its conversation had one, a version followed by a special space, and the order of two events: the review by another Claude model |
+| 9. The editor's memory, questions, context and the agent prompt | 3,200 | 12-24, 16:20 to 18:35 | me | None yet. Another model still has to review the questions and what's kept from agents, together with the tool calls |
