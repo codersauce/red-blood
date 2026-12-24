@@ -177,6 +177,12 @@ None of them loses work, and the port does the same unless noted.
 
 | Where | What happens |
 |---|---|
+| `src/lsp/mod.rs:144,199` | Printing a request to a language server panics if its parameters are longer than 100 bytes and byte 100 is inside a character. Nothing in red prints one today. The port leaves the function out. |
+| `src/lsp/mod.rs:331` | A progress message whose parameters hold a list called `diagnostics` is taken for a diagnostics report, because red tries that form first whatever the method says. No server sends that. The port does the same. |
+| `src/copilot.rs:544` | Before Copilot has answered its first message, red keeps 32 commands and drops the rest without a word. Pressing sign-in or sign-out that often in a few seconds is unlikely. Not tested. |
+| `src/lsp/workspace_edit.rs:829,847` | The check for a regular file also lets symbolic links through. Only something that swaps a file for a link in the middle of a rename across files could use that, since red looks for links before. The port asks for exactly a regular file. |
+| `src/codex/mod.rs:2741` | If Codex sends more than 8 MiB in one message, red reads the start to find out which request it answers. A number that's cut off there counts as a whole one, so `10` can become `1`. It takes 8 MB of spaces before the number, so it won't happen by itself. Not tested. |
+| `src/editor/shell_command.rs:339` | Ctrl+C on `:!sleep 21 & sleep 20` only stops the second `sleep`. Shells let background programs ignore Ctrl+C, and red only kills the group if the shell itself is still there after the grace time. The command goes on as running, and another Ctrl+C does nothing. Confirmed with the release build. The port's program service kills the whole group. |
 | `src/ui/action_bar.rs:947,979` | In a window of eight by five cells, a menu has no room for its actions and shows an empty box, but Enter still runs the selected one, even if that's "Delete". The port does the same, which was tested. |
 | `src/ui/action_bar.rs:562,871` | An action bar one cell wide can write into the cell next to it: with an empty label, which still gets a separator, and with the Arabic ligature `لا`, which counts as one cell but gets drawn on two. |
 | `src/editor/rendering.rs:1767` | After `j`, a wrapped line that the cursor leaves may stay highlighted on its second row. |

@@ -1,0 +1,156 @@
+// What a program gets from red when it starts, and what happens if it can't start.
+namespace red.system.children
+
+test "a program that's missing or not executable says why" {
+    provide { Live } {
+        with_service({ service, _ =>
+            for (words, code) in [
+                (["no-such-program-anywhere"], std.os.ENOENT), (["/no/such/program"], std.os.ENOENT),
+                (["red/system/package.blood"], std.os.EACCES), (["/dev/null/x"], std.os.ENOTDIR),
+            ] {
+                let events = follow(service, service.start(program(words), .None)?)?
+                let end = completion_of(events)
+                assert end.error == .Some(.Spawn(code))
+                assert end.status == .None
+                assert end.cleanup == .NeverStarted
+                assert events.len() == 1
+            }
+        })?
+    }
+}
+
+test "impossible programs are refused right away" {
+    provide { Live } {
+        with_service({ service, _ =>
+            let none: Vec<str> = []
+            assert (try service.start(program(none), .None)) is .Err(.Invalid)
+            for name in ["", "a\0b"] {
+                assert (try service.start(program([name.clone()]), .None)) is .Err(.Invalid)
+            }
+            assert (try service.start(program(["a", "b\0"]), .None)) is .Err(.Invalid)
+            let spec = program(["true"])
+            spec.events = 0
+            assert (try service.start(move spec, .None)) is .Err(.Invalid)
+        })?
+    }
+}
+
+test "a missing folder keeps a program from starting" {
+    provide { Live } {
+        with_service({ service, _ =>
+            let spec = program(["true"])
+            spec.cwd = .Some(std.path.OsPath.from_str("/no/such/folder"))
+            let end = completion_of(follow(service, service.start(move spec, .None)?)?)
+            assert end.error == .Some(.Spawn(std.os.ENOENT))
+        })?
+    }
+}
+
+test "a program starts in its folder and is searched from there" {
+    provide { Live } {
+        let dir = red.system.file_io.test_directory("folder")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("tool")?, "#!/bin/sh\npwd -P\n")?
+        red.system.file_io.set_test_mode(dir.join("tool")?, 0o700)?
+        // Without a `#!` line, the shell runs it, as execvp does.
+        std.sys.write_text(dir.join("plain")?, "echo plain \"$$1\"\n")?
+        red.system.file_io.set_test_mode(dir.join("plain")?, 0o700)?
+        let here = "${std.sys.Fs.resolve(dir.path())?}\n"
+        with_service({ service, _ =>
+            for (words, expected) in [(["tool", ""], here.clone()), (["./tool", ""], here.clone()), (["plain", "a b"], "plain a b\n")] {
+                let spec = program(words)
+                spec.cwd = .Some(std.path.OsPath.from_str(dir.path()))
+                spec.env = .Replace([variable("PATH", ":/usr/bin:/bin")])
+                let events = follow(service, service.start(move spec, .None)?)?
+                assert completion_of(events).status == .Some(.Code { code: 0 })
+                assert output_of(events, .Stdout) == expected
+            }
+        })?
+    }
+}
+
+test "arguments and variables keep bytes that aren't text" {
+    provide { Live } {
+        with_service({ service, _ =>
+            let spec = program(["/bin/sh", "-c", r#"printf %s "$1$V" | od -An -tx1 | tr -d ' \n'"#, "sh"])
+            spec.argv.push(std.bytes.Bytes.from_vec([0x61, 0xff, 0x62]))
+            spec.env = .Inherit([std.sys.EnvEntryBytes {
+                key: std.bytes.Bytes.from_vec(std.bytes.of_str("V")), value: std.bytes.Bytes.from_vec([0xfe])
+            }])
+            let events = follow(service, service.start(move spec, .None)?)?
+            assert output_of(events, .Stdout) == "61ff62fe"
+        })?
+    }
+}
+
+test "the environment is red's with changes, or exactly the given one" {
+    provide { Live } {
+        with_service({ service, _ =>
+            let changed = program(["/bin/sh", "-c", r#"printf '%s|%s' "${HOME:+home}" "$A""#])
+            changed.env = .Inherit([variable("A", "1"), variable("A", "2")])
+            let events = follow(service, service.start(move changed, .None)?)?
+            assert output_of(events, .Stdout) == "home|2"
+            let exact = program(["/usr/bin/env"])
+            exact.env = .Replace([variable("A", "1"), variable("B", "x=y")])
+            let events = follow(service, service.start(move exact, .None)?)?
+            assert output_of(events, .Stdout) == "A=1\nB=x=y\n"
+        })?
+    }
+}
+
+test "a program gets no other files, and its signals are untouched" {
+    provide { Live } {
+        with_service({ service, room =>
+            // Their pipes must not reach the next one.
+            for _ in 0..3 {
+                let spec = stand_in(room, ["sleep"])
+                spec.stdin = .Pipe { messages: 1, bytes: 10 }
+                let _ = service.start(move spec, .None)?
+            }
+            let spec = stand_in(room, ["print-signals", "print-files", "text= ", "print-group"])
+            let events = follow(service, service.start(move spec, .None)?)?
+            assert output_of(events, .Stdout) == "blocked [] ignored []\n0 1 2 own"
+            // With SIGPIPE ignored, the shell would live on and complain.
+            let pipe = program(["/bin/sh", "-c", "(sleep 0.1; echo x; echo alive >&2) | true"])
+            assert output_of(follow(service, service.start(move pipe, .None)?)?, .Stderr) == ""
+        })?
+    }
+}
+
+test "launches at the same time don't mix up their pipes" {
+    provide { Live } {
+        with_service({ service, room =>
+            let ids: Vec<Id> = []
+            for number in 0..30 {
+                let spec = stand_in(room, ["echo", "text= $number"])
+                spec.stdin = .Pipe { messages: 1, bytes: 10 }
+                let id = service.start(move spec, .None)?
+                let _ = service.write(id, std.bytes.of_str("in $number"))?
+                service.close_input(id)
+                ids.push(id)
+            }
+            for number in 0..30 {
+                assert output_of(follow(service, ids[number])?, .Stdout) == "in $number $number"
+            }
+        })?
+    }
+}
+
+test "there's a limit on programs, and a finished one makes room" {
+    provide { Live } {
+        with_service({ service, _ =>
+            let first = service.start(program(["true"]), .None)?
+            for _ in 1..MAX_CHILDREN { let _ = service.start(program(["true"]), .None)? }
+            assert (try service.start(program(["true"]), .None)) is .Err(.Full)
+            let _ = follow(service, first)?
+            wait_for_slots(service, MAX_CHILDREN - 1)
+            let _ = service.start(program(["true"]), .None)?
+        })?
+    }
+}
+
+priv fn variable(name: str, value: str) -> std.sys.EnvEntryBytes {
+    std.sys.EnvEntryBytes {
+        key: std.bytes.Bytes.from_vec(std.bytes.of_str(name)), value: std.bytes.Bytes.from_vec(std.bytes.of_str(value))
+    }
+}

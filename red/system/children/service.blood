@@ -1,0 +1,437 @@
+// Caller handles and mailboxes for src/plugin/process.rs and src/plugin/rpc.rs.
+// Improvement 3 separates queue ownership from the poll worker in driver.blood.
+namespace red.system.children
+
+pub bundle Setup = { std.sys.Poll, std.sys.Env, std.sys.Process }
+pub bundle Host = {
+    std.sys.Poll, std.sys.Clock, std.sys.Process,
+    std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, Native
+}
+
+/// Unique across services and slot reuse. Never a PID or a descriptor.
+@derive(Copy, Eq, Hash, Show)
+pub struct Id { priv number: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Invalid
+    Full
+    Gone
+    Poll(std.sys.IoKind)
+    Spawn(i32)
+    Io(i32)
+    TimedOut
+    Cancelled
+    Rejected
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cleanup {
+    Reaped
+    NeverStarted
+    /// ECHILD: ownership lost. Report the wait error and never signal again.
+    Lost
+    /// Cleanup exceeded its budget. Retry while serving and report outstanding IDs at shutdown.
+    Pending { error: Option<i32> }
+}
+
+/// A status and a write error may both matter (formatter, rejecting hooks).
+/// A nonzero exit is data. The first transport/stop cause survives cleanup.
+@derive(Eq)
+pub struct Completion {
+    pub status: Option<std.sys.Exit>
+    pub error: Option<Error>
+    pub input_error: Option<Error>
+    pub stdout_error: Option<ReadError>
+    pub stderr_error: Option<ReadError>
+    pub cleanup: Cleanup
+}
+
+@derive(Eq)
+pub enum Event {
+    Started
+    /// Cumulative successful whole writes, numbered from 1.
+    Written(u64)
+    /// All unacknowledged writes failed. No further writes accepted.
+    InputFailed(Error)
+    Output { stream: Stream, message: Message }
+    /// Ordered after the stream's messages. Probe leader exit in the same
+    /// turn so LSP can distinguish a live peer closing stdout from exit.
+    Closed { stream: Stream, error: Option<ReadError>, leader: Option<std.sys.Exit> }
+    /// Exactly once, after all messages and control events, even on launch failure.
+    Finished(Completion)
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct Counts {
+    /// Includes launching and quarantined leaders, excludes report-only slots.
+    pub programs: u64
+    /// Includes setup and exit watches. Compare with the idle poll/wake baseline.
+    pub descriptors: u64
+    pub slots: u64
+    pub waits: u64
+}
+
+priv struct Mailbox {
+    priv id: Id
+    priv wake: Option<std.sys.Waker>
+    priv launch: Option<Spec>
+    priv launch_ready: bool = false
+    priv deadline: Option<u64>
+    priv input: Input
+    /// Reserve an empty slot per ticket before copying outside the lock.
+    priv writes: Vec<Option<Vec<u8>>>
+    priv submitted: u64
+    priv written: u64
+    priv input_bytes: u64
+    priv sealed: bool
+    priv event_limit: u64
+    priv byte_limit: u64
+    priv events: Vec<Event>
+    priv stdout_remainder: Option<Buffered>
+    priv stderr_remainder: Option<Buffered>
+    priv output_bytes: u64
+    priv default_stop: Stop
+    priv stop: Option<Stop>
+    priv cause: Option<Error> = .None
+    priv abandoned: bool
+    priv notify_pending: bool = false
+    priv finished: bool = false
+    priv retired: bool = false
+    priv collected: bool = false
+    priv output_count: u64 = 0
+    priv stdout_error: Option<ReadError> = .None
+    priv stderr_error: Option<ReadError> = .None
+}
+
+priv struct State {
+    priv poller: Option<std.sys.Poller>
+    priv slots: Vec<Mailbox>
+    priv counts: Counts
+    priv dispatch: Option<Id> = .None
+    priv quitting: bool
+    /// run_here has the service for itself.
+    priv alone: bool = false
+}
+
+/// Its fields enforce consumption while permitting a scoped fork to borrow
+/// the endpoint. The mutex covers reservations and queue moves only.
+pub struct Service {
+    priv state: Mutex<State>
+    priv wake: std.sys.Waker
+    priv environment: Vec<std.sys.EnvEntryBytes>
+}
+
+/// Open one poller and its coalescing waker. Bound the raw environment
+/// snapshot by MAX_LAUNCH_BYTES. Unwind in reverse on failure.
+/// Only use where native spawn is permitted and SIGCHLD leaves children
+/// waitable. No other code may reap these PIDs.
+pub fn Service.open() -> Service needs { Setup } fails { Error } {
+    if !std.sys.allows_native_spawn() { fail .Rejected }
+    let environment = std.sys.Env.vars_bytes()
+    check_environment_size(environment)?
+
+    let poller = std.sys.Poll.open() catch { error => fail .Poll(error.kind) }
+    // Reserve token zero for the driver's own wake channel.
+    let wake = poller.waker(std.sys.Token { raw: 0 }) catch { error => {
+        std.sys.Poll.close(mut poller) catch { close_error => fail .Poll(close_error.kind) }
+        fail .Poll(error.kind)
+    } }
+    let state = State {
+        poller: .Some(move poller),
+        slots: Vec.new_linear(),
+        counts: Counts.default(),
+        quitting: false
+    }
+    Service { state: Mutex.new(move state), wake: move wake, environment: move environment }
+}
+
+/// Reserve one slot and queue the launch. No spawn or wait on this path.
+/// Reject invalid words (NUL, empty program, invalid environment key),
+/// oversized metadata, zero/overlarge queue bounds, and messages larger
+/// than event_bytes. Charge allocation capacity and entry overhead.
+/// Chunks shrink to the available credit. Require positive decoder bounds
+/// and write timeouts. Use checked or saturating deadline arithmetic.
+/// Full includes unreaped and unread slots. Gone means shutdown began.
+/// Share a worker's waker, or use serve's editor notification for None.
+pub fn Service.start(
+    service: Service,
+    move spec: Spec,
+    wake: Option<view std.sys.Waker>
+) -> Id needs { std.sys.Clock } fails { Error } {
+    start_as(service, move spec, wake, false)?
+}
+
+priv fn start_as(
+    service: Service,
+    move spec: Spec,
+    wake: Option<view std.sys.Waker>,
+    alone: bool
+) -> Id needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if spec.timeout_ns is .Some(limit) && (limit == 0 || limit > std.u64.MAX - now) { fail .Invalid }
+    validate_spec(service, mut spec)?
+    let id = Id { number: std.sync.next_unique_id() }
+    let deadline: Option<u64> = if spec.timeout_ns is .Some(duration) { Option.Some(now + duration) } else { .None }
+    let pending = Option.Some(move spec)
+    let recipient = share_recipient(wake)
+    let error = service.state.with { state =>
+        if state.alone != alone { return Option<Error>.Some(Error.Gone) }
+        admit(mut state, id, deadline, mut pending, mut recipient)
+    }
+    if move recipient is .Some(handle) { std.sys.Waker.release(move handle) }
+    if error is .Some(reason) { fail reason }
+    service.wake.wake()
+    id
+}
+
+/// Reserve bytes and a message atomically, copy only accepted bytes, wake
+/// after publishing. Full is retryable after Written, Invalid means one
+/// submission cannot fit, Gone means sealed, stopped or stale. No partial
+/// acceptance. Copy and dispose outside the lock, publish in ticket order.
+/// A write racing exit either fails here or gets an outcome.
+pub fn Service.write(service: Service, id: Id, bytes: [u8]) -> u64 fails { Error } {
+    let ticket = service.state.with_try { state =>
+        let .Some(index) = slot_index(state, id) else { fail Error.Gone }
+        reserve_write(mut state.slots[index], bytes.len())?
+    }
+    let copy = Option.Some(bytes.to_vec())
+    service.state.with { state =>
+        if slot_index(state, id) is .Some(index) {
+            publish_write(mut state.slots[index], ticket, mut copy)
+        }
+    }
+    service.wake.wake()
+    ticket
+}
+
+/// Seal immediately, send EOF after the last accepted byte. Needs no credit.
+pub fn Service.close_input(service: Service, id: Id) {
+    service.state.with { state =>
+        if slot_index(state, id) is .Some(index) { state.slots[index].sealed = true }
+    }
+    service.wake.wake()
+}
+
+/// Fetch without waiting. Decode saved remainders outside the lock before Closed
+/// and fold any framing errors into Finished. Each ID has one consumer.
+/// None means empty, Gone means stale or consumed.
+/// Return credit and wake the poller, including on the full-to-readable
+/// transition. Finished ends delivery but a pending launch or reap still occupies its slot.
+pub fn Service.next(service: Service, id: Id) -> Option<Event> fails { Error } {
+    let event = take_event(service, id)?
+    if event is .Some(.Output { .. }) { service.wake.wake() }
+    if event is .Some(.Finished(_)) { forget_slot(service, id) }
+    move event
+}
+
+/// Out-of-band, idempotent. None selects Spec.stop, Kill can escalate.
+/// Seal new writes. Kill and Interrupt cancel pending writes and report
+/// Cancelled. Finish preserves input order and allows a normal completion.
+/// An explicit stop committed before retirement overrides keep.
+/// Repeated requests cannot extend a deadline. Stale IDs do nothing.
+pub fn Service.stop(service: Service, id: Id, how: Option<Stop>) {
+    request_stop(service, id, how, .None)
+}
+
+/// Discard queued output and kill a running or launching job regardless of keep.
+/// During a launch that includes what the job left behind, since nobody can tell whether it ended first.
+/// Probe before stopping a draining job. A natural exit needs only close and reap.
+pub fn Service.release(service: Service, id: Id) {
+    let discarded = service.state.with { state =>
+        if slot_index(state, id) is .Some(index) {
+            abandon(mut state.slots[index])
+        } else { (Vec.new<Event>(), Option<Buffered>.None, Option<Buffered>.None) }
+    }
+    let _ = move discarded
+    forget_slot(service, id)
+    service.wake.wake()
+}
+
+pub fn Service.counts(service: Service) -> Counts {
+    service.state.with { state => state.counts }
+}
+
+/// Seal admissions and wake once. Start all stops together, cap every grace
+/// at QUIT_GRACE_NS, then allow CLEANUP_NS total for drain and reap.
+/// Keep queued messages for next until close. Cutoff is explicit.
+pub fn Service.shutdown(service: Service) {
+    let first = service.state.with { state => !std.mem.replace(mut state.quitting, move true) }
+    if first { service.wake.wake() }
+}
+
+/// After joining serve, release shared wakes, close the poller.
+/// Also valid before serve if no launches were admitted.
+pub fn Service.close(move service: Service) needs { std.sys.Poll } fails { Error } {
+    check_joined(service)
+    let Service { state, wake, .. } = move service
+    defer std.sys.Waker.release(move wake)
+    let State { slots, poller, .. } = Mutex.into_inner(move state)
+    Vec.drain_with(move slots) { move slot =>
+        let Mailbox { wake: recipient, .. } = move slot
+        if move recipient is .Some(handle) { std.sys.Waker.release(move handle) }
+    }
+    if move poller is .Some(queue) {
+        let queue = move queue
+        std.sys.Poll.close(mut queue) catch { error => fail .Poll(error.kind) }
+    }
+}
+
+/// Commit a stop and its first cause together before waking the driver.
+/// run supplies Rejected, TimedOut or Cancelled and keeps a local sink error
+/// even if retirement won the race.
+priv fn request_stop(service: Service, id: Id, how: Option<Stop>, cause: Option<Error>) {
+    service.state.with { state =>
+        if slot_index(state, id) is .Some(index) {
+            commit_stop(mut state.slots[index], how, cause)
+        }
+    }
+    service.wake.wake()
+}
+
+/// serve has disposed of every local handle and reported any outstanding waits.
+priv fn check_joined(service: Service) {
+    assert service.counts().programs == 0
+}
+
+priv fn slot_index(state: State, id: Id) -> Option<u64> {
+    state.slots.find_index { slot => slot.id == id }
+}
+
+// Only the worker removes its program. A consumer may discard the report earlier.
+priv fn forget_slot(service: Service, id: Id) {
+    let removed: Option<Mailbox> = service.state.with { state =>
+        if slot_index(state, id) is .Some(index) &&
+            state.slots[index].collected && state.slots[index].abandoned {
+            state.counts.slots -= 1
+            state.slots.try_remove(index)
+        } else { .None }
+    }
+    if move removed is .Some(slot) {
+        let Mailbox { wake, .. } = move slot
+        if move wake is .Some(handle) { std.sys.Waker.release(move handle) }
+    }
+}
+
+priv fn abandon(mut slot: Mailbox) -> (Vec<Event>, Option<Buffered>, Option<Buffered>) {
+    slot.sealed = true
+    slot.abandoned = true
+    slot.output_bytes = 0
+    slot.output_count = 0
+    (std.mem.take(mut slot.events), slot.stdout_remainder.take(), slot.stderr_remainder.take())
+}
+
+priv fn commit_stop(mut slot: Mailbox, how: Option<Stop>, cause: Option<Error>) {
+    if slot.retired || slot.finished { return }
+    let stop = how ?? slot.default_stop
+    if slot.stop.is_none() || stop is .Kill { slot.stop = .Some(stop) }
+    if slot.cause.is_none() {
+        slot.cause = cause
+        if cause.is_none() && stop is .Kill | .Interrupt(_) { slot.cause = .Some(.Cancelled) }
+    }
+    slot.sealed = true
+}
+
+priv fn reserve_write(mut slot: Mailbox, size: u64) -> u64 fails { Error } {
+    if slot.sealed { fail .Gone }
+    let .Pipe { messages, bytes, .. } = slot.input else { fail .Gone }
+    if size > bytes { fail .Invalid }
+    if slot.submitted - slot.written >= messages || size > bytes - slot.input_bytes { fail .Full }
+    slot.input_bytes += size
+    slot.writes.push(.None)
+    slot.submitted += 1
+    slot.submitted
+}
+
+priv fn publish_write(mut slot: Mailbox, ticket: u64, mut copy: Option<Vec<u8>>) {
+    // An active write has already left the queue. Count back from the newest ticket.
+    // Exit can settle this reservation while its caller is copying the bytes.
+    if ticket > slot.submitted { return }
+    let distance = slot.submitted - ticket
+    if distance < slot.writes.len() {
+        let index = slot.writes.len() - distance - 1
+        slot.writes[index] = copy.take()
+    }
+}
+
+priv fn validate_spec(service: Service, mut spec: Spec) fails { Error } {
+    if spec.events == 0 || spec.events > MAX_QUEUE_ITEMS ||
+        spec.event_bytes == 0 || spec.event_bytes > MAX_QUEUE_BYTES { fail .Invalid }
+    for output in [spec.stdout, spec.stderr] {
+        let size = message_bound(output)
+        if output != .Null && (size == 0 || size > spec.event_bytes) { fail .Invalid }
+    }
+    if spec.stdin is .Pipe { messages, bytes, write_timeout_ns } {
+        if messages == 0 || messages > MAX_QUEUE_ITEMS || bytes == 0 ||
+            bytes > MAX_QUEUE_BYTES || write_timeout_ns == .Some(0) { fail .Invalid }
+    }
+
+    check_metadata(mut spec)?
+    let environment = launch_environment(spec.env, service.environment)?
+    check_launch_size(spec, environment)?
+}
+
+// Charge spare capacity as well as the strings that reach exec. Even an
+// overridden variable occupies storage until the launch takes the spec.
+priv fn check_metadata(mut spec: Spec) fails { Error } {
+    let size = spec.argv.cap() * std.mem.size_of<std.bytes.Bytes>()
+    if spec.cwd.take() is .Some(path) {
+        let bytes = std.path.OsPath.into_bytes(move path)
+        size += bytes.cap() + 1
+        if size > MAX_LAUNCH_BYTES || has_nul(bytes) { fail .Invalid }
+        spec.cwd = .Some(std.path.OsPath.from_owned_bytes(move bytes))
+    }
+    for word in spec.argv {
+        size += word.cap() + 1
+        if size > MAX_LAUNCH_BYTES || has_nul(word) { fail .Invalid }
+    }
+    match spec.env {
+        .Inherit(entries) | .Replace(entries) => {
+            size += entries.cap() * std.mem.size_of<std.sys.EnvEntryBytes>()
+            if size > MAX_LAUNCH_BYTES { fail .Invalid }
+            for entry in entries {
+                size += entry.key.cap() + entry.value.cap() + 2
+                if size > MAX_LAUNCH_BYTES || has_nul(entry.key) || has_nul(entry.value) {
+                    fail .Invalid
+                }
+            }
+        }
+    }
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    std.bytes.find_byte_opt(bytes, 0).is_some()
+}
+
+priv fn message_bound(output: Output) -> u64 {
+    match output {
+        .Chunks => 1
+        .Null => 0
+        .Lsp => FRAME_BYTES
+        .Lines { limit, .. } | .Raw(limit) | .Tail(limit) => limit
+    }
+}
+
+priv fn admit(
+    mut state: State,
+    id: Id,
+    deadline: Option<u64>,
+    mut pending: Option<Spec>,
+    mut recipient: Option<std.sys.Waker>
+) -> Option<Error> {
+    if state.quitting { return .Some(.Gone) }
+    if state.slots.len() >= MAX_CHILDREN { return .Some(.Full) }
+    let .Some(policy) = pending.take() else { return .Some(.Invalid) }
+    let slot = Mailbox {
+        id, deadline, input: policy.stdin, default_stop: policy.stop,
+        event_limit: policy.events, byte_limit: policy.event_bytes,
+        sealed: policy.stdin == .Null, wake: recipient.take(),
+        launch: .Some(move policy), writes: [], submitted: 0, written: 0, input_bytes: 0,
+        events: [], output_bytes: 0, stdout_remainder: .None, stderr_remainder: .None,
+        stop: .None, abandoned: false
+    }
+    state.slots.push(move slot)
+    state.counts.slots += 1
+    state.counts.programs += 1
+    .None
+}

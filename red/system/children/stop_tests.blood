@@ -1,0 +1,319 @@
+// Stopping: at once, politely, on quitting, and with programs that ignore it or leave others behind.
+namespace red.system.children
+
+test "a kill reaches the children too" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["child", "stubborn-child", "quiet-child", "sleep"]), .None)?
+            wait_for(room, 4)?
+            service.stop(id, .Some(.Kill))
+            service.stop(id, .Some(.Kill))
+            let end = completion_of(follow(service, id)?)
+            assert end.status == .Some(.Signal { number: 9 })
+            assert end.cleanup == .Reaped
+            assert living(room)?.is_empty()
+        })?
+    }
+}
+
+test "a polite program may finish its sentence" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["polite", "text=ready ", "sleep"]), .None)?
+            wait_for_text(service, id, "ready ")?
+            service.stop(id, .Some(.Interrupt { grace_ns: 5000 * MS }))
+            let events = follow(service, id)?
+            assert output_of(events, .Stdout) == "bye"
+            assert completion_of(events).status == .Some(.Code { code: 7 })
+        })?
+    }
+}
+
+test "a program that ignores the request gets killed after the grace" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["ignore", "text=ready", "sleep"]), .None)?
+            wait_for_text(service, id, "ready")?
+            let began = std.sys.Clock.now()
+            service.stop(id, .Some(.Interrupt { grace_ns: 300 * MS }))
+            // Asking again must not give it more time.
+            pause(200)
+            service.stop(id, .Some(.Interrupt { grace_ns: 300 * MS }))
+            assert completion_of(follow(service, id)?).status == .Some(.Signal { number: 9 })
+            let took = (std.sys.Clock.now() - began) / MS
+            std.r#test.assert_msg(took >= 300 && took < 2300, "took $took ms")
+        })?
+    }
+}
+
+test "a child that ignores the request doesn't survive its polite parent" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["stubborn-child", "polite", "text=ready", "sleep"]), .None)?
+            wait_for_text(service, id, "ready")?
+            service.stop(id, .Some(.Interrupt { grace_ns: 300 * MS }))
+            assert completion_of(follow(service, id)?).status == .Some(.Code { code: 7 })
+            assert living(room)?.is_empty()
+        })?
+    }
+}
+
+test "finishing sends what still waits, and then the end of the input" {
+    provide { Live } {
+        with_service({ service, room =>
+            let spec = stand_in(room, ["wait=200", "count"])
+            spec.stdin = .Pipe { messages: 4, bytes: 1_000_000 }
+            let id = service.start(move spec, .None)?
+            let _ = service.write(id, [1u8; 1_000_000])?
+            service.stop(id, .Some(.Finish { grace_ns: 10_000 * MS }))
+            assert (try service.write(id, b"late")) is .Err(.Gone)
+            let events = follow(service, id)?
+            assert output_of(events, .Stdout) == "1000000"
+            assert completion_of(events).status == .Some(.Code { code: 0 })
+            assert completion_of(events).input_error == .None
+        })?
+    }
+}
+
+test "finishing doesn't wait for a program that never reads" {
+    provide { Live } {
+        with_service({ service, room =>
+            let spec = stand_in(room, ["sleep"])
+            spec.stdin = .Pipe { messages: 4, bytes: 1_000_000 }
+            let id = service.start(move spec, .None)?
+            let _ = service.write(id, [1u8; 1_000_000])?
+            service.stop(id, .Some(.Finish { grace_ns: 200 * MS }))
+            assert completion_of(follow(service, id)?).status == .Some(.Signal { number: 9 })
+        })?
+    }
+}
+
+test "a stop right after the start wins" {
+    provide { Live } {
+        with_service({ service, room =>
+            for _ in 0..20 {
+                let id = service.start(stand_in(room, ["child", "sleep"]), .None)?
+                service.stop(id, .Some(.Kill))
+                let end = completion_of(follow(service, id)?)
+                assert end.cleanup == .Reaped || end.cleanup == .NeverStarted
+            }
+            assert living(room)?.is_empty()
+        })?
+    }
+}
+
+test "releasing a program stops it and frees its place" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["child", "flood=10000000", "sleep"]), .None)?
+            wait_for(room, 2)?
+            service.release(id)
+            assert (try service.next(id)) is .Err(.Gone)
+            assert living(room)?.is_empty()
+            wait_for_slots(service, 0)
+        })?
+    }
+}
+
+test "quitting stops everything in time" {
+    provide { Live } {
+        let began = with_quitting_programs()?
+        let took = (std.sys.Clock.now() - began) / MS
+        // Two seconds of grace and two for cleaning up, and some slack for a busy machine.
+        std.r#test.assert_msg(took < 6000, "took $took ms")
+    }
+}
+
+test "a child in a session of its own can't hold up the end" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["outsider", "text=x", "sleep"]), .None)?
+            wait_for(room, 2)?
+            service.stop(id, .Some(.Kill))
+            let began = std.sys.Clock.now()
+            let end = completion_of(follow(service, id)?)
+            assert end.status == .Some(.Signal { number: 9 })
+            assert end.stdout_error == .Some(.CutOff)
+            assert (std.sys.Clock.now() - began) / MS < 4000
+            stop_survivor(room)?
+        })?
+    }
+}
+
+test "a program that's kept stays when red quits, if its parent has already ended" {
+    provide { Live } {
+        let left = quit_with_background_program(true)?
+        assert left == 1
+    }
+}
+
+test "without keep it goes" {
+    provide { Live } {
+        let left = quit_with_background_program(false)?
+        assert left == 0
+    }
+}
+
+test "a program that's kept but still runs gets stopped" {
+    provide { Live } {
+        with_service({ service, room =>
+            let spec = stand_in(room, ["child", "sleep"])
+            spec.keep = true
+            let _ = service.start(move spec, .None)?
+            wait_for(room, 2)?
+        })?
+    }
+}
+
+test "a limit in time stops the whole group" {
+    provide { Live } {
+        with_service({ service, room =>
+            let spec = stand_in(room, ["child", "text=x", "sleep"])
+            spec.timeout_ns = .Some(1500 * MS)
+            let events = follow(service, service.start(move spec, .None)?)?
+            assert output_of(events, .Stdout) == "x"
+            assert completion_of(events).error == .Some(.TimedOut)
+            assert completion_of(events).status == .Some(.Signal { number: 9 })
+            assert living(room)?.is_empty()
+        })?
+    }
+}
+
+test "a write has its own limit in time" {
+    provide { Live } {
+        with_service({ service, room =>
+            let spec = stand_in(room, ["sleep"])
+            spec.stdin = .Pipe { messages: 1, bytes: 1_000_000, write_timeout_ns: .Some(300 * MS) }
+            let id = service.start(move spec, .None)?
+            let _ = service.write(id, [1u8; 1_000_000])?
+            let end = completion_of(follow(service, id)?)
+            assert end.input_error == .Some(.TimedOut)
+            assert end.status == .Some(.Signal { number: 9 })
+        })?
+    }
+}
+
+test "in red's own group a stop only reaches the program itself" {
+    provide { Live } {
+        with_service({ service, room =>
+            let spec = stand_in(room, ["quiet-child", "print-group", "sleep"])
+            spec.group = .Shared
+            let id = service.start(move spec, .None)?
+            wait_for_text(service, id, "shared")?
+            service.stop(id, .Some(.Kill))
+            assert completion_of(follow(service, id)?).status == .Some(.Signal { number: 9 })
+            stop_survivor(room)?
+        })?
+    }
+}
+
+test "after the end nothing reaches the program any more" {
+    provide { Live } {
+        with_service({ service, room =>
+            let id = service.start(stand_in(room, ["exit=0"]), .None)?
+            let _ = follow(service, id)?
+            service.stop(id, .Some(.Kill))
+            service.release(id)
+            service.close_input(id)
+            assert (try service.write(id, b"x")) is .Err(.Gone)
+            let other = service.start(stand_in(room, ["exit=1"]), .None)?
+            assert other != id
+            assert (try service.next(id)) is .Err(.Gone)
+            assert completion_of(follow(service, other)?).status == .Some(.Code { code: 1 })
+        })?
+    }
+}
+
+/// Leaves programs of every kind running, and returns when the quitting began.
+priv fn with_quitting_programs() -> u64 needs { Real } fails { Error, std.sys.IoError, std.Malformed } {
+    let began: u64 = 0
+    with_service({ service, room =>
+        for steps in [
+            "ignore sleep", "stubborn-child child sleep", "polite sleep", "flood=1000000000 sleep", "child exit=0",
+        ] {
+            let spec = stand_in(room, steps.split(" "))
+            spec.stdin = .Pipe { messages: 1, bytes: 1_000_000 }
+            spec.stop = .Interrupt { grace_ns: 60_000 * MS }
+            let id = service.start(move spec, .None)?
+            let _ = try service.write(id, [1u8; 1_000_000])
+        }
+        wait_for(room, 8)?
+        // This one is probably still being launched.
+        let _ = service.start(stand_in(room, ["sleep"]), .None)?
+        began = std.sys.Clock.now()
+    })?
+    began
+}
+
+/// Quits while a child is left whose parent has ended. Returns how many still run, and stops them.
+priv fn quit_with_background_program(keep: bool) -> u64
+    needs { Real } fails { Error, std.sys.IoError, std.Malformed }
+{
+    let dir = red.system.file_io.test_directory("keep")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let room = Room { pids: dir.join("pids")? }
+    with_service({ service, _ =>
+        let spec = stand_in(room, ["child", "exit=0"])
+        spec.keep = keep
+        let _ = service.start(move spec, .None)?
+        wait_for(room, 2)?
+        pause(200)
+    })?
+    let left = living(room)?.len()
+    stop_strays(room)?
+    left
+}
+
+/// Reads events until the program has written `text`.
+priv fn wait_for_text(service: Service, id: Id, text: str) needs { Real } fails { Error } {
+    let end = std.sys.Clock.now() + PATIENCE
+    let seen: Vec<u8> = []
+    while !seen.view_of().eq(std.bytes.of_str(text)) {
+        std.r#test.assert_msg(std.sys.Clock.now() < end, "never got $text")
+        if service.next(id)? is .Some(.Output { stream: .Stdout, message }) { seen.append_copy(message.bytes) }
+        else { pause(1) }
+    }
+}
+
+priv fn wait_for_slots(service: Service, count: u64) needs { Real } {
+    let end = std.sys.Clock.now() + PATIENCE
+    while service.counts().slots != count {
+        assert std.sys.Clock.now() < end
+        pause(1)
+    }
+}
+
+test "a program that ends politely doesn't use up its grace" {
+    provide { Live } {
+        with_service({ service, room =>
+            for how in [Stop.Interrupt { grace_ns: 15_000 * MS }, Stop.Finish { grace_ns: 15_000 * MS }] {
+                let spec = stand_in(room, ["polite", "text=ready", "echo"])
+                spec.stdin = .Pipe { messages: 1, bytes: 1 }
+                let id = service.start(move spec, .None)?
+                wait_for_text(service, id, "ready")?
+                let began = std.sys.Clock.now()
+                service.stop(id, .Some(how))
+                assert completion_of(follow(service, id)?).cleanup == .Reaped
+                let took = (std.sys.Clock.now() - began) / MS
+                std.r#test.assert_msg(took < 5000, "took $took ms")
+            }
+        })?
+    }
+}
+
+test "a program that still waits for its start when red quits never runs" {
+    provide { Live } {
+        let dir = red.system.file_io.test_directory("children")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let room = Room { pids: dir.join("pids")? }
+        let service = Service.open()?
+        defer Service.close(move service)?
+        let id = service.start(stand_in(room, ["sleep"]), .None)?
+        service.shutdown()
+        assert service.serve({ => () })? == []
+        let end = completion_of(follow(service, id)?)
+        assert end.cleanup == .NeverStarted
+        assert end.error == .Some(.Cancelled)
+        assert processes(room)?.is_empty()
+    }
+}

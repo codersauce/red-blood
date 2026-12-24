@@ -31,3 +31,20 @@ You want this one, later, as a change of its own in red.
 - **Simpler:** a test that presses random keys, and checks rules that always hold: the cursor is visible, a key that does nothing changes nothing, and a full paint gives the same screen as the partial ones.
 - **Could break:** nothing, since it only adds a test.
 - **Effort:** small. `tools/compare-keys` has the generator.
+
+## One function for the error frames of TOML files
+
+`red/config` and `red/plugin/package/manifest_errors.blood` both draw the line, the column and the marks below a mistake in a TOML file, as Rust's `toml` does. One function in `red.text` that takes the text, the place and the message could serve both.
+
+- **Gain:** one place to fix, and the same look for sure.
+- **Cost:** small. Both have recordings.
+- **My advice:** yes, when one of them needs a change anyway.
+
+## Free large answers of servers away from the editor's loop
+
+- **Where:** `red/lsp`, and red
+- **Today:** both free a list of completions or symbols where they used it, in the editor's loop. A list of 6 MB takes the port 11 ms, most of a frame.
+- **Simpler:** nothing gets simpler. The worker that decodes large messages could also free them.
+- **Could break:** nothing that shows. A queue for it needs a limit.
+- **Effort:** small.
+- **My advice:** only if a real server turns out to send that much. rust-analyzer's lists stay below 1 MB.

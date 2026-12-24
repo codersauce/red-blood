@@ -769,6 +769,7 @@ From phase 5:
 
 - After an edit in code with syntax errors, a few colors or indents can differ, because tree-sitter repairs such code differently when it reuses an old tree. Rust red has the same two answers, depending on what was edited before (`STATUS-syntax.md`).
 - The colors of the lines on the screen are kept for each window. Rust red keeps them for each buffer.
+- When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
 - `red plugin install` doesn't suggest optional language tools afterwards. That comes in phase 6, with the language tools.
 - Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
 
@@ -1148,7 +1149,7 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 |---|---|---|---|---|
 | 1 | `red/text/buffer/`: `edits`\* | - | `red/editor/file_vim/`: `apply` | After random edits, undos and redos, applying the list to the old text gives the new text. |
 | 2 | - | - | `red/editor/buffer/`: `do`; `red/editor/`: `rpc_commands` | Changing a file that isn't shown leaves windows, jumps and remembered cursors as in Rust red. |
-| 3 | `red/system/children/`: `spec`\*, `service`\*, `output`\*, `run`\* | `red/lsp/client/`: `process`, `writer`; `red/plugin/process/`: `output` | `red/plugin/`: `companion`; `red/providers/claude/`: `launch`; `red/syntax/`: `formatter`; `red/lsp/`: `rustup` | Stand-in programs that crash, hang, flood their output, stop reading, or leave a program of their own behind. |
+| 3 | `red/system/children/`: `spec`\*, `service`\*, `output`\*, `run`\*, `programs`, `launch`, `driver`, `deliver`, `streams`, `stopping`, `descriptors` | `red/lsp/client/`: `process`, `writer`; `red/plugin/process/`: `output` | `red/plugin/`: `companion`; `red/providers/claude/`: `launch`; `red/syntax/`: `formatter`; `red/lsp/`: `rustup` | Stand-in programs that crash, hang, flood their output, stop reading, or leave a program of their own behind. |
 | 4 | `red/system/save/`: `write`\*, `saver`\* | - | `red/system/`: `file_io`, `private_storage`, `publication`; `red/lsp/`: `grammar` | The program gets stopped at every step of a write. Either the old or the new file is complete. Two programs that save at once both keep their changes. |
 | 5 | `red/system/json_rpc/`: `peer`\*, `waiting` | `red/lsp/client/`: `reader`; `red/plugin/rpc/`: `reader` | - | The same streams of messages, cut at every byte, damaged or too large, through Rust's four versions and ours. |
 | 6 | `red/syntax/`: `language_store`\* | - | `red/language/`: `language`; `red/editor/`: `theme_browser` | Each language gets compiled once, however many popups show it. |
@@ -1161,7 +1162,7 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 | 13 | `red/editing/`: `line_field`; `red/ui/parts/`: `list_filter`, `scroll_text` | - | `red/ui/`: `diagnostic_info`, `signature_help`; `red/text/`: `text_layout` | The same keys, pastes and emoji in every field. The same matches and rows for recorded searches, widths and texts. |
 | 14 | - | `red/syntax/highlighter/`: `stable_tokens`, `stable_identifiers`, `reuse` | - | Random edits in every language give the same colors as starting from scratch. If typing misses its speed limit, the old code gets ported after all. |
 | 15 | `red/syntax/`: `document`\* | `red/syntax/textobjects/`: `documents` | `red/editor/markdown/`: `lists` | After random edits, the updated tree gives the same objects and indentation as a new one. |
-| 16 | `red/editor/lsp/`: `waiting` | `red/lsp/`: `client_api`, `client_defaults`; `red/editor/lsp/`: `responses` | `red/editor/`: `signature_help`, `hover`, `completion_resolve` | Each kind of request with an answer, an empty answer, an error, a timeout, a crash and a reload. |
+| 16 | `red/lsp/`: `waiting`, on top of `red/system/json_rpc/waiting` | `red/lsp/`: `client_api`, `client_defaults`; `red/editor/lsp/`: `responses` | `red/editor/`: `signature_help`, `hover`, `completion_resolve` | Each kind of request with an answer, an empty answer, an error, a timeout, a crash and a reload. |
 | 17 | - | `red/lsp/types/`: `server_capabilities`, `provider_capabilities`; `red/lsp/types/client_capabilities/`: `workspace`, `text_document`, `requests` | `red/lsp/`: `capabilities` | The first message is the same as Rust red's. Recorded answers from real servers switch on the same features. |
 | 18 | - | - | `red/editor/`: `lsp_coordinator`, `diagnostics` | After random edits, undos and replacements, the server's copy of the text matches, and so do the positions of diagnostics. |
 | 19 | `red/editor/markdown/`: `document` | - | - | Files with everything from red's Markdown guide. Copies, parses and disk checks per key are counted. |
