@@ -12,7 +12,8 @@ It keeps the texts of open files from the changes it gets, and answers from them
     foldingRange       ends the program with status 3, without an answer
     diagnostics        one for each line with "bad", after each open and change
 
-LOG gets one line per message: the method, or "answer" for the answer to a question. The first line is the process id.
+LOG gets one line per message: the method, or "answer" for the answer to a question. After didChangeWatchedFiles come the
+files, such as "deleted:a.zz". The first line is the process id.
 Habits: "noisy" writes to the errors, "deaf" stops reading after the first file is open, "stubborn" ignores shutdown and
 signals, and "late" does nothing as long as there is a file LOG.wait. It ends by itself after a minute at the latest.
 """
@@ -112,7 +113,9 @@ def main():
     texts = {}
     while (message := read()) is not None:
         method, params = message.get("method"), message.get("params") or {}
-        note(method or "answer")
+        changes = params.get("changes", []) if method == "workspace/didChangeWatchedFiles" else []
+        kinds = ["", "created", "changed", "deleted"]
+        note(" ".join([method or "answer", *(f"{kinds[one['type']]}:{one['uri'].rsplit('/', 1)[1]}" for one in changes)]))
         if method == "textDocument/didOpen":
             document = params["textDocument"]
             texts[document["uri"]] = document["text"]
