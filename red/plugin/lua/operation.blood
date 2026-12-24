@@ -1,0 +1,197 @@
+// SDK yields from src/plugin/lua/mod.rs. Only a waiting callback takes the
+// suspension. Other rooted arguments belong to this operation until registered.
+namespace red.plugin
+
+priv enum HostAnswer {
+    Answer(lua.Data)
+    Waiting
+    Stop
+}
+
+priv fn host_operation(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin,
+    thread: lua.Handle,
+    move values: Vec<lua.Value>,
+    mut key: Option<(str, u64)>,
+    may_wait: bool
+) -> HostAnswer needs { PluginHost } fails { Error } {
+    defer release_values(mut plugin.state, values)
+    let op = take_operation_name(mut values)?
+    let name = take_operation_name(mut values)?
+    if plugin.readonly { require_readonly(op, name)? }
+    let waiting = op is "request" | "pick" | "confirm" | "input"
+    if waiting && !may_wait {
+        fail Error { message: "$name cannot suspend in a lifecycle hook; pass a callback or start it in a command" }
+    }
+    match op {
+        "result" => return command_result(mut runtime, record, mut plugin, name, values)?,
+        "watch_id" => return .Answer(.Int(-allocate_picker_handle(mut runtime, record).value.to_i64())),
+        "latest" => {
+            let id = supersede(mut runtime, mut record, mut plugin, name)?
+            key = .Some((move name, id))
+        },
+        "listen" => {
+            let .Some(.Function(root)) = values.get_view(0) else {
+                fail Error { message: "event handler must be a function" }
+            }
+            listen(mut runtime, mut record, move name, root, true)?
+            track_acquired(mut runtime.host, [root])
+            values[0] = .Data(.Nil)
+        },
+        "helper" => {
+            let args = read_arguments(mut plugin.state, std.mem.take(mut values))?
+            return .Answer(run_helper(mut runtime, mut record, name, args)?)
+        },
+        _ => return dispatch_yield(mut runtime, mut record, mut plugin, thread, key, op, name, mut values)?,
+    }
+    .Answer(.Nil)
+}
+
+priv fn take_operation_name(mut values: Vec<lua.Value>) -> str fails { Error } {
+    if !(values.get_view(0) is .Some(.Data(.String(_)))) {
+        fail Error { message: "expected a host operation name" }
+    }
+    let assert .Ok(.Data(.String(name))) = try values.remove(0)
+    name
+}
+
+priv fn command_result(
+    mut runtime: Runtime,
+    record: PluginRecord,
+    mut plugin: LuaPlugin,
+    name: str,
+    values: [lua.Value]
+) -> HostAnswer needs { PluginHost } fails { Error } {
+    let value = if values.len() == 0 { lua.Data.Null } else { read_data(mut plugin.state, values[0])? }
+    if values.len() > 1 && values[1] is .Table(error) {
+        let message = lua_string_field(mut plugin.state, error, "message")?
+        enqueue_effect(mut runtime.host, .Some(record.generation), .Action(.Messages(.PrintWarning("$name: $message"))))
+        return .Stop
+    }
+    for command in plugin.commands {
+        if command.name == name {
+            command.check_result(data_to_json(value))?
+            break
+        }
+    }
+    .Answer(.Nil)
+}
+
+priv fn run_helper(mut runtime: Runtime, mut record: PluginRecord, name: str, args: [lua.Data])
+    -> lua.Data needs { PluginHost } fails { Error } {
+    if name == "log" {
+        let parts: Vec<str> = []
+        for arg in args {
+            parts.push(match arg {
+                .Nil => "()",
+                .Null => "null",
+                _ => value_to_string(arg),
+            })
+        }
+        plugin_log(mut runtime.host, std.text.join(parts, " "))
+        return .Nil
+    }
+    call_helper(mut runtime, mut record, name, args)?
+}
+
+priv fn dispatch_yield(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin,
+    thread: lua.Handle,
+    key: Option<(str, u64)>,
+    op: str,
+    name: str,
+    mut values: Vec<lua.Value>
+) -> HostAnswer needs { PluginHost } fails { Error } {
+    let spec = required_call(name)?
+    let task = make_handler(record, .Task { thread, cancel: false, key: key.clone() })
+    if op is "request" | "start" {
+        return request_yield(mut runtime, mut record, mut plugin, spec, move task, op == "request", mut values)?
+    }
+    let cancel = make_handler(record, .Task { thread, cancel: true, key: key.clone() })
+    let handlers: Option<DialogHandlers> = match op {
+        "pick" | "confirm" => .Some(.Picker(PickerHandlers {
+            selected: .Some(move task), cancelled: .Some(move cancel)
+        })),
+        "input" => .Some(.Composer(ComposerHandlers {
+            submitted: .Some(move task), cancelled: .Some(move cancel)
+        })),
+        "execute" => dialog_handlers(mut plugin, record, spec, mut values)?,
+        _ => fail Error { message: "unexpected operation $op" },
+    }
+    let roots = dialog_roots(handlers, .Some(thread))
+    errdefer release_roots(mut plugin.state, roots)
+    let args = read_arguments(mut plugin.state, std.mem.take(mut values))?
+    let value = execute_lua(mut runtime, mut record, spec, args, move handlers)?
+    track_acquired(mut runtime.host, roots)
+    if op == "execute" { .Answer(move value) } else { .Waiting }
+}
+
+priv fn request_yield(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin,
+    spec: CallSpec,
+    move task: Handler,
+    waiting: bool,
+    mut values: Vec<lua.Value>
+) -> HostAnswer needs { PluginHost } fails { Error } {
+    let count = record.registrations.pending_requests.len()
+    for slot in runtime.registry.records {
+        if slot is .Some(other) && other.name != record.name {
+            count += other.registrations.pending_requests.len()
+        }
+    }
+    if count >= MAX_REGISTRATIONS { fail Error { message: "too many pending requests" } }
+    let callback = if waiting { move task } else {
+        if values.is_empty() { fail Error { message: "missing callback" } }
+        let last = values.len() - 1
+        let .Function(root) = values[last] else { fail Error { message: "missing callback" } }
+        values.truncate(last)
+        function_handler(record, root, false)
+    }
+    let root = handler_root(callback)
+    errdefer { if !waiting { release_root(mut plugin.state, root) } }
+    let args = read_arguments(mut plugin.state, std.mem.take(mut values))?
+    let id = start_request(mut runtime, mut record, spec, args, move callback)?
+    if waiting { return .Waiting }
+    track_acquired(mut runtime.host, [root])
+    .Answer(.Int(id.get()))
+}
+
+// The two terminal task handlers share one suspension. A resume consumes
+// that root itself, even when the resumed script fails.
+priv fn dialog_roots(handlers: Option<DialogHandlers>, consumed: Option<lua.Handle>) -> Vec<lua.Handle> {
+    let roots: Vec<lua.Handle> = []
+    match handlers {
+        .Some(.Picker(h)) => {
+            add_dialog_root(mut roots, h.selected, consumed)
+            add_dialog_root(mut roots, h.cancelled, consumed)
+            add_dialog_root(mut roots, h.changed, consumed)
+            add_dialog_root(mut roots, h.query, consumed)
+            add_dialog_root(mut roots, h.action, consumed)
+        },
+        .Some(.Composer(h)) => {
+            add_dialog_root(mut roots, h.submitted, consumed)
+            add_dialog_root(mut roots, h.cancelled, consumed)
+        },
+        .None => {},
+    }
+    roots
+}
+
+priv fn add_dialog_root(mut roots: Vec<lua.Handle>, callback: Option<Handler>, consumed: Option<lua.Handle>) {
+    let .Some(handler) = callback else { return }
+    let root = handler_root(handler)
+    if consumed != .Some(root) && !roots.contains(root) { roots.push(root) }
+}
+
+priv fn track_acquired(mut host: RedHost, roots: [lua.Handle]) {
+    if !(host.stage is .Some(current) && current.phase is .Export) { return }
+    let .Some(stage) = host.stage.take() else { return }
+    for root in roots { stage.acquired_roots.push(root) }
+    host.stage = .Some(move stage)
+}

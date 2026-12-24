@@ -1,0 +1,73 @@
+// Interpreter loans for callbacks and lifecycle hooks from src/plugin/runtime.rs.
+// Reserve the empty slot across reentrant host calls and restore it even on failure.
+namespace red.plugin
+
+priv enum LuaEntry {
+    Register
+    Dispose
+    Hook(str, Option<lua.Data>)
+    Callback(Handler, Vec<lua.Data>)
+}
+
+priv fn mark_running(mut host: RedHost, record: PluginRecord, slot: u64) {
+    host.running.push(Running { slot, name: record.name.clone(), generation: record.generation })
+}
+
+priv fn unmark_running(mut host: RedHost) {
+    host.running.truncate(host.running.len() - 1)
+}
+
+priv fn run_slot(mut runtime: Runtime, slot: u64, move entry: LuaEntry)
+    -> lua.Data needs { PluginHost } fails { Error } {
+    let .Some(record) = exchange_record(mut runtime.registry, slot, .None) else { return .Nil }
+    mark_running(mut runtime.host, record, slot)
+    defer unmark_running(mut runtime.host)
+    defer close_record(exchange_record(mut runtime.registry, slot, .Some(move record)))
+    run_record(mut runtime, mut record, move entry)?
+}
+
+priv fn run_record(mut runtime: Runtime, mut record: PluginRecord, move entry: LuaEntry)
+    -> lua.Data needs { PluginHost } fails { Error } {
+    let .Some(plugin) = record.plugin.take() else { fail Error { message: "stale plugin handler" } }
+    defer restore_plugin(mut record, move plugin)
+    defer finish_roots(mut runtime.host, mut record, mut plugin)
+    match move entry {
+        .Register => {
+            if plugin.entry_source.is_empty() { plugin.modules.clear() }
+            register_plugin(mut runtime, mut record, mut plugin)?
+            .Nil
+        },
+        .Dispose => {
+            dispose(mut runtime, mut record, mut plugin)?
+            .Nil
+        },
+        .Hook(name, input) => lifecycle(mut runtime, mut record, mut plugin, name, input)?,
+        .Callback(handler, values) => invoke(mut runtime, mut record, mut plugin, handler, move values)?,
+    }
+}
+
+priv fn restore_plugin(mut record: PluginRecord, move plugin: LuaPlugin) needs { lua.Vm } {
+    let old = std.mem.replace(mut record.plugin, move .Some(move plugin))
+    if move old is .Some(displaced) { LuaPlugin.close(move displaced) }
+}
+
+// Listener snapshots share roots with the record until delivery is complete.
+priv fn finish_roots(mut host: RedHost, mut record: PluginRecord, mut plugin: LuaPlugin) needs { lua.Vm } {
+    if host.stage is .Some(current) && current.phase is .Export { return }
+    if host.delivering == 0 {
+        release_roots(mut plugin.state, record.retired_roots)
+        record.retired_roots.clear()
+    }
+}
+
+priv fn flush_roots(mut runtime: Runtime, slot: u64) needs { lua.Vm } {
+    if runtime.host.delivering != 0 { return }
+    let .Some(active) = runtime.registry.records[slot] else { return }
+    if active.retired_roots.is_empty() { return }
+    let .Some(record) = exchange_record(mut runtime.registry, slot, .None) else { return }
+    if record.plugin.take() is .Some(plugin) {
+        finish_roots(mut runtime.host, mut record, mut plugin)
+        restore_plugin(mut record, move plugin)
+    }
+    close_record(exchange_record(mut runtime.registry, slot, .Some(move record)))
+}

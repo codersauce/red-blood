@@ -16,6 +16,7 @@ pub linear struct LuaPlugin {
     priv env: lua.Handle
     priv commands: Vec<Command> = []
     priv events: Vec<(str, lua.Handle)> = []
+    priv tests: Vec<(str, lua.Handle)> = []
     priv config: Vec<(str, lua.Handle)> = []
     priv hooks: std.BTreeMap<str, lua.Handle> = std.BTreeMap.new()
     priv readonly: bool = false
@@ -38,29 +39,48 @@ pub fn LuaPlugin.prepare(
     src: str,
     mut observed: PluginInputs
 ) -> LuaPlugin needs { Loading } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:184 prepare")
+    prepare_with(name, path, src, Inputs.default(), mut observed)?
 }
 
 pub fn LuaPlugin.describe(plugin: LuaPlugin, name: str) -> std.json.Value {
-    todo.port("src/plugin/lua/mod.rs:353 describe")
+    let commands = [describe_command(command) for command in plugin.commands]
+    data_to_json(.Object([
+        table_field("commands", .Array(move commands)),
+        table_field("events", .Array([lua.Data.String(event.0.clone()) for event in plugin.events])),
+        table_field("hooks", string_array(plugin.hooks.keys_cloned())),
+        table_field("id", .String(name.clone())),
+        table_field("tests", .Array([lua.Data.String(entry.0.clone()) for entry in plugin.tests])),
+    ]))
 }
 
 pub fn LuaPlugin.validate_manifest(plugin: LuaPlugin, manifest: PluginPackageManifest) fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:376 validate_manifest")
+    for name in manifest.activation.commands {
+        if !plugin.commands.any({ command => command.name == name }) {
+            fail Error { message: "manifest lists unavailable command $name" }
+        }
+    }
 }
 
 pub fn LuaPlugin.available_heap_bytes(plugin: LuaPlugin) -> u64 needs { lua.Vm } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:310 available_heap_bytes")
+    let used = plugin.state.used_memory() catch { error => fail lua_error(error) }
+    let limits = lua.Limits {}
+    limits.memory.saturating_sub(used)
 }
 
 priv fn prepare_with(
-    name: str,
+    _name: str,
     path: str,
     src: str,
     move inputs: Inputs,
     mut observed: PluginInputs
 ) -> LuaPlugin needs { Loading } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:192 prepare_with")
+    defer observed.extend(inputs.take_stamps())
+    inputs.record(path, src)?
+    if src.len() > MAX_SOURCE { fail Error { message: "Lua source exceeds 4 MiB" } }
+    prepare_interpreter(path, src, mut inputs) catch {
+        lua.Error { message } => fail Error { message },
+        _ => ?,
+    }
 }
 
 priv fn read_callbacks(
@@ -68,7 +88,19 @@ priv fn read_callbacks(
     declarations: lua.Handle,
     group: str
 ) -> Vec<(str, lua.Handle)> needs { lua.Vm } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:96 callbacks")
+    let list = declaration_list(mut state, declarations, group)?
+    defer release_root(mut state, list)
+    let count = state.raw_len(list) catch { error => fail lua_error(error) }
+    if count > MAX_REGISTRATIONS { fail Error { message: "too many $group declarations" } }
+    let callbacks: Vec<(str, lua.Handle)> = []
+    for i in 0..count {
+        let desc = declaration_at(mut state, list, i)?
+        defer release_root(mut state, desc)
+        let name = lua_string_field(mut state, desc, "name")?
+        let function = lua_function(lua_field(mut state, desc, "run")?)?
+        callbacks.push((move name, function))
+    }
+    callbacks
 }
 
 priv fn register_plugin(
@@ -76,9 +108,204 @@ priv fn register_plugin(
     mut record: PluginRecord,
     mut plugin: LuaPlugin
 ) needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:389 register")
+    register_commands(mut runtime, mut record, mut plugin) catch {
+        lua.Error { message } => fail Error { message },
+        _ => ?,
+    }
+    for (event, function) in plugin.events {
+        listen(mut runtime, mut record, event.clone(), function, false)?
+    }
+    for (key, function) in plugin.config {
+        let args: Vec<lua.Data> = if key.is_empty() { [] } else { [.String(key.clone())] }
+        let root = plugin.state.retain(function) catch { error => fail lua_error(error) }
+        let callback = function_handler(record, root, true)
+        let spec = required_call("GetConfig")?
+        let _ = start_request(mut runtime, mut record, spec, args, move callback)?
+    }
 }
 
 priv fn named_args(plugin: LuaPlugin, name: str, raw: str) -> Option<lua.Data> fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:362 named_args")
+    for command in plugin.commands {
+        if command.name != name { continue }
+        if command.args.is_empty() { return .None }
+        return .Some(data_from_json(command.arguments(.Str(raw.clone()))?))
+    }
+    fail Error { message: "unknown Lua command" }
+}
+
+priv fn prepare_interpreter(
+    path: str,
+    src: str,
+    mut inputs: Inputs
+) -> LuaPlugin needs { Loading } fails { Error, lua.Error } {
+    let state = lua.State.open(lua.Limits {})?
+    errdefer lua.State.close(move state)
+    let (red, declarations, seal) = install_sdk(mut state)?
+    let env = state.base_environment()?
+    let root = Root.for_entry(std.path.OsPath.from_str(path), mut inputs)?
+    defer Root.close(move root)
+    let gate = state.install_require(env, red)?
+    load_entry_chunk(mut state, env, root, path, src, mut inputs) catch {
+        lua.Error { message } => fail Error { message: "$path: $message" },
+        _ => ?,
+    }
+    state.close_module_loading(gate)?
+    release_root(mut state, gate)
+    let _ = state.call(seal, [])?
+    release_root(mut state, seal)
+
+    let commands = read_commands(mut state, declarations)?
+    let hooks = read_hooks(mut state, declarations)?
+    let events = read_callbacks(mut state, declarations, "events")?
+    let config = read_callbacks(mut state, declarations, "config")?
+    let tests = read_callbacks(mut state, declarations, "tests")?
+    release_root(mut state, declarations)
+    let entry_source = if commands.any({ command => command.agent }) { src.clone() } else { "" }
+    LuaPlugin {
+        state: move state, red, env, commands, hooks, events, config, tests,
+        entry_source, modules: inputs.take_modules()
+    }
+}
+
+priv fn install_sdk(mut state: lua.State) -> (lua.Handle, lua.Handle, lua.Handle)
+    needs { lua.Vm } fails { lua.Error } {
+    let globals = state.globals()?
+    let sdk = state.load(LUA_SDK, "@red/sdk.lua", globals)?
+    let result = state.call(sdk, [])?
+    let assert .Table(api) = result[0]
+    let assert .Table(declarations) = result[1]
+    let assert .Function(bind) = result[2]
+    let assert .Function(finish) = result[3]
+    let assert .Function(seal) = result[4]
+
+    for spec in HOST_CALLS {
+        let kind = if spec.kind is .Request { "request" } else { "execute" }
+        let _ = state.call(bind, [lua_text(spec.lua), lua_text(kind), lua_text(spec.name)])?
+    }
+    for helper in NATIVE_HELPERS {
+        let _ = state.call(bind, [lua_text(helper.lua), lua_text("helper"), lua_text(helper.native)])?
+    }
+    state.install_data(api)?
+    let storage = state.create_table()?
+    state.set(api, lua_text("state"), .Table(storage), .Raw)?
+    state.set(api, lua_text("host_version"), lua_text(red.assets.plugin_contract.RED_HOST_API_VERSION), .Raw)?
+    let values = state.load(LUA_VALUES, "@red/values.lua", globals)?
+    let util = state.call(values, [.Table(api)])?
+    state.set(api, lua_text("util"), util[0], .Raw)?
+    let _ = state.call(finish, [])?
+    release_values(mut state, util)
+    for root in [globals, sdk, bind, finish, storage, values] { release_root(mut state, root) }
+    (api, declarations, seal)
+}
+
+priv fn lua_text(text: str) -> lua.Value { .Data(.String(text.clone())) }
+
+priv fn load_entry_chunk(
+    mut state: lua.State,
+    env: lua.Handle,
+    root: Root,
+    path: str,
+    src: str,
+    mut inputs: Inputs
+) needs { Loading } fails { Error, lua.Error } {
+    let chunk = state.load(src, "@$path", env)?
+    defer release_root(mut state, chunk)
+    let turn = state.start(chunk, [])?
+    if turn is .Waiting { module: .Some(_), .. } {
+        let bundled = red.assets.Bundled.open() catch {
+            std.Malformed { .. } => fail Error { message: "invalid bundled index" }
+        }
+        while turn is .Waiting { thread, module: .Some(name), .. } {
+            turn = match move (try root.source(name, mut inputs, mut bundled)) {
+                .Ok((text, file)) => state.resume_module(thread, text, file)?,
+                .Err(error) => state.resume_module_error(thread, error.message)?,
+            }
+        }
+    }
+    let .Finished(values) = turn else {
+        fail Error { message: "$path: runtime error: attempt to yield from outside a coroutine" }
+    }
+    release_values(mut state, values)
+}
+
+priv fn declaration_list(mut state: lua.State, declarations: lua.Handle, group: str)
+    -> lua.Handle needs { lua.Vm } fails { Error } {
+    let .Table(list) = lua_field(mut state, declarations, group)? else {
+        fail Error { message: "missing $group declarations" }
+    }
+    list
+}
+
+priv fn declaration_at(mut state: lua.State, list: lua.Handle, index: u64)
+    -> lua.Handle needs { lua.Vm } fails { Error } {
+    let value = state.get(list, .Data(.Int(index.to_i64() + 1)), .Raw) catch {
+        error => fail lua_error(error)
+    }
+    let .Table(spec) = value else { fail Error { message: "expected a declaration table" } }
+    spec
+}
+
+priv fn read_commands(mut state: lua.State, declarations: lua.Handle)
+    -> Vec<Command> needs { lua.Vm } fails { Error } {
+    let list = declaration_list(mut state, declarations, "commands")?
+    defer release_root(mut state, list)
+    let count = state.raw_len(list) catch { error => fail lua_error(error) }
+    let commands: Vec<Command> = []
+    let names: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    for i in 0..count {
+        let spec = declaration_at(mut state, list, i)?
+        defer release_root(mut state, spec)
+        let cmd = Command.read(mut state, spec)?
+        if names.contains(cmd.name) { fail Error { message: "duplicate command ${cmd.name}" } }
+        names.insert(cmd.name.clone(), true)
+        if commands.len() >= MAX_REGISTRATIONS { fail Error { message: "too many commands" } }
+        commands.push(move cmd)
+    }
+    commands
+}
+
+priv fn read_hooks(mut state: lua.State, declarations: lua.Handle)
+    -> std.BTreeMap<str, lua.Handle> needs { lua.Vm } fails { Error } {
+    let hooks: std.BTreeMap<str, lua.Handle> = std.BTreeMap.new()
+    for (name, function) in read_callbacks(mut state, declarations, "lifecycle")? {
+        if !(name is "activate" | "deactivate" | "state_export" | "state_import" | "before_exit") {
+            fail Error { message: "unknown lifecycle hook $name" }
+        }
+        if hooks.contains(name) { fail Error { message: "duplicate lifecycle hook $name" } }
+        hooks.insert(name.clone(), function)
+    }
+    hooks
+}
+
+priv fn register_commands(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    mut plugin: LuaPlugin
+) needs { lua.Vm } fails { Error, lua.Error } {
+    let globals = plugin.state.globals()?
+    let wrap = plugin.state.load("""
+        local cmd, fn = ...
+        local report = coroutine.yield
+        return function(...)
+            local value, err = fn(...)
+            report("result", cmd, value, err)
+        end
+        """, "@red/command.lua", globals)?
+    for command in plugin.commands {
+        let wrapped = plugin.state.call(wrap, [lua_text(command.name), .Function(command.run)])?
+        let run = lua_function(wrapped[0])?
+        if find_command(runtime.registry, command.name, .Lua) is .Some(old) {
+            fail Error { message: "command ${command.name} already registered by ${old.callback.owner}" }
+        }
+        let callback = function_handler(record, run, true)
+        record.registrations.commands.insert(command.name.clone(), RedCommand {
+            metadata: command.metadata.clone(), callback
+        })
+    }
+    release_root(mut plugin.state, wrap)
+    release_root(mut plugin.state, globals)
+}
+
+priv fn required_call(name: str) -> CallSpec fails { Error } {
+    host_call(name) ?? fail Error { message: "unknown host call $name" }
 }

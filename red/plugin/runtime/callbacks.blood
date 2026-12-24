@@ -67,7 +67,7 @@ priv fn run_listeners(
     event: str,
     args: std.json.Value
 ) -> Vec<(str, Error)> needs { PluginHost } {
-    todo.port("src/plugin/runtime.rs:3990 notify_isolated")
+    deliver_event(mut runtime, .None, event, args, false)
 }
 
 priv fn run_plugin_listeners(
@@ -76,18 +76,20 @@ priv fn run_plugin_listeners(
     event: str,
     args: std.json.Value
 ) -> Vec<(str, Error)> needs { PluginHost } {
-    todo.port("src/plugin/runtime.rs:3998 notify_plugin_isolated")
+    deliver_event(mut runtime, .Some(plugin.clone()), event, args, false)
 }
 
 pub fn Runtime.plugin_dialogs(
     runtime: Runtime,
     plugin: str
 ) -> (Vec<red.config.PickerHandle>, Vec<red.config.ComposerHandle>) {
-    todo.port("src/plugin/runtime.rs:3887 plugin_dialogs")
+    let .Some(slot) = lua_slot(runtime.registry, plugin) else { return ([], []) }
+    let .Some(record) = runtime.registry.records[slot] else { return ([], []) }
+    (record.registrations.pickers.keys(), record.registrations.composers.keys())
 }
 
 pub fn Runtime.picker_plugin(runtime: Runtime, handle: red.config.PickerHandle) -> Option<str> {
-    todo.port("src/plugin/runtime.rs:4037 picker_plugin")
+    reply_owner(runtime, .Picker(handle))
 }
 
 priv fn call_picker(
@@ -95,18 +97,34 @@ priv fn call_picker(
     handle: red.config.PickerHandle,
     event: red.config.PickerCallback
 ) -> bool needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/runtime.rs:4048 notify_picker")
+    let .Some(slot) = reply_slot(runtime.registry, .Picker(handle)) else { return false }
+    let .Some(record) = runtime.registry.records[slot] else { return false }
+    let .Some(handlers) = record.registrations.pickers.get_view(handle) else { return false }
+    let callback: Option<Handler> = if picker_callback(handlers, event) is .Some(selected) {
+        .Some(selected.to_owned())
+    } else { .None }
+    if event is .Selected(_) | .Cancelled {
+        retire_dialog(mut runtime, slot, .Picker(handle), callback)
+    }
+    defer flush_roots(mut runtime, slot)
+    if callback is .Some(handler) {
+        let _ = call_plugin_callback(mut runtime, handler, [picker_callback_value(event)])?
+    }
+    true
 }
 
 pub fn Runtime.release_picker(
     mut runtime: Runtime,
     handle: red.config.PickerHandle
 ) -> bool needs { lua.Vm } {
-    todo.port("src/plugin/runtime.rs:4071 release_picker")
+    let .Some(slot) = reply_slot(runtime.registry, .Picker(handle)) else { return false }
+    retire_dialog(mut runtime, slot, .Picker(handle), .None)
+    flush_roots(mut runtime, slot)
+    true
 }
 
 pub fn Runtime.composer_plugin(runtime: Runtime, handle: red.config.ComposerHandle) -> Option<str> {
-    todo.port("src/plugin/runtime.rs:4083 composer_plugin")
+    reply_owner(runtime, .Composer(handle))
 }
 
 priv fn call_composer(
@@ -114,14 +132,28 @@ priv fn call_composer(
     handle: red.config.ComposerHandle,
     event: red.config.ComposerCallback
 ) -> bool needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/runtime.rs:4094 notify_composer")
+    let .Some(slot) = reply_slot(runtime.registry, .Composer(handle)) else { return false }
+    let .Some(record) = runtime.registry.records[slot] else { return false }
+    let .Some(handlers) = record.registrations.composers.get_view(handle) else { return false }
+    let callback: Option<Handler> = if composer_callback(handlers, event) is .Some(selected) {
+        .Some(selected.to_owned())
+    } else { .None }
+    retire_dialog(mut runtime, slot, .Composer(handle), callback)
+    defer flush_roots(mut runtime, slot)
+    if callback is .Some(handler) {
+        let _ = call_plugin_callback(mut runtime, handler, [composer_callback_value(event)])?
+    }
+    true
 }
 
 pub fn Runtime.release_composer(
     mut runtime: Runtime,
     handle: red.config.ComposerHandle
 ) -> bool needs { lua.Vm } {
-    todo.port("src/plugin/runtime.rs:4117 release_composer")
+    let .Some(slot) = reply_slot(runtime.registry, .Composer(handle)) else { return false }
+    retire_dialog(mut runtime, slot, .Composer(handle), .None)
+    flush_roots(mut runtime, slot)
+    true
 }
 
 priv fn answer_request(
@@ -129,11 +161,29 @@ priv fn answer_request(
     request_id: RequestId,
     payload: std.json.Value
 ) -> bool needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/runtime.rs:4128 resolve_request")
+    let .Some(slot) = reply_slot(runtime.registry, .Result(request_id)) else { return false }
+    let .Some(record) = exchange_record(mut runtime.registry, slot, .None) else { return false }
+    mark_running(mut runtime.host, record, slot)
+    defer unmark_running(mut runtime.host)
+    defer flush_roots(mut runtime, slot)
+    defer close_record(exchange_record(mut runtime.registry, slot, .Some(move record)))
+    let .Some(pending) = record.registrations.pending_requests.remove(request_id) else { return false }
+    let root = handler_root(pending.callback)
+    let args = request_payload(mut runtime, record, pending, request_id, payload) catch {
+        error => {
+            record.retired_roots.push(root)
+            fail error
+        },
+    }
+    if !pending.callback.is_task() { record.retired_roots.push(root) }
+    if move args is .Some(values) {
+        let _ = run_record(mut runtime, mut record, .Callback(move pending.callback, move values))?
+    }
+    true
 }
 
 pub fn Runtime.request_plugin(runtime: Runtime, request_id: RequestId) -> Option<str> {
-    todo.port("src/plugin/runtime.rs:4194 request_plugin")
+    reply_owner(runtime, .Result(request_id))
 }
 
 priv fn deliver_event(
@@ -143,7 +193,19 @@ priv fn deliver_event(
     args: std.json.Value,
     stop_on_error: bool
 ) -> Vec<(str, Error)> needs { PluginHost } {
-    todo.port("src/plugin/runtime.rs:4007 deliver_event")
+    runtime.host.delivering += 1
+    defer finish_delivery(mut runtime)
+    let handlers = event_handlers(mut runtime, event, args)
+    let errors: Vec<(str, Error)> = []
+    for callback in handlers {
+        if plugin is .Some(name) && callback.owner != name { continue }
+        let result = try call_plugin_callback(mut runtime, callback, [data_from_json(args)])
+        if move result is .Err(error) {
+            errors.push((callback.owner.clone(), move error))
+            if stop_on_error { break }
+        }
+    }
+    errors
 }
 
 priv fn call_plugin_callback(
@@ -151,36 +213,158 @@ priv fn call_plugin_callback(
     callback: Handler,
     move args: Vec<lua.Data>
 ) -> lua.Data needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/runtime.rs:4353 call_plugin_callback")
+    let .Some(slot) = lua_slot(runtime.registry, callback.owner) else {
+        fail Error { message: "Callback references unloaded plugin `${callback.owner}`" }
+    }
+    run_slot(mut runtime, slot, .Callback(callback.clone(), move args))?
 }
 
 priv fn picker_callback(
     handlers: PickerHandlers,
     event: red.config.PickerCallback
 ) -> Option<view Handler> from { handlers } {
-    todo.port("src/plugin/runtime.rs:624 callback")
+    match event {
+        .Selected(_) => handler_view(handlers.selected),
+        .Cancelled => handler_view(handlers.cancelled),
+        .Changed(_) => handler_view(handlers.changed),
+        .Query(_) => handler_view(handlers.query),
+        .Action { .. } => handler_view(handlers.action),
+    }
 }
 
 priv fn composer_callback(
     handlers: ComposerHandlers,
     event: red.config.ComposerCallback
 ) -> Option<view Handler> from { handlers } {
-    todo.port("src/plugin/runtime.rs:663 callback")
+    match event {
+        .Submitted(_) => handler_view(handlers.submitted),
+        .Cancelled => handler_view(handlers.cancelled),
+    }
 }
 
 priv fn picker_callback_value(event: red.config.PickerCallback) -> lua.Data {
-    todo.port("src/plugin/runtime.rs:4498 picker_callback_value")
+    match event {
+        .Selected(item) | .Changed(item) => picker_item_data(item),
+        .Cancelled => .Object([]),
+        .Query(query) => .String(query.clone()),
+        .Action { action, item, query } => .Object([
+            table_field("action", .String(action.clone())),
+            table_field("item", if item is .Some(chosen) { picker_item_data(chosen) } else { .Null }),
+            table_field("query", .String(query.clone())),
+        ]),
+    }
 }
 
 priv fn composer_callback_value(event: red.config.ComposerCallback) -> lua.Data {
-    todo.port("src/plugin/runtime.rs:4530 composer_callback_value")
+    match event {
+        .Submitted(prompt) => .String(prompt.clone()),
+        .Cancelled => .Object([]),
+    }
 }
 
 priv fn trimmable_result_list(spec: CallSpec, payload: lua.Data) -> Option<str> {
-    todo.port("src/plugin/runtime.rs:4423 trimmable_result_list")
+    match spec.trim {
+        .Symbols => .Some("symbols"),
+        .Items => .Some("items"),
+        .References => .Some("references"),
+        .WorkspaceEntries if field_string(payload, "scope") == .Some("workspace") => .Some("entries"),
+        _ => .None,
+    }
 }
 
 /// Keep the longest prefix that fits and report how many entries it kept.
 priv fn trimmed_result(payload: lua.Data, field_name: str, budget: u64) -> Option<(lua.Data, u64)> {
-    todo.port("src/plugin/runtime.rs:4444 trimmed_result")
+    let .Object(fields) = payload else { return .None }
+    let index = fields.find_index({ field => field.name == field_name })?
+    let .Array(items) = fields[index].value else { return .None }
+    let used = heap_cell_size(payload).saturating_sub(heap_value_size(fields[index].value) - HOST_VALUE_BYTES)
+    if used > budget { return .None }
+    let kept: u64 = 0
+    for item in items {
+        used = used.saturating_add(heap_value_size(item))
+        if used > budget { break }
+        kept += 1
+    }
+    let trimmed: Vec<lua.Field> = []
+    for i in 0..fields.len() {
+        if i == index { trimmed.push(table_field(field_name.clone(), .Array(items.slice(0, kept)))) }
+        else { trimmed.push(fields[i].clone()) }
+    }
+    .Some((.Object(move trimmed), kept))
+}
+
+priv fn reply_owner(runtime: Runtime, reply: Reply) -> Option<str> {
+    let slot = reply_slot(runtime.registry, reply)?
+    let .Some(record) = runtime.registry.records[slot] else { return .None }
+    .Some(record.name.clone())
+}
+
+priv fn handler_view(handler: Option<Handler>) -> Option<view Handler> from { handler } {
+    if handler is .Some(value) { .Some(value) } else { .None }
+}
+
+priv fn picker_item_data(item: red.config.PickerItem) -> lua.Data {
+    data_from_json(item.write_value() ?? .Null)
+}
+
+priv fn retire_dialog(
+    mut runtime: Runtime,
+    slot: u64,
+    reply: Reply,
+    callback: Option<Handler>
+) needs { lua.Vm } {
+    let .Some(record) = exchange_record(mut runtime.registry, slot, .None) else { return }
+    defer close_record(exchange_record(mut runtime.registry, slot, .Some(move record)))
+    let dialog: Option<DialogHandlers> = match reply {
+        .Picker(handle) => record.registrations.pickers.remove(handle).map { move h => DialogHandlers.Picker(move h) },
+        .Composer(handle) => record.registrations.composers.remove(handle).map { move h => DialogHandlers.Composer(move h) },
+        _ => .None,
+    }
+    let consumed: Option<lua.Handle> = if callback is .Some(handler) && handler.is_task() {
+        .Some(handler_root(handler))
+    } else { .None }
+    record.retired_roots.append_move(dialog_roots(dialog, consumed))
+}
+
+priv fn finish_delivery(mut runtime: Runtime) needs { lua.Vm } {
+    runtime.host.delivering -= 1
+    if runtime.host.delivering == 0 {
+        for slot in 0..runtime.registry.records.len() { flush_roots(mut runtime, slot) }
+    }
+}
+
+// Lists need room to be processed once delivered. Other results may use
+// the whole heap. A dropped task still needs an answer to resume on.
+priv fn request_payload(
+    mut runtime: Runtime,
+    record: PluginRecord,
+    pending: PendingRequest,
+    id: RequestId,
+    payload: std.json.Value
+) -> Option<Vec<lua.Data>> needs { PluginHost } fails { Error } {
+    let .Some(plugin) = record.plugin else { fail Error { message: "stale plugin handler" } }
+    let available = plugin.available_heap_bytes()?
+    let value = data_from_json(payload)
+    let number = lua.Data.Int(id.get())
+    let needed = heap_cell_size(value).saturating_add(heap_cell_size(number))
+    let spec = required_call(pending.request)?
+    let field = trimmable_result_list(spec, value)
+    if field is .Some(name) && needed > available / 2 {
+        let budget = (available / 2).saturating_sub(heap_cell_size(number))
+        if trimmed_result(value, name, budget) is .Some((trimmed, kept)) {
+            plugin_log(mut runtime.host, "Trimmed `${spec.name}` result for plugin `${record.name}` to $kept entries: $needed bytes exceeded its $available free heap bytes")
+            return .Some([move trimmed, move number])
+        }
+    }
+    if needed <= available { return .Some([move value, move number]) }
+    plugin_log(mut runtime.host, "Dropped `${spec.name}` result for plugin `${record.name}`: $needed bytes exceeded its $available free heap bytes")
+    runtime.send_request(.PluginResultDropped {
+        plugin: record.name.clone(), request: pending.request.clone(), needed, available
+    })
+    if !pending.callback.is_task() { return .None }
+    .Some([.Object([
+        table_field("code", .String("result_too_large")),
+        table_field("message", .String("host result exceeds the plugin memory limit")),
+        table_field("ok", .Bool(false)),
+    ])])
 }

@@ -21,11 +21,16 @@ priv struct ReloadStage {
     /// Reserve these IDs during replacement, but ignore the old resource claims.
     priv previous: Option<Registrations> = .None
     priv acquired_roots: Vec<lua.Handle> = []
-    priv retired_roots: Vec<lua.Handle> = []
+    priv retired_count: u64 = 0
+    priv latest: std.BTreeMap<str, u64> = std.BTreeMap.new()
     priv export: Vec<StagedHostEffect> = []
     priv teardown: Vec<StagedHostEffect> = []
     priv replacement: Vec<StagedHostEffect> = []
 }
+
+// The snapshot uses the same wire representation as RestoreEditorState.
+@derive(Recorded)
+priv struct ExitSnapshot { priv call: EditorStateSnapshot }
 
 /// Lua is the only in-process engine.
 pub fn Runtime.load_plugin_at(
@@ -43,7 +48,8 @@ pub fn Runtime.load_lua_at(
     path: str,
     src: str
 ) needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:702 load_lua_at")
+    let inputs = PluginInputs {}
+    runtime.load_lua_observing(name, path, src, mut inputs)?
 }
 
 pub fn Runtime.load_lua_observing(
@@ -53,7 +59,8 @@ pub fn Runtime.load_lua_observing(
     src: str,
     mut observed: PluginInputs
 ) needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/lua/mod.rs:705 load_lua_observing")
+    let candidate = prepare_startup(name, path, src, mut observed)?
+    runtime.activate_prepared_lua(move candidate)?
 }
 
 /// Export, register, activate and import before retiring the old generation.
@@ -62,7 +69,31 @@ pub fn Runtime.activate_prepared_lua(
     move candidate: PluginRecord
 ) needs { PluginHost } fails { Error } {
     errdefer close_record(.Some(move candidate))
-    fail todo.port<Error>("src/plugin/lua/mod.rs:725 activate_prepared_lua")
+    if runtime.host.running.any({ active => active.name == candidate.name }) {
+        fail Error { message: "plugin ${candidate.name} is running" }
+    }
+    if candidate.plugin.is_none() { fail Error { message: "missing prepared Lua plugin" } }
+    let slot = lua_slot(runtime.registry, candidate.name)
+    if slot is .Some(i) {
+        if runtime.registry.records[i] is .Some(old) && old.kind != .Lua {
+            fail Error { message: "unload ${candidate.name} before changing engines" }
+        }
+    }
+    candidate.generation = runtime.host.next_generation
+    runtime.host.next_generation += 1
+    candidate.status = .Active
+    let enclosing = runtime.host.stage.take()
+    defer { runtime.host.stage = move enclosing }
+
+    if slot is .Some(i) {
+        replace_lua(mut runtime, i, mut candidate)?
+        close_record(exchange_record(mut runtime.registry, i, .Some(move candidate)))
+    } else {
+        begin_initial_activation(mut runtime.host)
+        activate_candidate(mut runtime, mut candidate, .None)?
+        insert_lua(mut runtime, move candidate)
+    }
+    commit_reload(mut runtime)
 }
 
 pub fn Runtime.load_plugin_from_path(
@@ -76,42 +107,76 @@ pub fn Runtime.load_plugin_from_path(
 }
 
 pub fn Runtime.unload_plugin(mut runtime: Runtime, name: str) needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/runtime.rs:3874 unload_plugin")
+    let .Some(i) = lua_slot(runtime.registry, name) else { return }
+    if runtime.registry.records[i] is .Some(record) && record.kind != .Lua {
+        fail Error { message: "not a Lua plugin: $name" }
+    }
+    let .Some(record) = exchange_record(mut runtime.registry, i, .None) else { return }
+    mark_running(mut runtime.host, record, i)
+    defer unmark_running(mut runtime.host)
+    defer close_record(.Some(move record))
+    defer runtime.processes.shutdown_plugin(name)
+    if record.plugin.is_some() { let _ = run_record(mut runtime, mut record, .Dispose)? }
 }
 
 priv fn run_before_exit(
     mut runtime: Runtime,
     snapshot: EditorStateSnapshot
 ) needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/runtime.rs:4320 before_exit")
+    let data = data_from_json(ExitSnapshot { call: snapshot.clone() }.recorded())
+    for name in active_lua_names(runtime.registry) {
+        let .Some(i) = lua_slot(runtime.registry, name) else { continue }
+        let _ = run_slot(mut runtime, i, .Hook("before_exit", .Some(data.clone())))?
+    }
 }
 
 priv fn run_deactivate_all(mut runtime: Runtime) needs { PluginHost } fails { Error } {
-    fail todo.port<Error>("src/plugin/runtime.rs:4333 deactivate_all")
+    let first: Option<Error> = .None
+    for name in active_lua_names(runtime.registry) {
+        if (try runtime.unload_plugin(name)) is .Err(error) && first.is_none() {
+            first = .Some(move error)
+        }
+    }
+    if move first is .Some(error) { fail error }
 }
 
 priv fn begin_initial_activation(mut host: RedHost) {
-    todo.port("src/plugin/runtime.rs:845 begin_initial_activation")
+    host.stage = .Some(ReloadStage { phase: .Replacement })
 }
 
 priv fn begin_reload(mut host: RedHost, previous: PluginRecord) {
-    todo.port("src/plugin/runtime.rs:854 begin_reload")
+    host.stage = .Some(ReloadStage {
+        phase: .Export, previous: .Some(previous.registrations.clone()),
+        retired_count: previous.retired_roots.len(),
+        latest: if previous.plugin is .Some(vm) { vm.latest.clone() } else { std.BTreeMap.new() }
+    })
 }
 
 priv fn begin_reload_replacement(mut host: RedHost) {
-    todo.port("src/plugin/runtime.rs:1070 begin_reload_replacement")
+    let .Some(stage) = host.stage.take() else { return }
+    stage.phase = .Replacement
+    host.stage = .Some(move stage)
 }
 
 priv fn begin_reload_teardown(mut host: RedHost) {
-    todo.port("src/plugin/runtime.rs:1083 begin_reload_teardown")
+    let .Some(stage) = host.stage.take() else { return }
+    stage.phase = .Teardown
+    host.stage = .Some(move stage)
 }
 
-priv fn commit_reload(mut runtime: Runtime) needs { TimerClock } {
-    todo.port("src/plugin/runtime.rs:862 commit_reload")
+priv fn commit_reload(mut runtime: Runtime) needs { TimerClock, std.sys.Fs, lua.Vm } {
+    let .Some(stage) = runtime.host.stage.take() else { return }
+    commit_effects(mut runtime, move stage.export)
+    commit_effects(mut runtime, move stage.teardown)
+    commit_effects(mut runtime, move stage.replacement)
 }
 
 priv fn rollback_reload(mut runtime: Runtime, slot: Option<u64>) needs { lua.Vm } {
-    todo.port("src/plugin/runtime.rs:891 rollback_reload")
+    let .Some(stage) = runtime.host.stage.take() else { return }
+    let .Some(i) = slot else { return }
+    let .Some(old) = exchange_record(mut runtime.registry, i, .None) else { return }
+    restore_export(mut old, mut stage)
+    close_record(exchange_record(mut runtime.registry, i, .Some(move old)))
 }
 
 /// Prepare on the thread that will activate and close this interpreter.
@@ -121,5 +186,141 @@ priv fn prepare_startup(
     source: str,
     mut observed: PluginInputs
 ) -> PluginRecord needs { Loading } fails { Error } {
-    fail todo.port<Error>("src/plugin/runtime.rs:4594 prepare_startup")
+    let plugin = LuaPlugin.prepare(name, path, source, mut observed)?
+    errdefer LuaPlugin.close(move plugin)
+    let package = external_plugin_package(path, { _ => () }) catch {
+        error => fail Error { message: error.message }
+    }
+    let manifest: Option<PluginPackageManifest> = if move package is .Some((_, manifest)) {
+        plugin.validate_manifest(manifest)?
+        .Some(move manifest)
+    } else { .None }
+    let record = PluginRecord.prepared(name.clone(), path.clone(), observed.clone(), move plugin)
+    record.manifest = move manifest
+    move record
+}
+
+priv fn lua_slot(registry: PluginRegistry, name: str) -> Option<u64> {
+    for i in 0..registry.records.len() {
+        if registry.records[i] is .Some(record) && record.name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn active_lua_names(registry: PluginRegistry) -> Vec<str> {
+    let names: Vec<str> = []
+    for slot in registry.records {
+        if slot is .Some(record) && record.plugin.is_some() { names.push(record.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn insert_lua(mut runtime: Runtime, move candidate: PluginRecord) needs { lua.Vm } {
+    for i in 0..runtime.registry.records.len() {
+        if runtime.registry.records[i].is_some() { continue }
+        if runtime.host.running.any({ active => active.slot == i }) { continue }
+        close_record(exchange_record(mut runtime.registry, i, .Some(move candidate)))
+        return
+    }
+    runtime.registry.records.push_linear(.Some(move candidate))
+}
+
+priv fn replace_lua(mut runtime: Runtime, slot: u64, mut candidate: PluginRecord)
+    needs { PluginHost } fails { Error } {
+    let .Some(old) = exchange_record(mut runtime.registry, slot, .None) else {
+        fail Error { message: "plugin ${candidate.name} is running" }
+    }
+    mark_running(mut runtime.host, old, slot)
+    defer unmark_running(mut runtime.host)
+    errdefer {
+        close_record(exchange_record(mut runtime.registry, slot, .Some(move old)))
+        rollback_reload(mut runtime, .Some(slot))
+    }
+    if candidate.metadata.is_none() { candidate.metadata = old.metadata.clone() }
+    begin_reload(mut runtime.host, old)
+    let saved: Option<lua.Data> = if old.plugin is .Some(vm) && vm.hooks.contains("state_export") {
+        .Some(run_record(mut runtime, mut old, .Hook("state_export", .None))?)
+    } else { .None }
+    begin_reload_replacement(mut runtime.host)
+    activate_candidate(mut runtime, mut candidate, move saved)?
+
+    // Teardown sees the original registrations, even after successful export.
+    let stage = runtime.host.stage.take() ?? fail Error { message: "missing reload stage" }
+    restore_export(mut old, mut stage)
+    // Loan the replacement registrations to the allocator during teardown.
+    stage.previous = .Some(std.mem.replace(mut candidate.registrations, move Registrations {}))
+    runtime.host.stage = .Some(move stage)
+    begin_reload_teardown(mut runtime.host)
+    if old.plugin.is_some() {
+        if (try run_record(mut runtime, mut old, .Dispose)) is .Err(error) {
+            plugin_log(mut runtime.host, "${old.name} teardown: ${error.message}")
+        }
+        runtime.processes.shutdown_plugin(old.name)
+    }
+    return_registrations(mut runtime.host, mut candidate)
+    close_record(.Some(move old))
+}
+
+priv fn return_registrations(mut host: RedHost, mut candidate: PluginRecord) {
+    let assert .Some(stage) = host.stage.take()
+    let assert .Some(registrations) = stage.previous.take()
+    candidate.registrations = move registrations
+    host.stage = .Some(move stage)
+}
+
+priv fn activate_candidate(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    move saved: Option<lua.Data>
+) needs { PluginHost } fails { Error } {
+    let _ = run_record(mut runtime, mut record, .Register)?
+    let _ = run_record(mut runtime, mut record, .Hook("activate", .None))?
+    if saved.is_some() { let _ = run_record(mut runtime, mut record, .Hook("state_import", move saved))? }
+}
+
+priv fn restore_export(mut record: PluginRecord, mut stage: ReloadStage) needs { lua.Vm } {
+    if stage.previous.take() is .Some(original) { record.registrations = move original }
+    if record.plugin.take() is .Some(plugin) {
+        release_roots(mut plugin.state, stage.acquired_roots)
+        plugin.latest = std.mem.take(mut stage.latest)
+        restore_plugin(mut record, move plugin)
+    }
+    stage.acquired_roots.clear()
+    record.retired_roots.truncate(stage.retired_count)
+}
+
+priv fn commit_effects(mut runtime: Runtime, move effects: Vec<StagedHostEffect>)
+    needs { TimerClock, std.sys.Fs, lua.Vm } {
+    for effect in move effects {
+        match move effect {
+            .Request(request) => queue_effect(mut runtime.host, move request),
+            .Log(message) => write_plugin_log(message),
+            .ScheduleTimeout { generation, id, delay_ms } =>
+                commit_timer(mut runtime, .Some(generation), id, delay_ms),
+            .CancelTimeout(id) => commit_timer(mut runtime, .None, id, 0),
+        }
+    }
+}
+
+priv fn commit_timer(mut runtime: Runtime, generation: Option<u64>, id: str, delay: u64)
+    needs { TimerClock, lua.Vm } {
+    for i in 0..runtime.registry.records.len() {
+        let .Some(active) = runtime.registry.records[i] else { continue }
+        if generation is .Some(owner) && owner != active.generation { continue }
+        if generation.is_none() && !active.registrations.timers.any({ timer => timer.id == id }) { continue }
+        let .Some(record) = exchange_record(mut runtime.registry, i, .None) else { continue }
+        if generation.is_some() { schedule_timeout_with_id(mut runtime.host, mut record, id.clone(), delay) }
+        else { cancel_timeout_now(mut runtime.host, mut record, id) }
+        close_record(exchange_record(mut runtime.registry, i, .Some(move record)))
+        return
+    }
+    // Rust commits export effects but resets its claims before teardown.
+    // A timer created there can therefore fire even after the owner retires.
+    if generation.is_some() {
+        let timer = new_timeout(mut runtime.host, id.clone(), delay)
+        runtime.host.detached_timers.push(move timer)
+    } else {
+        runtime.host.detached_timers.retain { timer => timer.id != id }
+    }
 }
