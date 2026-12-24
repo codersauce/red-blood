@@ -1,0 +1,427 @@
+// Changes, outgoing messages and server diagnostics from the tests in src/lsp/client.rs.
+// Improvement 18 also checks the text a server obtains from the buffer journal.
+namespace red.lsp
+
+// Bound the history and document even when every replacement is an insertion.
+priv const SYNC_BATCHES: u64 = 120
+priv const SYNC_ACTIONS_PER_BATCH: u64 = 5
+priv const SYNC_REPLACEMENTS: [str; 11] = [
+    "", "x", "\n", "\r", "\r\n", "👋", "😀a", "a\r\n\nβ", "é", "世", "é",
+]
+
+test "servers reconstruct the buffer after random edits, undo and redo" {
+    provide { std.sys.Host } {
+        for seed in 0..4u64 {
+            let rng = std.rand.seeded(seed)
+            let initial = "a😀b\r\n\r\nnext\n\n👋\r\n"
+            let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), initial)
+            let opened = DocumentVersion { revision: buffer.revision(), version: 1 }
+            for batch in 0..SYNC_BATCHES {
+                let old = buffer.contents()
+                let sent = DocumentVersion { revision: buffer.revision(), version: batch.to_i64() + 1 }
+                let actions = 1 + rng.below(SYNC_ACTIONS_PER_BATCH)
+                for _ in 0..actions { random_action(mut buffer, mut rng) }
+
+                for incremental in [true, false] {
+                    let change = document_changes(buffer, .Some(sent), incremental)
+                    assert change.before == sent.revision
+                    assert change.after == buffer.revision()
+                    let actual = apply_changes(old, change.changes)?
+                    std.r#test.assert_eq_str("seed $seed batch $batch", actual, buffer.contents())
+                }
+            }
+
+            // A server that missed the entire run needs a fresh base.
+            assert buffer.edits_since(opened.revision).is_none()
+            let stale = document_changes(buffer, .Some(opened), true)
+            assert apply_changes(initial, stale.changes)? == buffer.contents()
+        }
+    }
+}
+
+// Undo a whole-buffer replacement to force recovery of the preimage. The server
+// should see exactly the same minimal change as in the Rust recording.
+test "undo sends the single diff from every change recording" {
+    provide { std.sys.Host } {
+        let ids = red.text.buffer.BufferIds.new()
+        let cursor = red.text.undo.CursorSnapshot.default()
+        for row in lsp_rows("changes", 900)? {
+            let old = text_of(row, "old")?
+            let new = text_of(row, "new")?
+            let buffer = red.text.buffer.Buffer.embedded(ids, new)
+            buffer.begin_transaction(move "replace", cursor)
+            // Even equal texts must exercise replay.
+            let first = red.text.undo.TextPosition.default()
+            let _ = buffer.apply_transactional_replacement(red.text.undo.TextRange.insertion(first), "x")
+            let last = buffer.char_idx_to_position(buffer.char_len())
+            let _ = buffer.apply_transactional_replacement(red.text.undo.TextRange.new(first, last), old)
+            assert buffer.commit_transaction(cursor)
+            assert buffer.contents() == old
+
+            let sent = DocumentVersion { revision: buffer.revision(), version: 1 }
+            let _ = buffer.undo().get()?
+            let change = document_changes(buffer, .Some(sent), true)
+            let actual = std.json.Value.parse(std.json.encode(change.changes))?
+            let expected = row.get_view("changes").get()?
+            expect_json("undo", expected, actual)
+            assert apply_changes(old, change.changes)? == new
+
+            let undone = DocumentVersion { revision: change.after, version: 2 }
+            let _ = buffer.redo().get()?
+            let replay = document_changes(buffer, .Some(undone), true)
+            assert apply_changes(new, replay.changes)? == old
+        }
+    }
+}
+
+priv fn random_action(
+    mut buffer: red.text.buffer.Buffer,
+    mut rng: std.rand.Rng
+) needs { std.sys.Clock, std.sys.Random } {
+    match rng.below(5) {
+        0 => { let _ = buffer.undo() },
+        1 => { let _ = buffer.redo() },
+        _ => {
+            let cursor = red.text.undo.CursorSnapshot.default()
+            buffer.begin_transaction(move "edit", cursor)
+            let count = 1 + rng.below(3)
+            for _ in 0..count {
+                let first = rng.below(buffer.char_len() + 1)
+                let last = std.num.min(first + rng.below(4), buffer.char_len())
+                let range = red.text.undo.TextRange.new(
+                    buffer.char_idx_to_position(first), buffer.char_idx_to_position(last)
+                )
+                let replacement = SYNC_REPLACEMENTS[rng.below(SYNC_REPLACEMENTS.len())]
+                let _ = buffer.apply_transactional_replacement(range, replacement)
+            }
+            let _ = buffer.commit_transaction(cursor)
+        },
+    }
+}
+
+priv fn apply_changes(
+    old: str,
+    changes: [TextDocumentContentChangeEvent]
+) -> str fails { red.text.text_position.PositionError } {
+    let text = old.clone()
+    for change in changes {
+        if change.range.is_some() {
+            text = apply_change(text, change)?
+        } else {
+            text = change.text.clone()
+        }
+    }
+    move text
+}
+
+// Reject out-of-line columns and split surrogate pairs instead of rounding to EOF.
+priv fn apply_change(
+    old: str,
+    change: TextDocumentContentChangeEvent
+) -> str fails { red.text.text_position.PositionError } {
+    let assert .Some(range) = change.range
+    let start = red.text.text_position.utf16_byte_offset(old, range.start.line, range.start.character)?
+    let end = red.text.text_position.utf16_byte_offset(old, range.end.line, range.end.character)?
+    let result = std.text.with_capacity(old.len() - (end - start) + change.text.len())
+    result.push(old[..start])
+    result.push(change.text)
+    result.push(old[end..])
+    move result
+}
+
+priv fn single_change(
+    old: str,
+    new: str
+) -> TextDocumentContentChangeEvent needs { std.r#test.Asserts } {
+    let changes = calculate_changes(old, new)
+    assert changes.len() == 1
+    let assert .Ok(change) = try changes.pop()
+    move change
+}
+
+test "test_calculate_changes_roundtrip" {
+    let cases: Vec<(str, str)> = [
+        ("hello world", "hello brave world"),
+        ("hello brave world", "hello world"),
+        ("hello world", "hello earth"),
+        ("line one\nline two\nline three", "line one\nline 2\nline three"),
+        ("fn main() {}", "fn main() {}\n"),
+        ("", "new content"),
+        ("ab", "aXb"),
+        ("aa", "aaa"),
+        ("héllo wörld", "héllo wørld"),
+        ("a👋b", "a👋👋b"),
+    ]
+    for pair in cases {
+        let change = single_change(pair.0, pair.1)
+        assert apply_change(pair.0, change)? == pair.1
+    }
+}
+
+test "test_calculate_changes_equal_input_is_empty" {
+    assert calculate_changes("same", "same").is_empty()
+    assert calculate_changes("", "").is_empty()
+}
+
+test "test_calculate_changes_positions_are_line_relative" {
+    let change = single_change("first\nsecond\nthird", "first\nsecXond\nthird")
+    let range = change.range.get()?
+    assert range.start.line == 1
+    assert range.start.character == 3
+    assert range.end.line == 1
+    assert change.text == "X"
+}
+
+test "test_calculate_changes_positions_use_utf16_units" {
+    let change = single_change("😀 target", "😀 Xtarget")
+    let range = change.range.get()?
+    assert range.start.line == 0
+    assert range.start.character == 3
+    assert range.end.line == 0
+    assert range.end.character == 3
+    assert change.text == "X"
+}
+
+test "incremental_changes_preserve_unicode_at_every_comparison_block_boundary" {
+    let boundaries: [u64; 6] = [31, 32, 33, 63, 64, 65]
+    for boundary in boundaries {
+        let prefix = "a".repeat(boundary)
+        let old = "$prefix👋 unchanged suffix λé"
+        let new = "$prefix👋β unchanged suffix λé"
+        let change = single_change(old, new)
+        let range = change.range.get()?
+        assert range.start.line == 0
+        assert range.start.character == boundary + 2
+        assert range.end == range.start
+        assert change.text == "β"
+        assert apply_change(old, change)? == new
+    }
+}
+
+test "incremental_multiline_deletions_advance_utf16_positions_once" {
+    let prefix = "before 👋 ".repeat(24)
+    let suffix = "after 👋 ".repeat(24)
+    let old = "$prefix\nfirst 👋\nsecond λ\nthird\n$suffix"
+    let new = "$prefix\n\n$suffix"
+    let change = single_change(old, new)
+    let range = change.range.get()?
+    assert range.start.line == 1
+    assert range.start.character == 0
+    assert range.end.line == 3
+    assert range.end.character == "third".len()
+    assert change.text.is_empty()
+    assert apply_change(old, change)? == new
+}
+
+test "incremental_changes_preserve_crlf_fallback_at_a_block_boundary" {
+    let prefix = "x".repeat(DOCUMENT_DIFF_BLOCK_BYTES - 1)
+    let old = "$prefix\r\nunchanged 👋\n"
+    let new = "$prefix\nunchanged 👋\n"
+    let change = single_change(old, new)
+    assert change.range.is_none()
+    assert change.text == new
+}
+
+test "test_calculate_changes_falls_back_to_full_sync_when_a_crlf_pair_changes" {
+    let change = single_change("a\r\n", "a\n")
+    assert change.range.is_none()
+    assert change.text == "a\n"
+}
+
+test "rust_analyzer_recovery_accepts_only_official_rustup_errors" {
+    let error = "error: Unknown binary 'rust-analyzer' in official toolchain '1.99.1-aarch64-apple-darwin'."
+    let toolchain = "1.99.1-aarch64-apple-darwin"
+    assert missing_rust_analyzer(error) == .Some(toolchain.clone())
+    let invalid: [str; 6] = [
+        "--help", "custom-x86_64", "stable-x;echo", "nightly-../../foo", "stable-x --help", "stable-",
+    ]
+    for name in invalid {
+        assert missing_rust_analyzer(error.replace(toolchain, name)).is_none()
+    }
+    assert missing_rust_analyzer(error.replace("rust-analyzer", "rustfmt")).is_none()
+}
+
+test "test_taplo_info_stderr_is_not_surface_error" {
+    assert !should_surface_server_stderr(r#"INFO taplo: registered request handler method="initialize""#)
+    assert !should_surface_server_stderr("WARN taplo: workspace fallback in use")
+    assert !should_surface_server_stderr("ERROR taplo:initialize:initialize: failed to add schemas from catalog")
+}
+
+test "test_fatal_stderr_is_surface_error" {
+    assert should_surface_server_stderr("FATAL language server failed to start")
+    assert should_surface_server_stderr("thread 'main' panicked at src/main.rs:1")
+}
+
+// The exit report in exited_server_fails_initialization_with_stderr_and_preserves_editor_cleanup.
+test "stderr summary retains the server's exit diagnostic" {
+    let monitor = process_monitor(.Recorded(1))
+    monitor.stderr.push("error: husk lsp is unavailable")
+    assert stderr_summary(monitor) == .Some("error: husk lsp is unavailable")
+}
+
+test "queued_text_accounts_for_json_escapes_and_non_ascii_bytes" {
+    let text = ""
+    for c in 0..=127u32 { text.push_char(std.text.Char(c)) }
+    text.push("Olá 東京 👋")
+    let value = std.json.Value.Str(move text)
+    assert json_value_size(value) == value.encode().len()
+}
+
+test "test_did_open_params_uses_configured_language_id" {
+    let params = did_open_params("main.py", move "print('hello')", "python")
+    let document = params.get_view("textDocument").get()?
+    assert text_of(document, "languageId")? == "python"
+    assert text_of(document, "text")? == "print('hello')"
+}
+
+test "notification_body_serializes_the_borrowed_params_without_changing_the_protocol" {
+    let params = did_change_params("file:///tmp/test.rs", 2, move full_change(move "updated 👋"))
+    let message = OutboundMessage.Notification(Notification {
+        method: "textDocument/didChange", params: move params,
+    })
+    let expected = std.json.Value.parse(r#"{
+        "jsonrpc":"2.0","method":"textDocument/didChange",
+        "params":{
+            "textDocument":{"uri":"file:///tmp/test.rs","version":2},
+            "contentChanges":[{"text":"updated 👋"}]
+        }
+    }"#)?
+    expect_json("didChange", expected, std.json.Value.parse_bytes(encode_outbound(message)?)?)
+}
+
+// The canonical edit and wire version in canonical_edits_use_incremental_sync_and_keep_shared_snapshots.
+test "canonical edit replaces a surrogate pair in one incremental change" {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "a😀b\r\nnext\n")
+    let sent = DocumentVersion { revision: buffer.revision(), version: 1 }
+    let range = red.text.undo.TextRange.new(buffer.char_idx_to_position(1), buffer.char_idx_to_position(2))
+    buffer.replace_range_raw(range, "λ")
+
+    let batch = document_changes(buffer, .Some(sent), true)
+    let params = did_change_params("file:///tmp/canonical-sync.rs", sent.version + 1, move batch.changes)
+    let expected = std.json.Value.parse(r#"[{
+        "range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"text":"λ"
+    }]"#)?
+    let actual = params.get_view("contentChanges").get()?
+    expect_json("contentChanges", expected, actual)
+    let document = params.get_view("textDocument").get()?
+    assert document.get_view("version").get()?.as_i64() == .Some(2)
+}
+
+// src/editor/lsp_coordinator.rs checks merging at the point that originally
+// collected edits. Journal eviction is exercised by the lagging server above.
+test "canonical_edits_merge_insertions_and_reject_revision_gaps" {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "😀value\r\nnext")
+    let sent = DocumentVersion { revision: buffer.revision(), version: 1 }
+    for text in ["λ", "x"] {
+        let offset: u64 = if text == "λ" { 1 } else { 2 }
+        let position = red.text.undo.TextPosition.new(0, offset)
+        buffer.replace_range_raw(red.text.undo.TextRange.insertion(position), text)
+    }
+    let change = document_changes(buffer, .Some(sent), true)
+    assert change.changes.len() == 1
+    assert change.changes[0].text == "λx"
+    let range = change.changes[0].range.get()?
+    assert range.start == Position { line: 0, character: 2 }
+    assert buffer.position_to_utf16(red.text.undo.TextPosition.new(1, 0)) == (1, 0)
+    buffer.insert_str(0, 0, "raw")
+    assert change.after != buffer.revision()
+}
+
+// Wire contents from full_sync_moves_contents_into_notification_and_releases_cached_copy.
+// Only the server revision survives in the port, so no cached allocation remains to inspect.
+test "full sync sends the entire new text" {
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "old")
+    let sent = DocumentVersion { revision: buffer.revision(), version: 1 }
+    let updated = "updated 👋".repeat(64)
+    let end = buffer.char_idx_to_position(buffer.char_len())
+    buffer.replace_range_raw(red.text.undo.TextRange.new(red.text.undo.TextPosition.default(), end), updated)
+    let batch = document_changes(buffer, .Some(sent), false)
+    let params = did_change_params("file:///tmp/full-sync.rs", sent.version + 1, move batch.changes)
+    let document = params.get_view("textDocument").get()?
+    assert document.get_view("version").get()?.as_i64() == .Some(2)
+    let changes = params.get_view("contentChanges").get()?
+    let first = changes.at_view(0).get()?
+    assert text_of(first, "text")? == updated
+}
+
+// The two pending messages in queued_large_document_fits_but_escaped_text_still_counts_toward_the_limit.
+test "large document and escaped changes count toward the pending byte limit" {
+    let text = "x".repeat(MAX_PENDING_LSP_BYTES / 6 + 1)
+    let params = did_open_params("file:///tmp/large.rs", move text, "rust")
+    let open = OutboundMessage.Notification(Notification { method: "textDocument/didOpen", params: move params })
+    let bytes = outbound_message_size(open)
+    assert bytes <= MAX_PENDING_LSP_BYTES
+    assert bytes >= encode_outbound(open)?.len()
+
+    let change = std.json.object()
+    change.push("text", .Str("\0".repeat(MAX_PENDING_LSP_BYTES / 7)))
+    let value = change.finish()
+    assert json_value_size(value) < MAX_PENDING_LSP_BYTES
+    let update = OutboundMessage.Notification(Notification { method: "textDocument/didChange", params: move value })
+    assert bytes.saturating_add(outbound_message_size(update)) > MAX_PENDING_LSP_BYTES
+}
+
+test "prepare_did_save preserves the parameters of every save recording" {
+    provide { std.sys.Host } {
+        for row in lsp_rows("saves", 12)? {
+            let capabilities = row.get_view("capabilities").get()?
+            let server: Option<view std.json.Value> = if capabilities.is_null() { .None } else { .Some(capabilities) }
+            let params = std.json.Value.parse(r#"{"textDocument":{"uri":"file:///a"},"text":"t"}"#)?
+            let expected = row.get_view("params").get()?
+            assert prepare_did_save(mut params, server) == !expected.is_null()
+            if !expected.is_null() { expect_json("didSave", expected, params) }
+        }
+    }
+}
+
+// Outgoing messages in fixtures/sessions.jsonl, including local metadata that stays off the wire.
+test "completion requests preserve the recorded trigger contexts" {
+    let cases: Vec<(Option<u32>, str)> = [
+        (.None, r#"{"triggerKind":1}"#),
+        (.Some('.'), r#"{"triggerCharacter":".","triggerKind":2}"#),
+        (.Some(0x4e16), r#"{"triggerCharacter":"世","triggerKind":2}"#),
+    ]
+    for i in 0..cases.len() {
+        let id = i.to_i64() + 2
+        let params = completion_params("file:///work/a.rs", Position { line: 1, character: 2 }, cases[i].0)
+        let request = Request.new(id, "textDocument/completion", move params, 123)
+        request.source = .Some(LspRequestSource { key: "server", instance: 1 })
+        let body = encode_outbound(.Request(move request))?
+        let context = cases[i].1
+        let expected = std.json.Value.parse("""
+            {"id":$id,"jsonrpc":"2.0","method":"textDocument/completion","params":{
+                "context":$context,"position":{"character":2,"line":1},
+                "textDocument":{"uri":"file:///work/a.rs"}
+            }}
+            """)?
+        expect_json("completion", expected, std.json.Value.parse_bytes(body)?)
+    }
+}
+
+test "diagnostic request URI and body agree with the recorded pull" {
+    let params = std.json.Value.parse(r#"{"textDocument":{"uri":"file:///work/a.rs"}}"#)?
+    let request = Request.new(3, "textDocument/diagnostic", move params, 300)
+    assert diagnostic_request_uri(request).get()? == "file:///work/a.rs"
+    let expected = std.json.Value.parse(r#"{
+        "id":3,"jsonrpc":"2.0","method":"textDocument/diagnostic",
+        "params":{"textDocument":{"uri":"file:///work/a.rs"}}
+    }"#)?
+    let body = encode_outbound(.Request(move request))?
+    expect_json("diagnostic", expected, std.json.Value.parse_bytes(body)?)
+}
+
+test "server responses echo recorded string and null ids" {
+    let success = ServerResponse { id: .Str("r"), outcome: .Ok(.Null) }
+    let expected = std.json.Value.parse(r#"{"id":"r","jsonrpc":"2.0","result":null}"#)?
+    let body = encode_outbound(.Response(move success))?
+    expect_json("result", expected, std.json.Value.parse_bytes(body)?)
+
+    let error = std.json.Value.parse(r#"{"code":-32601,"message":"unsupported LSP request: client/registerCapability"}"#)?
+    let failure = ServerResponse { id: .Null, outcome: .Err(move error) }
+    let rejected = std.json.Value.parse(r#"{
+        "error":{"code":-32601,"message":"unsupported LSP request: client/registerCapability"},
+        "id":null,"jsonrpc":"2.0"
+    }"#)?
+    let reply = encode_outbound(.Response(move failure))?
+    expect_json("error", rejected, std.json.Value.parse_bytes(reply)?)
+}

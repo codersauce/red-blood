@@ -1,4 +1,6 @@
-// Incremental changes from the bounded edit journal. Undo needs one contiguous diff. From src/lsp/client.rs.
+// Incremental changes from the bounded edit journal. Undo needs one contiguous diff.
+// From src/lsp/client.rs and src/editor/lsp_coordinator.rs. Server revisions
+// replace cached document copies, so insertion merging happens here.
 namespace red.lsp
 
 /// Compare whole blocks before refining the differing UTF-8 boundaries.
@@ -11,26 +13,167 @@ priv fn document_changes(
     previous: Option<DocumentVersion>,
     incremental: bool
 ) -> DocumentChange {
-    todo.port("src/lsp/client.rs:1586 did_change_edits")
+    let before = if previous is .Some(sent) { sent.revision } else { 0 }
+    let after = buffer.revision()
+    if previous.is_some() && before == after {
+        return DocumentChange { before, after, changes: [] }
+    }
+
+    if incremental && previous.is_some() && buffer.edits_since(before) is .Some(edits) {
+        let scan = edits
+        while scan.next() is .Some(edit) {
+            if edit.source is .Replay {
+                let old = previous_contents(buffer, edits)
+                let changes = calculate_changes(old, buffer.contents())
+                return DocumentChange { before, after, changes: move changes }
+            }
+        }
+        if canonical_changes(edits) is .Some(changes) {
+            return DocumentChange { before, after, changes: move changes }
+        }
+    }
+    DocumentChange { before, after, changes: full_change(move buffer.contents()) }
 }
 
 /// Use UTF-16 columns. A split CRLF requires full sync.
 priv fn canonical_changes(
     edits: red.text.buffer.Edits
 ) -> Option<Vec<TextDocumentContentChangeEvent>> {
-    todo.port("src/lsp/client.rs:1586 did_change_edits")
+    let cursor = edits
+    let changes: Vec<TextDocumentContentChangeEvent> = []
+    let insert_end: Option<Position> = .None
+    while cursor.next() is .Some(edit) {
+        if edit.start.splits_crlf || edit.old_end.splits_crlf || edit.new_end.splits_crlf {
+            return .None
+        }
+        let range = Range {
+            start: Position { line: edit.start.line, character: edit.start.utf16_column },
+            end: Position { line: edit.old_end.line, character: edit.old_end.utf16_column },
+        }
+        // Rust batches adjacent insertions without rescanning the growing text.
+        let insertion = range.start == range.end && edit.start.line == edit.new_end.line
+            && !edit.inserted.contains("\r")
+        let adjacent = insertion && insert_end == .Some(range.start)
+        insert_end = if insertion {
+            .Some(Position { line: edit.new_end.line, character: edit.new_end.utf16_column })
+        } else {
+            .None
+        }
+        if adjacent {
+            let last = changes.len() - 1
+            changes[last].text.push(edit.inserted)
+            continue
+        }
+        changes.push(TextDocumentContentChangeEvent {
+            range: .Some(range), range_length: .None, text: edit.inserted.clone(),
+        })
+    }
+    .Some(move changes)
 }
 
 priv fn previous_contents(buffer: red.text.buffer.Buffer, edits: red.text.buffer.Edits) -> str {
-    todo.port("src/lsp/client.rs:1506 did_change")
+    // Save iterator positions so the reverse pass borrows both images from the journal.
+    let positions: Vec<red.text.buffer.Edits> = []
+    let cursor = edits
+    loop {
+        let position = cursor
+        if cursor.next().is_none() { break }
+        positions.push(position)
+    }
+
+    let previous = buffer.contents_snapshot().to_owned()
+    positions.reverse()
+    for position in move positions {
+        let assert .Some(edit) = position.next()
+        previous.remove(edit.start.char_index, edit.new_end.char_index)
+        previous.insert(edit.start.char_index, edit.removed)
+    }
+    previous.to_str()
 }
 
-/// Trim the common prefix and suffix without allocation until extracting the change.
-/// Empty for equal text. A boundary inside CRLF falls back to full sync.
+/// Compute the minimal single-range change by trimming the common prefix and suffix.
+/// Stay allocation-free until extracting the changed region. Empty for equal text.
+/// A boundary inside CRLF falls back to full sync.
 priv fn calculate_changes(before: str, after: str) -> Vec<TextDocumentContentChangeEvent> {
-    todo.port("src/lsp/client.rs:905 calculate_changes")
+    if before == after { return [] }
+
+    let prefix = before.floor_char_boundary(document_prefix(before, after))
+    let suffix = document_suffix(before, after, prefix)
+    let old_end = before.len() - suffix
+    let new_end = after.len() - suffix
+    if splits_crlf(before, prefix) || splits_crlf(before, old_end)
+        || splits_crlf(after, prefix) || splits_crlf(after, new_end) {
+        return full_change(move after.clone())
+    }
+
+    let start = position_at_byte(before, prefix)
+    let removed: view str = before[prefix..old_end]
+    let end = advance_position(start, removed)
+    let inserted: view str = after[prefix..new_end]
+    [TextDocumentContentChangeEvent {
+        range: .Some(Range { start, end }), range_length: .None, text: inserted.to_owned(),
+    }]
+}
+
+priv fn full_change(move text: str) -> Vec<TextDocumentContentChangeEvent> {
+    [TextDocumentContentChangeEvent { range: .None, range_length: .None, text: move text }]
+}
+
+// Blocks may end inside a scalar. Compare bytes until we know the exact boundary.
+priv fn document_prefix(before: [u8], after: [u8]) -> u64 {
+    let shared = std.num.min(before.len(), after.len())
+    let prefix: u64 = 0
+    while shared - prefix >= DOCUMENT_DIFF_BLOCK_BYTES {
+        let end = prefix + DOCUMENT_DIFF_BLOCK_BYTES
+        if !std.bytes.eq(before[prefix..end], after[prefix..end]) { break }
+        prefix = end
+    }
+    while prefix < shared && before[prefix] == after[prefix] { prefix += 1 }
+    prefix
+}
+
+priv fn document_suffix(before: str, after: str, prefix: u64) -> u64 {
+    let old: [u8] = before
+    let new: [u8] = after
+    let shared = std.num.min(old.len(), new.len()) - prefix
+    let suffix: u64 = 0
+    while shared - suffix >= DOCUMENT_DIFF_BLOCK_BYTES {
+        let left = old.len() - suffix
+        let right = new.len() - suffix
+        if !std.bytes.eq(old[left - DOCUMENT_DIFF_BLOCK_BYTES..left],
+            new[right - DOCUMENT_DIFF_BLOCK_BYTES..right]) { break }
+        suffix += DOCUMENT_DIFF_BLOCK_BYTES
+    }
+    while suffix < shared && old[old.len() - suffix - 1] == new[new.len() - suffix - 1] {
+        suffix += 1
+    }
+    while !before.is_char_boundary(old.len() - suffix) || !after.is_char_boundary(new.len() - suffix) {
+        suffix -= 1
+    }
+    suffix
+}
+
+priv fn splits_crlf(text: str, offset: u64) -> bool {
+    offset > 0 && offset < text.len() && text.byte(offset - 1) == '\r' && text.byte(offset) == '\n'
 }
 
 priv fn position_at_byte(text: str, byte_offset: u64) -> Position {
-    todo.port("src/lsp/client.rs:889 position_at_byte")
+    let before: view str = text[..byte_offset]
+    let line = std.bytes.count_byte(before, '\n')
+    let start = if std.bytes.rfind_byte(before, '\n') is .Some(at) { at + 1 } else { 0 }
+    let column: view str = before[start..]
+    advance_position(Position { line, character: 0 }, column)
+}
+
+priv fn advance_position(start: Position, text: str) -> Position {
+    let position = start
+    for c in text.chars() {
+        if c == '\n' {
+            position.line += 1
+            position.character = 0
+        } else {
+            position.character += if c > 0xffff { 2 } else { 1 }
+        }
+    }
+    position
 }
