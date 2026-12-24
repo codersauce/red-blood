@@ -1,0 +1,277 @@
+// Text frame composition and visible transcript rows. From src/plugin/panel.rs.
+// Prepare caches once, then paint through shared borrows and absolute rectangles.
+namespace red.plugin
+
+/// Styles and highlights shared across all visible transcript rows.
+priv struct TextPanelTranscriptPaint {
+    priv selection: Option<(u64, u64)>
+    priv search: Option<TextPanelSearchHighlights>
+    priv selected_prompt: Option<u64>
+    priv normal_prompt: red.theme.SurfaceCardPalette
+    priv active_prompt: red.theme.SurfaceCardPalette
+}
+
+priv fn render_text_panel(
+    mut buffer: red.ui.RenderBuffer,
+    mut panel: TextPanel,
+    pane: red.ui.ScreenRect,
+    theme: red.theme.Theme
+) needs { PanelFrameServices } {
+    if pane.width == 0 || pane.height == 0 { return }
+    let palette = text_panel_palette(theme, panel.config)
+    let blank = " ".repeat(pane.width)
+    for row in 0..pane.height {
+        buffer.set_text(pane.x, pane.y.saturating_add(row), blank, palette.surface)
+    }
+
+    let geometry = text_panel_geometry(mut panel, pane)
+    render_text_panel_header(mut buffer, panel, geometry, palette)
+    render_text_panel_body(mut buffer, panel, geometry, theme, palette)
+    render_text_panel_footers(mut buffer, panel, geometry, theme, palette, std.sys.Clock.now())
+}
+
+priv fn render_text_panel_body(
+    mut buffer: red.ui.RenderBuffer,
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    theme: red.theme.Theme,
+    palette: red.theme.SurfacePalette
+) needs { red.syntax.highlighter.Queries } {
+    if geometry.picker is .Some(header) {
+        render_text_panel_picker_header(mut buffer, panel, header, palette)
+    }
+    render_transcript_rows(mut buffer, panel, geometry, theme, palette)
+    if geometry.preview is .Some(split) && panel.temporary_context is .Some(context)
+        && context.preview is .Some(preview) {
+        render_text_panel_preview(mut buffer, split, preview, theme, palette)
+    }
+}
+
+priv fn render_transcript_rows(
+    mut buffer: red.ui.RenderBuffer,
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    theme: red.theme.Theme,
+    palette: red.theme.SurfacePalette
+) {
+    let current: view TextPanelView = panel.current
+    let scroll = text_panel_visible_offset(current, geometry)
+    let end = std.num.min(scroll.saturating_add(geometry.transcript.height), current.layout.rows.len())
+    if scroll >= end { return }
+
+    let selection: Option<(u64, u64)> = if current.scrollback.selection_anchor.is_some() {
+        text_panel_selection_bounds(panel)
+    } else { .None }
+    let search: Option<TextPanelSearchHighlights> = if current.scrollback.focused
+        && text_panel_search_query(current.search).is_some() {
+        let matches = text_panel_search_matches(current.layout)
+        .Some(text_panel_search_highlights(matches, current.scrollback.cursor, theme, palette))
+    } else { .None }
+    let paint = TextPanelTranscriptPaint {
+        selection, search,
+        selected_prompt: transcript_selected_prompt(current, scroll),
+        normal_prompt: text_panel_prompt_palette(theme, palette, false),
+        active_prompt: text_panel_prompt_palette(theme, palette, true)
+    }
+    for row in scroll..end {
+        render_transcript_row(mut buffer, panel, geometry, row, paint, theme, palette)
+    }
+}
+
+priv fn render_transcript_row(
+    mut buffer: red.ui.RenderBuffer,
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    row: u64,
+    paint: TextPanelTranscriptPaint,
+    theme: red.theme.Theme,
+    palette: red.theme.SurfacePalette
+) {
+    if panel.temporary_context.is_some()
+        && render_picker_row(mut buffer, panel, geometry, row, palette) { return }
+
+    let layout: view TextPanelLayout = panel.current.layout
+    let entry = layout.rows[row]
+    let line = text_layout_line(layout, row)
+    let offset = row - text_panel_visible_offset(panel.current, geometry)
+    let assert .Some(rect) = text_panel_painted_row(geometry.transcript, offset)
+    let card = transcript_prompt_card(layout, entry)
+    let prompt: view red.theme.SurfaceCardPalette = if paint.selected_prompt == .Some(entry.block_index) {
+        paint.active_prompt
+    } else { paint.normal_prompt }
+    if card is .Some(value) && render_prompt_card_row(mut buffer, rect, row, value, prompt) {
+        return
+    }
+
+    let framed = card.is_some() && rect.width >= TEXT_PANEL_FRAME_MIN_WIDTH
+    let content = red.ui.ScreenRect { width: if framed { rect.width - 1 } else { rect.width }, ..rect }
+    let colors: view red.theme.SurfacePalette = if card.is_some() { prompt.content } else { palette }
+    let selection: Option<(u64, u64)> = if line.selectable { paint.selection } else { .None }
+    let search: Option<view TextPanelSearchHighlights> = if paint.search is .Some(highlights) {
+        .Some(highlights)
+    } else { .None }
+    render_text_spans(
+        mut buffer, content, line.rendered, entry.first, .Some(entry.block_index),
+        selection, panel.current.selected_link, search, theme, colors
+    )
+    if framed {
+        let position = red.ui.Point.new(rect.x, rect.y)
+        render_prompt_rails(mut buffer, position, rect.width, "│", prompt.edge)
+    }
+}
+
+/// Return true for caps, which have no spans to paint.
+priv fn render_prompt_card_row(
+    mut buffer: red.ui.RenderBuffer,
+    rect: red.ui.ScreenRect,
+    row: u64,
+    card: TextPanelPromptCard,
+    palette: red.theme.SurfaceCardPalette
+) -> bool {
+    let framed = rect.width >= TEXT_PANEL_FRAME_MIN_WIDTH
+    let inset: u64 = if framed { 1 } else { 0 }
+    let width = rect.width.saturating_sub(inset * 2)
+    let top = row == card.rows.start
+    if top || row + 1 == card.rows.end {
+        let cap = if top { "▄" } else { "▀" }
+        buffer.set_text(rect.x + inset, rect.y, cap.repeat(width), palette.cap)
+        if framed {
+            let position = red.ui.Point.new(rect.x, rect.y)
+            let rail = if top { "╷" } else { "╵" }
+            render_prompt_rails(mut buffer, position, rect.width, rail, palette.edge)
+        }
+        return true
+    }
+    buffer.set_text(rect.x + inset, rect.y, " ".repeat(width), palette.content.surface)
+    false
+}
+
+priv fn render_text_panel_footers(
+    mut buffer: red.ui.RenderBuffer,
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    theme: red.theme.Theme,
+    palette: red.theme.SurfacePalette,
+    now_ns: u64
+) {
+    if geometry.status is .Some(rect) && panel.current.status is .Some(status) {
+        render_text_panel_status(mut buffer, panel, status, rect, palette, now_ns)
+    }
+    render_text_panel_shortcuts(mut buffer, panel, geometry, theme, palette)
+    render_composer_region(mut buffer, panel, geometry, theme, palette)
+    // Search takes precedence even when it shares a row with a title or actions.
+    render_transcript_search(mut buffer, panel, geometry, palette)
+}
+
+priv fn render_text_panel_shortcuts(
+    mut buffer: red.ui.RenderBuffer,
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    theme: red.theme.Theme,
+    palette: red.theme.SurfacePalette
+) {
+    let .Some(rect) = geometry.shortcuts else { return }
+    let actions: Vec<red.ui.UiAction> = []
+    for action in panel.config.header_actions {
+        let hint = action.ui_action()
+        if action.show_in_header { hint.priority = .Reference }
+        actions.push(move hint)
+    }
+    let bar = red.ui.ActionBar.new(actions).with_context(panel_shortcut_title(panel.config))
+    let _ = bar.render(mut buffer, rect.x, rect.y, rect.width, theme, palette.surface)
+}
+
+priv fn render_transcript_search(
+    mut buffer: red.ui.RenderBuffer,
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    palette: red.theme.SurfacePalette
+) {
+    let .Some(rect) = geometry.search else { return }
+    let current: view TextPanelView = panel.current
+    let matches = text_panel_search_matches(current.layout)
+    let .Some(bar) = text_panel_search_bar(current.search, matches, current.scrollback.cursor, rect.width)
+        else { return }
+    let position = red.ui.Point.new(rect.x, rect.y)
+    render_text_panel_search_bar(mut buffer, position, rect.width, bar, palette)
+}
+
+/// Foreground-first visual roles for a source-backed text panel.
+priv fn text_panel_palette(
+    theme: red.theme.Theme,
+    config: PanelConfig
+) -> red.theme.SurfacePalette {
+    let surface: Option<view red.theme.ThemeStyleSpec> = if config.surface is .Some(spec) {
+        .Some(spec)
+    } else { .None }
+    red.theme.SurfacePalette.new(theme, panel_style(theme, surface))
+}
+
+/// Agent-specific overrides retain the shared surface card's contrast and geometry.
+priv fn text_panel_prompt_palette(
+    theme: red.theme.Theme,
+    panel: red.theme.SurfacePalette,
+    selected: bool
+) -> red.theme.SurfaceCardPalette {
+    red.theme.SurfaceCardPalette.new(panel, selected, red.theme.SurfaceCardColors {
+        background: theme_color(theme, ["red.agentPromptBackground"]),
+        selected_background: theme_color(theme, ["red.agentPromptSelectedBackground"]),
+        border: theme_color(theme, ["red.agentPromptBorder"]),
+        selected_border: theme_color(theme, ["red.agentPromptSelectedBorder"])
+    })
+}
+
+priv fn tint_color(
+    color: red.theme.Color,
+    background: red.theme.Color,
+    alpha: u8
+) -> red.theme.Color {
+    let (r, g, b) = color.to_rgb()
+    red.theme.blend_color(.Rgba { r, g, b, a: alpha }, background)
+}
+
+priv fn theme_color(theme: red.theme.Theme, candidates: [str]) -> Option<red.theme.Color> {
+    for key in candidates {
+        if theme.colors.get(key) is .Some(color) { return .Some(color) }
+    }
+    .None
+}
+
+// A block's prefix counts the cards before it. Its own card, if any, comes next.
+// Separator rows belong to the block but fall outside the card.
+priv fn transcript_prompt_card(
+    layout: TextPanelLayout,
+    entry: TextPanelLayoutRow
+) -> Option<TextPanelPromptCard> {
+    if entry.local_row.is_none() { return .None }
+    let index = layout.blocks[entry.block_index].prefix.cards
+    if index >= layout.prompt_cards.len() { return .None }
+    let card = layout.prompt_cards[index]
+    if card.block_index == entry.block_index { .Some(card) } else { .None }
+}
+
+// Like text_panel_selected_prompt, but start at the cursor's block and stop above
+// the viewport. Queued prompts do not take the accent from the preceding turn.
+priv fn transcript_selected_prompt(current: TextPanelView, scroll: u64) -> Option<u64> {
+    let layout: view TextPanelLayout = current.layout
+    let count = layout.prompt_cards.len()
+    if current.scrollback.focused && current.scrollback.initialized
+        && text_layout_position(layout, current.scrollback.cursor) is .Some((row, _, _)) {
+        let block = layout.rows[row].block_index
+        if block + 1 < layout.blocks.len() { count = layout.blocks[block + 1].prefix.cards }
+    }
+    while count > 0 {
+        let card = layout.prompt_cards[count - 1]
+        if card.rows.end <= scroll { return .None }
+        if !card.queued { return .Some(card.block_index) }
+
+        // Only sent prompts and agent messages are searchable. Skip a whole
+        // run of queued cards using the previous searchable block.
+        let before = layout.blocks[card.block_index].prefix.searchable
+        if before == 0 { return .None }
+        let row = layout.searchable_rows[before - 1].start
+        let block = layout.rows[row].block_index
+        count = layout.blocks[block + 1].prefix.cards
+    }
+    .None
+}

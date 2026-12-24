@@ -1,0 +1,153 @@
+// Queue pressure tests from src/plugin/process.rs. With improvement 3 the
+// blocked reader is a mailbox the manager must leave alone until it has room.
+namespace red.plugin
+
+// Rust's sync channel and the manager's pending queue each hold 16 events.
+priv const PROCESS_BATCH: u64 = 16
+
+test "Preserves streamed output when both event queues fill" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["burst-process"])
+        defer ProcessManager.shutdown(move manager)
+        let id = manager.spawn("test", ProcessSpawnOptions { command: "burst-process" })?
+        program_event(script, 0, .Started)
+        for i in 0..PROCESS_BATCH { program_line(script, 0, "$i") }
+
+        // Even denied spawns refresh. Leave the first batch pending in the manager.
+        assert (try manager.spawn("test", ProcessSpawnOptions { command: "denied" })).is_err()
+        assert script.with_mutex({ state => state.programs[0].events.is_empty() })
+        for i in PROCESS_BATCH..2 * PROCESS_BATCH { program_line(script, 0, "$i") }
+        let before = script.with_mutex({ state => state.calls.len() })
+        assert (try manager.spawn("test", ProcessSpawnOptions { command: "denied" })).is_err()
+        assert script.with_mutex({ state => state.calls.len() }) == before
+
+        let total = 4 * PROCESS_BATCH
+        for i in 2 * PROCESS_BATCH..total { program_line(script, 0, "$i") }
+        let lines: Vec<ProcessEvent> = []
+        for _ in 0..4 {
+            let batch = manager.poll_events()
+            assert batch.len() == PROCESS_BATCH
+            lines.append_move(move batch)
+        }
+        assert lines.len() == total
+        for i in 0..total { assert lines[i] == process_stdout(id, "$i") }
+        assert manager.poll_events().is_empty()
+    }
+}
+
+test "Two busy programs take turns when only 16 events fit" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["/bin/sleep"])
+        defer ProcessManager.shutdown(move manager)
+        let first = manager.spawn("test", long_running_options())?
+        let second = manager.spawn("test", long_running_options())?
+        let ids = [move first, move second]
+        for id in 0..2 {
+            program_event(script, id, .Started)
+            for i in 0..2 * PROCESS_BATCH { program_line(script, id, "$i") }
+        }
+
+        let counts = [0u64, 0u64]
+        for turn in 0..4 {
+            let events = manager.poll_events()
+            assert events.len() == PROCESS_BATCH
+            for event in events {
+                let assert .Stdout { process_id, .. } = event
+                let index: u64 = if process_id == ids[0] { 0 } else { 1 }
+                assert event == process_stdout(ids[index], "${counts[index]}")
+                counts[index] += 1
+            }
+            // Each pair of batches must give both mailboxes a full turn.
+            if turn % 2 == 1 { assert counts[0] == counts[1] }
+        }
+        assert manager.poll_events().is_empty()
+    }
+}
+
+test "A late launch error in the last queue slot leaves Exit for the next batch" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["burst-process", "missing"])
+        defer ProcessManager.shutdown(move manager)
+        let busy = manager.spawn("test", ProcessSpawnOptions { command: "burst-process" })?
+        program_event(script, 0, .Started)
+        for i in 0..PROCESS_BATCH - 1 { program_line(script, 0, "$i") }
+
+        let id = manager.spawn("test", ProcessSpawnOptions { command: "missing" })?
+        launch_failed(script, 1)
+        let events = manager.poll_events()
+        assert events.len() == PROCESS_BATCH
+        for i in 0..PROCESS_BATCH - 1 { assert events[i] == process_stdout(busy, "$i") }
+        let assert .Error { plugin_name, process_id, .. } = events[PROCESS_BATCH - 1]
+        assert plugin_name == "test" && process_id == id
+        assert manager.active_process_count("test") == 2
+        let exit = ProcessEvent.Exit { plugin_name: "test", process_id: id, code: .None }
+        assert manager.poll_events() == [exit]
+        assert manager.active_process_count("test") == 1
+        assert manager.poll_events().is_empty()
+    }
+}
+
+test "A broken stdin pipe still delivers the rejecting child's stderr and exit" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["/bin/sh"])
+        defer ProcessManager.shutdown(move manager)
+        let options = stdout_stderr_exit_options()
+        let input = "x".repeat(512 * 1024)
+        options.stdin = .Some(input.clone())
+        let id = manager.spawn("test", move options)?
+        program_event(script, 0, .Started)
+        assert manager.poll_events().is_empty()
+        let sent = script.with_mutex { state =>
+            [call.clone() for call in state.calls if call is .Write(_, _) | .CloseInput(_)]
+        }
+        assert sent == [ProgramCall.Write(0, std.bytes.of_str(input)), .CloseInput(0)]
+        let lines = red.system.children.Output.Lines { limit: MAX_PROCESS_LINE_BYTES, overflow: .Skip }
+        assert script.with_mutex({ state => state.programs[0].spec.stdout }) == lines
+        assert script.with_mutex({ state => state.programs[0].spec.stderr }) == lines
+
+        // Force EPIPE even on hosts whose pipe can swallow the entire write.
+        program_event(script, 0, .InputFailed(.Io(std.os.EPIPE)))
+        program_line(script, 0, "first")
+        program_line(script, 0, "second")
+        program_event(script, 0, .Output {
+            stream: .Stderr, message: red.system.children.Message { bytes: b"problem\n", boundary: .Complete }
+        })
+        program_event(script, 0, .Finished(red.system.children.Completion {
+            status: .Some(.Code(7)), error: .None, input_error: .Some(.Io(std.os.EPIPE)),
+            stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+        }))
+        let events = manager.poll_events()
+        assert events == [
+            process_stdout(id, "first"), process_stdout(id, "second"),
+            .Stderr { plugin_name: "test", process_id: id.clone(), line: "problem" },
+            .Exit { plugin_name: "test", process_id: id, code: .Some(7) }
+        ]
+    }
+}
+
+test "Raw output uses bounded capture on both streams and preserves NUL and newline bytes" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["/bin/sh"])
+        defer ProcessManager.shutdown(move manager)
+        let id = manager.spawn("test", raw_output_options())?
+        let raw = red.system.children.Output.Raw(MAX_PROCESS_RAW_OUTPUT_BYTES)
+        assert script.with_mutex({ state => state.programs[0].spec.stdout }) == raw
+        assert script.with_mutex({ state => state.programs[0].spec.stderr }) == raw
+        program_event(script, 0, .Started)
+        program_event(script, 0, .Output {
+            stream: .Stdout,
+            message: red.system.children.Message { bytes: b"one\0two\nthree", boundary: .Complete }
+        })
+        assert manager.poll_events() == [process_stdout(id, "one\0two\nthree")]
+    }
+}

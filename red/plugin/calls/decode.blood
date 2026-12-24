@@ -1,0 +1,391 @@
+// Strict serde_json::from_value semantics from src/plugin/runtime.rs.
+// Visit fields in input order before checking for missing fields. Structs
+// also accept sequences in declaration order, with different length errors.
+namespace red.plugin
+
+/// Use Rust's type name and declaration order. Aliases pair the wire alias
+/// with its canonical field. Option fields without #[serde(default)] are
+/// required only in a sequence, so put them in positional.
+priv struct DecodeSchema {
+    priv name: str
+    priv fields: Vec<str>
+    priv aliases: Vec<(str, str)> = []
+    priv deny_unknown_fields: bool = false
+    priv required: Vec<str> = []
+    priv positional: Vec<str> = []
+    // Internally tagged sequences start with the variant name.
+    priv internally_tagged: bool = false
+}
+
+/// Advance only after the current field has been decoded. A bad value
+/// must win over a later unknown or duplicate key.
+priv struct DecodeFields {
+    priv next: u64 = 0
+    priv seen: Vec<bool> = []
+}
+
+/// Visit canonical field names, then check required fields in declaration order.
+/// The caller initializes defaults and decodes each supplied field in the callback.
+priv fn decode_fields(
+    value: lua.Data,
+    schema: DecodeSchema,
+    read: (str, lua.Data) -> () fails E
+) fails { Error, E } {
+    let cursor = DecodeFields {}
+    while decode_next(mut cursor, schema, value)? is .Some((index, field)) {
+        read(schema.fields[index], field)?
+    }
+    for i in 0..schema.fields.len() {
+        let key = schema.fields[i]
+        if schema.required.contains(key) || (value is .Array(_) && schema.positional.contains(key)) {
+            decode_required(cursor, schema, value, i)?
+        }
+    }
+}
+
+/// Read a single field by index, skipping unknown keys unless the schema denies them.
+priv fn decode_next(
+    mut cursor: DecodeFields,
+    schema: DecodeSchema,
+    value: lua.Data
+) -> Option<(u64, view lua.Data)> from { value } fails { Error } {
+    if value is .Array(items) {
+        let offset: u64 = if schema.internally_tagged { 1 } else { 0 }
+        let index = cursor.next
+        if index + offset >= items.len() { return .None }
+        if index >= schema.fields.len() {
+            fail invalid_length(items.len() - offset, "$index elements in sequence")
+        }
+        cursor.next += 1
+        return .Some((index, items[index + offset]))
+    }
+    let .Object(fields) = value else { fail invalid_type(value, "struct ${schema.name}") }
+    if cursor.seen.is_empty() { cursor.seen = [false for _ in schema.fields] }
+    while cursor.next < fields.len() {
+        let at = cursor.next
+        cursor.next += 1
+        let key = fields[at].name
+        let .Some(index) = decode_field_index(schema, key) else {
+            if schema.deny_unknown_fields { fail unknown_field(key, decode_names(schema)) }
+            continue
+        }
+        if cursor.seen[index] {
+            fail Error { message: "duplicate field `${schema.fields[index]}`" }
+        }
+        cursor.seen[index] = true
+        return .Some((index, fields[at].value))
+    }
+    .None
+}
+
+/// Resolve aliases before duplicate detection.
+priv fn decode_field_index(schema: DecodeSchema, name: str) -> Option<u64> {
+    for alias in schema.aliases {
+        if alias.0 == name { return schema.fields.find_index { key => key == alias.1 } }
+    }
+    schema.fields.find_index { key => key == name }
+}
+
+/// Include each field's aliases in serde's list of accepted keys.
+priv fn decode_names(schema: DecodeSchema) -> Vec<str> {
+    if schema.aliases.is_empty() { return schema.fields.clone() }
+    let names: Vec<str> = []
+    for key in schema.fields {
+        let group: Vec<str> = [key.clone()]
+        for alias in schema.aliases {
+            if alias.1 == key { group.push(alias.0.clone()) }
+        }
+        group.sort()
+        names.append_move(move group)
+    }
+    move names
+}
+
+/// Check a field after decode_next returns None, using the input's representation.
+priv fn decode_required(
+    cursor: DecodeFields,
+    schema: DecodeSchema,
+    value: lua.Data,
+    index: u64
+) fails { Error } {
+    if value is .Array(_) {
+        if index >= cursor.next {
+            let kind = if schema.internally_tagged { "struct variant" } else { "struct" }
+            let expected = "$kind ${schema.name} with ${schema.fields.len()} elements"
+            fail invalid_length(cursor.next, expected)
+        }
+    } else if !cursor.seen[index] {
+        fail missing_field(schema.fields[index])
+    }
+}
+
+/// Report an absent key by its canonical spelling.
+priv fn missing_field(name: str) -> Error {
+    Error { message: "missing field `$name`" }
+}
+
+/// Report the actual number of sequence elements.
+priv fn invalid_length(length: u64, expected: str) -> Error {
+    Error { message: "invalid length $length, expected $expected" }
+}
+
+/// Reject a value of the wrong kind.
+priv fn invalid_type(value: lua.Data, expected: str) -> Error {
+    Error { message: "invalid type: ${decode_actual(value)}, expected $expected" }
+}
+
+/// Reject a value of the right kind outside its permitted range.
+priv fn invalid_value(value: lua.Data, expected: str) -> Error {
+    Error { message: "invalid value: ${decode_actual(value)}, expected $expected" }
+}
+
+/// Serde reports scalar values, but only the shape of a container.
+priv fn decode_actual(value: lua.Data) -> str {
+    match value {
+        .Nil | .Null => "null",
+        .Bool(flag) => "boolean `$flag`",
+        .Int(n) => "integer `$n`",
+        .Float(n) => "floating point `${json_float(n)}`",
+        .String(text) => "string ${red.text.debug_string(text)}",
+        .Array(_) => "sequence",
+        .Object(_) => "map",
+    }
+}
+
+/// Report an unrecognized field, including accepted aliases.
+priv fn unknown_field(field_name: str, expected: [str]) -> Error {
+    decode_unknown("field", field_name, expected)
+}
+
+/// Report an unrecognized variant using serialized names.
+priv fn unknown_variant(name: str, expected: [str]) -> Error {
+    decode_unknown("variant", name, expected)
+}
+
+/// Serde changes the conjunction for exactly two choices.
+priv fn decode_unknown(kind: str, name: str, expected: [str]) -> Error {
+    let choices = match expected.len() {
+        0 => "there are no ${kind}s",
+        1 => "expected `${expected[0]}`",
+        2 => "expected `${expected[0]}` or `${expected[1]}`",
+        _ => {
+            let names = ["`$item`" for item in expected]
+            "expected one of ${std.text.join(names, ", ")}"
+        },
+    }
+    Error { message: "unknown $kind `$name`, $choices" }
+}
+
+/// Borrow an array, including a marked empty array.
+priv fn decode_sequence(value: lua.Data) -> [lua.Data] from { value } fails { Error } {
+    let .Array(items) = value else { fail invalid_type(value, "a sequence") }
+    items.view_of()
+}
+
+/// Read a unit variant as a string or a single key with a null payload.
+priv fn decode_variant(value: lua.Data, variants: [str]) -> str fails { Error } {
+    let name = decode_variant_name(value, variants)?
+    if value is .Object(fields) && !(fields[0].value is .Null | .Nil) {
+        fail invalid_type(fields[0].value, "unit")
+    }
+    name
+}
+
+/// Validate the external tag before inspecting its payload.
+priv fn decode_variant_name(value: lua.Data, variants: [str]) -> str fails { Error } {
+    let name = match value {
+        .String(text) => text.clone(),
+        .Object(fields) => {
+            if fields.len() != 1 { fail invalid_value(value, "map with a single key") }
+            fields[0].name.clone()
+        },
+        _ => fail invalid_type(value, "string or map"),
+    }
+    for variant in variants {
+        if variant == name { return name }
+    }
+    fail unknown_variant(name, variants)
+}
+
+/// Require a string without display coercions.
+priv fn decode_str(value: lua.Data) -> str fails { Error } {
+    let .String(text) = value else { fail invalid_type(value, "a string") }
+    text.clone()
+}
+
+/// Preserve null separately from an empty string.
+priv fn decode_optional_str(value: lua.Data) -> Option<str> fails { Error } {
+    if value is .Nil | .Null { return .None }
+    .Some(decode_str(value)?)
+}
+
+/// Require a boolean, including when a field has a default for omission.
+priv fn decode_bool(value: lua.Data) -> bool fails { Error } {
+    let .Bool(flag) = value else { fail invalid_type(value, "a boolean") }
+    flag
+}
+
+/// Preserve null separately from false.
+priv fn decode_optional_bool(value: lua.Data) -> Option<bool> fails { Error } {
+    if value is .Nil | .Null { return .None }
+    .Some(decode_bool(value)?)
+}
+
+/// Use the target Rust integer type in both type and range errors.
+priv fn decode_unsigned(value: lua.Data, maximum: u64, expected: str) -> u64 fails { Error } {
+    let .Int(n) = value else { fail invalid_type(value, expected) }
+    if n < 0 || n.to_u64() > maximum { fail invalid_value(value, expected) }
+    n.to_u64()
+}
+
+/// Decode a Rust usize on the supported 64-bit hosts.
+priv fn decode_usize(value: lua.Data) -> u64 fails { Error } {
+    decode_unsigned(value, std.u64.MAX, "usize")?
+}
+
+/// Preserve null separately from index zero.
+priv fn decode_optional_usize(value: lua.Data) -> Option<u64> fails { Error } {
+    if value is .Nil | .Null { return .None }
+    .Some(decode_usize(value)?)
+}
+
+/// Decode an explicit u64, which has a different diagnostic from usize.
+priv fn decode_u64(value: lua.Data) -> u64 fails { Error } {
+    decode_unsigned(value, std.u64.MAX, "u64")?
+}
+
+/// Require an integer in the u32 range.
+priv fn decode_u32(value: lua.Data) -> u32 fails { Error } {
+    decode_unsigned(value, std.u32.MAX.to_u64(), "u32")?.to_u32()
+}
+
+/// Require an integer in the u16 range.
+priv fn decode_u16(value: lua.Data) -> u16 fails { Error } {
+    decode_unsigned(value, std.u16.MAX.to_u64(), "u16")?.to_u16()
+}
+
+/// Require an integer in the u8 range.
+priv fn decode_u8(value: lua.Data) -> u8 fails { Error } {
+    decode_unsigned(value, std.u8.MAX.to_u64(), "u8")?.to_u8()
+}
+
+/// Accept every Lua integer, excluding integral floats.
+priv fn decode_i64(value: lua.Data) -> i64 fails { Error } {
+    let .Int(n) = value else { fail invalid_type(value, "i64") }
+    n
+}
+
+/// Require an integer in the i32 range.
+priv fn decode_i32(value: lua.Data) -> i32 fails { Error } {
+    let .Int(n) = value else { fail invalid_type(value, "i32") }
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail invalid_value(value, "i32") }
+    n.to_i32()
+}
+
+/// Decode list items in order, stopping at the first error.
+priv fn decode_list<T>(
+    value: lua.Data,
+    read: lua.Data -> T fails E
+) -> Vec<T> fails { Error, E } {
+    let result: Vec<T> = []
+    for item in decode_sequence(value)? { result.push(read(item)?) }
+    move result
+}
+
+/// Read strings without formatting other kinds of list items.
+priv fn decode_strings(value: lua.Data) -> Vec<str> fails { Error } {
+    decode_list(value, decode_str)?
+}
+
+/// Read the concrete style shared by panels, decorations and overlay lines.
+priv fn decode_style(value: lua.Data) -> red.theme.Style fails { Error } {
+    let style = red.theme.Style.default()
+    let schema = DecodeSchema {
+        name: "Style", fields: ["fg", "bg", "bold", "italic", "underline"],
+        required: ["bold", "italic"], positional: ["fg", "bg"]
+    }
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "fg" => style.fg = decode_color(field)?,
+            "bg" => style.bg = decode_color(field)?,
+            "bold" => style.bold = decode_bool(field)?,
+            "italic" => style.italic = decode_bool(field)?,
+            "underline" => style.underline = decode_bool(field)?,
+            _ => { assert false },
+        }
+    }?
+    style
+}
+
+/// Color is an externally tagged struct variant. Its payload must be an object.
+priv fn decode_color(value: lua.Data) -> Option<red.theme.Color> fails { Error } {
+    if value is .Nil | .Null { return .None }
+    let name = decode_variant_name(value, ["Rgb", "Rgba"])?
+    let .Object(fields) = value else {
+        fail Error { message: "invalid type: unit variant, expected struct variant" }
+    }
+    let payload: view lua.Data = fields[0].value
+    if !(payload is .Object(_)) { fail invalid_type(payload, "struct variant") }
+
+    let channels: Vec<str> = ["r", "g", "b"]
+    if name == "Rgba" { channels.push("a") }
+    let schema = DecodeSchema { name, fields: move channels }
+    let color: [u8; 4] = [0; 4]
+    let cursor = DecodeFields {}
+    while decode_next(mut cursor, schema, payload)? is .Some((index, channel)) {
+        color[index] = decode_u8(channel)?
+    }
+    for i in 0..schema.fields.len() { decode_required(cursor, schema, payload, i)? }
+    if schema.name == "Rgb" {
+        return .Some(.Rgb { r: color[0], g: color[1], b: color[2] })
+    }
+    .Some(.Rgba { r: color[0], g: color[1], b: color[2], a: color[3] })
+}
+
+/// Read semantic color candidates in resolution order, with optional font overrides.
+priv fn decode_theme_style(value: lua.Data) -> red.theme.ThemeStyleSpec fails { Error } {
+    let spec = red.theme.ThemeStyleSpec.default()
+    let schema = DecodeSchema {
+        name: "ThemeStyleSpec", fields: ["foreground", "background", "bold", "italic"]
+    }
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "foreground" => spec.foreground = decode_strings(field)?,
+            "background" => spec.background = decode_strings(field)?,
+            "bold" => spec.bold = decode_optional_bool(field)?,
+            "italic" => spec.italic = decode_optional_bool(field)?,
+            _ => { assert false },
+        }
+    }?
+    move spec
+}
+
+/// Panel segments may supply a concrete style, semantic style, both or neither.
+priv fn decode_panel_segment(value: lua.Data) -> PanelSegment fails { Error } {
+    let segment = PanelSegment { text: "" }
+    let schema = DecodeSchema {
+        name: "PanelSegment", fields: ["text", "style", "semantic"],
+        deny_unknown_fields: true, required: ["text"]
+    }
+    decode_fields(value, schema) { key, field =>
+        match key {
+            "text" => segment.text = decode_str(field)?,
+            "style" => if !(field is .Null | .Nil) { segment.style = .Some(decode_style(field)?) },
+            "semantic" => if !(field is .Null | .Nil) {
+                segment.semantic = .Some(decode_theme_style(field)?)
+            },
+            _ => { assert false },
+        }
+    }?
+    move segment
+}
+
+/// Read the side shared by saved panels and live panel configurations.
+priv fn decode_panel_side(value: lua.Data) -> red.onboarding.preferences.PanelSide fails { Error } {
+    match decode_variant(value, ["left", "right", "top", "bottom"])? {
+        "right" => .Right,
+        "top" => .Top,
+        "bottom" => .Bottom,
+        _ => .Left,
+    }
+}

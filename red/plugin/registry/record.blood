@@ -1,0 +1,157 @@
+// Per-plugin ownership from src/plugin/registry.rs, runtime.rs and lua/mod.rs.
+// A reload stages just the affected record. Shared indexes never own callbacks.
+namespace red.plugin
+
+@derive(Copy, Eq)
+pub enum PluginKind { Lua, JsonRpc }
+
+/// Timers that become ready in the same poll run in scheduling order.
+priv struct PendingTimeout {
+    priv id: str
+    priv expires_at: u64
+    priv order: u64
+}
+
+priv struct RedCommand {
+    priv callback: Handler
+    priv metadata: CommandMetadata
+}
+
+/// State export can stage changes to these registrations without copying
+/// another plugin or its interpreter. Handler copies share their Lua roots.
+priv struct Registrations {
+    priv commands: std.BTreeMap<str, RedCommand> = std.BTreeMap.new()
+    priv listeners: Vec<Listener> = []
+    priv pending_requests: Map<RequestId, PendingRequest> = Map.new()
+    priv pickers: Map<red.config.PickerHandle, PickerHandlers> = Map.new()
+    priv composers: Map<red.config.ComposerHandle, ComposerHandlers> = Map.new()
+    priv timers: Vec<PendingTimeout> = []
+    priv resources: std.BTreeMap<ResourceKey, lua.Data> = std.BTreeMap.new()
+}
+
+/// The manifest distinguishes Lua and JSON-RPC even before activation.
+/// Lua registrations take precedence over a JSON-RPC command of the same name.
+pub linear struct PluginRecord {
+    priv name: str
+    priv path: str
+    priv kind: PluginKind
+    priv generation: u64 = 0
+    priv status: PluginStatus = .Pending
+    priv metadata: Option<PluginMetadata> = .None
+    priv manifest: Option<PluginPackageManifest> = .None
+    priv inputs: PluginInputs = PluginInputs {}
+    priv registrations: Registrations = Registrations {}
+    /// Preserve keymap scope so quarantined global commands still explain their failure.
+    priv quarantined_commands: std.BTreeMap<str, CommandScope> = std.BTreeMap.new()
+    /// Finish releasing displaced roots after the interpreter is back in this slot.
+    priv retired_roots: Vec<lua.Handle> = []
+    priv plugin: Option<LuaPlugin> = .None
+    /// Box the process slots to keep Lua records small and the atomic ID sequence in place.
+    /// A staged handshake leaves the active generation usable until commit.
+    priv rpc: Option<Box<ActiveRpcPlugin>> = .None
+    priv rpc_activation: Option<Box<PendingRpcPlugin>> = .None
+    priv rpc_retirement: Option<Box<RpcSession>> = .None
+}
+
+/// An empty slot lets a running record borrow the rest of the registry
+/// for conflict and limit checks without aliasing itself.
+pub linear struct PluginRegistry {
+    /// Disabled records participate only in the status view.
+    priv records: Vec<Option<PluginRecord>>
+    priv initialized: bool = false
+    priv pending_plugins: u64 = 0
+    priv stopped_commands: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv last_hot_reload_poll: u64 = 0
+    /// Negative handles cannot collide with Lua. Command IDs span generations.
+    priv next_rpc_picker_handle: i32 = -1
+    priv next_rpc_command_id: u64 = 1
+    priv rpc_statusline_dirty: bool = false
+    priv rpc_poll_cursor: u64 = 0
+}
+
+/// The runtime assigns a fresh generation before invoking any hooks or registering callbacks.
+pub fn PluginRecord.prepared(
+    move name: str,
+    move path: str,
+    move inputs: PluginInputs,
+    move plugin: LuaPlugin
+) -> PluginRecord {
+    PluginRecord {
+        name: move name, path: move path, kind: .Lua, inputs: move inputs, plugin: .Some(move plugin)
+    }
+}
+
+pub fn PluginRegistry.new() -> PluginRegistry {
+    PluginRegistry { records: Vec.new_linear() }
+}
+
+/// The caller must dispose the displaced record or restore it on failure.
+priv fn exchange_record(
+    mut registry: PluginRegistry,
+    slot: u64,
+    move record: Option<PluginRecord>
+) -> Option<PluginRecord> {
+    std.mem.replace(mut registry.records[slot], move record)
+}
+
+/// Use after disposing registrations and stopping programs, or on failed preparation.
+priv fn close_record(move slot: Option<PluginRecord>) needs { lua.Vm } {
+    let .Some(record) = move slot else { return }
+    let released = record.rpc.is_none() && record.rpc_activation.is_none() && record.rpc_retirement.is_none()
+    let PluginRecord { plugin, .. } = move record
+    if move plugin is .Some(vm) { LuaPlugin.close(move vm) }
+    assert released
+}
+
+/// Final fallback after an interrupted shutdown. Release kills a live child
+/// and lets the shared worker reap it even if no editor round follows.
+priv fn close_registry(move registry: PluginRegistry) needs { lua.Vm, PluginPrograms } {
+    let PluginRegistry { records, .. } = move registry
+    Vec.drain_with(move records) { move slot =>
+        if move slot is .Some(record) {
+            let PluginRecord { rpc, rpc_activation, rpc_retirement, plugin, .. } = move record
+            if rpc is .Some(active) { PluginPrograms.release(active.view().session.program) }
+            if rpc_activation is .Some(pending) { PluginPrograms.release(pending.view().session.program) }
+            if rpc_retirement is .Some(retired) { PluginPrograms.release(retired.view().program) }
+            if move plugin is .Some(vm) { LuaPlugin.close(move vm) }
+        }
+    }
+}
+
+priv fn take_record(mut registry: PluginRegistry, slot: u64) -> PluginRecord {
+    let assert .Some(record) = exchange_record(mut registry, slot, .None)
+    move record
+}
+
+priv fn put_record(mut registry: PluginRegistry, slot: u64, move record: PluginRecord) needs { lua.Vm } {
+    close_record(exchange_record(mut registry, slot, .Some(move record)))
+}
+
+priv fn active_status(status: PluginStatus) -> bool {
+    status is .Active | .ActiveWithReloadError { .. }
+}
+
+/// Unloading destroys the interpreter and all its registrations, but configuration
+/// and the last observed status survive even a failing deactivate hook.
+priv fn stop_record(mut runtime: Runtime, slot: u64) needs { PluginHost } fails { Error } {
+    let record = take_record(mut runtime.registry, slot)
+    let name = record.name.clone()
+    let stopped = PluginRecord {
+        name: name.clone(), path: record.path.clone(), kind: record.kind,
+        metadata: record.metadata.take(), manifest: record.manifest.take(),
+        inputs: std.mem.take(mut record.inputs),
+        status: std.mem.replace(mut record.status, move .Pending),
+        quarantined_commands: std.mem.replace(mut record.quarantined_commands, move std.BTreeMap.new())
+    }
+    put_record(mut runtime.registry, slot, move record)
+    defer put_record(mut runtime.registry, slot, move stopped)
+    runtime.unload_plugin(name)?
+}
+
+// A running Lua turn borrows its record out of the registry. Editor entry
+// points must not mistake that vacancy for an absent plugin or lost reply.
+priv fn require_idle_registry(runtime: Runtime) fails { Error } {
+    if !runtime.host.running.is_empty() {
+        fail Error { message: "plugin ${runtime.host.running[0].name} is running" }
+    }
+}

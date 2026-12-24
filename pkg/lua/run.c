@@ -2,6 +2,8 @@
 // Stage arguments and results on the protected main stack.
 #include "internal.h"
 
+static char entry_trace_key;
+
 static void text(lua_State *L, Buffer *b, const char *s) {
     red_put(L, b, s, strlen(s));
 }
@@ -28,6 +30,22 @@ static void callback_trace(lua_State *L, Buffer *b, int index, const char *trace
     red_byte(L, b, '\n');
 }
 
+// Pushes the trace of a failure. An entry took its own before it unwound.
+static const char *failure_trace(lua_State *L, lua_State *thread, size_t *n) {
+    if (lua_rawgetp(L, LUA_REGISTRYINDEX, &entry_trace_key) == LUA_TSTRING) {
+        lua_pushnil(L);
+        lua_rawsetp(L, LUA_REGISTRYINDEX, &entry_trace_key);
+    } else {
+        lua_pop(L, 1);
+        luaL_traceback(L, thread, NULL, thread == L ? 1 : 0);
+        if (thread != L) return lua_tolstring(L, -1, n);
+    }
+    // The stack ends in our own trampoline.
+    const char *trace = lua_tolstring(L, -1, n), *last = strrchr(trace, '\n');
+    if (last) *n = last - trace;
+    return trace;
+}
+
 static void diagnostic(lua_State *L, lua_State *thread, int index) {
     Buffer *b = &red_owner(L)->output;
     b->length = 0;
@@ -41,13 +59,7 @@ static void diagnostic(lua_State *L, lua_State *thread, int index) {
     const char *message = luaL_tolstring(L, index, &n);
     red_put(L, b, message, n);
     red_byte(L, b, '\n');
-    luaL_traceback(L, thread, NULL, thread == L ? 1 : 0);
-    const char *trace = lua_tolstring(L, -1, &n);
-    // The synchronous stack ends in our dispatch trampoline.
-    if (thread == L) {
-        const char *last = strrchr(trace, '\n');
-        if (last) n = last - trace;
-    }
+    const char *trace = failure_trace(L, thread, &n);
     if (callback)
         callback_trace(L, b, index, trace, n);
     else
@@ -111,11 +123,41 @@ static void results(lua_State *L, Buffer *b, int n) {
 
 static void thread_reply(lua_State *L, Run *r, lua_State *thread, int status, int returned);
 
+// Take the trace while the failing stack is still there. Lua names the frame
+// of this handler after the instruction that failed. A callback's error has
+// its trace from the callback itself, without the handler.
+static int entry_error(lua_State *L) {
+    if (red_stop_status(L, 1) != RED_ERROR) return 1;
+    luaL_traceback(L, L, NULL, red_callback_error(L, 1) ? 1 : 0);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &entry_trace_key);
+    // Without a string here, Lua turns nil into "<no error object>".
+    if (lua_isnil(L, 1)) lua_pushliteral(L, "nil");
+    return 1;
+}
+
+static int finish_entry(lua_State *L, int status, lua_KContext context) {
+    (void)context;
+    if (status == LUA_ERRMEM) red_stop(L, RED_MEMORY);
+    if (status != LUA_OK && status != LUA_YIELD) return lua_error(L);
+    return lua_gettop(L) - 1;
+}
+
+static int run_entry(lua_State *L) {
+    lua_pushcfunction(L, entry_error);
+    lua_insert(L, 1);
+    int status = lua_pcallk(L, lua_gettop(L) - 2, LUA_MULTRET, 1, 0, finish_entry);
+    return finish_entry(L, status, 0);
+}
+
 static void run_thread(lua_State *L, Run *r) {
-    bool start = r->operation == RED_START;
+    bool entry = r->operation == RED_START_ENTRY, start = entry || r->operation == RED_START;
     lua_State *thread = start ? lua_newthread(L) : lua_tothread(L, 2);
     State *s = r->state;
     if (start) lua_insert(L, 2);
+    if (entry) {
+        lua_pushnil(L);
+        lua_rawsetp(L, LUA_REGISTRYINDEX, &entry_trace_key);
+    }
     // Keep the coroutine reachable across a longjmp in argument or reply
     // conversion. Rollback closes its outstanding module guards.
     if (s->has_require) {
@@ -125,13 +167,14 @@ static void run_thread(lua_State *L, Run *r) {
     }
     if (!start) red_drop(L, red_slot(s, r->target));
     int n = start || r->operation == RED_RESUME ? arguments(L, &r->input) : red_module_reply(L, r);
-    if (!lua_checkstack(thread, n + start)) red_stop(L, RED_MEMORY);
+    if (!lua_checkstack(thread, n + start + entry)) red_stop(L, RED_MEMORY);
+    if (entry) lua_pushcfunction(thread, run_entry);
     lua_xmove(L, thread, n + start);
 
     // The thread stays anchored at slot 2 through conversion and traceback.
     int returned;
     s->requested = false;
-    int status = lua_resume(thread, L, n, &returned);
+    int status = lua_resume(thread, L, n + entry, &returned);
     thread_reply(L, r, thread, status, returned);
     if (s->running && r->status == RED_OK) red_unanchor_thread(L);
 }
@@ -309,8 +352,9 @@ int red_dispatch(lua_State *L) {
             run_thread(L, r);
             break;
         case RED_START:
+        case RED_START_ENTRY:
         case RED_RESUME:
-            red_push_root(L, r->target, r->operation == RED_START ? RED_FUNCTION : SUSPENDED);
+            red_push_root(L, r->target, r->operation == RED_RESUME ? SUSPENDED : RED_FUNCTION);
             run_thread(L, r);
             break;
         default:

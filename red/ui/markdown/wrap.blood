@@ -1,0 +1,257 @@
+// Word and verbatim wrapping with hanging prefixes. From src/ui/markdown.rs.
+// Both paths use the same row builder to avoid remeasuring a growing line.
+namespace red.ui.markdown
+
+priv struct Wrap {
+    priv width: u64
+    priv continuation: Vec<RenderedTextSpan>
+    priv continuation_width: u64
+    priv pending_prefix: bool = false
+    priv lines: Vec<RenderedTextLine> = []
+    priv current: Vec<RenderedTextSpan>
+    priv row_width: u64
+    priv tail_start: u64 = 0
+    priv has_control: bool = false
+    priv content_width: u64 = 0
+    priv last_source: Option<u64> = .None
+}
+
+/// Linkify and wrap each logical line, preserving blank lines.
+pub fn wrap_plain_text(
+    text: str,
+    width: u64,
+    style: TextPanelSpanStyle
+) -> Vec<RenderedTextLine> {
+    if width == 0 { return [] }
+    let next_link_id: u64 = 0
+    let lines: Vec<RenderedTextLine> = []
+    for line in text.split_views("\n") {
+        let end = line.len()
+        while end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+        let spans = linkified_spans(line[..end], style, mut next_link_id)
+        lines.append_move(wrap_spans(spans, width, [], []))
+    }
+    move lines
+}
+
+/// Wrap at word boundaries, using the continuation prefix after the first row.
+pub fn wrap_spans(
+    spans: [RenderedTextSpan],
+    width: u64,
+    first_prefix: [RenderedTextSpan],
+    continuation_prefix: [RenderedTextSpan]
+) -> Vec<RenderedTextLine> {
+    if width == 0 { return [] }
+    let tokens = styled_tokens(spans)
+    if tokens.is_empty() {
+        let prefix = fit_prefix(first_prefix, width)
+        let selection = line_selection(prefix)
+        return [RenderedTextLine { spans: move prefix, selection }]
+    }
+
+    let wrap = new_wrap(width, first_prefix, continuation_prefix)
+    let pending_space: Option<u64> = .None
+    for token in tokens {
+        if token.whitespace {
+            if wrap.content_width > 0 { pending_space = .Some(token.first) }
+            continue
+        }
+
+        let space_width: u64 = if pending_space.is_some() { 1 } else { 0 }
+        let needed = wrap.content_width + space_width + token.width
+        if wrap.content_width > 0 && needed > wrap.available() {
+            wrap.end_line(if pending_space.is_some() { .SoftSpace } else { .Soft })
+        } else if pending_space is .Some(index) && wrap.content_width > 0 {
+            wrap.append_part(" ", spans[index], index)
+            wrap.content_width += 1
+        }
+        pending_space = .None
+
+        if token.width <= wrap.available().saturating_sub(wrap.content_width) {
+            for i in token.first..=token.last {
+                wrap.append_part(token_part(token, i, spans[i].text), spans[i], i)
+            }
+            wrap.content_width += token.width
+        } else {
+            wrap.split_word(token, spans)
+        }
+    }
+    wrap.end_line(.Hard)
+    move wrap.lines
+}
+
+/// Preserve code whitespace and break only between graphemes.
+priv fn wrap_verbatim(
+    spans: [RenderedTextSpan],
+    width: u64,
+    first_prefix: [RenderedTextSpan],
+    continuation_prefix: [RenderedTextSpan]
+) -> Vec<RenderedTextLine> {
+    if width == 0 { return [] }
+    let wrap = new_wrap(width, first_prefix, continuation_prefix)
+    for i in 0..spans.len() {
+        wrap.append_graphemes(spans[i].text, spans[i], i)
+    }
+    wrap.end_line(.Hard)
+    move wrap.lines
+}
+
+priv fn new_wrap(
+    width: u64,
+    first_prefix: [RenderedTextSpan],
+    continuation_prefix: [RenderedTextSpan]
+) -> Wrap {
+    let current = fit_prefix(first_prefix, width - 1)
+    let continuation = fit_prefix(continuation_prefix, width - 1)
+    Wrap {
+        width,
+        row_width: spans_width(current),
+        has_control: prefix_ends_in_control_span(current),
+        current: move current,
+        continuation_width: spans_width(continuation),
+        continuation: move continuation
+    }
+}
+
+priv fn Wrap.available(wrap: Wrap) -> u64 {
+    // The sum of grapheme widths can exceed a merged span's width
+    // (for example, Arabic lam-alef). Rust subtracts with saturation.
+    let prefix_width = wrap.row_width.saturating_sub(wrap.content_width)
+    std.num.max(wrap.width.saturating_sub(prefix_width), 1)
+}
+
+priv fn Wrap.end_line(mut wrap: Wrap, break_after: RenderedTextLineBreak) {
+    let selection = line_selection(wrap.current)
+    let spans = std.mem.take(mut wrap.current)
+    wrap.lines.push(RenderedTextLine { spans: move spans, break_after, selection })
+    wrap.row_width = wrap.continuation_width
+    wrap.tail_start = 0
+    wrap.has_control = false
+    wrap.pending_prefix = !wrap.continuation.is_empty()
+    wrap.content_width = 0
+    wrap.last_source = .None
+}
+
+priv fn Wrap.append_part(
+    mut wrap: Wrap,
+    text: view str,
+    span: RenderedTextSpan,
+    source: u64
+) {
+    if text.is_empty() { return }
+    // A wide first grapheme can discard a hanging indent before we copy it.
+    if wrap.pending_prefix {
+        wrap.has_control = prefix_ends_in_control_span(wrap.continuation)
+        wrap.current = wrap.continuation.clone()
+        wrap.pending_prefix = false
+    }
+
+    // A repeated source has identical metadata. Don't compare a long
+    // link target again for every character of its label.
+    if wrap.last_source == .Some(source) {
+        let last = wrap.current.len() - 1
+        wrap.current[last].text.push(text)
+    } else {
+        push_span_part(mut wrap.current, text, span)
+        wrap.last_source = .Some(source)
+    }
+    wrap.measure_part(text)
+}
+
+// Remeasure only the join with the preceding part. Zero-width characters
+// can be transparent to ligatures, so keep them until the next visible part.
+priv fn Wrap.measure_part(mut wrap: Wrap, text: view str) {
+    let run: view str = wrap.current[wrap.current.len() - 1].text
+    let start = run.len() - text.len()
+    if start == 0 {
+        wrap.has_control = span_has_control(text)
+        wrap.row_width += red.text.unicode_utils.display_width(text)
+        wrap.tail_start = 0
+        return
+    }
+
+    // A control switches display_width to measuring individual graphemes
+    // for the entire span. Only the first control can change earlier widths.
+    if red.text.unicode_utils.is_printable_ascii(text) {
+        wrap.row_width += text.len()
+    } else if !wrap.has_control && span_has_control(text) {
+        wrap.row_width = joined_width(wrap.row_width, run, 0, start)
+        wrap.has_control = true
+    } else if red.text.unicode_utils.display_width(text) == 0 {
+        // A variation selector split from its base can resize that
+        // character. Don't rescan a growing string of zero-width marks.
+        wrap.row_width = joined_width(wrap.row_width, run, run.char_start_before(start), start)
+        return
+    } else if wrap.has_control {
+        let before = span_cluster_width(run[wrap.tail_start..start])
+        let after = span_cluster_width(run[wrap.tail_start..])
+        wrap.row_width = wrap.row_width + after - before
+    } else {
+        wrap.row_width = joined_width(wrap.row_width, run, wrap.tail_start, start)
+    }
+    wrap.tail_start = start
+}
+
+priv fn joined_width(width: u64, run: str, start: u64, split: u64) -> u64 {
+    let before = red.text.unicode_utils.display_width(run[start..split])
+    let after = red.text.unicode_utils.display_width(run[start..])
+    width + after - before
+}
+
+priv fn prefix_ends_in_control_span(prefix: [RenderedTextSpan]) -> bool {
+    !prefix.is_empty() && span_has_control(prefix[prefix.len() - 1].text)
+}
+
+priv fn Wrap.split_word(mut wrap: Wrap, token: StyledToken, spans: [RenderedTextSpan]) {
+    if token.first == token.last {
+        let i = token.first
+        wrap.append_graphemes(token_part(token, i, spans[i].text), spans[i], i)
+        return
+    }
+
+    // Rust coalesces runs within each token before finding the boundaries
+    // again. A grapheme can straddle two equally styled input spans.
+    let parts: Vec<RenderedTextSpan> = []
+    for i in token.first..=token.last {
+        push_span_part(mut parts, token_part(token, i, spans[i].text), spans[i])
+    }
+    wrap.last_source = .None
+    for i in 0..parts.len() {
+        wrap.append_graphemes(parts[i].text, parts[i], i)
+    }
+    wrap.last_source = .None
+}
+
+priv fn Wrap.append_graphemes(
+    mut wrap: Wrap,
+    text: view str,
+    span: RenderedTextSpan,
+    source: u64
+) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = span_grapheme_end(text, at)
+        let grapheme: view str = text[at..end]
+        let cells = red.text.unicode_utils.display_width(grapheme)
+        if wrap.content_width > 0 && wrap.content_width + cells > wrap.available() {
+            wrap.end_line(.Soft)
+        }
+        if wrap.content_width == 0 && cells > wrap.width.saturating_sub(wrap.row_width) {
+            wrap.current.clear()
+            wrap.pending_prefix = false
+            wrap.row_width = 0
+            wrap.tail_start = 0
+            wrap.has_control = false
+            wrap.last_source = .None
+        }
+
+        if cells > wrap.width {
+            wrap.append_part("…", span, source)
+            wrap.content_width += 1
+        } else {
+            wrap.append_part(grapheme, span, source)
+            wrap.content_width += cells
+        }
+        at = end
+    }
+}

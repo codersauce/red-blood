@@ -1,0 +1,265 @@
+// Dashboard rendering and row operations from src/plugin/runtime.rs.
+// git_live_tests.blood owns the live process service.
+namespace red.plugin
+
+priv fn check_untracked_file(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q"])?
+    std.sys.write_text(repository.join("new-file.txt")?, "first new line\nsecond new line\n")?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDashboard")?
+    let model = git_model(mut runtime, wake, { update => update.detail_document.is_some() })?
+    let document = model.detail_document.get()?
+    assert document.path == "new-file.txt"
+    let added = [line.text.clone() for line in document.lines if line.kind == "added"]
+    assert added == ["first new line", "second new line"]
+}
+
+priv fn check_dashboard_reopen(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q"])?
+    std.sys.write_text(repository.join("new-file.txt")?, "new contents\n")?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDashboard")?
+    dashboard_update(mut runtime, wake, { m => m.rows.any({ row => row.id == "untracked:new-file.txt" }) })?
+    notify(mut runtime, "workspace:event:git-dashboard", r#"{"action":"q","row":null}"#)?
+    drain_requests(mut runtime)
+    call_command(mut runtime, "GitDashboard")?
+    dashboard_update(mut runtime, wake, { m => m.rows.any({ row => row.id == "untracked:new-file.txt" }) })?
+}
+
+priv fn check_failed_row(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q"])?
+    std.sys.write_text(repository.join("new-file.txt")?, "new contents\n")?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    std.sys.write_text(repository.join(".git/index.lock")?, "")?
+    notify(mut runtime, "workspace:event:git-dashboard", """
+        {"action":"s","focus":"rows","row":{"id":"untracked:new-file.txt","selectable":true,
+        "depth":1,"path":"new-file.txt","segments":[],"right_segments":[],
+        "data":{"section":"untracked","path":"new-file.txt","entry":null}}}
+        """)?
+    let assert .Action(.Messages(.Print(message))) = git_effect(mut runtime, wake, { r =>
+        r is .Action(.Messages(.Print(_)))
+    })?
+    assert message.contains("index.lock")
+    assert git_output(root, ["status", "--short"])?.starts_with("?? new-file.txt")
+}
+
+priv fn check_porcelain_limit(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q"])?
+    for i in 0u64..600 {
+        std.sys.write_text(repository.join("untracked_$i.txt")?, "pending\n")?
+    }
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDashboard")?
+    let open = git_effect(mut runtime, wake, { r => r is .Call { call: .OpenWorkspace { .. }, .. } })?
+    let assert .Call { call: .OpenWorkspace { id, config }, .. } = open
+    assert id == "git-dashboard"
+    assert config.title == "Git"
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        let found = false
+        for effect in collect_requests(mut runtime) {
+            if effect is .Call { call: .UpdateWorkspace { id: panel, model }, .. } {
+                assert panel == "git-dashboard"
+                assert !model.header.is_empty()
+                assert !model.rows.is_empty()
+                if model.rows.any({ row => row.id == "status-truncated" }) {
+                    assert model.rows.len() == 502
+                    found = true
+                }
+            }
+        }
+        if found { return }
+        git_wake(wake)?
+    }
+    fail Error { message: "bounded status did not render" }
+}
+
+priv fn check_large_numstat(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q"])?
+    for i in 0u64..500 { std.sys.write_text(repository.join("tracked_$i.txt")?, "before\n")? }
+    git_run(root, ["add", "."])?
+    git_initial_commit(root, "baseline")?
+    for i in 0u64..500 { std.sys.write_text(repository.join("tracked_$i.txt")?, "after\n")? }
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDashboard")?
+    let _ = git_model(mut runtime, wake, { model =>
+        let counted: u64 = 0
+        for row in model.rows {
+            if row.right_segments.any({ segment => segment.text.contains("+1 −1") }) { counted += 1 }
+        }
+        counted == 500
+    })?
+}
+
+priv fn check_discard_line(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    let file = repository.join("tracked.rs")?
+    git_run(root, ["init", "-q"])?
+    std.sys.write_text(file, "one\ntwo\nthree\n")?
+    git_run(root, ["add", "tracked.rs"])?
+    git_initial_commit(root, "initial")?
+    std.sys.write_text(file, "ONE\ntwo\nTHREE\n")?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    changed_line_action(mut runtime, wake, "X")?
+    let confirm = git_effect(mut runtime, wake, { r => r is .Call { call: .OpenConfirm { .. }, .. } })?
+    let assert .Call { call: .OpenConfirm { title, message, options }, reply: .Picker(handle), .. } = confirm
+    assert title == "Discard changes"
+    assert message.contains("tracked.rs")
+    assert options.accept_label == .Some("Discard changes")
+    assert options.destructive
+    assert std.sys.Fs.read_text(file)? == "ONE\ntwo\nTHREE\n"
+    let accept = red.config.PickerItem { id: "accept", label: "Accept" }
+    let _ = call_picker(mut runtime, handle, .Selected(move accept))?
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        if std.sys.Fs.read_text(file)? == "one\ntwo\nthree\n" { return }
+        pump_process_events(mut runtime)?
+        drain_requests(mut runtime)
+        if std.sys.Fs.read_text(file)? == "one\ntwo\nthree\n" { return }
+        git_wake(wake)?
+    }
+    fail Error { message: "confirmed hunk was not discarded" }
+}
+
+priv fn check_stage_line(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    let file = repository.join("tracked.rs")?
+    git_run(root, ["init", "-q"])?
+    std.sys.write_text(file, "one\ntwo\nthree\n")?
+    git_run(root, ["add", "tracked.rs"])?
+    git_initial_commit(root, "initial")?
+    std.sys.write_text(file, "ONE\ntwo\nTHREE\n")?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    changed_line_action(mut runtime, wake, "s")?
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        drain_requests(mut runtime)
+        let staged = git_output(root, ["show", ":tracked.rs"])?
+        if staged.contains("ONE") {
+            assert !staged.contains("THREE")
+            assert std.sys.Fs.read_text(file)? == "ONE\ntwo\nTHREE\n"
+            return
+        }
+        git_wake(wake)?
+    }
+    fail Error { message: "selected line was not staged" }
+}
+
+priv fn changed_line_action(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    action: str
+) needs { GitTest } fails { Error, NotFound, std.json.Bad } {
+    call_command(mut runtime, "GitDashboard")?
+    let status = git_model(mut runtime, wake, { model =>
+        model.rows.any({ row => row.id == "unstaged:tracked.rs" })
+    })?
+    let row = dashboard_row(status, "unstaged:tracked.rs")?
+    git_row_action(mut runtime, "down", row)?
+    let changes = git_model(mut runtime, wake, { model =>
+        model.detail_document is .Some(doc)
+            && doc.lines.any({ line => line.kind == "added" && line.text == "ONE" })
+    })?
+    let document = changes.detail_document.get()?
+    let index = document.lines.find_index({ line => line.kind == "added" && line.text == "ONE" }).get()?
+    let data = DashboardRow { call: move row }.recorded()
+    let line = DashboardLine { call: document.lines[index].clone() }.recorded()
+    notify(mut runtime, "workspace:event:git-dashboard", """
+        {"action":"$action","focus":"detail","detail_index":0,"detail_line":${std.json.encode(line)},
+        "detail_selection":null,"row":${std.json.encode(data)}}
+        """)?
+}
+
+priv fn check_detail_debounce(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q"])?
+    for name in ["first.rs", "second.rs"] { std.sys.write_text(repository.join(name)?, "fn before() {}\n")? }
+    git_run(root, ["add", "."])?
+    git_initial_commit(root, "initial")?
+    std.sys.write_text(repository.join("first.rs")?, "fn first() {}\n")?
+    std.sys.write_text(repository.join("second.rs")?, "fn second() {}\n")?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDashboard")?
+    let rows = initial_details(mut runtime, wake)?
+    for index in 0u64..40 { git_row_action(mut runtime, "down", rows[index % 2])? }
+    assert runtime.processes.active_process_count("git") == 0
+    std.sys.Clock.Test.advance(std.time.millis(70))
+    let callbacks = runtime.poll_timer_callbacks()
+    assert !callbacks.is_empty()
+    for callback in callbacks {
+        let assert .TimeoutCallback(timer) = callback
+        notify(mut runtime, "timeout:callback", "{\"timer_id\":${std.json.encode(timer)}}")?
+    }
+    assert runtime.processes.active_process_count("git") == 1
+    let _ = git_model(mut runtime, wake, { model =>
+        model.detail_document is .Some(doc) && doc.path == "second.rs"
+    })?
+}
+
+priv fn initial_details(mut runtime: Runtime, wake: std.sync.Channel<bool>) -> Vec<WorkspaceRow>
+    needs { GitTest } fails { Error, std.json.Bad } {
+    let rows: Vec<WorkspaceRow> = []
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        while runtime.try_recv_request() is .Some(request) {
+            match request {
+                .Call { call: .GetWindows, reply: .Result(id), .. } =>
+                    resolve(mut runtime, id, r#"{"windows":[]}"#)?,
+                .Call { call: .UpdateWorkspace { model, .. }, .. } if model.detail_document.is_some() => {
+                    if (try dashboard_row(model, "unstaged:first.rs")) is .Ok(first)
+                        && (try dashboard_row(model, "unstaged:second.rs")) is .Ok(second) {
+                        rows = [move first, move second]
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !rows.is_empty() && runtime.processes.active_process_count("git") == 0 { return move rows }
+        git_wake(wake)?
+    }
+    fail Error { message: "initial Git detail did not settle" }
+}

@@ -1,0 +1,249 @@
+// Generated commit messages, rejected stdin, retry and amend from src/plugin/runtime.rs.
+namespace red.plugin
+
+priv const REJECTED_COMMIT: str = "Git commit failed: blocked by commit feedback test"
+priv const CREATED_COMMIT: str = "✓ Commit created successfully"
+
+priv fn check_generated(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q"])?
+    let base = repository.join("base.txt")?
+    std.sys.write_text(base, "base\n")?
+    git_run(root, ["add", "base.txt"])?
+    git_initial_commit(root, "feat(core): establish repository style")?
+    git_run(root, ["config", "user.name", "Red Test"])?
+    git_run(root, ["config", "user.email", "red@example.test"])?
+    git_run(root, ["config", "commit.gpgsign", "false"])?
+    std.sys.write_text(repository.join("staged.txt")?, "hello\n")?
+    git_run(root, ["add", "staged.txt"])?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDashboard")?
+    dashboard_update(mut runtime, wake, { m => m.rows.any({ row => row.id == "staged:staged.txt" }) })?
+    let snapshot = commit_snapshot(root, base)
+    generate_message(mut runtime, snapshot)?
+    generated_buffer(mut runtime, wake, root)?
+
+    let hook = repository.join(".git/hooks/pre-commit")?
+    write_companion(std.path.OsPath.from_str(hook), "echo blocked by commit feedback test >&2\nexit 1")?
+    // Exceed the pipe capacity so Git rejects the commit while stdin is still being written.
+    let body = "commit feedback regression ".repeat(8192)
+    let rejected = "feat(git): describe staged files\n\n$body\n"
+    submit_message(mut runtime, rejected)?
+    commit_failure(mut runtime, wake, snapshot)?
+    retry_message(mut runtime, wake, rejected)?
+    std.sys.Fs.remove(hook)?
+    submit_message(mut runtime, "feat(git): describe staged files\n")?
+    commit_success(mut runtime, wake)?
+    assert git_output(root, ["log", "-1", "--format=%s"])?.trim() == "feat(git): describe staged files"
+    amend_commit(mut runtime, wake)?
+    assert git_output(root, ["rev-list", "--count", "HEAD"])?.trim() == "2"
+}
+
+priv fn commit_snapshot(root: str, base: str) -> str {
+    """
+    {"version":1,"cwd":${std.json.encode(root)},"saved_at":1,
+    "buffers":[{"index":0,"path":${std.json.encode(base)},"dirty":false,
+    "cursor":{"x":0,"y":0},"viewport_top":0}],"current_buffer_index":0,
+    "window_layout":{"active_window_id":0,"root":{"kind":"window","buffer_index":0,
+    "vtop":0,"vleft":0,"cx":0,"cy":0,"vx":0}}}
+    """
+}
+
+priv fn generate_message(mut runtime: Runtime, snapshot: str)
+    needs { GitTest } fails { Error, std.json.Bad, NotFound } {
+    git_menu(mut runtime, "c")?
+    let assert .Call { call: .OpenPicker { title, items, .. }, reply: .Picker(handle), .. }
+        = next_effect(mut runtime)?
+    assert title == "Commit"
+    assert items[0].id == "generate"
+    assert items[0].label == "Generate message"
+    assert items.any({ item => item.id == "create" })
+    let _ = call_picker(mut runtime, handle, .Selected(items[0].clone()))?
+    let progress = false
+    while runtime.try_recv_request() is .Some(request) {
+        match request {
+            .Call { call: .UpdateOverlayBusy { id: "git-operation-progress", busy: true }, .. } =>
+                progress = true,
+            .Call { call: .GetEditorState, reply: .Result(id), .. } => {
+                assert progress
+                resolve(mut runtime, id, snapshot)?
+                return
+            },
+            _ => {},
+        }
+    }
+    fail Error { message: "no editor state request during commit generation" }
+}
+
+priv fn generated_buffer(mut runtime: Runtime, wake: std.sync.Channel<bool>, root: str)
+    needs { GitTest } fails { Error, std.json.Bad, std.sys.IoError } {
+    let generation = git_effect(mut runtime, wake, { r =>
+        r is .Call { call: .GenerateCommitMessage { .. }, .. }
+    })?
+    let assert .Call {
+        call: .GenerateCommitMessage { cwd, branch, staged_diff, recent_commits }, reply: .Result(id), ..
+    } = generation
+    assert std.path.resolve(cwd.to_str_lossy())? == std.path.resolve(root)?
+    assert branch == "master" || branch == "main"
+    assert staged_diff.contains("staged.txt")
+    assert staged_diff.contains("+hello")
+    assert recent_commits.contains("feat(core): establish repository style")
+    resolve(mut runtime, id, r#"{"message":"feat(git): describe staged files","error":""}"#)?
+
+    let scratch = git_effect(mut runtime, wake, { r => r is .Call { call: .OpenScratchBuffer { .. }, .. } })?
+    let assert .Call {
+        call: .OpenScratchBuffer { name, text, syntax, submit_command, cancel_command },
+        reply: .Result(buffer), ..
+    } = scratch
+    assert name == "[Git Commit].gitcommit"
+    assert syntax == .Some("gitcommit")
+    assert submit_command == .Some("GitSubmitMessage")
+    assert cancel_command == .Some("GitCancelMessage")
+    assert text.starts_with("feat(git): describe staged files\n\n#")
+    assert text.contains("# --- Red commit context")
+    assert text.contains("# Changes to be committed:")
+    assert text.contains("staged.txt")
+    assert text.contains("# Staged diff:")
+    assert text.contains("# +hello")
+    resolve(mut runtime, buffer, r#"{"buffer_index":7}"#)?
+}
+
+priv fn submit_message(mut runtime: Runtime, message: str) needs { GitTest } fails { Error, std.json.Bad } {
+    call_command(mut runtime, "GitSubmitMessage")?
+    while runtime.try_recv_request() is .Some(request) {
+        if request is .Call { call: .GetBufferText { .. }, reply: .Result(id), .. } {
+            resolve(mut runtime, id, "{\"text\":${std.json.encode(message)}}")?
+            return
+        }
+    }
+    fail Error { message: "no commit buffer text request" }
+}
+
+priv fn commit_failure(mut runtime: Runtime, wake: std.sync.Channel<bool>, snapshot: str)
+    needs { GitTest } fails { Error, std.json.Bad } {
+    let reported = false
+    let overlay = false
+    let started = false
+    let busy = false
+    let retry = false
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        while runtime.try_recv_request() is .Some(request) {
+            match request {
+                .Call { call: .CloseScratchBuffer(index), .. } => assert index == 7,
+                .Call { call: .RestoreEditorState(_), reply: .Result(id), .. } =>
+                    resolve(mut runtime, id, r#"{"restored":true,"warnings":[]}"#)?,
+                .Action(.Messages(.Print(message))) if message.starts_with("Git commit failed:") => {
+                    assert message == REJECTED_COMMIT
+                    reported = true
+                },
+                .Call { call: .CreateOverlay { id: "git-operation-progress", .. }, .. } => started = true,
+                .Call { call: .UpdateOverlayBusy { id: "git-operation-progress", busy: true }, .. } =>
+                    busy = true,
+                .Call { call: .UpdateOverlay { id: "git-operation-progress", lines }, .. } => {
+                    if lines.any({ l => l.0 == REJECTED_COMMIT }) { overlay = true }
+                },
+                .Call { call: .GetEditorState, reply: .Result(id), .. } => {
+                    resolve(mut runtime, id, snapshot)?
+                    retry = true
+                },
+                _ => {},
+            }
+        }
+        if reported && overlay && started && busy && retry { return }
+        git_wake(wake)?
+    }
+    fail Error { message: "commit failure was not reported" }
+}
+
+priv fn retry_message(mut runtime: Runtime, wake: std.sync.Channel<bool>, rejected: str)
+    needs { GitTest } fails { Error, std.json.Bad } {
+    let scratch = git_effect(mut runtime, wake, { r => r is .Call { call: .OpenScratchBuffer { .. }, .. } })?
+    let assert .Call { call: .OpenScratchBuffer { text, submit_command, .. }, reply: .Result(id), .. } = scratch
+    assert submit_command == .Some("GitSubmitMessage")
+    assert text.starts_with(rejected.trim_end())
+    resolve(mut runtime, id, r#"{"buffer_index":8}"#)?
+}
+
+priv fn commit_success(mut runtime: Runtime, wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, std.json.Bad } {
+    let restored = false
+    let overlay = false
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        let success = false
+        while runtime.try_recv_request() is .Some(request) {
+            match request {
+                .Call { call: .CloseScratchBuffer(index), .. } => assert index == 8,
+                .Call { call: .RestoreEditorState(_), reply: .Result(id), .. } => {
+                    resolve(mut runtime, id, r#"{"restored":true,"warnings":[]}"#)?
+                    restored = true
+                },
+                .Action(.Messages(.Print(message))) if message == CREATED_COMMIT => success = true,
+                .Call { call: .UpdateOverlay { id: "git-operation-progress", lines }, .. } => {
+                    if lines.any({ l => l.0 == CREATED_COMMIT }) { overlay = true }
+                },
+                _ => {},
+            }
+        }
+        if success {
+            assert overlay
+            assert restored
+            return
+        }
+        git_wake(wake)?
+    }
+    fail Error { message: "commit success was not reported" }
+}
+
+priv fn amend_commit(mut runtime: Runtime, wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, std.json.Bad, NotFound } {
+    call_command(mut runtime, "GitDashboard")?
+    dashboard_update(mut runtime, wake, { _ => true })?
+    git_menu(mut runtime, "c")?
+    let picker = git_effect(mut runtime, wake, { r =>
+        r is .Call { call: .OpenPicker { title: "Commit", .. }, .. }
+    })?
+    let assert .Call { call: .OpenPicker { items, .. }, reply: .Picker(menu), .. } = picker
+    let index = items.find_index({ item => item.id == "no-edit" }).get()?
+    let _ = call_picker(mut runtime, menu, .Selected(items[index].clone()))?
+    let confirm = git_effect(mut runtime, wake, { r => r is .Call { call: .OpenConfirm { .. }, .. } })?
+    let assert .Call { call: .OpenConfirm { title, options, .. }, reply: .Picker(handle), .. } = confirm
+    assert title == "Amend commit"
+    assert options.accept_label == .Some("Amend commit")
+    assert !options.destructive
+    let accept = red.config.PickerItem { id: "accept", label: "Amend commit" }
+    let _ = call_picker(mut runtime, handle, .Selected(move accept))?
+    amend_progress(mut runtime, wake)?
+}
+
+priv fn amend_progress(mut runtime: Runtime, wake: std.sync.Channel<bool>) needs { GitTest } fails { Error } {
+    let started = false
+    let busy = false
+    let succeeded = false
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        while runtime.try_recv_request() is .Some(request) {
+            match request {
+                .Call { call: .UpdateOverlayBusy { id: "git-operation-progress", busy: true }, .. } =>
+                    busy = true,
+                .Call { call: .UpdateOverlay { id: "git-operation-progress", lines }, .. } => {
+                    for line in lines {
+                        if line.0 == "Amending commit…" { started = true }
+                        if line.0 == "✓ Commit amended successfully" { succeeded = true }
+                        assert !line.0.starts_with("Git commit failed:")
+                    }
+                },
+                _ => {},
+            }
+        }
+        if started && busy && succeeded { return }
+        git_wake(wake)?
+    }
+    fail Error { message: "amend progress was not reported" }
+}

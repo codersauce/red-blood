@@ -1,0 +1,260 @@
+// Interpreter limits, SDK bindings and coroutine lifetimes from src/plugin/lua/tests.rs.
+namespace red.plugin
+
+priv const PICKER_SOURCE: str = """
+local red = require("red")
+
+red.command {
+    name = "JumpBuffer",
+    title = "Jump to an open buffer",
+    run = function(ctx)
+        local buffers, err = ctx.buffers.list()
+        if buffers == nil then
+            return nil, err
+        end
+
+        local chosen, pick_err = ctx.ui.pick(buffers, { title = "Buffers", label = "name" })
+        if chosen == nil then
+            return nil, pick_err
+        end
+        ctx.buffers.open(chosen.id)
+    end,
+}
+"""
+
+test "Coroutine picker selects original buffer or cancels and drops stale results" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        runtime.load_lua_at("example", "picker.lua", PICKER_SOURCE)?
+        let modes: Vec<str> = ["select", "cancel", "reload", "syntax_error"]
+        for mode in modes {
+            call_command(mut runtime, "JumpBuffer")?
+            let id = expect_editor_info(mut runtime)
+            let buffers = std.json.Value.parse(r#"{"buffers":[{"id":42,"name":"雪.rs"}]}"#)?
+            answer_request(mut runtime, id, buffers)?
+            let (handle, item) = expect_picker(mut runtime)
+            assert item.label == "雪.rs"
+            if mode == "reload" {
+                runtime.load_lua_at("example", "picker.lua", PICKER_SOURCE)?
+                assert runtime.try_recv_request().is_some()
+                assert runtime.picker_plugin(handle).is_none()
+            } else if mode == "syntax_error" {
+                assert (try runtime.load_lua_at("example", "picker.lua", "local =!")).is_err()
+            }
+            let event: red.config.PickerCallback = if mode == "cancel" { .Cancelled } else { .Selected(item) }
+            call_picker(mut runtime, handle, event)?
+            if mode == "select" || mode == "syntax_error" {
+                assert runtime.try_recv_request() is .Some(.Action(.Files(.OpenBufferById(42))))
+            }
+            assert runtime.try_recv_request().is_none()
+        }
+    }
+}
+
+test "Confirm marks the dialog destructive only when asked" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        runtime.load_lua_at("example", "confirm.lua", """
+            local red = require("red")
+            for name, destructive in pairs { Delete = true, Send = false } do
+                red.command {
+                    name = name,
+                    title = name,
+                    run = function(ctx)
+                        local agreed = ctx.ui.confirm {
+                            title = name, message = "Continue?", destructive = destructive,
+                        }
+                        red.ui.message(tostring(agreed))
+                    end,
+                }
+            end
+            """)?
+        let commands: Vec<(str, bool)> = [("Delete", true), ("Send", false)]
+        for command in commands {
+            call_command(mut runtime, command.0)?
+            let assert .Call { call: .OpenConfirm { options, .. }, reply: .Picker(handle), .. } = next_effect(mut runtime)?
+            assert options.destructive == command.1
+            call_picker(mut runtime, handle, .Cancelled)?
+            expect_print(mut runtime, "false")
+        }
+    }
+}
+
+test "Limits apply to initialization and resumed threads in Lua" {
+    provide { RuntimeTests } {
+        let cases: Vec<(str, str)> = [
+            ("while true do end", "budget"),
+            ("return string.rep('x',70*1024*1024)", "memory"),
+            ("require('../external')", "invalid package-local"),
+            ("return io.open('x')", "nil"),
+            ("return package.loadlib('x','y')", "nil")
+        ]
+        for entry in cases {
+            let error = rejected_preparation("limit.lua", entry.0)?
+            assert error.message.contains(entry.1)
+        }
+    }
+}
+
+test "Resumed budget failure only quarantines its owner" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let root = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let path = root.join("limited.lua")?
+        std.sys.write_text(path, """
+            require('red').command{name='Start',run=function(ctx)
+                ctx.buffers.list()
+                while true do end
+            end}
+            """)?
+        runtime.add("limited", path)
+        runtime.add("theme", "red-bundled:///plugins/theme_browser.lua")
+        runtime.initialize()?
+        runtime.execute("Start")?
+        let id = expect_editor_info(mut runtime)
+        runtime.resolve_request(id, std.json.Value.parse(r#"{"buffers":[]}"#)?)?
+        let statuses = runtime.registry().statuses()
+        let assert .Quarantined { diagnostic, .. } = statuses.get_cloned("limited").get()?
+        assert diagnostic.contains("budget")
+        assert runtime.command_plugin("ThemeBrowser") == .Some("theme")
+    }
+}
+
+test "Modules cannot read a symlink outside the package during Lua preparation" {
+    provide { RuntimeTests } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outer = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move outer)
+        let file = outer.join("external.lua")?
+        std.sys.write_text(file, "return {}")?
+        std.os.symlink(file, dir.join("module.lua")?)?
+        let _ = rejected_preparation(dir.join("init.lua")?, "require('module')")?
+    }
+}
+
+test "JSON boundary preserves explicit values and rejects cycles" {
+    provide { RuntimeTests } {
+        let inputs = PluginInputs {}
+        let plugin = LuaPlugin.prepare("p", "p.lua", "", mut inputs)?
+        defer LuaPlugin.close(move plugin)
+        let values = std.json.Value.parse(r#"{"list":[null,false,{},[],9007199254740993]}"#)?
+        let value = plugin.state.to_lua(data_from_json(values))?
+        assert data_to_json(plugin.state.from_lua(value)?) == values
+        let cycle = plugin.state.create_table()?
+        plugin.state.set(cycle, .Data(.String("loop")), .Table(cycle), .Normal)?
+        let decoded: Option<lua.Data> = try plugin.state.from_lua(.Table(cycle))
+        assert decoded.is_none()
+    }
+}
+
+test "Reload import failure drops candidate effects and preserves old handlers" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let old = """
+            local red=require('red')
+            local count=0
+            red.command{name='Step',run=function(ctx) count=count+1;ctx.ui.message(tostring(count)) end}
+            red.lifecycle('state_export',function() return {count=count} end)
+            """
+        let replacement = """
+            local red=require('red')
+            red.lifecycle('activate',function(ctx) ctx.ui.message('candidate');ctx.time.set_timeout(50) end)
+            red.lifecycle('state_import',function(ctx,state) error('rejected '..state.count) end)
+            """
+        runtime.load_lua_at("p", "p.lua", old)?
+        call_command(mut runtime, "Step")?
+        assert runtime.try_recv_request().is_some()
+        let error = (try runtime.load_lua_at("p", "p.lua", replacement)).err().get()?
+        assert error.message.contains("rejected 1")
+        assert runtime.try_recv_request().is_none()
+        assert pending_timeout_count(runtime) == 0
+        call_command(mut runtime, "Step")?
+        expect_print(mut runtime, "2")
+        let import_hook = "red.lifecycle('state_import',function(_, state) count=state.count end)"
+        runtime.load_lua_at("p", "p.lua", "$old\n$import_hook")?
+        call_command(mut runtime, "Step")?
+        expect_print(mut runtime, "3")
+    }
+}
+
+test "Published symbols have unique working bindings" {
+    provide { RuntimeTests } {
+        let inputs = PluginInputs {}
+        let plugin = LuaPlugin.prepare("test", "test.lua", "", mut inputs)?
+        defer LuaPlugin.close(move plugin)
+        let symbols: Set<str> = []
+        // calls.jsonl records every host_api.json name and Lua binding.
+        let rows = std.sys.Fs.read_text("red/plugin/fixtures/calls.jsonl")?.lines()
+        assert rows.len() == HOST_CALLS.len()
+        for row in rows {
+            let entry = std.json.Cursor.new(row)
+            let name = entry.field("name")?.as_str()?
+            let symbol = entry.field("lua")?.as_str()?
+            assert host_call(name).get()?.lua == symbol
+            check_binding(mut plugin, symbol)?
+            assert symbols.insert(move symbol)
+        }
+        // The lua_helpers section of src/plugin/host_api.json includes SDK-only functions.
+        let helpers: Vec<str> = [
+            "ui.picker", "ui.panel", "process.stream", "workspace.watch_directory", "command", "on",
+            "lifecycle", "configure", "test", "array", "log", "json.encode", "json.decode",
+            "buffers.list", "ui.pick", "ui.input", "ui.confirm", "config.get", "storage.get",
+            "time.debounce", "tasks.latest", "snapshot.info", "snapshot.viewport",
+            "snapshot.windows", "color.blend", "color.is_light", "lsp.symbol_chain", "text.trim",
+            "text.lower", "text.is_whitespace", "text.byte_to_char", "tree.update_directory",
+            "tree.status_entries", "diff.preview", "util.equal", "util.copy", "util.present",
+            "util.get", "util.boolean", "util.text", "util.integer", "util.length", "util.slice",
+            "util.char_at", "util.starts_with", "util.ends_with", "util.strip_prefix",
+            "util.strip_suffix", "util.split_once", "util.rsplit_once", "util.words", "util.split",
+            "util.replace", "util.contains", "util.without", "util.reversed", "util.append",
+            "util.extend", "util.kind"
+        ]
+        for name in helpers {
+            assert symbols.insert(name.clone())
+            check_binding(mut plugin, name)?
+        }
+    }
+}
+
+// The expected text is the one that red plugin check prints for raises.lua, in fixtures/author.jsonl.
+test "An entry that raises an error reports Rust red's whole traceback" {
+    provide { RuntimeTests } {
+        let error = rejected_preparation("raises.lua", "error('no')\n")?
+        assert error.message == """
+            raises.lua: runtime error: raises.lua:1: no
+            stack traceback:
+            \t[C]: in ?
+            \t[C]: in global 'error'
+            \traises.lua:1: in main chunk
+            """
+    }
+}
+
+priv fn check_binding(
+    mut plugin: LuaPlugin,
+    symbol: str
+) needs { lua.Vm, std.r#test.Asserts } fails { lua.Error } {
+    let group = plugin.red
+    let parts = symbol.split(".")
+    if parts.len() > 1 {
+        let assert .Table(table) = plugin.state.get(group, .Data(.String(parts[0].clone())), .Normal)?
+        group = table
+    }
+    let key = parts[parts.len() - 1].clone()
+    assert plugin.state.get(group, .Data(.String(key)), .Normal)? is .Function(_)
+}
+
+priv fn rejected_preparation(path: str, source: str) -> Error needs { Loading } fails { Error } {
+    let inputs = PluginInputs {}
+    let plugin = LuaPlugin.prepare("p", path, source, mut inputs) catch {
+        Error { message } => return Error { message }
+    }
+    LuaPlugin.close(move plugin)
+    fail Error { message: "unexpectedly prepared $path with $source" }
+}

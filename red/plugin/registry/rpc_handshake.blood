@@ -1,0 +1,215 @@
+// Handshake validation and transactional publication from src/plugin/registry.rs.
+// The wire metadata spells scope in lowercase and rejects extra fields.
+namespace red.plugin
+
+/// Both the activation and its commands reject unknown fields.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcActivation {
+    priv protocol_version: u32
+    priv commands: Vec<RpcCommand> = []
+    priv events: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcCommand {
+    priv name: str
+    priv metadata: RpcMetadata = RpcMetadata {}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcMetadata {
+    priv title: Option<str> = .None
+    priv category: Option<str> = .None
+    priv description: Option<str> = .None
+    priv aliases: Vec<str> = []
+    priv visible: bool = true
+    priv r#scope: str = "editor"
+    priv arguments: bool = false
+    priv completions: Vec<Vec<str>> = []
+}
+
+/// Validate, queue initialized, then the waiting command, then startup
+/// events in FIFO order. Commit only on success. Queue old UI releases
+/// before publishing effects from the replacement. Retired replies cannot
+/// change it. New listeners go last.
+priv fn finish_rpc_activation(
+    mut runtime: Runtime,
+    name: str,
+    move pending: PendingRpcPlugin,
+    move result: RpcOutcome,
+    now: u64
+) needs { PluginHost } {
+    let path = std.mem.take(mut pending.path)
+    let previous = pending.previous_metadata.take()
+    let program = pending.session.program
+    let registry_command: Option<str> = if pending.command is .Some(wait) && wait.document.is_none() {
+        .Some(wait.name.clone())
+    } else { .None }
+    let ready = try rpc_prepare_commit(mut runtime, name, move pending, move result, now)
+    let (plugin, commands, manifest) = match move ready {
+        .Err(error) => {
+            PluginPrograms.release(program)
+            reject_rpc_activation(mut runtime, name, path, move previous, move error)
+            if registry_command is .Some(input)
+                && command_explanation(runtime.registry, input, lua_slot(runtime.registry, name)) is .Some(warning) {
+                runtime.send_request(.Action(.Messages(.PrintWarning(move warning))))
+            }
+            return
+        },
+        .Ok(pair) => move pair,
+    }
+
+    let assert .Some(i) = lua_slot(runtime.registry, name)
+    rpc_clear_ui(mut runtime, name)
+    if rpc_remove_active(mut runtime.registry, i) is .Some(old) {
+        retire_rpc_plugin(mut runtime, name, move old, now)
+    }
+    let record = take_record(mut runtime.registry, i)
+    if record.status is .Pending { runtime.registry.pending_plugins -= 1 }
+    record.generation = plugin.session.connection.generation()
+    record.kind = .JsonRpc
+    record.manifest = .Some(move manifest)
+    record.registrations.commands = move commands
+    record.quarantined_commands = std.BTreeMap.new()
+    index_stopped_commands(mut runtime.registry, i, record)
+    record.rpc = .Some(Box.new(move plugin))
+    record.status = .Active
+    put_record(mut runtime.registry, i, move record)
+}
+
+priv fn rpc_prepare_commit(
+    mut runtime: Runtime,
+    name: str,
+    move pending: PendingRpcPlugin,
+    move result: RpcOutcome,
+    now: u64
+) -> (ActiveRpcPlugin, std.BTreeMap<str, RedCommand>, PluginPackageManifest)
+needs { PluginHost } fails { Error } {
+    let activation = match move result {
+        .Disconnected(message) => fail Error { message },
+        .Error(problem) => fail Error { message: rpc_error_text(problem) },
+        .Result(value) => std.json.decode<RpcActivation>(value.encode())
+            ?? fail Error { message: "RPC plugin returned invalid initialization metadata" },
+    }
+    for command in activation.commands {
+        if command.metadata.r#scope != "editor" && command.metadata.r#scope != "global" {
+            fail Error { message: "RPC plugin returned invalid initialization metadata" }
+        }
+    }
+    let commands = validate_rpc_activation(runtime, name, pending.manifest, pending.events, move activation)?
+    let index = rpc_command_index(name, pending.session.connection.generation(), move commands)?
+    pending.session.connection.finish_initialize()?
+    let plugin = ActiveRpcPlugin { session: move pending.session, events: move pending.events }
+    begin_activated_rpc_command(mut runtime, name, mut plugin, index, move pending.command, now)?
+    for params in move pending.notifications {
+        plugin.session.connection.notify(RPC_EVENT_METHOD, move params)?
+    }
+    let _ = rpc_drain_effects(mut plugin.session, now)
+    if plugin.session.connection.reason is .Some(reason) { fail Error { message: reason.clone() } }
+    (move plugin, move index, move pending.manifest)
+}
+
+// RedCommand requires a Lua handle even for discovery. A closed state's
+// checked token cannot invoke Lua. Dispatch always branches on JsonRpc first.
+priv fn rpc_command_index(
+    owner: str,
+    generation: u64,
+    move commands: std.BTreeMap<str, CommandMetadata>
+) -> std.BTreeMap<str, RedCommand> needs { lua.Vm } fails { Error } {
+    let index: std.BTreeMap<str, RedCommand> = std.BTreeMap.new()
+    if commands.is_empty() { return move index }
+    let state = lua.State.open(lua.Limits {}) catch { problem => fail Error { message: problem.message.clone() } }
+    defer lua.State.close(move state)
+    let root = state.globals() catch { problem => fail Error { message: problem.message.clone() } }
+    while commands.pop_first() is .Some((name, metadata)) {
+        let callback = Handler {
+            owner: owner.clone(), generation, dynamic: false, target: .Function { function: root, context: false }
+        }
+        index.insert(move name, RedCommand { callback, metadata: move metadata })
+    }
+    move index
+}
+
+/// Lua and other active RPC owners win conflicts. Lua can later shadow RPC.
+priv fn validate_rpc_activation(
+    runtime: Runtime,
+    plugin: str,
+    manifest: PluginPackageManifest,
+    events: std.BTreeSet<str>,
+    move activation: RpcActivation
+) -> std.BTreeMap<str, CommandMetadata> fails { Error } {
+    let commands = validate_rpc_declarations(manifest, events, move activation)?
+    for name in commands.keys_cloned() {
+        if rpc_command_conflict(runtime.registry, plugin, name) is .Some(owner) {
+            fail Error { message: "command `$name` is already registered by plugin `$owner`" }
+        }
+    }
+    move commands
+}
+
+// Lua resolves invocations. Other RPC owners reserve only their exact declarations.
+priv fn rpc_command_conflict(registry: PluginRegistry, plugin: str, name: str) -> Option<str> {
+    if find_command(registry, name, .Lua) is .Some(command) { return .Some(command.callback.owner.clone()) }
+    if find_command(registry, invocation_name(name), .Lua) is .Some(command) && command.metadata.arguments {
+        return .Some(command.callback.owner.clone())
+    }
+    let command = find_command(registry, name, .JsonRpc)?
+    if command.callback.owner == plugin { .None } else { .Some(command.callback.owner.clone()) }
+}
+
+/// Require version 1 and exact, duplicate-free manifest sets. Validate completions.
+priv fn validate_rpc_declarations(
+    manifest: PluginPackageManifest,
+    events: std.BTreeSet<str>,
+    move activation: RpcActivation
+) -> std.BTreeMap<str, CommandMetadata> fails { Error } {
+    if activation.protocol_version != 1 { fail Error { message: "invalid RPC protocol version" } }
+    let returned: std.BTreeSet<str> = std.BTreeSet.new()
+    for event in move activation.events {
+        if !returned.insert(move event) { fail Error { message: "RPC plugin returned duplicate events" } }
+    }
+    if returned.to_vec_cloned() != events.to_vec_cloned() {
+        fail Error { message: "RPC plugin events do not match [activation].events" }
+    }
+
+    let declared: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in manifest.activation.commands {
+        if !declared.insert(name.clone()) { fail Error { message: "RPC manifest declares duplicate commands" } }
+    }
+    let commands: std.BTreeMap<str, CommandMetadata> = std.BTreeMap.new()
+    for command in move activation.commands {
+        validate_command_arguments(command.metadata.arguments, command.metadata.completions)?
+        if commands.contains(command.name) {
+            fail Error { message: "RPC plugin returned duplicate command `${command.name}`" }
+        }
+        let metadata = move command.metadata
+        commands.insert(move command.name, CommandMetadata {
+            title: move metadata.title, category: move metadata.category, description: move metadata.description,
+            aliases: move metadata.aliases, visible: metadata.visible, arguments: metadata.arguments,
+            completions: move metadata.completions, r#scope: if metadata.r#scope == "global" { .Global } else { .Editor }
+        })
+    }
+    if commands.keys_cloned() != declared.to_vec_cloned() {
+        fail Error { message: "RPC plugin commands do not match [activation].commands" }
+    }
+    move commands
+}
+
+priv fn validate_rpc_manifest_events(manifest: PluginPackageManifest) -> std.BTreeSet<str> fails { Error } {
+    let events: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in manifest.activation.events {
+        if !events.insert(name.clone()) { fail Error { message: "RPC manifest declares duplicate events" } }
+    }
+    for event in manifest.activation.events {
+        let supported = false
+        for allowed in RPC_EDITOR_EVENTS { if event == allowed { supported = true } }
+        if !supported {
+            fail Error { message: "RPC event `$event` is not supported by protocol version 1" }
+        }
+    }
+    move events
+}
+

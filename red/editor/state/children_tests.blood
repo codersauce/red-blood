@@ -1,0 +1,291 @@
+// Child wake and lifetime regressions from src/editor.rs and
+// src/editor/shell_command.rs. Exercise the real service without a tty.
+namespace red.editor
+
+priv bundle ChildTestHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys,
+    red.system.children.Native, std.tasks.PoolTasks, RenameHost,
+    red.assets.Data, red.filetype.Callback.Disabled, red.syntax.Trees.None, Clipboard.Memory
+}
+
+// Bound the test even if a publication never arrives.
+priv const CHILD_TEST_WAIT: u64 = 5_000_000_000
+
+priv fn test_child(words: [str]) -> red.system.children.Spec {
+    let argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(word)) for word in words]
+    red.system.children.Spec { argv: move argv, timeout_ns: .Some(CHILD_TEST_WAIT) }
+}
+
+test "many child replies survive one coalesced wake" {
+    provide { ChildTestHost } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let wakes = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wakes)
+        scope {
+            let driver = fork { try serve_notifying(host, wakes) }
+            defer { assert std.tasks.Task.join_ok(move driver) == .Ok([]) }
+            defer host.shutdown()
+
+            // More than a turn, but small enough to finish before the first
+            // receive. Compare all the echoed lines with the submitted text.
+            let count = SHELL_EVENTS_PER_TICK + 1
+            let text = "reply\n".repeat(count)
+            let spec = test_child(["/bin/sh", "-c", "printf '%s' \"$1\"", "sh", text.clone()])
+            spec.stdout = .Lines { limit: 64, overflow: .Close }
+            spec.events = count + 1
+            let id = host.service.start(move spec, .None)?
+            let deadline = std.sys.Clock.now() + CHILD_TEST_WAIT
+            // Model the reader's coalescing pipe while the editor is busy.
+            let reader = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move reader)
+            loop {
+                let left = deadline.saturating_sub(std.sys.Clock.now())
+                assert left > 0 && wakes.recv_timeout(left).is_ok()
+                let _ = reader.try_send(true)
+                if host.service.counts().programs == 0 { break }
+                continue
+            }
+            assert reader.try_recv().is_ok()
+            assert reader.try_recv().is_err()
+            let output = ""
+            let received: u64 = 0
+            let finished = false
+            for _ in 0..2 * SHELL_EVENTS_PER_TICK {
+                let assert .Some(event) = host.service.next(id)?
+                if event is .Output { message, .. } {
+                    received += 1
+                    output.push(std.text.from_utf8(message.bytes)?)
+                }
+                if event is .Finished(report) {
+                    assert report.cleanup == .Reaped
+                    finished = true
+                    break
+                }
+            }
+            assert received == count
+            assert finished && output == text
+        }
+    }
+}
+
+test "stop during child admission joins the launch and seals both queues" {
+    provide { ChildTestHost } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let wakes = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wakes)
+        scope {
+            let driver = fork { try serve_notifying(host, wakes) }
+            let admitted = try host.service.start(test_child(["/bin/sleep", "5"]), .None)
+            host.shutdown()
+            assert std.tasks.Task.join_ok(move driver) == .Ok([])
+            assert admitted.is_ok()
+            assert host.service.counts().programs == 0
+            assert host.service.counts().descriptors == 0
+            assert host.requests.is_closed() && host.replies.is_closed()
+            assert (try host.service.start(test_child(["/bin/cat"]), .None)) is .Err(.Gone)
+        }
+    }
+}
+
+test "detaching leaves admission open and idle turns have a future deadline" {
+    provide { ChildTestHost } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let services = save_test_services()
+        services.children = .Some(host)
+        let editor = input_editor(services)?
+        editor.notifications.notification_client_attached = true
+        editor.client_disconnected()
+        assert !editor.notifications.notification_client_attached
+        assert !host.requests.is_closed()
+
+        let now = services.now
+        editor.shell_commands.more_events = true
+        assert next_deadline(editor, now, now.monotonic) == now.monotonic
+        editor.shell_commands.more_events = false
+        for _ in 0..2 {
+            editor.changes.pending = .None
+            service_children(mut editor, services)
+            assert editor.changes.pending is .None
+            assert next_deadline(editor, now, now.monotonic) > now.monotonic
+        }
+
+        let _ = host.service.start(test_child(["/bin/cat"]), .None)?
+        host.shutdown()
+        assert host.service.serve({ => () })? == []
+        assert host.service.counts().programs == 0
+    }
+}
+
+// editor.rs:39448,39475. The closed request queue releases the waiting
+// worker in place of the Rust agent's exit latch. Read the durable snapshot
+// there, without replaying the journal or waiting for SessionHost.close.
+priv layer ChildTerminal(broken: bool): Terminal, Workers, PreferencesWriter, InputSource, JobControl {
+    let waits: Atomic<u64> = Atomic.new(0)
+    let writes: Atomic<u64> = Atomic.new(0)
+    let first_frame: Atomic<u64> = Atomic.new(0)
+    let restored: Atomic<bool> = Atomic.new(false)
+
+    fn size() -> (u16, u16) { (80, 24) }
+    fn enter() -> red.editing.keyboard.KeyboardProtocol { red.editing.keyboard.KeyboardProtocol.default() }
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) fails { Error } {
+        assert !restored.swap(true, .Relaxed)
+        if broken { fail Error { message: "terminal unavailable" } }
+    }
+    fn write(bytes: [u8]) { let _ = writes.fetch_add(1, .Relaxed) }
+    fn now() -> red.config.NotificationTime {
+        red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+    fn read(timeout_ns: u64) -> Option<tty.Event> fails { Error } {
+        assert timeout_ns > 0
+        let count = waits.fetch_add(1, .Relaxed)
+        if count == 0 { first_frame.store(writes.load(.Relaxed), .Relaxed) }
+        assert first_frame.load(.Relaxed) == writes.load(.Relaxed)
+        if count == 2 { fail Error { message: "end of idle test" } }
+        .None
+    }
+    fn suspend() { assert false }
+    fn submit_filetype(
+        move request: red.language.PendingDetection,
+        buffer: red.text.buffer.Buffer,
+        registry: red.syntax.highlighter.LanguageRegistry
+    ) {}
+    fn receive_filetype() -> Option<FiletypeReply> { .None }
+    fn submit_file_watch(move request: FileWatchRequest) {}
+    fn receive_file_watch() -> Option<FileWatchReply> { .None }
+    fn submit(move request: PreferencesJob) { assert restored.load(.Relaxed) }
+    fn shutdown() { assert restored.load(.Relaxed) }
+}
+
+test "idle child host neither repaints nor polls after an empty wake" {
+    provide { ChildTestHost, ChildTerminal(false) } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let services = save_test_services()
+        services.children = .Some(host)
+        let editor = input_editor(services)?
+        let result = try editor.run(mut services)
+        assert result is .Err(error) && error.message == "end of idle test"
+        assert host.requests.is_closed()
+    }
+}
+
+test "interactive_shutdown_restores_and_persists_before_waiting_for_agent" {
+    provide { RestartHost, std.sys.Poll.Live, std.sys.SystemProcess, ChildTerminal(false) } {
+        check_child_shutdown(false)?
+    }
+}
+
+test "interactive_shutdown_persists_even_when_terminal_restore_fails" {
+    provide { RestartHost, std.sys.Poll.Live, std.sys.SystemProcess, ChildTerminal(true) } {
+        check_child_shutdown(true)?
+    }
+}
+
+priv fn check_child_shutdown(broken: bool) needs {
+    RestartHost, std.sys.Env.TestControl, std.r#test.Asserts, red.system.children.Setup,
+    Terminal, Workers, PreferencesWriter
+} fails { Error, red.system.children.Error, std.sys.IoError, red.session.Error } {
+    let dir = save_test_directory()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let config = std.path.OsPath.from_str(dir.path())
+    let root = config.join_str("sessions")
+    let session = SessionHost.new()
+    defer SessionHost.close(move session)?
+    let host = ChildHost.open()?
+    defer ChildHost.close(move host)?
+    let services = input_services()
+    services.session = .Some(session)
+    services.children = .Some(host)
+    let editor = fresh_editor(services, config) catch { error => {
+        std.r#test.assert_msg(false, error.message)
+        fail error
+    } }
+    let store = red.session.SessionStore.for_owner(root, "editor-twice")?
+    let requests: view std.sync.Channel<WriterRequest> = session.requests
+    let replies = session.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    assert requests.try_send(.Start(session.writer()?)).is_ok()
+    scope {
+        let writer = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move writer)
+        defer requests.close()
+        start_session_after_draw(mut editor, services)?
+        insert_as_action(mut editor, services, "unsaved ")
+        let contents = current_buffer(editor.documents).contents()
+        editor.screen.output.terminal_active = true
+        let trace = new_trace(move red.system.logger.Logger.disabled())
+        defer close_trace(move trace)
+        let worker = fork {
+            let closed = host.requests.recv_timeout(CHILD_TEST_WAIT)
+            (closed is .Err(.Closed), try store.load())
+        }
+        let result = try finish_interactive(mut editor, services, trace)
+        let (closed, loaded) = std.tasks.Task.join_ok(move worker)
+        assert closed
+        let snapshot = (move loaded)?
+        assert snapshot.buffers[0].contents == contents
+        assert editor.screen.output.terminal_active == broken
+        if broken {
+            assert result is .Err(error) && error.message == "terminal unavailable"
+        } else {
+            (move result)?
+            editor.cleanup()?
+        }
+    }
+}
+
+// A descendant inherits both pipes and the ignored interrupt. Neither
+// pipe EOF nor a cooperative leader may be a prerequisite for shutdown.
+test "disconnect preserves a running group and stop reaps it despite inherited pipes" {
+    provide { ChildTestHost } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let services = save_test_services()
+        services.children = .Some(host)
+        let editor = input_editor(services)?
+        let wakes = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wakes)
+        scope {
+            let driver = fork { try serve_notifying(host, wakes) }
+            defer {
+                assert std.tasks.Task.join_ok(move driver) == .Ok([])
+                assert host.service.counts().programs == 0
+                assert host.service.counts().descriptors == 0
+            }
+            defer host.shutdown()
+            let spec = test_child(["/bin/sh", "-c", "trap '' INT; /bin/sleep 5 & printf ready; wait"])
+            spec.stop = .Interrupt { grace_ns: SHELL_CANCEL_GRACE }
+            let id = host.service.start(move spec, .None)?
+            let deadline = std.sys.Clock.now() + CHILD_TEST_WAIT
+            let ready = ""
+            while ready != "ready" {
+                let left = deadline.saturating_sub(std.sys.Clock.now())
+                assert left > 0 && wakes.recv_timeout(left).is_ok()
+                while host.service.next(id)? is .Some(event) {
+                    if event is .Output { message, .. } { ready.push(std.text.from_utf8(message.bytes)?) }
+                }
+            }
+            editor.client_disconnected()
+            assert host.service.counts().programs == 1
+            assert !host.requests.is_closed()
+            host.shutdown()
+            let finished = false
+            while !finished {
+                let left = deadline.saturating_sub(std.sys.Clock.now())
+                assert left > 0
+                let _ = wakes.recv_timeout(left)
+                while host.service.next(id)? is .Some(event) {
+                    if event is .Finished(report) {
+                        assert report.cleanup == .Reaped
+                        assert report.status == .Some(.Signal { number: 9 })
+                        finished = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,258 @@
+// Job transport and failure messages from src/plugin/author/worker.rs.
+// Agent and scenario inputs come from src/plugin/lua/tests.rs and templates/agent.test.lua.
+namespace red.plugin
+
+// Exercise the real process service with a child that always exits unsuccessfully.
+priv layer AuthorExecutable.Failing: AuthorExecutable {
+    fn path() -> std.path.OsPath { std.path.OsPath.from_str("/usr/bin/false") }
+}
+
+// Send the last byte separately, after the service accepted a full result.
+priv layer Programs.LargeWorker: red.system.children.Programs needs { std.sys.Fs } {
+    fn run(
+        move spec: red.system.children.Spec,
+        input: [u8],
+        deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        let .Some(cwd) = spec.cwd else { fail .Invalid }
+        let workspace = cwd.to_str() ?? fail .Invalid
+        let entries = std.sys.Fs.list(workspace) ?? fail .Invalid
+        assert entries.is_empty()
+        let request = spec.argv[3].to_str() ?? fail .Invalid
+        let root = std.path.parent(request) ?? fail .Invalid
+        assert workspace == std.path.join(root, "workspace")
+        let .Replace(env) = spec.env else { fail .Invalid }
+        assert env.len() == 11
+        let variables = [
+            "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+            "APPDATA", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP"
+        ]
+        for i in 0..variables.len() {
+            assert env[i].key.view_of().eq(variables[i])
+            assert env[i].value.view_of().eq(root)
+        }
+        assert env[10].key.view_of().eq("RED_PLUGIN_WORKER")
+        assert env[10].value.view_of().eq("1")
+        assert spec.timeout_ns == .Some(15_000_000_000)
+        let chunk = " ".repeat(64 * 1024)
+        for _ in 0u64..64 { assert deliver(.Stdout, chunk) }
+        assert !deliver(.Stdout, b" ")
+        red.system.children.Completion {
+            status: .None, error: .Some(.Rejected), input_error: .None,
+            stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+        }
+    }
+}
+
+priv layer RunFixture.CountBuffers: RunFixture {
+    fn run(id: str, path: str, source: str, move fixture: Fixture) -> std.json.Value fails { Error } {
+        assert fixture.command == .Some("CountBuffers")
+        assert fixture.buffers.len() == 2
+        assert fixture.buffers[0].name == "a"
+        assert fixture.buffers[1].name == "b"
+        assert source == COUNT_BUFFERS_SOURCE
+        let report = std.json.object()
+        report.push("result", std.json.Value.from_i64(2))
+        report.finish()
+    }
+}
+
+test "Worker requires RED_PLUGIN_WORKER before opening the input" {
+    provide { AuthorTestHost } {
+        let assert .Err(error) = try run_worker("absent.json")
+        assert error.message == "use red plugin check, test or try"
+    }
+}
+
+test "Worker reads the internally tagged job file" {
+    provide { std.sys.SystemFs } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("job.json")?
+        let wire = r#"{"path":"p.lua","job":{"op":"try","command":"CountBuffers","args":{"dirty":true},"fixture":{}}}"#
+        std.sys.write_text(path, wire)?
+        let input = author_decode_input(author_read_job(path)?)?
+        assert author_encode_input(input).view_of().eq(wire)
+        let assert .Try { command, args, fixture } = input.job
+        assert command == .Some("CountBuffers")
+        assert args.get("dirty")? == .Bool(true)
+        assert fixture == std.json.Value.parse("{}")?
+    }
+}
+
+test "Worker enforces the input file limit on bytes" {
+    provide { std.sys.SystemFs } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("job.json")?
+        let wire = r#"{"path":"p.lua","job":{"op":"check"}}"#
+        let bytes = wire.clone()
+        bytes.push(" ".repeat(4 * 1024 * 1024 - wire.len()))
+        std.sys.write_text(path, bytes)?
+        assert author_decode_input(author_read_job(path)?)?.job is .Check
+        bytes.push(" ")
+        std.sys.write_text(path, bytes)?
+        let assert .Err(error) = try author_read_job(path)
+        assert error.message == "worker input or result exceeds 4 MiB"
+    }
+}
+
+test "Parent rejects oversized serialized jobs before starting a worker" {
+    provide { AuthorTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.set("TMPDIR", dir.path())
+        let input = AuthorInput { path: "x".repeat(4 * 1024 * 1024), job: .Test }
+        let assert .Err(error) = try author_supervise(move input)
+        assert error.message == "draft job exceeds 4 MiB"
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "Parent rejects a failed child even without a result" {
+    provide {
+        std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys,
+        red.system.children.Native, AuthorExecutable.Failing
+    } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let service = red.system.children.Service.open()?
+        defer red.system.children.Service.close(move service)?
+        check_worker_exit(service, dir.path())
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "Parent replaces the environment and rejects the first byte beyond 4 MiB" {
+    provide {
+        std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live,
+        AuthorExecutable.Failing, Programs.LargeWorker
+    } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.set("TMPDIR", dir.path())
+        std.sys.Env.Test.set("HOME", dir.path())
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        let assert .Err(error) = try author_supervise(AuthorInput { path: "p.lua", job: .Check })
+        assert error.message == "worker input or result exceeds 4 MiB"
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "Worker timeout takes precedence over missing output" {
+    let report = red.system.children.Completion {
+        status: .None, error: .Some(.TimedOut), input_error: .None,
+        stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+    }
+    let result = red.system.children.Captured { completion: move report, stdout: [], stderr: [], too_long: false }
+    let assert .Err(timeout) = try author_worker_result(result)
+    assert timeout.message == "plugin fixture exceeded its 15 second deadline"
+}
+
+test "Worker runs a frozen agent with its snapshot and rejects editor effects" {
+    provide { AuthorTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.set("TMPDIR", dir.path())
+        let input = author_count_job(COUNT_BUFFERS_SOURCE, r#"{"dirty":true}"#)?
+        let result = author_supervise(move input)?
+        assert result.get("result")?.as_i64() == .Some(1)
+        let changed = COUNT_BUFFERS_SOURCE.replace("return count", "ctx.ui.message('unexpected')\nreturn count")
+        let assert .Err(error) = try author_supervise(author_count_job(changed, "{}")?)
+        assert error.message.contains("read-only")
+    }
+}
+
+test "Test entry errors name the package path and the separate test chunk" {
+    provide { RuntimeTests } {
+        let result = try LuaPlugin.prepare_test("failing", "failing/init.lua", ("failing/tests/x.lua", "local = 1\n"))
+        match move result {
+            .Ok(plugin) => {
+                LuaPlugin.close(move plugin)
+                assert false
+            },
+            .Err(error) => {
+                assert error.message == "failing/init.lua: syntax error: failing/tests/x.lua:1: <name> expected near '='"
+            },
+        }
+    }
+}
+
+test "The agent template resumes its test with the fixture report" {
+    provide { RuntimeTests, RunFixture.CountBuffers } {
+        let source = """
+            local red = require("red")
+
+            red.test("counts open buffers", function(t)
+                local state = t:run {
+                    command = "CountBuffers",
+                    buffers = { { name = "a" }, { name = "b" } },
+                }
+                assert(state.result == 2)
+            end)
+            """
+        let plugin = LuaPlugin.prepare_test("my-agent", "init.lua", ("agent.test.lua", source))?
+        defer LuaPlugin.close(move plugin)
+        let passed = plugin.run_tests("my-agent", "init.lua", COUNT_BUFFERS_SOURCE)?
+        assert passed == ["counts open buffers"]
+    }
+}
+
+// The "run mistakes" recording reports duplicate names in declaration order
+// and stops at the first error, identifying the test whose coroutine failed.
+test "Test declarations with the same name both run" {
+    provide { RuntimeTests, RunFixture.Unavailable } {
+        let source = """
+            local red = require 'red'
+            red.command {name='Go', run=function(ctx) ctx.ui.message('hi') end}
+            red.test('one', function(t) end)
+            red.test('one', function(t) end)
+            """
+        let inputs = PluginInputs {}
+        let plugin = LuaPlugin.prepare("same", "same.lua", source, mut inputs)?
+        defer LuaPlugin.close(move plugin)
+        assert plugin.run_tests("same", "same.lua", source)? == ["one", "one"]
+    }
+}
+
+test "Test coroutine errors carry the name and Lua traceback" {
+    provide { RuntimeTests, RunFixture.Unavailable } {
+        let source = """
+            local red = require 'red'
+            red.command {name='Go', run=function(ctx) ctx.ui.message('hi') end}
+            red.test('one', function(t) end)
+            red.test('two', function(t) error('no') end)
+            """
+        let inputs = PluginInputs {}
+        let plugin = LuaPlugin.prepare("fails", "fails.lua", source, mut inputs)?
+        defer LuaPlugin.close(move plugin)
+        let assert .Err(error) = try plugin.run_tests("fails", "fails.lua", source)
+        assert error.message == """
+            test two: runtime error: fails.lua:4: no
+            stack traceback:
+            \t[C]: in global 'error'
+            \tfails.lua:4: in function <fails.lua:4>
+            """
+    }
+}
+
+priv fn author_count_job(source: str, args: str) -> AuthorInput fails { std.json.Bad } {
+    let call = Invocation {
+        owner: "p", source: source.clone(), modules: std.BTreeMap.new(),
+        command: "CountBuffers", arguments: std.json.Value.parse(args)?,
+        info: std.json.Value.parse(r#"{"buffers":[{"dirty":true},{"dirty":false}]}"#)?,
+        generation: 1
+    }
+    AuthorInput { path: "p.lua", job: .Agent(move call) }
+}
+
+priv fn check_worker_exit(
+    service: red.system.children.Service,
+    directory: str
+) needs { red.system.children.Host, std.sys.Random, std.sys.Fs, AuthorExecutable, std.r#test.Asserts } {
+    provide { red.system.children.Programs.Alone(service), std.sys.Env.Test } {
+        std.sys.Env.Test.set("TMPDIR", directory)
+        let assert .Err(error) = try author_supervise(AuthorInput { path: "p.lua", job: .Check })
+        assert error.message == "fixture worker exited unexpectedly"
+    }
+}

@@ -1,0 +1,142 @@
+// Check statically identifiable calls without executing handlers, from src/plugin/lua/check.rs.
+// Lua itself checks syntax. LuaLS can additionally follow inferred types.
+namespace red.plugin
+
+/// Validate the entry and imported sources in file order using the bundled Lua grammar.
+pub fn LuaPlugin.validate_sources(
+    plugin: LuaPlugin,
+    catalog: red.assets.lua_catalog.Catalog,
+    languages: red.syntax.highlighter.LanguageStore
+) needs { red.syntax.highlighter.Queries } fails { Error } {
+    lua_check_sources(plugin, languages) { node, symbol =>
+        (try lua_check_catalog_call(catalog, node, symbol)).err()
+    }?
+}
+
+priv fn lua_check_sources(
+    plugin: LuaPlugin,
+    languages: red.syntax.highlighter.LanguageStore,
+    check: (langpack.Node, view str) -> Option<Error>
+) needs { red.syntax.highlighter.Queries } fails { Error } {
+    assert !plugin.sources.is_empty()
+    plugin.sources.for_each { file, source =>
+        lua_check_walk(languages, file, source, check)?
+    }
+}
+
+// Visit outer calls before their arguments. Columns count UTF-8 bytes.
+priv fn lua_check_walk(
+    languages: red.syntax.highlighter.LanguageStore,
+    file: str,
+    source: str,
+    check: (langpack.Node, view str) -> Option<Error>
+) needs { red.syntax.highlighter.Queries } fails { Error } {
+    let language = languages.language("lua") catch { error => fail Error { message: error.message } }
+    let .Some(lua_language) = language else { fail Error { message: "cannot parse source" } }
+    let parser = langpack.Parser.new(lua_language)
+    defer langpack.Parser.close(move parser)
+    let tree = parser.parse(source, .None, .None) ?? fail Error { message: "cannot parse source" }
+    defer langpack.Tree.close(move tree)
+    let cursor = tree.root_node().walk()
+    defer langpack.TreeCursor.close(move cursor)
+    loop {
+        let node = cursor.node()
+        if node.info().kind == "function_call" && lua_check_symbol(node, source) is .Some(symbol)
+            && check(node, symbol) is .Some(error) {
+            let position = node.range().start_position
+            fail Error { message: "$file:${position.row + 1}:${position.column + 1}: ${error.message}" }
+        }
+        if cursor.goto_first_child() { continue }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() { return }
+        }
+    }
+}
+
+// Match the literal spelling. Whitespace, method syntax and computed names
+// make a call dynamic even if the parser can split it into identifiers.
+priv fn lua_check_symbol(
+    node: langpack.Node,
+    source: str
+) -> Option<view str> from { source } needs { red.syntax.highlighter.Queries } {
+    let range = node.child_by_field_name("name")?.range()
+    let text: view str = source[range.start_byte..range.end_byte]
+    if !text.starts_with("ctx.") && !text.starts_with("red.") { return .None }
+    let symbol: view str = text[4..]
+    for i in 0..symbol.len() {
+        let byte = symbol.byte(i)
+        if !std.text.is_ascii_alnum(byte) && !(byte is '.' | '_') { return .None }
+    }
+    for prefix in ["state.", "util.", "tree.", "diff."] {
+        if symbol.starts_with(prefix) { return .None }
+    }
+    .Some(symbol)
+}
+
+priv fn lua_check_catalog_call(
+    catalog: red.assets.lua_catalog.Catalog,
+    node: langpack.Node,
+    symbol: str
+) needs { red.syntax.highlighter.Queries } fails { Error } {
+    let spec = catalog.lookup(symbol) catch { error => fail Error { message: error.message } }
+    lua_check_call(node, symbol, spec) { spec.signature() }?
+}
+
+// Format the signature only on an arity error.
+priv fn lua_check_call(
+    node: langpack.Node,
+    symbol: str,
+    spec: red.assets.lua_catalog.Symbol,
+    signature: () -> str
+) needs { red.syntax.highlighter.Queries } fails { Error } {
+    let .Some(arguments) = node.child_by_field_name("arguments") else { return }
+    let cursor = arguments.walk()
+    defer langpack.TreeCursor.close(move cursor)
+    let kinds: Vec<str> = []
+    if cursor.goto_first_child() {
+        loop {
+            let info = cursor.node().info()
+            if info.named && info.kind != "comment" { kinds.push(move info.kind) }
+            if !cursor.goto_next_sibling() { break }
+        }
+    }
+
+    // A trailing call or vararg can supply any number of values.
+    if !kinds.is_empty() && kinds[kinds.len() - 1] is "vararg_expression" | "function_call" { return }
+    if symbol is "configure" | "log" { return }
+    let expected: u64 = 0
+    for parameter in spec.params {
+        if !parameter.optional { expected += 1 }
+    }
+    let maximum = spec.params.len() + (if spec.callback { 1 } else { 0 })
+    if kinds.len() < expected || kinds.len() > maximum {
+        fail Error { message: "expected ${signature()}, found ${kinds.len()} arguments" }
+    }
+    for i in 0..std.num.min(kinds.len(), spec.params.len()) {
+        lua_check_literal(symbol, kinds[i], spec.params[i])?
+    }
+}
+
+priv fn lua_check_literal(
+    symbol: str,
+    kind: str,
+    parameter: red.assets.lua_catalog.Parameter
+) fails { Error } {
+    let actual = match kind {
+        "true" | "false" => "boolean",
+        "number" => "number",
+        "string" => "string",
+        "table_constructor" => "table",
+        _ => return,
+    }
+    let expected = match parameter.ty {
+        "integer" | "number" => "number",
+        "string" => "string",
+        "boolean" => "boolean",
+        "any" | "T" => return,
+        _ => "table",
+    }
+    if actual != expected {
+        fail Error { message: "$symbol expects ${parameter.ty} for ${parameter.name}, got $actual" }
+    }
+}

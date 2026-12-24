@@ -1,0 +1,173 @@
+// Explicit and source-triggered reloads from src/plugin/registry.rs.
+// Publish candidate metadata for dependency ordering, retaining the previous
+// metadata for rollback. Interpreter and registration swaps belong to the runtime.
+namespace red.plugin
+
+@derive(Copy, Eq)
+priv enum ReloadTrigger { Explicit, SourceChanged }
+
+priv struct ReloadCandidate {
+    priv name: str
+    priv path: str
+    priv previous: Option<PluginMetadata>
+    priv manifest: Option<PluginPackageManifest>
+}
+
+// Poll filesystem stamps at most four times a second.
+priv const HOT_RELOAD_INTERVAL_NS: u64 = 250_000_000
+
+/// Transactionally reload every enabled plugin in dependency order.
+pub fn Runtime.reload(mut runtime: Runtime) needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    let names = configured_names(runtime.registry)
+    reload_selected(mut runtime, names, .Explicit)
+}
+
+/// Poll filesystem-backed sources and reload changed plugins and dependents.
+pub fn Runtime.poll_hot_reload(mut runtime: Runtime) needs { PluginHost } {
+    let now = std.sys.Clock.now()
+    if now.saturating_sub(runtime.registry.last_hot_reload_poll) < HOT_RELOAD_INTERVAL_NS { return }
+    runtime.registry.last_hot_reload_poll = now
+
+    let affected: std.BTreeSet<str> = std.BTreeSet.new()
+    for slot in runtime.registry.records {
+        let .Some(record) = slot else { continue }
+        if record.metadata.is_none() || red.assets.is_bundled_plugin_specifier(record.path) { continue }
+        if record.inputs.changed() { affected.insert(record.name.clone()) }
+    }
+    if affected.is_empty() { return }
+    loop {
+        let dependents = affected_dependents(runtime.registry, affected, false)
+        if dependents.is_empty() { break }
+        for (name, _) in dependents { affected.insert(name.clone()) }
+    }
+    let names = configured_names(runtime.registry)
+    names.retain { name => affected.contains(name) }
+    reload_selected(mut runtime, names, .SourceChanged)
+}
+
+priv fn reload_selected(
+    mut runtime: Runtime,
+    selected: Vec<str>,
+    trigger: ReloadTrigger
+) needs { PluginHost } {
+    let pending: Vec<ReloadCandidate> = []
+    for name in selected {
+        if inspect_replacement(mut runtime, name) is .Some(candidate) { pending.push(move candidate) }
+    }
+    pending.sort_by { left, right => left.name.cmp(right.name) }
+
+    // Unlike startup, every dependency in this pass defers its dependent
+    // to the next pass, even if the dependency has already committed.
+    while !pending.is_empty() {
+        let names = [candidate.name.clone() for candidate in pending]
+        let deferred: Vec<ReloadCandidate> = []
+        for candidate in move pending {
+            let assert .Some(metadata) = runtime.registry.get_metadata(candidate.name)
+            if names.any({ name => metadata.dependencies.contains(name) }) {
+                deferred.push(move candidate)
+            } else {
+                reload_one(mut runtime, move candidate, trigger)
+            }
+        }
+        if deferred.len() == names.len() {
+            for candidate in deferred { quarantine_cycle(mut runtime, candidate.name) }
+            break
+        }
+        pending = move deferred
+    }
+}
+
+priv fn inspect_replacement(mut runtime: Runtime, name: str) -> Option<ReloadCandidate> needs { PluginHost } {
+    let assert .Some(i) = lua_slot(runtime.registry, name)
+    let record = take_record(mut runtime.registry, i)
+    let path = record.path.clone()
+    let staged = PluginRecord { name: name.clone(), path: path.clone(), kind: .Lua }
+    let result = try inspect_plugin(mut staged, mut runtime.bundled)
+    record.inputs = std.mem.take(mut staged.inputs)
+    let candidate = ReloadCandidate {
+        name: name.clone(), path: path.clone(), previous: record.metadata.take(),
+        manifest: staged.manifest.take()
+    }
+    let active = active_status(record.status)
+    let starting = record.rpc_activation.is_some()
+    record.metadata = staged.metadata.take()
+    close_record(.Some(move staged))
+    put_record(mut runtime.registry, i, move record)
+
+    if result is .Err(error) {
+        if starting && cancel_rpc_activation(mut runtime, name) is .Some(previous) {
+            candidate.previous = .Some(move previous)
+        }
+        let diagnostic = "failed to load plugin metadata: ${error.message}"
+        if active {
+            retain_active_after_reload_error(mut runtime, candidate, diagnostic)
+        } else {
+            let old = take_record(mut runtime.registry, i)
+            old.metadata = candidate.previous.take()
+            put_record(mut runtime.registry, i, move old)
+            quarantine(mut runtime, name, path, "metadata", Error { message: move diagnostic })
+        }
+        return .None
+    }
+    .Some(move candidate)
+}
+
+priv fn reload_one(
+    mut runtime: Runtime,
+    move candidate: ReloadCandidate,
+    trigger: ReloadTrigger
+) needs { PluginHost } {
+    let assert .Some(i) = lua_slot(runtime.registry, candidate.name)
+    let assert .Some(record) = runtime.registry.records[i]
+    let active = active_status(record.status)
+    let assert .Some(metadata) = record.metadata
+    let lazy = record.status is .Pending && is_lazy(metadata)
+    if activation_error(runtime.registry, metadata) is .Some((stage, diagnostic)) {
+        if active {
+            retain_active_after_reload_error(mut runtime, candidate, diagnostic)
+        } else {
+            quarantine(mut runtime, candidate.name, candidate.path, stage, Error { message: move diagnostic })
+        }
+        return
+    }
+    if candidate.manifest is .Some(manifest) && manifest.rpc.is_some() {
+        let root = std.path.OsPath.from_str(std.path.parent(candidate.path) ?? ".")
+        reload_rpc_plugin(mut runtime, candidate.name, candidate.path, root, manifest, candidate.previous.clone())
+        return
+    }
+    if trigger is .SourceChanged && lazy { return }
+    if load_configured_lua(mut runtime, candidate.name, candidate.path) is .Some((stage, error)) {
+        runtime.host.logger.log_with_level(.Info, "Plugin `${candidate.name}` hot reload rejected: ${error.message}")
+        if active { retain_active_after_reload_error(mut runtime, candidate, error.message) }
+        else { quarantine(mut runtime, candidate.name, candidate.path, stage, error) }
+    }
+}
+
+priv fn retain_active_after_reload_error(
+    mut runtime: Runtime,
+    candidate: ReloadCandidate,
+    diagnostic: str
+) {
+    let assert .Some(i) = lua_slot(runtime.registry, candidate.name)
+    let status = PluginStatus.ActiveWithReloadError {
+        path: plugin_display_path(candidate.path), diagnostic: diagnostic.clone()
+    }
+    restore_metadata(mut runtime.registry.records[i], candidate.previous.clone(), move status)
+}
+
+priv fn restore_metadata(
+    mut slot: Option<PluginRecord>,
+    move metadata: Option<PluginMetadata>,
+    move status: PluginStatus
+) {
+    slot = match move slot {
+        .None => .None,
+        .Some(record) => {
+            let record = move record
+            record.metadata = move metadata
+            record.status = move status
+            .Some(move record)
+        },
+    }
+}

@@ -77,6 +77,8 @@ defer manager.adjust_views(mut buffer, move views)
 
 **A test double for a trait object** is a service with two layers, one for the program and one for tests.
 
+**A closure that calls its own function again** fails with `bad_callback` in Blood 0.0.20, for example while reading a tree. Walk the outer level with a loop, as `decode_split` does with a cursor in `red/plugin/calls/request.blood`.
+
 ### Look-alikes
 
 These compile, but behave differently from the Rust they resemble.
@@ -100,8 +102,9 @@ These compile, but behave differently from the Rust they resemble.
 
 - **`package does not declare capability .Ffi`** also appears if a package has `ffi` but one that depends on it doesn't say `allow_ffi: true`. Every `Dep` on a package that reaches C needs it, tests included.
 
+- **A package's `caps` reach everything that uses it.** A capability that only its tests need goes into `test_caps`, or five other packages have to allow it too.
 - **Expected values come from running the Rust:** from its tests, or from recordings in `fixtures`. Never work one out by hand.
-- **Tests go into files of their own,** next to the code: `detector.blood` has `detector_tests.blood`.
+- **Tests go into files of their own,** next to the code: `detector.blood` has `detector_tests.blood`. Shared helpers for tests end in `_tests.blood` too, such as `helpers_tests.blood`. A normal build leaves those files out, so a helper in any other file breaks it, although `blood check` and `blood test` pass. Run `blood build red` before a merge.
 - **Private helpers** are shared by all files of a package, so their names have to be unique in it. Name them after their topic, such as `parser_take_count`.
 - **A test that names a missing function breaks every test in its package.** The signatures come first.
 - **`blood lint` takes your files or packages,** as in `blood lint vimlet`. Without a name, it also reports on packages that aren't ours.

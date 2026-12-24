@@ -1,0 +1,306 @@
+// Staged process activation and retirement from src/plugin/registry.rs.
+// Mailbox events and deadlines replace joins. A candidate never owns the old UI.
+namespace red.plugin
+
+/// Timers are monotonic nanoseconds. Shutdown request and grace each get two seconds.
+priv const RPC_INITIALIZE_TIMEOUT_NS: u64 = 5_000_000_000
+priv const RPC_SHUTDOWN_TIMEOUT_NS: u64 = 2_000_000_000
+priv const RPC_EDITOR_EVENTS: [str; 3] = ["editor:ready", "file:opened", "file:saved"]
+
+/// Owned exclusively by a linear PluginRecord. Move between slots and
+/// release exactly once, on Finished or when abandoning the mailbox.
+priv struct RpcSession {
+    priv program: PluginProgram
+    priv connection: RpcConnection
+}
+
+priv struct PendingRpcPlugin {
+    priv session: RpcSession
+    priv initialize_key: str
+    priv manifest: PluginPackageManifest
+    priv events: std.BTreeSet<str>
+    priv path: str
+    priv previous_metadata: Option<PluginMetadata>
+    priv command: Option<PendingRpcInvocation> = .None
+    priv notifications: Vec<std.json.Value> = []
+    priv startup: Option<(Vec<str>, bool)> = .None
+    priv notification_bytes: u64 = 0
+}
+
+priv struct ActiveRpcPlugin {
+    priv session: RpcSession
+    priv events: std.BTreeSet<str>
+    priv last_host_read: u64 = 0
+    /// The program has ended, and the editor still reads its last messages.
+    priv ended: bool = false
+    priv resources: RpcResources = RpcResources {}
+    priv command: Option<PendingRpcCommand> = .None
+}
+
+pub fn Runtime.has_pending_rpc_plugin(runtime: Runtime) -> bool {
+    for slot in runtime.registry.records {
+        if slot is .Some(record) && record.status is .Pending && is_rpc_plugin_path(record.path) { return true }
+    }
+    false
+}
+
+/// Remember command scopes, close this owner's panels then pickers, clear
+/// status text, discard watches and pending changes, cancel command and
+/// activation. Normal quarantine also notifies the user and cascades to dependents.
+pub fn Runtime.quarantine_rpc(
+    mut runtime: Runtime,
+    owner: str,
+    move error: Error
+) needs { PluginHost } {
+    let .Some(i) = lua_slot(runtime.registry, owner) else { return }
+    let assert .Some(record) = runtime.registry.records[i]
+    if record.rpc.is_none() && record.rpc_activation.is_none() { return }
+    let path = record.path.clone()
+    quarantine(mut runtime, owner, path, "runtime", error)
+}
+
+priv fn activate_initial_rpc(
+    mut runtime: Runtime,
+    name: str,
+    path: str
+) -> bool needs { PluginHost } {
+    start_rpc_path(mut runtime, name, path, .None) catch {
+        error => {
+            reject_rpc_activation(mut runtime, name, path, .None, move error)
+            true
+        },
+    }
+}
+
+priv fn start_rpc_path(
+    mut runtime: Runtime,
+    name: str,
+    path: str,
+    move previous_metadata: Option<PluginMetadata>
+) -> bool needs { PluginHost } fails { Error } {
+    let package = external_rpc_package(path) catch {
+        problem => fail Error { message: problem.message.clone() },
+    }
+    let .Some((root, manifest)) = move package else { return false }
+    start_rpc_plugin(mut runtime, name, root, manifest, path, move previous_metadata)?
+    true
+}
+
+priv fn start_rpc_plugin(
+    mut runtime: Runtime,
+    name: str,
+    root: std.path.OsPath,
+    manifest: PluginPackageManifest,
+    path: str,
+    move previous_metadata: Option<PluginMetadata>
+) needs { PluginHost } fails { Error } {
+    let assert .Some(i) = lua_slot(runtime.registry, name)
+    let assert .Some(record) = runtime.registry.records[i]
+    if record.rpc_activation.is_some() { fail Error { message: "RPC plugin `$name` is already starting" } }
+    let pending = prepare_rpc_plugin(mut runtime, name, root, manifest, path, move previous_metadata)?
+    rpc_edit_record(mut runtime.registry.records[i], move pending) { target, move candidate =>
+        target.rpc_activation = .Some(Box.new(move candidate))
+    }
+}
+
+/// Launch manifest.rpc_command from root without a shell, inheriting only
+/// the baseline and owner-granted variables. Reserve a fresh generation.
+priv fn prepare_rpc_plugin(
+    mut runtime: Runtime,
+    name: str,
+    root: std.path.OsPath,
+    manifest: PluginPackageManifest,
+    path: str,
+    move previous_metadata: Option<PluginMetadata>
+) -> PendingRpcPlugin needs { PluginHost } fails { Error } {
+    let events = validate_rpc_manifest_events(manifest)?
+    let assert .Some(rpc) = manifest.rpc
+    let id = manifest.plugin.id.as_str().to_owned()
+    let executable = manifest.rpc_command(root) ?? fail Error {
+        message: "JSON-RPC plugin `$id` has no executable for `${host_target()}`"
+    }
+    let display = executable.to_str_lossy()
+    let argv: Vec<std.bytes.Bytes> = [std.path.OsPath.into_bytes(move executable)]
+    for arg in rpc.args { argv.push(program_bytes(arg)) }
+    let environment = inherited_environment(runtime.inherited_environment_keys(name))?
+    let spec = rpc_program_spec(red.system.children.Spec {
+        argv: move argv, env: .Replace(move environment), cwd: .Some(root.clone())
+    })
+    let program = PluginPrograms.start(move spec) catch {
+        problem => fail Error { message: "failed to start RPC plugin `$display`: ${program_error(problem)}" },
+    }
+    errdefer PluginPrograms.release(program)
+    let generation = runtime.host.next_generation
+    runtime.host.next_generation += 1
+    let connection = RpcConnection.new(generation, display)
+    let key = connection.request_initialize(RpcInitializeParams.new(id), RPC_INITIALIZE_TIMEOUT_NS, std.sys.Clock.now())?
+    PendingRpcPlugin {
+        session: RpcSession { program, connection: move connection },
+        initialize_key: move key, manifest: manifest.clone(), events: move events,
+        path: path.clone(), previous_metadata: move previous_metadata
+    }
+}
+
+priv fn reload_rpc_plugin(
+    mut runtime: Runtime,
+    name: str,
+    path: str,
+    root: std.path.OsPath,
+    manifest: PluginPackageManifest,
+    move previous_metadata: Option<PluginMetadata>
+) needs { PluginHost } {
+    let original = cancel_rpc_activation(mut runtime, name)
+    let previous = if original.is_some() { move original } else { move previous_metadata }
+    let assert .Some(i) = lua_slot(runtime.registry, name)
+    if rpc_active_slot(runtime.registry, name).is_none() {
+        let record = take_record(mut runtime.registry, i)
+        if !(record.status is .Pending) { runtime.registry.pending_plugins += 1 }
+        record.kind = .JsonRpc
+        record.status = .Pending
+        record.manifest = .Some(manifest.clone())
+        put_record(mut runtime.registry, i, move record)
+        return
+    }
+    if (try start_rpc_plugin(mut runtime, name, root, manifest, path, previous.clone())) is .Err(error) {
+        reject_rpc_activation(mut runtime, name, path, move previous, move error)
+    }
+}
+
+priv fn cancel_rpc_activation(
+    mut runtime: Runtime,
+    name: str
+) -> Option<PluginMetadata> needs { Mailboxes } {
+    let i = lua_slot(runtime.registry, name)?
+    let slot = rpc_edit_record(mut runtime.registry.records[i], ()) { record, move _ =>
+        record.rpc_activation.take()
+    }
+    let .Some(boxed) = move slot else { return .None }
+    let pending = boxed.take()
+    PluginPrograms.release(pending.session.program)
+    move pending.previous_metadata
+}
+
+priv fn reject_rpc_activation(
+    mut runtime: Runtime,
+    name: str,
+    path: str,
+    move previous_metadata: Option<PluginMetadata>,
+    move error: Error
+) needs { PluginHost } {
+    if rpc_active_slot(runtime.registry, name) is .Some(i) {
+        let status = PluginStatus.ActiveWithReloadError {
+            path: plugin_display_path(path), diagnostic: move error.message
+        }
+        restore_metadata(mut runtime.registry.records[i], move previous_metadata, move status)
+    } else {
+        let stage = if error.message.contains("syntax error") { "compile" } else { "activation" }
+        quarantine(mut runtime, name, path, stage, error)
+    }
+}
+
+priv fn is_rpc_plugin_path(path: str) -> bool {
+    // Path::ends_with ignores trailing separators and dot components, but keeps ..
+    let end = path.len()
+    while end > 0 {
+        if path.byte(end - 1) == '/' { end -= 1 }
+        else if end >= 2 && path.byte(end - 1) == '.' && path.byte(end - 2) == '/' { end -= 2 }
+        else { break }
+    }
+    (std.path.file_name(path[..end]) ?? "") == red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE
+}
+
+priv fn is_rpc_package(plugin: str) -> bool needs { red.assets.plugin_manifest.Files } {
+    (external_rpc_package(plugin) ?? .None).is_some()
+}
+
+priv fn external_rpc_package(
+    plugin: str
+) -> Option<(std.path.OsPath, PluginPackageManifest)>
+needs { red.assets.plugin_manifest.Files }
+fails { red.system.publication.Error } {
+    let .Some(pair) = external_plugin_package(plugin, { _ => () })? else { return .None }
+    if pair.1.rpc.is_some() { .Some(move pair) } else { .None }
+}
+
+priv fn rpc_clear_ui(mut runtime: Runtime, owner: str) {
+    close_rpc_text_panels(mut runtime, owner)
+    close_rpc_pickers(mut runtime, owner)
+    runtime.clear_rpc_statusline(owner)
+}
+
+priv fn rpc_abort_owner(mut runtime: Runtime, owner: str) needs { Mailboxes } {
+    rpc_clear_ui(mut runtime, owner)
+    let assert .Some(i) = lua_slot(runtime.registry, owner)
+    if rpc_remove_active(mut runtime.registry, i) is .Some(plugin) {
+        PluginPrograms.release(plugin.session.program)
+    }
+    let _ = cancel_rpc_activation(mut runtime, owner)
+}
+
+priv fn rpc_remove_active(mut registry: PluginRegistry, i: u64) -> Option<ActiveRpcPlugin> {
+    rpc_edit_record(mut registry.records[i], ()) { record, move _ =>
+        let .Some(boxed) = record.rpc.take() else { return Option<ActiveRpcPlugin>.None }
+        record.registrations.commands = std.BTreeMap.new()
+        .Some(boxed.take())
+    }
+}
+
+priv fn rpc_active_slot(registry: PluginRegistry, owner: str) -> Option<u64> {
+    let i = lua_slot(registry, owner)?
+    let assert .Some(record) = registry.records[i]
+    if record.rpc.is_some() { .Some(i) } else { .None }
+}
+
+// A boxed session can be borrowed for reads. For writes, move the value
+// out and reuse its allocation. Restore it before calling other registry code.
+priv fn rpc_edit_record<T, U>(
+    mut slot: Option<PluginRecord>,
+    move value: U,
+    edit: (mut PluginRecord, move U) -> T
+) -> T {
+    let assert .Some(record) = move slot
+    let result = edit(mut record, move value)
+    slot = .Some(move record)
+    move result
+}
+
+priv fn rpc_take_active(mut registry: PluginRegistry, i: u64) -> ActiveRpcPlugin {
+    rpc_edit_record(mut registry.records[i], ()) { record, move _ =>
+        let assert .Some(boxed) = record.rpc.take()
+        let plugin = boxed.take()
+        record.rpc = .Some(move boxed)
+        move plugin
+    }
+}
+
+priv fn rpc_put_active(mut registry: PluginRegistry, i: u64, move plugin: ActiveRpcPlugin) {
+    rpc_edit_record(mut registry.records[i], move plugin) { record, move active =>
+        let assert .Some(boxed) = record.rpc.take()
+        boxed.set(move active)
+        record.rpc = .Some(move boxed)
+    }
+}
+
+// A suspended startup pass is not a dependency cycle. Retry the sorted
+// names after one of the handshakes blocking that pass has settled.
+priv fn rpc_startup_dependency(registry: PluginRegistry, names: Vec<str>) -> Option<u64> {
+    for name in names {
+        let .Some(metadata) = registry.get_metadata(name) else { continue }
+        for dependency in metadata.dependencies.keys_cloned() {
+            let .Some(i) = lua_slot(registry, dependency) else { continue }
+            if registry.records[i] is .Some(record) && record.status is .Pending
+                && record.rpc_activation.is_some() { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn defer_rpc_startup(mut registry: PluginRegistry, i: u64, move names: Vec<str>, eager: bool) {
+    rpc_edit_record(mut registry.records[i], move names) { record, move waiting =>
+        let assert .Some(boxed) = record.rpc_activation.take()
+        let pending = boxed.take()
+        pending.startup = .Some((move waiting, eager))
+        boxed.set(move pending)
+        record.rpc_activation = .Some(move boxed)
+    }
+}

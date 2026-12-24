@@ -1,0 +1,220 @@
+// Native SDK helpers from src/plugin/host_api.json, lua/mod.rs and runtime.rs.
+namespace red.plugin
+
+/// A read-only agent command may yield only the listed pure helpers.
+pub struct NativeHelper {
+    pub lua: str
+    pub native: str
+    pub readonly: bool = false
+    pub owns: Ownership = .None
+}
+
+pub const NATIVE_HELPERS: [NativeHelper; 13] = [
+    NativeHelper { lua: "snapshot.info", native: "editor_info", readonly: true },
+    NativeHelper { lua: "snapshot.viewport", native: "viewport_layout" },
+    NativeHelper { lua: "snapshot.windows", native: "windows" },
+    NativeHelper { lua: "color.blend", native: "blend_color", readonly: true },
+    NativeHelper { lua: "color.is_light", native: "is_light_color", readonly: true },
+    NativeHelper { lua: "lsp.symbol_chain", native: "document_symbol_chain", readonly: true },
+    NativeHelper { lua: "text.trim", native: "trim", readonly: true },
+    NativeHelper { lua: "text.lower", native: "lower", readonly: true },
+    NativeHelper { lua: "text.is_whitespace", native: "is_whitespace", readonly: true },
+    NativeHelper { lua: "text.byte_to_char", native: "utf8_byte_to_char_index", readonly: true },
+    NativeHelper { lua: "tree.update_directory", native: "update_directory", owns: .Use(.ClosePanel) },
+    NativeHelper { lua: "tree.status_entries", native: "status_entries" },
+    NativeHelper { lua: "diff.preview", native: "diff_preview" },
+]
+
+/// Directory updates at or below this size use eager panel rows.
+pub const EAGER_TREE_ROWS: u64 = 192
+
+priv fn call_helper(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    name: str,
+    args: [lua.Data]
+) -> lua.Data needs { PluginHost } fails { Error } {
+    match name {
+        "viewport_layout" | "windows" | "editor_info" => runtime.host.snapshots.query(name)?,
+        "update_directory" => update_directory(mut runtime, record, args)?,
+        "status_entries" => neotree_status_entries(helper_argument(args, 0))?,
+        "diff_preview" => diff_preview(args)?,
+        "document_symbol_chain" => symbol_chain(args)?,
+        "blend_color" => blend_color(args),
+        "is_light_color" => {
+            let .Some((r, g, b)) = helper_color(args, 0) else { return .Bool(false) }
+            .Bool(red.theme.Color.Rgb { r, g, b }.is_light())
+        }
+        "trim" => .String(helper_trim(helper_string(args, "red::trim")?).to_owned()),
+        "lower" => .String(red.text.buffer.lowercase_name(helper_string(args, "red::lower")?)),
+        "is_whitespace" => .Bool(helper_trim(helper_string(args, "red::is_whitespace")?).is_empty()),
+        "utf8_byte_to_char_index" => byte_to_char_index(args)?,
+        _ => fail Error { message: "unknown Red host function `red::$name`" },
+    }
+}
+
+priv fn require_readonly(operation: str, name: str) fails { Error } {
+    if operation == "helper" && native_helper(name) is .Some(helper) && helper.readonly { return }
+    fail Error { message: "read-only agent command cannot call $name" }
+}
+
+priv fn native_helper(name: str) -> Option<NativeHelper> {
+    for helper in NATIVE_HELPERS {
+        if helper.native == name { return .Some(helper.clone()) }
+    }
+    .None
+}
+
+/// Check the ClosePanel resource key before building the tree.
+priv fn update_directory(
+    mut runtime: Runtime,
+    record: PluginRecord,
+    args: [lua.Data]
+) -> lua.Data fails { Error } {
+    let .Some(helper) = native_helper("update_directory") else {
+        fail Error { message: "unknown Red host function `red::update_directory`" }
+    }
+    let spec = CallSpec {
+        name: move helper.native, lua: move helper.lua, reader: .Panel, owns: helper.owns
+    }
+    if resource_for_action(record.name, spec, args) is .Some(resource) {
+        validate_resource(resource, runtime.registry, record)?
+    }
+    let .Some(.String(id)) = helper_argument(args, 0) else {
+        fail Error { message: "Neo-tree panel update requires an id" }
+    }
+    let model = TreePanelModel.from_directory(args[1..])?
+    let call: HostCall = if model.len() <= EAGER_TREE_ROWS {
+        let rows: Vec<PanelRow> = Vec.with_capacity(model.len())
+        for i in 0..model.len() {
+            if model.row(i) is .Some(row) { rows.push(move row) }
+        }
+        .UpdatePanel { id: id.clone(), rows: move rows }
+    } else {
+        .UpdateTreePanel { id: id.clone(), model: move model }
+    }
+    enqueue_effect(mut runtime.host, .Some(record.generation),
+        .Call { owner: record.name.clone(), call: move call, reply: .None })
+    .Nil
+}
+
+priv fn neotree_status_entries(value: Option<view lua.Data>) -> lua.Data fails { Error } {
+    let .Some(index) = value else { return .Array([]) }
+    if index is .Nil | .Null { return .Array([]) }
+    let .Object(entries) = index else {
+        fail Error { message: "Neo-tree status index must be an object" }
+    }
+    let statuses: Vec<(str, str)> = []
+    for entry in entries {
+        if entry.value is .String(status) { statuses.push((entry.name.clone(), status.clone())) }
+    }
+    statuses.sort_by { left, right => left.0.cmp(right.0) }
+    let result: Vec<lua.Data> = Vec.with_capacity(statuses.len())
+    for (path, status) in move statuses {
+        result.push(.Object([
+            table_field("path", .String(move path)),
+            table_field("status", .String(move status)),
+        ]))
+    }
+    .Array(move result)
+}
+
+priv fn symbol_chain(args: [lua.Data]) -> lua.Data fails { Error } {
+    let path = "red::document_symbol_chain"
+    let symbols = required_value_array(args, 0, path)?
+    let .Some(cursor) = helper_argument(args, 1) else {
+        fail Error { message: "`$path` requires a position" }
+    }
+    let file = required_string(args, 2, path)?
+    .Array(red.plugin.document_symbols.chain(symbols, cursor, file))
+}
+
+priv fn blend_color(args: [lua.Data]) -> lua.Data {
+    if args.is_empty() { return .Nil }
+    let front = helper_color(args, 0)
+    let back = helper_color(args, 1)
+    let .Some(foreground) = front else { return args[0].clone() }
+    let .Some(background) = back else { return args[0].clone() }
+    let opacity = match helper_argument(args, 2) {
+        .Some(.Int(n)) => n.to_f64(),
+        .Some(.Float(n)) => n,
+        _ => 0.42,
+    }
+    let alpha = std.num.clamp(opacity, 0.0, 1.0)
+    .Object([table_field("Rgb", .Object([
+        table_field("b", blend_channel(foreground.2, background.2, alpha)),
+        table_field("g", blend_channel(foreground.1, background.1, alpha)),
+        table_field("r", blend_channel(foreground.0, background.0, alpha)),
+    ]))])
+}
+
+priv fn blend_channel(foreground: u8, background: u8, opacity: f64) -> lua.Data {
+    let channel = background.to_f64() + (foreground.to_f64() - background.to_f64()) * opacity
+    .Int(channel.round().to_u8().to_i64())
+}
+
+priv fn helper_color(args: [lua.Data], index: u64) -> Option<(u8, u8, u8)> {
+    color_channels(helper_argument(args, index)?)
+}
+
+priv fn color_channels(value: lua.Data) -> Option<(u8, u8, u8)> {
+    if value is .String(text) {
+        if !text.starts_with("#") || text.len() < 7 { return .None }
+        // Rust red ends when a character starts or ends inside a pair, such as in "#€€".
+        return .Some((hex_channel(text, 1)?, hex_channel(text, 3)?, hex_channel(text, 5)?))
+    }
+    let channels = value_field(value, "Rgb") ?? value_field(value, "Rgba")?
+    .Some((rgb_channel(channels, "r")?, rgb_channel(channels, "g")?, rgb_channel(channels, "b")?))
+}
+
+// Rust's from_str_radix also accepts a leading plus.
+priv fn hex_channel(text: str, at: u64) -> Option<u8> {
+    let high: u8 = if text.byte(at) == '+' { 0 } else { std.enc.hex_nibble(text.byte(at))? }
+    .Some(high * 16 + std.enc.hex_nibble(text.byte(at + 1))?)
+}
+
+priv fn rgb_channel(value: lua.Data, key: str) -> Option<u8> {
+    let .Int(n) = value_field(value, key)? else { return .None }
+    if n < 0 || n > 255 { return .None }
+    .Some(n.to_u8())
+}
+
+priv fn helper_argument(args: [lua.Data], index: u64) -> Option<view lua.Data> from { args } {
+    if index >= args.len() { return .None }
+    .Some(args[index])
+}
+
+// Borrow large patches and editor text throughout the scan.
+priv fn helper_string(args: [lua.Data], path: str) -> view str from { args } fails { Error } {
+    if !args.is_empty() && args[0] is .String(text) { return text }
+    fail Error { message: "`$path` argument 0 must be a string" }
+}
+
+priv fn byte_to_char_index(args: [lua.Data]) -> lua.Data fails { Error } {
+    let text = helper_string(args, "red::utf8_byte_to_char_index")?
+    let offset: i64 = match helper_argument(args, 1) {
+        .Some(.Int(n)) => n,
+        .Some(.Float(n)) => n.to_i64(),
+        .Some(.String(s)) => std.num.parse_i64(s) ?? 0,
+        _ => 0,
+    }
+    if offset <= 0 { return .Int(0) }
+    let index: i64 = 0
+    for (at, _) in text.char_indices() {
+        if at >= offset.to_u64() { break }
+        index += 1
+    }
+    .Int(index)
+}
+
+priv fn helper_trim(text: str) -> view str from { text } {
+    let start = text.len()
+    let end: u64 = 0
+    for (at, c) in text.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        if start == text.len() { start = at }
+        end = at + std.text.scalar_len(text.byte(at))
+    }
+    if end == 0 { return "" }
+    text[start..end]
+}

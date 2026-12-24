@@ -1,0 +1,116 @@
+// Discovery and shutdown from src/plugin/registry.rs.
+// Keep configuration in the same slot across activation, quarantine and shutdown.
+namespace red.plugin
+
+/// Metadata errors quarantine this plugin without aborting discovery.
+pub fn Runtime.add(
+    mut runtime: Runtime,
+    name: str,
+    path: str
+) needs { SourceFiles } {
+    // Interpolation forces ownership even when the caller lends a manifest ID.
+    let record = PluginRecord { name: "$name", path: path.clone(), kind: .Lua }
+    if (try inspect_plugin(mut record, mut runtime.bundled)) is .Err(error) {
+        let file = red.assets.plugin_manifest.json_metadata(std.path.OsPath.from_str(path), { _ => () })
+        let location = if file is .Some(found) { found.to_str_lossy() } else { path.clone() }
+        record.status = .Quarantined {
+            stage: "metadata", path: move location,
+            diagnostic: "failed to load plugin metadata: ${error.message}"
+        }
+        record.metadata = .Some(PluginMetadata.minimal(record.name.clone()))
+    } else {
+        runtime.registry.pending_plugins += 1
+    }
+    // Disabled entries must never shadow a configured name in lua_slot.
+    let next: Option<PluginRecord> = .Some(move record)
+    for i in 0..runtime.registry.records.len() {
+        if runtime.registry.records[i] is .Some(other) && other.status is .Disabled {
+            next = exchange_record(mut runtime.registry, i, move next)
+        }
+    }
+    runtime.registry.records.push_linear(move next)
+}
+
+/// Disabled plugins appear in status views but cannot activate.
+pub fn Runtime.add_disabled(mut runtime: Runtime, name: str, path: str) {
+    runtime.registry.records.push_linear(.Some(PluginRecord {
+        name: name.clone(), path: path.clone(), kind: .Lua, status: .Disabled
+    }))
+}
+
+/// Invoke before_exit with the final editor snapshot after initialization.
+pub fn Runtime.before_exit(
+    mut runtime: Runtime,
+    snapshot: EditorStateSnapshot
+) needs { PluginHost } fails { Error } {
+    if runtime.registry.initialized {
+        run_before_exit(mut runtime, snapshot)?
+    }
+}
+
+/// Run every teardown even if one fails. Rust leaves initialization set on error.
+pub fn Runtime.deactivate_all(mut runtime: Runtime) needs { PluginHost } fails { Error } {
+    if !runtime.registry.initialized { return }
+    if has_rpc_sessions(runtime.registry) { runtime.deactivate_rpc_plugins(std.sys.Clock.now()) }
+
+    let first: Option<Error> = .None
+    for name in active_lua_names(runtime.registry) {
+        let assert .Some(slot) = lua_slot(runtime.registry, name)
+        let result = try stop_record(mut runtime, slot)
+        if result is .Err(error) && first.is_none() {
+            first = .Some(move error)
+        }
+    }
+    if move first is .Some(error) { fail error }
+    runtime.registry.initialized = false
+}
+
+priv fn has_rpc_sessions(registry: PluginRegistry) -> bool {
+    for slot in registry.records {
+        let .Some(record) = slot else { continue }
+        if record.rpc.is_some() || record.rpc_activation.is_some() || record.rpc_retirement.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Retain probes preceding a failure so a repair is detected.
+priv fn inspect_plugin(
+    mut record: PluginRecord,
+    mut bundled: red.assets.Bundled
+) needs { SourceFiles } fails { Error } {
+    let path = std.path.OsPath.from_str(record.path)
+    record.inputs = PluginInputs {}
+    let probes: Vec<std.path.OsPath> = []
+    defer {
+        for i in 0..probes.len() { record.inputs.observe(probes[i]) }
+    }
+    if red.assets.is_bundled_plugin_specifier(record.path) {
+        if red.assets.bundled_plugin_manifest(mut bundled, record.path) is .Some(text) {
+            let package = PluginPackageManifest.from_toml(text) catch {
+                error => fail Error { message: error.message }
+            }
+            validate_script(package, path) catch { error => fail Error { message: error.message } }
+            record.metadata = .Some(PluginMetadata.from_package(package))
+            return
+        }
+    } else {
+        record.inputs.observe(path)
+        let external = external_plugin_package(record.path, { probe => probes.push(probe.clone()) }) catch {
+            error => fail Error { message: error.message }
+        }
+        if move external is .Some((_, package)) {
+            record.metadata = .Some(PluginMetadata.from_package(package))
+            if package.rpc.is_some() { record.kind = .JsonRpc }
+            record.manifest = .Some(move package)
+            return
+        }
+        let file = red.assets.plugin_manifest.json_metadata(path, { probe => probes.push(probe.clone()) })
+        if file is .Some(location) {
+            record.metadata = .Some(PluginMetadata.from_file(location)?)
+            return
+        }
+    }
+    record.metadata = .Some(PluginMetadata.minimal(record.name.clone()))
+}

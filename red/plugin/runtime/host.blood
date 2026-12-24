@@ -1,0 +1,359 @@
+// Shared editor queue and identifiers from src/plugin/runtime.rs.
+// Runtime stays on the opening thread. The registry owns all per-plugin state.
+namespace red.plugin
+
+pub bundle Loading = { SourceFiles, std.sys.Fs, lua.Vm }
+pub bundle TimerClock = { std.sys.Clock }
+pub bundle Timers = { TimerClock, std.sys.Random }
+
+/// A running turn may call any host service, including services used by
+/// lazy activation and the lifecycle hooks it runs.
+pub bundle PluginHost = { Loading, Timers, PluginClock, ProcessLaunch }
+
+/// Correlation IDs span active and staged generations. Rollback can skip
+/// unused values, while teardown and activation always get distinct IDs.
+@derive(Copy)
+priv struct Sequence { priv value: i64 = 0 }
+
+/// None means an unconditional effect, including a release. Skip other
+/// requests when their generation retires before the editor drains the queue.
+priv struct QueuedRequest {
+    priv request: Box<PluginRequest>
+    priv generation: Option<u64>
+}
+
+priv struct Running {
+    priv slot: u64
+    priv name: str
+    priv generation: u64
+}
+
+priv struct RedHost {
+    priv running: Vec<Running> = []
+    priv detached: Option<u64> = .None
+    priv delivering: u64 = 0
+    priv request_ids: Sequence = Sequence {}
+    priv picker_ids: Sequence = Sequence {}
+    priv composer_ids: Sequence = Sequence {}
+    priv next_generation: u64 = 1
+    priv next_order: u64 = 0
+    priv requests: Vec<Option<QueuedRequest>> = []
+    priv head: u64 = 0
+    /// Export effects can schedule a timer without leaving a live claim.
+    priv detached_timers: Vec<PendingTimeout> = []
+    priv next_timeout_at: Option<u64> = .None
+    priv snapshots: Snapshots = Snapshots {}
+    priv stage: Option<ReloadStage> = .None
+    // Silent until startup lends red's own log.
+    priv logger: red.system.logger.Logger = red.system.logger.Logger.disabled()
+}
+
+/// The registry and its queue share one lifetime on the editor thread.
+pub linear struct Runtime {
+    priv registry: PluginRegistry
+    priv processes: ProcessManager
+    priv bundled: red.assets.Bundled
+    priv host: RedHost
+}
+
+/// Permissions for programs come from the config, by plugin.
+pub fn Runtime.new(
+    move permissions: std.BTreeMap<str, red.config.PluginPermissions>,
+    move bundled: red.assets.Bundled
+) -> Runtime {
+    Runtime {
+        registry: PluginRegistry.new(),
+        processes: ProcessManager.new(move permissions),
+        bundled: move bundled,
+        host: RedHost {}
+    }
+}
+
+pub fn Runtime.registry(runtime: Runtime) -> view PluginRegistry from { runtime } {
+    runtime.registry
+}
+
+/// Plugins write to red's configured log. Pass a shared handle before the first one loads.
+pub fn Runtime.set_logger(mut runtime: Runtime, move logger: red.system.logger.Logger) needs { std.sys.Fs } {
+    red.system.logger.Logger.close(std.mem.replace(mut runtime.host.logger, move logger))
+}
+
+/// Final release after deactivate_all, including after a hook failure.
+pub fn Runtime.close(move runtime: Runtime) needs { lua.Vm, PluginPrograms, std.sys.Fs } {
+    let Runtime { registry, processes, host, .. } = move runtime
+    close_registry(move registry)
+    ProcessManager.shutdown(move processes)
+    let RedHost { logger, .. } = move host
+    red.system.logger.Logger.close(move logger)
+}
+
+pub fn Runtime.send_request(mut runtime: Runtime, move request: PluginRequest) {
+    enqueue_effect(mut runtime.host, .None, move request)
+}
+
+pub fn Runtime.try_recv_request(mut runtime: Runtime) -> Option<PluginRequest> {
+    while runtime.host.head < runtime.host.requests.len() {
+        let head = runtime.host.head
+        let queued = std.mem.take(mut runtime.host.requests[head])
+        runtime.host.head += 1
+        if runtime.host.head == runtime.host.requests.len() {
+            runtime.host.requests.clear()
+            runtime.host.head = 0
+        }
+        let .Some(effect) = queued else { continue }
+        if effect.generation is .Some(id) && !live_generation(runtime, id) { continue }
+        return .Some(effect.request.take())
+    }
+    .None
+}
+
+pub fn Runtime.inherited_environment_keys(runtime: Runtime, plugin_name: str) -> Vec<str> {
+    runtime.processes.inherited_environment_keys(plugin_name)
+}
+
+priv fn allocate_request_id(mut runtime: Runtime, active: PluginRecord) -> RequestId {
+    loop {
+        let value = advance_sequence(mut runtime.host.request_ids, std.i64.MAX)
+        let id = RequestId.from_raw(value)
+        if !reserved_reply(runtime, active, .Result(id)) { return id }
+    }
+}
+
+priv fn allocate_picker_handle(mut runtime: Runtime, active: PluginRecord) -> red.config.PickerHandle {
+    loop {
+        let value = advance_sequence(mut runtime.host.picker_ids, std.i32.MAX.to_i64())
+        let id = red.config.PickerHandle { value: value.to_i32() }
+        if !reserved_reply(runtime, active, .Picker(id)) { return id }
+    }
+}
+
+priv fn allocate_composer_handle(
+    mut runtime: Runtime,
+    active: PluginRecord
+) -> red.config.ComposerHandle {
+    loop {
+        let value = advance_sequence(mut runtime.host.composer_ids, std.i32.MAX.to_i64())
+        let id = red.config.ComposerHandle { value: value.to_i32() }
+        if !reserved_reply(runtime, active, .Composer(id)) { return id }
+    }
+}
+
+priv fn enqueue_effect(mut host: RedHost, generation: Option<u64>, move request: PluginRequest) {
+    let scope: Option<u64> = if generation == host.detached { .None } else { generation }
+    let effect = QueuedRequest { generation: scope, request: Box.new(move request) }
+    if host.stage.is_some() { stage_effect(mut host, .Request(move effect)) }
+    else { queue_effect(mut host, move effect) }
+}
+
+priv fn plugin_log(mut host: RedHost, message: str) needs { std.sys.Fs, TimerClock } {
+    if host.stage.is_some() { stage_effect(mut host, .Log(message.clone())) }
+    else { write_plugin_log(host, message) }
+}
+
+/// Queues the call, as the editor's own action if there is one, or answers it here
+/// (timers, programs, the clock). Dialogs keep their callbacks in the record.
+priv fn execute_call(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    move call: HostCall,
+    move handlers: Option<DialogHandlers>,
+    generation: Option<u64>
+) -> lua.Data needs { PluginHost } fails { Error } {
+    match call {
+        .SetTimeout(delay) => return .String(schedule_timeout(mut runtime.host, mut record, delay)),
+        .CancelTimeout(id) => {
+            cancel_timeout(mut runtime.host, mut record, id)
+            return .Nil
+        },
+        .MonotonicTime => return .Int(PluginClock.elapsed_ms()),
+        .SpawnProcess(options) => return .String(runtime.processes.spawn(record.name, options.clone())?),
+        .KillProcess(id) => {
+            runtime.processes.kill(record.name, id)?
+            return .Nil
+        },
+        .CancelWorkspaceSearch(id) | .CancelGitStatus(id) => {
+            if !cancel_request(runtime, mut record, id, call.label())? { return .Nil }
+        },
+        _ => {},
+    }
+    let reply = register_dialog(mut runtime, mut record, call, move handlers)
+    let effect = if editor_action(record.name, call, reply) is .Some(action) {
+        PluginRequest.Action(move action)
+    } else {
+        PluginRequest.Call { owner: record.name.clone(), call: move call, reply }
+    }
+    enqueue_effect(mut runtime.host, generation, move effect)
+    match reply {
+        .Picker(handle) => .Int(handle.value.to_i64()),
+        .Composer(handle) => .Int(handle.value.to_i64()),
+        _ => .Nil,
+    }
+}
+
+/// Reserve the ID before reading arguments. Remove the pending callback on error.
+priv fn start_request(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    spec: CallSpec,
+    args: [lua.Data],
+    move callback: Handler
+) -> RequestId needs { PluginHost } fails { Error } {
+    let id = allocate_request_id(mut runtime, record)
+    let call = read_call(spec, args, .None)?
+    if call is .OpenReadonlySplit { .. } {
+        call = qualify_split(record.name, move call)
+    }
+    record.registrations.pending_requests.insert(id, PendingRequest {
+        request: spec.name.clone(), callback: move callback
+    })
+    enqueue_effect(mut runtime.host, .Some(record.generation), .Call {
+        owner: record.name.clone(), call: move call, reply: .Result(id)
+    })
+    id
+}
+
+priv fn advance_sequence(mut sequence: Sequence, maximum: i64) -> i64 {
+    sequence.value = if sequence.value == maximum { 1 } else { sequence.value + 1 }
+    sequence.value
+}
+
+priv fn live_generation(runtime: Runtime, id: u64) -> bool {
+    for slot in runtime.registry.records {
+        if slot is .Some(record) && record.generation == id && record.plugin.is_some() { return true }
+    }
+    runtime.host.running.any { active => active.generation == id }
+}
+
+priv fn queue_effect(mut host: RedHost, move effect: QueuedRequest) {
+    // Reclaim the consumed prefix even when the editor never drains the queue completely.
+    if host.head > 0 && host.head >= host.requests.len() - host.head {
+        host.requests.retain { item => item.is_some() }
+        host.head = 0
+    }
+    host.requests.push(.Some(move effect))
+}
+
+priv fn write_plugin_log(host: RedHost, message: str) needs { std.sys.Fs, TimerClock } {
+    host.logger.log("[PLUGIN] $message")
+}
+
+priv fn reserved_reply(runtime: Runtime, active: PluginRecord, reply: Reply) -> bool {
+    if owns_reply(active.registrations, reply) { return true }
+    if runtime.host.stage is .Some(stage) && stage.previous is .Some(previous) {
+        if owns_reply(previous, reply) { return true }
+    }
+    reply_slot(runtime.registry, reply).is_some()
+}
+
+priv fn owns_reply(registrations: Registrations, reply: Reply) -> bool {
+    match reply {
+        .Result(id) => registrations.pending_requests.contains(id),
+        .Picker(handle) => registrations.pickers.contains(handle),
+        .Composer(handle) => registrations.composers.contains(handle),
+        .None => false,
+    }
+}
+
+priv fn reply_slot(registry: PluginRegistry, reply: Reply) -> Option<u64> {
+    for i in 0..registry.records.len() {
+        if registry.records[i] is .Some(record) && owns_reply(record.registrations, reply) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn register_dialog(
+    mut runtime: Runtime,
+    mut record: PluginRecord,
+    call: HostCall,
+    move handlers: Option<DialogHandlers>
+) -> Reply {
+    if call is .OpenThemeBrowser { handlers = .Some(.Picker(PickerHandlers {})) }
+    match move handlers {
+        .Some(.Picker(callbacks)) => {
+            let handle = allocate_picker_handle(mut runtime, record)
+            record.registrations.pickers.insert(handle, move callbacks)
+            .Picker(handle)
+        },
+        .Some(.Composer(callbacks)) => {
+            let handle = allocate_composer_handle(mut runtime, record)
+            record.registrations.composers.insert(handle, move callbacks)
+            .Composer(handle)
+        },
+        .None => .None,
+    }
+}
+
+priv fn cancel_request(runtime: Runtime, mut record: PluginRecord, id: RequestId, action: str)
+    -> bool fails { Error } {
+    let .Some(pending) = record.registrations.pending_requests.get_view(id) else {
+        if runtime.request_plugin(id).is_some() {
+            fail Error { message: "cannot cancel another plugin's request" }
+        }
+        return false
+    }
+    let spec = required_call(pending.request)?
+    if !(spec.cancel is .Some(name) && name == action) {
+        fail Error { message: "request type does not match $action" }
+    }
+    retire_request(mut record, id)
+    true
+}
+
+priv fn qualify_split(owner: str, move call: HostCall) -> HostCall {
+    match move call {
+        .OpenReadonlySplit { key, name, text, line, syntax, side } =>
+            .OpenReadonlySplit { key: "$owner:$key", name, text, line, syntax, side },
+        other => move other,
+    }
+}
+
+priv fn editor_action(owner: str, call: HostCall, reply: Reply) -> Option<red.config.Action> {
+    let action: red.config.Action = match call {
+        .PublishIssue { key, message, remedy } => .Messages(.PublishIssue {
+            owner: owner.clone(), key: key.clone(), message: message.clone(), remedy: remedy.clone()
+        }),
+        .ResolveIssue(key) => .Messages(.ResolveIssue { owner: owner.clone(), key: key.clone() }),
+        .Print(text) => .Messages(.Print(text.clone())),
+        .PrintWarning(text) => .Messages(.PrintWarning(text.clone())),
+        .FilePicker => .Pickers(.FilePicker),
+        .ClearSearchHighlight => .Search(.ClearSearchHighlight),
+        .RefreshDiagnostics => .Language(.RefreshDiagnostics),
+        .Refresh => .App(.Refresh),
+        .ShowDialog => .App(.ShowDialog),
+        .CloseDialog => .App(.CloseDialog),
+        .GoToDefinition => .Language(.GoToDefinition),
+        .Hover => .Language(.Hover),
+        .ShowLineDiagnostics => .Language(.ShowLineDiagnostics),
+        .ViewLogs => .Messages(.ViewLogs),
+        .ListPlugins => .Plugins(.ListPlugins),
+        .OpenThemeBrowser => {
+            let .Picker(handle) = reply else { return .None }
+            .Pickers(.ThemeBrowser(.Open(.Some(handle))))
+        },
+        .PreviewTheme(theme) => .Pickers(.PreviewTheme(theme.clone())),
+        .SetTheme(theme) => .Pickers(.SetTheme(theme.clone())),
+        .RevertTransaction(id) => .Edits(.RevertTransaction(id.clone())),
+        .OpenBuffer(name) => .Files(.OpenBuffer(name.clone())),
+        .OpenBufferById(id) => .Files(.OpenBufferById(id)),
+        _ => {
+            let event = recorded_event(call)?
+            .Messages(.Print(recorded_text(event, "Print")))
+        },
+    }
+    .Some(move action)
+}
+
+priv fn retire_request(mut record: PluginRecord, id: RequestId) {
+    if record.registrations.pending_requests.remove(id) is .Some(pending) {
+        record.retired_roots.push(handler_root(pending.callback))
+    }
+}
+
+priv fn handler_root(handler: Handler) -> lua.Handle {
+    match handler.target {
+        .Function { function, .. } => function,
+        .Task { thread, .. } => thread,
+    }
+}

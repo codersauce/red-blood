@@ -1,0 +1,183 @@
+// Push previews, upstream selection and operation feedback from src/plugin/runtime.rs.
+namespace red.plugin
+
+priv fn check_push(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let remote = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move remote)
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(remote.path(), ["init", "--bare", "-q"])?
+    git_run(root, ["init", "-q", "-b", "main"])?
+    git_run(root, ["config", "user.name", "Red Tests"])?
+    git_run(root, ["config", "user.email", "red@example.com"])?
+    git_run(root, ["remote", "add", "origin", remote.path().clone()])?
+    let file = repository.join("tracked.txt")?
+    std.sys.write_text(file, "one\n")?
+    git_run(root, ["add", "tracked.txt"])?
+    git_run(root, ["commit", "-qm", "feat: initial"])?
+    git_run(root, ["push", "-qu", "origin", "main"])?
+    let before = git_output(remote.path(), ["rev-parse", "refs/heads/main"])?
+    std.sys.write_text(file, "one\ntwo\n")?
+    git_run(root, ["commit", "-qam", "feat: add second line"])?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDashboard")?
+    dashboard_update(mut runtime, wake, { m => m.header.any({ s => s.text.contains("↑1") }) })?
+    let cancel = push_confirmation(mut runtime, wake, "y")?
+    let _ = call_picker(mut runtime, cancel, .Cancelled)?
+    std.sys.Clock.Test.advance(std.time.millis(50))
+    assert git_output(remote.path(), ["rev-parse", "refs/heads/main"])? == before
+
+    let accept = push_confirmation(mut runtime, wake, "p")?
+    accept_push(mut runtime, accept)?
+    assert_push_busy(mut runtime)
+    push_success(mut runtime, wake, false)?
+    let local = git_output(root, ["rev-parse", "HEAD"])?
+    assert git_output(remote.path(), ["rev-parse", "refs/heads/main"])? == local
+
+    git_run(root, ["branch", "--unset-upstream"])?
+    std.sys.write_text(file, "one\ntwo\nthree\n")?
+    git_run(root, ["commit", "-qam", "feat: add third line"])?
+    push_without_upstream(mut runtime, wake)?
+    let upstream = git_output(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])?
+    assert upstream.trim() == "origin/main"
+}
+
+priv fn check_user_operations(wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, NotFound, std.Malformed, std.json.Bad, std.sys.IoError } {
+    let repository = bundled_directory()?
+    defer std.r#test.TempDir.close_quiet(move repository)
+    let root = repository.path()
+    git_run(root, ["init", "-q", "-b", "main"])?
+    std.sys.write_text(repository.join("tracked.txt")?, "one\n")?
+    git_run(root, ["add", "tracked.txt"])?
+    git_initial_commit(root, "feat: initial")?
+
+    let runtime = load_git_runtime(root)?
+    defer Runtime.close(move runtime)
+    call_command(mut runtime, "GitDashboard")?
+    dashboard_update(mut runtime, wake, { _ => true })?
+    git_menu(mut runtime, "f")?
+    fetch_feedback(mut runtime, wake)?
+    git_menu(mut runtime, "P")?
+    let _ = git_effect(mut runtime, wake, { r =>
+        r is .Call { call: .UpdateOverlay { id: "git-operation-progress", lines }, .. }
+            && lines.any({ line => line.0.starts_with("Git operation failed:") })
+    })?
+    run_deactivate_all(mut runtime)?
+    assert collect_requests(mut runtime).any({ r =>
+        r is .Call { call: .RemoveOverlay("git-operation-progress"), .. }
+    })
+}
+
+priv fn push_confirmation(
+    mut runtime: Runtime,
+    wake: std.sync.Channel<bool>,
+    action: str
+) -> red.config.PickerHandle needs { GitTest } fails { Error, std.json.Bad } {
+    git_menu(mut runtime, action)?
+    let request = git_effect(mut runtime, wake, { r => r is .Call { call: .OpenConfirm { .. }, .. } })?
+    let assert .Call { call: .OpenConfirm { title, options, .. }, reply: .Picker(handle), .. } = request
+    assert title == "Push changes"
+    assert options.accept_label == .Some("Push")
+    assert options.cancel_label == .Some("Cancel")
+    let text = push_preview(options)
+    assert text.contains("main  →  origin/main")
+    assert text.contains("1 outgoing commit")
+    assert text.contains("feat: add second line")
+    handle
+}
+
+priv fn push_preview(options: red.ui.ConfirmationOptions) -> str {
+    let text = ""
+    for row in options.rows {
+        for segment in row { text.push(segment.text) }
+    }
+    text
+}
+
+priv fn accept_push(mut runtime: Runtime, handle: red.config.PickerHandle) needs { GitTest } fails { Error } {
+    let accept = red.config.PickerItem { id: "accept", label: "Push" }
+    let _ = call_picker(mut runtime, handle, .Selected(move accept))?
+}
+
+priv fn assert_push_busy(mut runtime: Runtime) needs { std.r#test.Asserts } {
+    let created = false
+    let busy = false
+    while runtime.try_recv_request() is .Some(request) {
+        match request {
+            .Call { call: .CreateOverlay { id: "git-push-progress", .. }, .. } => created = true,
+            .Call { call: .UpdateOverlayBusy { id: "git-push-progress", busy: true }, .. } => busy = true,
+            _ => {},
+        }
+    }
+    assert created && busy
+}
+
+priv fn push_success(mut runtime: Runtime, wake: std.sync.Channel<bool>, set_upstream: bool)
+    needs { GitTest } fails { Error } {
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        let done = false
+        while runtime.try_recv_request() is .Some(request) {
+            if request is .Call { call: .UpdateOverlay { id, lines }, .. } {
+                let pushed = id == "git-push-progress" && lines.any({ l => l.0.contains("✓ Pushed 1 commit") })
+                if set_upstream || pushed { done = pushed }
+            }
+        }
+        if done { return }
+        git_wake(wake)?
+    }
+    fail Error { message: "push did not report success" }
+}
+
+priv fn push_without_upstream(mut runtime: Runtime, wake: std.sync.Channel<bool>)
+    needs { GitTest } fails { Error, std.json.Bad, NotFound } {
+    git_menu(mut runtime, "r")?
+    dashboard_update(mut runtime, wake, { m => !m.header.any({ s => s.text.contains("origin/main") }) })?
+    git_menu(mut runtime, "p")?
+    choose_git(mut runtime, "Set upstream", "origin")?
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        let found: Option<red.config.PickerHandle> = .None
+        while runtime.try_recv_request() is .Some(request) {
+            if request is .Call { call: .OpenConfirm { options, .. }, reply: .Picker(handle), .. } {
+                let text = push_preview(options)
+                assert text.contains("main  →  origin/main")
+                assert text.contains("feat: add third line")
+                found = .Some(handle)
+            }
+        }
+        if found is .Some(handle) {
+            accept_push(mut runtime, handle)?
+            push_success(mut runtime, wake, true)?
+            return
+        }
+        git_wake(wake)?
+    }
+    fail Error { message: "set-upstream confirmation did not open" }
+}
+
+priv fn fetch_feedback(mut runtime: Runtime, wake: std.sync.Channel<bool>) needs { GitTest } fails { Error } {
+    let succeeded = false
+    let stopped = false
+    for _ in 0u64..GIT_WAKE_LIMIT {
+        pump_process_events(mut runtime)?
+        while runtime.try_recv_request() is .Some(request) {
+            match request {
+                .Call { call: .UpdateOverlay { id: "git-operation-progress", lines }, .. } => {
+                    if lines.any({ line => line.0 == "✓ Fetch completed" }) { succeeded = true }
+                },
+                .Call { call: .UpdateOverlayBusy { id: "git-operation-progress", busy: false }, .. } =>
+                    stopped = true,
+                _ => {},
+            }
+        }
+        if succeeded && stopped { return }
+        git_wake(wake)?
+    }
+    fail Error { message: "fetch success was not reported" }
+}

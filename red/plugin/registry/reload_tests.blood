@@ -1,0 +1,230 @@
+// Explicit and source-triggered reloads from src/plugin/registry.rs.
+// A Lua package requires its modules from the directory containing red-plugin.toml.
+namespace red.plugin
+
+test "Saved modules reload and missing imports are watched by the registry" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let path = dir.join("init.lua")?
+        let file = dir.join("greeting.lua")?
+        let manifest = dir.join("red-plugin.toml")?
+        std.sys.write_text(path, HELLO_ENTRY)?
+        runtime.add("hello", path)
+        runtime.initialize()?
+        assert registry_status(runtime, "hello")? is .Quarantined { .. }
+        assert runtime.try_recv_request() is .Some(.PluginQuarantined { .. })
+
+        std.sys.write_text(file, "return 'old'")?
+        registry_poll(mut runtime)
+        assert registry_status(runtime, "hello")? == .Active
+        assert !registry_inputs_changed(runtime, "hello")?
+
+        std.sys.write_text(file, "return 'replacement'")?
+        std.sys.write_text(manifest, "[invalid")?
+        registry_poll(mut runtime)
+        assert registry_status(runtime, "hello")? is .ActiveWithReloadError { .. }
+        assert !registry_inputs_changed(runtime, "hello")?
+        call_command(mut runtime, "Hello")?
+        std.sys.Fs.remove(manifest)?
+        registry_poll(mut runtime)
+        call_command(mut runtime, "Hello")?
+        // The queued print from the previous generation must have expired.
+        expect_registry_print(mut runtime, "replacement")
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Broken hot reload keeps the previous plugin active" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let path = registry_plugin(mut runtime, dir, "reload", registry_command("Reloaded", "old"), "")?
+        runtime.initialize()?
+        std.sys.write_text(path, BROKEN_LUA)?
+        runtime.reload()?
+        assert registry_status(runtime, "reload")? is .ActiveWithReloadError { .. }
+        runtime.execute("Reloaded")?
+        expect_registry_print(mut runtime, "old")
+    }
+}
+
+test "Reload revalidates API metadata and recovers a fixed quarantined plugin" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = registry_command("FutureCommand", "recovered")
+        let _ = registry_plugin(mut runtime, dir, "future", source,
+            r#"{"name":"future","red_api_version":"^99.0.0"}"#)?
+        runtime.initialize()?
+        runtime.reload()?
+        let _ = registry_diagnostic(runtime, "future", "version")?
+        assert runtime.command_plugin("FutureCommand").is_none()
+        expect_quarantine_notice(mut runtime, "future")
+
+        let metadata = dir.join("future/package.json")?
+        std.sys.write_text(metadata, r#"{"name":"future","red_api_version":"^0.4.0"}"#)?
+        runtime.reload()?
+        assert registry_status(runtime, "future")? == .Active
+        runtime.execute("FutureCommand")?
+        expect_registry_print(mut runtime, "recovered")
+    }
+}
+
+test "Reload keeps an active plugin whose dependency no longer fits, and recovers" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = registry_dependencies(mut runtime, dir)?
+        assert runtime.command_plugin("DependentCommand") == .Some("dependent")
+        let metadata = dir.join("dependency/package.json")?
+        std.sys.write_text(metadata, r#"{"name":"dependency","version":"2.0.0"}"#)?
+        runtime.reload()?
+        assert registry_status(runtime, "dependency")? == .Active
+        assert registry_reload_error(runtime, "dependent")?.contains("does not satisfy")
+        assert runtime.command_plugin("DependentCommand") == .Some("dependent")
+
+        std.sys.write_text(metadata, r#"{"name":"dependency","version":"1.4.0"}"#)?
+        runtime.reload()?
+        assert registry_status(runtime, "dependent")? == .Active
+        assert runtime.command_plugin("DependentCommand") == .Some("dependent")
+    }
+}
+
+test "Metadata is rolled back when an active plugin's source reload fails" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let dependency = registry_dependencies(mut runtime, dir)?
+        std.sys.write_text(dependency, BROKEN_LUA)?
+        let metadata = dir.join("dependency/package.json")?
+        std.sys.write_text(metadata, r#"{"name":"dependency","version":"2.0.0"}"#)?
+        runtime.reload()?
+
+        assert registry_status(runtime, "dependency")? is .ActiveWithReloadError { .. }
+        let assert .Some(previous) = runtime.registry().get_metadata("dependency")
+        assert previous.version == "1.2.0"
+        assert registry_status(runtime, "dependent")? == .Active
+        runtime.execute("DependentCommand")?
+        expect_registry_print(mut runtime, "dependent active")
+    }
+}
+
+test "Hot reload revalidates and recovers transitive dependents" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let root = registry_command("RootCommand", "root active")
+        let _ = registry_plugin(mut runtime, dir, "root", root,
+            r#"{"name":"root","dependencies":{"middle":"^1.0.0"}}"#)?
+        let _ = registry_plugin(mut runtime, dir, "middle", "",
+            r#"{"name":"middle","version":"1.0.0","dependencies":{"leaf":"^1.0.0"}}"#)?
+        let _ = registry_plugin(mut runtime, dir, "leaf", "", r#"{"name":"leaf","version":"1.2.0"}"#)?
+        runtime.initialize()?
+        assert runtime.command_plugin("RootCommand") == .Some("root")
+
+        let metadata = dir.join("leaf/package.json")?
+        replace_registry_file(metadata, r#"{"name":"leaf","version":"2.0.0"}"#)?
+        registry_poll(mut runtime)
+        assert registry_status(runtime, "leaf")? == .Active
+        assert registry_reload_error(runtime, "middle")?.contains("does not satisfy")
+        assert registry_status(runtime, "root")? == .Active
+        assert runtime.command_plugin("RootCommand") == .Some("root")
+        assert runtime.try_recv_request().is_none()
+
+        replace_registry_file(metadata, r#"{"name":"leaf","version":"1.4.0"}"#)?
+        registry_poll(mut runtime)
+        assert registry_status(runtime, "leaf")? == .Active
+        assert registry_status(runtime, "middle")? == .Active
+        assert registry_status(runtime, "root")? == .Active
+        runtime.execute("RootCommand")?
+        expect_registry_print(mut runtime, "root active")
+    }
+}
+
+test "Metadata-only hot reload keeps an incompatible active plugin" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = registry_command("MetadataCommand", "active")
+        let _ = registry_plugin(mut runtime, dir, "metadata", source,
+            r#"{"name":"metadata","red_api_version":"^0.4.0"}"#)?
+        runtime.initialize()?
+        let metadata = dir.join("metadata/package.json")?
+        replace_registry_file(metadata, r#"{"name":"metadata","red_api_version":"^99.0.0"}"#)?
+        registry_poll(mut runtime)
+        assert registry_reload_error(runtime, "metadata")?.starts_with("plugin requires Red host API `^99.0.0`")
+        assert runtime.command_plugin("MetadataCommand") == .Some("metadata")
+    }
+}
+
+test "Quarantined plugin with a missing dependency cannot reactivate on reload" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = registry_command("MissingDependencyCommand", "must not run")
+        let _ = registry_plugin(mut runtime, dir, "dependent", source,
+            r#"{"name":"dependent","dependencies":{"missing":"^1.0.0"}}"#)?
+        runtime.initialize()?
+        runtime.reload()?
+        assert registry_diagnostic(runtime, "dependent", "dependency")?.contains("missing required plugins")
+        assert runtime.command_plugin("MissingDependencyCommand").is_none()
+    }
+}
+
+test "Single-file Lua install activates and reloads" {
+    provide { RegistryInstallHost } { check_registry_install(false)? }
+}
+
+test "Packaged module changes activate on reload" {
+    provide { RegistryInstallHost } { check_registry_install(true)? }
+}
+
+test "Lazily activates external package with nested Lua entry" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let root = std.path.OsPath.from_str(dir.path())
+        let name = "external-husk-package"
+        let manifest = package_header(name, "External Husk Package", "0.1.0", "^0.23.0")
+        manifest.push("""
+        entry = "husk/src/main.lua"
+
+        [activation]
+        commands = ["ExternalHello"]
+        """)
+        write_file(root, "red-plugin.toml", manifest)?
+        let source = registry_command("ExternalHello", "hello from external package")
+        write_file(root, "husk/src/main.lua", source)?
+        let path = dir.join("husk/src/main.lua")?
+        runtime.add(name, path)
+        runtime.initialize()?
+        assert registry_status(runtime, name)? == .Pending
+
+        let updated = source.replace("hello from external package", "revised greeting")
+        std.sys.write_text(path, updated)?
+        registry_poll(mut runtime)
+        assert registry_status(runtime, name)? == .Pending
+        runtime.execute("ExternalHello")?
+        assert registry_status(runtime, name)? == .Active
+        expect_registry_print(mut runtime, "revised greeting")
+    }
+}

@@ -1,0 +1,316 @@
+// Command admission, completion and continuation identity from src/plugin/registry.rs.
+// A generation replaces the weak inbox pointer and a serial replaces the task ID.
+namespace red.plugin
+
+/// Starts when command/execute is queued, after any startup handshake.
+priv const RPC_COMMAND_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Identifies one command wait without keeping a retired connection alive.
+@derive(Eq)
+pub struct RpcCommandToken {
+    priv id: u64
+    priv owner: str
+    priv generation: u64
+}
+
+priv struct PendingRpcInvocation {
+    priv token: RpcCommandToken
+    priv name: str
+    priv raw_args: str
+    priv document: Option<red.text.buffer.BufferId>
+}
+
+priv struct RpcCommandExecution {
+    priv owner: str
+    priv generation: u64
+    priv params: std.json.Value
+}
+
+priv struct PendingRpcCommand {
+    priv token: RpcCommandToken
+    priv key: str
+    /// None for registry-only execution with the unavailable host.
+    priv document: Option<red.text.buffer.BufferId>
+    priv result: Option<RpcOutcome> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RpcCommandResult {
+    priv message: Option<str> = .None
+}
+
+pub fn RpcCommandToken.id(token: RpcCommandToken) -> u64 { token.id }
+
+pub fn RpcCommandToken.owner(token: RpcCommandToken) -> view str from { token } { token.owner }
+
+/// Whether this command is queued behind its plugin’s startup handshake.
+pub fn RpcCommandToken.awaits_activation(token: RpcCommandToken, registry: PluginRegistry) -> bool {
+    let .Some(i) = lua_slot(registry, token.owner) else { return false }
+    let assert .Some(record) = registry.records[i]
+    record.rpc_activation is .Some(pending) && pending.view().command is .Some(command)
+        && command.token == token
+}
+
+pub fn RpcCommandToken.is_pending(token: RpcCommandToken, registry: PluginRegistry) -> bool {
+    if token.awaits_activation(registry) { return true }
+    let .Some(i) = lua_slot(registry, token.owner) else { return false }
+    let assert .Some(record) = registry.records[i]
+    record.rpc is .Some(active) && active.view().command is .Some(command) && command.token == token
+}
+
+/// Check generation even after completion. Never resume tails on a replacement.
+pub fn RpcCommandToken.is_current(token: RpcCommandToken, registry: PluginRegistry) -> bool {
+    let .Some(i) = lua_slot(registry, token.owner) else { return false }
+    let assert .Some(record) = registry.records[i]
+    if record.rpc_activation is .Some(pending) && pending.view().session.connection.generation() == token.generation {
+        return true
+    }
+    record.rpc.is_some() && record.generation == token.generation
+}
+
+/// None leaves dispatch to the ordinary command path. One command per
+/// active connection. Startup admits one only if no event is already queued.
+pub fn Runtime.start_rpc_command(
+    mut runtime: Runtime,
+    command: str,
+    document: red.text.buffer.BufferId
+) -> Option<RpcCommandToken> needs { PluginHost } fails { Error } {
+    require_idle_registry(runtime)?
+    if runtime.command_plugin(command).is_none() && pending_command(runtime.registry, command) is .Some(i)
+        && runtime.registry.records[i] is .Some(record) && is_rpc_plugin_path(record.path) {
+        let owner = record.name.clone()
+        runtime.ensure_command_registered(command)
+        if runtime.registry.records[i] is .Some(current) && current.rpc_activation.is_some() {
+            return .Some(start_pending_rpc_command(mut runtime, owner, command, .Some(document))?)
+        }
+        return .None
+    }
+    let .Some(execution) = prepare_rpc_command(mut runtime, command) else { return .None }
+    .Some(rpc_start_active(mut runtime, move execution, .Some(document))?)
+}
+
+pub fn Runtime.rpc_command_document(
+    runtime: Runtime,
+    owner: str
+) -> Option<red.text.buffer.BufferId> {
+    let i = lua_slot(runtime.registry, owner)?
+    let assert .Some(record) = runtime.registry.records[i]
+    if record.rpc is .Some(active) && active.view().command is .Some(command) { return command.document }
+    if record.rpc_activation is .Some(pending) && pending.view().command is .Some(command) {
+        return command.document
+    }
+    .None
+}
+
+/// After lifecycle and panel events, finish commands before servicing the
+/// host inbox and flushing document events. Never broadcast command answers.
+pub fn Runtime.poll_rpc_commands(mut runtime: Runtime) needs { PluginHost } {
+    for i in 0..runtime.registry.records.len() {
+        let .Some(record) = runtime.registry.records[i] else { continue }
+        let .Some(active) = record.rpc else { continue }
+        let .Some(wait) = active.view().command else { continue }
+        if wait.result.is_none() { continue }
+
+        let plugin = rpc_take_active(mut runtime.registry, i)
+        let assert .Some(command) = plugin.command.take()
+        rpc_put_active(mut runtime.registry, i, move plugin)
+        let assert .Some(result) = move command.result
+        finish_rpc_command(mut runtime, command.token, move result)
+    }
+}
+
+/// Registry-only execution answers host requests with method_not_found.
+priv fn execute_rpc_command(
+    mut runtime: Runtime,
+    owner: str,
+    name: str,
+    raw_args: str
+) needs { PluginHost } {
+    let assert .Some(i) = rpc_active_slot(runtime.registry, owner)
+    let assert .Some(record) = runtime.registry.records[i]
+    let assert .Some(active) = record.rpc
+    let execution = rpc_command_execution_for(owner, active.view(), name, raw_args)
+    if (try rpc_start_active(mut runtime, move execution, .None)) is .Err(error) {
+        runtime.send_request(.Action(.Messages(.PrintWarning(error.message.clone()))))
+    }
+}
+
+priv fn start_pending_rpc_command(
+    mut runtime: Runtime,
+    owner: str,
+    command: str,
+    document: Option<red.text.buffer.BufferId>
+) -> RpcCommandToken fails { Error } {
+    let assert .Some(i) = lua_slot(runtime.registry, owner)
+    let assert .Some(record) = runtime.registry.records[i]
+    let assert .Some(boxed) = record.rpc_activation
+    let pending = boxed.view()
+    let name = invocation_name(command)
+    if starting_rpc_conflict(owner, name, pending.command.is_some(), !pending.notifications.is_empty()) is .Some(message) {
+        fail Error { message }
+    }
+    // Registry-only execute resolves the full input after activation.
+    // The editor's startup path splits immediately, even for legacy names.
+    let exact = document.is_none() && pending.manifest.activation.commands.contains(command)
+    let generation = pending.session.connection.generation()
+    let token = rpc_next_command_token(mut runtime.registry, owner, generation)
+    let invocation = PendingRpcInvocation {
+        token: token.clone(), name: if exact { command.clone() } else { name.to_owned() },
+        raw_args: if exact { "" } else { rpc_raw_arguments(command, name.len()) }, document
+    }
+    rpc_edit_record(mut runtime.registry.records[i], move invocation) { target, move waiting =>
+        let assert .Some(candidate) = target.rpc_activation.take()
+        let staged = candidate.take()
+        staged.command = .Some(move waiting)
+        candidate.set(move staged)
+        target.rpc_activation = .Some(move candidate)
+    }
+    move token
+}
+
+priv fn starting_rpc_conflict(
+    owner: str,
+    command: str,
+    command_waiting: bool,
+    events_waiting: bool
+) -> Option<str> {
+    let reason = if command_waiting { "already has a command waiting" }
+        else if events_waiting { "is handling the event that started it" }
+        else { return .None }
+    .Some("plugin `$owner` is still starting and $reason; run `$command` again once it is ready")
+}
+
+priv fn prepare_rpc_command(
+    mut runtime: Runtime,
+    command: str
+) -> Option<RpcCommandExecution> needs { PluginHost } {
+    runtime.ensure_command_registered(command)
+    let (owner, name, raw) = resolve_rpc_invocation(runtime, command)?
+    let i = rpc_active_slot(runtime.registry, owner)?
+    let assert .Some(record) = runtime.registry.records[i]
+    let assert .Some(active) = record.rpc
+    .Some(rpc_command_execution_for(owner, active.view(), name, raw))
+}
+
+/// Lua wins. Try the full name before splitting off opted-in arguments.
+priv fn resolve_rpc_invocation(runtime: Runtime, input: str) -> Option<(str, str, str)> {
+    let (name, registered, raw) = resolve_command(runtime.registry, input)?
+    let owner = registered.callback.owner.clone()
+    if rpc_active_slot(runtime.registry, owner).is_none() { return .None }
+    .Some((move owner, move name, move raw))
+}
+
+/// Keep raw_args verbatim alongside whitespace-split args.
+priv fn rpc_command_execution_for(
+    owner: str,
+    plugin: ActiveRpcPlugin,
+    name: str,
+    raw_args: str
+) -> RpcCommandExecution {
+    let args: Vec<std.json.Value> = []
+    for word in command_words(raw_args) { args.push(.Str(word.clone())) }
+    let params = std.json.object()
+    params.push("name", .Str(name.clone()))
+    params.push("args", .List(move args.items))
+    params.push("raw_args", .Str(raw_args.clone()))
+    RpcCommandExecution {
+        owner: owner.clone(), generation: plugin.session.connection.generation(), params: params.finish()
+    }
+}
+
+/// Keep the startup token. Unsupported arguments warn without failing activation.
+priv fn begin_activated_rpc_command(
+    mut runtime: Runtime,
+    owner: str,
+    mut plugin: ActiveRpcPlugin,
+    commands: std.BTreeMap<str, RedCommand>,
+    move command: Option<PendingRpcInvocation>,
+    now: u64
+) fails { Error } {
+    let .Some(invocation) = move command else { return }
+    if !invocation.raw_args.is_empty()
+        && !(commands.get_view(invocation.name) is .Some(registered) && registered.metadata.arguments) {
+        let warning = "unknown plugin command `${invocation.name} ${invocation.raw_args}`"
+        runtime.send_request(.Action(.Messages(.PrintWarning(move warning))))
+        return
+    }
+    let execution = rpc_command_execution_for(owner, plugin, invocation.name, invocation.raw_args)
+    let wait = begin_rpc_command(mut plugin, move execution, move invocation.token, invocation.document, now)?
+    plugin.command = .Some(move wait)
+}
+
+priv fn begin_rpc_command(
+    mut plugin: ActiveRpcPlugin,
+    move execution: RpcCommandExecution,
+    move token: RpcCommandToken,
+    document: Option<red.text.buffer.BufferId>,
+    now: u64
+) -> PendingRpcCommand fails { Error } {
+    let key = plugin.session.connection.begin_request(
+        "command/execute", move execution.params, RPC_COMMAND_TIMEOUT_NS, now
+    )?
+    PendingRpcCommand { token: move token, key: move key, document }
+}
+
+/// Ignore retired answers. A message queues Print, a remote error queues
+/// PrintWarning, invalid results and disconnects quarantine the owner.
+priv fn finish_rpc_command(
+    mut runtime: Runtime,
+    token: RpcCommandToken,
+    move result: RpcOutcome
+) needs { PluginHost } {
+    if !token.is_current(runtime.registry) { return }
+    match move result {
+        .Result(value) => {
+            let action = decode_rpc_command_result(value) catch {
+                error => return runtime.quarantine_rpc(token.owner, move error),
+            }
+            if move action is .Some(message) { runtime.send_request(.Action(move message)) }
+        },
+        .Error(error) => runtime.send_request(.Action(.Messages(.PrintWarning(rpc_error_text(error))))),
+        .Disconnected(message) => runtime.quarantine_rpc(token.owner, Error { message }),
+    }
+}
+
+/// Accept null or the strict optional-message object.
+priv fn decode_rpc_command_result(
+    value: std.json.Value
+) -> Option<red.config.Action> fails { Error } {
+    if value is .Null { return .None }
+    let result = std.json.decode<RpcCommandResult>(value.encode())
+        ?? fail Error { message: "RPC command returned an invalid result" }
+    if move result.message is .Some(message) { return .Some(.Messages(.Print(move message))) }
+    .None
+}
+
+priv fn rpc_raw_arguments(input: str, end: u64) -> str {
+    let tail: view str = input[end..]
+    for (at, c) in tail.char_indices() {
+        if !std.text.is_whitespace(c) { return tail[at..].clone() }
+    }
+    ""
+}
+
+priv fn rpc_next_command_token(mut registry: PluginRegistry, owner: str, generation: u64) -> RpcCommandToken {
+    let id = registry.next_rpc_command_id
+    registry.next_rpc_command_id += 1
+    RpcCommandToken { id, owner: owner.clone(), generation }
+}
+
+priv fn rpc_start_active(
+    mut runtime: Runtime,
+    move execution: RpcCommandExecution,
+    document: Option<red.text.buffer.BufferId>
+) -> RpcCommandToken needs { PluginHost } fails { Error } {
+    let owner = execution.owner.clone()
+    let assert .Some(i) = rpc_active_slot(runtime.registry, owner)
+    let plugin = rpc_take_active(mut runtime.registry, i)
+    defer rpc_put_active(mut runtime.registry, i, move plugin)
+    if plugin.command.is_some() { fail Error { message: "RPC plugin `$owner` is busy" } }
+    let token = rpc_next_command_token(mut runtime.registry, owner, execution.generation)
+    let wait = begin_rpc_command(mut plugin, move execution, token.clone(), document, std.sys.Clock.now())?
+    plugin.command = .Some(move wait)
+    let _ = rpc_drain_effects(mut plugin.session, std.sys.Clock.now())
+    move token
+}

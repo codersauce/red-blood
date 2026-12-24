@@ -1,0 +1,192 @@
+// What can happen while a worker looks for the servers of a file. Rust red looks for them itself and waits,
+// so no recording shows this. In the end the servers have to know the same as in Rust.
+namespace red.editor
+
+priv bundle LateHost = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.os.Libc, RenameHost,
+    red.filetype.Callback.Disabled, red.syntax.highlighter.Installation
+}
+
+priv bundle LateRoom = { std.sys.Env.Test, std.sys.Clock.Test, Clipboard.Memory, red.syntax.Trees.None }
+
+priv const ONE_SERVER: str = r#"
+theme = "mocha.json"
+[keys]
+[formatting]
+on_save = false
+[lsp]
+enabled = true
+[lsp.servers.one]
+command = "one"
+documents = [{ language_id = "zz", file_extensions = ["zz"] }]
+"#
+
+/// The server wants the text of a saved file.
+priv const READY: str = r#"{"jsonrpc":"2.0","id":0,"result":{"capabilities":{
+    "textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":true}},
+    "diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false}}}}"#
+
+priv struct LateStage {
+    priv editor: Editor
+    priv arrived: Arrived = .{}
+    priv services: Services
+}
+
+priv fn late_stage(
+    dir: str
+) -> LateStage needs { ReplayServices, std.sys.Env.TestControl } fails { Error, std.sys.IoError, red.text.buffer.Error } {
+    std.sys.Env.Test.set("HOME", dir)
+    let services = save_test_services()
+    let path = "$dir/a.zz"
+    std.sys.write_text(path, "one\n")?
+    let buffer = red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(path))?
+    let bundled = red.assets.Bundled.open() catch { std.Malformed { .. } => fail Error { message: "assets" } }
+    let config = red.config.Config.from_toml_with_overrides(mut bundled, ONE_SERVER, []) catch {
+        red.config.Error { message, .. } => fail Error { message: message.clone() }
+    }
+    let editor = Editor.test_with_size(
+        services, 80, 24, move config, move red.theme.Theme.default(), [move buffer]
+    )?
+    let template = std.sys.Fs.read("red/lsp/initialize.json")?
+    editor.connect_language_servers(red.lsp.Initialization { template: move template, process_id: 1 })
+    LateStage { editor: move editor, services: move services }
+}
+
+priv fn run(mut stage: LateStage, action: red.config.Action) needs { ReplayServices } fails { Error } {
+    let _ = stage.editor.execute(action, stage.services)?
+}
+
+/// The worker answers now.
+priv fn find_servers(mut stage: LateStage, lookup: red.lsp.Discovery) needs { ReplayServices } {
+    let found = provide { NoPrograms } {
+        try red.lsp.prepare_launches(lookup, mut red.lsp.CargoRoots.default(), .None)
+    }
+    stage.editor.attach_language_servers(lookup, move found, stage.services)
+}
+
+/// All that the server heard of the file, as "method text" once it's ready.
+priv fn heard(mut stage: LateStage, script: Mutex<StandIns>) -> Vec<str> needs { ReplayServices } fails { Error } {
+    exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+    let _ = sent_to_servers(script)
+    let assert .Ok(message) = try std.json.Value.parse(READY)
+    let line = ServerLine { server: 0, message: move message, to: .Some(1) }
+    let _ = replay_server_input(script, .Server(move line))
+    exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+    let _ = replay_server_input(script, .Wait(300))
+    exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+    let all: Vec<str> = []
+    script.with { state =>
+        for message in std.mem.take(mut state.servers[0].sent) {
+            let method = sent_method(message)
+            if method != "initialized" { all.push("$method ${sent_text(message)}") }
+        }
+    }
+    all
+}
+
+priv fn expect_heard(actual: [str], expected: [str]) needs { std.r#test.Asserts } {
+    std.r#test.assert_msg(actual == expected, "the server heard ${std.json.encode(actual.to_vec())}")
+}
+
+priv fn sent_text(message: std.json.Value) -> str {
+    let .Some(params) = message.get_view("params") else { return "" }
+    let document = params.get_view("textDocument") ?? params
+    let place: view std.json.Value = if params.get_view("contentChanges") is .Some(changes) {
+        changes.at_view(0) ?? params
+    } else if params.get_view("text").is_some() { params } else { document }
+    if place.get_view("text") is .Some(.Str(text)) { text.clone() } else { "" }
+}
+
+test "a server that comes late hears what was saved, and then what changed" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.RefreshDiagnostics))?
+            let lookups = stage.editor.take_server_lookups()
+            assert lookups.len() == 1
+            run(mut stage, .Edits(.InsertString("a ")))?
+            run(mut stage, .Files(.Save))?
+            run(mut stage, .Edits(.InsertString("b ")))?
+            run(mut stage, .Files(.Save))?
+            run(mut stage, .Edits(.InsertString("c ")))?
+            assert stage.editor.take_server_lookups().is_empty()
+            find_servers(mut stage, lookups[0])
+            expect_heard(heard(mut stage, script)?, [
+                "textDocument/didOpen a b one\n", "textDocument/didSave a b one\n",
+                "textDocument/didChange a b c one\n", "textDocument/diagnostic "
+            ])
+        }
+    }
+}
+
+test "after a failed search, red looks for the servers of a file again" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.RefreshDiagnostics))?
+            let lookups = stage.editor.take_server_lookups()
+            let broken: Result<Vec<red.lsp.ServerLaunch>, red.lsp.LspError> = .Err(.ProtocolError("no such folder"))
+            stage.editor.attach_language_servers(lookups[0], move broken, stage.services)
+            assert stage.editor.notifications.last_error is .Some(message) && message.contains("no such folder")
+            run(mut stage, .Edits(.InsertString("a ")))?
+            let again = stage.editor.take_server_lookups()
+            assert again.len() == 1
+            find_servers(mut stage, again[0])
+            expect_heard(heard(mut stage, script)?, ["textDocument/didOpen a one\n"])
+        }
+    }
+}
+
+test "a file that gets a name without servers loses the signs of its old name" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let stage = late_stage(dir.path())?
+            run(mut stage, .Language(.RefreshDiagnostics))?
+            let problem = test_problem((0, 0), (0, 3))
+            let old = document_uri("${dir.path()}/a.zz")
+            update_reports(mut stage.editor.servers.reports, old, "one", .Push, [problem.clone()])
+            run(mut stage, .Files(.SaveAs("${dir.path()}/b.zz")))?
+            let lookups = stage.editor.take_server_lookups()
+            let current = document_uri("${dir.path()}/b.zz")
+            assert document_reports(stage.editor.servers.reports, .Some(current)).is_some()
+            let _ = std.mem.replace(mut stage.editor.changes.pending, .None)
+            stage.editor.attach_language_servers(lookups[lookups.len() - 1], .Ok([]), stage.services)
+            assert document_reports(stage.editor.servers.reports, .Some(current)).is_none()
+            assert stage.editor.changes.pending is .Everything
+        }
+    }
+}
+
+test "an edit in front of a range that a server wrote backwards keeps the editor alive" {
+    let problem = test_problem((0, 6), (0, 2))
+    let reports = DiagnosticReports.default()
+    update_reports(mut reports, "file:///a.zz", "one", .Push, [problem.clone()])
+    let buffer = red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), "abcdefgh\n")
+    let before = buffer.revision()
+    buffer.replace_range_raw(red.text.undo.TextRange.new(
+        red.text.undo.TextPosition.new(0, 0), red.text.undo.TextPosition.new(0, 5)
+    ), "")
+    let edits = buffer.edits_since(before).get()?
+    let edit = edits.next().get()?
+    let _ = follow_edits(mut reports, "file:///a.zz", [.Replace(edit.to_owned())])
+    let assert .Some(document) = document_reports(reports, .Some("file:///a.zz"))
+    assert document.merged[0].range.start == red.lsp.Position { line: 0, character: 1 }
+}
+
+priv fn test_problem(start: (u64, u64), end: (u64, u64)) -> red.lsp.Diagnostic {
+    let from = "{\"line\":${start.0},\"character\":${start.1}}"
+    let to = "{\"line\":${end.0},\"character\":${end.1}}"
+    let text = "{\"message\":\"m\",\"range\":{\"start\":$from,\"end\":$to}}"
+    let assert .Ok(problem) = try std.json.decode<red.lsp.Diagnostic>(text)
+    problem
+}

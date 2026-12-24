@@ -1,0 +1,224 @@
+// Neotree search tests from src/plugin/runtime.rs.
+namespace red.plugin
+
+priv const SRC_ROW: str = r#"{"name":"src","path":"./src","kind":"directory"}"#
+priv const README_ROW: str = r#"{"name":"README","path":"./README","kind":"file","id":"./README"}"#
+priv const FOLDER_ROW: str = r#"{"name":"widgets","path":"./src/widgets","kind":"directory","id":"./src/widgets"}"#
+priv const FILE_ROW: str = r#"{"name":"widget.rs","path":"./src/widget.rs","kind":"file","id":"./src/widget.rs"}"#
+
+test "Neotree search opens inline and renders collapsed descendant matches" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTree")?
+        drain_requests(mut runtime)
+        tree_action(mut runtime, r#"{"action":"D","row":{"path":".","kind":"directory"}}"#)?
+        let assert .Call { call: .OpenPanelSearch { id, initial, prefix }, .. } = next_effect(mut runtime)?
+        assert id == "neotree" && initial == "" && prefix == "D"
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanelSearch { status, .. }, .. } && status.contains("Esc")
+        tree_action(mut runtime, r#"{"action":"search_query","text":"ui pick","row":null}"#)?
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanelSearch { status: "…", .. }, .. }
+        let directory = debounced_paths(mut runtime, true)?
+        tree_action(mut runtime, r#"{"action":"/"}"#)?
+        assert next_effect(mut runtime)? is .Call { call: .OpenPanelSearch { prefix: "/", initial: "ui pick", .. }, .. }
+        let assert .Call {
+            call: .SearchWorkspacePaths { path: ".", query: "ui pick", directories_only: false },
+            reply: .Result(old), ..
+        } = next_effect(mut runtime)?
+
+        tree_action(mut runtime, r#"{"action":"refresh","row":null}"#)?
+        let current = find_reply(mut runtime, { call => call is .SearchWorkspacePaths { .. } })?
+        drain_requests(mut runtime)
+        resolve(mut runtime, old, """
+            {"query":"ui pick","directories_only":false,"children":[],"expanded":[],"matches":[],
+            "total":0,"truncated":false,"error":null}
+            """)?
+        assert runtime.try_recv_request().is_none()
+        resolve(mut runtime, current, ui_picker_paths())?
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanelSearch { status: "1", .. }, .. }
+        let assert .Call { call: .UpdatePanel { rows, .. }, .. } = next_effect(mut runtime)?
+        assert rows.len() == 4
+        assert rows[3].id == "./src/ui/file_picker.rs"
+        assert rows[3].segments.any({ segment => segment.text == "pick" })
+        assert next_effect(mut runtime)? is .Call { call: .SelectPanelRow { row_id: "./src/ui/file_picker.rs", .. }, .. }
+
+        let root = bundled_directory()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        resolve(mut runtime, directory, path_search(root, "ui pick", true))?
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Neotree search virtualizes deep results without husk rendering" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        let root = bundled_directory()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        for index in 0u64..80 {
+            let number = padded_index(index, 3)
+            let path = root.join("group-$number/src/components/features/editor/sidebar/tests")?
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text(std.path.join(path, "needle-$number.rs"), "")?
+        }
+        call_command(mut runtime, "NeoTree")?
+        drain_requests(mut runtime)
+        tree_action(mut runtime, r#"{"action":"/","row":{"id":"."}}"#)?
+        tree_action(mut runtime, r#"{"action":"search_query","text":"needle","row":null}"#)?
+        drain_requests(mut runtime)
+        let request = debounced_paths(mut runtime, false)?
+        resolve(mut runtime, request, path_search(root, "needle", false))?
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanelSearch { status: "80+", .. }, .. }
+        let assert .Call { call: .UpdateTreePanel { model, .. }, .. } = next_effect(mut runtime)?
+        assert model.len() == 1 + 48 * 8
+        let first = model.row(8).get()?
+        assert first.id.ends_with("needle-000.rs")
+        assert first.segments.any({ segment =>
+            segment.text == "needle" && segment.semantic is .Some(style) && style.bold == .Some(true)
+        })
+        assert model.row(model.len() - 1).get()?.id.ends_with("needle-047.rs")
+        let assert .Call { call: .SelectPanelRow { row_id, .. }, .. } = next_effect(mut runtime)?
+        assert row_id == first.id
+        tree_action(mut runtime, r#"{"action":"search_keep"}"#)?
+        assert next_effect(mut runtime)? is .Call { call: .KeepPanelSearch(_), .. }
+        tree_action(mut runtime, r#"{"action":"Ctrl-x"}"#)?
+        let events = collect_requests(mut runtime)
+        assert events[0] is .Call { call: .ClosePanelSearch(_), .. }
+        assert events[events.len() - 1] is .Call { call: .SelectPanelRow { row_id: ".", .. }, .. }
+    }
+}
+
+test "Neotree search reveals real siblings and restores the original row" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTree")?
+        let root = listing_request(mut runtime, ".")?
+        drain_requests(mut runtime)
+        resolve(mut runtime, root, "{\"path\":\".\",\"entries\":[$SRC_ROW,$README_ROW]}")?
+        drain_requests(mut runtime)
+        let cases = [("search_submit", FOLDER_ROW), ("search_reveal", FILE_ROW), ("search_submit", FILE_ROW)]
+        for entry in cases {
+            let (action, target) = entry
+            widget_search(mut runtime, action)?
+            search_row(mut runtime, action, target)?
+            if action == "search_submit" && target == FILE_ROW {
+                let events = collect_requests(mut runtime)
+                assert events.any({ r =>
+                    r is .Call { call: .OpenLocation { location, .. }, .. } && location.path == "./src/widget.rs"
+                })
+                assert events.any({ r => r is .Call { call: .ClosePanel(_), .. } })
+                break
+            }
+            check_revealed_siblings(mut runtime, target)?
+        }
+    }
+}
+
+test "Neotree directory search and persistent filter have distinct modes" {
+    provide { BundledHost, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_bundled(mut runtime, "neotree")?
+        call_command(mut runtime, "NeoTree")?
+        drain_requests(mut runtime)
+        tree_action(mut runtime, r#"{"action":"D","row":null}"#)?
+        assert next_effect(mut runtime)? is .Call { call: .OpenPanelSearch { prefix: "D", .. }, .. }
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanelSearch { status, .. }, .. } && status.contains("Esc")
+        tree_action(mut runtime, r#"{"action":"search_cancel","row":null}"#)?
+        assert next_effect(mut runtime)? is .Call { call: .ClosePanelSearch(_), .. }
+        assert next_effect(mut runtime)? is .Call { call: .UpdatePanel { .. }, .. }
+        tree_action(mut runtime, r#"{"action":"f","row":null}"#)?
+        assert next_effect(mut runtime)? is .Call { call: .OpenPanelSearch { prefix: "f", .. }, .. }
+        tree_action(mut runtime, r#"{"action":"search_query","text":"src"}"#)?
+        drain_requests(mut runtime)
+        tree_action(mut runtime, """
+            {"action":"search_submit","row":{"path":"./src","kind":"directory"},"text":"src"}
+            """)?
+        assert next_effect(mut runtime)? is .Call { call: .KeepPanelSearch(_), .. }
+    }
+}
+
+priv fn path_search(root: std.r#test.TempDir, query: str, directories: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let cache = red.system.workspace_paths.TreePathCache.new()
+    defer red.system.workspace_paths.TreePathCache.close(move cache)
+    let paths = cache.for_root(std.path.OsPath.from_str(root.path()))
+    defer red.system.workspace_paths.TreePaths.close(move paths)
+    std.json.encode(paths.search(query, directories))
+}
+
+priv fn debounced_paths(mut runtime: Runtime, directory: bool) -> RequestId
+    needs { PluginHost, std.sys.Clock.TestControl, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    std.sys.Clock.Test.advance(std.time.millis(75))
+    notify_due_timers(mut runtime)?
+    let assert .Call {
+        call: .SearchWorkspacePaths { directories_only, .. }, reply: .Result(id), ..
+    } = next_effect(mut runtime)?
+    if directory { assert directories_only }
+    id
+}
+
+priv fn ui_picker_paths() -> str {
+    """
+        {"query":"ui pick","directories_only":false,"children":[{"path":".",
+        "entries":[{"name":"src","path":"./src","kind":"directory"}],"truncated":false},
+        {"path":"./src","entries":[{"name":"ui","path":"./src/ui","kind":"directory"}],
+        "truncated":false},{"path":"./src/ui","entries":[{"name":"file_picker.rs",
+        "path":"./src/ui/file_picker.rs","kind":"file"}],"truncated":false}],"expanded":[".",
+        "./src","./src/ui"],"matches":[{"path":"./src/ui/file_picker.rs","ranges":[[5,9]]}],
+        "total":1,"truncated":false,"error":null}
+        """
+}
+
+priv fn search_row(mut runtime: Runtime, action: str, row: str) needs { PluginHost } fails { Error, std.json.Bad } {
+    tree_action(mut runtime, "{\"action\":\"$action\",\"row\":$row}")?
+}
+
+priv fn widget_search(mut runtime: Runtime, action: str)
+    needs { PluginHost, std.sys.Clock.TestControl, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    search_row(mut runtime, "/", README_ROW)?
+    tree_action(mut runtime, r#"{"action":"search_query","text":"widget"}"#)?
+    drain_requests(mut runtime)
+    search_row(mut runtime, action, README_ROW)?
+    assert runtime.try_recv_request().is_none()
+    let request = debounced_paths(mut runtime, false)?
+    resolve(mut runtime, request, """
+        {"query":"widget","directories_only":false,"total":2,"truncated":false,
+        "children":[{"path":".","entries":[$SRC_ROW]},{"path":"./src","entries":[$FOLDER_ROW,$FILE_ROW]}],
+        "expanded":[".","./src"],"matches":[{"path":"./src/widgets","ranges":[]},
+        {"path":"./src/widget.rs","ranges":[]}]}
+        """)?
+    drain_requests(mut runtime)
+}
+
+priv fn check_revealed_siblings(mut runtime: Runtime, target: str)
+    needs { PluginHost, std.r#test.Asserts } fails { Error, NotFound, std.json.Bad } {
+    assert next_effect(mut runtime)? is .Call { call: .ClosePanelSearch(_), .. }
+    if target == FOLDER_ROW {
+        let listing = listing_request(mut runtime, "./src")?
+        drain_requests(mut runtime)
+        resolve(mut runtime, listing, """
+            {"path":"./src","entries":[$FOLDER_ROW,$FILE_ROW,
+            {"name":"other.rs","path":"./src/other.rs","kind":"file"}]}
+            """)?
+    }
+    let events = collect_requests(mut runtime)
+    assert events.any({ r =>
+        r is .Call { call: .UpdatePanel { rows, .. }, .. }
+            && rows.any({ row => row.id == "./README" }) && rows.any({ row => row.id == "./src/other.rs" })
+    })
+    let assert .Call { call: .SelectPanelRow { row_id, .. }, .. } = events[events.len() - 1]
+    let row = std.json.Value.parse(target)?
+    assert row.get("path")? == .Str(row_id.clone())
+    search_row(mut runtime, "/", target)?
+    tree_action(mut runtime, r#"{"action":"search_query","text":"other"}"#)?
+    drain_requests(mut runtime)
+    search_row(mut runtime, "search_cancel", README_ROW)?
+    let cancelled = collect_requests(mut runtime)
+    let assert .Call { call: .SelectPanelRow { row_id: id, .. }, .. } = cancelled[cancelled.len() - 1]
+    assert row.get("id")? == .Str(id.clone())
+}

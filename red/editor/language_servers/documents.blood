@@ -2,17 +2,20 @@
 // Red finds a file's servers on a worker, so opening one can finish later than in Rust.
 namespace red.editor
 
-/// Opens the active document if necessary and asks for its diagnostics.
-priv fn request_diagnostics(mut editor: Editor, services: Services) needs { ServerDocuments } fails { Error } {
-    let index = active_index(editor.documents)
+/// Opens the document if necessary and asks for its diagnostics.
+priv fn request_diagnostics(
+    mut editor: Editor,
+    index: u64,
+    services: Services
+) needs { ServerDocuments } fails { Error } {
     let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
     let .Some(uri) = learn_uri(mut editor.servers, buffer)? else { return }
     if (try open_server_document(mut editor.servers, buffer, uri)) is .Err(error) {
         report_server_failure(mut editor.notifications, error, services.now.monotonic)
         return
     }
-    if buffer.file is .Some(file) && editor.servers.manager.resolve_document(file).is_none() {
-        change_name(mut editor.servers, buffer.id()) { mut name => name.wants_diagnostics = true }
+    if buffer.file is .Some(file) && editor.servers.manager.is_discovering(file) {
+        let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.wants_diagnostics = true }
     }
     pull_diagnostics(mut editor, uri, services)
 }
@@ -61,27 +64,59 @@ pub fn Editor.attach_language_servers(
     move result: Result<Vec<red.lsp.ServerLaunch>, red.lsp.LspError>,
     services: Services
 ) needs { std.sys.Clock } {
-    if !editor.servers.manager.attach(lookup.file, lookup.ticket, move result) { return }
+    let failed = false
+    let without_servers = false
+    match result {
+        .Ok(launches) => without_servers = launches.is_empty(),
+        .Err(error) => {
+            failed = true
+            report_server_failure(mut editor.notifications, error, services.now.monotonic)
+            note_change(mut editor.changes, .Cursor)
+        },
+    }
+    let attached = editor.servers.manager.attach(lookup.file, lookup.ticket, move result)
+    if !attached && !failed && !without_servers { return }
     for index in 0..editor.documents.buffers.len() {
         let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
         if buffer.file != .Some(lookup.file.clone()) { continue }
         let .Some(known) = known_uri(editor.servers, buffer) else { continue }
         let uri = known.to_owned()
-        if !editor.servers.opened.contains(uri) { continue }
-        if (try editor.servers.manager.did_open(lookup.file, buffer)) is .Err(error) {
-            report_server_failure(mut editor.notifications, error, services.now.monotonic)
+        if failed {
+            // The next change or request looks for them again.
+            let _ = editor.servers.opened.remove(uri)
             continue
         }
-        let saved = change_name(mut editor.servers, buffer.id()) { mut name => std.mem.replace(mut name.saved, false) }
-        if saved == .Some(true) && (try editor.servers.manager.did_save(lookup.file, buffer)) is .Err(error) {
-            report_lost_save(mut editor.notifications, error, services.now.monotonic)
+        if !editor.servers.opened.contains(uri) { continue }
+        let saved = change_name(mut editor.servers, buffer.id()) { mut name => name.saved.take() }
+        if (move saved ?? .None) is .Some(text) {
+            let told = try tell_past_save(mut editor.servers.manager, lookup.file, buffer, text, services.buffer_ids)
+            if told is .Err(error) { report_lost_save(mut editor.notifications, error, services.now.monotonic) }
+        } else if (try editor.servers.manager.did_open(lookup.file, buffer)) is .Err(error) {
+            // Other servers of the file may be fine, so go on.
+            report_server_failure(mut editor.notifications, error, services.now.monotonic)
         }
-        forget_foreign_reports(mut editor.servers, buffer.id(), lookup.file, uri)
+        if forget_foreign_reports(mut editor.servers, buffer.id(), lookup.file, uri) {
+            note_change(mut editor.changes, .Everything)
+        }
         let wanted = change_name(mut editor.servers, buffer.id()) { mut name =>
             std.mem.replace(mut name.wants_diagnostics, false)
         }
         if wanted == .Some(true) { pull_diagnostics(mut editor, uri, services) }
     }
+}
+
+/// The servers learn what was saved and then what changed since, as if they had been there.
+priv fn tell_past_save(
+    mut manager: red.lsp.LspManager<()>,
+    file: str,
+    buffer: red.text.buffer.Buffer,
+    text: rope.Rope,
+    ids: red.text.buffer.BufferIds
+) needs { std.sys.Clock } fails { red.lsp.LspError } {
+    if buffer.contents_snapshot() == text { return manager.did_save(file, buffer)? }
+    let saved = red.text.buffer.Buffer.embedded(ids, text.to_str())
+    manager.did_save(file, saved)?
+    manager.did_change(file, buffer)?
 }
 
 /// A file has another name now. Its servers see one document close and another one open.
@@ -103,11 +138,11 @@ priv fn sync_server_identity(
     let .Some(uri) = current else { return }
     let assert .Some(file) = buffer.file
     if previous.is_some() {
-        change_name(mut editor.servers, buffer.id()) { mut name => name.renamed = true }
+        let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.renamed = true }
     }
     open_server_document(mut editor.servers, buffer, uri) catch { error => fail server_error(error) }
-    if !(editor.servers.lookups.any { lookup => lookup.file == file }) {
-        forget_foreign_reports(mut editor.servers, buffer.id(), file, uri)
+    if !editor.servers.manager.is_discovering(file) {
+        let _ = forget_foreign_reports(mut editor.servers, buffer.id(), file, uri)
     }
 }
 
@@ -137,13 +172,14 @@ priv fn notify_server_saved(mut editor: Editor, index: u64, now: u64) needs { Se
     let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
     let .Some(file) = buffer.file else { return }
     let .Ok(.Some(uri)) = try learn_uri(mut editor.servers, buffer) else { return }
-    let result = try {
-        open_server_document(mut editor.servers, buffer, uri)?
-        editor.servers.manager.did_save(file, buffer)?
-    }
-    if result is .Err(error) { report_lost_save(mut editor.notifications, error, now) }
-    if editor.servers.manager.resolve_document(file).is_none() {
-        let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.saved = true }
+    // Even if one server refuses to open the file, the others hear of the save.
+    let opened = try open_server_document(mut editor.servers, buffer, uri)
+    let saved = try editor.servers.manager.did_save(file, buffer)
+    let failure = if opened is .Err(_) { opened } else { saved }
+    if failure is .Err(error) { report_lost_save(mut editor.notifications, error, now) }
+    if editor.servers.manager.is_discovering(file) {
+        let text = buffer.contents_snapshot().to_owned()
+        let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.saved = .Some(text.clone()) }
     }
 }
 
@@ -152,11 +188,16 @@ priv fn report_lost_save(mut notifications: Notifications, error: red.lsp.LspErr
     set_notification_message(mut notifications, .Warning, .Some(move message), now)
 }
 
-priv fn forget_foreign_reports(mut servers: LanguageServers, id: red.text.buffer.BufferId, file: str, uri: str) {
+/// True if signs have to go from the screen.
+priv fn forget_foreign_reports(
+    mut servers: LanguageServers,
+    id: red.text.buffer.BufferId,
+    file: str,
+    uri: str
+) -> bool {
     let renamed = change_name(mut servers, id) { mut name => std.mem.replace(mut name.renamed, false) }
-    if renamed == .Some(true) {
-        keep_reports_of(mut servers.reports, uri, servers.manager.attachment_sources_for_file(file))
-    }
+    renamed == .Some(true)
+        && keep_reports_of(mut servers.reports, uri, servers.manager.attachment_sources_for_file(file))
 }
 
 priv fn change_name<R>(

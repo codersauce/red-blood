@@ -1,0 +1,343 @@
+// TextDiff::from_slices for src/plugin/workspace/diff.rs. Adapted from
+// red/editing/diff.blood (similar 2.6.0). Workspace comparisons use borrowed
+// tokens and the default configuration, which has no clock deadline.
+namespace red.plugin
+
+@derive(Copy)
+priv struct DiffToken {
+    priv text: view str
+}
+
+impl Eq for DiffToken {
+    fn eq(a: DiffToken, b: DiffToken) -> bool { a.text == b.text }
+}
+
+// similar identifies distinct tokens once for long inputs.
+priv const IDENTIFY_THRESHOLD: u64 = 100
+
+@derive(Copy)
+priv struct IndexedToken {
+    priv index: u64
+    priv hash: u64
+    priv text: view str
+}
+
+// Empty ranges distinguish insertions and deletions from replacements.
+@derive(Copy)
+priv struct DiffOp {
+    priv equal: bool
+    priv old: red.editing.HunkRange
+    priv new: red.editing.HunkRange
+}
+
+// The two searches reuse their diagonal endpoints across all recursive splits.
+priv struct Myers {
+    priv forward: Vec<u64>
+    priv backward: Vec<u64>
+    priv ops: Vec<DiffOp> = []
+}
+
+priv fn diff_slices(old: [DiffToken], new: [DiffToken]) -> Vec<DiffOp> {
+    if old.len() > IDENTIFY_THRESHOLD || new.len() > IDENTIFY_THRESHOLD {
+        let numbers = identify_distinct(old, new)
+        let ids = numbers.view_of()
+        return capture_slices(ids[..old.len()], ids[old.len()..])
+    }
+    capture_slices(old, new)
+}
+
+// Number borrowed tokens together. Ordering by hash avoids owning keys or
+// relying on a random seed. The text breaks ties so collisions stay exact.
+priv fn identify_distinct(old: [DiffToken], new: [DiffToken]) -> Vec<u64> {
+    let tokens: Vec<IndexedToken> = Vec.with_capacity(old.len() + new.len())
+    for side in [old, new] {
+        for token in side {
+            let index = tokens.len()
+            tokens.push(IndexedToken { index, hash: std.hash.wyhash(token.text, 0), text: token.text })
+        }
+    }
+    tokens.sort_unstable_by { a, b =>
+        if a.hash == b.hash { std.text.cmp(a.text, b.text) } else { a.hash.cmp(b.hash) }
+    }
+
+    let numbers: Vec<u64> = Vec.filled(tokens.len(), 0)
+    let id: u64 = 0
+    for i in 0..tokens.len() {
+        if i > 0 && (tokens[i].hash != tokens[i - 1].hash || tokens[i].text != tokens[i - 1].text) {
+            id += 1
+        }
+        numbers[tokens[i].index] = id
+    }
+    numbers
+}
+
+priv fn capture_slices<T: Eq>(old: [T], new: [T]) -> Vec<DiffOp> {
+    let size = 2 * max_d(old.len(), new.len())
+    let search = Myers {
+        forward: Vec.filled(size, 0),
+        backward: Vec.filled(size, 0)
+    }
+    search.conquer(old, new, 0, 0)
+    capture_diff(old, new, move search.ops)
+}
+
+priv fn diff_op(
+    equal: bool,
+    old_start: u64,
+    old_end: u64,
+    new_start: u64,
+    new_end: u64
+) -> DiffOp {
+    DiffOp {
+        equal,
+        old: red.editing.HunkRange { start: old_start, end: old_end },
+        new: red.editing.HunkRange { start: new_start, end: new_end }
+    }
+}
+
+priv fn diff_equal(old: u64, new: u64, len: u64) -> DiffOp {
+    diff_op(true, old, old + len, new, new + len)
+}
+
+priv fn common_prefix_len<T: Eq>(old: [T], new: [T]) -> u64 {
+    let len = std.num.min(old.len(), new.len())
+    for i in 0..len {
+        if old[i] != new[i] { return i }
+    }
+    len
+}
+
+priv fn common_suffix_len<T: Eq>(old: [T], new: [T]) -> u64 {
+    let len = std.num.min(old.len(), new.len())
+    for i in 0..len {
+        if old[old.len() - i - 1] != new[new.len() - i - 1] { return i }
+    }
+    len
+}
+
+// Both searches need ceil((n + m) / 2) steps and one extra diagonal.
+priv fn max_d(n: u64, m: u64) -> u64 {
+    (n + m + 1) / 2 + 1
+}
+
+priv fn Myers.conquer<T: Eq>(
+    mut search: Myers,
+    old: [T],
+    new: [T],
+    old_start: u64,
+    new_start: u64
+) {
+    let prefix = common_prefix_len(old, new)
+    let suffix = common_suffix_len(old[prefix..], new[prefix..])
+    if prefix > 0 { search.ops.push(diff_equal(old_start, new_start, prefix)) }
+
+    let left = old[prefix..old.len() - suffix]
+    let right = new[prefix..new.len() - suffix]
+    let old_from = old_start + prefix
+    let new_from = new_start + prefix
+    let old_end = old_from + left.len()
+    let new_end = new_from + right.len()
+    if left.is_empty() || right.is_empty() {
+        if !left.is_empty() || !right.is_empty() {
+            search.ops.push(diff_op(false, old_from, old_end, new_from, new_end))
+        }
+    } else if search.find_middle_snake(left, right) is .Some((x, y)) {
+        search.conquer(left[..x], right[..y], old_from, new_from)
+        search.conquer(left[x..], right[y..], old_from + x, new_from + y)
+    } else {
+        // similar falls back to replacing the unresolved middle.
+        search.ops.push(diff_op(false, old_from, old_end, new_from, new_from))
+        search.ops.push(diff_op(false, old_from, old_from, new_from, new_end))
+    }
+    if suffix > 0 { search.ops.push(diff_equal(old_end, new_end, suffix)) }
+}
+
+priv fn Myers.find_middle_snake<T: Eq>(
+    mut search: Myers,
+    old: [T],
+    new: [T]
+) -> Option<(u64, u64)> {
+    let offset = search.forward.len() / 2
+    search.forward[offset + 1] = 0
+    search.backward[offset + 1] = 0
+    for depth in 0..max_d(old.len(), new.len()) {
+        let d = depth.to_i64()
+        if advance_snakes(old, new, mut search.forward, search.backward, d, false) is .Some((x, y)) {
+            return .Some((x, y))
+        }
+        if advance_snakes(old, new, mut search.backward, search.forward, d, true) is .Some((x, y)) {
+            return .Some((old.len() - x, new.len() - y))
+        }
+    }
+    .None
+}
+
+// A snake follows equal tokens at no cost. Visit diagonals in descending
+// order for the same tie breaks as similar. Odd edit distances meet on the
+// forward pass, even ones on the backward pass.
+priv fn advance_snakes<T: Eq>(
+    old: [T],
+    new: [T],
+    mut path: Vec<u64>,
+    other: [u64],
+    d: i64,
+    backward: bool
+) -> Option<(u64, u64)> {
+    let delta = old.len().to_i64() - new.len().to_i64()
+    let odd = (delta & 1) == 1
+    let offset = (path.len() / 2).to_i64()
+    let k = d
+    while k >= -d {
+        let i = (offset + k).to_u64()
+        let x = if k == -d || (k != d && path[i - 1] < path[i + 1]) {
+            path[i + 1]
+        } else { path[i - 1] + 1 }
+        let y = (x.to_i64() - k).to_u64()
+        let advance: u64 = if x >= old.len() || y >= new.len() {
+            0
+        } else if backward {
+            common_suffix_len(old[..old.len() - x], new[..new.len() - y])
+        } else {
+            common_prefix_len(old[x..], new[y..])
+        }
+        path[i] = x + advance
+        let opposite = delta - k
+        let radius = if backward { d } else { d - 1 }
+        if odd != backward && opposite.abs() <= radius
+            && path[i] + other[(offset + opposite).to_u64()] >= old.len() {
+            if backward { return .Some((x + advance, y + advance)) }
+            return .Some((x, y))
+        }
+        k -= 2
+    }
+    .None
+}
+
+// Compact visits deletions first, then insertions. Replace finally folds
+// consecutive equalities and pairs adjacent edits into one replacement.
+priv fn capture_diff<T: Eq>(
+    old: [T],
+    new: [T],
+    move ops: Vec<DiffOp>
+) -> Vec<DiffOp> {
+    let deletes = cleanup_diff_ops(old, new, move ops, false)
+    let inserts = cleanup_diff_ops(old, new, move deletes, true)
+    let result: Vec<DiffOp> = []
+    for op in inserts {
+        if result.is_empty() || result[result.len() - 1].equal != op.equal {
+            result.push(op)
+        } else {
+            let last = result.len() - 1
+            if op.old.start != op.old.end { result[last].old = join_ranges(result[last].old, op.old) }
+            if op.new.start != op.new.end { result[last].new = join_ranges(result[last].new, op.new) }
+        }
+    }
+    result
+}
+
+priv fn join_ranges(
+    first: red.editing.HunkRange,
+    second: red.editing.HunkRange
+) -> red.editing.HunkRange {
+    if first.start == first.end { return second }
+    red.editing.HunkRange { start: first.start, end: first.end + (second.end - second.start) }
+}
+
+// Two stacks keep the neighbors at their ends while the current edit moves.
+// Swapping an insert and a delete leaves their original offsets untouched.
+priv fn cleanup_diff_ops<T: Eq>(
+    old: [T],
+    new: [T],
+    move pending: Vec<DiffOp>,
+    inserts: bool
+) -> Vec<DiffOp> {
+    let done: Vec<DiffOp> = []
+    pending.reverse()
+    while (try pending.pop()).ok() is .Some(op) {
+        let edit = op
+        if !op.equal && (op.old.start == op.old.end) == inserts {
+            shift_diff_ops_up(old, new, mut edit, mut done, mut pending)
+            shift_diff_ops_down(old, new, mut edit, mut done, mut pending)
+        }
+        done.push(edit)
+    }
+    done
+}
+
+priv fn shift_diff_ops_up<T: Eq>(
+    old: [T],
+    new: [T],
+    mut edit: DiffOp,
+    mut done: Vec<DiffOp>,
+    mut pending: Vec<DiffOp>
+) {
+    while !done.is_empty() {
+        let last = done.len() - 1
+        let prev = done[last]
+        if !prev.equal {
+            if (prev.old.start == prev.old.end) == (edit.old.start == edit.old.end) {
+                edit.old.end = prev.old.end + (edit.old.end - edit.old.start)
+                edit.new.end = prev.new.end + (edit.new.end - edit.new.start)
+                edit.old.start = prev.old.start
+                edit.new.start = prev.new.start
+            } else { pending.push(prev) }
+            done.truncate(last)
+            continue
+        }
+        // similar compares the edit's new range even for a deletion, where
+        // that range is empty and no shift across equality can occur.
+        let n = common_suffix_len(old[prev.old.start..prev.old.end], new[edit.new.start..edit.new.end])
+        if n == 0 { break }
+        if !pending.is_empty() && pending[pending.len() - 1].equal {
+            let next = pending.len() - 1
+            pending[next].old.start -= n
+            pending[next].new.start -= n
+        } else {
+            pending.push(diff_equal(prev.old.end - n, edit.new.end - n, n))
+        }
+        edit.old.start -= n
+        edit.old.end -= n
+        edit.new.start -= n
+        edit.new.end -= n
+        done[last].old.end -= n
+        done[last].new.end -= n
+        if done[last].old.end == prev.old.start { done.truncate(last) }
+    }
+}
+
+priv fn shift_diff_ops_down<T: Eq>(
+    old: [T],
+    new: [T],
+    mut edit: DiffOp,
+    mut done: Vec<DiffOp>,
+    mut pending: Vec<DiffOp>
+) {
+    while !pending.is_empty() {
+        let last = pending.len() - 1
+        let next = pending[last]
+        if !next.equal {
+            if (next.old.start == next.old.end) == (edit.old.start == edit.old.end) {
+                edit.old.end += next.old.end - next.old.start
+                edit.new.end += next.new.end - next.new.start
+            } else { done.push(next) }
+            pending.truncate(last)
+            continue
+        }
+        let n = common_prefix_len(old[next.old.start..next.old.end], new[edit.new.start..edit.new.end])
+        if n == 0 { break }
+        if !done.is_empty() && done[done.len() - 1].equal {
+            let prev = done.len() - 1
+            done[prev].old.end += n
+            done[prev].new.end += n
+        } else {
+            done.push(diff_equal(next.old.start, edit.new.start, n))
+        }
+        edit.old.start += n
+        edit.old.end += n
+        edit.new.start += n
+        edit.new.end += n
+        pending[last].old.start += n
+        pending[last].new.start += n
+        if pending[last].old.start == next.old.end { pending.truncate(last) }
+    }
+}

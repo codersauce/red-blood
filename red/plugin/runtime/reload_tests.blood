@@ -1,0 +1,413 @@
+// Transactional activation, migration and effect ordering from src/plugin/runtime.rs.
+// Lua teardown errors and multi-plugin listener order follow fixtures/lifecycle.jsonl.
+namespace red.plugin
+
+priv const BROKEN_ACTIVATION: str = """
+    red.lifecycle("activate", function()
+        red.ui.message("must not leak")
+        red.config.read("cwd", function() end)
+        red.time.set_timeout(0)
+        error("broken")
+    end)
+    """
+
+test "Transactional reload uses explicit state migration hooks" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "stateful", """
+            red.lifecycle("activate", function() red.state.value = "preserved" end)
+            red.lifecycle("state_export", function() return red.state.value end)
+            """)?
+        load_test_plugin(mut runtime, "stateful", """
+            red.lifecycle("state_import", function(_, saved) red.state.value = saved end)
+            red.command{name="Migrated", run=function() red.ui.message(red.state.value or "missing") end}
+            """)?
+        call_command(mut runtime, "Migrated")?
+        expect_print(mut runtime, "preserved")
+    }
+}
+
+test "Annotated lifecycle state migration preserves reload order" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "migration", """
+            red.lifecycle("state_export", function() return "preserved" end)
+            red.lifecycle("deactivate", function() red.ui.message("old teardown") end)
+            """)?
+        load_test_plugin(mut runtime, "migration", """
+            red.lifecycle("activate", function() red.ui.message("new activation") end)
+            red.lifecycle("state_import", function(_, saved) red.ui.message(saved) end)
+            """)?
+        expect_print(mut runtime, "old teardown")
+        expect_print(mut runtime, "new activation")
+        expect_print(mut runtime, "preserved")
+    }
+}
+
+test "Teardown and replacement have distinct callback IDs" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "reload", """
+            red.lifecycle("deactivate", function() red.config.read("cwd", function() end) end)
+            """)?
+        load_test_plugin(mut runtime, "reload", """
+            red.lifecycle("activate", function()
+                red.config.read("cwd", function() red.ui.message("new generation") end)
+            end)
+            """)?
+        let old = expect_config(mut runtime, "cwd")
+        let new = expect_config(mut runtime, "cwd")
+        assert old != new
+        assert !answer_request(mut runtime, old, .Null)?
+        assert answer_request(mut runtime, new, .Null)?
+        expect_print(mut runtime, "new generation")
+    }
+}
+
+test "Successful reload commits old teardown before replacement activation and import" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "reload-order", """
+            red.lifecycle("activate", function() red.state.value = "preserved" end)
+            red.lifecycle("state_export", function() return red.state.value end)
+            red.lifecycle("deactivate", function() red.ui.close_panel("shared-panel") end)
+            """)?
+        load_test_plugin(mut runtime, "reload-order", """
+            red.lifecycle("activate", function()
+                red.ui.create_panel("shared-panel", {side="right", width=32, title="Replacement"})
+            end)
+            red.lifecycle("state_import", function(_, saved) red.ui.message("import:" .. saved) end)
+            """)?
+        let assert .Call { call: .ClosePanel(closed), .. } = next_effect(mut runtime)?
+        assert closed == "shared-panel"
+        let assert .Call { call: .CreatePanel { id, config }, .. } = next_effect(mut runtime)?
+        assert id == "shared-panel"
+        assert config.title == .Some("Replacement")
+        expect_print(mut runtime, "import:preserved")
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Failed Lua teardown still commits the replacement after earlier teardown effects" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        // lifecycle.jsonl line 12, step 12. Lua logs the teardown error and continues.
+        load_test_plugin(mut runtime, "ant", """
+            red.lifecycle("deactivate", function()
+                red.ui.message("ant 6 deactivate")
+                red.on("custom", function() red.ui.message("ant 6 deactivate late") end)
+                error("broken")
+            end)
+            """)?
+        load_test_plugin(mut runtime, "ant", """
+            red.lifecycle("activate", function() red.ui.message("ant 9 activate") end)
+            """)?
+        expect_print(mut runtime, "ant 6 deactivate")
+        expect_print(mut runtime, "ant 9 activate")
+    }
+}
+
+test "Failed export discards staged effects and keeps live plugin state" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        // The Lua heap is live during export. Stage the mutation as a listener,
+        // then deliver its event to check that the registration was rolled back.
+        load_test_plugin(mut runtime, "reload-export-error", """
+            red.lifecycle("activate", function() red.state.value = "stable" end)
+            red.command{name="Stable", run=function() red.ui.message(red.state.value or "missing") end}
+            red.lifecycle("state_export", function()
+                red.on("custom", function() red.state.value = "export-mutated" end)
+                red.ui.close_panel("shared-panel")
+                error("broken")
+            end)
+            """)?
+        let error = (try load_test_plugin(mut runtime, "reload-export-error", "")).err().get()?
+        assert error.message.contains("broken")
+        assert runtime.try_recv_request().is_none()
+        assert run_listeners(mut runtime, "custom", .Null).is_empty()
+        call_command(mut runtime, "Stable")?
+        expect_print(mut runtime, "stable")
+    }
+}
+
+test "Failed initial activation discards all staged host effects" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let count = pending_timeout_count(runtime)
+        let source = "red.command{name='Leaked', run=function() end}\n$BROKEN_ACTIVATION"
+        let error = (try load_test_plugin(mut runtime, "initial-activation-error", source)).err().get()?
+        assert error.message.contains("broken")
+        assert runtime.command_plugin("Leaked").is_none()
+        assert runtime.try_recv_request().is_none()
+        assert pending_timeout_count(runtime) == count
+    }
+}
+
+test "Failed reload discards staged host effects and keeps previous command" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let count = pending_timeout_count(runtime)
+        load_test_plugin(mut runtime, "transactional", """
+            red.command{name="Stable", run=function() red.ui.message("stable") end}
+            """)?
+        let result = try load_test_plugin(mut runtime, "transactional", BROKEN_ACTIVATION)
+        assert result is .Err(error) && error.message.contains("broken")
+        assert runtime.try_recv_request().is_none()
+        assert pending_timeout_count(runtime) == count
+        call_command(mut runtime, "Stable")?
+        expect_print(mut runtime, "stable")
+    }
+}
+
+test "Failed annotated reload preserves previous commands and events" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "annotated-reload", """
+            red.command{name="Stable", run=function() red.ui.message("stable") end}
+            red.on("editor:changed", function(_, event)
+                if event.label then red.ui.message(event.label) end
+            end)
+            """)?
+        let replacement = """
+            red.command{name="Leaked", run=function() red.ui.message("replacement") end}
+            red.on("editor:changed", function() red.ui.message("replacement event") end)
+            red.lifecycle("activate", function() error("broken") end)
+            """
+        let result = try load_test_plugin(mut runtime, "annotated-reload", replacement)
+        assert result is .Err(error) && error.message.contains("broken")
+        assert runtime.try_recv_request().is_none()
+        assert runtime.command_plugin("Leaked").is_none()
+        call_command(mut runtime, "Stable")?
+        expect_print(mut runtime, "stable")
+        let event = std.json.Value.parse(r#"{"label":"original event"}"#)?
+        assert run_listeners(mut runtime, "editor:changed", event).is_empty()
+        expect_print(mut runtime, "original event")
+    }
+}
+
+test "Listeners run in registration order and a reloaded plugin goes last" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        // Print effects of file:saved from lifecycle.jsonl line 116, steps 7 and 10.
+        load_test_plugin(mut runtime, "bee", listener_source("file:saved", "bee 2"))?
+        load_test_plugin(mut runtime, "ant", listener_source("file:saved", "ant 5"))?
+        check_listener_order(mut runtime, "file:saved", 6, ["bee 2 file:saved", "ant 5 file:saved"])?
+        load_test_plugin(mut runtime, "bee", listener_source("file:saved", "bee 7"))?
+        check_listener_order(mut runtime, "file:saved", 7, ["ant 5 file:saved", "bee 7 file:saved"])?
+    }
+}
+
+test "A failed reload leaves listeners in their original order" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        // Print effects of custom from lifecycle.jsonl line 64, steps 14 and 23.
+        load_test_plugin(mut runtime, "cat", listener_source("custom", "cat 3"))?
+        load_test_plugin(mut runtime, "bee", listener_source("custom", "bee 12"))?
+        check_listener_order(mut runtime, "custom", 0, ["cat 3 custom", "bee 12 custom"])?
+        let replacement = listener_source("custom", "cat 13")
+        replacement.push("\nred.command{name='not a name', run=function() end}")
+        assert (try load_test_plugin(mut runtime, "cat", replacement)).is_err()
+        check_listener_order(mut runtime, "custom", 8, ["cat 3 custom", "bee 12 custom"])?
+    }
+}
+
+test "Failed reload cannot kill the live plugin's process" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let name = "transactional-process"
+        let runtime = process_runtime(name)?
+        defer Runtime.close(move runtime)
+        // Lua rejects the kill during export. A teardown error comes too late for rollback.
+        load_test_plugin(mut runtime, name, """
+            red.command{name="Start", run=function()
+                red.state.process_id = red.process.spawn{command="/bin/sleep", args={"30"}}
+            end}
+            red.lifecycle("state_export", function() red.process.kill(red.state.process_id) end)
+            """)?
+        call_command(mut runtime, "Start")?
+        assert runtime.processes.active_process_count(name) == 1
+        let error = (try load_test_plugin(mut runtime, name, "")).err().get()?
+        assert error.message.contains("KillProcess is not allowed")
+        assert runtime.processes.active_process_count(name) == 1
+    }
+}
+
+test "Unloading a failing plugin teardown closes its session and kills its process" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let name = "quarantined-process"
+        let runtime = process_runtime(name)?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, name, """
+            red.command{name="Start", run=function()
+                red.process.spawn{command="/bin/sleep", args={"30"}}
+            end}
+            red.lifecycle("deactivate", function()
+                red.agent.close_session("session-1")
+                error("broken")
+            end)
+            """)?
+        call_command(mut runtime, "Start")?
+        assert runtime.processes.active_process_count(name) == 1
+        let error = (try runtime.unload_plugin(name)).err().get()?
+        assert error.message.contains("broken")
+        assert runtime.command_plugin("Start").is_none()
+        assert runtime.processes.active_process_count(name) == 0
+        let assert .Call { call: .AgentCloseSession(id), .. } = next_effect(mut runtime)?
+        assert id == "session-1"
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Listeners added by a running plugin follow listeners of other plugins" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        // lifecycle.jsonl line 77, steps 15 and 17. Keep the listeners and their prints.
+        let ant = listener_source("custom", "ant 10")
+        ant.push("""
+            red.on("file:saved", function(_, event)
+                red.ui.message(tostring(event and event.n))
+                red.ui.message("ant 10 file:saved")
+                red.on("custom", function() red.ui.message("ant 10 file:saved late") end)
+            end)
+            """)
+        load_test_plugin(mut runtime, "ant", ant)?
+        load_test_plugin(mut runtime, "bee", listener_source("custom", "bee 9"))?
+        check_listener_order(mut runtime, "file:saved", 5, ["ant 10 file:saved"])?
+        let payload = std.json.Value.parse(r#"{"n":0}"#)?
+        assert run_listeners(mut runtime, "custom", payload).is_empty()
+        expect_print(mut runtime, "0")
+        expect_print(mut runtime, "ant 10 custom")
+        expect_print(mut runtime, "0")
+        expect_print(mut runtime, "bee 9 custom")
+        expect_print(mut runtime, "ant 10 file:saved late")
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "First plugin activation does not clone an unused teardown policy" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "existing", "")?
+        begin_initial_activation(mut runtime.host)
+        assert runtime.host.stage is .Some(stage) && stage.previous.is_none()
+        assert runtime.registry.records[0] is .Some(record) && record.name == "existing"
+        rollback_reload(mut runtime, .None)
+        assert runtime.registry.records[0] is .Some(record) && record.name == "existing"
+    }
+}
+
+test "Failed initializer discards staged commands and config requests" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        let source = """
+            red.configure("plugin_config", function() end)
+            red.command{name="Leaked", run=function() end}
+            red.lifecycle("activate", function() error("broken") end)
+            """
+        let result = try load_test_plugin(mut runtime, "invalid-state", source)
+        assert result is .Err(error) && error.message.contains("broken")
+        assert runtime.registered_commands().is_empty()
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Plugin state keeps nested closures inside their generation" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "owner", """
+            red.lifecycle("activate", function()
+                local label = "persisted"
+                red.state.record = {label=function() return label end}
+            end)
+            red.command{name="ReadLabel", run=function() red.ui.message(red.state.record.label()) end}
+            red.lifecycle("state_export", function() return red.state.record end)
+            """)?
+        let replacement = "red.lifecycle('state_import', function(_, value) end)"
+        let result = try load_test_plugin(mut runtime, "owner", replacement)
+        // Lua rejects functions during export, before the candidate can import them.
+        assert result is .Err(error) && error.message.contains("cannot pass function as editor data")
+        call_command(mut runtime, "ReadLabel")?
+        expect_print(mut runtime, "persisted")
+    }
+}
+
+test "State configuration lifecycle and hidden commands work together" {
+    provide { RuntimeTests, RecordedPrograms(Shared.new_mutex(ProgramScript {})) } {
+        let runtime = test_runtime()?
+        defer Runtime.close(move runtime)
+        load_test_plugin(mut runtime, "typed", """
+            red.state.count = 1
+            red.lifecycle("activate", function() red.state.count = 2 red.state.legacy = 5 end)
+            red.configure("plugin_config", function(_, event)
+                red.state.count = red.state.count + event.value.increment
+            end)
+            red.command{name="Internal", visible=false, run=function()
+                red.ui.message(red.state.count .. ":" .. red.state.legacy)
+            end}
+            red.lifecycle("before_exit", function(_, snapshot) red.ui.message(snapshot.cwd) end)
+            red.lifecycle("deactivate", function() red.ui.message("shutdown") end)
+            """)?
+        let id = expect_config(mut runtime, "plugin_config")
+        answer_request(mut runtime, id, std.json.Value.parse(r#"{"value":{"increment":3}}"#)?)?
+        let commands = runtime.registered_commands()
+        assert commands[0].name == "Internal"
+        assert !commands[0].metadata.visible
+        call_command(mut runtime, "Internal")?
+        expect_print(mut runtime, "5:5")
+
+        // EditorStateSnapshot has no arbitrary label. Carry the same string in cwd.
+        let layout = red.editing.window.WindowManagerSnapshot {
+            active_window_id: 0, root: .Window {buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0}
+        }
+        run_before_exit(mut runtime, EditorStateSnapshot {
+            version: 1, cwd: "saving", saved_at: 0, buffers: [], current_buffer_index: 0, window_layout: layout
+        })?
+        expect_print(mut runtime, "saving")
+        run_deactivate_all(mut runtime)?
+        expect_print(mut runtime, "shutdown")
+    }
+}
+
+priv fn process_runtime(name: str) -> Runtime needs { red.assets.Data } fails { std.Malformed } {
+    let permissions: std.BTreeMap<str, red.config.PluginPermissions> = std.BTreeMap.new()
+    permissions.insert(name.clone(), red.config.PluginPermissions { process: ["/bin/sleep"] })
+    Runtime.new(move permissions, red.assets.Bundled.open()?)
+}
+
+priv fn listener_source(event: str, label: str) -> str {
+    """
+    red.on("$event", function(_, event)
+        red.ui.message(tostring(event and event.n))
+        red.ui.message("$label $event")
+    end)
+    """
+}
+
+priv fn check_listener_order(
+    mut runtime: Runtime,
+    event: str,
+    n: u64,
+    labels: Vec<str>
+) needs { PluginHost, std.r#test.Asserts } fails { std.json.Bad } {
+    let payload = std.json.Value.parse("{\"n\":$n}")?
+    assert run_listeners(mut runtime, event, payload).is_empty()
+    for label in labels {
+        expect_print(mut runtime, "$n")
+        expect_print(mut runtime, label)
+    }
+    assert runtime.try_recv_request().is_none()
+}

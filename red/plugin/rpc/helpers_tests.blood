@@ -1,0 +1,141 @@
+// The child side of tests/rpc_connection.rs. Feed complete pipe events and
+// acknowledge each write separately so tests can hold up a ticket or a reply.
+namespace red.plugin
+
+// tests/rpc_connection.rs:62–95 uses two seconds for requests and exit grace.
+priv const RPC_TEST_TIMEOUT: u64 = 2_000_000_000
+
+priv fn rpc_test_output(
+    stream: red.system.children.Stream,
+    text: str,
+    boundary: red.system.children.Boundary
+) -> red.system.children.Event {
+    let message = red.system.children.Message { bytes: std.bytes.of_str(text), boundary }
+    .Output { stream, message }
+}
+
+priv fn rpc_test_finished(status: std.sys.Exit) -> red.system.children.Event {
+    .Finished(red.system.children.Completion {
+        status: .Some(status), cleanup: .Reaped,
+        error: .None, input_error: .None, stdout_error: .None, stderr_error: .None
+    })
+}
+
+priv fn rpc_test_line(mut connection: RpcConnection, text: str, now: u64) {
+    connection.advance(move .Child(rpc_test_output(.Stdout, "$text\n", .Complete)), now)
+}
+
+priv fn rpc_test_answer(mut connection: RpcConnection, id: str, result: str, now: u64) {
+    rpc_test_line(mut connection, "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":$result}", now)
+}
+
+priv fn rpc_test_bytes(mut connection: RpcConnection) -> Vec<u8> needs { std.r#test.Asserts } {
+    let assert .Some(.Write(bytes)) = connection.next_effect()
+    assert !bytes.is_empty()
+    assert bytes[bytes.len() - 1] == '\n'
+    move bytes
+}
+
+priv fn rpc_test_submit(
+    mut connection: RpcConnection,
+    ticket: u64,
+    now: u64
+) -> std.json.Value needs { std.r#test.Asserts } {
+    let bytes = rpc_test_bytes(mut connection)
+    let assert .Ok(value) = try std.json.Value.parse_bytes(bytes)
+    connection.advance(move .Submitted(.Ok(ticket)), now)
+    move value
+}
+
+priv fn rpc_test_write(
+    mut connection: RpcConnection,
+    ticket: u64,
+    now: u64
+) -> std.json.Value needs { std.r#test.Asserts } {
+    let frame = rpc_test_submit(mut connection, ticket, now)
+    connection.advance(move .Child(.Written(ticket)), now)
+    move frame
+}
+
+priv fn rpc_test_frame(
+    frame: std.json.Value,
+    expected: str
+) needs { std.r#test.Asserts } {
+    let assert .Ok(value) = try std.json.Value.parse(expected)
+    assert same_host_json(value, frame)
+}
+
+priv fn rpc_test_result_for(
+    mut connection: RpcConnection,
+    expected: str
+) -> std.json.Value needs { std.r#test.Asserts } {
+    let assert .Some(.Response { key, outcome: .Result(value) }) = connection.next_effect()
+    assert key == expected
+    move value
+}
+
+priv fn rpc_test_initializing() -> RpcConnection needs { std.r#test.Asserts } fails { Error } {
+    let connection = RpcConnection.new(1, "rpc-test")
+    connection.advance(move .Child(.Started), 0)
+    assert connection.phase() == .Starting
+    let params = RpcInitializeParams {
+        protocol_versions: [1], red_api_version: "0.19.0",
+        plugin_id: "test-plugin", host_methods: ["red/Test"]
+    }
+    let key = connection.request_initialize(params, RPC_TEST_TIMEOUT, 0)?
+    assert key == "s:1"
+    assert connection.phase() == .Initializing
+    let frame = rpc_test_write(mut connection, 1, 0)
+    rpc_test_frame(frame, """
+        {"jsonrpc":"2.0","id":"1","method":"initialize","params":{
+          "protocol_versions":[1],"red_api_version":"0.19.0",
+          "plugin_id":"test-plugin","host_methods":["red/Test"]}}
+        """)
+    move connection
+}
+
+priv fn rpc_test_ready() -> RpcConnection needs { std.r#test.Asserts } fails { Error } {
+    let connection = rpc_test_initializing()?
+    rpc_test_answer(mut connection, "1", r#"{"protocol_version":1}"#, 0)
+    rpc_test_frame(rpc_test_result_for(mut connection, "s:1"), r#"{"protocol_version":1}"#)
+    connection.finish_initialize()?
+    assert connection.phase() == .Ready
+    rpc_test_frame(rpc_test_write(mut connection, 2, 0),
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    assert connection.next_effect().is_none()
+    move connection
+}
+
+priv fn rpc_test_request(
+    mut connection: RpcConnection,
+    method: str,
+    id: u64,
+    timeout: u64
+) -> str needs { std.r#test.Asserts } fails { Error } {
+    let key = connection.begin_request(method, move .Null, timeout, 0)?
+    assert key == "s:$id"
+    let frame = rpc_test_write(mut connection, id + 1, 0)
+    rpc_test_frame(frame, "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"method\":\"$method\",\"params\":null}")
+    move key
+}
+
+priv fn rpc_test_close_error(
+    mut connection: RpcConnection,
+    reason: str
+) needs { std.r#test.Asserts } {
+    let assert .Some(.Closed(.Err(error))) = connection.next_effect()
+    assert error.message == reason
+    assert connection.phase() == .Closed
+    assert connection.next_effect().is_none()
+}
+
+priv fn rpc_test_stopped(
+    mut connection: RpcConnection,
+    reason: str,
+    now: u64
+) needs { std.r#test.Asserts } {
+    assert connection.next_effect() is .Some(.Stop)
+    assert connection.next_effect().is_none()
+    connection.advance(move .Child(rpc_test_finished(.Signal(9))), now)
+    rpc_test_close_error(mut connection, reason)
+}

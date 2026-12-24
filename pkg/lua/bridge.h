@@ -85,7 +85,8 @@ enum red_lua_operation {
     RED_ENVIRONMENT,       // 0 -> sandbox root
     RED_INSTALL_REQUIRE,   // environment, red table root -> gate table root
     RED_RESUME_MODULE,     // module request, source text + chunk name -> turn
-    RED_MODULE_ERROR       // module request, complete error text -> turn
+    RED_MODULE_ERROR,      // module request, complete error text -> turn
+    RED_START_ENTRY        // function, arguments -> turn, with mlua's error handler in the traceback
 };
 
 // Caller owns the resulting state until close. Zero means creation failed

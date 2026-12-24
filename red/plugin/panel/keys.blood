@@ -1,0 +1,369 @@
+// Navigation, pending commands and scrollback key dispatch. From src/plugin/panel.rs.
+// Search and pending commands get the key before mode changes and motions.
+namespace red.plugin
+
+/// A delegated key must stop dispatch even though it produces no panel event.
+@derive(Copy)
+priv enum PanelKeyResult<T> {
+    Continue
+    Delegate
+    Handled(T)
+}
+
+pub fn PanelManager.handle_focused_key(
+    mut manager: PanelManager,
+    action: str,
+    panel_height: u64,
+    terminal_width: u64,
+    scrolloff: u64
+) -> Option<PanelEvent> needs { red.syntax.highlighter.Queries } {
+    let id = manager.focused_panel_id()?
+    let width = manager.text_panel_width(id, terminal_width)
+    if text_panel_index(manager, id) is .Some(index) {
+        let height = panel_manager_text_height(manager, index, panel_height)
+        return .Some(handle_text_navigation(mut manager.text_panels[index], action, height, width))
+    }
+    let index = row_panel_index(manager, id)?
+    let height = panel_presentation_height(
+        manager.presentation, id, manager.panels[index].config, panel_height
+    )
+    .Some(handle_row_navigation(mut manager.panels[index], action, height, scrolloff))
+}
+
+pub fn PanelManager.handle_focused_scrollback_input(
+    mut manager: PanelManager,
+    event: tty.Event,
+    panel_height: u64,
+    terminal_width: u64,
+    count: u64,
+    ids: red.text.buffer.BufferIds
+) -> Option<TextPanelScrollbackInput> needs { red.editing.AreaEditServices, red.syntax.highlighter.Queries } {
+    let id = manager.focused_panel_id()?
+    let compact = manager.is_compact_panel(id, terminal_width)
+    let width = manager.text_panel_width(id, terminal_width)
+    let index = text_panel_index(manager, id)?
+    if !manager.text_panels[index].current.scrollback.focused { return .None }
+    let height = panel_manager_text_height(manager, index, panel_height)
+
+    if text_panel_handle_transcript_search_input(mut manager.text_panels[index], event, height, width) {
+        return .Some(.Handled)
+    }
+    let .Key(key) = event else { return .None }
+    if handle_pending_scrollback_key(mut manager.text_panels[index], key, height, width) {
+        return .Some(.Handled)
+    }
+    match handle_scrollback_focus_key(mut manager.text_panels[index], event, compact, width) {
+        .Handled(input) => return .Some(move input)
+        .Delegate => return .None
+        .Continue => ()
+    }
+    match handle_scrollback_command(mut manager.text_panels[index], key, count, height, width, ids) {
+        .Handled(input) => return .Some(move input)
+        .Delegate => return .None
+        .Continue => ()
+    }
+    let motion = scrollback_key_motion(key)?
+    text_panel_move_scrollback(mut manager.text_panels[index], motion, count, height, width)
+    .Some(.Handled)
+}
+
+priv fn handle_text_navigation(
+    mut panel: TextPanel,
+    action: str,
+    height: u64,
+    width: u64
+) -> PanelEvent needs { red.syntax.highlighter.Queries } {
+    let picker = panel.temporary_context.is_some()
+    match action {
+        "up" if picker => text_panel_move_picker_selection(mut panel, -1, height, width)
+        "down" if picker => text_panel_move_picker_selection(mut panel, 1, height, width)
+        "up" => text_panel_move_scroll(mut panel, -1, height, width)
+        "down" => text_panel_move_scroll(mut panel, 1, height, width)
+        "page_up" => text_panel_page_scroll(mut panel, -1, height, width)
+        "page_down" => text_panel_page_scroll(mut panel, 1, height, width)
+        "top" => text_panel_scroll_to_top(mut panel)
+        "bottom" => text_panel_scroll_to_bottom(mut panel, height, width)
+        "composer_focus" => {
+            text_panel_blur_scrollback(mut panel)
+            if scrollback_composer_enabled(panel) { scrollback_focus_composer(mut panel) }
+        }
+        _ => ()
+    }
+
+    PanelEvent {
+        panel_id: panel.id.clone(),
+        action: action.clone(),
+        selected_index: panel.current.viewport.offset(),
+        text: if text_panel_selected_picker_action(panel) is .Some(id) {
+            .Some(id.to_owned())
+        } else { .None }
+    }
+}
+
+priv fn handle_row_navigation(
+    mut panel: PluginPanel,
+    action: str,
+    height: u64,
+    scrolloff: u64
+) -> PanelEvent {
+    match action {
+        "up" => panel.move_selection(-1, height)
+        "down" => panel.move_selection(1, height)
+        "page_up" => row_panel_page_scroll(mut panel, -1, height, scrolloff)
+        "page_down" => row_panel_page_scroll(mut panel, 1, height, scrolloff)
+        "top" => row_panel_scroll_to_top(mut panel)
+        "bottom" => row_panel_scroll_to_bottom(mut panel, height)
+        _ => ()
+    }
+    PanelEvent {
+        panel_id: panel.id.clone(),
+        action: action.clone(),
+        selected_index: panel.selected,
+        row: panel.selected_row()
+    }
+}
+
+priv fn handle_pending_scrollback_key(
+    mut panel: TextPanel,
+    key: tty.KeyEvent,
+    height: u64,
+    width: u64
+) -> bool needs { red.syntax.highlighter.Queries } {
+    // Both prefixes consume even an invalid suffix. Only jumps check modifiers.
+    if panel.current.scrollback.pending_jump.take() is .Some(pending) {
+        if scrollback_accepts_command(key) {
+            match key.code {
+                .Char('p') => text_panel_jump_to_prompt(
+                    mut panel, pending.direction, pending.count, height, width
+                )
+                .Char('l') => text_panel_jump_to_link(
+                    mut panel, pending.direction, pending.count, height, width
+                )
+                _ => ()
+            }
+        }
+        return true
+    }
+
+    let .Some(pending) = panel.current.scrollback.pending_find.take() else { return false }
+    let .Char(target) = key.code else { return true }
+    let find = ScrollbackFind { direction: pending.direction, till: pending.till, target }
+    text_panel_find_in_scrollback(mut panel, find, pending.count, height, width)
+    panel.current.scrollback.last_find = .Some(find)
+    true
+}
+
+priv fn handle_scrollback_focus_key(
+    mut panel: TextPanel,
+    event: tty.Event,
+    compact: bool,
+    width: u64
+) -> PanelKeyResult<TextPanelScrollbackInput> needs { red.editing.AreaEditServices } {
+    let .Key(key) = event else { return .Continue }
+    if key.code is .Esc {
+        if panel.current.scrollback.mode != .Normal {
+            panel.current.scrollback.mode = .Normal
+            panel.current.scrollback.selection_anchor = .None
+            return .Handled(.Handled)
+        }
+        if panel.current.search.visible {
+            panel.current.search.visible = false
+            return .Handled(.Handled)
+        }
+        // A compact pane covers the editor, so Esc steps back out to it.
+        if compact || !scrollback_composer_enabled(panel) { return .Delegate }
+        text_panel_blur_scrollback(mut panel)
+        scrollback_focus_composer(mut panel)
+        return .Handled(.Handled)
+    }
+
+    if key.modifiers.is_empty() && key.code is .Char('i' | 'a') && scrollback_composer_enabled(panel) {
+        text_panel_blur_scrollback(mut panel)
+        let metrics = text_panel_content_metrics(panel, width)
+        let assert .Some(value) = panel.current.composer.take()
+        let composer = move value
+        composer.input.focused = true
+        composer.input.prompt.set_mode(.Normal)
+        let _ = text_composer_handle_event(mut composer, event, metrics.width)
+        panel.current.composer = .Some(move composer)
+        return .Handled(.Handled)
+    }
+    .Continue
+}
+
+priv fn handle_scrollback_command(
+    mut panel: TextPanel,
+    key: tty.KeyEvent,
+    count: u64,
+    height: u64,
+    width: u64,
+    ids: red.text.buffer.BufferIds
+) -> PanelKeyResult<TextPanelScrollbackInput> needs { red.syntax.highlighter.Queries } {
+    if !scrollback_accepts_command(key) { return .Continue }
+    if panel.current.scrollback.mode == .Normal {
+        if handle_scrollback_jump_key(mut panel, key, count, height, width, ids) is .Some(input) {
+            return .Handled(move input)
+        }
+    }
+    match handle_scrollback_selection_key(mut panel, key, height, width) {
+        .Handled(input) => return .Handled(move input)
+        .Delegate => return .Delegate
+        .Continue => ()
+    }
+    if handle_scrollback_find_key(mut panel, key, count, height, width) {
+        return .Handled(.Handled)
+    }
+    .Continue
+}
+
+priv fn handle_scrollback_jump_key(
+    mut panel: TextPanel,
+    key: tty.KeyEvent,
+    count: u64,
+    height: u64,
+    width: u64,
+    ids: red.text.buffer.BufferIds
+) -> Option<TextPanelScrollbackInput> needs { red.syntax.highlighter.Queries } {
+    match key.code {
+        .Char('m') => return .Some(.OpenTurnActions)
+        .Char('/' | '?') => {
+            if panel.current.composer.is_none() && text_panel_header_rows(panel.config) == 0 {
+                return .None
+            }
+            let direction: TextPanelSearchDirection = if key.code is .Char('?') {
+                .Backward
+            } else { .Forward }
+            text_panel_begin_transcript_search(mut panel, direction, height, width, ids)
+        }
+        .Char('n' | 'N') => {
+            text_panel_repeat_transcript_search(mut panel, key.code is .Char('N'), count, height, width)
+        }
+        .Char('[' | ']') => {
+            panel.current.scrollback.pending_jump = .Some(PendingScrollbackJump {
+                direction: if key.code is .Char('[') { .Previous } else { .Next },
+                count
+            })
+        }
+        _ => return .None
+    }
+    .Some(.Handled)
+}
+
+priv fn handle_scrollback_selection_key(
+    mut panel: TextPanel,
+    key: tty.KeyEvent,
+    height: u64,
+    width: u64
+) -> PanelKeyResult<TextPanelScrollbackInput> needs { red.syntax.highlighter.Queries } {
+    let mode = panel.current.scrollback.mode
+    match key.code {
+        .Char('v' | 'V') => {
+            let selection: TextPanelScrollbackMode = if key.code is .Char('v') {
+                .Visual
+            } else { .VisualLine }
+            if mode == selection {
+                panel.current.scrollback.mode = .Normal
+                panel.current.scrollback.selection_anchor = .None
+            } else {
+                panel.current.scrollback.mode = selection
+                panel.current.scrollback.selection_anchor = .Some(panel.current.scrollback.cursor)
+            }
+            .Handled(.Handled)
+        }
+        .Char('y') if mode != .Normal => {
+            let .Some(yank) = text_panel_yank_scrollback(mut panel, width) else { return .Delegate }
+            .Handled(.Yank(move yank))
+        }
+        .Enter if key.modifiers.is_empty() && mode != .Normal => {
+            .Handled(scrollback_copy_and_return(mut panel, height, width))
+        }
+        _ => .Continue
+    }
+}
+
+priv fn handle_scrollback_find_key(
+    mut panel: TextPanel,
+    key: tty.KeyEvent,
+    count: u64,
+    height: u64,
+    width: u64
+) -> bool needs { red.syntax.highlighter.Queries } {
+    match key.code {
+        .Char('f' | 'F' | 't' | 'T') => {
+            panel.current.scrollback.pending_find = .Some(PendingScrollbackFind {
+                direction: if key.code is .Char('F' | 'T') { .Backward } else { .Forward },
+                till: key.code is .Char('t' | 'T'),
+                count
+            })
+        }
+        .Char(';' | ',') => {
+            let .Some(find) = panel.current.scrollback.last_find else { return true }
+            if key.code is .Char(',') {
+                find.direction = match find.direction {
+                    .Forward => .Backward
+                    .Backward => .Forward
+                }
+            }
+            text_panel_find_in_scrollback(mut panel, find, count, height, width)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn scrollback_key_motion(key: tty.KeyEvent) -> Option<TextPanelMotion> {
+    if key.modifiers.intersects(tty.KeyModifiers.ALT.union(tty.KeyModifiers.SUPER)) { return .None }
+    let control = key.modifiers.contains(tty.KeyModifiers.CONTROL)
+    match key.code {
+        .Left | .Char('h') if !control => .Some(.Left)
+        .Right | .Char('l') if !control => .Some(.Right)
+        .Up | .Char('k') if !control => .Some(.Up)
+        .Down | .Char('j') if !control => .Some(.Down)
+        .Home | .Char('0') if !control => .Some(.LineStart)
+        .Char('^') if !control => .Some(.FirstNonBlank)
+        .End | .Char('$') if !control => .Some(.LineEnd)
+        .Char('w' | 'W') if !control => .Some(.NextWord)
+        .Char('b' | 'B') if !control => .Some(.PreviousWord)
+        .Char('e' | 'E') if !control => .Some(.WordEnd)
+        .Char('{') if !control => .Some(.PreviousParagraph)
+        .Char('}') if !control => .Some(.NextParagraph)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Char('b') if control => .Some(.PageUp)
+        .Char('f') if control => .Some(.PageDown)
+        .Char('u') if control => .Some(.HalfPageUp)
+        .Char('d') if control => .Some(.HalfPageDown)
+        .Char('H') if !control => .Some(.ViewportTop)
+        .Char('M') if !control => .Some(.ViewportMiddle)
+        .Char('L') if !control => .Some(.ViewportBottom)
+        .Char('g') if !control => .Some(.Top)
+        .Char('G') if !control => .Some(.Bottom)
+        _ => .None
+    }
+}
+
+priv fn scrollback_accepts_command(key: tty.KeyEvent) -> bool {
+    let excluded = tty.KeyModifiers.CONTROL.union(tty.KeyModifiers.ALT).union(tty.KeyModifiers.SUPER)
+    !key.modifiers.intersects(excluded)
+}
+
+// Enter returns to the latest output even if the selection yielded no text.
+priv fn scrollback_copy_and_return(
+    mut panel: TextPanel,
+    height: u64,
+    width: u64
+) -> TextPanelScrollbackInput needs { red.syntax.highlighter.Queries } {
+    let yank = text_panel_yank_scrollback(mut panel, width)
+    panel.current.scrollback.mode = .Normal
+    panel.current.scrollback.selection_anchor = .None
+    panel.current.scrollback.mouse_anchor = .None
+    panel.current.scrollback.mouse_dragging = false
+    text_panel_move_scrollback(mut panel, .Bottom, 1, height, width)
+    text_panel_scroll_to_bottom(mut panel, height, width)
+    if scrollback_composer_enabled(panel) {
+        text_panel_blur_scrollback(mut panel)
+        scrollback_focus_composer(mut panel)
+        panel.current.last_focused_region = .Composer
+    }
+    if yank is .Some(value) { .Yank(move value) } else { .Handled }
+}
