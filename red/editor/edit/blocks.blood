@@ -1,4 +1,5 @@
 // Host replay from src/editor.rs. Only non-block Visual I needs the native path.
+// The action boundary owns painting and publication, so rows need no scratch frame.
 namespace red.editor
 
 /// Editor action captured with the selection it should operate on.
@@ -18,7 +19,28 @@ priv fn execute_block_action(
     mut editor: Editor,
     services: Services
 ) needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:23090 execute_block_action")
+    if editor.changes.pending_select_action.take() is .Some(pending) {
+        let end = editor.changes.actions.len()
+        execute_on_block(mut editor, end, move pending, services)?
+        return
+    }
+
+    let .Some(selection) = editor.selection.selection.take() else { return }
+    move_to_first_selected_line(editor.documents, mut editor.screen, selection)
+    editor.input.insert_entry_cursor = .Some(cursor_snapshot(editor.screen))
+    let id = current_buffer(editor.documents).id()
+    if !transaction_active(current_buffer(editor.documents)) {
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            let index = active_index(target.documents)
+            begin_transaction(mut target.documents.buffers[index], target.screen, "insert block")
+        }
+    }
+
+    let _ = editor.execute(.App(.EnterMode(.Insert)), services)?
+    editor.changes.actions.clear()
+    editor.changes.pending_select_action = .Some(ActionOnSelection {
+        action: .Edits(.InsertBlock), selection, action_index: editor.changes.actions.len()
+    })
 }
 
 /// Exclude the closing mode transition and recursive action. Restore the primary
@@ -29,14 +51,49 @@ priv fn execute_on_block(
     move pending: ActionOnSelection,
     services: Services
 ) needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:23252 execute_on_block")
+    let recorded = std.mem.take(mut editor.changes.actions)
+    let actions = block_replay_actions(recorded, pending.action_index, actions_end)
+    let batch = batched_block_replay_text(actions).map { move text =>
+        red.config.Action.Edits(.InsertString(move text))
+    }
+
+    let primary = cursor_snapshot(editor.screen)
+    let enabled = editor.screen.output.terminal_output_enabled
+    editor.screen.output.terminal_output_enabled = false
+    editor.changes.block_replay_depth += 1
+    defer {
+        editor.changes.block_replay_depth = editor.changes.block_replay_depth.saturating_sub(1)
+        editor.screen.output.terminal_output_enabled = enabled
+        restore_cursor_snapshot(editor.documents, editor.settings, mut editor.syntax, mut editor.layout,
+            mut editor.screen, editor.input.mode, editor.selection, primary)
+    }
+
+    let first = std.num.min(pending.selection.y0, pending.selection.y1)
+    let last = std.num.max(pending.selection.y0, pending.selection.y1)
+    for y in (first + 1)..=last {
+        let visible = is_within_viewport(editor.documents, editor.screen, y)
+        window_mut(mut editor.screen) { active =>
+            if !visible { active.vtop = y }
+            active.cy = y.saturating_sub(active.vtop)
+            active.cx = pending.selection.x0
+        }
+        if replay_block_row(mut editor, actions, batch, services)? { break }
+    }
 }
 
 /// Collapse ordinary keyword typing only where character hooks cannot affect semantics.
 priv fn batched_block_replay_text(actions: [red.config.Action]) -> Option<str> {
-    todo.port("src/editor.rs:23187 batched_block_replay_text")
+    if actions.len() < 2 || actions.len() > MAX_BATCHED_BLOCK_INSERT_BYTES { return .None }
+    let text = std.text.with_capacity(actions.len())
+    for action in actions {
+        let .Edits(.InsertCharAtCursorPos(c)) = action else { return .None }
+        if c > 127 || (c != '_' && !std.text.is_ascii_alnum(c.to_u8())) { return .None }
+        text.push_char(c)
+    }
+    .Some(move text)
 }
 
+/// Reject contexts where individual characters can change editing semantics.
 priv fn can_batch_block_replay(
     documents: Documents,
     settings: Settings,
@@ -44,6 +101,91 @@ priv fn can_batch_block_replay(
     dialogs: Dialogs,
     screen: Screen
 ) -> bool needs { red.filetype.Callback } {
-    todo.port<()>("src/editor.rs:23208 can_batch_block_replay")
-    can_batch_block_replay(documents, settings, mut syntax, dialogs, screen)
+    if dialogs.current_dialog.is_some() && dialog_accepts_passthrough(dialogs) { return false }
+    let language = current_language_id(documents, settings, mut syntax)
+    if language is .Some("python" | "py" | "pyw" | "pyi") { return false }
+    let buffer = current_buffer(documents)
+    if block_has_character_hooks(buffer) { return false }
+    let .Some(text) = buffer.line_text(buffer_line(screen)) else { return false }
+    let line = text.as_str().trim_view()
+    if line.len() <= MAX_BLOCK_KEYWORD_BYTES && block_alphabetic(line) { return false }
+    !block_wraps_comment(buffer, settings, language, line)
+}
+
+priv fn block_replay_actions(
+    recorded: [red.config.Action],
+    start: u64,
+    actions_end: u64
+) -> [red.config.Action] from { recorded } {
+    // The recursive InsertBlock follows the Escape that will commit the primary row.
+    let end = actions_end.saturating_sub(1)
+    if start > end || end > recorded.len() { return recorded[..0] }
+    if end > start && recorded[end - 1] is .App(.EnterMode(.Normal)) { end -= 1 }
+    recorded[start..end]
+}
+
+priv fn replay_block_row(
+    mut editor: Editor,
+    actions: [red.config.Action],
+    batch: Option<red.config.Action>,
+    services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    if batch is .Some(action) && can_batch_block_replay(
+        editor.documents, editor.settings, mut editor.syntax, editor.dialogs, editor.screen
+    ) {
+        editor.input.generated_indent = .None
+        let _ = editor.execute(action, services)?
+        return checkpoint_after_step(mut editor, services)?
+    }
+
+    for action in actions {
+        let _ = editor.execute(action, services)?
+        if checkpoint_after_step(mut editor, services)? { return true }
+    }
+    false
+}
+
+priv fn block_has_character_hooks(buffer: red.text.buffer.Buffer) -> bool {
+    if !red.config.disabled(.Welcome) || !red.config.disabled(.Completion)
+        || (buffer.file.is_some() && !red.config.disabled(.LanguageServers)) {
+        return todo.port("src/editor.rs:23208 lesson, snippet and signature help hooks")
+    }
+    false
+}
+
+priv fn block_alphabetic(line: str) -> bool {
+    for c in line.chars() {
+        if c > 127 || !std.text.is_ascii_alpha(c.to_u8()) { return false }
+    }
+    true
+}
+
+// Only the presence of a continuation matters here (src/comment.rs:75).
+priv fn block_wraps_comment(
+    buffer: red.text.buffer.Buffer,
+    settings: Settings,
+    language: Option<str>,
+    line: str
+) -> bool {
+    if !settings.config.commenting.auto_wrap { return false }
+    let .Some(id) = language else { return false }
+    let width = if settings.config.languages.get_view(id) is .Some(config) {
+        config.text_width ?? settings.config.commenting.text_width
+    } else {
+        settings.config.commenting.text_width
+    }
+    if width == 0 { return false }
+
+    // A language selected explicitly takes precedence over the file extension.
+    let templates: view std.BTreeMap<str, str> = settings.config.commenting.languages
+    let by_language = templates.get_view(id)
+    let extension = buffer.file_type()
+    let by_extension: Option<view str> = if extension is .Some(name) { templates.get_view(name) } else { .None }
+    let template = if buffer.syntax_selection() is .Language(_) {
+        if by_language.is_some() { by_language } else { by_extension }
+    } else if by_extension.is_some() { by_extension } else { by_language }
+    let .Some(pattern) = template else { return false }
+    let .Ok(index) = try pattern.find("%s") else { return false }
+    let marker = pattern[..index].trim_end_view()
+    !marker.is_empty() && pattern[index + 2..].trim_view().is_empty() && line.starts_with(marker)
 }
