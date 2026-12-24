@@ -31,8 +31,8 @@ pub fn answers() -> anyhow::Result<Vec<Value>> {
         let renames: Vec<_> = outcome.renames.iter().map(|(from, to)| json!([from, to])).collect();
         let answer = json!({"operation": operation, "payload": payload, "renames": renames, "removals": outcome.removals, "after": listed(&root, &root)?});
         // A copy starts under a random name.
-        let hidden = random_name.replace_all(&answer.to_string(), "/.tmp{random}").replace(&root.display().to_string(), "{root}");
-        all.push(serde_json::from_str(&hidden)?);
+        let told = answer.to_string().replace(&root.display().to_string(), "{root}");
+        all.push(serde_json::from_str(&random_name.replace_all(&told, "/.tmp{random}"))?);
         fs::set_permissions(root.join("work/locked"), fs::Permissions::from_mode(0o755)).or_else(|error| {
             if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
         })?;
