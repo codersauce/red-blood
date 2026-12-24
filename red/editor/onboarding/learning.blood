@@ -14,8 +14,6 @@ priv struct LearnSession {
     priv original_repeat: Option<SemanticChange>
     priv original_vim: FileVim
     priv original_registers: Map<u32, red.editing.Content>
-    /// A crash during the lesson has to bring back the user's work, not the exercise. So the journal rests.
-    priv original_journal: Option<ActionJournal>
 }
 
 priv fn learn_command(mut editor: Editor, arguments: str) -> Vec<red.config.Action> {
@@ -101,6 +99,9 @@ priv fn start_learn_lesson(
         .Some("make the terminal at least 32 columns by 12 rows to start a lesson")
     } else if agent_work_is_open(editor) {
         .Some("finish the current agent turn, inline assist, or workspace before starting a lesson")
+    } else if save_waits_for_formatter(editor.servers) {
+        // Its last step would come during the lesson, which refuses everything but the exercise.
+        .Some("a file is still being formatted and saved, start the lesson after that")
     } else { .None }
     if refusal.is_some() {
         set_legacy_message(mut editor.notifications, move refusal, services.now.monotonic)
@@ -121,7 +122,7 @@ priv fn start_learn_lesson(
     let practice = red.text.buffer.Buffer.new(services.buffer_ids, move file, lesson.contents())
     let practice_buffer_id = practice.id()
     let original_buffer_id = current_buffer(editor.documents).id()
-    let journal = editor.documents.journal.take()
+    exclude_from_journal(mut editor.documents, .Some(practice_buffer_id))
     push_buffer(mut editor.documents, move practice)
     remember_window_positions(mut editor.documents, editor.screen)
     let windows = red.editing.window.WindowManager.new(services.window_ids, practice_buffer_id, size)
@@ -131,8 +132,7 @@ priv fn start_learn_lesson(
         original_zoom: editor.screen.zoomed_pane.take(),
         original_repeat: editor.input.last_semantic_change.take(),
         original_vim: std.mem.take(mut editor.input.file_vim),
-        original_registers: editor.registers.values.clone(),
-        original_journal: move journal
+        original_registers: editor.registers.values.clone()
     })
     editor.screen.lesson_frame = true
     editor.input.pending_semantic_change = .None
@@ -148,8 +148,8 @@ priv fn finish_learn_lesson(mut editor: Editor, services: Services) needs { Acti
     let practice = session.practice_buffer_id
     close_onboarding_dialog(mut editor, services)
     editor.completion.snapshot = .None
-    forget_practice_buffer(mut editor, practice)
-    editor.documents.journal = move session.original_journal
+    forget_practice_buffer(mut editor, practice, services)
+    exclude_from_journal(mut editor.documents, .None)
     editor.screen.window_manager = move session.original_windows
     editor.screen.lesson_frame = false
     editor.screen.zoomed_pane = session.original_zoom
@@ -174,16 +174,47 @@ priv fn finish_learn_lesson(mut editor: Editor, services: Services) needs { Acti
 /// Before the windows of the user's own work come back.
 priv fn forget_practice_buffer(
     mut editor: Editor,
-    id: red.text.buffer.BufferId
-) needs { red.syntax.Trees } {
+    id: red.text.buffer.BufferId,
+    services: Services
+) needs { red.syntax.Trees, std.sys.Fs } {
     let .Some(index) = buffer_index(editor.documents, id) else { return }
     let _ = editor.servers.names.remove(id)
     red.syntax.Trees.forget(id)
     let _ = remove_buffer(mut editor.documents, mut editor.syntax, index)
+    if editor.documents.buffers.is_empty() {
+        push_buffer(mut editor.documents, red.text.buffer.Buffer.new(services.buffer_ids, .None, ""))
+    }
+}
+
+priv fn exclude_from_journal(mut documents: Documents, exercise: Option<red.text.buffer.BufferId>) {
+    let .Some(journal) = documents.journal.take() else { return }
+    journal.exercise = exercise
+    documents.journal = .Some(move journal)
+}
+
+/// Meanwhile a plugin or a program may have closed or changed what the user's windows showed.
+priv fn repair_windows(documents: Documents, mut screen: Screen) {
+    let other = current_buffer(documents)
+    let vx = window(screen).vx
+    screen.window_manager.windows_mut { mut windows =>
+        for pane in mut windows {
+            let .Some(index) = buffer_index(documents, pane.buffer_id) else {
+                pane.show_buffer(other.id(), other.pos, other.vtop, vx)
+                continue
+            }
+            let last = documents.buffers[index].last_navigable_line()
+            if pane.vtop + pane.cy <= last { continue }
+            pane.vtop = std.num.min(pane.vtop, last)
+            pane.cy = last - pane.vtop
+            pane.cx = 0
+            pane.skipcol = 0
+        }
+    }
 }
 
 /// After the windows are back.
 priv fn return_from_practice(mut editor: Editor) {
+    repair_windows(editor.documents, mut editor.screen)
     select_window_buffer(mut editor.documents, editor.screen)
     editor.input.mode = .Normal
     editor.layout.layout_cache.clear()
@@ -224,18 +255,22 @@ priv fn intercept_learn_action(
     action: red.config.Action,
     services: Services
 ) -> bool needs { ActionServices } {
-    let .Some(session) = editor.onboarding.lesson else { return false }
+    if editor.onboarding.lesson.is_none() { return false }
     let now = services.now.monotonic
     if action is .App(.Quit(_)) {
         finish_learn_lesson(mut editor, services)
         return true
     }
-    if current_buffer(editor.documents).id() != session.practice_buffer_id {
-        finish_learn_lesson(mut editor, services)
-        let message = "lesson paused because the active buffer changed"
-        set_legacy_message(mut editor.notifications, .Some(message), now)
+    // A language server waits for its answer, whatever the user is doing.
+    if action is .Language(.RespondLspWorkspaceEdit { .. }) { return false }
+    if action is .Language(.ApplyLspWorkspaceEditOperations { response: .Some(request), .. }) {
+        answer_server_edit(mut editor, request.view(), false, .Some("a lesson is running")) catch {
+            error => log_session_error(editor.settings, services.now, "lesson_server_edit", error.message)
+        }
         return true
     }
+    if pause_lost_lesson(mut editor, services) { return true }
+    let assert .Some(session) = editor.onboarding.lesson
     if !red.onboarding.practice_action_allowed(session.lesson, action) {
         let message = "this practice step only edits tutorial text; use :learn quit to return"
         set_legacy_message(mut editor.notifications, .Some(message), now)
@@ -249,6 +284,16 @@ priv fn intercept_learn_action(
     }
     save_practice_file(mut editor, now)
     observe_learn_action(mut editor, action)
+    true
+}
+
+/// Ends a lesson whose exercise isn't in the window any more, before a key can change the user's text.
+priv fn pause_lost_lesson(mut editor: Editor, services: Services) -> bool needs { ActionServices } {
+    let .Some(session) = editor.onboarding.lesson else { return false }
+    if current_buffer(editor.documents).id() == session.practice_buffer_id { return false }
+    finish_learn_lesson(mut editor, services)
+    let message = "lesson paused because the active buffer changed"
+    set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
     true
 }
 
@@ -302,7 +347,10 @@ priv fn observe_learn_action(mut editor: Editor, action: red.config.Action) need
     let assert .Some(active) = editor.onboarding.lesson.take()
     active.step = next
     editor.onboarding.lesson = .Some(move active)
-    if next == .Complete { editor.prompt.preferences.store.complete_learn_lesson(lesson.id()) }
+    if next == .Complete {
+        editor.prompt.preferences.store.complete_learn_lesson(lesson.id())
+        save_onboarding(mut editor.prompt.preferences)
+    }
     note_change(mut editor.changes, .Everything)
 }
 
