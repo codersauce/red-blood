@@ -143,6 +143,10 @@ def open_folder(name, commit):
     folder = folder_of(name)
     push(commit, REPO, f"refs/jobs/{name}")
     if folder_exists(name):
+        if tool("git", "-C", folder, "status", "--short").strip():  # A session was cut off. Its files are only here.
+            git("update-ref", f"refs/left/{name}", collect(name))
+            say(f"The last session's files are saved. Look at them with: git show --stat refs/left/{name}")
+            push(commit, REPO, f"refs/jobs/{name}")
         tool("git", "-C", folder, "reset", "-q", "--hard", commit)
         tool("git", "-C", folder, "clean", "-qfd")
     else:
