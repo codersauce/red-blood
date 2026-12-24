@@ -1,0 +1,142 @@
+// Tells language servers which files of their projects other programs create, change and delete.
+// The native half of src/lsp/workspace_watch.rs. Rust runs a thread and a watch per server. Here one worker has a single
+// stream for all projects, and opens it anew when a project leaves.
+namespace red.editor
+
+/// How long a change can wait until the servers hear of it.
+priv const PROJECT_PUMP_NS: u64 = 100_000_000
+
+/// Changes per message to a server.
+priv const MAX_FILE_CHANGES: u64 = 256
+
+/// A server has started, has opened a file, or is gone.
+pub struct ProjectChange {
+    priv source: red.lsp.LspRequestSource
+    priv change: red.lsp.WatchCommand
+}
+
+priv struct WatchedProject {
+    priv source: red.lsp.LspRequestSource
+    priv root: str
+    /// How the system spells the folder. It can differ from the project's own name for it, for example after a link.
+    priv native: str
+    priv watcher: red.lsp.WorkspaceFileWatcher
+}
+
+/// Even without the system's help, red looks at the folders of open files once a second.
+pub fn ServerHost.watch_projects(
+    host: ServerHost,
+    waker: tty.Waker
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } {
+    let projects: Vec<WatchedProject> = []
+    while !host.projects.is_closed() {
+        if projects.is_empty() {
+            let .Ok(first) = try host.projects.recv() else { return }
+            change_projects(mut projects, first)
+            continue
+        }
+        // The filter of a project refuses these names anyway, and they can hold thousands of folders.
+        let config = watch.Config { ignore: ["node_modules", ".git", "target"], ..watch.Config.new() }
+        if (try watch_with_stream(host, mut projects, move config, waker)).is_err() {
+            while !host.projects.is_closed() && !wait_for_projects(host, mut projects) {
+                tell_file_changes(host, mut projects, [], waker)
+            }
+        }
+    }
+}
+
+/// Ends when the set of folders shrinks, because a stream can't let go of one.
+priv fn watch_with_stream(
+    host: ServerHost,
+    mut projects: Vec<WatchedProject>,
+    move config: watch.Config,
+    waker: tty.Waker
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } fails { std.sys.IoError } {
+    let stream = watch.Watch.open(move config)?
+    defer watch.Watch.close(move stream)
+    let tried: Set<str> = []
+    loop {
+        for project in projects {
+            // A folder that can't be watched isn't tried again. The look once a second still covers its open files.
+            if !host.projects.is_closed() && tried.insert(project.root.clone()) { let _ = stream.attach(project.root) }
+        }
+        let events: Vec<watch.Event> = []
+        let _ = stream.next_batch(mut events, 0)?
+        // Nobody can say what got lost here. The folders of open files get looked at again.
+        let _ = stream.take_overflow(mut [])
+        tell_file_changes(host, mut projects, events, waker)
+        if wait_for_projects(host, mut projects) || host.projects.is_closed() { return }
+    }
+}
+
+/// True if a project has left.
+priv fn wait_for_projects(
+    host: ServerHost,
+    mut projects: Vec<WatchedProject>
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let left = false
+    let next = host.projects.recv_timeout(PROJECT_PUMP_NS).ok()
+    while next is .Some(change) {
+        if change_projects(mut projects, change) { left = true }
+        next = host.projects.try_recv().ok()
+    }
+    left
+}
+
+priv fn change_projects(
+    mut projects: Vec<WatchedProject>,
+    step: ProjectChange
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let ProjectChange { source, change } = step
+    match change {
+        .Start { root, config } => {
+            let name = root.to_str_lossy()
+            let native = if std.os.macos() {
+                std.sys.pal_watch_darwin_canonical(name) ?? name.clone()
+            } else { name.clone() }
+            projects.push(WatchedProject {
+                source: source.clone(), root: move name, native: move native,
+                watcher: red.lsp.WorkspaceFileWatcher.new(root, config)
+            })
+            false
+        },
+        .Document(path) => {
+            for project in mut projects { if project.source == source { project.watcher.watch_document(path) } }
+            false
+        },
+        .Stop => {
+            let before = projects.len()
+            projects.retain { project => project.source != source }
+            projects.len() != before
+        },
+    }
+}
+
+priv fn tell_file_changes(
+    host: ServerHost,
+    mut projects: Vec<WatchedProject>,
+    events: [watch.Event],
+    waker: tty.Waker
+) needs { std.sys.Fs, std.sys.Clock, tty.WakeSys } {
+    for project in mut projects {
+        let hints: Vec<red.lsp.WatchEvent> = []
+        for event in events {
+            if !file_watch_matches(event.path, project.native) { continue }
+            let path = std.path.OsPath.from_str("${project.root}${event.path[project.native.len()..]}")
+            hints.push(match event.kind {
+                .Create => .Created(move path),
+                .Update => .Changed(move path),
+                .Delete => .Deleted(move path),
+            })
+        }
+        loop {
+            // Only a path without a URI fails, and no server could name such a file.
+            let batch: Vec<red.lsp.WatchEvent> = std.mem.take(mut hints)
+            let .Ok(changes) = try project.watcher.take_changes(batch, MAX_FILE_CHANGES) else { continue }
+            if changes.is_empty() { break }
+            let news = ProjectAnswer.Files { source: project.source.clone(), changes: move changes }
+            if host.done.try_send(move news).is_err() { return }
+            waker.wake()
+        }
+    }
+}
