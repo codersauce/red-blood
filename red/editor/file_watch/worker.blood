@@ -1,0 +1,166 @@
+// Native watches from src/editor/file_watch.rs. Blood owns one recursive stream
+// for the desired roots and replaces it when a root leaves the set.
+namespace red.editor
+
+// Poll often enough to drain the package's default 50 ms coalescing window.
+// Only the channel wait uses this timeout. Closing it wakes us immediately.
+priv const WATCH_PUMP_INTERVAL: u64 = 50_000_000
+
+@derive(Copy)
+priv struct FileWatchWorker {
+    priv requests: view std.sync.Channel<FileWatchRequest>
+    priv replies: view std.sync.Sink<FileWatchReply>
+    priv waker: Option<tty.Waker>
+}
+
+priv struct WatchPlan {
+    priv roots: Vec<str> = []
+    priv files: Vec<WatchPath> = []
+}
+
+priv struct WatchPath {
+    priv lexical: str
+    priv native: str
+}
+
+/// Improvement 7. Start lazily on the first nonempty submission. Watch
+/// existing parents, retain successful roots and report errors without
+/// stopping polling. Pump native events with zero wait. Wait on the Blood
+/// request channel with a timeout while roots are live. Enqueue before wake.
+/// Closing requests ends the loop and releases native handles on this worker.
+pub fn run_file_watch_worker(
+    requests: std.sync.Channel<FileWatchRequest>,
+    replies: std.sync.Sink<FileWatchReply>,
+    waker: tty.Waker
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } {
+    let worker = FileWatchWorker { requests, replies, waker: .Some(waker) }
+    file_watch_loop(worker)
+}
+
+priv fn file_watch_loop(
+    worker: FileWatchWorker
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } {
+    defer worker.replies.close()
+    defer worker.requests.close()
+    let plan = WatchPlan {}
+    while !worker.requests.is_closed() {
+        if plan.roots.is_empty() {
+            let .Ok(request) = try worker.requests.recv() else { return }
+            plan = watch_plan(latest_watch_request(worker.requests, move request))
+            continue
+        }
+        let stream = watch.Watch.open(move watch.Config.new()) catch {
+            error => {
+                worker.report(.Unavailable("native open-file watcher unavailable: ${error.kind.message()}"))
+                return
+            },
+        }
+        defer watch.Watch.close(move stream)
+        run_watch_stream(worker, mut stream, mut plan) catch {
+            error => {
+                worker.report(.Unavailable("open-file watcher error: ${error.kind.message()}"))
+                return
+            },
+        }
+    }
+}
+
+// watch has no detach operation. Keep the existing streams on additions,
+// but give the outer loop a new plan when any successful root is retired.
+priv fn run_watch_stream(
+    worker: FileWatchWorker,
+    mut stream: watch.Watch,
+    mut plan: WatchPlan
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } fails { std.sys.IoError } {
+    let roots: Map<u32, str> = []
+    let reconcile = true
+    while !worker.requests.is_closed() {
+        if reconcile {
+            for root in roots.values_view() {
+                if !plan.roots.contains(root) { return }
+            }
+            attach_watch_roots(worker, mut stream, mut roots, plan.roots)
+            reconcile = false
+        }
+        if !roots.is_empty() { pump_file_events(worker, mut stream, roots, plan.files)? }
+        let request = if roots.is_empty() {
+            (try worker.requests.recv()).ok()
+        } else {
+            worker.requests.recv_timeout(WATCH_PUMP_INTERVAL).ok()
+        }
+        if request is .Some(next) {
+            plan = watch_plan(latest_watch_request(worker.requests, move next))
+            reconcile = true
+        }
+    }
+}
+
+priv fn latest_watch_request(
+    requests: std.sync.Channel<FileWatchRequest>,
+    move request: FileWatchRequest
+) -> FileWatchRequest {
+    while requests.try_recv().ok() is .Some(next) { request = move next }
+    move request
+}
+
+priv fn watch_plan(request: FileWatchRequest) -> WatchPlan needs { std.sys.Fs } {
+    let plan = WatchPlan {}
+    for path in request.paths {
+        let .Some(root) = existing_parent(path) else { continue }
+        if !plan.roots.contains(root) { plan.roots.push(root.clone()) }
+        // FSEvents reports the kernel spelling of a directory. Keep the
+        // document spelling for the editor, even through a symlink.
+        let directory = if std.os.macos() {
+            std.sys.pal_watch_darwin_canonical(root) ?? root.clone()
+        } else { root.clone() }
+        let suffix: view str = path[root.len()..]
+        plan.files.push(WatchPath { lexical: path.clone(), native: "$directory$suffix" })
+    }
+    move plan
+}
+
+priv fn attach_watch_roots(
+    worker: FileWatchWorker,
+    mut stream: watch.Watch,
+    mut roots: Map<u32, str>,
+    desired: [str]
+) needs { std.sys.Fs, tty.WakeSys } {
+    for root in desired {
+        if worker.requests.is_closed() { return }
+        if roots.values_view().any({ attached => attached == root }) { continue }
+        if stream.attach(root) is .Some(id) {
+            roots.insert(id, root.clone())
+        } else {
+            worker.report(.Error("failed to watch $root"))
+        }
+    }
+}
+
+priv fn pump_file_events(
+    worker: FileWatchWorker,
+    mut stream: watch.Watch,
+    roots: Map<u32, str>,
+    files: [WatchPath]
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } fails { std.sys.IoError } {
+    let events: Vec<watch.Event> = []
+    let errors = stream.watch_errors()
+    let _ = stream.next_batch(mut events, 0)?
+    if stream.watch_errors() != errors { worker.report(.Error("open-file watcher error")) }
+
+    let paths: Vec<str> = []
+    let overflows: Vec<watch.Overflow> = []
+    let _ = stream.take_overflow(mut overflows)
+    for overflow in overflows {
+        if roots.get_view(overflow.root_id) is .Some(root) { paths.push(root.to_owned()) }
+    }
+    for file in files {
+        if events.any({ event => file_watch_matches(file.native, event.path) }) {
+            paths.push(file.lexical.clone())
+        }
+    }
+    if !paths.is_empty() { worker.report(.Changed(move paths)) }
+}
+
+priv fn FileWatchWorker.report(worker: FileWatchWorker, move reply: FileWatchReply) needs { tty.WakeSys } {
+    if worker.replies.send(move reply).is_ok() && worker.waker is .Some(waker) { waker.wake() }
+}
