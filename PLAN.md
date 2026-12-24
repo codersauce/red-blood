@@ -799,7 +799,10 @@ From phase 5:
 - While you type inside a comment or a string, code with a syntax error elsewhere on the screen can change its colors. Rust red keeps the old ones until something makes it parse again.
 - If a language's color query fails, the text is shown without colors, and a message says why. In Rust red, the error ends the editor's current action.
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
-- `red plugin install` doesn't suggest optional language tools afterwards. That comes in phase 6, with the language tools.
+- `red language check-indent` doesn't accept a fixture that's written as a list without names. serde_json does, although nobody writes them like that.
+- `red language` names the general usage after a mistake in the arguments. Rust red leaves out the options that don't matter for it.
+- `red language` refuses arguments that aren't UTF-8, as every other command does. Rust red takes them as file names.
+- On a Mac, a language server hears the folder of a project as it was typed, such as `~/CODE/red`. Rust red takes upper and lower case from the disk.
 - Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
 
 From phase 6:

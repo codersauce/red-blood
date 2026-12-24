@@ -2,7 +2,6 @@
 namespace red.program
 
 // A closed utility pipe follows the shell's SIGPIPE exit convention.
-priv const BROKEN_STDOUT: str = "broken stdout pipe"
 
 priv fn run_utility(args: red.cli.Args) needs { Host } fails { red.editor.Error } {
     if args.print_config {
@@ -24,15 +23,71 @@ priv fn run_utility(args: red.cli.Args) needs { Host } fails { red.editor.Error 
             std.sys.Stdio.write_out(out) catch { error => fail terminal_error(error) }
         },
         .Some(.Plugin(command)) => {
-            let children = red.system.children.Service.open() catch {
-                error => fail red.editor.Error { message: "can't run other programs: $error" }
-            }
+            let children = open_children()?
             defer { let _ = try red.system.children.Service.close(move children) }
             run_plugin(command, children)?
+        },
+        .Some(.Language(command)) => {
+            let children = open_children()?
+            defer { let _ = try red.system.children.Service.close(move children) }
+            run_language(command, args.config_overrides, children)?
         },
         .Some(.Clipboard(options)) => check_clipboard(args, options.test_copy)?,
         .None if args.process_editor_replace => replace_editor_target(args.files[0])?,
         .None => check_config(args)?,
+    }
+}
+
+priv fn open_children() -> red.system.children.Service needs { Host } fails { red.editor.Error } {
+    red.system.children.Service.open() catch {
+        error => fail red.editor.Error { message: "can't run other programs: $error" }
+    }
+}
+
+// How often a change of tools looks for Ctrl-C.
+priv const INTERRUPT_CHECK_NS: u64 = 50_000_000
+
+/// A change runs on another thread, so that Ctrl-C can stop its programs and still leave the old tools in place.
+priv layer UntilInterrupted(children: red.system.children.Service): red.cli.language.ToolChanges needs {
+    red.language.Install, std.sys.Signals, std.tasks.Tasks
+} {
+    fn apply(tool: red.language.Tool, action: red.language.Change) fails { red.language.ToolError } {
+        let watcher = std.sys.Signals.open([.Int]) catch {
+            error => fail red.language.ToolError { message: "can't watch for Ctrl-C: ${error.kind.message()}" }
+        }
+        defer { let _ = try std.sys.SignalWatcher.close(move watcher) }
+        let finished: Atomic<bool> = Atomic.new(false)
+        let interrupted = false
+        let result = scope {
+            let change = fork {
+                // Another thread can't read the live environment, only the copy from the start.
+                let result = provide { std.sys.Env.Snapshot } { try red.language.change(tool, action) }
+                finished.store(true, .Release)
+                result
+            }
+            while !finished.load(.Acquire) {
+                if (try std.sys.Signals.wait(watcher, .Some(INTERRUPT_CHECK_NS))) is .Ok(.Some(_)) {
+                    // Stopping its programs isn't enough: a tool that's optional may fail, and the rest would be saved.
+                    interrupted = true
+                    children.shutdown()
+                    std.tasks.scope_token().cancel()
+                    break
+                }
+            }
+            std.tasks.Task.join_ok(move change)
+        }
+        if interrupted && result.is_err() { fail red.language.ToolError { message: "Cancelled" } }
+        result?
+    }
+}
+
+priv fn run_language(
+    command: red.cli.language.LanguageCommand,
+    overrides: [str],
+    children: red.system.children.Service
+) needs { Host } fails { red.editor.Error } {
+    provide { red.system.children.Programs.Alone(children), std.sys.Signals.Live } {
+        provide { UntilInterrupted(children) } { red.cli.language.run(command, overrides)? }
     }
 }
 
@@ -151,7 +206,7 @@ priv fn render_config_diagnostic(diagnostic: red.config.ConfigDiagnostic, color:
 
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { red.editor.Error } {
     std.sys.Stdio.write_out(text) catch {
-        std.sys.IoError { kind: .BrokenPipe, .. } => fail red.editor.Error { message: BROKEN_STDOUT },
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail red.editor.Error { message: red.cli.BROKEN_STDOUT },
         error => fail terminal_error(error),
     }
 }
