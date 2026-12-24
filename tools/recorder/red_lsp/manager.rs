@@ -24,6 +24,11 @@ const KEYS: [&str; 30] = [
     "experimental", "documentLinkProvider", "colorProvider",
 ];
 
+/// Moves everything the servers wait for: later if `back` is set, because the clock went on while nothing happened.
+pub fn postpone(manager: &mut LspManager, by: std::time::Duration, back: bool) {
+    manager.clients.values_mut().for_each(|client| super::super::client::recorder::scripted::postpone(client, by, back));
+}
+
 pub fn features() -> Vec<Value> {
     let values = [
         json!(null), json!(true), json!(false), json!(0), json!(1), json!(2), json!(3), json!("utf-16"), json!("utf-7"), json!("x"), json!([]), json!({}),

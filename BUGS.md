@@ -244,6 +244,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:6150` | The last line of a file has no colors if the file doesn't end with a line feed, because red counts only finished lines there. A JSON file with just `0` shows it. |
 | `src/textobjects.rs:290` | Swapping parameters can swap values of two unrelated tuples, as in `(1,);(2,);`, because a tuple doesn't count as a list of its own. |
 | `src/textobjects.rs:698` | In a query of your own, a pattern without parentheses, such as `_ @call.outer`, is ignored without a message. |
+| `src/ui/diagnostic_info.rs:285` | If the code of a problem, such as `E0308`, wraps to the next row of the popup, it gets the color of the message instead of its own. The port does the same. |
+| `src/editor.rs:12932` | A server reports problems for a file that isn't open. When you open it with `:e`, the messages show up without the signs next to the line numbers, until the next report. Neovim shows the signs at once, and so does the port. |
+| `src/editor/diagnostics.rs:285` | If a server writes a range backwards, with the end before the start, an edit in front of it can compute a column below zero. A debug build panics there, and the installed red gets a huge number instead. Found by reading the code, not tried. The port moves both ends together. |
+| `src/lsp/manager.rs:1504` | After a report that makes no sense, red says "Language server … stopped", but the server runs on. Red ignores what it says and repeats the message with every other bad report. The port stops the server. |
 | `src/plugin/package.rs:357` | For a name that a plugin manifest sets twice inside braces, such as `a={b=0,b=1}`, the message points at the first one instead of the second. |
 | `src/clipboard.rs:320` | "text kept in Red's register" appears twice for a detached copy of more than 1 MB. |
 | `src/command.rs:135` | `e` finds the command `edit` as the initials of its one word, so a command that should need its full name doesn't. |
@@ -312,6 +316,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:30634` | The Git status for plugins calls a file with status `AD` a conflict. That status only means that a new file was staged and then deleted. Read in the code, not tested. The port does the same. |
 | `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. |
 | `src/editor.rs`, marks of a selection | After `Vrf`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one. Confirmed. The port changes one. |
+| `src/editor.rs`, `<` and `>` | The column that the cursor returns to stays the old one. After `$` and `v<`, red draws the cursor at the end of the line, although the status line says column 1. The port does the same, but after `3@b` with an empty register it draws the cursor at the start and red doesn't. Seen with `tools/compare-keys --keys "$ v < 3 @ b"`. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 | `src/plugin/tree.rs:453` | In a plugin's tree, a folder with files and a notice, such as "Cannot read", draws two rows as the last branch (`└`). Read in the code. The port does the same. |
 | `src/plugin/tree.rs:65,615` | A file without a name in a plugin's tree counts as a row but isn't drawn. The bundled file tree always sends names. Read in the code. The port does the same. |

@@ -1,0 +1,137 @@
+// What language servers send, and the answers to red's requests. From handle_lsp_message in src/editor.rs:13902.
+// The requests of completion, hover, renaming and the others join with their features.
+namespace red.editor
+
+/// One round of the servers. If turn.again is set afterwards, the host starts the next one at once.
+pub fn Editor.service_language_servers(
+    mut editor: Editor,
+    mut turn: red.lsp.Turn,
+    services: Services
+) needs { ActionServices, red.lsp.ServerPrograms } fails { Error } {
+    while turn.remaining > 0 && editor.servers.manager.poll(mut turn) is .Some(event) {
+        handle_server_event(mut editor, event, services)?
+    }
+}
+
+priv fn handle_server_event(
+    mut editor: Editor,
+    event: red.lsp.ServerEvent<()>,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    match event {
+        // The program's file watcher takes these once it serves more than open files.
+        .Watch { .. } => {},
+        .Message { message, .. } => handle_server_message(mut editor, message, services)?,
+        .Finished { source, request, owner, reason, outcome, .. } => {
+            if outcome is .Answer(value) {
+                if editor.servers.manager.request_source_is_current(source) {
+                    resolve_issue(mut editor.notifications, .Editor, "lsp:${source.key}")
+                    note_change(mut editor.changes, .Cursor)
+                }
+                if owner.purpose is .Diagnostics && request is .Some(asked) {
+                    accept_pulled_diagnostics(mut editor, source, asked, value, services)?
+                }
+            } else if outcome is .Timeout && reason is .Some(error) {
+                set_legacy_message(mut editor.notifications, .Some(error.message()), services.now.monotonic)
+                note_change(mut editor.changes, .Cursor)
+            }
+            // A refused diagnostics request is routine. The manager asks again.
+        },
+    }
+}
+
+priv fn handle_server_message(
+    mut editor: Editor,
+    message: red.lsp.InboundMessage,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    match message {
+        .Notification(.PublishDiagnostics(report)) => {
+            if report.uri is .Some(uri) && report.source is .Some(source) {
+                accept_diagnostics(mut editor, source, uri, .Push, report.diagnostics.clone(), services)?
+            }
+        },
+        .StartupFailure { key, message: details } => {
+            report_issue(mut editor.notifications, "lsp:$key", details, services.now)
+            note_change(mut editor.changes, .Cursor)
+        },
+        .ClientFailure { source, error } => {
+            remove_server_reports(mut editor.servers.reports, source.key)
+            report_lost_server(mut editor.notifications, source.key, error, services.now)
+            note_change(mut editor.changes, .Everything)
+        },
+        .ServerRequest(request) if request.method == "workspace/applyEdit" => {
+            // Edits from servers join with renaming and code actions. Until then the server learns that nothing changed.
+            let reason = "Edits from language servers are not ported yet"
+            editor.servers.manager.respond_workspace_edit(request, false, .Some(reason.clone())) catch {
+                error => fail server_error(error)
+            }
+            set_legacy_message(mut editor.notifications, .Some(reason), services.now.monotonic)
+            note_change(mut editor.changes, .Cursor)
+        },
+        // Progress goes to plugins only. The rest is for the log.
+        _ => {},
+    }
+}
+
+priv fn accept_pulled_diagnostics(
+    mut editor: Editor,
+    source: red.lsp.LspRequestSource,
+    asked: red.lsp.Request,
+    answer: std.json.Value,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let .Some(document) = asked.params.get_view("textDocument") else { return }
+    let .Some(uri) = document.get_view("uri") else { return }
+    let .Some(name) = uri.as_str_view() else { return }
+    let .Some(items) = answer.get_view("items") else { return }
+    if !items.is_array() { return }
+    let diagnostics: Vec<red.lsp.Diagnostic> = []
+    for at in 0..items.len() {
+        let .Some(item) = items.at_view(at) else { break }
+        // One broken item doesn't spoil the others.
+        if (try std.json.decode<red.lsp.Diagnostic>(item.encode())) is .Ok(diagnostic) {
+            diagnostics.push(move diagnostic)
+        }
+    }
+    accept_diagnostics(mut editor, source, name, .Pull, move diagnostics, services)?
+}
+
+/// A server may push reports about its whole workspace, but only answer for files that it looks after.
+priv fn accept_diagnostics(
+    mut editor: Editor,
+    source: red.lsp.LspRequestSource,
+    uri: str,
+    kind: DiagnosticReportKind,
+    move diagnostics: Vec<red.lsp.Diagnostic>,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let .Ok(named) = try red.lsp.file_path(uri) else { return }
+    let .Ok(path) = try document_path(named) else { return }
+    let file = path.to_str_lossy()
+    let owned = match kind {
+        .Push => editor.servers.manager.request_source_owns_workspace_file(source, path),
+        .Pull => editor.servers.manager.request_source_owns_file(source, file),
+    }
+    if !owned { return }
+    // Servers may write a path in another way than red does.
+    update_reports(mut editor.servers.reports, document_uri(file), source.key, kind, move diagnostics)
+    let _ = editor.execute(.App(.Refresh), services)?
+}
+
+priv fn report_lost_server(
+    mut notifications: Notifications,
+    key: str,
+    error: red.lsp.LspError,
+    now: red.config.NotificationTime
+) {
+    if error is .MissingRustAnalyzer { toolchain, .. } {
+        // Installing it from :messages joins with that panel.
+        let summary = "rust-analyzer is missing for $toolchain. Open :messages to install and retry."
+        let details = "Workspace $key\nRustup could not find rust-analyzer for $toolchain."
+        report_issue_details(mut notifications, "lsp:$key", summary, details, now)
+        return
+    }
+    let remedy = "Run :languages reload, repair its configuration, or disable it."
+    report_issue(mut notifications, "lsp:$key", "Language server $key stopped: ${error.message()}. $remedy", now)
+}
