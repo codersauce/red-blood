@@ -1,0 +1,120 @@
+// The installed rust-analyzer and TypeScript server, each in a small project of its own. They need these programs and some
+// seconds, so they only run with RED_REAL_SERVERS set. `tools/real-servers` does that.
+namespace red.lsp
+
+/// A server first has to read the project. Until then it answers with nothing or an error.
+priv const READING_NS: u64 = 60_000_000_000
+
+priv fn wanted() -> bool needs { std.sys.Env } { std.sys.Env.var("RED_REAL_SERVERS").is_some() }
+
+test "real server: rust-analyzer in a workspace with two crates" {
+    provide { LiveHost } {
+        if !wanted() { return }
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        for path in ["greeter/src", "app/src"] { std.sys.Fs.make_dir_all("$root/$path")? }
+        std.sys.write_text("$root/Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"greeter\"]\n")?
+        std.sys.write_text("$root/greeter/Cargo.toml", package("greeter", ""))?
+        std.sys.write_text("$root/app/Cargo.toml", package("app", "[dependencies]\ngreeter = { path = \"../greeter\" }\n"))?
+        std.sys.write_text("$root/greeter/src/lib.rs", GREETER)?
+        std.sys.write_text("$root/app/src/main.rs", MAIN)?
+        let server = ServerConfig {
+            command: "rust-analyzer", root_markers: ["Cargo.toml", ".git"], ..workspace_server("rust", ["rs"])
+        }
+        play(Stage { file: "$root/app/src/main.rs", log: "", server: move server }, .RustAnalyzer)?
+    }
+}
+
+priv const GREETER: str = "/// Says hello in Portuguese.\npub fn greet(name: &str) -> String {\n    format!(\"Ol\u{e1}, {name}\")\n}\n"
+priv const MAIN: str = "fn main() {\n    let crab = \"\u{1f980}\"; println!(\"{}\", greeter::greet(crab));\n}\n"
+
+priv fn package(name: str, rest: str) -> str {
+    "[package]\nname = \"$name\"\nversion = \"0.1.0\"\nedition = \"2021\"\n$rest"
+}
+
+priv fn ask_rust_analyzer(
+    mut talk: Talk,
+    wake: std.sync.Channel<bool>,
+    file: str
+) needs { Room } fails { LspError, NotFound } {
+    let buffer = manager_buffer(MAIN)
+    talk.open(file, buffer)?
+    // The crab before it takes two UTF-16 units, so this is only `greet` if positions are right.
+    let greet = Position { line: 1, character: 48 }
+    talk.ask_for(wake, file, .Hover(greet), "Says hello in Portuguese")?
+    talk.ask_for(wake, file, .GotoDefinition(greet), "greeter/src/lib.rs")?
+    talk.ask_for(wake, file, .References { position: greet, include_declaration: true }, "app/src/main.rs")?
+    talk.ask_for(wake, file, .Rename { position: greet, new_name: "salute" }, "salute")?
+    talk.ask_for(wake, file, .DocumentSymbols, "main")?
+
+    // The server has to know about the edit: the call moves down, and a name is new.
+    replace_chars(mut buffer, 0, 0, "fn quite_new() {}\n")
+    talk.manager.did_change(file, buffer)?
+    talk.ask_for(wake, file, .Hover(Position { line: 2, character: 48 }), "Says hello in Portuguese")?
+    talk.ask_for(wake, file, .WorkspaceSymbol("quite_new"), "quite_new")?
+    talk.ask_for(wake, file, .FormatDocument { tab_size: 4, insert_spaces: true }, "newText")?
+}
+
+test "real server: TypeScript with two files" {
+    provide { LiveHost } {
+        if !wanted() { return }
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.write_text("$root/tsconfig.json", "{\"compilerOptions\": {\"strict\": true}}")?
+        std.sys.write_text("$root/greeter.ts", "/** Says hello. */\nexport function greet(name: string): string { return name }\n")?
+        std.sys.write_text("$root/main.ts", MAIN_TS)?
+        let server = ServerConfig {
+            command: "typescript-language-server", args: ["--stdio"], root_markers: ["tsconfig.json"],
+            ..workspace_server("typescript", ["ts"])
+        }
+        play(Stage { file: "$root/main.ts", log: "", server: move server }, .TypeScript)?
+    }
+}
+
+priv const MAIN_TS: str = "import { greet } from './greeter'\nconst crab = '\u{1f980}', text: string = greet(crab)\n"
+
+priv fn ask_typescript(
+    mut talk: Talk,
+    wake: std.sync.Channel<bool>,
+    file: str
+) needs { Room } fails { LspError, NotFound } {
+    let buffer = manager_buffer(MAIN_TS)
+    talk.open(file, buffer)?
+    let greet = Position { line: 1, character: 36 }
+    talk.ask_for(wake, file, .Hover(greet), "Says hello")?
+    talk.ask_for(wake, file, .GotoDefinition(greet), "greeter.ts")?
+
+    let end = buffer.char_len()
+    replace_chars(mut buffer, end, end, "const wrong: number = text\n")
+    talk.manager.did_change(file, buffer)?
+    let found = talk.next(wake, { event => reports_wrong_type(event) })
+    assert found.is_some()
+}
+
+priv fn reports_wrong_type(event: ServerEvent<str>) -> bool {
+    let .Message { message: .Notification(.PublishDiagnostics(report)), .. } = event else { return false }
+    for diagnostic in report.diagnostics {
+        if diagnostic.message == "Type 'string' is not assignable to type 'number'." { return true }
+    }
+    false
+}
+
+/// Asks until the answer has this text.
+priv fn Talk.ask_for(
+    mut talk: Talk,
+    wake: std.sync.Channel<bool>,
+    file: str,
+    request: DocumentRequest,
+    text: str
+) needs { Room } fails { LspError, NotFound } {
+    let answer = ""
+    let end = std.sys.Clock.now() + READING_NS
+    while std.sys.Clock.now() < end {
+        answer = talk.ask(wake, file, request)?.encode()
+        if answer.contains(text) { return }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    std.r#test.fail_msg("no \"$text\" in $answer, ${talk.notes}")
+}

@@ -1,0 +1,210 @@
+// Initialization and feature routing from src/lsp/capabilities.rs, types.rs and manager.rs.
+// The caller supplies the bundled initialize.json bytes. Never load a workspace-local template.
+namespace red.lsp
+
+/// Only inspect the requested property. Unrelated malformed providers cannot poison initialization.
+@derive(Copy, Eq)
+priv enum ProviderRule {
+    /// Boolean true or an options object, including call hierarchy and selection range.
+    Enabled
+    Object
+    /// resolveProvider must be true.
+    Resolve
+    /// prepareProvider must be true.
+    Prepare
+    /// full must be true or an options object.
+    Full
+}
+
+/// Unlisted methods, including documentLink, documentColor and custom methods, remain routable.
+priv const METHOD_PROVIDERS: [(str, str, ProviderRule); 26] = [
+    ("textDocument/completion", "completionProvider", .Object),
+    ("completionItem/resolve", "completionProvider", .Resolve),
+    ("textDocument/hover", "hoverProvider", .Enabled),
+    ("textDocument/signatureHelp", "signatureHelpProvider", .Object),
+    ("textDocument/definition", "definitionProvider", .Enabled),
+    ("textDocument/typeDefinition", "typeDefinitionProvider", .Enabled),
+    ("textDocument/implementation", "implementationProvider", .Enabled),
+    ("textDocument/declaration", "declarationProvider", .Enabled),
+    ("textDocument/references", "referencesProvider", .Enabled),
+    ("textDocument/documentHighlight", "documentHighlightProvider", .Enabled),
+    ("textDocument/documentSymbol", "documentSymbolProvider", .Enabled),
+    ("workspace/symbol", "workspaceSymbolProvider", .Enabled),
+    ("textDocument/codeAction", "codeActionProvider", .Enabled),
+    ("textDocument/formatting", "documentFormattingProvider", .Enabled),
+    ("textDocument/rangeFormatting", "documentRangeFormattingProvider", .Enabled),
+    ("textDocument/rename", "renameProvider", .Enabled),
+    ("textDocument/prepareRename", "renameProvider", .Prepare),
+    ("textDocument/foldingRange", "foldingRangeProvider", .Enabled),
+    ("textDocument/prepareCallHierarchy", "callHierarchyProvider", .Enabled),
+    ("textDocument/semanticTokens/full", "semanticTokensProvider", .Full),
+    ("textDocument/inlayHint", "inlayHintProvider", .Enabled),
+    ("textDocument/diagnostic", "diagnosticProvider", .Object),
+    ("textDocument/selectionRange", "selectionRangeProvider", .Enabled),
+    ("textDocument/codeLens", "codeLensProvider", .Object),
+    ("textDocument/onTypeFormatting", "documentOnTypeFormattingProvider", .Object),
+    ("workspace/executeCommand", "executeCommandProvider", .Object),
+]
+
+pub fn get_client_capabilities(
+    template: [u8],
+    process_id: u64,
+    workspace_uri: str
+) -> std.json.Value fails { LspError } {
+    get_client_capabilities_with_options(template, process_id, workspace_uri, "red", .Null, false)?
+}
+
+/// Replace the null slots as JSON values, including both URI occurrences. Keep null options.
+/// Select platform resource operations. For rust-analyzer and rust-glancer add
+/// experimental.commands.commands = ["rust-analyzer.gotoLocation"] (client.rs:1474).
+pub fn get_client_capabilities_with_options(
+    template: [u8],
+    process_id: u64,
+    workspace_uri: str,
+    workspace_name: str,
+    move initialization_options: std.json.Value,
+    goto_location: bool
+) -> std.json.Value fails { LspError } {
+    let params = std.json.Value.parse_bytes(template) catch { error => fail .JsonError(error.format()) }
+    let folder = std.json.object()
+    folder.push("uri", .Str(workspace_uri.clone()))
+    folder.push("name", .Str(workspace_name.clone()))
+    let folders: Vec<std.json.Value> = [folder.finish()]
+
+    initialize_field(mut params, ["processId"], std.json.Value.from_u64(process_id))?
+    initialize_field(mut params, ["rootUri"], .Str(workspace_uri.clone()))?
+    initialize_field(mut params, ["workspaceFolders"], .List(move folders.items))?
+    initialize_field(mut params, ["initializationOptions"], move initialization_options)?
+    initialize_field(
+        mut params,
+        ["capabilities", "workspace", "workspaceEdit"],
+        workspace_edit_client_capabilities()
+    )?
+    if goto_location {
+        let commands = std.json.Value.parse(r#"{"commands":["rust-analyzer.gotoLocation"]}"#) catch {
+            error => fail .JsonError(error.format())
+        }
+        initialize_field(mut params, ["capabilities", "experimental", "commands"], move commands)?
+    }
+    move params
+}
+
+/// Require a capabilities object. Retain the original result, including serverInfo and extensions.
+pub fn server_capabilities(
+    result: std.json.Value
+) -> view std.json.Value from { result } fails { LspError } {
+    if !result.is_object() { fail invalid_initialize_type(result, "InitializeResult") }
+    let .Some(capabilities) = result.get_view("capabilities") else {
+        fail .ProtocolError("invalid initialize response: missing field `capabilities`")
+    }
+    if !capabilities.is_object() { fail invalid_initialize_type(capabilities, "ServerCapabilities") }
+    capabilities
+}
+
+pub fn supports_method(capabilities: std.json.Value, method: str) -> bool {
+    for (name, key, rule) in METHOD_PROVIDERS {
+        if method != name { continue }
+        let .Some(provider) = capabilities.get_view(key) else { return false }
+        return match rule {
+            .Enabled => provider_enabled(provider),
+            .Object => provider.is_object(),
+            .Resolve => provider.get_view("resolveProvider") is .Some(.Bool(true)),
+            .Prepare => provider.get_view("prepareProvider") is .Some(.Bool(true)),
+            .Full => provider.get_view("full") is .Some(full) && provider_enabled(full),
+        }
+    }
+    true
+}
+
+/// None disables saves. Some(false) sends didSave without text.
+pub fn save_include_text(capabilities: std.json.Value) -> Option<bool> {
+    let .Some(sync) = capabilities.get_view("textDocumentSync") else { return .None }
+    if !sync.is_object() {
+        return if sync_kind(sync) is .Some(.Full | .Incremental) { .Some(false) } else { .None }
+    }
+    let .Some(save) = sync.get_view("save") else { return .None }
+    if save is .Bool(true) { return .Some(false) }
+    if !save.is_object() { return .None }
+    .Some(save.get_view("includeText") is .Some(.Bool(true)))
+}
+
+/// Read textDocumentSync as a number or its change member.
+pub fn change_kind(capabilities: std.json.Value) -> Option<TextDocumentSyncKind> {
+    let sync = capabilities.get_view("textDocumentSync")?
+    if sync.is_object() { return sync_kind(sync.get_view("change")?) }
+    sync_kind(sync)
+}
+
+priv fn provider_enabled(provider: std.json.Value) -> bool {
+    provider is .Bool(true) || provider.is_object()
+}
+
+priv fn sync_kind(value: std.json.Value) -> Option<TextDocumentSyncKind> {
+    match value.as_u64()? {
+        0 => .Some(.None),
+        1 => .Some(.Full),
+        2 => .Some(.Incremental),
+        _ => .None,
+    }
+}
+
+// Move each enclosing object out and back so a deep initializationOptions value
+// never has to be copied or interpolated into the template.
+priv fn initialize_field(
+    mut object: std.json.Value,
+    path: [str],
+    move value: std.json.Value
+) fails { LspError } {
+    let .Object { keys, values } = std.mem.replace(mut object, move .Null) else {
+        fail .JsonError("expected object containing ${path[0]} in initialize template")
+    }
+    let keys = move keys
+    let values = move values
+    for i in 0..keys.len() {
+        if keys[i] != path[0] { continue }
+        if path.len() == 1 {
+            values.set(i, move value)
+        } else {
+            initialize_field(mut values[i], path[1..], move value)?
+        }
+        object = .Object { keys: move keys, values: move values }
+        return
+    }
+    if path.len() != 1 { fail .JsonError("missing ${path[0]} in initialize template") }
+    keys.push(path[0].clone())
+    values.push(move value)
+    object = .Object { keys: move keys, values: move values }
+}
+
+priv fn invalid_initialize_type(value: std.json.Value, expected: str) -> LspError {
+    let found = match value {
+        .Null => "null",
+        .Bool(b) => "boolean `$b`",
+        .Number(n) => {
+            if value.as_i64().is_some() || value.as_u64().is_some() { "integer `${n.text}`" }
+            else { "floating point `${n.text}`" }
+        },
+        .Str(_) => "string ${value.encode()}",
+        .List(_) => "sequence",
+        .Object { .. } => "map",
+    }
+    .ProtocolError("invalid initialize response: invalid type: $found, expected struct $expected")
+}
+
+/// Linux and Apple support exclusive rename. Other Unix omits rename.
+/// Without no-follow support advertise only textOnlyTransactional.
+priv fn workspace_edit_client_capabilities() -> std.json.Value {
+    let workspace = std.json.object()
+    if std.os.target() is .Windows | .Wasm {
+        workspace.push("documentChanges", .Bool(false))
+        workspace.push("failureHandling", .Str("textOnlyTransactional"))
+    } else {
+        let operations: Vec<std.json.Value> = [.Str("create")]
+        if std.os.target() is .Linux | .MacOs { operations.push(.Str("rename")) }
+        operations.push(.Str("delete"))
+        workspace.push("documentChanges", .Bool(true))
+        workspace.push("resourceOperations", .List(move operations.items))
+        workspace.push("failureHandling", .Str("transactional"))
+    }
+    workspace.finish()
+}

@@ -1,0 +1,398 @@
+// Client state and bounded outbound queues. The manager owns request and revision records. From src/lsp/client.rs.
+namespace red.lsp
+
+/// Limits apply independently to initialization and ready queues.
+priv const MAX_PENDING_LSP_MESSAGES: u64 = 512
+priv const MAX_PENDING_LSP_BYTES: u64 = 16 * 1024 * 1024
+
+/// Charge every mailbox event, send attempt, timer and local outcome, even
+/// when it produces nothing visible. Share one budget across all servers.
+pub const MAX_TURN_MESSAGES: u64 = 64
+
+/// Exhaustion requests another editor round even without a new pipe wake.
+/// Otherwise sleep until a service wake or the earliest monotonic deadline.
+@derive(Copy)
+pub struct Turn {
+    pub remaining: u64 = MAX_TURN_MESSAGES
+    pub again: bool = false
+    pub deadline: Option<u64> = .None
+}
+
+/// Requests borrow their parameters by ID from Waiting at dispatch time.
+/// The queue owns only wire notifications and responses.
+priv enum QueuedMessage {
+    Request(i64)
+    Wire(OutboundMessage)
+}
+
+/// Count JSON escapes and envelope overhead before accepting a message.
+@derive(Default)
+priv struct MessageQueue {
+    priv messages: Vec<Option<(QueuedMessage, u64)>>
+    priv head: u64
+    priv bytes: u64
+}
+
+/// Keep the first reason after failure so subsequent calls report the same error.
+priv enum ClientState {
+    Starting
+    Initializing(i64)
+    Ready
+    Failed(str)
+    Closing(Shutdown)
+    Closed
+}
+
+/// One instance of a configured server. The manager's DocumentSync holds
+/// its sent revisions. No mirror of open buffers lives in a client.
+priv struct RealLspClient {
+    priv source: LspRequestSource
+    priv config: ServerConfig
+    priv workspace_root: std.path.OsPath
+    priv workspace_uri: str
+    priv state: ClientState
+    priv launch: Option<red.system.children.Spec>
+    priv monitor: Option<LspProcessMonitor>
+    priv server_capabilities: Option<std.json.Value>
+    priv pending: MessageQueue
+    priv outgoing: MessageQueue
+    priv blocked: bool
+    priv finished: bool = false
+    /// The program could not start. Its failure is about the launch, not about a server that was there.
+    priv launch_failed: bool = false
+    priv stopped: bool = false
+    priv failure: Option<(LspError, bool)> = .None
+    priv retiring: bool = false
+    priv failed_ids: Vec<i64> = []
+    priv incoming: Option<ProgramEvent> = .None
+    // Wake on the earliest request deadline without scanning Waiting on each write.
+    priv observed_requests: u64 = 0
+    priv timeout: Option<(i64, u64)> = .None
+    priv next_timeout: Option<u64> = .None
+    priv expired: Vec<i64> = []
+    /// Alternate reads and writes when both remain ready.
+    priv read_next: bool
+    /// Debounced diagnostic pulls keyed by normalized URI.
+    priv saved: std.BTreeMap<str, ()>
+    priv pending_diagnostics: std.BTreeMap<str, u64>
+}
+
+/// Construct before initialize so scripted sessions can send early messages.
+priv fn new_client(move source: LspRequestSource, move launch: ServerLaunch) -> RealLspClient {
+    RealLspClient {
+        source: move source,
+        config: move launch.config,
+        workspace_root: move launch.document.workspace_root,
+        workspace_uri: move launch.workspace_uri,
+        state: .Starting,
+        launch: .Some(move launch.spec),
+        monitor: .None,
+        server_capabilities: .None,
+        pending: MessageQueue.default(),
+        outgoing: MessageQueue.default(),
+        blocked: false,
+        read_next: false,
+        saved: std.BTreeMap.new(),
+        pending_diagnostics: std.BTreeMap.new(),
+    }
+}
+
+/// Snapshot the IDs once. Each turn retires only as many as it can report.
+priv fn fail_server<C>(mut client: RealLspClient, mut requests: Requests<C>, move reason: str) {
+    if client.retiring { return }
+    if !(client.state is .Failed(_)) { client.state = .Failed(move reason) }
+    retire_client(mut client, requests)
+}
+
+// Failure and shutdown both retire only this instance's reservations.
+priv fn retire_client<C>(mut client: RealLspClient, requests: Requests<C>) {
+    client.retiring = true
+    client.launch = .None
+    client.incoming = .None
+    client.pending = MessageQueue.default()
+    client.outgoing = MessageQueue.default()
+    client.pending_diagnostics.clear()
+    client.saved.clear()
+    client.expired.clear()
+    client.next_timeout = .None
+    client.timeout = .None
+    client.failed_ids = requests.table.matching { _, entry => entry.server == client.source }
+}
+
+priv fn poll_process_failure(mut client: RealLspClient) -> Option<LspError> {
+    let .Some(monitor) = client.monitor.take() else { return .None }
+    let monitor = move monitor
+    let failure = process_failure(client, monitor)
+    if failure.is_some() { monitor.failure_reported = true }
+    client.monitor = .Some(move monitor)
+    move failure
+}
+
+priv fn process_failure(client: RealLspClient, monitor: LspProcessMonitor) -> Option<LspError> {
+    if monitor.failure_reported { return .None }
+    if monitor.leader is .Some(status) {
+        if !monitor.stderr_closed { return .None }
+        let reason = "${lsp_command_display(client.config)} exited unexpectedly with ${server_exit(status)}"
+        if stderr_summary(monitor) is .Some(stderr) {
+            if !(client.state is .Ready) && is_rust_analyzer(client.config)
+                && missing_rust_analyzer(stderr) is .Some(toolchain) {
+                return .Some(.MissingRustAnalyzer {
+                    toolchain, rustup_home: client.config.env.get_cloned("RUSTUP_HOME"),
+                })
+            }
+            reason.push(": $stderr")
+        }
+        return .Some(.ServerError(move reason))
+    }
+    if monitor.transport_error is .Some(error) { return .Some(error.clone()) }
+    if monitor.stdout_closed {
+        return .Some(.ProtocolError("${lsp_command_display(client.config)} closed its stdout stream unexpectedly"))
+    }
+    .None
+}
+
+/// Forced messages bypass initialization. Once ready, even forced messages
+/// follow earlier traffic that is still draining.
+priv fn queue_pending(
+    mut client: RealLspClient,
+    move message: QueuedMessage,
+    bytes: u64,
+    force: bool
+) fails { LspError } {
+    if client.state is .Failed(reason) { fail .ProtocolError("language server unavailable: $reason") }
+    if client.state is .Closed | .Closing(_) { fail .NotInitialized }
+    let defer_message = if client.state is .Ready { client.pending.len() > 0 } else { !force }
+    let accepted = if defer_message {
+        admit_message(mut client.pending, move message, bytes)
+    } else {
+        admit_message(mut client.outgoing, move message, bytes)
+    }
+    if accepted { return }
+
+    let error = queue_overflow()
+    client.state = .Failed(error.message())
+    client.pending = MessageQueue.default()
+    client.outgoing = MessageQueue.default()
+    fail move error
+}
+
+/// Preserve starting, ready and failed.
+priv fn client_status(client: RealLspClient) -> str {
+    match client.state {
+        .Failed(_) => "failed",
+        .Ready => "ready",
+        .Starting | .Initializing(_) | .Closing(_) | .Closed => "starting",
+    }
+}
+
+priv fn unavailable_before_completion(reason: str) -> LspError {
+    .ProtocolError("language server unavailable before this request completed: $reason")
+}
+
+priv fn queue_overflow() -> LspError {
+    .ProtocolError("language server did not initialize before its pending queue exceeded $MAX_PENDING_LSP_MESSAGES messages or $MAX_PENDING_LSP_BYTES bytes")
+}
+
+priv fn MessageQueue.len(queue: MessageQueue) -> u64 {
+    queue.messages.len() - queue.head
+}
+
+priv fn admit_message(mut queue: MessageQueue, move message: QueuedMessage, bytes: u64) -> bool {
+    if queue.len() >= MAX_PENDING_LSP_MESSAGES || bytes > MAX_PENDING_LSP_BYTES - queue.bytes {
+        return false
+    }
+    queue.messages.push(.Some((move message, bytes)))
+    queue.bytes += bytes
+    true
+}
+
+priv fn pop_message(mut queue: MessageQueue) -> (QueuedMessage, u64) {
+    let assert .Some(item) = queue.messages[queue.head].take()
+    queue.head += 1
+    queue.bytes -= item.1
+    // Compact only when each move can be paid for by a consumed slot.
+    if queue.head >= queue.len() {
+        let count = queue.len()
+        for i in 0..count { queue.messages.swap(i, queue.head + i) }
+        queue.messages.truncate(count)
+        queue.head = 0
+    }
+    move item
+}
+
+priv fn queue_empty(queue: MessageQueue) -> bool { queue.len() == 0 }
+
+priv fn charge(mut turn: Turn) {
+    turn.remaining -= 1
+    if turn.remaining == 0 { turn.again = true }
+}
+
+priv fn earlier(mut deadline: Option<u64>, time: u64) {
+    if deadline is .Some(first) && first <= time { return }
+    deadline = .Some(time)
+}
+
+priv fn server_exit(status: std.sys.Exit) -> str {
+    match status {
+        .Code(code) => "exit status: $code",
+        .Signal(number) => {
+            if number == 0 || number >= SERVER_MAC_SIGNALS.len() { return "signal: $number" }
+            let name = if std.os.macos() { SERVER_MAC_SIGNALS[number] } else { SERVER_LINUX_SIGNALS[number] }
+            "signal: $number ($name)"
+        },
+        .Unknown => "unknown exit status",
+    }
+}
+
+// ExitStatus displays Unix signal names. Signal numbers differ by platform.
+priv const SERVER_MAC_SIGNALS: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT",
+    "SIGFPE", "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM",
+    "SIGURG", "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO",
+    "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGINFO", "SIGUSR1", "SIGUSR2"
+]
+
+priv const SERVER_LINUX_SIGNALS: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS",
+    "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM",
+    "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG",
+    "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"
+]
+
+priv fn report_failure<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    move error: LspError,
+    initialize: bool
+) {
+    fail_server(mut client, mut requests, error.message())
+    client.failure = .Some((move error, initialize))
+}
+
+priv fn drain_failure<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    mut turn: Turn
+) needs { ServerPrograms } {
+    // An overflow can mark the client failed outside poll, without access to Waiting.
+    if !client.retiring { retire_client(mut client, requests) }
+    if client.failure.take() is .Some((error, initialize)) {
+        let method: Option<str> = if initialize { .Some("initialize") } else { .None }
+        let message = InboundMessage.ClientFailure { source: client.source.clone(), error: move error }
+        requests.outcomes.push(.Message { source: .Some(client.source.clone()), method, message })
+        charge(mut turn)
+    }
+    if turn.remaining > 0 { drain_retired(mut client, mut requests, mut turn) }
+}
+
+priv fn drain_retired<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    mut turn: Turn
+) needs { ServerPrograms } {
+    if !client.stopped && !client.finished && client.monitor.is_some() {
+        stop_client(mut client, .Kill)
+        charge(mut turn)
+        return
+    }
+    while turn.remaining > 0 && !client.failed_ids.is_empty() {
+        let assert .Ok(id) = try client.failed_ids.pop()
+        let reason: Option<LspError> = if client.state is .Failed(detail) {
+            .Some(unavailable_before_completion(detail))
+        } else { .None }
+        complete_request(mut requests, client.source, id, .LostServer, move reason)
+        charge(mut turn)
+    }
+    if turn.remaining > 0 { reap_client(mut client, mut turn) }
+}
+
+// The manager and the client share Waiting. A late reply, or an ID retired
+// while the failure was draining, must never return the same owner twice.
+priv fn complete_request<C>(
+    mut requests: Requests<C>,
+    source: LspRequestSource,
+    id: i64,
+    move outcome: red.system.json_rpc.Outcome<RequestFailure>,
+    move reason: Option<LspError>
+) {
+    // A local table lets Blood move a generic context out without borrowing Requests.
+    let table = move requests.table
+    let finished = table.finish(id, source, move outcome)
+    requests.table = move table
+    let .Some(done) = move finished else { return }
+    let entry = move done.entry
+    if entry.purpose is .Shutdown { return }
+    if entry.purpose is .Initialize && !(done.outcome is .Answer(_)) { return }
+    let owner = Owner {
+        context: move entry.origin.context.context,
+        purpose: entry.purpose,
+        deadline: entry.origin.context.deadline,
+    }
+    requests.outcomes.push(.Finished {
+        id, source: move entry.server, request: move entry.origin.request,
+        owner: move owner,
+        reason: move reason, outcome: move done.outcome,
+    })
+}
+
+priv fn monitor_event(mut client: RealLspClient, move event: red.system.children.Event) -> Option<str> {
+    let .Some(monitor) = client.monitor.take() else { return .None }
+    let monitor = move monitor
+    let line: Option<str> = .None
+    match move event {
+        .Started => monitor.started = true,
+        .Written(_) => client.blocked = false,
+        // A program that can't start fails the writes first. Finished then has the cause.
+        .InputFailed(.Cancelled) if !monitor.started => (),
+        .InputFailed(error) => monitor.transport_error = .Some(program_error(error)),
+        .Output { stream: .Stdout, .. } => (), // Closed reports any partial frame.
+        .Output { stream: .Stderr, message } => line = record_stderr(mut monitor, message),
+        .Closed { stream, error, leader } => {
+            if stream is .Stdout { monitor.stdout_closed = true } else { monitor.stderr_closed = true }
+            if leader.is_some() { monitor.leader = leader }
+            if error is .Some(cause) { monitor.transport_error = .Some(stream_error(cause)) }
+        },
+        .Finished(completion) => {
+            client.finished = true
+            client.launch_failed = completion.cleanup is .NeverStarted
+            monitor.stderr_closed = true
+            monitor.stdout_closed = true
+            monitor.leader = completion.status
+            if completion.error is .Some(error) { monitor.transport_error = .Some(program_error(error)) }
+        },
+    }
+    client.monitor = .Some(move monitor)
+    move line
+}
+
+priv fn record_stderr(
+    mut monitor: LspProcessMonitor,
+    message: red.system.children.Message
+) -> Option<str> {
+    if message.boundary is .Limit | .Oversized(_) {
+        monitor.transport_error = .Some(.ProtocolError("LSP line exceeds $MAX_LSP_STDERR_LINE_BYTES bytes"))
+        return .None
+    }
+    let end = message.bytes.len()
+    while end > 0 && message.bytes[end - 1] is '\r' | '\n' { end -= 1 }
+    if end == 0 { return .None }
+    let line = std.text.from_utf8_lossy(message.bytes[..end])
+    if monitor.stderr.len() == STDERR_TAIL_LINES {
+        // Only the fixed eight-line summary shifts, never the event queue.
+        for i in 1..STDERR_TAIL_LINES { monitor.stderr.swap(i - 1, i) }
+        monitor.stderr.truncate(STDERR_TAIL_LINES - 1)
+    }
+    let surface = should_surface_server_stderr(line)
+    monitor.stderr.push(move line)
+    if surface { return .Some(monitor.stderr[monitor.stderr.len() - 1].clone()) }
+    .None
+}
+
+priv fn stream_error(error: red.system.children.ReadError) -> LspError {
+    match error {
+        .Header(detail) => .ProtocolError(detail.clone()),
+        .Io(code) => program_error(.Io(code)),
+        .UnexpectedEof => .ProtocolError("failed to fill whole buffer"),
+        .CutOff => program_error(.Gone),
+    }
+}

@@ -1,0 +1,233 @@
+// Logical confinement and pinned directory identity. From src/lsp/workspace_edit.rs.
+// Metadata checks walk handles too, so a swapped ancestor cannot redirect them.
+namespace red.lsp
+
+/// The host walks from /, while filesystem tests supply their own root.
+priv service WorkspaceDirectories {
+    fn open(path: std.path.OsPath) -> std.os.Fd fails { red.system.workspace_access.OpenDirectoryError }
+}
+
+priv bundle WorkspaceHost = { WorkspaceDirectories.Live }
+
+priv layer WorkspaceDirectories.Live: WorkspaceDirectories needs { std.os.Libc } {
+    fn open(path: std.path.OsPath) -> std.os.Fd fails { red.system.workspace_access.OpenDirectoryError } {
+        red.system.workspace_access.open_workspace_directory(path)?
+    }
+}
+
+pub fn normalized_file_path(uri: str) -> str fails { LspError } {
+    normalized_path(uri)?.to_str_lossy()
+}
+
+/// Decode before normalization. Reject traversal above the filesystem root.
+priv fn normalized_path(uri: str) -> std.path.OsPath fails { LspError } {
+    let path = std.path.OsPath.from_str(file_path(uri)?)
+    let parts: Vec<std.path.OsPath> = []
+    let components = workspace_components(path)
+    for part in move components {
+        if part.eq_bytes(b"..") {
+            if parts.is_empty() {
+                fail .ProtocolError("LSP path escapes the filesystem root: ${path.to_str_lossy()}")
+            }
+            parts.truncate(parts.len() - 1)
+        } else {
+            parts.push(move part)
+        }
+    }
+    let normalized = if path.is_absolute() { std.path.OsPath.from_str("/") } else { std.path.OsPath.new() }
+    for part in parts { normalized.push_path(part) }
+    normalized
+}
+
+priv fn pin_workspace_root(
+    root: std.path.OsPath
+) -> PinnedWorkspaceRoot needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
+    let path = checked_root_path(root)?
+    let directory = open_workspace_root(path)?
+    PinnedWorkspaceRoot { path, directory: move directory }
+}
+
+/// Absolutize lexically. Only the workspace walker translates macOS system aliases.
+priv fn checked_root_path(
+    root: std.path.OsPath
+) -> std.path.OsPath needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
+    let path = if root.is_absolute() { root.normalize() } else {
+        let cwd = std.sys.Fs.resolve(".") catch { error => fail .IoError(error) }
+        std.path.OsPath.from_str(cwd).join_path(root).normalize()
+    }
+    let .Some(leaf) = path.file_name() else { return path }
+    let .Some(base) = path.parent() else { fail invalid_workspace_component(path) }
+    let parent = open_workspace_root(std.path.OsPath.from_bytes(base))?
+    defer std.sys.Fs.close_quiet(move parent)
+    let metadata = workspace_stat(parent, std.path.OsPath.from_bytes(leaf)) catch {
+        error => fail workspace_io(path, error)
+    }
+    if metadata.kind == .Symlink {
+        fail .ProtocolError("LSP workspace root must not be a symlink: ${path.to_str_lossy()}")
+    }
+    if metadata.kind != .Dir {
+        fail .ProtocolError("LSP workspace root is not a directory: ${path.to_str_lossy()}")
+    }
+    path
+}
+
+priv fn open_workspace_root(
+    root: std.path.OsPath
+) -> std.os.Fd needs { WorkspaceDirectories, std.os.Libc } fails { LspError } {
+    WorkspaceDirectories.open(root) catch {
+        error => fail workspace_directory_error(root, error)
+    }
+}
+
+priv fn workspace_directory_error(
+    root: std.path.OsPath,
+    error: red.system.workspace_access.OpenDirectoryError
+) -> LspError {
+    match error {
+        .InvalidComponent => .ProtocolError("LSP workspace root contains an invalid component: ${root.to_str_lossy()}"),
+        .Root(errno) | .Component(errno) => workspace_io(root, errno),
+    }
+}
+
+/// Reopen through the same no-follow walk and compare device and inode.
+priv fn verify_logical_workspace_root(
+    root: PinnedWorkspaceRoot
+) needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
+    let current = WorkspaceDirectories.open(root.path) catch {
+        error => {
+            let detail = match error {
+                .Root(errno) | .Component(errno) => "IO error: ${errno.message()} (os error ${errno.code})",
+                .InvalidComponent => "LSP protocol error: LSP workspace root contains an invalid component: ${root.path.to_str_lossy()}",
+            }
+            fail .ProtocolError("LSP workspace root changed during preparation: ${root.path.to_str_lossy()} ($detail)")
+        }
+    }
+    defer std.sys.Fs.close_quiet(move current)
+    let found = std.sys.Fs.stat_fd(current) catch { error => fail .IoError(error) }
+    let pinned = std.sys.Fs.stat_fd(root.directory) catch { error => fail .IoError(error) }
+    if found.dev != pinned.dev || found.inode != pinned.inode {
+        fail .ProtocolError("LSP workspace root changed during preparation: ${root.path.to_str_lossy()}")
+    }
+}
+
+priv fn require_workspace_root(
+    root: Option<view PinnedWorkspaceRoot>,
+    path: std.path.OsPath
+) -> view PinnedWorkspaceRoot from { root } fails { LspError } {
+    let .Some(pinned) = root else {
+        fail .ProtocolError("LSP edit targets unopened/resource path without a workspace root: ${path.to_str_lossy()}")
+    }
+    pinned
+}
+
+priv fn ensure_parent_directory(
+    path: std.path.OsPath
+) needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
+    let .Some(bytes) = path.parent() else {
+        fail .ProtocolError("LSP path has no parent directory: ${path.to_str_lossy()}")
+    }
+    let parent = std.path.OsPath.from_bytes(bytes)
+    let .Ok(directory) = try WorkspaceDirectories.open(parent) else {
+        fail .ProtocolError("LSP resource parent directory does not exist: ${parent.to_str_lossy()}")
+    }
+    std.sys.Fs.close_quiet(move directory)
+}
+
+priv fn ensure_safe_path(
+    root: std.path.OsPath,
+    path: std.path.OsPath
+) needs { WorkspaceDirectories, std.sys.Fs, std.os.Libc } fails { LspError } {
+    let parts = safe_workspace_components(root, path)?
+    let directory = open_workspace_root(root)?
+    defer std.sys.Fs.close_quiet(move directory)
+    inspect_workspace_components(directory, root, parts)?
+}
+
+/// Reject the entire request before inspecting even the first missing parent.
+priv fn safe_workspace_components(
+    root: std.path.OsPath,
+    path: std.path.OsPath
+) -> Vec<std.path.OsPath> fails { LspError } {
+    let parts = relative_workspace_components(root, path)?
+    let relative = std.path.OsPath.new()
+    for part in parts {
+        if part.eq_bytes(b"..") { fail invalid_workspace_component(path) }
+        relative.push_path(part)
+    }
+    if red.system.workspace_access.is_protected_workspace_path(relative) {
+        fail .ProtocolError("LSP workspace edit targets a protected control or secret path: ${path.to_str_lossy()}")
+    }
+    parts
+}
+
+priv fn relative_workspace_components(
+    root: std.path.OsPath,
+    path: std.path.OsPath
+) -> Vec<std.path.OsPath> fails { LspError } {
+    let prefix = workspace_components(root)
+    let parts = workspace_components(path)
+    if !path.is_absolute() || parts.len() < prefix.len() || !parts[..prefix.len()].eq(prefix.view_of()) {
+        fail .ProtocolError("LSP workspace path is outside ${root.to_str_lossy()}: ${path.to_str_lossy()}")
+    }
+    parts.slice(prefix.len(), parts.len())
+}
+
+/// Unix Path.components ignores redundant separators and interior dots.
+/// Keep raw bytes and parent components until the caller has checked the prefix.
+priv fn workspace_components(path: std.path.OsPath) -> Vec<std.path.OsPath> {
+    let bytes = path.view_of()
+    let parts: Vec<std.path.OsPath> = []
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '/')
+        let part = bytes[start..end]
+        if end > start && !part.eq(b".") { parts.push(std.path.OsPath.from_bytes(part)) }
+        start = end + 1
+    }
+    parts
+}
+
+priv fn invalid_workspace_component(path: std.path.OsPath) -> LspError {
+    .ProtocolError("LSP workspace path contains an invalid component: ${path.to_str_lossy()}")
+}
+
+priv fn inspect_workspace_components(
+    parent: std.os.Fd,
+    root: std.path.OsPath,
+    parts: [std.path.OsPath]
+) needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let directory = clone_workspace_directory(parent, root)?
+    defer std.sys.Fs.close_quiet(move directory)
+    let current = root.clone()
+    for i in 0..parts.len() {
+        // A strictly growing prefix cannot repeat an earlier path.
+        let previous = current.len()
+        current.push_path(parts[i])
+        if current.len() <= previous {
+            fail .ProtocolError("LSP workspace path repeated a component: ${current.to_str_lossy()}")
+        }
+        if !check_workspace_component(directory, parts[i], current)? { break }
+        if i + 1 < parts.len() {
+            let child = open_workspace_child(directory, parts[i], current)?
+            std.sys.Fs.close_quiet(move directory)
+            directory = move child
+        }
+    }
+}
+
+priv fn check_workspace_component(
+    directory: std.os.Fd,
+    leaf: std.path.OsPath,
+    path: std.path.OsPath
+) -> bool needs { std.os.Libc } fails { LspError } {
+    let metadata = workspace_stat(directory, leaf) catch {
+        error => {
+            if error.code == std.os.ENOENT { return false }
+            fail workspace_io(path, error)
+        }
+    }
+    if metadata.kind == .Symlink {
+        fail .ProtocolError("LSP workspace path contains a symlink: ${path.to_str_lossy()}")
+    }
+    true
+}

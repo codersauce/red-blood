@@ -1,0 +1,112 @@
+// Mailbox side of src/lsp/client.rs. Instead of a reader task per server,
+// each program may hand one complete body to the shared JSON-RPC worker.
+namespace red.lsp
+
+@derive(Copy)
+priv struct Reader {
+    priv protocol: red.system.json_rpc.Options
+    priv pending: Option<red.system.json_rpc.Ticket> = .None
+}
+
+// At 14 ms/MB, 64 bodies of 1 KiB take about 0.92 ms of a 16 ms frame.
+priv const INLINE_BYTES: u64 = 1024
+
+/// Keep one layer for the lifetime of the clients, across editor turns.
+pub layer ServerPrograms.Live(
+    children: red.system.children.Service,
+    decoder: red.system.json_rpc.Decoder
+): ServerPrograms needs { std.sys.Clock } {
+    let readers: Mutex<Map<red.system.children.Id, Reader>> = new_readers()
+    defer release_readers(children, decoder, move readers)
+
+    fn start(
+        move spec: red.system.children.Spec,
+        protocol: red.system.json_rpc.Options
+    ) -> Program fails { red.system.children.Error } {
+        let id = children.start(move spec, .None)?
+        readers.with { table => table.insert(id, Reader { protocol }) }
+        .Live(id)
+    }
+
+    fn write(program: Program, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        if !readers.with({ table => table.contains(id) }) { fail .Gone }
+        children.write(id, bytes)?
+    }
+
+    fn next(program: Program) -> Option<ProgramEvent> fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        let .Some(previous) = readers.with({ table => table.lookup(id) }) else { fail .Gone }
+        let reader = previous
+        let event = next_program_event(mut reader, decoder, { => children.next(id)? })?
+        if reader.pending != previous.pending {
+            readers.with { table => table.insert(id, reader) }
+        }
+        move event
+    }
+
+    fn stop(program: Program, how: red.system.children.Stop) {
+        if program is .Live(id) && readers.with({ table => table.contains(id) }) {
+            children.stop(id, .Some(how))
+        }
+    }
+
+    fn release(program: Program) {
+        if program is .Live(id) && readers.with({ table => table.remove(id) }) is .Some(reader) {
+            release_reader(children, decoder, id, reader)
+        }
+    }
+}
+
+priv fn next_program_event(
+    mut reader: Reader,
+    decoder: red.system.json_rpc.Decoder,
+    fetch: () -> Option<red.system.children.Event> fails E
+) -> Option<ProgramEvent> fails { E, red.system.children.Error } {
+    if reader.pending is .Some(ticket) {
+        let ready = decoder.take(ticket) catch { NotFound {} => fail .Gone }
+        let .Some(answer) = move ready else { return .None }
+        reader.pending = .None
+        return .Some(.Message(move answer))
+    }
+
+    let .Some(event) = fetch()? else { return .None }
+    // Partial frames belong to the transport. Closed carries the framing error.
+    if !(event is .Output { stream: .Stdout, message } && message.boundary == .Complete) {
+        return .Some(.Other(move event))
+    }
+    let .Output { message, .. } = move event else { fail .Invalid }
+    let bytes = move message.bytes
+    let protocol = reader.protocol
+    // The LSP peer rejects over-limit bodies before parsing. Never queue them.
+    if bytes.len() <= INLINE_BYTES || bytes.len() > protocol.max_incoming {
+        return .Some(.Message(try red.system.json_rpc.decode(protocol, bytes)))
+    }
+
+    let .Some(ticket) = decoder.submit(protocol, move bytes) else { fail .Gone }
+    reader.pending = .Some(ticket)
+    .None
+}
+
+priv fn release_reader(
+    children: red.system.children.Service,
+    decoder: red.system.json_rpc.Decoder,
+    id: red.system.children.Id,
+    reader: Reader
+) {
+    if reader.pending is .Some(ticket) { decoder.cancel(ticket) }
+    children.release(id)
+}
+
+priv fn release_readers(
+    children: red.system.children.Service,
+    decoder: red.system.json_rpc.Decoder,
+    move readers: Mutex<Map<red.system.children.Id, Reader>>
+) {
+    let table = Mutex.into_inner(move readers)
+    table.for_each { id, reader => release_reader(children, decoder, id, reader) }
+}
+
+priv fn new_readers() -> Mutex<Map<red.system.children.Id, Reader>> {
+    Mutex.new(Map.new())
+}

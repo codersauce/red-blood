@@ -1,0 +1,279 @@
+// Shared request ownership and dispatch. No sentinel ID or second correlation map. From src/lsp/manager.rs.
+namespace red.lsp
+
+/// Pin continuations to the instance that produced them.
+pub enum Target {
+    First
+    File(str)
+    Source(LspRequestSource)
+}
+
+/// Explicit requests may bypass feature negotiation.
+pub struct Call {
+    pub method: str
+    pub params: std.json.Value
+    pub force: bool = false
+}
+
+/// Internal and caller-owned requests share one table.
+@derive(Copy)
+pub enum Purpose {
+    Initialize
+    Shutdown
+    Diagnostics
+    Caller
+}
+
+/// C identifies the action and holds its snapshot or shared group.
+@derive(Copy)
+pub struct Owner<C> {
+    pub context: Option<C>
+    pub purpose: Purpose
+    pub deadline: red.system.json_rpc.Deadline = .Never
+}
+
+/// An earlier caller deadline survives dispatch after initialization.
+@derive(Copy)
+priv struct Origin<C> {
+    priv context: Option<C>
+    priv deadline: red.system.json_rpc.Deadline
+    priv dispatched: bool
+}
+
+/// Queues hold IDs only. Completed events own the returned contexts.
+priv struct Requests<C> {
+    priv sequence: red.system.json_rpc.Sequence
+    priv table: red.system.json_rpc.Waiting<i64, LspRequestSource, RequestOrigin<Origin<C>>, Purpose>
+    priv outcomes: Vec<ServerEvent<C>>
+}
+
+/// Reserve and enqueue only. Discover first. Without a route, return None before allocating an ID.
+pub fn LspManager.send_request<C>(
+    mut manager: LspManager<C>,
+    target: Target,
+    move call: Call,
+    move owner: Owner<C>
+) -> Option<i64> needs { std.sys.Clock } fails { LspError } {
+    route_prepared_request(mut manager, target, move call, move owner, std.sys.Clock.now())?
+}
+
+/// Queue one reservation per attachment. Use its own diagnostics. Return the first error only if none succeed.
+pub fn LspManager.code_actions<C: std.Clone>(
+    mut manager: LspManager<C>,
+    file: str,
+    range: Range,
+    diagnostics: [(str, Vec<Diagnostic>)],
+    owner: Owner<C>
+) -> Vec<i64> needs { std.sys.Clock } fails { LspError } {
+    let .Some(route) = manager.resolve_document(file) else { return [] }
+    let uri = route.uri.clone()
+    let now = std.sys.Clock.now()
+    let ids: Vec<i64> = []
+    let first_error: Option<LspError> = .None
+    let method = "textDocument/codeAction"
+    for source in manager.request_sources_for_file(file, method) {
+        let params = action_params_for_source(uri, range, diagnostics, source.key)
+        let call = Call { method: method.clone(), params: move params }
+        let result = try queue_action(mut manager, file, source, move call, owner.clone(), now)
+        match move result {
+            .Ok(id) => ids.push(id),
+            .Err(error) => if first_error.is_none() { first_error = .Some(move error) },
+        }
+    }
+    if ids.is_empty() && move first_error is .Some(error) { fail move error }
+    move ids
+}
+
+/// Coalesce in-flight pulls. Only change timers and queues.
+pub fn LspManager.request_diagnostics<C>(
+    mut manager: LspManager<C>,
+    uri: str,
+    move owner: Owner<C>
+) -> Option<i64> needs { std.sys.Clock } fails { LspError } {
+    let file = file_path(uri)?
+    let now = std.sys.Clock.now()
+    let first: Option<i64> = .None
+    let caller = move owner
+    for key in candidate_keys_for_file(manager.documents, file) {
+        let index = manager.clients.index_of(key) ?? continue
+        let clients = manager.clients.values_view_mut()
+        if !can_request_diagnostics(clients[index]) { continue }
+        if has_pending_diagnostics(clients[index], manager.requests, uri) {
+            schedule_diagnostics(mut clients[index], uri, now)
+            continue
+        }
+        // Rust returns just the first ID. Further pulls belong to the background.
+        let next = move caller
+        caller = Owner<C> { context: .None, purpose: .Diagnostics }
+        let id = pull_for_client(mut clients[index], mut manager.requests, uri, move next, now)?
+        if first.is_none() { first = id }
+    }
+    first
+}
+
+/// Reserve a negative local ID for a live producer without wire traffic.
+pub fn LspManager.wait_for_diagnostics<C>(
+    mut manager: LspManager<C>,
+    source: LspRequestSource,
+    deadline: u64,
+    move context: C
+) -> Option<i64> fails { LspError } {
+    if !manager.request_source_is_current(source) { return .None }
+    let id = reserve_push_wait(mut manager.requests, source, deadline, move context)?
+    schedule_deadline(mut manager, source, deadline)
+    .Some(id)
+}
+
+/// Complete a matched push wait in memory.
+pub fn LspManager.finish_diagnostics<C>(
+    mut manager: LspManager<C>,
+    source: LspRequestSource,
+    id: i64,
+    move result: std.json.Value
+) {
+    if id < 0 && manager.request_source_is_current(source) {
+        let _ = finish_request(mut manager.requests, id, source, .Answer(move result), .None)
+    }
+}
+
+/// Retire locally. Queue cancellation only for dispatched positive IDs.
+pub fn LspManager.cancel_request<C>(mut manager: LspManager<C>, id: i64) fails { LspError } {
+    let .Some(entry) = manager.requests.table.get_view(id) else { return }
+    let source = entry.server.clone()
+    let sent = id > 0 && entry.origin.context.dispatched
+    remove_deferred(mut manager, id)
+    if finish_request(mut manager.requests, id, source, .Cancelled, .None)
+        && sent && manager.request_source_is_current(source) {
+        let assert .Some(index) = manager.clients.index_of_opt(source.key)
+        let clients = manager.clients.values_view_mut()
+        cancel_on_client(mut clients[index], id)?
+    }
+}
+
+/// Admit to a bounded queue or fail immediately.
+pub fn LspManager.send_notification<C>(
+    mut manager: LspManager<C>,
+    target: Target,
+    move notification: Notification,
+    force: bool
+) fails { LspError } {
+    let keys = target_keys(manager, target)
+    if target is .Source(source) && keys.is_empty() {
+        fail .ProtocolError("LSP request source is no longer available: ${source.key}")
+    }
+    let remaining = keys.len()
+    let last = Option.Some(move notification)
+    for key in keys {
+        remaining -= 1
+        let index = manager.clients.index_of(key) ?? continue
+        let clients = manager.clients.values_view_mut()
+        let item = if remaining == 0 { last.take() } else { last.clone() }
+        let assert .Some(message) = move item
+        notify_client(mut clients[index], move message, force)?
+    }
+}
+
+/// Check the instance and queue its response without touching stdin.
+pub fn LspManager.respond_workspace_edit<C>(
+    mut manager: LspManager<C>,
+    request: ServerRequest,
+    applied: bool,
+    reason: Option<str>
+) fails { LspError } {
+    let .Some(source) = request.source else {
+        fail .ProtocolError("LSP workspace edit request is missing its server source")
+    }
+    if !manager.request_source_is_current(source) {
+        fail .ProtocolError("LSP workspace edit server is no longer available: ${source.key}")
+    }
+    let assert .Some(index) = manager.clients.index_of_opt(source.key)
+    let clients = manager.clients.values_view_mut()
+    answer_edit(mut clients[index], request, applied, reason)?
+}
+
+/// Borrow caller state without polling.
+pub fn LspManager.pending<C>(manager: LspManager<C>, id: i64) -> Option<view C> from { manager } {
+    let entry = manager.requests.table.get_view(id)?
+    owner_context(entry.origin.context.context)
+}
+
+/// Select group or document waits from memory only.
+pub fn LspManager.matching<C>(
+    manager: LspManager<C>,
+    select: (LspRequestSource, C) -> bool
+) -> Vec<i64> {
+    manager.requests.table.matching { _, entry =>
+        entry.origin.context.context is .Some(context) && select(entry.server, context)
+    }
+}
+
+priv fn owner_context<C>(context: Option<C>) -> Option<view C> from { context } {
+    match context { .Some(value) => .Some(value), .None => .None }
+}
+
+priv fn action_params_for_source(
+    uri: str,
+    range: Range,
+    diagnostics: [(str, Vec<Diagnostic>)],
+    key: str
+) -> std.json.Value {
+    for (producer, reports) in diagnostics {
+        if producer == key { return code_action_params(uri, range, reports) }
+    }
+    code_action_params(uri, range, [])
+}
+
+priv fn queue_action<C>(
+    mut manager: LspManager<C>,
+    file: str,
+    source: LspRequestSource,
+    move call: Call,
+    move owner: Owner<C>,
+    now: u64
+) -> i64 fails { LspError } {
+    let assert .Some(index) = manager.clients.index_of_opt(source.key)
+    if manager.clients.values_view()[index].state is .Ready {
+        let clients = manager.clients.values_view_mut()
+        return send_request(mut clients[index], mut manager.requests, move call, move owner, now)?
+    }
+    defer_request(mut manager, file, source, true, move call, move owner, now)?
+}
+
+priv fn reserve_push_wait<C>(
+    mut requests: Requests<C>,
+    source: LspRequestSource,
+    deadline: u64,
+    move context: C
+) -> i64 fails { LspError } {
+    let origin = Origin<C> { context: .Some(move context), deadline: .At(deadline), dispatched: false }
+    wait_for_diagnostics(mut requests.table, requests.sequence, source, deadline, move origin, Purpose.Diagnostics)?
+}
+
+// Qualifying a private free function from another file is unavailable in Blood.
+// Resolve the client operations outside the manager companions of the same name.
+priv fn pull_for_client<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    uri: str,
+    move owner: Owner<C>,
+    now: u64
+) -> Option<i64> fails { LspError } {
+    request_diagnostics(mut client, mut requests, uri, move owner, now)?
+}
+
+priv fn cancel_on_client(mut client: RealLspClient, id: i64) fails { LspError } {
+    cancel_request(mut client, id)?
+}
+
+priv fn notify_client(mut client: RealLspClient, move message: Notification, force: bool) fails { LspError } {
+    send_notification(mut client, move message, force)?
+}
+
+priv fn answer_edit(
+    mut client: RealLspClient,
+    request: ServerRequest,
+    applied: bool,
+    reason: Option<str>
+) fails { LspError } {
+    respond_workspace_edit(mut client, request, applied, reason)?
+}

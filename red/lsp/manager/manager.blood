@@ -1,0 +1,389 @@
+// Server configuration and instance ownership. red.language adapts red.config to avoid a cycle. From src/lsp/manager.rs.
+namespace red.lsp
+
+/// Normalized selectors include the legacy single-language definition.
+@derive(Eq)
+pub struct DocumentSelector {
+    pub language_id: str
+    pub file_extensions: Vec<str>
+    pub filenames: Vec<str>
+}
+
+/// Effective launch settings. Project overrides never add selectors.
+@derive(Eq)
+pub struct ServerConfig {
+    pub command: str
+    pub args: Vec<str>
+    pub language_id: str
+    pub documents: Vec<DocumentSelector>
+    pub root_markers: Vec<str>
+    pub env: std.BTreeMap<str, str>
+    pub initialization_options: Option<std.json.Value>
+    pub settings: Option<std.json.Value>
+    pub workspace_name: Option<str>
+}
+
+/// Ordered profile names may be empty to disable a route.
+pub struct ManagerConfig {
+    pub enabled: bool
+    pub servers: std.BTreeMap<str, ServerConfig>
+    pub project_servers: std.BTreeMap<str, ServerConfig>
+    pub profile_servers: std.BTreeMap<str, Vec<str>>
+}
+
+/// Supplied once from trusted application resources.
+pub struct Initialization {
+    pub template: Vec<u8>
+    pub process_id: u64
+}
+
+/// Resolved language-server routing information for one file.
+@derive(Eq)
+pub struct DocumentInfo {
+    /// Absolute document path.
+    pub path: std.path.OsPath
+    /// Percent-encoded file URI.
+    pub uri: str
+    pub language_id: str
+    pub workspace_root: std.path.OsPath
+    pub server_name: str
+}
+
+/// Discovery prepares settings and argv off the editor thread.
+pub struct ServerLaunch {
+    pub document: DocumentInfo
+    pub config: ServerConfig
+    pub workspace_uri: str
+    pub spec: red.system.children.Spec
+}
+
+/// Each lookup carries a generation so a late result cannot reopen a closed file.
+pub struct Discovery {
+    pub ticket: u64
+    pub file: str
+    pub config: ManagerConfig
+}
+
+/// Only prepared routes are visible to synchronous status and capability queries.
+priv struct Documents {
+    // The worker supplies the absolute path for relative editor names.
+    priv aliases: std.BTreeMap<str, str> = std.BTreeMap.new()
+    priv empty: Vec<DocumentInfo> = []
+    priv routes: std.BTreeMap<str, Vec<DocumentInfo>>
+    priv open: std.BTreeMap<str, DocumentSync>
+    priv discovering: std.BTreeMap<str, u64>
+    priv failed: std.BTreeMap<str, str>
+}
+
+/// One sequence and waiting table across all live and retiring instances.
+/// C carries the editor's typed snapshot and purpose without importing the editor.
+pub struct LspManager<C> {
+    priv config: ManagerConfig
+    priv setup: Initialization
+    priv generation: u64
+    priv documents: Documents
+    priv clients: Map<str, RealLspClient>
+    priv poll_order: Vec<str>
+    priv delivery: Vec<ServerEvent<C>>
+    priv retiring: Vec<RealLspClient>
+    priv failed_clients: Set<str>
+    priv requests: Requests<C>
+    priv pending: std.BTreeMap<i64, PendingDocumentRequest>
+    priv reconsider: Vec<i64>
+    priv pending_bytes: u64
+    priv next_client_poll: u64
+    priv closing: bool
+}
+
+/// Index settings in memory. No program starts here.
+pub fn LspManager.new<C>(move config: ManagerConfig, move setup: Initialization) -> LspManager<C> {
+    let documents = Documents {
+        routes: std.BTreeMap.new(), open: std.BTreeMap.new(),
+        discovering: std.BTreeMap.new(), failed: std.BTreeMap.new()
+    }
+    let requests = Requests<C> {
+        sequence: red.system.json_rpc.Sequence.new(), table: red.system.json_rpc.Waiting.new(),
+        outcomes: []
+    }
+    LspManager {
+        config: move config, setup: move setup, generation: 0, documents: move documents,
+        clients: Map.new(), poll_order: [], retiring: [], failed_clients: [],
+        requests: move requests, delivery: [],
+        pending: std.BTreeMap.new(), reconsider: [], pending_bytes: 0,
+        next_client_poll: 0, closing: false
+    }
+}
+
+/// Resolve the first configured attachment from memory. Disabled, unmatched
+/// and unnormalizable files have no route.
+pub fn LspManager.resolve_document<C>(
+    manager: LspManager<C>,
+    file: str
+) -> Option<view DocumentInfo> from { manager } {
+    let routes = manager.resolve_documents(file)
+    if routes.is_empty() { return .None }
+    .Some(routes[0])
+}
+
+/// Expand name-ordered selectors into a primary and ordered companions.
+/// Read cached routes only. Exact filenames precede normalized extensions.
+pub fn LspManager.resolve_documents<C>(
+    manager: LspManager<C>,
+    file: str
+) -> [DocumentInfo] from { manager } {
+    let key = document_route_key(manager.documents, file)
+    if manager.documents.routes.get_view(key) is .Some(routes) { return routes.view_of() }
+    manager.documents.empty.view_of()
+}
+
+/// Return work for the shared discovery worker. Do not inspect files or run Cargo here.
+pub fn LspManager.discover<C>(mut manager: LspManager<C>, file: str) -> Option<Discovery> {
+    if manager.closing || !manager.config.enabled { return .None }
+    let key = document_route_key(manager.documents, file)
+    if manager.documents.discovering.contains(key) || manager.documents.routes.contains(key)
+        || matching_selectors(manager.config, file).is_empty() { return .None }
+
+    manager.generation += 1
+    let ticket = manager.generation
+    manager.documents.discovering.insert(move key, ticket)
+    .Some(Discovery { ticket, file: file.clone(), config: manager.config.clone() })
+}
+
+/// Ignore stale tickets. Queue launches for poll without waiting for spawn.
+/// True asks the caller to open the current buffer and retry deferred actions.
+pub fn LspManager.attach<C>(
+    mut manager: LspManager<C>,
+    file: str,
+    ticket: u64,
+    move result: Result<Vec<ServerLaunch>, LspError>
+) -> bool needs { std.sys.Clock } {
+    let key = document_route_key(manager.documents, file)
+    if manager.closing || manager.documents.discovering.get_cloned(key) != .Some(ticket) {
+        return false
+    }
+    let _ = manager.documents.discovering.remove(key)
+    let launches = match move result {
+        .Ok(items) => move items,
+        .Err(error) => {
+            manager.requests.outcomes.push(.Message {
+                source: .None, method: .None, message: .ProcessingError(move error)
+            })
+            return false
+        },
+    }
+    let now = std.sys.Clock.now()
+    let routes: Vec<DocumentInfo> = []
+    for launch in move launches {
+        routes.push(launch.document.clone())
+        client_for_document(mut manager, move launch, now)
+    }
+    if routes.is_empty() { return false }
+    // Discovery can choose another workspace after a profile or marker change.
+    close_removed_routes(mut manager, routes)
+    let absolute = routes[0].path.to_str_lossy()
+    if key != absolute { manager.documents.aliases.insert(move key, absolute.clone()) }
+    manager.documents.routes.insert(absolute.clone(), move routes)
+    update_failed_document(mut manager, absolute)
+    true
+}
+
+/// Invalidate discovery tickets and retire affected sources before replacement.
+/// Return files to rediscover. Closing clients continue through poll.
+pub fn LspManager.reconfigure<C>(
+    mut manager: LspManager<C>,
+    move config: ManagerConfig
+) -> Vec<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let affected = manager.documents.discovering.keys_cloned()
+    manager.documents.discovering.clear()
+    let disabled = manager.config.enabled != config.enabled
+    let replaced = manager.failed_clients.clone()
+    for key in manager.poll_order {
+        if disabled || launch_config(manager.config, key) != launch_config(config, key)
+            || manager.clients.get_view(key) is .Some(client) && client.state is .Failed(_) {
+            replaced.insert(key.clone())
+        }
+    }
+
+    for file in manager.documents.routes.keys_cloned() {
+        if disabled || route_changed(manager, config, replaced, file) {
+            affected.push(file.clone())
+            invalidate_route(mut manager, file, config, replaced)
+        }
+    }
+    for key in replaced.items_view() { retire_key(mut manager, key, now) }
+    manager.failed_clients = []
+    manager.documents.failed.clear()
+    discard_startup_failures(mut manager.requests.outcomes)
+    discard_startup_failures(mut manager.delivery)
+    manager.config = move config
+    manager.next_client_poll = 0
+    affected.sort()
+    move affected
+}
+
+/// Clear the failure and queue retirement. Return affected files without joining.
+pub fn LspManager.restart<C>(
+    mut manager: LspManager<C>,
+    key: str
+) -> Vec<str> needs { std.sys.Clock } {
+    let affected = manager.documents.discovering.keys_cloned()
+    manager.documents.discovering.clear()
+    let files = manager.documents.routes.keys_cloned()
+    for file in files {
+        if candidate_keys_for_file(manager.documents, file).contains(key) {
+            affected.push(file.clone())
+            invalidate_file(mut manager, file)
+        }
+    }
+    retire_key(mut manager, key, std.sys.Clock.now())
+    manager.failed_clients.remove(key)
+    affected.sort()
+    move affected
+}
+
+/// Begin all shutdowns in parallel by queueing requests. Keep polling until closed.
+pub fn LspManager.shutdown<C>(mut manager: LspManager<C>) needs { std.sys.Clock } {
+    if manager.closing { return }
+    manager.closing = true
+    manager.documents.discovering.clear()
+    let now = std.sys.Clock.now()
+    let keys = manager.poll_order.clone()
+    for key in keys { retire_key(mut manager, key, now) }
+    manager.documents.routes.clear()
+    manager.documents.open.clear()
+}
+
+/// Inspect local retirement and outcome queues only.
+pub fn LspManager.closed<C>(manager: LspManager<C>) -> bool {
+    manager.closing && manager.retiring.is_empty() && manager.requests.outcomes.is_empty()
+        && manager.delivery.is_empty() && manager.requests.table.len() == 0
+}
+
+/// Reuse by key or admit a new instance. Queue initialize before didOpen.
+priv fn client_for_document<C>(
+    mut manager: LspManager<C>,
+    move launch: ServerLaunch,
+    now: u64
+) {
+    let key = client_key(launch.document)
+    if manager.clients.contains(key) || manager.failed_clients.contains(key) { return }
+    let instance = manager.requests.sequence.next_number()
+    let source = LspRequestSource { key: key.clone(), instance }
+    let client = new_client(source.clone(), move launch)
+    initialize(mut client, mut manager.requests, manager.setup, now) catch {
+        error => {
+            let (name, _) = client_source_from_key(key, manager.config)
+            let message = startup_message(name, client.config.command, client.workspace_root, true, error)
+            startup_failure(mut manager, key, move message)
+            return
+        }
+    }
+    let change = WatchCommand.Start { root: client.workspace_root.clone(), config: client.config.clone() }
+    manager.requests.outcomes.push(.Watch { source, change: move change })
+    manager.clients.insert(key.clone(), move client)
+    manager.poll_order.push(move key)
+    manager.poll_order.sort()
+}
+
+priv fn startup_failure<C>(mut manager: LspManager<C>, key: str, move message: str) {
+    if manager.failed_clients.insert(key.clone()) {
+        let failure = InboundMessage.StartupFailure { key: key.clone(), message: move message }
+        manager.requests.outcomes.push(.Message { source: .None, method: .None, message: move failure })
+    }
+}
+
+/// Distinguish spawn and initialize failures in the recovery prompt.
+priv fn startup_message(
+    name: str,
+    command: str,
+    workspace: std.path.OsPath,
+    initializing: bool,
+    error: LspError
+) -> str {
+    let action = if initializing { "initialize" } else { "start" }
+    let root = workspace.to_str_lossy()
+    "$name failed to $action `$command`: ${error.message()}. Workspace: $root. Check the command and run :languages reload."
+}
+
+priv fn document_route_key(documents: Documents, file: str) -> str {
+    let normalized = std.path.normalize_in(std.path.host_flavor(), file)
+    documents.aliases.get_cloned(normalized) ?? move normalized
+}
+
+priv fn update_failed_document<C>(mut manager: LspManager<C>, file: str) {
+    let keys = candidate_keys_for_file(manager.documents, file)
+    if !keys.is_empty() && (keys.all { key => manager.failed_clients.contains(key) }) {
+        manager.documents.failed.insert(file.clone(), keys[0].clone())
+    } else {
+        let _ = manager.documents.failed.remove(file)
+    }
+}
+
+priv fn retire_key<C>(mut manager: LspManager<C>, key: str, now: u64) {
+    let .Some(client) = manager.clients.get_view(key) else { return }
+    let source = client.source.clone()
+    retire_source(mut manager, source, .None, now)
+}
+
+// Only selectors and configured profiles are available until the worker resolves roots again.
+priv fn route_changed<C>(
+    manager: LspManager<C>,
+    config: ManagerConfig,
+    replaced: Set<str>,
+    file: str
+) -> bool {
+    let selectors = matching_selectors(manager.config, file)
+    if selectors != matching_selectors(config, file) { return true }
+    for route in manager.resolve_documents(file) {
+        if replaced.contains(client_key(route)) { return true }
+        for (name, _) in selectors {
+            let key = workspace_key(name, route.workspace_root)
+            if manager.config.profile_servers.get_view(key) != config.profile_servers.get_view(key)
+                || manager.config.profile_servers.get_view(name) != config.profile_servers.get_view(name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn invalidate_route<C>(
+    mut manager: LspManager<C>,
+    file: str,
+    config: ManagerConfig,
+    replaced: Set<str>
+) {
+    let selectors = matching_selectors(config, file)
+    let routes = manager.resolve_documents(file)
+    let close: Vec<str> = []
+    for route in routes {
+        let key = client_key(route)
+        if replaced.contains(key) { continue }
+        let retained = false
+        for (name, _) in selectors {
+            let profile = workspace_key(name, route.workspace_root)
+            let names = config.profile_servers.get_view(profile)
+            if names.is_none() { names = config.profile_servers.get_view(name) }
+            if names is .Some(selected) {
+                if selected.contains(route.server_name) { retained = true }
+            } else if name == route.server_name { retained = true }
+        }
+        if !retained { close.push(move key) }
+    }
+    if !routes.is_empty() {
+        let uri = routes[0].uri.clone()
+        for key in close { close_attachment(mut manager, uri, key) }
+    }
+    invalidate_file(mut manager, file)
+}
+
+priv fn invalidate_file<C>(mut manager: LspManager<C>, file: str) {
+    let _ = manager.documents.routes.remove(file)
+    let _ = manager.documents.failed.remove(file)
+    retire_deferred(mut manager, file, "language-server routing changed before the request was dispatched")
+}
+
+priv fn discard_startup_failures<C>(mut events: Vec<ServerEvent<C>>) {
+    events.retain { event => !(event is .Message { message: .StartupFailure { .. }, .. }) }
+}

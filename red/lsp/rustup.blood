@@ -1,0 +1,236 @@
+// Offline toolchain discovery and explicit component installation. From src/rustup.rs.
+namespace red.lsp.rustup
+
+/// Discovery must never fetch or execute a project-selected toolchain.
+@derive(Eq)
+pub struct Component {
+    pub name: str
+    pub toolchain: str
+    pub home: std.path.OsPath
+    pub path: std.path.OsPath
+    priv rustup: Option<std.path.OsPath>
+    priv directory: std.path.OsPath
+    priv environment: std.BTreeMap<str, str>
+}
+
+/// Keep the original review and installation error text.
+pub struct Error {
+    pub message: str
+}
+
+// rustup.rs:26, 57, 81. Plain overrides must be shorter than the channel bound.
+priv const MAX_TABLE_BYTES: u64 = 1_048_576
+priv const MAX_CHANNEL_BYTES: u64 = 128
+/// Cap combined installer output before decoding diagnostics.
+priv const INSTALL_OUTPUT_BYTES: u64 = 1_048_576
+priv const INSTALL_TIMEOUT_NS: u64 = 300_000_000_000
+
+/// Discovery worker only. Inspect installed official toolchains without running rustup.
+pub fn Component.resolve(
+    name: str,
+    directory: std.path.OsPath,
+    environment: std.BTreeMap<str, str>
+) -> Option<Component> needs { std.sys.Fs, std.sys.Env } {
+    let home = rustup_home(environment)?
+    let settings = table(home.join_str("settings.toml"))?
+    let version = setting(environment, "RUSTUP_TOOLCHAIN") ?? channel(directory, settings)?
+    if !official_channel(version) { return .None }
+    let host = table_string(settings, "default_host_triple") ?? red.lsp.grammar.host_target()
+    let toolchain = if version.ends_with(host) { move version } else { "$version-$host" }
+    let root = home.join_str("toolchains").join_str(toolchain)
+    let suffix = if std.os.windows() { ".exe" } else { "" }
+    if !component_file(root.join_str("bin/rustc$suffix")) { return .None }
+
+    let path = match name {
+        "rust-src" => root.join_str("lib/rustlib/src/rust/library/core/src/lib.rs"),
+        "rust-analyzer" => root.join_str("bin/rust-analyzer$suffix"),
+        _ => return .None,
+    }
+    .Some(Component {
+        name: name.clone(), toolchain: move toolchain, home: move home, path: move path,
+        rustup: red.system.utils.find_executable("rustup"),
+        directory: directory.clone(), environment: environment.clone()
+    })
+}
+
+/// Local executable or file check only.
+pub fn Component.present(component: Component) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if component.name == "rust-analyzer" {
+        return red.system.utils.find_executable(component.path.to_str_lossy()).is_some()
+    }
+    component_file(component.path)
+}
+
+/// Format the saved selection in memory.
+pub fn Component.review(component: Component) -> str fails { Error } {
+    if component.rustup.is_none() { fail Error { message: "rustup is unavailable" } }
+    let home = component.home.to_str_lossy()
+    "rustup component add ${component.name} --toolchain ${component.toolchain} (external toolchain in $home)"
+}
+
+/// Installation worker only. Resolve again before running the reviewed command.
+pub fn Component.install(
+    component: Component
+) needs { std.sys.Fs, std.sys.Env, red.system.children.Programs } fails { Error } {
+    let current = Component.resolve(component.name, component.directory, component.environment)
+    if !(current is .Some(selection) && selection == component) {
+        fail Error { message: "Project toolchain changed. Review again." }
+    }
+    if component.present() { return }
+
+    let spec = install_spec(component)?
+    let output = red.system.children.run_captured(move spec, b"", INSTALL_OUTPUT_BYTES) catch {
+        error => fail installation_error(error)
+    }
+    let completion = output.completion
+    if completion.error is .Some(.TimedOut) { fail installation_error(.TimedOut) }
+    if output.too_long { fail Error { message: "Rustup output exceeds the size limit" } }
+    if completion.error is .Some(error) { fail installation_error(error) }
+    if completion.input_error is .Some(error) { fail installation_error(error) }
+    if completion.stdout_error is .Some(.Io(code)) { fail installation_error(.Io(code)) }
+    if completion.stderr_error is .Some(.Io(code)) { fail installation_error(.Io(code)) }
+    if completion.stdout_error.is_some() || completion.stderr_error.is_some()
+        || completion.cleanup != .Reaped || completion.status != .Some(.Code(0))
+        || !component.present() {
+        let diagnostic = red.system.utils.clean(std.text.from_utf8_lossy(output.stderr))
+        fail Error { message: "Rustup failed for ${component.name}. $diagnostic" }
+    }
+}
+
+priv fn setting(
+    environment: std.BTreeMap<str, str>,
+    name: str
+) -> Option<str> needs { std.sys.Env } {
+    if environment.get_cloned(name) is .Some(value) { return .Some(move value) }
+    std.sys.Env.var(name)
+}
+
+priv fn rustup_home(environment: std.BTreeMap<str, str>) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    if setting(environment, "RUSTUP_HOME") is .Some(home) {
+        return .Some(std.path.OsPath.from_str(home))
+    }
+    let home = setting(environment, "HOME") ?? setting(environment, "USERPROFILE")?
+    .Some(std.path.OsPath.from_str(home).join_str(".rustup"))
+}
+
+priv fn component_file(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(metadata) && metadata.kind == .File
+}
+
+priv fn rustup_text(path: std.path.OsPath, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    if !component_file(path) { return .None }
+    let file = std.sys.Fs.open_os(path, .Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move file)
+    let metadata = std.sys.Fs.stat_fd(file) ?? return .None
+    if metadata.kind != .File { return .None }
+    red.system.file_io.read_bounded_text(file, metadata.len, limit) ?? .None
+}
+
+priv fn table(path: std.path.OsPath) -> Option<Vec<toml.Entry>> needs { std.sys.Fs } {
+    let parsed = toml.parse(rustup_text(path, MAX_TABLE_BYTES)?) ?? return .None
+    let .Table(entries) = move parsed else { return .None }
+    .Some(move entries)
+}
+
+priv fn table_string(entries: [toml.Entry], key: str) -> Option<str> {
+    for entry in entries {
+        if entry.key == key && entry.value is .Str(value) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn channel(
+    directory: std.path.OsPath,
+    settings: [toml.Entry]
+) -> Option<str> needs { std.sys.Fs } {
+    let dir = directory.clone()
+    loop {
+        for entry in settings {
+            if entry.key == "overrides" && entry.value is .Table(overrides) && dir.is_valid_utf8() {
+                if table_string(overrides, dir.to_str_lossy()) is .Some(name) { return .Some(move name) }
+            }
+        }
+        for file in ["rust-toolchain", "rust-toolchain.toml"] {
+            let path = dir.join_str(file)
+            if !component_file(path) { continue }
+            if table(path) is .Some(entries) {
+                for entry in entries {
+                    if entry.key == "toolchain" && entry.value is .Table(toolchain)
+                        && table_string(toolchain, "channel") is .Some(name) {
+                        return .Some(move name)
+                    }
+                }
+            }
+            // An invalid or path-based override shadows all more distant choices.
+            if file == "rust-toolchain" {
+                let plain = rustup_text(path, MAX_CHANNEL_BYTES - 1)?
+                return .Some(red.lsp.discovery_trim(plain).to_owned())
+            }
+            return .None
+        }
+        let .Some(parent) = dir.parent() else { break }
+        dir = std.path.OsPath.from_bytes(parent)
+    }
+    table_string(settings, "default_toolchain")
+}
+
+priv fn official_channel(version: str) -> bool {
+    if version.len() > MAX_CHANNEL_BYTES { return false }
+    for i in 0..version.len() {
+        let byte = version.byte(i)
+        if !std.text.is_ascii_alnum(byte) && !(byte is '.' | '_' | '-') { return false }
+    }
+    let first: view str = version[..(version.find("-") ?? version.len())]
+    first is "stable" | "nightly" | "beta" || (try semver.Version.parse(first.to_owned())).is_ok()
+}
+
+priv fn install_spec(component: Component) -> red.system.children.Spec fails { Error } {
+    let .Some(rustup) = component.rustup else { fail Error { message: "Missing rustup" } }
+    let argv: Vec<std.bytes.Bytes> = [std.path.OsPath.into_bytes(rustup.clone())]
+    for arg in ["component", "add", component.name.clone(), "--toolchain", component.toolchain.clone()] {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg)))
+    }
+    let home = std.sys.EnvEntryBytes {
+        key: std.bytes.Bytes.from_vec(b"RUSTUP_HOME"),
+        value: std.path.OsPath.into_bytes(component.home.clone())
+    }
+    let auto_install = std.sys.EnvEntryBytes {
+        key: std.bytes.Bytes.from_vec(b"RUSTUP_AUTO_INSTALL"), value: std.bytes.Bytes.from_vec(b"0")
+    }
+    red.system.children.Spec {
+        argv: move argv, env: .Inherit([move home, move auto_install]),
+        timeout_ns: .Some(INSTALL_TIMEOUT_NS)
+    }
+}
+
+priv fn installation_error(error: red.system.children.Error) -> Error {
+    let message = match error {
+        .TimedOut => "deadline has elapsed",
+        .Io(code) | .Spawn(code) => {
+            let cause = std.os.Errno { code }
+            "${cause.message()} (os error $code)"
+        },
+        .Poll(kind) => kind.message(),
+        .Invalid | .Full | .Gone | .Rejected | .Cancelled => "Rustup failed: $error",
+    }
+    Error { message: move message }
+}
+
+namespace red.lsp
+
+// Both a plain rust-toolchain file and Cargo's reply use Rust's Unicode trim.
+priv fn discovery_trim(text: str) -> view str from { text } {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let first = text.decode_char(start)
+        if !std.text.is_whitespace(first.c) { break }
+        start += first.len
+    }
+    while end > start {
+        let last = text.char_start_before(end)
+        if !std.text.is_whitespace(text.decode_char(last).c) { break }
+        end = last
+    }
+    text[start..end]
+}

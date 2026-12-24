@@ -1,0 +1,218 @@
+// Scripted sessions with Copilot's language server, and which files it may see, as Rust red answers them.
+// From tools/recorder/red_lsp/copilot.rs, where each case is described.
+namespace red.lsp.copilot
+
+test "copilot sessions go as recorded" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("red/lsp/fixtures/copilot_sessions.jsonl")?.lines()
+        assert lines.len() == 273
+        for i in 0..lines.len() {
+            let steps = std.json.Value.parse(lines[i])?
+            let bridge = new_bridge()
+            for j in 0..steps.len() {
+                let .Some(step) = steps.at_view(j) else { continue }
+                play_step("session ${i + 1}, step ${j + 1}", mut bridge, step)?
+            }
+        }
+    }
+}
+
+test "copilot sees the same files as recorded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let around = std.sys.Fs.resolve(dir.path())?
+        let root = "$around/root"
+        make_files(root)?
+        let lines = std.sys.Fs.read_text("red/lsp/fixtures/copilot_files.jsonl")?.lines()
+        assert lines.len() == 375
+        for line in lines {
+            let row = std.json.Value.parse(line)?
+            let path = row.get_view("path").get()?.as_str().get()?
+            let config = privacy_config(field(row, "patterns"))?
+            // Rust joins an empty name too, which only adds a slash.
+            let file = std.path.OsPath.from_str("$root/$path")
+            let allowed = config.allows(std.path.OsPath.from_str(root), file, row.get_view("bytes").get()?.as_u64().get()?)
+            std.r#test.assert_msg(row.get_view("allowed") is .Some(.Bool(wanted)) && wanted == allowed, "$line got $allowed")
+        }
+    }
+}
+
+priv fn new_bridge() -> Bridge {
+    Bridge {
+        protocol: Protocol {
+            program: .None, sequence: red.system.json_rpc.Sequence.new(), pending: red.system.json_rpc.Waiting.new(),
+            completion: .None, document: .None, outgoing: [], outgoing_bytes: 0, blocked: false, read_next: false,
+        },
+        desired: .None, dirty: false, controls: [], deferred_controls: [], events: [], command: "copilot",
+        initialized: false, stopped: false,
+    }
+}
+
+/// One step of the script. Everything sent, reported or refused has to match.
+priv fn play_step(name: str, mut bridge: Bridge, recorded: std.json.Value)
+    needs { std.r#test.Asserts } fails { NotFound, std.json.Bad, std.Malformed }
+{
+    let step = recorded.get_view("step").get()?
+    let before = bridge.initialized
+    let result = try act(mut bridge, step)
+    let sent = std.buf.new<std.json.Value>()
+    for frame in bridge.protocol.outgoing {
+        let parts = std.text.split_once(std.text.from_utf8(frame)?, "\r\n\r\n")?
+        assert parts.before == "Content-Length: ${parts.after.len()}"
+        sent.push(std.json.Value.parse(parts.after)?)
+    }
+    bridge.protocol.outgoing = []
+    bridge.protocol.outgoing_bytes = 0
+    let events = std.buf.new<std.json.Value>()
+    for event in bridge.events { events.push(told(event)) }
+    bridge.events = []
+
+    let answer = std.json.object()
+    answer.push("step", step.to_owned())
+    answer.push("sent", .List(move sent))
+    answer.push("events", .List(move events))
+    if bridge.initialized && !before { answer.push("ready", .Bool(true)) }
+    if result is .Err(error) { answer.push("stopped", .Str("Copilot: ${error.message}")) }
+    let actual = answer.finish()
+    std.r#test.assert_msg(same_json(recorded, actual), "$name got ${actual.encode()}, expected ${recorded.encode()}")
+}
+
+/// Equal, whatever the order of the keys. `==` compares that too.
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.len() != b.len() { return false }
+    if a is .Object { keys, values } && b.is_object() {
+        for i in 0..keys.len() {
+            if !(b.get_view(keys.get(i)) is .Some(other) && same_json(values.get(i), other)) { return false }
+        }
+        return true
+    }
+    if a is .List(left) && b is .List(right) {
+        for i in 0..left.len() { if !same_json(left.get(i), right.get(i)) { return false } }
+        return true
+    }
+    a == b
+}
+
+priv fn act(mut bridge: Bridge, step: std.json.Value) fails { Error } {
+    let now: u64 = 1
+    let command: Control = match field(step, "do").as_str() ?? "" {
+        // Its content has the version and the process in it, so only its number counts here.
+        "initialize" => {
+            let _ = request(mut bridge.protocol, "initialize", std.json.object().finish(), .Initialize, now)?
+            return
+        },
+        "receive" => {
+            let body = field(step, "message").encode()
+            let message = red.system.json_rpc.decode(red.system.json_rpc.COPILOT, body) catch {
+                _ => fail Error { message: "the connection refused $body" }
+            }
+            if move message is .Some(received) { handle_message(mut bridge, move received, now)? }
+            return
+        },
+        "cancel" => return cancel(mut bridge.protocol)?,
+        "complete" => return complete(mut bridge.protocol, completion_request(step), now)?,
+        "sign in" => .SignIn,
+        "finish sign in" => .FinishSignIn(field(step, "command")),
+        "sign out" => .SignOut,
+        "shown" => .Shown(recorded_item(step)?),
+        "accepted" => .Accepted(recorded_item(step)?),
+        "respond" => .Respond { id: field(step, "id"), result: field(step, "result") },
+        other => fail Error { message: "unknown step $other" },
+    }
+    control(mut bridge.protocol, move command, now)?
+}
+
+priv fn field(value: std.json.Value, name: str) -> std.json.Value {
+    match value.get_view(name) { .Some(found) => found.to_owned(), .None => .Null }
+}
+
+priv fn recorded_item(step: std.json.Value) -> CompletionItem fails { Error } {
+    let .Some(item) = parse_item(field(step, "item")) else { fail Error { message: "not an item" } }
+    move item
+}
+
+priv fn completion_request(step: std.json.Value) -> CompletionRequest {
+    let text = field(step, "text").as_str() ?? ""
+    let position = end_position(text)
+    let selected: Option<SelectedCompletionInfo> = .None
+    if field(step, "selected") is .Str(text) {
+        let first = red.lsp.Position { line: 0, character: 0 }
+        let range = red.lsp.Range { start: first, end: red.lsp.Position { line: 0, character: 1 } }
+        selected = .Some(SelectedCompletionInfo { range, text: text.clone() })
+    }
+    CompletionRequest {
+        snapshot: Snapshot {
+            generation: field(step, "generation").as_u64() ?? 0, buffer_id: red.text.buffer.BufferId.from_test_id(1),
+            revision: 7, cursor: red.text.undo.TextPosition { line: position.line, character: 0 },
+            uri: field(step, "uri").as_str() ?? "", selected_completion_info: move selected,
+        },
+        language_id: "rust", contents: move text, position, tab_size: 4, insert_spaces: true,
+        automatic: field(step, "automatic") is .Bool(true),
+    }
+}
+
+/// In the words of `told` in the recorder.
+priv fn told(event: Event) -> std.json.Value {
+    let row = std.json.object()
+    match event {
+        .Status(text) => row.push("status", .Str(text.clone())),
+        .SignIn { user_code, command } => {
+            row.push("sign_in", .Str(user_code.clone()))
+            row.push("command", command)
+        },
+        .SignInFinished { error } => {
+            row.push("signed_in", .Bool(error.is_none()))
+            row.push("error", match error { .Some(text) => .Str(text.clone()), .None => .Null })
+        },
+        .Message { id, message, actions } => {
+            row.push("message", .Str(message.clone()))
+            row.push("id", id)
+            row.push("actions", json_list(actions))
+        },
+        .Completion { snapshot, items } => {
+            row.push("completion", std.json.Value.from_u64(snapshot.generation))
+            let shown: Vec<std.json.Value> = [item_value(item) for item in items]
+            row.push("items", json_list(shown))
+        },
+        .Stopped(text) => row.push("stopped", .Str(text.clone())),
+    }
+    row.finish()
+}
+
+priv fn json_list(values: [std.json.Value]) -> std.json.Value {
+    let all = std.buf.new<std.json.Value>()
+    for value in values { all.push(value.clone()) }
+    .List(move all)
+}
+
+/// "default" or a list of patterns.
+priv fn privacy_config(patterns: std.json.Value) -> Config fails { NotFound } {
+    let excluded: Vec<str> = [".env", ".env.*", "*.pem", "*.key", "**/.git/**"]
+    if patterns.is_array() {
+        excluded = []
+        for i in 0..patterns.len() { excluded.push(patterns.at_view(i).get()?.as_str().get()?) }
+    }
+    Config {
+        enabled: true, command: "copilot", args: [], debounce_ms: 150, max_file_bytes: 262144,
+        excluded_patterns: move excluded,
+    }
+}
+
+/// The folder of `allowed` in the recorder. `outside` lies next to it.
+priv fn make_files(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = [
+        "src/main.rs", "src/.env", "src/.env.local", "keys/a.pem", "keys/b.key", ".git/config", "sub/.git/x",
+        "node_modules/a/b.js", "a b.txt", "é.rs", "../outside/file",
+    ]
+    std.sys.Fs.make_dir_all(root)?
+    for folder in ["src", "keys", ".git", "sub/.git", "node_modules/a", "../outside"] {
+        std.sys.Fs.make_dir_all("$root/$folder")?
+    }
+    for file in files { std.sys.write_text("$root/$file", "x")? }
+    let links = [
+        ("../keys/a.pem", "src/harmless.rs"), ("../../outside/file", "src/out.rs"), ("main.rs", "src/same.rs"),
+        ("../../outside", "src/folder"), ("missing", "src/dangling.rs"),
+    ]
+    for (target, link) in links { std.sys.Fs.symlink(target, "$root/$link")? }
+}

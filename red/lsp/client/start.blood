@@ -1,0 +1,130 @@
+// Nonblocking child admission and process monitoring. From src/lsp/client.rs.
+namespace red.lsp
+
+/// Production IDs come from the program service. A recording needs no OS resources.
+@derive(Copy, Eq)
+pub enum Program {
+    Live(red.system.children.Id)
+    Recorded(u64)
+}
+
+/// Messages arrive decoded, because a list of a few megabytes takes longer to read than a frame may last.
+pub enum ProgramEvent {
+    /// None for a shape that the protocol ignores.
+    Message(Result<Option<red.system.json_rpc.Message>, red.system.json_rpc.Error>)
+    /// Everything but a message on stdout.
+    Other(red.system.children.Event)
+}
+
+/// Only mailbox operations are available on the editor thread. Full never waits.
+pub service ServerPrograms {
+    fn start(
+        move spec: red.system.children.Spec,
+        protocol: red.system.json_rpc.Options
+    ) -> Program fails { red.system.children.Error }
+    fn write(program: Program, bytes: [u8]) -> u64 fails { red.system.children.Error }
+    /// None while nothing is there or a large message is still being decoded elsewhere. Order never changes.
+    fn next(program: Program) -> Option<ProgramEvent> fails { red.system.children.Error }
+    fn stop(program: Program, how: red.system.children.Stop)
+    fn release(program: Program)
+}
+
+/// Keep the last eight lines even when they are too routine to display.
+priv const STDERR_TAIL_LINES: u64 = 8
+
+/// A live process closing stdout is different from a leader exiting with stderr.
+priv struct LspProcessMonitor {
+    priv program: Program
+    priv started: bool
+    priv stderr: Vec<str>
+    priv transport_error: Option<LspError>
+    priv stdout_closed: bool
+    priv stderr_closed: bool
+    priv failure_reported: bool
+    priv leader: Option<std.sys.Exit>
+}
+
+/// Limit the toolchain name accepted from a rustup diagnostic.
+priv const MAX_TOOLCHAIN_BYTES: u64 = 128
+
+// Servers commonly log routine operations to stderr. Surface only panic and fatal lines.
+priv fn should_surface_server_stderr(line: str) -> bool {
+    for (start, c) in line.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        let folded = std.text.ascii_lower_str(line)
+        let lower: view str = folded[start..]
+        return lower.starts_with("fatal") || lower.starts_with("[fatal]")
+            || lower.contains("panicked") || lower.contains("thread '")
+    }
+    false
+}
+
+/// Only offer a component install for an official rustup toolchain. Never
+/// interpret arbitrary server output as a command or a rustup option.
+priv fn missing_rust_analyzer(stderr: str) -> Option<str> {
+    let prefix = "error: Unknown binary 'rust-analyzer' in official toolchain '"
+    let suffix = "'."
+    if !stderr.starts_with(prefix) { return .None }
+    let rest: view str = stderr[prefix.len()..]
+    if !rest.ends_with(suffix) { return .None }
+    let toolchain: view str = rest[..rest.len() - suffix.len()]
+    if toolchain.len() > MAX_TOOLCHAIN_BYTES { return .None }
+    for i in 0..toolchain.len() {
+        let c = toolchain.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(c is '.' | '_' | '-') { return .None }
+    }
+    let separator = toolchain.find("-") ?? return .None
+    if separator + 1 == toolchain.len() { return .None }
+    let channel: view str = toolchain[..separator]
+    if !(channel is "stable" | "beta" | "nightly") && (try semver.Version.parse_bytes(channel)).is_err() {
+        return .None
+    }
+    .Some(toolchain.to_owned())
+}
+
+priv fn stderr_summary(monitor: LspProcessMonitor) -> Option<str> {
+    for line in monitor.stderr {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("error:") || lower.starts_with("fatal") || lower.contains("panicked") {
+            return .Some(line.clone())
+        }
+    }
+    if monitor.stderr.is_empty() { return .None }
+    .Some(monitor.stderr[monitor.stderr.len() - 1].clone())
+}
+
+/// Admission only. Started and spawn errors arrive through next.
+priv fn start_queued(mut client: RealLspClient) needs { ServerPrograms } fails { LspError } {
+    let assert .Some(spec) = client.launch.take()
+    let program = ServerPrograms.start(move spec, red.system.json_rpc.LSP) catch {
+        error => fail program_error(error)
+    }
+    client.monitor = .Some(process_monitor(program))
+}
+
+priv fn process_monitor(program: Program) -> LspProcessMonitor {
+    LspProcessMonitor {
+        program,
+        started: false,
+        stderr: Vec.with_capacity(STDERR_TAIL_LINES),
+        transport_error: .None,
+        stdout_closed: false,
+        stderr_closed: false,
+        failure_reported: false,
+        leader: .None,
+    }
+}
+
+priv fn program_error(error: red.system.children.Error) -> LspError {
+    let kind: std.sys.IoKind = match error {
+        .Spawn(code) | .Io(code) => return .IoError(std.sys.io_of(code, "")),
+        .Poll(kind) => kind,
+        .Invalid => .Invalid,
+        .Full => .WouldBlock,
+        .Gone => .BrokenPipe,
+        .TimedOut => .TimedOut,
+        .Cancelled => return .ProtocolError("language server operation cancelled"),
+        .Rejected => .Denied,
+    }
+    .IoError(std.sys.IoError { kind, path: "" })
+}

@@ -1,0 +1,499 @@
+// Preparation, commit and guarded rollback tests from src/lsp/workspace_edit.rs.
+// WorkspaceFiles anchors the no-follow walk in the sandbox's fixture directory.
+namespace red.lsp
+
+priv fn workspace_fixture(
+    name: str
+) -> (std.r#test.TempDir, std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = red.system.file_io.test_directory(name)?
+    let root = std.path.OsPath.from_str(dir.path())
+    (move dir, move root)
+}
+
+priv fn workspace_open(uri: str, text: str, revision: u64, version: Option<i64>) -> OpenWorkspaceDocument {
+    OpenWorkspaceDocument {
+        index: 0, buffer: red.text.buffer.BufferId.from_test_id(1), uri: uri.clone(),
+        contents: rope.Rope.from_str(text), revision, version, dirty: true
+    }
+}
+
+priv fn workspace_edit_text(uri: str, start: u64, end: u64, text: str) -> WorkspaceEditOperation {
+    let range = Range { start: Position { line: 0, character: start }, end: Position { line: 0, character: end } }
+    let edits: Vec<TextEdit> = [TextEdit { range, new_text: text.clone() }]
+    .Document(DocumentEdit { uri: uri.clone(), version: .None, edits: move edits })
+}
+
+priv fn workspace_create(uri: str) -> WorkspaceEditOperation {
+    .Create { uri: uri.clone(), overwrite: false, ignore_if_exists: false }
+}
+
+priv fn workspace_rename(old: str, new: str, overwrite: bool) -> WorkspaceEditOperation {
+    .Rename { old_uri: old.clone(), new_uri: new.clone(), overwrite, ignore_if_exists: false }
+}
+
+priv fn workspace_delete(uri: str) -> WorkspaceEditOperation {
+    .Delete { uri: uri.clone(), recursive: false, ignore_if_not_exists: false }
+}
+
+priv fn workspace_plan(
+    root: std.path.OsPath,
+    operations: [WorkspaceEditOperation]
+) -> PreparedWorkspaceEdit needs { WorkspaceFiles } fails { LspError } {
+    prepare_workspace_edit_in(operations, [], [], .Some(root))?
+}
+
+priv fn refused_plan(move result: Result<PreparedWorkspaceEdit, LspError>) -> str
+    needs { std.sys.Fs, std.r#test.Asserts } {
+    match move result {
+        .Err(error) => error.message(),
+        .Ok(plan) => {
+            PreparedWorkspaceEdit.close(move plan)
+            std.r#test.fail_msg("workspace edit unexpectedly accepted")
+            ""
+        }
+    }
+}
+
+test "prepares_unicode_edits_for_open_and_unopened_documents" {
+    provide { WorkspaceFiles } {
+        let (dir, root) = workspace_fixture("unicode")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let open = file_uri(root.join_str("open café.rs"))?
+        let closed = file_uri(root.join_str("closed.rs"))?
+        std.sys.write_text(dir.join("open café.rs")?, "👋 open")?
+        std.sys.write_text(dir.join("closed.rs")?, "👋 closed\r\n")?
+        let document = workspace_open(open, "👋 open", 4, .Some(9))
+        document.index = 2
+        let operations = [workspace_edit_text(closed, 3, 9, "hidden"), workspace_edit_text(open, 3, 7, "visible")]
+        let plan = prepare_workspace_edit_in(operations, [(open.clone(), 4)], [move document], .Some(root))?
+        defer PreparedWorkspaceEdit.close(move plan)
+        assert plan.documents().len() == 2
+        assert plan.documents().any { item =>
+            item.origin is .Some(origin) && origin.index == 2 && item.contents.eq_str("👋 visible")
+        }
+        assert plan.documents().any { item => item.origin.is_none() && item.contents.eq_str("👋 hidden\r\n") }
+    }
+}
+
+test "creates_edits_and_renames_a_workspace_file_in_order" {
+    provide { WorkspaceFiles } {
+        let (dir, root) = workspace_fixture("create")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let created = file_uri(root.join_str("new.rs"))?
+        let renamed = file_uri(root.join_str("renamed.rs"))?
+        let plan = workspace_plan(root, [
+            workspace_create(created), workspace_edit_text(created, 0, 0, "fn main() {}"),
+            workspace_rename(created, renamed, false)
+        ])?
+        defer PreparedWorkspaceEdit.close(move plan)
+        apply_workspace_resource_operations_in(plan)?
+        assert !std.sys.Fs.exists(dir.join("new.rs")?)?
+        assert std.sys.Fs.exists(dir.join("renamed.rs")?)?
+        assert std.sys.Fs.read(dir.join("renamed.rs")?)?.is_empty()
+        assert plan.documents()[0].uri == renamed
+        assert plan.documents()[0].contents.eq_str("fn main() {}")
+    }
+}
+
+test "preserves_text_edits_across_a_same_path_rename" {
+    provide { WorkspaceFiles } {
+        for open in [false, true] {
+            let (dir, root) = workspace_fixture("alias")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = file_uri(root.join_str("target.rs"))?
+            let alias = file_uri(root.join_str("nested/../target.rs"))?
+            std.sys.write_text(dir.join("target.rs")?, "base")?
+            let documents: Vec<OpenWorkspaceDocument> = []
+            if open {
+                let document = workspace_open(path, "base", 1, .None)
+                document.dirty = false
+                documents.push(move document)
+            }
+            let plan = prepare_workspace_edit_in([
+                workspace_edit_text(path, 0, 0, "before "), workspace_rename(path, alias, true),
+                workspace_edit_text(alias, 11, 11, " after")
+            ], [], move documents, .Some(root))?
+            defer PreparedWorkspaceEdit.close(move plan)
+            apply_workspace_resource_operations_in(plan)?
+            assert plan.resource_operations().is_empty()
+            assert plan.documents().len() == 1
+            let item = plan.documents()[0]
+            if open { assert item.origin is .Some(origin) && origin.index == 0 }
+            else { assert item.origin.is_none() }
+            assert item.uri == path
+            assert item.contents.eq_str("before base after")
+            assert item.edit_batches == [
+                [PreparedWorkspaceTextEdit { start: 0, end: 0, new_text: "before " }],
+                [PreparedWorkspaceTextEdit { start: 11, end: 11, new_text: " after" }]
+            ]
+            assert std.sys.Fs.read_text(dir.join("target.rs")?)? == "base"
+        }
+    }
+}
+
+test "rejects_a_same_path_rename_after_delete" {
+    provide { WorkspaceFiles } {
+        let (dir, root) = workspace_fixture("deleted")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = file_uri(root.join_str("target.rs"))?
+        std.sys.write_text(dir.join("target.rs")?, "base")?
+        let result = try workspace_plan(root, [workspace_delete(path), workspace_rename(path, path, true)])
+        assert refused_plan(move result).contains("rename source does not exist")
+        assert std.sys.Fs.read_text(dir.join("target.rs")?)? == "base"
+    }
+}
+
+test "rejects_ignored_resource_edits_that_exceed_the_aggregate_snapshot_budget" {
+    provide { WorkspaceFiles } {
+        // Five 13 MiB files exceed the aggregate budget without hitting the per-file limit.
+        let contents = Vec.filled(13 * 1024 * 1024, 120u8)
+        for scenario in ["same-path rename", "existing create", "existing rename"] {
+            let (dir, root) = workspace_fixture("ignored")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let operations: Vec<WorkspaceEditOperation> = []
+            for index in 0u64..5 {
+                let path = root.join_str("target-$index.rs")
+                std.sys.Fs.write(path.to_str()?, contents)?
+                let uri = file_uri(path)?
+                if scenario == "same-path rename" {
+                    operations.push(workspace_rename(uri, uri, true))
+                } else if scenario == "existing create" {
+                    operations.push(.Create { uri: move uri, overwrite: false, ignore_if_exists: true })
+                } else {
+                    let destination = root.join_str("destination-$index.rs")
+                    std.sys.write_text(destination.to_str()?, "")?
+                    operations.push(.Rename {
+                        old_uri: move uri, new_uri: file_uri(destination)?, overwrite: false, ignore_if_exists: true
+                    })
+                }
+            }
+            assert refused_plan(try workspace_plan(root, operations)).contains("total bytes")
+        }
+    }
+}
+
+test "recreates_renamed_and_deleted_workspace_files_in_order" {
+    provide { WorkspaceFiles } {
+        for rename in [true, false] {
+            let (dir, root) = workspace_fixture("recreate")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let original = file_uri(root.join_str("original.rs"))?
+            let renamed = file_uri(root.join_str("renamed.rs"))?
+            std.sys.write_text(dir.join("original.rs")?, "original")?
+            let first = if rename { workspace_rename(original, renamed, false) } else { workspace_delete(original) }
+            let plan = workspace_plan(root, [move first, workspace_create(original)])?
+            defer PreparedWorkspaceEdit.close(move plan)
+            apply_workspace_resource_operations_in(plan)?
+            assert std.sys.Fs.exists(dir.join("original.rs")?)?
+            assert std.sys.Fs.read(dir.join("original.rs")?)?.is_empty()
+            if rename { assert std.sys.Fs.read_text(dir.join("renamed.rs")?)? == "original" }
+        }
+    }
+}
+
+test "rejects_text_edits_for_renamed_and_deleted_workspace_files" {
+    provide { WorkspaceFiles } {
+        for rename in [true, false] {
+            let (dir, root) = workspace_fixture("ghost")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let original = file_uri(root.join_str("original.rs"))?
+            let renamed = file_uri(root.join_str("renamed.rs"))?
+            std.sys.write_text(dir.join("original.rs")?, "original")?
+            let first = if rename { workspace_rename(original, renamed, false) } else { workspace_delete(original) }
+            let result = try workspace_plan(root, [move first, workspace_edit_text(original, 0, 0, "ghost")])
+            assert refused_plan(move result).contains("targets deleted file")
+        }
+    }
+}
+
+test "rejects_stale_versions_open_deletes_outside_paths_and_symlinks" {
+    provide { WorkspaceFiles } {
+        let (dir, root) = workspace_fixture("stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = file_uri(root.join_str("open.rs"))?
+        std.sys.write_text(dir.join("open.rs")?, "value")?
+        let versioned = WorkspaceEditOperation.Document(DocumentEdit { uri: path.clone(), version: .Some(5), edits: [] })
+        let stale = try prepare_workspace_edit_in([move versioned], [(path.clone(), 3)],
+            [workspace_open(path, "dirty value", 3, .Some(4))], .Some(root))
+        assert refused_plan(move stale).contains("version is stale")
+        let deleted = try prepare_workspace_edit_in([workspace_delete(path)], [],
+            [workspace_open(path, "dirty value", 3, .Some(4))], .Some(root))
+        assert refused_plan(move deleted).contains("open buffer")
+
+        // Recording 37 has an unsaved buffer without a server version.
+        let dirty = file_uri(root.join_str("a"))?
+        std.sys.write_text(dir.join("a")?, "one\ntwo\n")?
+        let unversioned = try prepare_workspace_edit_in([workspace_delete(dirty)], [],
+            [workspace_open(dirty, "t", 1, .None)], .Some(root))
+        assert refused_plan(move unversioned) == "LSP protocol error: LSP delete would remove an unsaved open buffer: ${dir.join("a")?}"
+
+        let outside = red.system.file_io.test_directory("outside")?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        let target = outside.join("outside.rs")?
+        std.sys.write_text(target, "outside")?
+        let uri = file_uri(std.path.OsPath.from_str(target))?
+        let edits = [WorkspaceEditOperation.Document(DocumentEdit { uri: uri.clone(), version: .None, edits: [] })]
+        assert refused_plan(try workspace_plan(root, edits)).contains("outside")
+        let opened = try prepare_workspace_edit_in(edits, [(uri.clone(), 2)],
+            [workspace_open(uri, "unsaved outside", 2, .None)], .Some(root))
+        assert refused_plan(move opened).contains("outside")
+        std.sys.Fs.symlink(target, dir.join("link.rs")?)?
+        let link = DocumentEdit { uri: file_uri(root.join_str("link.rs"))?, version: .None, edits: [] }
+        assert refused_plan(try workspace_plan(root, [.Document(move link)])).contains("symlink")
+    }
+}
+
+test "detects_resource_changes_between_prepare_and_commit" {
+    provide { WorkspaceFiles } { check_workspace_change("contents", false)? }
+}
+
+test "revalidates_unopened_file_snapshots_for_text_only_workspace_edits" {
+    provide { WorkspaceFiles } {
+        for change in ["contents", "replacement", "permissions", "delete"] {
+            check_workspace_change(change, true)?
+        }
+    }
+}
+
+test "refuses_identical_byte_replacements_and_permission_changes_before_commit" {
+    provide { WorkspaceFiles } {
+        for change in ["replacement", "permissions"] { check_workspace_change(change, false)? }
+    }
+}
+
+priv fn check_workspace_change(change: str, text: bool)
+    needs { WorkspaceFiles, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, LspError }
+{
+    let (dir, root) = workspace_fixture("change")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join(if text { "closed.rs" } else { "delete.rs" })?
+    let uri = file_uri(std.path.OsPath.from_str(path))?
+    std.sys.write_text(path, "original")?
+    red.system.file_io.set_test_mode(path, 0o644)?
+    let operation = if text { workspace_edit_text(uri, 0, 8, "edited") } else { workspace_delete(uri) }
+    let plan = workspace_plan(root, [move operation])?
+    defer PreparedWorkspaceEdit.close(move plan)
+    if text { assert plan.resource_operations().is_empty() }
+
+    let updated = if text { "external" } else { "changed" }
+    if change == "contents" { std.sys.write_text(path, updated)? }
+    else if change == "delete" { std.sys.Fs.remove(path)? }
+    else { change_workspace_identity(path, dir.join("original.rs")?, change)? }
+    assert_workspace_protocol(try apply_workspace_resource_operations_in(plan), "changed during preparation")
+    if change == "delete" { assert !std.sys.Fs.exists(path)? }
+    else if change == "contents" { assert std.sys.Fs.read_text(path)? == updated }
+    else {
+        if !text || change == "replacement" { assert std.sys.Fs.read_text(path)? == "original" }
+        if !text || change == "permissions" {
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == (if change == "permissions" { 0o600 } else { 0o644 })
+        }
+    }
+}
+
+priv fn change_workspace_identity(path: str, backup: str, change: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError }
+{
+    if change == "replacement" {
+        std.sys.Fs.rename(path, backup)?
+        std.sys.write_text(path, "original")?
+        red.system.file_io.set_test_mode(path, 0o644)?
+    } else { red.system.file_io.set_test_mode(path, 0o600)? }
+}
+
+test "failed_resource_sequence_rolls_back_prior_operations" {
+    provide { WorkspaceFiles } { check_workspace_rollback("failure")? }
+}
+
+test "refuses_a_later_resource_operation_and_rollback_when_a_target_changes_mid_sequence" {
+    provide { WorkspaceFiles } { check_workspace_rollback("contents")? }
+}
+
+test "refuses_rollback_after_an_identical_byte_replacement_or_permission_change" {
+    provide { WorkspaceFiles } {
+        for change in ["replacement", "permissions"] { check_workspace_rollback(change)? }
+    }
+}
+
+priv fn check_workspace_rollback(change: str)
+    needs { WorkspaceFiles, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, LspError }
+{
+    let (dir, root) = workspace_fixture("rollback")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let first = dir.join("first.rs")?
+    let moved = dir.join("moved.rs")?
+    let second = dir.join(if change == "failure" { "removed.rs" } else { "second.rs" })?
+    let backup = dir.join("original-second.rs")?
+    std.sys.write_text(first, "first")?
+    std.sys.write_text(second, if change == "failure" { "remove me" } else { "original" })?
+    red.system.file_io.set_test_mode(second, 0o644)?
+    let plan = workspace_plan(root, [
+        workspace_rename(file_uri(std.path.OsPath.from_str(first))?, file_uri(std.path.OsPath.from_str(moved))?, false),
+        workspace_delete(file_uri(std.path.OsPath.from_str(second))?)
+    ])?
+    defer PreparedWorkspaceEdit.close(move plan)
+    let result = try apply_workspace_resource_operations_with_hook(plan, { index =>
+        if index == 1 {
+            if change == "failure" { return .Err(.ProtocolError("injected resource failure")) }
+            if change == "contents" { assert (try std.sys.write_text(second, "new external data")).is_ok() }
+            else { assert (try change_workspace_identity(second, backup, change)).is_ok() }
+        }
+        .Ok(())
+    })
+    if change == "failure" {
+        assert_workspace_protocol(result, "injected resource failure")
+        assert std.sys.Fs.read_text(first)? == "first"
+        assert !std.sys.Fs.exists(moved)?
+        assert std.sys.Fs.read_text(second)? == "remove me"
+    } else {
+        assert_workspace_protocol(result, "rollback was refused")
+        assert std.sys.Fs.exists(moved)?
+        assert !std.sys.Fs.exists(first)?
+        if change == "contents" { assert std.sys.Fs.read_text(second)? == "new external data" }
+        else {
+            assert std.sys.Fs.read_text(second)? == "original"
+            assert std.sys.Fs.stat(second)?.mode & 0o777 == (if change == "permissions" { 0o600 } else { 0o644 })
+        }
+    }
+}
+
+test "refuses_a_swapped_logical_workspace_root_before_exposing_paths" {
+    provide { WorkspaceFiles } { check_workspace_swap("delete.rs", "trusted")? }
+}
+
+test "refuses_a_swapped_workspace_root_for_an_unopened_text_edit" {
+    provide { WorkspaceFiles } { check_workspace_swap("target.rs", "original")? }
+}
+
+test "refuses_a_root_swap_after_pinned_resource_operations_and_rolls_back" {
+    provide { WorkspaceFiles } { check_workspace_swap("first.rs", "first")? }
+}
+
+priv fn check_workspace_swap(name: str, contents: str)
+    needs { WorkspaceFiles, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, LspError }
+{
+    let dir = red.system.file_io.test_directory("swap")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let parent = dir.join("parent")?
+    let moved = dir.join("original-parent")?
+    let outside = dir.join("outside")?
+    let root = std.path.OsPath.from_str("$parent/project")
+    std.sys.Fs.make_dir_all("$parent/project")?
+    std.sys.Fs.make_dir_all("$outside/project")?
+    let during = name == "first.rs"
+    let secret = if during { "outside first" } else { "outside secret" }
+    std.sys.write_text("$parent/project/$name", contents)?
+    std.sys.write_text("$outside/project/$name", secret)?
+    let uri = file_uri(root.join_str(name))?
+    let operations: Vec<WorkspaceEditOperation> = []
+    if name == "target.rs" { operations.push(workspace_edit_text(uri, 0, 8, "edited")) }
+    else { operations.push(workspace_delete(uri)) }
+    if during {
+        std.sys.write_text("$parent/project/second.rs", "second")?
+        std.sys.write_text("$outside/project/second.rs", "outside second")?
+        operations.push(workspace_delete(file_uri(root.join_str("second.rs"))?))
+    }
+    let plan = workspace_plan(root, operations)?
+    defer PreparedWorkspaceEdit.close(move plan)
+    if !during {
+        std.sys.Fs.rename(parent, moved)?
+        std.sys.Fs.symlink(outside, parent)?
+    }
+    let result = try apply_workspace_resource_operations_with_hook(plan, { index =>
+        if index == 1 {
+            assert (try std.sys.Fs.rename(parent, moved)).is_ok()
+            assert (try std.sys.Fs.symlink(outside, parent)).is_ok()
+        }
+        .Ok(())
+    })
+    assert_workspace_protocol(result, "workspace root changed")
+    assert std.sys.Fs.read_text("$moved/project/$name")? == contents
+    assert std.sys.Fs.read_text("$outside/project/$name")? == secret
+    if during {
+        assert std.sys.Fs.read_text("$moved/project/second.rs")? == "second"
+        assert std.sys.Fs.read_text("$outside/project/second.rs")? == "outside second"
+    }
+}
+
+test "rejects_a_workspace_root_below_a_symlinked_ancestor" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("ancestor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("real-parent/project")?)?
+        std.sys.Fs.symlink(dir.join("real-parent")?, dir.join("linked-parent")?)?
+        let root = std.path.OsPath.from_str(dir.join("linked-parent/project")?)
+        let message = std.text.ascii_lower_str(refused_plan(try workspace_plan(root, [])))
+        assert message.contains("not a directory") || message.contains("too many levels of symbolic links")
+    }
+}
+
+test "rejects_fifo_targets_without_blocking" {
+    provide { WorkspaceFiles, std.sys.SystemProcess } {
+        let (dir, root) = workspace_fixture("fifo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cmd = std.sys.command("mkfifo")
+        cmd.args = ["-m", "600", dir.join("blocked.fifo")?]
+        cmd.timeout_ns = 5_000_000_000
+        assert std.sys.run_bytes(cmd, 4096)?.status == .Code(0)
+        let edit = DocumentEdit { uri: file_uri(root.join_str("blocked.fifo"))?, version: .None, edits: [] }
+        assert refused_plan(try workspace_plan(root, [.Document(move edit)])).contains("not a regular file")
+    }
+}
+
+@target(os: "macos")
+test "pinned_workspace_root_preserves_the_macos_var_alias" {
+    provide { WorkspaceFiles } {
+        let (dir, physical) = workspace_fixture("alias")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let alias = std.path.OsPath.from_str("/var").join(physical.file_name().get()?)
+        std.sys.write_text(dir.join("target.rs")?, "trusted")?
+        let plan = workspace_plan(alias, [workspace_delete(file_uri(alias.join_str("target.rs"))?)])?
+        defer PreparedWorkspaceEdit.close(move plan)
+        apply_workspace_resource_operations_in(plan)?
+        assert !std.sys.Fs.exists(dir.join("target.rs")?)?
+    }
+}
+
+test "overwrite_takes_precedence_over_ignore_if_exists" {
+    provide { WorkspaceFiles } {
+        let (dir, root) = workspace_fixture("overwrite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("source.rs")?, "source")?
+        std.sys.write_text(dir.join("created.rs")?, "old create")?
+        red.system.file_io.set_test_mode(dir.join("created.rs")?, 0o751)?
+        std.sys.write_text(dir.join("destination.rs")?, "old destination")?
+        let plan = workspace_plan(root, [
+            .Create { uri: file_uri(root.join_str("created.rs"))?, overwrite: true, ignore_if_exists: true },
+            .Rename { old_uri: file_uri(root.join_str("source.rs"))?, new_uri: file_uri(root.join_str("destination.rs"))?,
+                overwrite: true, ignore_if_exists: true }
+        ])?
+        defer PreparedWorkspaceEdit.close(move plan)
+        apply_workspace_resource_operations_in(plan)?
+        assert std.sys.Fs.read(dir.join("created.rs")?)?.is_empty()
+        assert std.sys.Fs.stat(dir.join("created.rs")?)?.mode & 0o777 == 0o751
+        assert std.sys.Fs.read_text(dir.join("destination.rs")?)? == "source"
+        assert !std.sys.Fs.exists(dir.join("source.rs")?)?
+    }
+}
+
+test "rejects_protected_control_and_secret_paths" {
+    provide { WorkspaceFiles } {
+        let (dir, root) = workspace_fixture("protected")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join(".git/hooks")?)?
+        std.sys.Fs.make_dir_all(dir.join(".vscode")?)?
+        for name in [".git/hooks/pre-commit", ".env.local", ".vscode/tasks.json"] {
+            let result = try workspace_plan(root, [workspace_create(file_uri(root.join_str(name))?)])
+            assert refused_plan(move result).contains("protected")
+            assert !std.sys.Fs.exists(dir.join(name)?)?
+        }
+    }
+}
+
+test "rejects_workspace_edits_that_exceed_the_aggregate_content_budget" {
+    provide { WorkspaceFiles } {
+        let uri = "file:///tmp/too-large.rs"
+        let open = workspace_open(uri, "x".repeat(MAX_WORKSPACE_EDIT_TOTAL_BYTES + 1), 1, .Some(1))
+        let state = prepare_open_documents([move open])?
+        assert_workspace_protocol(try ensure_total_budget(state), "total bytes")
+    }
+}

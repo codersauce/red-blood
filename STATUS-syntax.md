@@ -1,14 +1,172 @@
-# Phase 5, "Syntax": where the work stands
+# The second port session: where the work stands
 
-For the second port session, on branch `phase-5` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-23, late evening.
+On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-24, morning.
 
-**Ready to merge:** a798a43, branch `phase-5-ready`. It holds a763c8a too.
+**Ready to merge:** the last commit of branch `phase-6-servers`: language servers and Copilot, without the installer. The Blood code is all new files below `red/lsp` and `red/system/json_rpc`, and nothing calls them yet. It also brings `tools/real-servers`, recorder parts, task files and notes.
 
-- **Holds, new:** installing, updating and removing plugin packages with all their error messages, text objects, and indentation. From before: the ten missing grammars and the queries, Markdown fences and headings, the language store, the shared syntax tree of a buffer, and the formatter.
-- **Reviewed:** all of it. The review of the language store and the shared tree found three small points, which come with the next step. Two small fixes for packages do too: a missing reason in one message, and the permissions of a package's folder.
-- **Checked** on top of `main` at bd4b06a: `blood check`, lint, all 1,470 tests that ran (1 skipped), 283 of 283 recordings, and `tools/check-linux` (nothing failed; it leaves out `red/editor` and `red/syntax`).
+- **Checked:** all 2,009 tests on macOS and everything `tools/check-linux` runs. `tools/play-recordings` has 283 passed and 0 failed. `tools/real-servers` works with rust-analyzer and with the TypeScript server.
+- **Timeouts:** `rust indents after edits` on both systems and `lua indents after edits` on Linux hit the 30 seconds in the full runs, and passed alone.
+- **Current `main`:** `dd613d7` is merged in, and `BUGS.md` was the only conflict.
 
-Left out: highlighting, code exploring and the colors on the screen, which come next. The `red plugin` commands are finished too, but lint fails as long as nothing calls them. They need the hook-up described below, in your files. Tell me when it's a good time, or which of us does it.
+Merged into `main` already: the program service with the JSON-RPC connection (a215104), and downloads (1d0350a).
+
+## Files I'm changing
+
+Before each area I read the same list at the top of the first session's `STATUS.md`.
+
+- `red/lsp/`, `red/language/`, `tools/recorder/red_lsp/`, `tools/real-servers`
+- Nothing in `red/editor` yet
+
+## Decided overnight
+
+On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
+
+- **A test expects another answer on Linux than on macOS.** Renaming `a` to `A` was recorded on a Mac, where Rust red refuses it because the name is taken. On Linux that name is free, so the test expects Rust's recorded answer for any other free name there. The recording is unchanged. Commit e719d84.
+
+## The order from here
+
+1. Hand over the language servers and Copilot (`phase-6-servers`).
+2. Finish the installer of language servers and hand it over.
+3. In `red/editor`, one area at a time and on top of the current `main`, once the first session's last commits of 3d are in it: the colors in the window, syntax motions and text objects, indentation, diagnostics, completion, hover, and the rest of phases 5 and 6.
+
+# Phase 6, "Language servers", and the program service
+
+Everything here works without `red/editor`, `red/program.blood` and the command-line files. What those need is noted under "For the hook-up".
+
+## The split
+
+### First: one service for all child programs (improvement 3)
+
+| Step | What | Who |
+|---|---|---|
+| S1. Design | `red/system/children/`: `spec`, `service`, `output`, `run`, as signatures with their rules | Ada |
+| S2. Checks | Stand-in programs that stop reading, flood their output, ignore the request to stop, leave children behind or die in the middle of a message. Afterwards no process and no open pipe is left. macOS and Linux. | written before S3 |
+| S3. Code | The bodies | Astra |
+| S4. Review | Against the rules of the eight Rust callers and the 15 short ones | Ada, then me |
+| S5. Move | The formatter, `git` for packages, and `curl` in `red/system/download` | Astra |
+
+All five steps are done.
+
+### Then: language servers without the editor
+
+| Area | Rust | Blood | Needs first |
+|---|---|---|---|
+| A. Messages and positions | `lsp/types.rs`, `lsp/mod.rs` 1 to 367, `lsp/uri.rs`, `lsp/edit.rs`, `lsp/capabilities.rs` | `red/lsp/types/`, `messages`, `uri`, `edit`, and the first message as a JSON file (17) | - |
+| B. JSON-RPC connection (5) | `lsp/client.rs` 478 to 680, `plugin/rpc.rs` 772 to 1086, and the readers of Copilot and Codex | `red/system/json_rpc/peer`, `waiting` | - |
+| C. One server | the rest of `lsp/client.rs` | `red/lsp/client/` (17, 18) | S, A, B |
+| D. All servers | `lsp/manager.rs`, `rustup.rs`, `lsp/workspace_settings.rs`, `lsp/workspace_watch.rs` | `red/lsp/manager/`, `rustup`, `workspace/` | C. The settings, the watcher and `rustup` only need S. |
+| E. Waiting requests (16) | 16 fields of `editor.rs`, `lsp/mod.rs` 367 to 931 | `red/lsp/waiting` | A |
+| F. Workspace edits | `lsp/workspace_edit.rs` | `red/lsp/workspace_edit/`, on top of `red/system/save` (4) | A |
+| G. Installing servers | `language_tools/`, with its Python installer | `red/language/language_tools/` | S |
+| H. Copilot | `copilot.rs` | `red/lsp/copilot/` | S, B |
+
+E is in `red/lsp/`, not in `red/editor/lsp/`, because it needs nothing from the editor, and the caller says what a request is for with a type of its own.
+
+**Where they stand:** A to F and H are done, and so is step 5 below. G is in work: its recordings and tests are there, two Codex jobs write the code.
+
+### Recordings
+
+Rust red comes first here too. `tools/recorder/record-parts` gets these new parts:
+
+- A scripted server that answers from a list. Recorded are all messages that Rust's client sends, and all events it gives the editor. That includes late, wrong, damaged and missing answers, a crash, and a reload.
+- Streams of messages through Rust's four readers, cut at every byte, damaged or too large.
+- The first message for each kind of server, and which features Rust red finds in answers of real servers.
+- Workspace edits with the files before and after, also when one step fails.
+
+### Waits, because it needs keys, windows or `red/editor`
+
+Completion, snippets, hover, signature help, rename, code actions, showing diagnostics, format on save, server setup, the recovery of rust-analyzer, the Copilot sign-in, `red/ui`, and `red language-tools` on the command line.
+
+### Order of work
+
+1. S1. At the same time the recordings for B, A and F, which need no service.
+2. S2 and S3, next to A, B and F.
+3. S4 and S5, then the first handover.
+4. C, E, G and H, then D.
+5. The scripted server against both versions, then rust-analyzer and a TypeScript server in a real project, through a small test program instead of the editor.
+
+## The program service
+
+`red/system/children/`, with a `README.md` that says how to use it. Everybody who starts a program uses it from now on:
+
+| Who | How |
+|---|---|
+| Long-running programs: servers, agents, plugins, `:!` | `Service.start`, then `write`, `next`, `stop` and `release`. Nothing there waits. |
+| Short programs: formatters, `git`, `curl`, installers | `needs { red.system.children.Programs }`, then `run_captured` or `Programs.run` on a worker |
+| The command line | The same, with `Programs.Alone(service)` |
+
+`red/system/json_rpc/` has one JSON-RPC connection for all four kinds of programs (improvement 5): reading and writing messages, ids, waiting requests with their deadlines, and a worker that decodes large messages.
+
+**Checked:** 77 tests with stand-in programs that stop reading, flood their output, ignore the request to stop, leave children behind or die in the middle of a message. After each one, no process and no open pipe is left. Ada reviewed the service twice and proved 16 mistakes with small tests. 13 are fixed, and each has a test now. Three stay as they are and are documented:
+
+- A program can join another one's group on purpose, as in Rust red.
+- A program that red drops or quits while it starts is stopped with everything it started, even if it ended by itself a moment before.
+- If the poller of `serve` fails, only the reports of the programs say so.
+
+**Speed**, in a release build on the busy Mac: 100 MB of output in 0.29 s, a message of 6 MB in 28 ms, and a short message there and back through `cat` in 0.07 ms.
+
+**Can't be stopped:** a program that leaves its group with `setsid` survives, as in Rust red.
+
+## Language servers
+
+`red/lsp/`: 659 recorded workspace edits, all recorded sessions with one server, and Rust's own tests of the manager. Five tests talk to a small server that runs as a real program: edits, long texts, a server that ends, one that stops listening, and one that isn't there. They found a mistake that the scripted ones couldn't see: if a server's program was missing, the port said "operation cancelled" instead of naming the program and what to do. That's fixed.
+
+`tools/real-servers` asks the installed rust-analyzer and TypeScript server, each in a small project: hover, definition, references, rename, symbols, formatting, and problems after an edit. Both give the right answers, also behind an emoji, where positions are easy to get wrong. It takes about ten seconds.
+
+## For the hook-up
+
+**The editor's service**, for the first caller in `red/editor`:
+
+- Open one `red.system.children.Service` before the main loop starts.
+- Fork `service.serve(notify)` in the editor's task scope. `notify` runs on that task and should only wake the main loop.
+- On quitting, call `service.shutdown()`, join the task, and then `Service.close`. That takes at most four seconds, and normally a few milliseconds. `serve` returns the ids of programs that it couldn't collect. Log them.
+- Workers that format, index or install get `Programs.Shared(service)`. Never provide it to the main loop, because `run` waits.
+- `Host` needs `std.sys.Poll.Live`, `std.os.KqueueSys` and `red.system.children.Native`.
+- A layer can't borrow a local variable that holds a lock. Pass the service to another function and provide the layer there, as `run_plugin` does in the patch.
+
+**Language servers**, for the first caller in `red/editor`. `red/lsp/live_tests.blood` does all of this with real programs, so start from there:
+
+- One `red.system.json_rpc.Decoder` next to the service, with a task for `decoder.serve(notify)`. Both `notify` only wake the main loop.
+- `ServerPrograms.Live(service, decoder)` has to live as long as the servers, not only for one round of the loop.
+- `LspManager<C>` holds all servers. `C` is the editor's own type for why it asked. The answer brings it back, so the 16 fields of `editor.rs` aren't needed (16).
+- `discover(file)` gives a job for a worker with `Programs.Shared`, which calls `prepare_launches`. The main loop then calls `attach` and `did_open`.
+- In each round, call `poll` with a `Turn` until it returns None. If `turn.again` is set, start another round at once. Otherwise sleep until the next wake or `turn.deadline`.
+- On quitting, call `manager.shutdown()` and poll on until `closed()`. That takes about a second and a half for a server that no longer listens.
+
+# Phase 5, "Syntax"
+
+On branch `phase-5`, finished on 2026-12-23. Handed over as 34a8a9f, which holds a798a43 and a763c8a too.
+
+- **Holds, new:** highlighting, the colors of the lines on the screen, and code exploring without its UI. Also fixes for the language store (its styles can't outlive a reload) and packages (a missing reason in one message, and a folder's permissions). From before: installing, updating and removing packages, text objects, indentation, the ten missing grammars and the queries, Markdown fences and headings, the shared syntax tree of a buffer, and the formatter.
+- **Reviewed:** all of it. Every finding is fixed.
+- **Checked** on top of `main` at bd4b06a: `blood check`, lint, all 1,600 tests that ran (1 skipped), 283 of 283 recordings, and `tools/check-linux` (nothing failed; it leaves out `red/editor`).
+
+Left out: only the `red plugin` commands. They're finished, but lint fails as long as nothing calls them. They need the hook-up described below, in your files. Tell me when it's a good time, or which of us does it.
+
+**With real packs:** `tools/compare-packs` installs all 18 packs of the catalog over the network with both versions. Answers and files are the same, also when each works on what the other installed (23 and 8 commands, 228 files). A test I didn't keep loaded all 18 grammars into the port and compared colors, indentation and colors after random edits with Rust red: 1,124 of 1,124 agree. Run the tool again after the hook-up.
+
+## Speed
+
+Medians of 101 runs in release builds on the same Mac, one after the other, with a window of 20 rows. The machine was busy, so small differences mean nothing. Both versions run the same steps on `real/main.rs` and `real/guide.md`.
+
+| Step | Rust red | Port |
+|---|---:|---:|
+| Colors after a key, Rust | 0.18 to 0.22 ms | 0.19 ms |
+| Colors after a jump, Rust | 0.27 ms | 0.25 ms |
+| Colors after a key, Markdown | 0.16 ms | 0.34 ms |
+| Colors after a jump, Markdown | 0.76 ms | 0.66 ms |
+| Indentation of a new line after a key | 0.63 ms | 0.63 ms |
+| `cif` after a key | 1.1 ms | 0.82 ms |
+| Indexing red's `src` for exploring (396 files) | 1.8 s | 1.0 s |
+
+A key in Markdown takes longer, because Rust red keeps the old colors when a word stays a word, and the port asks tree-sitter each time. If the speed check after 3c shows it, start with the parser that each piece of inline text gets for itself. 20,000 edits in a row added 128 KiB of memory.
+
+## What's left
+
+- The hook-up of `red plugin`, see the notes at the end.
+- After 3c, everything under "After 3c" below. That includes using `LanguageStore.install` at startup: `red/language/language.blood:128,279` only fills the list of languages now, so a broken highlight query of a pack is accepted, while Rust red skips the language with CFG401.
+- What callers have to do: invalidate a buffer's tree and captures when it closes, reset viewports and documents when languages reload, close a viewport with its window, and take a new `Highlighter` when the theme changes.
+- Not tested: an update of a package across versions, a power loss during an installation, and folders with names that aren't UTF-8 (macOS refuses them).
 
 ## The split
 
@@ -52,7 +210,6 @@ Left out: highlighting, code exploring and the colors on the screen, which come 
 
 - `pkg/langpack` had grammars for four languages. The other ten are in `third_party/grammars`, and `pkg/grammars` links all of them. The folder has 63 MB of generated C, so a public copy grows by about 50 MB.
 - Several `blood` commands at once in one folder stop each other ("source was superseded by a newer owner"). Tests then count as refused.
-- Improvement 3 (one service for child programs) belongs to phase 4. The formatter, `git` for packages and `curl` need short programs with limits before that. They use Blood's own calls until then, each in one place.
 - **`red plugin` needs a hook-up in files you own.** The commands are finished in `red/cli/plugins.blood`:
   - `command_spec()` calls `red.cli.plugins.add_commands`.
   - `root_command` returns a new `RootCommand.Plugin(...)`, and `deferred_command` drops "plugin".

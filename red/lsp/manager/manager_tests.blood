@@ -1,0 +1,463 @@
+// Attachment, reload and document tests from src/lsp/manager.rs.
+// Discovery runs separately, so cached queries need no filesystem provider.
+namespace red.lsp
+
+priv layer ManagerTest = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test }
+
+priv fn test_manager(config: ManagerConfig) -> LspManager<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let template = std.sys.Fs.read("red/lsp/initialize.json")?
+    LspManager.new(config.clone(), Initialization { template, process_id: 1 })
+}
+
+priv fn manager_buffer(text: str) -> red.text.buffer.Buffer {
+    red.text.buffer.Buffer.embedded(red.text.buffer.BufferIds.new(), text)
+}
+
+priv fn attach_test_file(
+    mut manager: LspManager<str>,
+    file: str
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { NotFound, LspError } {
+    let job = manager.discover(file).get()?
+    let launches = resolve_for_test(job.config, job.file)?
+    assert manager.attach(file, job.ticket, .Ok(move launches))
+}
+
+test "client_source_preserves_colon_names_and_windows_workspace_roots" {
+    let config = discovery_config([
+        ("typescript", workspace_server("typescript", ["ts"])),
+        ("typescript:eslint", workspace_server("typescript", ["tsx"]))
+    ])
+    assert client_source_from_key(r"typescript:eslint:C:\workspace", config) == ("typescript:eslint", r"C:\workspace")
+    assert client_source_from_key("typescript:/workspace", config) == ("typescript", "/workspace")
+}
+
+test "reconfigure_rebuilds_exact_filename_routing" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([]))?
+        let server = workspace_server("dockerfile", [])
+        server.documents[0].filenames = ["Dockerfile"]
+        assert manager.resolve_document("Dockerfile").is_none()
+        assert manager.reconfigure(discovery_config([("docker", move server)])).is_empty()
+        attach_test_file(mut manager, "Dockerfile")?
+        assert manager.resolve_document("Dockerfile").get()?.language_id == "dockerfile"
+    }
+}
+
+priv fn manager_path(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.path.join(std.sys.Fs.resolve(".")?, name)
+}
+
+priv fn manager_pair(language: str, suffix: str) -> ManagerConfig {
+    discovery_config([
+        ("alpha", workspace_server(language, [suffix.clone()])),
+        ("beta", workspace_server(language, [suffix.clone()]))
+    ])
+}
+
+priv fn begin_test_servers(
+    mut manager: LspManager<str>,
+    script: Mutex<Mailboxes>,
+    file: str,
+    providers: [str]
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.r#test.Asserts } fails { NotFound, LspError } {
+    attach_test_file(mut manager, file)?
+    let _ = settle(mut manager, script)
+    for i in 0..providers.len() { server_ready(script, i, providers[i])? }
+    let _ = settle(mut manager, script)
+    assert manager.server_status_for_file(file) == "ready"
+    script.with { state => for server in mut state.programs { server.sent.clear() } }
+}
+
+priv fn caller(context: str) -> Owner<str> {
+    Owner { context: .Some(context.clone()), purpose: .Caller }
+}
+
+test "capability_checks_without_clients_skip_workspace_discovery" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([("rust", rust_server())]))?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/root")?
+            std.sys.write_text("/root/Cargo.toml", "[workspace]\n")?
+            let file = "/root/lib.rs"
+            let cache = CargoRoots.default()
+            for method in ["textDocument/completion", "textDocument/signatureHelp"] {
+                assert manager.capabilities(.File(file.clone()), .Some(method.clone())).is_none()
+            }
+            assert cache.roots.is_empty() && manager.documents.discovering.is_empty()
+            let job = manager.discover(file).get()?
+            let table = Shared.new_mutex(move ProgramTable { replies: [], requests: [] })
+            let launches = provide { WorkspacePrograms(move table.share()) } {
+                try prepare_launches(job, mut cache, .None)
+            }
+            Shared.release_mutex(move table)
+            assert manager.attach(file, job.ticket, move launches)
+            assert manager.resolve_document(file).is_some()
+            assert cache.roots.len() == 1
+        }
+    }
+}
+
+test "reconfigure_retries_failed_secondary_without_reopening_healthy_client" {
+    provide { ManagerTest } {
+        let healthy = workspace_server("rust", ["rs"])
+        let missing = healthy.clone()
+        missing.command = "/missing/secondary-red-test-lsp"
+        let config = discovery_config([("alpha", move healthy), ("beta", move missing)])
+        let manager = test_manager(config)?
+        let file = manager_path("overlap.rs")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, ["{}"])?
+        let buffer = manager_buffer("content")
+        manager.did_open(file, buffer)?
+        let _ = settle(mut manager, script)
+        assert server_methods(script, 0) == ["textDocument/didOpen"]
+        assert manager.reconfigure(config.clone()) == [file.clone()]
+        attach_test_file(mut manager, file)?
+        manager.did_open(file, buffer)?
+        let events = settle(mut manager, script)
+        assert server_methods(script, 0) == ["textDocument/didOpen"]
+        assert events.any({ event => event is .Message { message: .StartupFailure { .. }, .. } })
+    }
+}
+
+test "reconfigure_preserves_unmodified_running_clients_and_open_documents" {
+    provide { ManagerTest } {
+        let config = discovery_config([("rust", workspace_server("rust", ["rs"]))])
+        let manager = test_manager(config)?
+        let file = manager_path("preserved.rs")?
+        attach_test_file(mut manager, file)?
+        manager.did_open(file, manager_buffer(""))?
+        let key = client_key(manager.resolve_document(file).get()?.to_owned())
+        config.servers.insert("python", workspace_server("python", ["py"]))
+        assert manager.reconfigure(move config).is_empty()
+        assert manager.clients.contains(key)
+        assert manager.attachment_sources_for_file(file) == [key.clone()]
+        assert manager.document_version(file, .None).is_some()
+        attach_test_file(mut manager, "example.py")?
+        assert manager.resolve_document("example.py").get()?.language_id == "python"
+    }
+}
+
+test "reconfigure_reopens_documents_when_an_exact_filename_takes_precedence" {
+    provide { ManagerTest } {
+        let config = discovery_config([("toml", workspace_server("toml", ["toml"]))])
+        let manager = test_manager(config)?
+        let file = manager_path("Container.toml")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, ["{}"])?
+        let document = manager.resolve_document(file).get()?.to_owned()
+        manager.did_open(file, manager_buffer(""))?
+        let _ = settle(mut manager, script)
+        let container = workspace_server("dockerfile", [])
+        container.documents[0].filenames = ["Container.toml"]
+        config.servers.insert("container", move container)
+        assert manager.reconfigure(move config) == [file.clone()]
+        assert manager.clients.contains(client_key(document))
+        assert !manager.documents.routes.contains(file)
+        assert !manager.documents.open.contains(document.uri)
+        attach_test_file(mut manager, file)?
+        assert manager.resolve_document(file).get()?.server_name == "container"
+        let _ = settle(mut manager, script)
+        assert server_methods(script, 0) == ["textDocument/didOpen", "textDocument/didClose"]
+    }
+}
+
+priv fn check_replacement(
+    name: str,
+    server: ServerConfig,
+    filename: str,
+    command: str
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.r#test.Asserts }
+    fails { std.sys.IoError, NotFound, LspError } {
+    let manager = test_manager(discovery_config([(name.clone(), server.clone())]))?
+    let file = manager_path(filename)?
+    let script = Mutex.new(Mailboxes {})
+    defer { let _ = Mutex.into_inner(move script) }
+    begin_test_servers(mut manager, script, file, ["{}"])?
+    let document = manager.resolve_document(file).get()?.to_owned()
+    manager.did_open(file, manager_buffer(""))?
+    let _ = settle(mut manager, script)
+    script.with { state => state.programs[0].broken = true }
+    let replacement = ServerConfig { command: command.clone(), ..server.clone() }
+    let config = discovery_config([(name.clone(), move replacement)])
+    assert manager.reconfigure(move config) == [file.clone()]
+    let _ = settle(mut manager, script)
+    assert manager.config.servers.get_view(name).get()?.command == command
+    assert !manager.clients.contains(client_key(document))
+    assert !manager.documents.routes.contains(file)
+    assert !manager.documents.open.contains(document.uri)
+}
+
+test "reconfigure_commits_new_routing_when_old_client_shutdown_fails" {
+    provide { ManagerTest } {
+        check_replacement("rust", workspace_server("rust", ["rs"]), "replacement.rs", "replacement-lsp")?
+    }
+}
+
+test "reconfigure_replaces_servers_whose_names_contain_colons" {
+    provide { ManagerTest } {
+        check_replacement("typescript:eslint", workspace_server("typescript", ["ts"]), "example.ts", "replacement-eslint")?
+    }
+}
+
+test "did_change_opens_a_document_once_and_reuses_its_client" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([("rust", workspace_server("rust", ["rs"]))]))?
+        let file = manager_path("manager-change.rs")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, ["{}"])?
+        let buffer = manager_buffer("one")
+        manager.did_change(file, buffer)?
+        buffer.replace_generated_text("two")
+        manager.did_change(file, buffer)?
+        let _ = settle(mut manager, script)
+        assert server_methods(script, 0) == ["textDocument/didOpen", "textDocument/didChange"]
+        assert manager.documents.open.len() == 1
+        assert manager.documents.routes.len() == 1
+    }
+}
+
+test "document_lifecycle_reaches_every_matching_client" {
+    provide { ManagerTest } {
+        let manager = test_manager(manager_pair("rust", "rs"))?
+        let file = manager_path("manager-overlap.rs")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, ["{}", "{}"])?
+        let buffer = manager_buffer("one")
+        manager.did_open(file, buffer)?
+        buffer.replace_generated_text("two")
+        manager.did_change(file, buffer)?
+        manager.did_close(file)?
+        let _ = settle(mut manager, script)
+        for index in 0..2 {
+            assert server_methods(script, index) == ["textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"]
+        }
+        assert !manager.documents.routes.contains(file)
+    }
+}
+
+priv fn typescript_servers() -> ManagerConfig {
+    discovery_config([
+        ("eslint", workspace_server("typescript", ["ts"])),
+        ("typescript", workspace_server("typescript", ["ts"]))
+    ])
+}
+
+test "opening_a_document_preserves_profile_priority_and_capability_fallback" {
+    provide { ManagerTest } {
+        let companion = "profile/typescript/lint"
+        let config = discovery_config([
+            ("typescript", workspace_server("typescript", ["ts"])),
+            (companion.clone(), workspace_server("typescript", []))
+        ])
+        config.profile_servers.insert("typescript", ["typescript", companion.clone()])
+        let manager = test_manager(config)?
+        let file = manager_path("profile-order.ts")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        // Mailboxes start in sorted key order, the companion first.
+        begin_test_servers(mut manager, script, file, [
+            r#"{"hoverProvider":true,"definitionProvider":true}"#,
+            r#"{"hoverProvider":true,"definitionProvider":false}"#
+        ])?
+        manager.did_open(file, manager_buffer("text"))?
+        let routes = manager.resolve_documents(file)
+        assert ready_client_key(manager, file, "textDocument/hover", false) == .Some(client_key(routes[0]))
+        assert ready_client_key(manager, file, "textDocument/definition", false) == .Some(client_key(routes[1]))
+    }
+}
+
+test "document_features_route_to_the_first_capable_attachment" {
+    provide { ManagerTest } {
+        let manager = test_manager(typescript_servers())?
+        let file = manager_path("manager-route.ts")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, [
+            r#"{"codeActionProvider":true,"renameProvider":true}"#,
+            r#"{"documentSymbolProvider":true,"completionProvider":{"triggerCharacters":["."]},
+                "signatureHelpProvider":{"triggerCharacters":["("]},"renameProvider":{"prepareProvider":true},
+                "diagnosticProvider":{"interFileDependencies":true,"workspaceDiagnostics":false}}"#
+        ])?
+        let target = Target.File(file.clone())
+        let call = document_call(manager.resolve_documents(file)[0].uri, .DocumentSymbols)?
+        let id = manager.send_request(target, move call, caller("symbols"))?.get()?
+        let _ = settle(mut manager, script)
+        assert server_methods(script, 0).is_empty()
+        assert server_methods(script, 1) == ["textDocument/documentSymbol"]
+        let sent = script.with { state => state.programs[1].sent[0].clone() }
+        assert sent.get("id")?.as_i64() == .Some(id)
+        let routes = manager.resolve_documents(file)
+        let request = manager.requests.table.get_view(id).get()?.origin.request.clone().get()?
+        assert request.source.get()?.key == client_key(routes[1])
+        assert manager.capabilities(target, .None).get()?.get_view("completionProvider").is_none()
+        for (method, field, trigger) in [
+            ("textDocument/completion", "completionProvider", "."),
+            ("textDocument/signatureHelp", "signatureHelpProvider", "(")
+        ] {
+            let caps = manager.capabilities(target, .Some(method.clone())).get()?
+            let triggers = caps.get(field)?.get("triggerCharacters")?
+            assert triggers.len() == 1 && triggers.at(0)? == .Str(trigger.clone())
+        }
+        for method in ["textDocument/prepareRename", "textDocument/diagnostic"] {
+            assert manager.request_source_for_file(file, method).get()?.key == client_key(routes[1])
+        }
+        assert manager.request_source_for_file(file, "textDocument/publishDiagnostics").get()?.key == client_key(routes[0])
+    }
+}
+
+test "closing_a_document_retires_its_queued_requests_across_path_aliases" {
+    provide { ManagerTest } {
+        let manager = test_manager(typescript_servers())?
+        let relative = "manager-close-pending.ts"
+        let absolute = manager_path(relative)?
+        attach_test_file(mut manager, relative)?
+        let uri = manager.resolve_documents(relative)[0].uri.clone()
+        let request = Call { method: "textDocument/hover", params: document_params(uri, .None) }
+        let id = manager.send_request(.File(relative.clone()), move request, caller("hover"))?.get()?
+        manager.did_close(absolute)?
+        assert manager.pending.is_empty()
+        assert manager.pending_bytes == 0
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let events = settle(mut manager, script)
+        assert events.any({ event => event is .Finished {
+            id: found, request: .Some(request), outcome: .Error(.Local(_)), ..
+        } && found == id && request.method == "textDocument/hover" })
+    }
+}
+
+test "document_versions_are_scoped_to_the_originating_attachment" {
+    provide { ManagerTest } {
+        let manager = test_manager(typescript_servers())?
+        let file = manager_path("manager-versions.ts")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, ["{}", "{}"])?
+        let buffer = manager_buffer("one")
+        manager.did_open(file, buffer)?
+        let sources = manager.request_sources_for_file(file, "textDocument/publishDiagnostics")
+        let uri = manager.resolve_documents(file)[0].uri.clone()
+        let document = manager.documents.open.remove(uri).get()?
+        let index = manager.clients.index_of(sources[1].key)?
+        let clients = manager.clients.values_view_mut()
+        buffer.replace_generated_text("two")
+        did_change(mut clients[index], mut document, buffer, std.sys.Clock.now())?
+        manager.documents.open.insert(move uri, move document)
+        assert manager.document_version(file, .Some(sources[0].clone())) == .Some(1)
+        assert manager.document_version(file, .Some(sources[1].clone())) == .Some(2)
+    }
+}
+
+test "code_actions_reach_every_capable_attachment_with_owned_diagnostics" {
+    provide { ManagerTest } {
+        let manager = test_manager(manager_pair("typescript", "ts"))?
+        let file = manager_path("manager-code-actions.ts")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let caps = r#"{"codeActionProvider":true}"#
+        begin_test_servers(mut manager, script, file, [caps.clone(), caps.clone()])?
+        let diagnostics: Vec<(str, Vec<Diagnostic>)> = []
+        for route in manager.resolve_documents(file) {
+            let index = diagnostics.len()
+            let diagnostic: Diagnostic = std.json.decode("""
+                {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},
+                 "message":"diagnostic-$index"}
+                """)?
+            diagnostics.push((client_key(route), [move diagnostic]))
+        }
+        let start = Position { line: 0, character: 0 }
+        let ids = manager.code_actions(file, Range { start, end: start }, diagnostics, caller("actions"))?
+        assert ids.len() == 2
+        let _ = settle(mut manager, script)
+        for index in 0..2 {
+            assert server_methods(script, index) == ["textDocument/codeAction"]
+            let body = script.with { state => state.programs[index].sent[0].clone() }
+            assert body.get("id")?.as_i64() == .Some(ids[index])
+            let context = body.get("params")?.get("context")?
+            assert context.get("triggerKind")?.as_i64() == .Some(1)
+            assert context.get("diagnostics")?.at(0)?.get("message")? == .Str("diagnostic-$index")
+            let request = manager.requests.table.get_view(ids[index]).get()?.origin.request.clone().get()?
+            assert request.source.get()?.key == client_key(manager.resolve_documents(file)[index])
+        }
+    }
+}
+
+test "late discovery cannot reopen a closed file or replace a newer route" {
+    provide { ManagerTest } {
+        let config = typescript_servers()
+        let manager = test_manager(config)?
+        let file = "manager-close-pending.ts"
+        let closing = manager.discover(file).get()?
+        manager.did_close(file)?
+        let result = resolve_for_test(closing.config, closing.file)?
+        assert !manager.attach(file, closing.ticket, .Ok(move result))
+        assert manager.resolve_document(file).is_none() && manager.clients.len() == 0
+
+        let stale = manager.discover(file).get()?
+        let _ = manager.reconfigure(config.clone())
+        let current = manager.discover(file).get()?
+        let old = resolve_for_test(stale.config, stale.file)?
+        assert !manager.attach(file, stale.ticket, .Ok(move old))
+        assert manager.resolve_document(file).is_none() && manager.clients.len() == 0
+        let launches = resolve_for_test(current.config, current.file)?
+        assert manager.attach(file, current.ticket, .Ok(move launches))
+    }
+}
+
+test "a colon in a server name and a non-UTF-8 workspace preserve the original root" {
+    provide { ManagerTest } {
+        let name = "typescript:eslint"
+        let config = discovery_config([(name.clone(), workspace_server("typescript", ["ts"]))])
+        let manager = test_manager(config)?
+        let file = "example.ts"
+        let job = manager.discover(file).get()?
+        let launches = resolve_for_test(config, file)?
+        let root = std.path.OsPath.from_bytes(b"/workspace:folder/\xff")
+        launches[0].document.workspace_root = root.clone()
+        launches[0].workspace_uri = file_uri(root)?
+        assert manager.attach(file, job.ticket, .Ok(move launches))
+        let source = manager.request_sources_for_file(file, "textDocument/hover")[0].clone()
+        assert client_source_from_key(source.key, config) == (name.clone(), root.to_str_lossy())
+        assert manager.workspace_root(.Source(source.clone())) == .Some(root.clone())
+        assert manager.request_source_owns_workspace_file(source, root.join_str(file))
+        assert manager.server_name_for_file(file) == .Some(name.clone())
+    }
+}
+
+// Session 25 records CRLF fallback and a server asking for text on save.
+test "open file changes and save match session 25 without a duplicate watch notification" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([("rust", workspace_server("rust", ["rs"]))]))?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let file = "/work/a.rs"
+        let rows = lsp_rows("sessions", 330)?
+        let steps = rows[24].get("steps")?
+        let initialize = steps.at(1)?.get("step")?.get("message")?.get("result")?
+        begin_test_servers(mut manager, script, file, [initialize.get("capabilities")?.encode()])?
+        let buffer = manager_buffer("a\r\nb")
+        manager.did_open(file, buffer)?
+        let source = manager.request_source_for_file(file, "textDocument/publishDiagnostics").get()?
+        assert manager.request_source_owns_file(source, file)
+        assert manager.requires_incremental_change(file)
+        // Session 25 changes only the CR in CRLF. Supply that edit to the journal.
+        buffer.remove(1, 0)
+        assert buffer.contents() == text_of(steps.at(3)?.get("step")?, "text")?
+        manager.did_change(file, buffer)?
+        manager.did_change(file, buffer)?
+        manager.did_save(file, buffer)?
+        manager.watched_files(source, [WorkspaceFileChange { uri: "file:///work/a.rs", kind: CHANGED }])?
+        let _ = settle(mut manager, script)
+        let sent = script.with { state => state.programs[0].sent.clone() }
+        assert sent.len() == 3
+        for i in 0..sent.len() {
+            let recorded = steps.at(i + 2)?.get("sent")?.at(0)?
+            expect_json("session 25", recorded, sent[i])
+        }
+    }
+}
