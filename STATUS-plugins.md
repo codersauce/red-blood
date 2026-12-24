@@ -20,6 +20,7 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - **In `red/editor`** new files in `plugins/`, and `state/plugins.blood`. **A few lines each that connect them,** after the signatures are there: `state/{editor,later}.blood`, `construct.blood`, `events/{changes,finish,runtime,process,batches}.blood`, `documents/{changes,buffers}.blood`, `actions/{dispatch,search}.blood`, `prompt/commands.blood`, `save/write.blood`, `file_watch/conflicts.blood`, `edit_history.blood`, `service_background.blood`, `rendering/{content,gutter,overlays,window_bar,frame}.blood`, `mouse/gestures.blood`, `run_loop.blood`, `recordings/{read,play}.blood`, and `red/program.blood`
 - **Also in `red/editor`, a few lines each:** `diagnostics/draw.blood`, `notifications/persistent.blood`, `keyboard_shortcuts.blood`, `prompt/{command_line,completion}.blood`, `actions/{execute,pickers,files}.blood`, `input/{key_actions,enter_mode}.blood`, `file_vim/apply.blood`, `geometry/window_layout.blood`, `state/{documents,services}.blood`, `rendering/motion.blood`, `recordings/{state,compare,editor,suite,cli,choose,disk}.blood`, `search/substitute_tests.blood`
 - `tools/test-parts` (new)
+- For the theme browser: `theme_browser.blood` and its tests, `events/appearance.blood`, `state/pickers.blood`, the few lines that tell plugins about it
 - Not yet: pickers of plugins (they wait for `actions/pickers.blood`), `directory/`, `workspace_search.blood`, calls to language servers
 
 ## For the morning
@@ -52,7 +53,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 ## Questions for you
 
-1. **May I correct one recording?** `edits` in `red/fixtures/plugins/requests.jsonl` asks for the history of edits, and red answers "356d ago". Everything else in a recording has a fixed date, but here red used the real one. So the text changes with the day, and the port says "just now". I'd give red the fixed date there too and record this session again. Three texts would change. The rules you gave me for tonight don't cover it, so I left it. Until you decide, the test "plugin edits replay with the recorded ages in their history" fails.
+1. **May I correct one recording?** `edits` in `red/fixtures/plugins/requests.jsonl` asks for the history of edits, and red answers "356d ago". Everything else in a recording has a fixed date, but here red used the real one. So the text changes with the day: recorded again a day later, it says "357d ago", and nothing else is different. The port says "just now". I'd give red the fixed date there too and record this session again. Three texts would change. The rules you gave me for tonight don't cover it, so I left it. Until you decide, the test "plugin edits replay with the recorded ages in their history" fails.
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
 
 ## Where it stands
