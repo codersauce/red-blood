@@ -6,6 +6,8 @@ namespace red.onboarding.preferences
 pub struct PluginValues {
     priv values: Map<str, std.json.Value>
     priv changed: Set<str>
+    /// Values that were set again. They're no reason to write, but the next write puts them over another window's.
+    priv repeated: Set<str>
 }
 
 impl std.Json for PluginValues {
@@ -18,7 +20,7 @@ impl std.Json for PluginValues {
     }
 
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        PluginValues { values: std.Json.from_json_at(bytes, mut at, depth)?, changed: [] }
+        PluginValues { values: std.Json.from_json_at(bytes, mut at, depth)?, changed: [], repeated: [] }
     }
 
     fn absent() -> Self fails { std.json.Bad } { PluginValues.default() }
@@ -41,7 +43,10 @@ pub fn PreferencesStore.set_plugin_storage(
     move value: std.json.Value
 ) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if store.preferences.plugin_storage.changed.is_empty()
-        && store.plugin_storage(plugin, key) is .Some(old) && old == value { return }
+        && store.plugin_storage(plugin, key) is .Some(old) && old == value {
+        let _ = store.preferences.plugin_storage.repeated.insert("$plugin:$key")
+        return
+    }
     store.preferences.plugin_storage.insert("$plugin:$key", move value)
     save_plugin_storage(mut store)?
 }
@@ -55,7 +60,8 @@ pub fn PreferencesStore.remove_plugin_storage(
     let name = "$plugin:$key"
     let removed = store.preferences.plugin_storage.values.remove(name).is_some()
     if !removed && store.preferences.plugin_storage.changed.is_empty() { return false }
-    let _ = store.preferences.plugin_storage.changed.insert(move name)
+    // Another window's value that this one never saw stays.
+    if removed { let _ = store.preferences.plugin_storage.changed.insert(move name) }
     save_plugin_storage(mut store)?
     removed
 }
@@ -118,11 +124,14 @@ priv fn save_plugin_storage(mut store: PreferencesStore) needs { std.sys.Fs, std
             _ => ?,
         }
         for edit in store.pending { let _ = apply_edit(mut prefs, edit) }
-        for key in store.preferences.plugin_storage.changed.items_view() {
-            if store.preferences.plugin_storage.values.get_view(key) is .Some(value) {
-                prefs.plugin_storage.values.insert(key.clone(), value.to_owned())
-            } else {
-                let _ = prefs.plugin_storage.values.remove(key)
+        let storage = store.preferences.plugin_storage
+        for keys in [storage.repeated.items_view(), storage.changed.items_view()] {
+            for key in keys {
+                if storage.values.get_view(key) is .Some(value) {
+                    prefs.plugin_storage.values.insert(key.clone(), value.to_owned())
+                } else {
+                    let _ = prefs.plugin_storage.values.remove(key)
+                }
             }
         }
         let staged = std.sys.AtomicFile.create_os(path, 0o600)?
@@ -134,6 +143,7 @@ priv fn save_plugin_storage(mut store: PreferencesStore) needs { std.sys.Fs, std
         store.pending.clear()
     }
     store.preferences.plugin_storage.changed.clear()
+    store.preferences.plugin_storage.repeated.clear()
 }
 
 /// The saver's thread or another red may be writing right now. That takes a few milliseconds.
@@ -144,7 +154,6 @@ priv const STORAGE_LOCK_LIMIT: u64 = 250_000_000
 priv fn plugin_storage_lock(
     path: std.path.OsPath
 ) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(leaf) = path.file_name() else { fail std.sys.io(.Invalid, path.to_str_lossy()) }
     let parent = if path.parent() is .Some(bytes) && !bytes.is_empty() {
         std.path.OsPath.from_bytes(bytes)
     } else { std.path.OsPath.from_str(".") }
@@ -152,17 +161,15 @@ priv fn plugin_storage_lock(
         let .Ok(name) = try parent.to_str() else { fail std.sys.io(.Invalid, parent.to_str_lossy()) }
         std.sys.Fs.make_dir_all(name)?
     }
-    let name = std.bytes.Bytes.new()
-    name.push_byte('.')
-    name.push_bytes(leaf)
-    name.push_str(".red-lock")
-    let sibling = parent.join(name)
+    let sibling = parent.join_str(red.system.save.PREFERENCES_LOCK)
     let file = std.sys.Fs.open_mode_os(sibling, .ReadWriteCreateNoFollow, 0o600)?
     errdefer std.sys.Fs.close_quiet(move file)
     if std.sys.Fs.stat_fd(file)?.kind != .File { fail std.sys.io(.Invalid, sibling.to_str_lossy()) }
     let limit = std.sys.Clock.now().saturating_add(STORAGE_LOCK_LIMIT)
     while (try std.sys.Fs.lock(file, .ExclusiveNonBlocking)) is .Err(error) {
-        if error.kind != .WouldBlock || std.sys.Clock.now() >= limit { fail error }
+        // Some file systems have no locks. Rust red saves there all the same.
+        if error.kind != .WouldBlock { break }
+        if std.sys.Clock.now() >= limit { fail error }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     move file
