@@ -1,0 +1,147 @@
+// Every problem that servers have reported, also for files that aren't open. From src/editor/diagnostics_picker.rs.
+namespace red.editor
+
+priv struct DiagnosticEntry {
+    priv path: str
+    /// From the current folder.
+    priv display_path: str
+    priv severity: str
+    priv rank: u64
+    priv diagnostic: red.lsp.Diagnostic
+}
+
+priv fn open_diagnostics_picker(
+    mut editor: Editor,
+    only_errors: bool,
+    services: Services
+) needs { ActionServices } {
+    let entries = diagnostic_entries(editor.servers.reports, only_errors)
+    let contents = diagnostic_preview_contents(editor.documents, editor.servers, entries)
+    let items: Vec<red.config.PickerItem> = Vec.with_capacity(entries.len())
+    let actions: std.BTreeMap<str, red.config.Action> = std.BTreeMap.new()
+    for at in 0..entries.len() {
+        let entry: view DiagnosticEntry = entries[at]
+        let start = entry.diagnostic.range.start
+        items.push(diagnostic_picker_item("$at", entry, contents.get_view(entry.path)))
+        let place = red.config.PluginLocation {
+            path: entry.path.clone(), line: start.line, column: start.character, column_encoding: .Utf16
+        }
+        actions.insert("$at", .Files(.OpenLocation(move place, .Current)))
+    }
+    let (title, placeholder, history, nothing) = if only_errors {
+        ("Errors", "Filter errors", "diagnostic-errors", "No errors")
+    } else { ("Diagnostics", "Filter diagnostics", "diagnostics", "No diagnostics") }
+
+    release_current_dialog_callbacks(mut editor, services)
+    let selection = picker_selection(mut editor.dialogs, move actions, "diagnostic is no longer available")
+    let picker = red.ui.Picker.builder().title(title).structured_items(move items).filter_action(.Diagnostic)
+        .placeholder(placeholder).history_key(history).location_preview_contents(move contents)
+        .select_action(.Editor(selection.route)).build(editor_picker_view(editor, services))
+    picker.set_empty_message(.Some(nothing))
+    editor.dialogs.picker = .Some(PickerContext { selection: .Some(move selection) })
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+/// The worst ones first, then by file and place.
+priv fn diagnostic_entries(
+    reports: DiagnosticReports,
+    only_errors: bool
+) -> Vec<DiagnosticEntry> needs { std.sys.Fs } {
+    let folder = red.system.utils.get_workspace_path()
+    let entries: Vec<DiagnosticEntry> = []
+    reports.documents.for_each { uri, document =>
+        let .Ok(path) = try red.lsp.file_path(uri) else { return }
+        for diagnostic in document.merged {
+            if only_errors && diagnostic.severity != .Some(.Error) { continue }
+            let (rank, severity) = diagnostic_kind(diagnostic.severity)
+            entries.push(DiagnosticEntry {
+                path: path.clone(), display_path: statusline_strip_prefix(path, folder) ?? path.clone(),
+                severity, rank, diagnostic: diagnostic.clone()
+            })
+        }
+    }
+    entries.sort_by_key { entry =>
+        let start = entry.diagnostic.range.start
+        (entry.rank, entry.display_path.clone(), (start.line, start.character, entry.diagnostic.message.clone()))
+    }
+    move entries
+}
+
+/// Files that are open show their text as it is now, saved or not.
+priv fn diagnostic_preview_contents(
+    documents: Documents,
+    servers: LanguageServers,
+    entries: [DiagnosticEntry]
+) -> std.SecureMap<str, rope.Rope> {
+    let contents: std.SecureMap<str, rope.Rope> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0; 16]))
+    for buffer in documents.buffers {
+        let .Some(uri) = known_uri(servers, buffer) else { continue }
+        let .Ok(path) = try red.lsp.file_path(uri) else { continue }
+        if entries.any({ entry => entry.path == path }) { contents.insert(move path, buffer.contents_snapshot().to_owned()) }
+    }
+    move contents
+}
+
+priv fn diagnostic_picker_item(
+    id: str,
+    entry: DiagnosticEntry,
+    contents: Option<view rope.Rope>
+) -> red.config.PickerItem {
+    let diagnostic: view red.lsp.Diagnostic = entry.diagnostic
+    let start = diagnostic.range.start
+    let line: Option<str> = if contents is .Some(text) { diagnostic_preview_line(text, start.line) } else { .None }
+    let column = if line is .Some(text) { utf16_to_grapheme(text, start.character) } else { start.character }
+    let matches: Vec<[u64; 2]> = if line is .Some(text) { diagnostic_preview_matches(text, diagnostic.range) } else { [] }
+
+    let location = "${entry.display_path}:${start.line + 1}:${column + 1}"
+    let origin = diagnostic_origin(diagnostic)
+    let message = diagnostic.message.replace("\r", " ").replace("\n", " ")
+    let search_text = "$message ${entry.display_path} ${origin ?? ""} ${entry.severity}"
+    let annotation: str = if origin is .Some(known) { "$known  $location" } else { location.clone() }
+    let data = std.json.object()
+    data.push("search_text", .Str(move search_text))
+    data.push("annotation_align", .Str("right"))
+    data.push("compact_annotation", .Str(move location))
+    red.config.PickerItem {
+        id: id.clone(), label: move message, kind: .Some(entry.severity.clone()), annotation: .Some(move annotation),
+        data: std.json.ObjectBuilder.finish(move data),
+        preview: .Some(.Location {
+            path: entry.path.clone(), line: .Some(start.line), column: .Some(start.character), matches: move matches
+        })
+    }
+}
+
+/// None for a line that's too long to look at while the picker opens.
+priv fn diagnostic_preview_line(contents: rope.Rope, line: u64) -> Option<str> {
+    let text = contents.get_line(line)?
+    if text.len_bytes() > red.ui.MAX_UNFOCUSED_PREVIEW_BYTES { return .None }
+    let whole = text.to_str()
+    .Some(red.text.unicode_utils.trim_line_ending(whole).to_owned())
+}
+
+/// The part of the first line that the problem covers, in bytes.
+priv fn diagnostic_preview_matches(line: str, range: red.lsp.Range) -> Vec<[u64; 2]> {
+    let start = red.text.unicode_utils.grapheme_to_byte(line, utf16_to_grapheme(line, range.start.character))
+    let end = if range.end.line == range.start.line {
+        red.text.unicode_utils.grapheme_to_byte(line, utf16_to_grapheme(line, range.end.character))
+    } else { line.len() }
+    if start < end { [[start, end]] } else { [] }
+}
+
+priv fn diagnostic_origin(diagnostic: red.lsp.Diagnostic) -> Option<str> {
+    if diagnostic.code is .Some(code) {
+        if diagnostic.source is .Some(source) { return .Some("$source (${code.as_string()})") }
+        return .Some(code.as_string())
+    }
+    diagnostic.source.clone()
+}
+
+priv fn diagnostic_kind(severity: Option<red.lsp.DiagnosticSeverity>) -> (u64, str) {
+    match severity {
+        .Some(.Error) => (0, "Error"),
+        .Some(.Warning) => (1, "Warning"),
+        .Some(.Information) => (2, "Info"),
+        .Some(.Hint) => (3, "Hint"),
+        .None => (4, "Diagnostic"),
+    }
+}
