@@ -1,0 +1,108 @@
+// The files an agent may know about, within limits that hold in any project. From list_file_paths in
+// src/agent_tools/dispatch.rs and InlineContextSnapshot::files in src/inline_context.rs.
+namespace red.system.workspace_paths
+
+@derive(Copy)
+pub struct AgentWalkLimits {
+    /// Files and folders, with the workspace itself.
+    pub entries: u64
+    pub files: u64
+    pub time_ns: u64
+    /// Goes on past folders that can't be read. Otherwise the walk fails.
+    pub skip_unreadable: bool
+}
+
+pub enum AgentWalkError {
+    Cancelled
+    Failed(Error)
+}
+
+priv struct AgentWalk {
+    priv limits: AgentWalkLimits
+    priv timer: std.time.Timer
+    priv entries: u64
+    priv files: Vec<std.path.OsPath>
+}
+
+/// The paths below `root` that `accept` says yes to, in no order, and whether there may be more.
+/// Links are never followed, and Git's rules decide what's ignored. Blocks, so it belongs on a worker.
+pub fn list_agent_files(
+    engine: red.search.WorkspaceSearch, root: std.path.OsPath, limits: AgentWalkLimits,
+    cancel: std.tasks.CancelSource, accept: std.path.OsPath -> bool
+) -> (Vec<std.path.OsPath>, bool) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { AgentWalkError } {
+    let walk = AgentWalk { limits, timer: std.time.Timer.start(), entries: 0, files: [] }
+    let visibility = red.search.PathVisibility { hidden: true, ignored: false }
+    let walker = red.search.Walker.open_paths(engine, root, visibility, cancel) catch {
+        error => fail .Failed(Error { message: red.search.file_error(root, error) })
+    }
+    defer red.search.Walker.close(move walker)
+    if !walk.admits(cancel)? { return ([], true) }
+    let directory = walker.next_directory(.None) ?? return ([], false)
+    let finished = walk_agent_directory(mut walk, walker, move directory, cancel, accept)?
+    (move walk.files, !finished)
+}
+
+/// Counts one more entry. False once a limit is reached.
+priv fn AgentWalk.admits(
+    mut walk: AgentWalk, cancel: std.tasks.CancelSource
+) -> bool needs { std.sys.Clock } fails { AgentWalkError } {
+    if cancel.is_cancelled() { fail .Cancelled }
+    walk.entries += 1
+    walk.entries <= walk.limits.entries && walk.timer.elapsed_ns() < walk.limits.time_ns
+        && walk.files.len() < walk.limits.files
+}
+
+/// False if a limit stopped it.
+priv fn walk_agent_directory(
+    mut walk: AgentWalk, walker: red.search.Walker, move directory: red.search.Directory,
+    cancel: std.tasks.CancelSource, accept: std.path.OsPath -> bool
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { AgentWalkError } {
+    let opened = try open_directory(walker, move directory)
+    let reader = match move opened {
+        .Ok(reader) => move reader,
+        .Err(error) => return walk.passes(move error, cancel)?,
+    }
+    defer close_directory(move reader)
+    loop {
+        let next = try next_agent_entry(mut reader, walker)
+        let entry = match move next {
+            .Ok(.Some(entry)) => move entry,
+            .Ok(.None) => return true,
+            .Err(error) => return walk.passes(move error, cancel)?,
+        }
+        if !walk.admits(cancel)? { return false }
+        if entry.descend {
+            let child = reader.directory.child(move entry.relative)
+            if !walk_agent_directory(mut walk, walker, move child, cancel, accept)? { return false }
+        } else if !entry.directory && accept(entry.relative) {
+            walk.files.push(move entry.relative)
+        }
+    }
+}
+
+/// An unreadable folder counts as an entry too.
+priv fn AgentWalk.passes(
+    mut walk: AgentWalk, move error: Error, cancel: std.tasks.CancelSource
+) -> bool needs { std.sys.Clock } fails { AgentWalkError } {
+    if !walk.limits.skip_unreadable { fail .Failed(move error) }
+    walk.admits(cancel)?
+}
+
+/// Everything the rules let through, except version control's own files. `directory` marks
+/// what's not a plain file, so links count but aren't listed.
+priv fn next_agent_entry(
+    mut reader: Reader, walker: red.search.Walker
+) -> Option<Entry> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    loop {
+        let raw = reader.cursor.next(reader.handle, mut reader.buffer, DIRECTORY_CHUNK_BYTES) catch {
+            std.os.Errno { code } => fail directory_error(reader.path, code)
+        }
+        let .Some(record) = raw else { return .None }
+        let name = reader.buffer.view_range(record.name_off, record.name_off + record.name_len)
+        if red.system.workspace_access.is_vcs_metadata_path(std.path.OsPath.from_bytes(name)) { continue }
+        let kind = listed_kind(reader.path, name, record.dtype)?
+        let .Some(relative) = walker.unignored_path(reader.directory, name, kind, record.hidden)
+            else { continue }
+        return .Some(Entry { relative, directory: kind != .File, descend: kind == .Dir })
+    }
+}
