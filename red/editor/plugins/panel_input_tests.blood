@@ -1,0 +1,395 @@
+// Focused panel input from src/editor.rs, src/editor/command_mode.rs and
+// the Rust editor's plugin surface recordings in fixtures/plugins/surfaces.jsonl.
+namespace red.editor
+
+// src/editor.rs:49851. Lua supplies the two lazy registrations in this port.
+test "panel prefixes expose only global commands after lazy registration" {
+    provide {
+        PluginRestoreHost, red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live,
+        lua.Vm, NoPluginPrograms, std.tasks.Tasks.Deterministic
+    } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/editor/plugins")?, "lazy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let editor = input_editor(services)?
+        editor.screen.panels.create_panel("tree", red.plugin.PanelConfig { width: 10 })
+        assert editor.screen.panels.focus_panel("tree", 80)
+        let runtime = create_plugin_runtime(editor)?
+        defer red.plugin.Runtime.close(move runtime)
+        let path = dir.join("main.lua")?
+        std.sys.write_text(dir.join("package.json")?, """
+            {"name":"lazy-panel-commands","activation_events":["onCommand:LazyGlobal","onCommand:LazyContextual"]}
+            """)?
+        std.sys.write_text(path, """
+            local red = require("red")
+            red.command { name = "LazyGlobal", scope = "global", run = function() end }
+            red.command { name = "LazyContextual", run = function() end }
+            """)?
+        runtime.add("lazy-panel-commands", path)
+        runtime.initialize()?
+        sync_plugin_facts(mut editor.plugins, runtime)
+        assert runtime.has_pending_command("LazyContextual")
+        let keys = red.config.Keys.default()
+        keys.normal.insert("F2", panel_test_prefix("LazyContextual"))
+        keys.normal.insert("F3", panel_test_prefix("LazyGlobal"))
+        let event = input_key(.F(2))
+        let assert .Some(prefix) = panel_global_key_action(keys, event, .Some(editor.plugins))
+        let filtered = resolve_pending_panel_commands(
+            mut editor, mut runtime, event, move prefix, true, services
+        )?
+        assert runtime.registry().statuses().get_view("lazy-panel-commands") is .Some(.Active)
+        assert filtered.is_none()
+        let global = panel_global_key_action(keys, input_key(.F(3)), .Some(editor.plugins))
+        assert global == .Some(panel_test_prefix("LazyGlobal"))
+    }
+}
+
+priv fn panel_test_prefix(command: str) -> red.config.KeyAction {
+    let keys: std.BTreeMap<str, red.config.KeyAction> = std.BTreeMap.new()
+    keys.insert("x", .Single(.Plugins(.PluginCommand(command.clone()))))
+    .Nested(move keys)
+}
+
+// src/editor.rs:49125,49139
+test "panel links require regular files and prefer the current suffix to ambiguous matches" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let directory = "/codex-worktree/codex-rs/tui/src"
+        let file = "$directory/app_server_session.rs"
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.write_text(file, "fn start_thread() {}\n")?
+        validate_text_panel_file(file)?
+        assert (try validate_text_panel_file(directory)).is_err()
+        assert (try validate_text_panel_file("$directory/missing.rs")).is_err()
+
+        push_buffer(mut editor.documents, red.text.buffer.Buffer.new(
+            services.buffer_ids, move .Some(file.clone()), move "fn start_thread() {}\n"
+        ))
+        assert resolve_text_panel_file_path(editor.documents, "codex-rs/tui/src/app_server_session.rs")? == file
+        assert resolve_text_panel_file_path(editor.documents, "app_server_session.rs")? == file
+
+        let other = "/other-worktree/app_server_session.rs"
+        std.sys.Fs.make_dir_all("/other-worktree")?
+        std.sys.write_text(other, "fn other() {}\n")?
+        push_buffer(mut editor.documents, red.text.buffer.Buffer.new(
+            services.buffer_ids, move .Some(other.clone()), move "fn other() {}\n"
+        ))
+        let assert .Err(error) = try resolve_text_panel_file_path(editor.documents, "app_server_session.rs")
+        assert error.message.contains("multiple open files")
+        let _ = set_active_index(mut editor.documents, 1)
+        assert resolve_text_panel_file_path(editor.documents, "app_server_session.rs")? == file
+    }
+}
+
+// src/editor.rs:49556. Select the first rendered link as in the Rust test.
+// Its ordinary first click also sends an event via surface_events.blood.
+test "a second click or Enter on the selected panel link opens the URL" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = core_editor(services, "hello")?
+        editor.screen.panels.create_text_panel("agent-conversation", red.plugin.PanelConfig {
+            side: .Right, width: 40
+        }, services.buffer_ids)
+        editor.screen.panels.update_text_panel("agent-conversation", [red.plugin.TextPanelBlock {
+            id: "answer", kind: .Agent, format: .Markdown, text: "[docs](https://example.com)"
+        }], 22, 80)
+        let click = panel_test_link_click(mut editor.screen.panels)?
+        assert panel_click_target(mut editor.screen.panels, click, 80, 24).is_none()
+        let _ = editor.screen.panels.focus_panel_at_position(click.column.to_u64(), click.row.to_u64(), 80, 24)
+        let expected = red.config.KeyAction.Single(.Files(.OpenExternalUrl("https://example.com")))
+        assert panel_mouse_action(mut editor, click, 0) == .Some(expected.clone())
+        assert handle_panel_event(mut editor, input_key(.Enter), .None, 0) == .Some(move expected)
+    }
+}
+
+priv fn panel_test_link_click(
+    mut panels: red.plugin.PanelManager
+) -> tty.MouseEvent needs { red.syntax.highlighter.Queries } fails { NotFound } {
+    for y in 0u64..24 {
+        for x in 0u64..80 {
+            if panels.text_link_at_position(x, y, 80, 24).is_some() {
+                return tty.MouseEvent {
+                    kind: .Down(.Left), column: x.to_u16(), row: y.to_u16(), modifiers: tty.KeyModifiers.NONE
+                }
+            }
+        }
+    }
+    fail NotFound {}
+}
+
+// src/editor/command_mode.rs:194 and src/editor.rs:50652
+test "a row panel checks command aliases before navigation and counts after search" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "one; two; three\n")?
+        let command = red.config.KeyAction.Single(.App(.EnterMode(.Command)))
+        for name in [";", "!", "j"] {
+            editor.settings.config.keys.normal.insert(name.clone(), command.clone())
+        }
+        editor.screen.panels.create_panel("tree", red.plugin.PanelConfig.default())
+        assert editor.screen.panels.focus_panel("tree", 80)
+        for c in ":;!j".chars() {
+            let action = resolve_panel_input(mut editor, input_key(.Char(c)), .None, 0)
+            assert action == .Some(command.clone())
+        }
+        assert editor.screen.panels.open_panel_search("tree", "", "/", services.buffer_ids)
+        assert editor.screen.panels.keep_panel_search("tree")
+        let digit = input_key(.Char(std.text.Char('7')))
+        assert resolve_panel_input(mut editor, digit, .None, 0).is_none()
+        assert editor.input.repeater == .Some(7)
+    }
+}
+
+// tests/editing.rs:10207,10316 and the tree and rows recordings.
+test "row panels keep plain file commands and accept modified editor shortcuts" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "abcdef")?
+        editor.screen.panels.create_panel("tree", red.plugin.PanelConfig.default())
+        assert editor.screen.panels.focus_panel("tree", 80)
+        editor.settings.config.keys.normal.insert("x", .Single(.Pickers(.FilePicker)))
+        editor.settings.config.keys.normal.insert("Meta-p", .Single(.Pickers(.FilePicker)))
+        let shortcuts: Vec<(u32, tty.KeyModifiers, red.config.Action)> = [
+            ('p', tty.KeyModifiers.CONTROL, .Pickers(.FilePicker)),
+            ('p', tty.KeyModifiers.META, .Pickers(.FilePicker)),
+            ('z', tty.KeyModifiers.CONTROL, .App(.Suspend)),
+            ('x', tty.KeyModifiers.ALT, .Pickers(.CommandPalette))
+        ]
+        for (c, modifiers, expected) in move shortcuts {
+            let event = tty.Event.Key(tty.KeyEvent.new(.Char(std.text.Char(c)), modifiers))
+            assert resolve_panel_input(mut editor, event, .None, 0) == .Some(.Single(move expected))
+        }
+        let key = tty.KeyEvent.new(.Char(std.text.Char('x')), tty.KeyModifiers.NONE)
+        assert row_panel_prefers_key(key)
+        let navigation: Vec<(u32, str)> = [
+            ('j', "down"), ('k', "up"), ('G', "bottom"), ('g', "top"),
+            ('l', "expand"), ('h', "collapse"), (' ', "toggle"), ('q', "close")
+        ]
+        for (c, name) in navigation {
+            let event = tty.KeyEvent.new(.Char(std.text.Char(c)), tty.KeyModifiers.NONE)
+            assert panel_navigation_name(event, true) == .Some(name.clone())
+        }
+    }
+}
+
+// tests/editing.rs:10405
+test "the conversation leader retains exactly the global branches" {
+    provide { EditorPluginTests } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "abcdef")?
+        let runtime = create_plugin_runtime(editor)?
+        defer red.plugin.Runtime.close(move runtime)
+        runtime.load_lua_at("agent", "agent.lua", """
+            local red = require("red")
+            red.command { name = "Agent", scope = "global", run = function() end }
+            red.command { name = "AgentToggle", scope = "global", run = function() end }
+            """)?
+        sync_plugin_facts(mut editor.plugins, runtime)
+        editor.screen.panels.create_text_panel("agent", red.plugin.PanelConfig {
+            side: .Right, width: 40, title: .Some("Agent"),
+            composer: .Some(red.plugin.TextPanelComposerConfig { placeholder: "Ask", rows: 2 })
+        }, services.buffer_ids)
+        assert editor.screen.panels.focus_panel("agent", 80)
+        let toggle = tty.Event.Key(tty.KeyEvent.new(.Char(std.text.Char('a')), tty.KeyModifiers.ALT))
+        let action = resolve_panel_input(mut editor, toggle, .Some(services), 0)
+        assert action == .Some(.Single(.Plugins(.PluginCommand("AgentToggle"))))
+        let space = input_key(.Char(std.text.Char(' ')))
+        let assert .Some(.Nested(leader)) = resolve_panel_input(mut editor, space, .Some(services), 0)
+        assert leader.len() == 8
+        for key in ["A", "?", "d", "D", "m", "N", "P", "s"] { assert leader.contains(key) }
+        for key in [" ", "a", "n", "p", "b", "f", ".", "r"] { assert !leader.contains(key) }
+        assert leader.get_view("m") is .Some(.Single(.Messages(.OpenMessages)))
+        assert leader.get_view("N") is .Some(.Single(.Agent(.OpenLatestInlineCompletion)))
+        assert leader.get_view("A") is .Some(.Single(.Plugins(.PluginCommand("Agent"))))
+    }
+}
+
+// tests/editing.rs:10559
+test "Tab enters the transcript and a visual yank writes the selected word" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "abcdef")?
+        editor.screen.panels.create_text_panel("agent", red.plugin.PanelConfig {
+            side: .Right, width: 24, title: .Some("Agent"),
+            composer: .Some(red.plugin.TextPanelComposerConfig { placeholder: "Ask", rows: 2 })
+        }, services.buffer_ids)
+        editor.screen.panels.update_text_panel("agent", [
+            red.plugin.TextPanelBlock { id: "answer", text: "alpha beta gamma" }
+        ], 22, 80)
+        assert editor.screen.panels.focus_text_panel_composer("agent")
+        let _ = resolve_panel_input(mut editor, input_key(.Tab), .None, 0)
+        for c in "gwvey".chars() {
+            let _ = resolve_panel_input(mut editor, input_key(.Char(c)), .None, 0)
+        }
+        assert Clipboard.read_text()? == .Some("beta")
+        assert editor.notifications.last_error == .Some("4 characters yanked")
+    }
+}
+
+// src/plugin/panel.rs:11190 and src/editor/keyboard_shortcuts.rs:68,151
+test "shortcut discovery includes enabled panel actions without physical keys" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        editor.screen.panels.create_text_panel("preview", red.plugin.PanelConfig {
+            title: .Some("Preview"), header_actions: [
+                red.plugin.TextPanelHeaderAction { id: "run", key: "r", label: "run", show_in_header: false },
+                red.plugin.TextPanelHeaderAction {
+                    id: "apply", key: "a", label: "apply", enabled: false, show_in_header: false
+                },
+                red.plugin.TextPanelHeaderAction { id: "live", label: "live", show_in_header: false }
+            ]
+        }, services.buffer_ids)
+        assert editor.screen.panels.focus_panel("preview", 80)
+        let (_, entries) = focused_panel_shortcuts(editor.screen.panels)
+        assert entries.any { entry => entry.key == "r" && entry.target is .Some(.Surface("run")) }
+        assert entries.any { entry => entry.key.is_empty() && entry.target is .Some(.Surface("live")) }
+        assert activate_panel_shortcut(mut editor, "apply", .None, 0).is_none()
+    }
+}
+
+// src/editor.rs:49192
+test "a bare panel link preserves an existing position and an explicit location replaces it" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = core_editor(services, "start\n")?
+        let path = "/existing.rs"
+        let text = "zero\none two\nthree\n"
+        std.sys.write_text(path, text)?
+        std.sys.write_text("/new.rs", "new\nfile\n")?
+        let existing = red.text.buffer.Buffer.new(services.buffer_ids, .Some(path.clone()), move text)
+        existing.pos = (4, 1)
+        push_buffer(mut editor.documents, move existing)
+        let assert .Single(bare) = follow_text_panel_link(
+            editor.documents, mut editor.screen, mut editor.notifications,
+            .File { path: path.clone(), location: .None }, 0
+        )
+        let _ = editor.execute(bare, services)?
+        assert (window(editor.screen).cx, window(editor.screen).cy) == (4, 1)
+
+        window_mut(mut editor.screen) { active =>
+            active.cx = 1
+            active.cy = 2
+        }
+        let _ = editor.execute(bare, services)?
+        assert (window(editor.screen).cx, window(editor.screen).cy) == (1, 2)
+
+        let location = red.ui.text_link.TextPanelFileLocation { line: 1, column: 1 }
+        let assert .Single(explicit) = follow_text_panel_link(
+            editor.documents, mut editor.screen, mut editor.notifications,
+            .File { path: move path, location: .Some(location) }, 0
+        )
+        let _ = editor.execute(explicit, services)?
+        assert (window(editor.screen).cx, window(editor.screen).cy) == (0, 0)
+        let assert .Single(unopened) = follow_text_panel_link(
+            editor.documents, mut editor.screen, mut editor.notifications,
+            .File { path: "/new.rs", location: .None }, 0
+        )
+        let _ = editor.execute(unopened, services)?
+        assert (window(editor.screen).cx, window(editor.screen).cy) == (0, 0)
+    }
+}
+
+// tests/editing.rs:10665. Start selection through the manager while the
+// initial click's plugin notification awaits surface_events.blood.
+test "dragging across a transcript selects the word for yank" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "abcdef")?
+        editor.screen.panels.create_text_panel("agent", red.plugin.PanelConfig {
+            side: .Right, width: 32, title: .Some("Agent"),
+            composer: .Some(red.plugin.TextPanelComposerConfig { placeholder: "Ask", rows: 2 })
+        }, services.buffer_ids)
+        editor.screen.panels.update_text_panel("agent", [
+            red.plugin.TextPanelBlock { id: "answer", text: "alpha beta gamma" }
+        ], 22, 80)
+        let _ = editor.screen.panels.focus_panel_at_position(49, 2, 80, 24)
+        let drag = tty.MouseEvent { kind: .Drag(.Left), column: 53, row: 2, modifiers: tty.KeyModifiers.NONE }
+        let _ = panel_mouse_action(mut editor, drag, 0)
+        let _ = panel_mouse_action(mut editor, tty.MouseEvent { kind: .Up(.Left), ..drag }, 0)
+        let _ = resolve_panel_input(mut editor, input_key(.Char(std.text.Char('y'))), .None, 0)
+        assert Clipboard.read_text()? == .Some("alpha")
+    }
+}
+
+// src/editor.rs:34259. Detach is handled before the focused composer.
+test "Alt-f detaches from agent edits while the composer has focus" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        editor.screen.panels.create_text_panel("agent-conversation", red.plugin.PanelConfig {
+            title: .Some("Agent"), width: 42, composer: .Some(red.plugin.TextPanelComposerConfig {})
+        }, services.buffer_ids)
+        assert editor.screen.panels.focus_text_panel_composer("agent-conversation")
+        editor.settings.config.agent.follow_tool_calls = true
+        let event = tty.Event.Key(tty.KeyEvent.new(.Char(std.text.Char('f')), tty.KeyModifiers.ALT))
+        let _ = handle_panel_event(mut editor, event, .None, 0)
+        assert !editor.settings.config.agent.follow_tool_calls
+    }
+}
+
+// src/editor/command_mode.rs:271
+test "transcript find and search consume the next command alias" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = macro_test_editor(services, "one; two; three\n")?
+        let command = red.config.KeyAction.Single(.App(.EnterMode(.Command)))
+        editor.settings.config.keys.normal.insert(";", command.clone())
+        editor.settings.config.keys.normal.insert("!", command.clone())
+        editor.screen.panels.create_text_panel("test", red.plugin.PanelConfig {
+            side: .Right, width: 32,
+            composer: .Some(red.plugin.TextPanelComposerConfig { placeholder: "Ask", rows: 3 })
+        }, services.buffer_ids)
+        editor.screen.panels.update_text_panel("test", [
+            red.plugin.TextPanelBlock { id: "answer", text: "one; two; three" }
+        ], 22, 80)
+        assert editor.screen.panels.focus_panel("test", 80)
+        for c in ":;!".chars() {
+            assert resolve_panel_input(mut editor, input_key(.Char(c)), .None, 0) == .Some(command.clone())
+        }
+
+        let alias = input_key(.Char(std.text.Char(';')))
+        let _ = resolve_panel_input(mut editor, input_key(.Char(std.text.Char('f'))), .None, 0)
+        assert resolve_panel_input(mut editor, alias, .None, 0) != .Some(command.clone())
+        assert resolve_panel_input(mut editor, alias, .None, 0) == .Some(command.clone())
+        let _ = resolve_panel_input(mut editor, input_key(.Char(std.text.Char('/'))), .Some(services), 0)
+        assert editor.screen.panels.focused_text_panel_cursor_mode() == .Some(.Search)
+        assert resolve_panel_input(mut editor, alias, .None, 0) != .Some(command.clone())
+        let _ = resolve_panel_input(mut editor, input_key(.Esc), .None, 0)
+        assert resolve_panel_input(mut editor, alias, .None, 0) == .Some(command.clone())
+
+        let _ = resolve_panel_input(mut editor, input_key(.Char(std.text.Char('v'))), .None, 0)
+        assert editor.screen.panels.focused_text_panel_cursor_mode() == .Some(.Visual)
+        assert resolve_panel_input(mut editor, alias, .None, 0) == .Some(command.clone())
+        editor.settings.config.keys.visual.insert(";", .None)
+        assert resolve_panel_input(mut editor, alias, .None, 0) != .Some(move command)
+    }
+}
+
+// src/editor.rs:49670
+test "Space starts the configured file workspace binding in neotree" {
+    provide { EditorPluginTests } {
+        let services = input_services()
+        let editor = core_editor(services, "hello")?
+        let runtime = create_plugin_runtime(editor)?
+        defer red.plugin.Runtime.close(move runtime)
+        let bundled = red.assets.Bundled.open()?
+        let path = "red-bundled:///plugins/neotree.lua"
+        let assert .Some(source) = red.assets.bundled_plugin_contents(mut bundled, path)
+        let entry = source.to_owned()
+        runtime.load_lua_at("neotree", path, entry)?
+        sync_plugin_facts(mut editor.plugins, runtime)
+        let command = red.config.KeyAction.Single(.Plugins(.PluginCommand("NeoTreeFileWorkspace")))
+        let bindings = std.BTreeMap.new<str, red.config.KeyAction>()
+        bindings.insert(".", command.clone())
+        editor.settings.config.keys.normal.insert(" ", .Nested(move bindings))
+        editor.screen.panels.create_panel("neotree", red.plugin.PanelConfig.default())
+        assert editor.screen.panels.focus_panel("neotree", 80)
+
+        let space = input_key(.Char(std.text.Char(' ')))
+        let assert .Some(prefix) = resolve_panel_input(mut editor, space, .Some(services), 0)
+        let dot = input_key(.Char(std.text.Char('.')))
+        assert handle_waiting_command(mut editor, move prefix, dot) == .Some(move command)
+    }
+}
