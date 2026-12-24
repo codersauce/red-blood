@@ -1,0 +1,119 @@
+# Catching up with red
+
+What changed in Rust red from the pin, `a9af0d1f`, to `77c52609b`: 41 commits, and what each means for the port. As of 2026-12-24, with `main` at 9a1c43e2.
+
+Some commits hold several changes, so there's one row per change. "Checked" names where I looked in the port. I read the code and haven't run anything yet, neither the port nor the newer red. Where a row says "right", the recordings of the newer red still have to confirm it.
+
+**Owners:** *first* is the first session (`main`), *syntax*, *plugins* and *agents* are the others. An owner is whoever lists the file under "Files I'm changing". *free* means nobody does.
+
+## Can be done now
+
+| | Commit | What changes for the user | Port | Owner |
+|---|---|---|---|---|
+| N1 | df7fd7f5f (#570) | vimlet 0.2.2. The cursor goes to the first letter after pasting lines. `<C-v>P` at the end of a line pastes below. `~` on a letter that changes its length, `2di(` with touching pairs, and `\r` inside a line work as in Neovim. A copied line without a line break pastes whole. The port has the last two already (31, 32). | `vimlet/engine/{put.blood,edits/}`, `vimlet/motion/objects.blood` | free |
+| N2 | 3d23e0d85 (#572), second part | The highlight of a Visual block, and its text for plugins, cover the display columns that an edit changes. With tabs or wide letters they covered others. The port counts characters too. | `red/editor/rendering/highlights.blood:395`, `red/editor/selection.blood:189` | free |
+| N3 | 47b768e65 | The register keeps a line break after the last line of a file. Pasting is right in the port already (31), but the register's text isn't. | `red/editing/register.blood` | free |
+| N4 | 4d057bef7 | An agent's edit that restores exactly the saved text always asks. The wrong positions were never in the port, but this rule is missing. | `red/text/buffer/disk.blood:28` | free |
+| N5 | 6f9f088c6 | `a.json.rpmnew` and XHTML without an extension get their file type. The port copied both mistakes. | `red/filetype/tables/{extensions_b,text}.blood` | free |
+| N6 | 8ac6bdf6f, second part | Caps Lock and Num Lock have bits of their own, and the terminal's flags are read as a whole number. Nothing in red uses them yet. The port copied both mistakes. | `pkg/tty/flags.blood`, `pkg/tty/parse/replies.blood` | free |
+| N7 | 5648a32df, second part | A color such as `#+1+2+3` is invalid. The port accepts it, as the pin does, and its message for a wrong digit differs from the new one. | `red/theme/color.blood:215` | free |
+| N8 | 91fea2248, second part | Counting Git changes doesn't take Git's lock (`GIT_OPTIONAL_LOCKS=0`), so it can't get in the way of the user's own `git`. The next count is due two seconds after the last one ended. | `red/editor/directory/git_changes.blood` | free |
+| N9 | ee5bda74f (#575), second part | In a table with a split flag, each displayed character knows its own part of the source. The port doesn't crash there, but gives the leftover half the source of the whole piece. | `red/editor/markdown/tables/parse.blood:286` | free |
+
+## Waits
+
+| | Commit | What changes for the user | Port | Waits for |
+|---|---|---|---|---|
+| W1 | 8e2330177, second part | A server that stops reading is named: "… stopped reading messages". The port says that it "did not initialize", also for one that did. **Also to check:** the port refuses a single message above 16 MiB to a running server, and gives the server up. The newer red sends it. | `red/lsp/client/state.blood` | syntax |
+| W2 | 89f750067, second part | `gd` without a server says "no language server is available for this file". | `red/editor/lookups/definition.blood` | syntax, hover |
+| W3 | 80d78e105 (#567) | Colors for tmux configuration files, by a small scanner of red's own. | new `red/syntax/highlighter/tmux.blood`, a few lines in the highlighter | syntax, or its OK for a new file there |
+| W4 | 17a2279de (#580) | `:LspRestart`, with completion and a palette entry. A notice when a server writes the same problem after every edit. | `red/lsp/{manager,client}/`, new `red/editor/language_servers/restart.blood`, `red/commands/`, `prompt/ex_commands.blood` | syntax, `phase-6-reload` |
+| W5 | 6576451bb | If a plugin's data can't be saved, a message names the plugin and says what to check. The port has no such message. | `red/editor/plugins/` | plugins |
+| W6 | 03064d0e2 | A plugin's companion stops with its plugin. The port can do it (`shutdown_plugin`), but on `phase-7` nobody calls it, and a comment there says that it's as in Rust red. | `red/plugin/runtime/companions.blood` | plugins |
+| W7 | 2805ba88b | A text pattern of a plugin that takes too long gets stopped. The port has the old limit, so it can still freeze. | `pkg/lua` | plugins |
+| W8 | 663159a30 (#569) | The cursor stays on its letter when pasted lines get indented again. | `red/editor/file_vim/apply.blood` | plugins, which lists the file |
+| W9 | 3d23e0d85 (#572), third part | "Document symbols" opens at once, so what you type goes into its filter and not into the text. Previews show unsaved text for entries that arrive later. | `red/assets/bundled/plugins/lsp_symbols.lua`, `red/ui/picker/` | plugins and syntax: calls to language servers |
+| W10 | 3d23e0d85 (#572), fourth part | A key whose plugin is missing or stopped opens a notice that takes the keys until Escape. | new `red/ui/unavailable.blood`, `red/ui/dialogs.blood`, `red/plugin/registry/commands.blood`, `red/editor/plugins/` | plugins, first |
+| W11 | 0479d2da8 (#573), second part | A control character shows as a dot in a cell of its own. | `red/text/unicode_utils.blood`, `red/editor/file_vim.blood`, `rendering/segment.blood`, `display_layout/text.blood` | agents (`phase-10`), first (`phase-11`) |
+| W12 | 0479d2da8 (#573), third part | In a small terminal, panels always leave room for the text. | `red/plugin/panel/{docking,placement}.blood`, `red/editor/geometry/window_layout.blood` | plugins |
+| W13 | 0479d2da8 (#573), fifth part | `o`, `O`, Enter, counts and dot keep Windows line endings. | `red/editor/edit/`, `file_vim/apply.blood` | plugins |
+| W14 | 0479d2da8 (#573), sixth part | `"a` to `"z`, `"A`, `"0` to `"9`, `"-`, `"_`, `"+` and `"*` select a register, also for dot. Pasting nothing over a selection with `P` keeps the registers. | new `red/editor/file_vim/registers.blood`, `file_vim.blood`, `input/`, `state/input.blood` | plugins, first |
+| W15 | ee5bda74f (#575), fourth part | The Git plugin finds its commit message by the buffer's ID, and a plugin can close only its own scratch buffer. The port already refuses every other buffer, but doesn't ask which plugin opened it. | `red/editor/plugins/previews.blood`, `red/assets/bundled/plugins/git/` | plugins |
+| W16 | b8d11d27f (#578) | Copying in a panel is confirmed there, and dragging over text copies it. New setting `clipboard.copy_on_select`. | `red/plugin/panel/`, `red/config/schema/`, `red/assets/bundled/default_config.toml` | plugins, agents |
+| W17 | c1c2a7954 (#579) | The question stays above its answer. Alt-u goes to the start of the answer, Alt-d to the latest output. | `red/plugin/panel/`, `red/config/action/`, `red/commands/command_palette/`, `default_config.toml` | plugins, agents |
+| W18 | bf2af3f6a (#581) | A jump key that you chose wins over the pane's fixed keys. | with W17 | agents |
+| W19 | 4821cc381, second part | A session whose history of inline edits has wrong jump targets still opens. | `red/agent/inline_history/` | agents |
+| W20 | 5f3015d7f, second part | Setting the same value again counts as a change, so another window's value doesn't win. The lock is named `.preferences.lock`, the port's `.preferences.json.red-lock`. **That matters at the release,** when both share a folder. | `red/onboarding/preferences/` | first, plugins |
+| W21 | 2a3dceae6 (#576), second part | A new client can attach right after the last one left. The port turns it away until it has noticed that the old one is gone. | `red/detach/server.blood:96` | first |
+| W22 | 18949dd0c (#577), second part | After a crash, starting the session again says that `red --resume` opens the unsaved work. The port keeps the text but says nothing. | `red/startup.blood` | first |
+| W23 | c8da97b04, second part | Folders from before red 0.17 have no lock. They get deleted after 30 days without a change. The port never deletes them. | `red/session/old_sessions.blood` | first, and the user: what happens to old folders is an open question before phase 11 |
+
+## Already right in the port
+
+| | Commit | What the newer red fixes | Checked |
+|---|---|---|---|
+| R1 | 8e2330177 | A server that stops reading froze the editor. | `red/lsp/client/state.blood`: messages wait in a limited queue, and nothing blocks. `live_tests.blood` has a server that never reads. Its message is W1. |
+| R2 | a44e93699 | A save waiting for its formatter was lost when servers got reloaded. | Improvement 16, listed in `PLAN.md`. `:languages reload` itself is on `phase-6-reload`. |
+| R3 | dc86bd3d9 | A crash while saving could empty the settings file. | Improvement 4, `storage.blood` writes a new file and renames it. |
+| R4 | 5f3015d7f | Two windows overwrote each other's history and plugin data. | Improvement 4, the changes are merged under a lock. The rest is W20. |
+| R5 | 89f750067 | Ctrl-O and Ctrl-I did nothing after `gd` without a server. | Fixed on `phase-6-hover`, not on `main` yet. |
+| R6 | b0191bbaf | A server that describes a feature with an object was never used. | Improvement 17, `red/lsp/capabilities.blood:39`. |
+| R7 | 3dc6244c1 | Pictures were downloaded although they were off. | Improvement 19. The port doesn't read files from disk then either. |
+| R8 | 86f962578 | A click above a row of shortcuts hit the wrong row. | Improvement 24, and `red-panels.patch` in the recorder. |
+| R9 | 91fea2248 | The screen waited for `git status`. | `git_changes.blood`, on the program service. The rest is N8. |
+| R10 | 5648a32df | `#1éé1` as a color ended the editor. | `red/theme/color.blood`. The rest is N7. |
+| R11 | 8ac6bdf6f | No keys on macOS if stdin isn't the terminal. | The port waits with `poll` (`BUGS.md`). The rest is N6. |
+| R12 | a06cd98b0 | A form feed and five others ended a line. | Improvement 32, `Buffer.line_without_ending`. |
+| R13 | 1415615da | A damaged file in the trash ended red on Linux. | `pkg/trash` skips it (`BUGS.md`). |
+| R14 | c8da97b04 | Old session folders were never deleted. | `red/session/old_sessions.blood`. The rest is W23. |
+| R15 | 7bb682f0b | An agent's edit could put lines in the wrong order. | `red/editing/line_hunks.blood` adds up the lengths. The headers of diffs need the new recordings as proof. |
+| R16 | 397b1b807 | A mistake in a key group stopped red from starting. | The port reports it (`BUGS.md`), recorded in `groups.jsonl`. |
+| R17 | 3d23e0d85 (#572) | The cursor could stand on the `\r` of a Windows line ending. | `length_for_line` and the others in `geometry/coordinates.blood` leave the whole ending out. |
+| R18 | 3d23e0d85 (#572), fifth part | Actions on a block from the palette changed other columns than the keys. | Improvement 9, `file_vim/commands.blood` sends them through vimlet. |
+| R19 | 0479d2da8 (#573) | After following a link, the cursor was drawn in the old column. | Improvement 7: the port paints once, after the cursor's column is known. |
+| R20 | ee5bda74f (#575) | A damaged PNG ended the editor. | The port shows the picture's text (`BUGS.md`). |
+| R21 | ee5bda74f (#575), third part | Showing a docked conversation again ended the editor. | The port uses the real width (`STATUS-plugins.md`). On `phase-7`. |
+| R22 | 2a3dceae6 (#576), third part | Language servers could outlive red. | The program service ends them (`red/system/children/README.md`). |
+| R23 | 18949dd0c (#577) | Starting a crashed session again deleted its unsaved text. | `red/startup.blood` gives each start a folder of its own. The rest is W22. |
+| R24 | 4821cc381 | Jump targets of inline edits could be wrong. | The port has a diff of its own. On `phase-10`, whose owner should confirm it. |
+
+## Nothing to do
+
+| Commit | Why |
+|---|---|
+| 7cf1dd691 | Windows only |
+| 87fb458b3 | A test of Rust |
+| f687c1c56 (#564) | Tests of Rust, with Lua instead of Husk |
+| f088a58bd, 7987e073a | Merges |
+| 77c52609b (#582) | CI |
+| 4821cc381, third part, and 0479d2da8 (#573), fourth part | Helix mode, which the port leaves out |
+| 2a3dceae6 (#576), first part | Rust's threads can panic while red goes on. In Blood, a crash ends the program. `PLAN.md` lists that difference. |
+
+## Recordings that the newer red would answer differently
+
+Expected from the code, not measured. The real list comes from recording with the newer red in my own `.rust`.
+
+| Recordings | Why |
+|---|---|
+| `vimlet/fixtures/`: `keys`, `random`, `pastes`, and `parts/{motions,objects,operators}` | N1. The cursor after pasting lines changes the most. vimlet also has new cases checked against Neovim. |
+| `red/fixtures/`: `editing`, `lib`, `insert`, `movement`, `structure` and others that paste lines or copy the last line | N1, N3, W8 |
+| `red/fixtures/`: whatever types `"` in Normal or Visual mode, and lines with `\r\n` | W13, W14 |
+| `red/fixtures/`: `simple_unicode`, `unicode`, `test_emoji_handling`, and `red/editor` layouts with control characters | W11 |
+| `red/fixtures/{markdown,pictures}.jsonl` | N9, if one has a split flag. For pictures that are off, red's note changed. |
+| `pkg/tty/fixtures/events.jsonl` | N6 |
+| `red/filetype/fixtures/{filetypes,tables}.jsonl` | N5 |
+| `red/editing/fixtures/hunks.jsonl` | R15. The port's six corrected ones should now agree with Rust red. |
+| `red/config/fixtures/{default.json,settings,groups,actions}.jsonl` | R16, and the new setting and actions of W4, W16 and W17 |
+| `red/commands/fixtures/{palette,completion}.jsonl` | W4, W17 |
+| Plugin recordings: calls, panels, the Git and symbols plugins | W6, W9, W10, W12, W15 to W17 |
+| Syntax recordings | Only new ones, for tmux (W3) |
+
+**Smaller patches for the recorder:** the newer red has the fixes of `red-lines.patch` and `vimlet-lines.patch`, and part of `red-panels.patch`. The recorder's patches have to be checked one by one.
+
+## Order
+
+1. A second copy of the newer red and vimlet in my `.rust`, next to the pinned ones, with the recorder's patches adapted. The pin in `PLAN.md` and the shared recordings stay.
+2. N1, because most changed recordings come from it. Then N2 to N9, each with recordings from the newer red.
+3. The W rows, as their owners merge. I put what I need from them in `STATUS-catch-up.md`.
+
+**A consequence of the order:** as long as the pin stays, some shared recordings expect the old answers of N1 and N3. On my branch they fail, and I list each one with its reason. They change together with the pin.
