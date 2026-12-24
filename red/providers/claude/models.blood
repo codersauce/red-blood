@@ -1,0 +1,133 @@
+// Claude's models: what it offers, what it uses, and how that changes. From src/claude/launch.rs:178 and 298, and
+// src/claude/session.rs:229.
+namespace red.providers
+
+/// Everything that Claude tells at its start.
+pub struct ClaudeCatalog {
+    pub info: red.agent.ModelInfo
+    pub models: Vec<red.agent.ModelOption>
+}
+
+/// Refuses what could be read as another option of the command line, or can't be a name.
+priv fn check_model(choice: red.agent.ModelSelection) fails { ClaudeFault } {
+    let odd = choice.model.is_empty() || choice.model.starts_with("-") || choice.model.len() > 256
+    for c in choice.model.chars() { odd = odd || is_control(c) }
+    if odd { fail ClaudeFault { message: "Invalid Claude model" } }
+    if choice.effort is .Some(effort) && !(effort is "low" | "medium" | "high" | "xhigh" | "max") {
+        fail ClaudeFault { message: "Unsupported Claude reasoning effort" }
+    }
+}
+
+/// The answer to `get_settings`.
+priv fn applied_model(settings: std.json.Value) -> red.agent.ModelInfo fails { ClaudeFault } {
+    let model = text_at(settings, "applied/model") ?? ""
+    if model.is_empty() { fail ClaudeFault { message: "Claude did not confirm its model" } }
+    let effort: Option<str> = .None
+    if text_at(settings, "applied/effort") is .Some(told) { effort = .Some(red.agent.plain_label(told, 32)) }
+    red.agent.ModelInfo {
+        model: red.agent.plain_label(model, 256), provider: .Some("Claude Code"), effort: move effort
+    }
+}
+
+/// `start` is the answer to `initialize`.
+priv fn claude_catalog(
+    start: std.json.Value, info: red.agent.ModelInfo
+) -> ClaudeCatalog fails { ClaudeFault } {
+    let listed = items_at(start, "models") catch {
+        NotFound {} => fail ClaudeFault { message: "Claude Code did not provide a model catalog" }
+    }
+    let models: Vec<red.agent.ModelOption> = []
+    for model in listed { if claude_model(model, info) is .Some(option) { models.push(move option) } }
+    ClaudeCatalog { info: info.clone(), models: move models }
+}
+
+/// In the shape that the model picker reads.
+priv fn claude_model(model: std.json.Value, info: red.agent.ModelInfo) -> Option<red.agent.ModelOption> {
+    let value = text_at(model, "value")?
+    let name = if value == "default" { value.clone() } else { text_at(model, "resolvedModel") ?? value.clone() }
+    let wire = std.json.object()
+    wire.push("model", json_text(name))
+    if text_at(model, "displayName") is .Some(shown) {
+        wire.push("displayName", json_text(red.agent.plain_label(shown, 128)))
+    }
+    if text_at(model, "description") is .Some(shown) {
+        wire.push("description", json_text(red.agent.plain_label(shown, 512)))
+    }
+    wire.push("isDefault", .Bool(value == "default"))
+    if info.effort is .Some(effort) { wire.push("defaultReasoningEffort", json_text(effort)) }
+    if is_list_at(model, "supportedEffortLevels") {
+        let efforts: Vec<std.json.Value> = []
+        for level in items_at(model, "supportedEffortLevels") ?? [] {
+            if level.as_str() is .Some(effort) { efforts.push(json_object([("reasoningEffort", json_text(effort))])) }
+        }
+        wire.push("supportedReasoningEfforts", json_list(move efforts))
+    }
+    .Some(red.agent.ModelOption { wire: wire.finish() })
+}
+
+/// Asks Claude for another model. Nothing else happens in this conversation until that's settled.
+pub fn ClaudeSession.change_model(
+    mut session: ClaudeSession, query: red.agent.QueryId, choice: red.agent.ModelSelection
+) {
+    if session.turn.id.is_some() {
+        return session.model_answer(query, .Err("Wait for the current Claude turn before changing models"))
+    }
+    check_model(choice) catch { ClaudeFault { message } => return session.model_answer(query, .Err(message)) }
+    let request = session.request(json_object([
+        ("subtype", json_text("set_model")), ("model", json_text(choice.model))
+    ]))
+    session.change = .Some(ModelChange {
+        query, effort: choice.effort.clone(), step: .Model, request, deadline: session.now + CLAUDE_TIMEOUT_NS
+    })
+}
+
+/// Takes a message while the model changes.
+pub fn ClaudeSession.hear_change(mut session: ClaudeSession, frame: std.json.Value) {
+    let .Some(change) = session.change else { return }
+    let request = change.request.clone()
+    match hear_answer(frame, request, mut session.outgoing) {
+        .Nothing => {},
+        .Refused(reason) => session.end_change(.Err(reason.clone())),
+        .Answer(response) => session.go_on_changing(response),
+    }
+}
+
+priv fn ClaudeSession.go_on_changing(mut session: ClaudeSession, response: std.json.Value) {
+    let .Some(taken) = session.change.take() else { return }
+    let change = move taken
+    if change.step is .Confirm {
+        let info = applied_model(response) catch { ClaudeFault { message } => {
+            session.change = .Some(move change)
+            return session.end_change(.Err(message))
+        } }
+        session.change = .Some(move change)
+        session.model = info
+        session.tell_model()
+        return session.end_change(.Ok(.Model(.Selected(.Some(session.model.clone())))))
+    }
+    let was_model = change.step is .Model
+    change.step = if was_model { .Effort } else { .Confirm }
+    change.request = if was_model {
+        let settings = json_object([("effortLevel", json_optional(change.effort))])
+        session.request(json_object([("subtype", json_text("apply_flag_settings")), ("settings", move settings)]))
+    } else {
+        session.request(json_object([("subtype", json_text("get_settings"))]))
+    }
+    session.change = .Some(move change)
+}
+
+/// Answers the editor, and goes on with the commands that waited.
+pub fn ClaudeSession.end_change(mut session: ClaudeSession, move result: Result<red.agent.ReplyBody, str>) {
+    let .Some(change) = session.change.take() else { return }
+    session.model_answer(change.query, move result)
+    while session.change.is_none() {
+        let .Some(command) = session.waiting.pop_front() else { return }
+        session.run(move command, session.now)
+    }
+}
+
+priv fn ClaudeSession.model_answer(
+    mut session: ClaudeSession, query: red.agent.QueryId, move result: Result<red.agent.ReplyBody, str>
+) {
+    session.events.push_back(.Reply { id: query, kind: .SetModel, result: move result })
+}

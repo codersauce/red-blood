@@ -1,0 +1,176 @@
+// Starting and stopping turns. From src/codex/mod.rs:1185-1420 and 2622.
+namespace red.providers
+
+priv const COMMIT_MESSAGE_TIMEOUT_NS: u64 = 45_000_000_000
+
+/// `turn` is the editor's name for it. Inline requests and commit messages have none.
+pub fn CodexWorker.start_turn(
+    mut worker: CodexWorker, session: str, turn: Option<red.agent.TurnId>, move input: Vec<std.json.Value>
+) {
+    let .Some(found) = worker.sessions.get_view(session) else {
+        return worker.tell_failure(session, "Codex session was not found")
+    }
+    // The editor waits for a turn's end before it sends the next prompt. If something else doesn't, a loud failure
+    // keeps the prompt from vanishing.
+    if found.running.is_some() {
+        return worker.tell_failure(session, "Codex is still finishing the previous turn")
+    }
+    let is_native = found.native.is_some()
+    worker.change_session(session) { mut found, mut permits =>
+        permits.revoke(found.permit)
+        found.permit = permits.issue()
+        found.red_turn = turn
+        found.interrupted = .None
+        if found.work is .Inline { request, .. } { found.work = .Inline { request: request.clone(), result: .None } }
+    }
+    let params = std.json.object()
+    params.push("threadId", json_text(session))
+    params.push("input", json_list(move input))
+    if !is_native {
+        params.push("approvalPolicy", json_text("never"))
+        params.push("sandboxPolicy", json_object([("type", json_text("readOnly"))]))
+        params.push("environments", json_list([]))
+    }
+    worker.ask("turn/start", params.finish(), .Turn { session: session.clone() })
+}
+
+priv fn text_part(text: str) -> std.json.Value { message_part("text", text) }
+
+priv fn inline_input(prompt: str, context: str) -> Vec<std.json.Value> {
+    let choices = "submit_comments, submit_replacement, propose_expanded_replacement, or request_agent"
+    let given = "Instruction:\n$prompt\n\nEditor-owned target and context:\n$context"
+    [text_part("$given\n\nReturn by calling exactly one of $choices.")]
+}
+
+/// Codex named the turn, so it runs now.
+pub fn CodexWorker.turn_started(mut worker: CodexWorker, session: str, message: std.json.Value) {
+    let turn = text_at(message, "result/turn/id") ?? ""
+    let .Some(found) = worker.sessions.get_view(session) else {
+        // Closed in the meantime. Nothing in red takes this turn's text or edits anymore, so it stops.
+        if !turn.is_empty() { worker.send_interrupt(session, turn) }
+        return
+    }
+    let accepted = !turn.is_empty() && found.red_turn.is_some()
+    let stopped = worker.is_cancelled(found)
+    worker.change_session(session) { mut found, mut _permits => found.running = .Some(turn.clone()) }
+    if accepted { worker.tell_turn(session, .Accepted) }
+    if stopped { worker.interrupt(session) }
+}
+
+/// Stops the running turn. `close` also forgets the conversation.
+pub fn CodexWorker.stop_session(mut worker: CodexWorker, session: str, close: bool) {
+    let running = false
+    let tells = true
+    let newly = true
+    if worker.sessions.get_view(session) is .Some(found) {
+        running = found.running.is_some()
+        tells = found.work is .Agent
+        newly = !worker.is_cancelled(found)
+    }
+    // Without a turn, the stop came after its end, which was already told. Another word about it would hit the next.
+    let has_turn = running || worker.awaits_turn(session)
+    worker.change_session(session) { mut found, mut permits =>
+        if found.native is .Some(native) { native.approvals.refuse_all(mut permits) }
+        permits.revoke(found.permit)
+    }
+    worker.interrupt(session)
+    if has_turn && tells && newly { worker.tell_turn(session, .StopRequested) }
+    if close { worker.forget_session(session) }
+}
+
+/// Codex hasn't answered yet whether the turn started.
+priv fn CodexWorker.awaits_turn(worker: CodexWorker, session: str) -> bool {
+    let waits = false
+    worker.requests.for_each { _, request =>
+        if request is .Turn { session: wanted } && wanted == session { waits = true }
+    }
+    waits
+}
+
+/// Asks Codex to stop the running turn, once.
+priv fn CodexWorker.interrupt(mut worker: CodexWorker, session: str) {
+    let .Some(found) = worker.sessions.get_view(session) else { return }
+    let .Some(turn) = found.running.clone() else { return }
+    if found.interrupted == .Some(turn.clone()) { return }
+    worker.change_session(session) { mut found, mut _permits => found.interrupted = .Some(turn.clone()) }
+    worker.send_interrupt(session, turn)
+}
+
+priv fn CodexWorker.send_interrupt(mut worker: CodexWorker, session: str, turn: str) {
+    let params = json_object([("threadId", json_text(session)), ("turnId", json_text(turn))])
+    worker.ask("turn/interrupt", move params, .Interrupt { session: session.clone(), turn: turn.clone() })
+}
+
+/// Codex didn't start a turn, or refused to stop one.
+pub fn CodexWorker.turn_request_failed(mut worker: CodexWorker, session: str, message: str) {
+    let request: Option<str> = .None
+    let query: Option<red.agent.QueryId> = .None
+    if worker.sessions.get_view(session) is .Some(found) {
+        match found.work {
+            .Agent => {},
+            .Inline { request: name, .. } => request = .Some(name.clone()),
+            .CommitMessage { id, .. } => query = .Some(id),
+        }
+    }
+    if move request is .Some(name) {
+        return worker.tell_inline(.Failed {
+            request: .Some(move name), session: .Some(session_id(session)), message: message.clone()
+        })
+    }
+    let .Some(id) = query else { return worker.tell_failure(session, message) }
+    worker.forget_session(session)
+    worker.reply(id, .CommitMessage, .Err(message.clone()))
+}
+
+pub fn CodexWorker.interrupt_refused(mut worker: CodexWorker, session: str, turn: str, message: str) {
+    let .Some(found) = worker.sessions.get_view(session) else { return }
+    // Codex also refuses to stop a turn that's already over. That mustn't reach the next one.
+    if found.running != .Some(turn.clone()) { return }
+    let is_agent = found.work is .Agent
+    // The turn goes on, so the user can try again. Calls from before the stop stay revoked.
+    worker.change_session(session) { mut found, mut permits =>
+        found.interrupted = .None
+        if is_agent {
+            permits.revoke(found.permit)
+            found.permit = permits.issue()
+        }
+    }
+    if is_agent {
+        worker.tell_turn(session, .StopFailed(message.clone()))
+    } else {
+        worker.turn_request_failed(session, message)
+    }
+}
+
+/// Gives up on commit messages that take too long.
+pub fn CodexWorker.expire_commit_messages(mut worker: CodexWorker) {
+    let late: Vec<(str, red.agent.QueryId, Option<str>)> = []
+    worker.sessions.for_each { name, session =>
+        if session.work is .CommitMessage { id, started, .. }
+            && worker.now.saturating_sub(started) >= COMMIT_MESSAGE_TIMEOUT_NS {
+            late.push((name.clone(), id, session.running.clone()))
+        }
+    }
+    for (session, id, running) in late {
+        worker.forget_session(session)
+        if running is .Some(turn) {
+            // Nobody waits for this answer.
+            let params = json_object([("threadId", json_text(session)), ("turnId", json_text(turn))])
+            let request = worker.next_id()
+            worker.outgoing.push_back(rpc_request(request, "turn/interrupt", params))
+        }
+        worker.reply(id, .CommitMessage, .Err("Codex commit-message generation timed out after 45 seconds"))
+    }
+}
+
+/// When the next commit message runs out of time.
+pub fn CodexWorker.commit_message_deadline(worker: CodexWorker) -> Option<u64> {
+    let first: Option<u64> = .None
+    worker.sessions.for_each { _, session =>
+        if session.work is .CommitMessage { started, .. } {
+            let end = started.saturating_add(COMMIT_MESSAGE_TIMEOUT_NS)
+            first = .Some(std.num.min(first ?? end, end))
+        }
+    }
+    first
+}

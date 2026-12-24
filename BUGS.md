@@ -24,6 +24,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** if the folder has unsaved work, start in a new one, or always use a new one, as normal editors do.
 - **The port** always uses a new one, so `red --resume` finds the old text.
 
+### red 0.17.0: an inline edit whose new text has a lone carriage return can crash the editor
+
+- **Where:** `InlineChangeSummary::new` in `src/inline_history.rs:156`. It counts the lines of the new text by `\n` only. The diff from `similar` also ends a line at a `\r` without `\n`, so its line numbers can go past the end of the list: index out of bounds.
+- **What happens:** you ask for an inline edit, and the new text contains a `\r` that isn't part of `\r\n`. The agent can write one, or keep one that was already in the selected lines. red applies the edit and then ends while it notes which lines changed (`complete_inline_history_turn_at`, `src/editor/inline_history.rs:1473`). What you changed since the last snapshot of the session is lost. If there's no crash, the marks can be on the wrong lines.
+- **Shortest test:** `InlineChangeSummary::new("a\nend", "\nb\nc\rc\r")`.
+- **Status:** the crash in that function is confirmed: 74 of 300 generated texts in `red/agent/fixtures/change_summaries.jsonl`. That an applied edit gets there was only read in the code, not tried in a running editor.
+- **Until it's fixed:** save before an inline edit in a file with lone carriage returns.
+- **Fix:** take the positions from the diff's own lines.
+- **The port** does that. Found by the recorder for inline history.
+
 ### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
 
 - **Where:** `focus_panel` and `restore_panel_focus` in `src/plugin/panel.rs:4055` and `:4071`. They lay out the pane for a terminal of `usize::MAX` columns. Panes on the left and right have a width of their own, but one at the top or bottom gets the full width, and the frame around a message of yours is `"▄".repeat(width)`: `capacity overflow`.
@@ -593,6 +603,12 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed by a recording (`indent_guides_javascript_js_without_completion`, step 63). Harmless.
 - **The port** does the same.
 
+### red 0.17.0: an agent's file tools disagree about which files are off limits
+
+- **Ignored files outside a repository:** the walk behind `list_files` and `search_files` only counts `.gitignore` below a `.git`, as Git does. `read_file` counts it everywhere (`agent_context_path_is_ignored`, `src/workspace_access.rs`). So an agent finds a file in the list and then hears that it's "ignored by the workspace".
+- **Folders with a secret name:** for an inline request, everything in a folder such as `secrets/` is off limits. The agent pane only looks at the file's own name, so `list_files` and `search_files` show `secrets/value.c` with its text, without `allow_sensitive_paths`.
+- **Status:** confirmed by `red/agent/fixtures/projects.jsonl`. The port does the same.
+
 ### red: a focused popup jumps away from the text when the terminal changes size
 
 - **Where:** `anchored_view` in `src/editor/surfaces.rs:36`. It asks `render_cursor_position` for the text's cursor, which answers nothing while a dialog has the focus. Then it takes the place inside the window for a place on the screen.
@@ -721,7 +737,7 @@ None of them loses work, and the port does the same unless noted.
 
 ## Blood
 
-Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of #917 and of the tuple bug were checked again in 0.0.20.
+Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 still gives the wrong result there. #403 is fixed after 0.0.22, so the next version brings that.
 
 ### A call can change its own earlier argument (issue #917)
 
@@ -744,7 +760,7 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 - **Where:** the test runner
 - **What happens:** the checks after `exit(0)` never run, and the test counts as passed.
 - **Shortest test:** a test that calls a function with `std.os.exit(0)` in it and then says `assert false`. It passes.
-- **Status:** confirmed. The issue is open.
+- **Status:** confirmed. The issue is closed, and the version after 0.0.22 brings the fix.
 - **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
 
 ### Programs for Intel Macs don't build, and neither do Linux programs on a Mac
@@ -770,7 +786,7 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 
 - **What happens:** `blood test` refuses to compile a call that returns a tuple such as `(view str, u64, u64)`: "passes arguments unlike its callee's parameters". Release builds work, and so does `BLOOD_DEV_BACKEND=llvm`.
 - **Shortest test:** `fn three(part: view Part) -> (view str, u64, u64) from { part } { (part.text, 1, 2) }`, called with `let (text, a, _) = three(part)`.
-- **Status:** confirmed. Found by Ada in the job `rope`.
+- **Status:** fixed. It fails in 0.0.20 and passes in 0.0.22. Found by Ada in the job `rope`.
 - **The port** returns a small struct instead (`rope.Chunk`).
 
 ### `regex`: the list of required literals can hold alternatives

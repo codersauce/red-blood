@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at 2 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at 5 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -18,9 +18,29 @@ Current at every start of an area. The other sessions read this first, and I rea
 - `red/assets/bundled/release/` (new) with its lines in `bundled.blood` and `files.c`, one field in `red/system/download.blood`
 - `tools/recorder/`: `whats_new.rs` and `red_parts/onboarding.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`
 
+**For everybody: `main` is on Blood 0.0.22** since the afternoon of 2026-12-24. The jail has 0.0.22 next to 0.0.20, and `blood` there follows `workspace.blood`. **The jail is ready too:** it has the packages of both versions, and a small job passed `blood check` and the tests of `red/text` on each. So Codex jobs can start from a branch on either version.
+
+- **Merge `main` at your next good point.** Your first build takes longer, because Blood's caches start over.
+- **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
+- **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
+
+**For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
+
+- **These seven tests fail on `main` too,** so they don't block a hand-over. None is left out of the run.
+  - Four in `red/plugin` need the detached plugin editor. Port plugins writes it.
+  - "plugin edits replay with the recorded ages in their history" in `red/editor/plugins` (`STATUS-plugins.md`, question 1)
+  - "a program gets no other files…" and "a direct child gets only stdio…" in `red/system/children`, only on Linux: red passes on files that it inherited itself, and the CI's machine leaves two open. Port syntax has the fix.
+- **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
+- **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
+
+  | Job | Time | Most memory | `.blood` | `~/.cache/blood` | `/opt/blood` |
+  |---|---|---|---|---|---|
+  | All packages but the editor | 5:51 | 6.9 GB | 4.7 GB | 2.3 GB | 241 MB |
+  | The editor's tests, three parts at once | 11:24 | 7.2 GB | 9.0 GB | 7.4 GB | 241 MB |
+
 **For everybody: `red/assets/files.c` looks different now,** because `make-embed` changed (5e8a0531). If it conflicts in a merge, take either side and run `pkg/embed/make-embed -o red/assets/files.c bundled` again.
 
-**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. What's missing: the comparison of speed on a quiet Mac, a test that closes the terminal at random points, and the rest of Rust's tests of the owner.
+**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. It's reviewed and on `main` (5f8eaf7d). What's missing: the comparison of speed on a quiet Mac. The test that closes the terminal at random points comes with `phase-11`.
 
 - `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
 - **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
@@ -43,6 +63,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **Two mistakes of Rust red with macros and ranges aren't copied.** It loses `q` and `@` right after `gc` or `gq` over a selection, so `qa` starts Insert mode and types into the text. And after `Vrf` the range `'<,'>` covers one line too many. The port does what Neovim does in both cases (`BUGS.md`). It has done so since the parts were ported, so there is no commit of its own.
 - **When the message history is full, the port still warns that crash recovery isn't being saved,** in the status line. Rust red shows nothing then, and someone could lose work without knowing. Commit 994155e.
 - **`tools/crash-red` also accepts the port's own text after Down or Up from a new line.** The port differs from Rust red there on purpose, see above. Only when those keys were typed, only if the port had exactly that text before the crash, and the last line counts these runs.
+- **`tools/crash-red` goes without completion.** Four of its runs looked like lost work, but the completion list was open, and Down chose an entry instead of moving the cursor. Rust red's replay, which says what the text has to be, never opens that list. The other checks keep completion. Commit b408caae.
 
 - **After phase 4 I go on with phase 8.** Phases 5 to 7 belong to the other two sessions, and phase 8 needs nothing that isn't finished. It also doesn't touch their files.
 - **While a theme gets saved, the editor waits,** as Rust red does. The first version kept drawing meanwhile, but the main loop, macros and key sequences had to stop and continue for that. Commit 887202f.
@@ -86,7 +107,7 @@ They also wait in `QUESTIONS.md`.
 
 - **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** the editor draws Markdown and moves in it, with tables, hidden markup, folded front matter, formulas, task lists and the outline. Links can be followed. All 223 Markdown recordings pass. Pictures are being connected. Mermaid diagrams stay as text for now. **Phase 9, "Detach", is almost finished, and phase 11 is running:** see above. Completion works too, from Port syntax, and its Linux run passed.
 - **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It works from any folder, and so does `blood run` inside `red/`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
-- **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
+- **The repository:** `codersauce/red-port`, private. `tools/push` after merges, or `tools/push BRANCH` for a branch of your own, both over HTTPS with GitHub's command-line login, which the user approved. The Git config and the SSH settings stay as they are.
 
 ## Results of phase 3
 

@@ -8,6 +8,7 @@
 import contextlib
 import fcntl
 import json
+import re
 import shlex
 import subprocess
 import time
@@ -100,7 +101,7 @@ def set_up(commits):
     store = JOBS / "sources.git"
     git("init", "-q", "--bare", str(store))
     tool("git", "init", "-q", "--bare", REPO)
-    warn_about_versions()
+    warn_about_version()
     for name, commit in commits.items():
         commit = git("rev-parse", "--verify", f"{commit}^{{commit}}", cwd=RUST_SOURCES[name])
         git("fetch", "-q", "--depth", "1", str(RUST_SOURCES[name]), commit, cwd=store)
@@ -116,22 +117,24 @@ def set_up(commits):
 
 
 def send_packages():
-    """Put the committed Blood packages where the jail's BLOOD_PKG_CACHE points. Run `setup` again when they change."""
+    """Put the committed Blood packages where the jail's BLOOD_PKG_CACHE points. Run `setup` again when they change.
+    Older ones stay there, because a branch on an older Blood still needs them."""
     files = snapshot(f"HEAD:{BLOOD_PACKAGES}", "Blood's packages")
     tool("git", "init", "-q", PACKAGES_IN_JAIL)
     push(files, PACKAGES_IN_JAIL, "refs/heads/packages")
-    tool("git", "-C", PACKAGES_IN_JAIL, "checkout", "-q", "--force", "--detach", files)
+    tool("git", "-C", PACKAGES_IN_JAIL, "checkout", "-q", files, "--", ".")
     say(f"{PACKAGES_IN_JAIL} has the Blood packages from {BLOOD_PACKAGES}.")
     same = "import os, sys; print(os.path.realpath(sys.argv[1]) == os.environ.get('BLOOD_PKG_CACHE'))"
     if tool("python3", "-", PACKAGES_IN_JAIL, stdin=same).strip() != "True":
         say("Warning: BLOOD_PKG_CACHE names another folder in the jail, so workers won't find them.")
 
 
-def warn_about_versions():
-    here = subprocess.run([Path.home() / ".blood/bin/blood", "--version"], capture_output=True, text=True).stdout
-    there = tool("blood", "--version")
-    if here.split()[:2] != there.split()[:2]:
-        say(f"Warning: Blood differs. Here: {here.strip()}. In the jail: {there.strip()}.")
+def warn_about_version():
+    """The jail has several versions of Blood, and `blood` there follows workspace.blood. The default can differ."""
+    pinned = re.search(r'toolchain: "([^"]+)"', git("show", "HEAD:workspace.blood"))[1]
+    installed = re.findall(r"\d+\.\d+\.\d+", tool("blood", "toolchain", "list"))
+    if pinned not in installed:
+        say(f"Warning: the jail doesn't have Blood {pinned}, which this project needs. It has {', '.join(installed) or 'none'}.")
 
 
 def folder_of(name):
