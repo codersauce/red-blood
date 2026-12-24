@@ -39,3 +39,12 @@ You want this one, later, as a change of its own in red.
 - **Gain:** one place to fix, and the same look for sure.
 - **Cost:** small. Both have recordings.
 - **My advice:** yes, when one of them needs a change anyway.
+
+## Free large answers of servers away from the editor's loop
+
+- **Where:** `red/lsp`, and red
+- **Today:** both free a list of completions or symbols where they used it, in the editor's loop. A list of 6 MB takes the port 11 ms, most of a frame.
+- **Simpler:** nothing gets simpler. The worker that decodes large messages could also free them.
+- **Could break:** nothing that shows. A queue for it needs a limit.
+- **Effort:** small.
+- **My advice:** only if a real server turns out to send that much. rust-analyzer's lists stay below 1 MB.
