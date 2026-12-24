@@ -8,11 +8,11 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
-### red 0.17.0: Ctrl-O and Ctrl-I stop working after a failed "Go to definition"
+### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 
-- **Where:** `completed_definition` in `src/editor.rs:10045`. A definition request is forgotten when its answer or a timeout arrives, but not when the server answers with an error.
-- **What happens:** press `gd` while the server is still loading, or on something that makes it answer with an error. From then on, `Ctrl-O` and `Ctrl-I` do nothing in any file until red restarts, because red keeps them for after the answer. A later `gd` that works doesn't help. No text is lost.
-- **Fix:** `tools/recorder/red-jumps.patch`, one line: `InboundMessage::Error(error) => error.id`. Confirmed with the recording `a_definition_that_fails`. The port and Neovim don't have the problem.
+- **Where:** `Action::GoToDefinition` in `src/editor.rs:20293` and `completed_definition` in `:10045`. Without a server that knows definitions, the request gets the number 0, and red waits for its answer forever. If a server answers with an error, red never forgets the request either.
+- **What happens:** press `gd` in a file without a language server, such as a text file, or while the server refuses to answer. From then on, `Ctrl-O` and `Ctrl-I` do nothing in any file until red restarts, because red keeps them for after the answer. A later `gd` that works doesn't help. No text is lost.
+- **Fix:** `tools/recorder/red-jumps.patch`: wait only for requests with a number, and count an error as an answer. Confirmed with the recordings `a_definition_without_a_server` and `a_definition_that_fails`. The port doesn't have the problem.
 
 ### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
 
