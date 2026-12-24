@@ -22,7 +22,9 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 
 ## Open
 
-1. **The public repo** `fcoury/red-blood-libs` exists since 2026-12-24, with one commit, `91547cc`. The user pushed it, and their other session watches the first run on Linux x86-64. Fix failures here first, collect them, and ask the user before every later push.
+1. **The public repo** `fcoury/red-blood-libs` exists since 2026-12-24, with one commit, `91547cc`. **[Its first run on Linux x86-64](https://github.com/fcoury/red-blood-libs/actions/runs/51500171102) passed:** all 260 tests, the memory checks of Lua and `langpack`, `embed_check`, and the 25 scenarios of `tools/check-tty`. Nothing was skipped. Ask the user before every later push, and collect fixes until then.
+   - **What that run doesn't cover:** it's the libraries as of `76b7862`. Later changes to them, and all of `red`, haven't run on x86-64 yet.
+   - **For the next approved push:** GitHub warned that `actions/checkout@v4` uses the outdated Node 20. `tools/linux/workflow.yml` has `v7` now, which hasn't run yet.
 2. **3c, recordings:** mark the last 38 Helix recordings as left out, then give the 47 recordings of improvement 9 new expected values, each checked against Neovim where it applies. The user approved both. Each gets a commit of its own, and the 47 are listed at the stop.
 3. **3d:** two tests under "Crashes" in `PLAN.md`, comparing the session files with Rust red's, and the cost of the journal while typing.
 4. **Reviews:** OpenAI refused Ada's reviews of saving, capturing and restoring sessions as a security risk. Another Claude model reviewed the change for full disks instead, and the main session reads the rest itself.
@@ -38,7 +40,7 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 - **What that shows:** 200 runs with 24 at once, including the same three seeds, passed. In 53 of them, 1,578 typed keys hadn't been started, and 1,506 bytes of them still waited in the terminal. The other 660 runs, with 8 to 32 at once, show the same. One of those lost an edit through a mistake in dot, which is fixed, and one ended late, see below.
 - **What was wrong before:** the old check expected every key typed more than 0.25 seconds before the kill. A Mac that runs 24 editors is slower than that.
 - **What I can't show:** the journals of the three original runs weren't kept. In a repeat of them with the old check, the text that came back was always at least as new as the last screen that red had drawn.
-- **Still open:** seed 20091 once didn't quit within four seconds after `:q!`. It didn't happen again in 24 tries. The tool now prints the exit status.
+- **Seeds 20091 and 41041** were reported as not ending within four seconds. The tool didn't really wait that long: once the terminal had closed, its 200 waits took about 30 ms, and red needs up to 65 ms to end on a busy Mac. It waits up to ten seconds now. 300 more runs with 16 at once passed. The two original runs can't be checked any more.
 
 ## How to check everything
 
@@ -48,7 +50,7 @@ Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-por
 - Don't run `play-recordings`, `blood build` and `blood test` for the same package at the same time. One of them stops with "superseded".
 - `tools/compare-keys --runs 2000 --from 20000`: 1,992 passed on 2026-12-23. The other eight stop at `0`, `^` or `$` in a partly scrolled line, a known difference.
 - `tools/compare-keys --edit` types random keys that also change the text.
-- `tools/crash-red` kills the editor, see above.
+- `tools/crash-red` kills the editor, see above. `tools/check-recovery` runs the other three tests under "Crashes" in `PLAN.md`, except for the detached session of phase 9.
 - `tools/check-linux` for Linux arm64. It skips the tests of packages that still contain `todo.port`, such as `red/editor`, and lists them as not finished.
 
 ## Learned, not written down elsewhere

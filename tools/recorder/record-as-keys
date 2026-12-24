@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Gives recordings the expected values of the keys, for the actions that act like keys in the port.
+
+    tools/recorder/record-as-keys --check      says what would change, and what Neovim does with the same keys
+    tools/recorder/record-as-keys --write      changes red/fixtures
+
+Improvement 9: in Rust red, an action such as DeleteWord runs other code from the palette, a plugin or a test than from
+its key. In the port both do what the key does. So Rust red plays the keys here, and the recording keeps its actions as
+inputs but gets the state after those keys. Nothing is written by hand. red/fixtures/as-keys.tsv lists the recordings.
+Its third column has the keys of a step that needs others, such as "3=> x". An action without a key in its mode is
+played as an action.
+
+Two checks come first, for every recording: merging steps has to leave a recording alone if each step stays on its own,
+and with red's own keys added to its config, Rust red still has to show the old values for the actions.
+"""
+import argparse
+import copy
+import importlib.machinery
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORK = ROOT / ".rust/as-keys"
+KEPT = ROOT / "red/fixtures"
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("compare_keys", str(ROOT / "tools/compare-keys"))
+compare = importlib.util.module_from_spec(importlib.util.spec_from_loader("compare_keys", loader))
+loader.exec_module(compare)
+record_red = compare.recorder()
+
+KEYS = {
+    "DeleteCharAtCursorPos": "x", "DeleteCurrentLine": "d d", "DeleteWord": "d w", "Delete": "d", "Paste": "p",
+    "PasteBefore": "P", "IndentLine": "> >", "UnindentLine": "< <", "InsertLineBelowCursor": "o", "Undo": "u",
+    "Redo": "C-r", "MoveLeft": "Left", "MoveRight": "Right", "MoveUp": "Up", "MoveDown": "Down", "MoveToNextWord": "w",
+    "MoveToLineStart": "0", "MoveToLineEnd": "$", "MoveToBottom": "G",
+    "Insert": "i", "Normal": "Escape", "Visual": "v", "VisualLine": "V", "VisualBlock": "C-v",
+}
+VIM = {"Left": "<Left>", "Right": "<Right>", "Up": "<Up>", "Down": "<Down>", "Escape": "<Esc>", "Space": " ", "<": "<lt>"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--check", action="store_true")
+    choice.add_argument("--write", action="store_true")
+    options = parser.parse_args()
+    shutil.rmtree(WORK, ignore_errors=True)
+    WORK.mkdir(parents=True)
+    (WORK / "play.lua").write_text(PLAY)
+    record_red.WORK = WORK
+    rows = [line.split("\t") for line in (KEPT / "as-keys.tsv").read_text().splitlines()[1:]]
+    listed = [(file, name) for file, name, _ in rows]
+    special = {(file, name): dict(part.split("=", 1) for part in keys.split(" ; ") if part) for file, name, keys in rows}
+    shared = json.loads((KEPT / "configs.json").read_text())
+    files = {name: [json.loads(line) for line in (KEPT / f"{name}.jsonl").read_text().splitlines()] for name, _ in listed}
+    old = {(file, name): next(each for each in files[file] if each["name"] == name) for file, name in listed}
+
+    config = compare.default_config()
+    asked, groups = {}, {}
+    for key, recording in old.items():
+        ask = copy.deepcopy(recording)
+        for part in ("config", "theme"):
+            ask["start"][part] = shared.get(ask["start"][part])
+        ask["start"]["config"] = ask["start"]["config"] or {"keys": config["keys"], "theme": config["theme"]}
+        typed = copy.deepcopy(ask)
+        typed["start"]["config"]["keys"] = config["keys"]
+        steps = typed_steps(recording, special[key])
+        typed["steps"] = [{"input": each, "screen": [], "state": {}} for step in steps for each in step]
+        groups[key] = [len(step) for step in steps]
+        asked[key] = (ask, typed)
+    with_actions = play({key: ask for key, (ask, _) in asked.items()}, "actions")
+    with_keys = play({key: typed for key, (_, typed) in asked.items()}, "keys")
+
+    wrong = 0
+    new = {}
+    for key, recording in old.items():
+        ones = merged(recording, recording, [1] * len(recording["steps"]))
+        if ones != recording:
+            wrong += 1
+            print(f"{key[1]}: merging changes the recording itself")
+        new[key] = merged(recording, with_keys[key], groups[key])
+        if new[key] != recording and with_actions[key]["steps"] != recording["steps"]:
+            wrong += 1
+            print(f"{key[1]}: with red's own keys, the actions give other values than before")
+    if wrong:
+        raise SystemExit(f"{wrong} of {len(old)} recordings can't be changed this way.")
+    for key, recording in old.items():
+        report(key, recording, new[key], typed_steps(recording, special[key]))
+    if options.write:
+        for file, recordings in files.items():
+            lines = [json.dumps(new.get((file, each["name"]), each), ensure_ascii=False, sort_keys=True) + "\n" for each in recordings]
+            (KEPT / f"{file}.jsonl").write_text("".join(lines))
+        return
+    changes = sum(new[key] != old[key] for key in old)
+    print(f"{len(old) - changes} of {len(old)} recordings have the values of the keys.")
+    raise SystemExit(changes > 0)
+
+
+def typed_steps(recording, special):
+    """For each step the inputs that stand for its own."""
+    mode, steps = recording["start"]["state"]["mode"], []
+    for number, step in enumerate(recording["steps"], 1):
+        keys = special.get(str(number))
+        steps.append([compare.event(key) for key in keys.split()] if keys else keys_of(step["input"], mode))
+        mode = step.get("state", {}).get("mode", mode)
+    return steps
+
+
+def keys_of(given, mode):
+    action = given.get("action")
+    typing = isinstance(action, dict) and "InsertCharAtCursorPos" in action
+    if typing != (mode == "Insert") and action not in ("MoveDown", "MoveUp", "MoveLeft", "MoveRight", {"EnterMode": "Normal"}):
+        return [given]
+    if isinstance(action, dict) and "InsertCharAtCursorPos" in action:
+        return [compare.event(action["InsertCharAtCursorPos"].replace(" ", "Space"))]
+    if isinstance(action, dict) and "EnterMode" in action:
+        action = action["EnterMode"]
+    if not isinstance(action, str) or action not in KEYS:
+        return [given]
+    return [compare.event(key) for key in KEYS[action].split()]
+
+
+def play(recordings, label):
+    folder = WORK / f"asked-{label}"
+    folder.mkdir()
+    files = {key: folder / f"{'.'.join(key)}.json" for key in recordings}
+    for key, recording in recordings.items():
+        files[key].write_text(json.dumps(recording))
+    into = record_red.replay_all(compare.REPLAY, list(files.values()), label)
+    return {key: json.loads((into / file.name).read_text()) for key, file in files.items()}
+
+
+def merged(recording, played, groups):
+    """The recording's inputs with the played values. `groups` says how many played steps belong to each input."""
+    styles, numbers = [], {}
+
+    def own(row):
+        for part in row["styles"]:
+            if part[1] not in numbers:
+                numbers[part[1]] = len(styles)
+                styles.append(played["styles"][part[1]])
+        return row | {"styles": [[cells, numbers[style]] for cells, style in row["styles"]]}
+
+    start = recording["start"] | {"screen": [own(row) for row in played["start"]["screen"]]}
+    state, rows = copy.deepcopy(start["state"]), {row["y"]: row for row in played["start"]["screen"]}
+    steps, at = [], 0
+    for step, count in zip(recording["steps"], groups):
+        before, shown = copy.deepcopy(state), dict(rows)
+        for each in played["steps"][at:at + count]:
+            apply(state, each.get("state", {}))
+            rows |= {row["y"]: row for row in each.get("screen", [])}
+        last = played["steps"][at + count - 1]
+        changed = [own(row) for y, row in sorted(rows.items()) if shown.get(y) != row]
+        steps.append({key: last[key] for key in last if key not in ("input", "screen", "state")}
+                     | {"input": step["input"], "state": difference(before, state)} | ({"screen": changed} if changed else {}))
+        at += count
+    return recording | {"start": start, "steps": steps, "styles": styles}
+
+
+def apply(state, changes):
+    for name, value in changes.items():
+        if name == "buffers" and isinstance(value, dict):
+            for index, part in value.items():
+                state[name][int(index)] |= part
+        else:
+            state[name] = copy.deepcopy(value)
+
+
+def difference(before, now):
+    """Like changed_parts in tools/recorder/red.rs."""
+    changed = {}
+    for name, value in now.items():
+        if before.get(name) == value:
+            continue
+        old = before.get(name)
+        if name == "buffers" and len(old) == len(value):
+            value = {str(i): difference(*pair) for i, pair in enumerate(zip(old, value)) if pair[0] != pair[1]}
+        changed[name] = copy.deepcopy(value)
+    return changed
+
+
+def report(key, old, new, typed):
+    lines, said = [], {}
+    before, after = copy.deepcopy(old["start"]["state"]), copy.deepcopy(new["start"]["state"])
+    for i, (was, now) in enumerate(zip(old["steps"], new["steps"]), 1):
+        apply(before, was.get("state", {}))
+        apply(after, now.get("state", {}))
+        for name in sorted(before.keys() | after.keys()):
+            change = told(name, before.get(name), after.get(name)) if before.get(name) != after.get(name) else ""
+            if change != said.get(name, ""):  # A step only names what differs in another way than one step earlier.
+                given = json.dumps(was["input"].get("action", was["input"]), ensure_ascii=False)[:60]
+                lines.append(f"  step {i} {given} {name}: {change or 'as before'}")
+            said[name] = change
+        if was.get("result") != now.get("result"):
+            lines.append(f"  step {i} result: {was.get('result')} -> {now.get('result')}")
+    print("\t".join(key) + ("" if lines else "\tnothing changes"))
+    print("\n".join(lines + neovim(old, new, typed)))
+
+
+def told(name, before, after):
+    if name == "registers":
+        names = [each for each in sorted(before.keys() | after.keys()) if before.get(each) != after.get(each)]
+        return ", ".join(f"[{each}] {json.dumps(before.get(each), ensure_ascii=False)} -> {json.dumps(after.get(each), ensure_ascii=False)}" for each in names)
+    if name in ("buffers", "windows"):
+        pairs = [difference(old, new) if name == "buffers" else {part: new[part] for part in new if old[part] != new[part]}
+                 for old, new in zip(before, after)]
+        befores = [{part: old[part] for part in changes} for old, changes in zip(before, pairs)]
+        return f"{json.dumps(befores, ensure_ascii=False)} -> {json.dumps(pairs, ensure_ascii=False)}"
+    return f"{json.dumps(before, ensure_ascii=False)} -> {json.dumps(after, ensure_ascii=False)}"
+
+
+def neovim(old, new, typed):
+    """Compares text, cursor, mode and registers with Neovim's after every step, as long as each input has a key."""
+    if len(old["start"]["buffers"]) != 1:
+        return ["  Neovim: not comparable, two buffers"]
+    script, after, states = [], copy.deepcopy(new["start"]["state"]), []
+    for step, keys in zip(new["steps"], typed):
+        apply(after, step.get("state", {}))
+        names = [vim_key(each) for each in keys]
+        if None in names:
+            break
+        script.append("".join(names))
+        states.append(copy.deepcopy(after))
+    if not script:
+        return ["  Neovim: not comparable, the first step has no key"]
+    name, text = old["start"]["buffers"][0]
+    asked = {"name": name, "text": text, "registers": old["start"]["state"]["registers"], "steps": script}
+    try:
+        told = subprocess.run(["nvim", "--headless", "-u", "NONE", "-i", "NONE", "-l", str(WORK / "play.lua")],
+                              input=json.dumps(asked),
+                              capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return [f"  Neovim hangs with {script}"]
+    if told.returncode or not told.stdout.strip():
+        return [f"  Neovim failed: {told.stderr[:300]}"]
+    lines = []
+    for i, (red, vim) in enumerate(zip(states, json.loads(told.stdout)), 1):
+        window = red["windows"][red["active_window"]]
+        mine = {"text": red["buffers"][0]["text"].removesuffix("\n"), "mode": red["mode"], "line": window["vtop"] + window["cy"] + 1}
+        for name in '"-1':
+            kept = red["registers"].get(name) or {"text": None}
+            # Neovim's blocks have no line break at the end.
+            mine[name] = kept["text"].removesuffix("\n") if kept.get("kind") == "Blockwise" else kept["text"]
+        for name, value in mine.items():
+            if value != vim[name]:
+                lines.append(f"  Neovim differs at step {i}, {name}: {json.dumps(value, ensure_ascii=False)} in red, {json.dumps(vim[name], ensure_ascii=False)} in Neovim")
+    end = "" if len(script) == len(new["steps"]) else f", up to step {len(script)}, the next one has no key"
+    return lines or [f"  Neovim: the same text, line, mode and registers{end}"]
+
+
+def vim_key(given):
+    key = given.get("event", {}).get("Key")
+    if not key:
+        return None
+    code = key["code"]
+    name = code["Char"] if isinstance(code, dict) else {"Esc": "Escape"}.get(code, code)
+    if key["modifiers"] == "CONTROL":
+        return f"<C-{name}>"
+    return VIM.get(name, name)
+
+
+PLAY = """
+local asked = vim.json.decode(io.read('a'))
+local vim_ = vim.fn.jobstart({ 'nvim', '--embed', '--headless', '-u', 'NONE', '-i', 'NONE', '-n' }, { rpc = true })
+local function ask(name, ...) return vim.rpcrequest(vim_, 'nvim_' .. name, ...) end
+local modes = { n = 'Normal', i = 'Insert', v = 'Visual', V = 'VisualLine', ['\\22'] = 'VisualBlock' }
+ask('ui_attach', 80, 24, vim.empty_dict())
+ask('exec2', 'set shiftwidth=4 expandtab autoindent undolevels=-1 clipboard= cmdheight=9 noswapfile', {})
+if asked.name ~= vim.NIL then ask('exec2', 'filetype indent on | file ' .. asked.name .. ' | filetype detect', {}) end
+ask('buf_set_lines', 0, 0, -1, true, vim.split(asked.text:gsub('\\n$', ''), '\\n'))
+ask('exec2', 'set undolevels=1000', {})
+for name, kept in pairs(asked.registers) do
+  local lines = vim.split(kept.text:gsub('\\n$', ''), '\\n')
+  ask('call_function', 'setreg', { name, lines, ({ Charwise = 'v', Linewise = 'V', Blockwise = '\\22' })[kept.kind] })
+end
+local told = {}
+for _, keys in ipairs(asked.steps) do
+  ask('input', keys)
+  local now = { mode = ask('eval', 'mode()'), line = ask('eval', "line('.')") }
+  now.mode = modes[now.mode] or now.mode
+  now.text = table.concat(ask('buf_get_lines', 0, 0, -1, true), '\\n')
+  for _, name in ipairs({ '"', '-', '1' }) do
+    local kept = ask('eval', "getreg('" .. name .. "')")
+    now[name] = kept ~= '' and kept or vim.NIL
+  end
+  told[#told + 1] = now
+end
+io.write(vim.json.encode(told))
+"""
+
+if __name__ == "__main__":
+    main()

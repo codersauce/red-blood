@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Checks what --resume does with a journal it can't repeat, and which old sessions the clean-up leaves alone.
+
+    tools/check-recovery
+
+These are the tests under "Crashes" in PLAN.md that tools/crash-red doesn't cover. They run the real ./red-blood in a
+terminal of its own with an empty home. The files stay in .rust/check-recovery.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("crash_red", str(ROOT / "tools/crash-red"))
+crash = importlib.util.module_from_spec(importlib.util.spec_from_loader("crash_red", loader))
+loader.exec_module(crash)
+WORK = ROOT / ".rust/check-recovery"
+RED = ROOT / "red-blood"
+TRAPPING = WORK / "red-trapping"  # A copy of the port that traps on a record of a kind it doesn't know.
+OBSERVER = "held, config_dir, ids, move snapshot, { _ => () }"
+TRAP = "held, config_dir, ids, move snapshot, { step => if step is .UnknownRecord(_) { assert false } }"
+HEADER = struct.Struct("<4sIQQQQQI")  # Magic, version, stream (high, low, base generation), sequence, size and flags.
+KEPT = 20  # The clean sessions that the clean-up keeps.
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x82F63B78 if crc & 1 else 0)
+    return struct.pack("<I", crc ^ 0xFFFFFFFF)
+
+
+def last_frame(journal):
+    """The header and the payload of the last record in a journal. Checks every checksum on the way."""
+    at = 0
+    while at < len(journal):
+        header = journal[at:at + HEADER.size]
+        fields = HEADER.unpack(header)
+        start = at + HEADER.size + 4
+        payload = journal[start:start + fields[6]]
+        at = start + fields[6] + 4
+        assert journal[start - 4:start] == crc32c(header) and journal[at - 4:at] == crc32c(payload), "the layout of the journal changed"
+    return fields, payload
+
+
+def add_record(path, payload):
+    """Appends an intact record with this payload, or with that of the last one."""
+    fields, last = last_frame(path.read_bytes())
+    payload = last if payload is None else payload
+    header = HEADER.pack(*fields[:5], fields[5] + 1, len(payload), fields[7])
+    with path.open("ab") as journal:
+        journal.write(header + crc32c(header) + payload + crc32c(payload))
+
+
+def opened(home, *args, binary=RED):
+    window = crash.Window(binary, home, *args)
+    assert window.wait_for(rb"NORMAL"), f"red shows no text: {window.seen[-300:]!r}"
+    window.read(0.2)
+    return window
+
+
+def the_session(config):
+    folders = [folder for folder in (config / "sessions").iterdir() if (folder / "journal").exists()]
+    assert len(folders) == 1, folders
+    return folders[0]
+
+
+def type_and_die(home, file):
+    window = opened(home, str(file))
+    window.type("ihello \x1b[27u")
+    window.read(0.5)
+    window.end()
+
+
+def journal_that_fails(name, payload, crashes):
+    """The first --resume traps if it's the copy, and the next one shows the snapshot and keeps the journal."""
+    home = WORK / name
+    config, file = crash.empty_home(home)
+    type_and_die(home, file)
+    session = the_session(config)
+    add_record(session / "journal", payload)
+    journal = (session / "journal").read_bytes()
+    snapshot = (session / "latest.json").read_bytes()
+    if crashes:
+        window = crash.Window(TRAPPING, home, "--resume")
+        status = window.end(None)
+        assert status is not None and os.WEXITSTATUS(status) == 101, f"the copy ended with {status}: {window.seen[-300:]!r}"
+        assert crash.NOTICE.encode() in window.seen, "the crash notice is missing"
+        assert (session / "journal").read_bytes() == journal, "the crash changed the journal"
+        assert not list((config / "failed-journals").glob("*")), "the journal was set aside too early"
+    window = opened(home, "--resume")
+    assert b"Recovered snapshot generation" in window.seen, "nothing says that later edits are missing"
+    archives = list((config / "failed-journals").iterdir())
+    assert len(archives) == 1, archives
+    kept = [path.read_bytes() for path in archives[0].iterdir()]
+    assert journal in kept and snapshot in kept, "the journal or its snapshot was changed or not kept"
+    text = crash.written(window, home / "resumed")
+    assert text == crash.START, f"the snapshot shows {text!r}"
+    window.type(":q!\r")
+    window.end(None)
+    window = opened(home, "--resume")
+    assert crash.written(window, home / "again") == crash.START and len(list((config / "failed-journals").iterdir())) == 1
+    window.end()
+
+
+def old_sessions():
+    """An open session and an ended one with unsaved edits stay, though both are older than the newest 20 clean ones."""
+    home = WORK / "sessions"
+    config, file = crash.empty_home(home)
+    folders = config / "sessions"
+
+    def owners():
+        return {path.parent.name for path in folders.glob("*/latest.json")}
+
+    def new_one(before):
+        added = owners() - before
+        assert len(added) == 1, added
+        return added.pop()
+
+    def start_and_quit():
+        before = owners()
+        window = opened(home, str(file))
+        window.type(":q\r")
+        assert window.end(None) == 0
+        return new_one(before)
+
+    first = start_and_quit()
+    before = owners()
+    open_window = opened(home, str(file))
+    still_open = new_one(before)
+    before = owners()
+    type_and_die(home, file)
+    unsaved = new_one(before)
+    clean = [first] + [start_and_quit() for _ in range(KEPT + 3)]
+    left = owners()
+    assert first not in left, "the oldest clean session was never removed"
+    assert still_open in left, "the clean-up removed an open session"
+    assert unsaved in left, "the clean-up removed unsaved edits"
+    assert len(left & set(clean)) in (KEPT, KEPT + 1), f"{len(left & set(clean))} clean sessions are left"
+
+    open_window.end()  # Without unsaved edits, so it's an ordinary old session from here on.
+    start_and_quit()
+    end = time.time() + 5
+    while still_open in owners() and time.time() < end:
+        time.sleep(0.05)
+    assert still_open not in owners(), "the session that was open is never removed"
+    assert unsaved in owners(), "the clean-up removed unsaved edits"
+    window = opened(home, "--resume")
+    assert crash.written(window, home / "resumed") == "hello " + crash.START, "--resume doesn't show the unsaved edits"
+    window.end()
+
+
+def main():
+    WORK.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(["blood", "build", "red", "-o", "red-blood"], cwd=ROOT, check=True, capture_output=True, text=True)
+        crash.build_changed(TRAPPING, "red/startup.blood", OBSERVER, TRAP)
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"The build failed:\n{error.stderr[-2000:]}")
+    unknown = struct.pack("<QB", 0, 255)
+    tests = {
+        "a record that crashes the replay": lambda: journal_that_fails("crashes", unknown, True),
+        "a record of an unknown kind": lambda: journal_that_fails("unknown", unknown, False),
+        "a record that doesn't fit the text": lambda: journal_that_fails("twice", None, False),
+        "old sessions that have to stay": old_sessions,
+    }
+    failed = 0
+    for name, test in tests.items():
+        try:
+            test()
+            print(f"ok: {name}", flush=True)
+        except Exception as error:  # Every kind of failure belongs in the report.
+            failed += 1
+            print(f"failed: {name}: {type(error).__name__}: {error}", flush=True)
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()

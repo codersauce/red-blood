@@ -9,6 +9,11 @@ priv struct EditorLife {
     /// Typed at the start of the buffer in Insert mode.
     priv typed: str = ""
     priv leaves_insert: bool = true
+    priv undoes: bool = false
+    /// What the writer answers instead of saving the first snapshot.
+    priv refusal: Option<red.session.Error> = .None
+    /// An earlier start set the journal aside.
+    priv falls_back: bool = false
 }
 
 priv fn live_once(
@@ -28,7 +33,7 @@ priv fn live_in_host(
 ) -> str needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
     let services = input_services()
     services.session = .Some(host)
-    let editor = if life.resumes { resumed_editor(services, config)? } else { fresh_editor(services, config)? }
+    let editor = if life.resumes { resumed_editor(services, config, life.falls_back)? } else { fresh_editor(services, config)? }
     if !life.draws { return editor.documents.buffers[0].contents() }
 
     let requests: view std.sync.Channel<WriterRequest> = host.requests
@@ -36,11 +41,15 @@ priv fn live_in_host(
     defer std.sync.Sink.release(move replies)
     assert requests.try_send(.Start(host.writer()?)).is_ok()
     scope {
-        let task = fork { write_whole_snapshots(requests, replies) }
+        let task = fork {
+            if life.refusal is .Some(cause) { refuse_snapshot(requests, replies, cause) }
+            else { write_whole_snapshots(requests, replies) }
+        }
         defer std.tasks.Task.join_ok(move task)
         defer requests.close()
         start_session_after_draw(mut editor, services)?
         if !life.typed.is_empty() { type_at_start(mut editor, services, life) }
+        if life.undoes { let _ = editor.execute(.Edits(.Undo), services)? }
         editor.documents.buffers[0].contents()
     }
 }
@@ -59,13 +68,14 @@ priv fn fresh_editor(
 
 priv fn resumed_editor(
     services: Services,
-    config: std.path.OsPath
+    config: std.path.OsPath,
+    falls_back: bool
 ) -> Editor needs { RestartHost, std.r#test.Asserts } fails { Error } {
     let root = config.join_str("sessions")
     let (claim, base) = red.session.SessionStore.resume_for_editor(root) catch { error => fail session_error(error) }
     let recovered = try recover_session_journal(claim, config, services.buffer_ids, move base, { _ => () })
     let assert .Ok((snapshot, first)) = move recovered
-    assert !(first is .Archived { .. })
+    assert (first is .Archived { .. }) == falls_back
     let editor = {
         errdefer red.session.EditorClaim.release(move claim) ?? ()
         Editor.test_with_size(
@@ -73,9 +83,23 @@ priv fn resumed_editor(
             move buffers_from_session_snapshot(services.buffer_ids, snapshot)
         )?
     }
-    let assert .Some(binding) = snapshot.journal
-    editor.set_session_store(services, move claim, config, root, .Some(binding), move first)?
+    let binding: Option<view red.session.JournalCheckpoint> =
+        if snapshot.journal is .Some(saved) { .Some(saved) } else { .None }
+    editor.set_session_store(services, move claim, config, root, binding, move first)?
     editor
+}
+
+priv fn refuse_snapshot(
+    requests: std.sync.Channel<WriterRequest>,
+    replies: std.sync.Sink<WriterReply>,
+    cause: red.session.Error
+) {
+    defer replies.close()
+    while (try requests.recv()) is .Ok(request) {
+        let .Snapshot(job) = request else { continue }
+        let refused = SnapshotReply { ticket: job.ticket, outcome: .Failed(cause.clone()) }
+        if replies.send(.Snapshot(move refused)).is_err() { return }
+    }
 }
 
 priv fn type_at_start(
@@ -116,6 +140,37 @@ test "session the older snapshot repeats an insertion that a crash left open" {
 
         let latest = config.join_str("sessions").join_str("editor-twice").join_str("latest.json")
         std.sys.Fs.write(latest.to_str_lossy(), b"")?
-        assert live_once(config, EditorLife {})? == "two one value\n"
+        assert live_once(config, EditorLife { draws: false })? == "two one value\n"
+        assert live_once(config, EditorLife { undoes: true })? == "one value\n"
+    }
+}
+
+test "session a disk that refuses the first snapshot costs nothing" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        let refused = red.session.Error.Io(std.sys.IoError { path: "latest.json", kind: .Other(std.os.ENOSPC) })
+        for _ in 0..2 {
+            let assert .Err(error) = try live_once(config, EditorLife { refusal: .Some(refused.clone()) })
+            assert error.message.starts_with("latest.json: ")
+        }
+        assert live_once(config, EditorLife {})? == "one value\n"
+    }
+}
+
+test "session a text that no snapshot can hold gives way to the last one" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        let large = red.session.Error.Invalid("too large")
+        assert (try live_once(config, EditorLife { refusal: .Some(large) })).is_err()
+        assert live_once(config, EditorLife { falls_back: true })? == "value\n"
+        assert live_once(config, EditorLife {})? == "value\n"
     }
 }

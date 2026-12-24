@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork, the pilot, phase 2 and steps 3a and 3b are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Step 3c is under way, and 3d follows without a stop. [STATUS.md](STATUS.md) says what's running and what comes next.
+**Status:** approved on 2026-12-23. The groundwork, the pilot, phase 2 and steps 3a and 3b are finished. Steps 3c and 3d are under way. [STATUS.md](STATUS.md) says what's running and what comes next.
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
@@ -515,7 +515,7 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - `red.filetype` takes 7 to 8 µs for a known extension, and Rust 5. When it depends on the text, it's faster: 19 to 25 µs, and Rust 35 to 41.
 - **If we stop here,** each library is useful to other Blood programs.
 
-**Result (2026-12-23).** All 16 libraries and packages are finished, and nothing in them is unfinished code. They pass their recordings on macOS and Linux arm64. Linux x86-64 hasn't been checked.
+**Result (2026-12-23).** All 16 libraries and packages are finished, and nothing in them is unfinished code. They pass their recordings on macOS, Linux arm64 and, since 2026-12-24, Linux x86-64 (commit `76b7862`).
 
 **The jobs.** 34 jobs for the libraries and 3 for the two small ideas:
 
@@ -757,6 +757,13 @@ From steps 3a and 3b:
 - The log file gets opened again for each entry, so after a rotation the port writes to the new file.
 - Colors that get blended can differ by one step of 256 from Rust red on macOS, because Apple's `powf` rounds two values differently. On Linux both agree.
 - In very big files, comparing two versions of a text can run out of its time earlier, and then shows one large change instead of several small ones.
+
+From steps 3c and 3d:
+
+- Editing actions from the palette, a plugin or your own key bindings do what the same keys do (improvement 9). They also fill the registers `-` and `1`, and end Visual mode. If a line is too short for `ReplaceCharsAtCursor`, nothing happens and nothing is said, as after `9rx`.
+- Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
+- If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
+- A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
 
 From phase 5:
 

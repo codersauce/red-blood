@@ -232,6 +232,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:28013` | While an agent's spinner turns, red saves the whole session again every five seconds, even without a change. The port only saves what changed (improvement 28). |
 | `src/editor.rs`, file watching | If another program changes a file between the moment red reads it and the moment it notes the file's state, red doesn't notice. The moment is very short. |
 | `src/editor.rs`, saved workspaces | A file with exactly one undo step, saved and closed with the workspace, comes back without its undo history. |
+| `src/editor.rs:12858` | Recording a macro leaves out the Delete key, although red understands `<Delete>` when it plays one. |
+| `src/buffer/history.rs:46` | In a read-only preview, a refused replacement can still end up in the undo history. The editor turns previews away before that, so I found no way to get there. |
+| `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
@@ -329,7 +332,7 @@ None of them loses work, and the port does the same unless noted.
 
 - **Where:** `src/event/source/unix/mio.rs`. It then reads from `/dev/tty`, which macOS's kqueue refuses.
 - **What happens:** the first read ends with "Failed to initialize input reader". So something like `git diff | red` can't work on a Mac.
-- **Status:** confirmed with crossterm alone. Not tried in red.
+- **Status:** confirmed with crossterm alone, and with red 0.17.0: started with stdin from `/dev/null`, it ends with that message.
 - **The port** reads the keys, because it waits with `poll` and not with kqueue. Checked on this Mac with stdin from `/dev/null`: raw mode, letters and arrow keys work.
 
 ### trash 5.2.6: moving to a trash on another file system can lose changes
