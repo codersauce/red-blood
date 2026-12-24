@@ -1,0 +1,87 @@
+// Single-program tar.gz and zip extraction from src/update.rs.
+// Archive paths never become filesystem paths. Only the open staging file receives data.
+namespace red.update
+
+priv const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024
+// Bound the decoder and tar reader's working buffers independently of binary size.
+priv const BLOCK_BYTES: u64 = 64 * 1024
+
+priv struct TarInput {
+    priv decoder: std.compress.gzip.Decoder
+    priv offset: u64 = 0
+    priv block: Vec<u8> = []
+}
+
+priv fn extract_binary(
+    archive: [u8],
+    output: std.os.Fd
+) needs { std.sys.Fs } fails { Error } {
+    if std.os.windows() { extract_zip(archive, output)? } else { extract_tar(archive, output)? }
+}
+
+priv fn extract_tar(archive: [u8], output: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let input = TarInput { decoder: std.compress.gzip.Decoder.with_options(.{ max_out: std.u64.MAX }) }
+    let reader = tar.Reader.with_options(tar.Options.raw())
+    let found = false
+    let written: u64 = 0
+    loop {
+        let step = reader.next() catch { error => fail problem("$error") }
+        match step {
+            .NeedMore => feed_tar(mut reader, mut input, archive)?,
+            .Entry(header) => {
+                if header.path != "red" && header.path != "./red" {
+                    fail problem("release archive did not contain red")
+                }
+                if found { fail problem("release archive contains duplicate red binaries") }
+                if header.kind != .Regular { fail problem("release archive red entry is not a regular file") }
+                if header.size > MAX_BINARY_BYTES { fail problem("release archive red binary is too large") }
+                found = true
+            },
+            .Data { at, len } => {
+                if len > MAX_BINARY_BYTES - written { fail problem("release archive red binary is too large") }
+                std.sys.Fs.write_all(output, reader.buffer()[at..at + len]) catch { error => fail io_error(error) }
+                written += len
+            },
+            .EntryEnd => (),
+            .End => break,
+        }
+    }
+    if !found { fail problem("release archive did not contain red") }
+}
+
+priv fn feed_tar(mut reader: tar.Reader, mut input: TarInput, archive: [u8]) fails { Error } {
+    // Drain a full step before queuing more compressed data.
+    let drain = input.block.len() == BLOCK_BYTES
+    input.block.clear()
+    if input.offset < archive.len() {
+        let end = if drain { input.offset } else { std.num.min(input.offset + BLOCK_BYTES, archive.len()) }
+        let _ = input.decoder.push_bounded(archive[input.offset..end], BLOCK_BYTES, mut input.block) catch {
+            error => fail problem("$error")
+        }
+        input.offset = end
+    } else {
+        let _ = input.decoder.finish_bounded(BLOCK_BYTES, mut input.block) catch { error => fail problem("$error") }
+    }
+    if !input.block.is_empty() { reader.push(input.block) }
+    if input.decoder.is_finished() { reader.finish() }
+}
+
+priv fn extract_zip(bytes: [u8], output: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let options = zip.Options { max_archive_bytes: MAX_ARCHIVE_BYTES, max_inflate_bytes: MAX_BINARY_BYTES }
+    let archive = zip.Archive.from_bytes_with(bytes, options) catch { error => fail problem("$error") }
+    let entries = archive.entries()
+    if entries.is_empty() { fail problem("release archive did not contain red.exe") }
+    for i in 0..entries.len() {
+        let entry: view zip.Entry = entries[i]
+        if entry.path != "red.exe" { fail problem("release archive did not contain red.exe") }
+        if i != 0 { fail problem("release archive contains duplicate red.exe binaries") }
+        // Unix type bits and DOS directory attributes are independent of the name.
+        let kind = (entry.external_attrs >> 16) & 0o170000
+        if (kind != 0 && kind != 0o100000) || entry.external_attrs & 0x10 != 0 {
+            fail problem("release archive red.exe entry is not a regular file")
+        }
+        if entry.uncompressed_size > MAX_BINARY_BYTES { fail problem("release archive red.exe is too large") }
+    }
+    let data = archive.bytes_at(0, options) catch { error => fail problem("$error") }
+    std.sys.Fs.write_all(output, data) catch { error => fail io_error(error) }
+}
