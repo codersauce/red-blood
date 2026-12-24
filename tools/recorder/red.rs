@@ -84,7 +84,7 @@ pub enum Input {
     /// One round of background work.
     Background,
     /// A stand-in language server writes a message, and a round of background work follows. `to` is the number of the
-    /// request it answers, in the order red sent them to this server, from 1.
+    /// request it answers, in the order red sent them to this server, from 1. A session can ask for the last one with 0.
     Server {
         server: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,6 +471,8 @@ impl Editor {
             Input::Lookup(event) => self.test_handle_event_with_runtime(event, &Runtime::new()).map(|_| ()),
             Input::Background => self.test_service_background().await,
             Input::Server { server, to, message } => {
+                let to = to.map(|to| if to == 0 { scripted::asked(server) } else { to });
+                let input = Input::Server { server, to, message: message.clone() };
                 scripted::say(server, message, to).await;
                 self.background_after(input).await
             }
