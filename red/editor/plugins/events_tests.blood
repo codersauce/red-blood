@@ -1,0 +1,456 @@
+// Plugin observations from src/editor.rs and the Rust recorder's plugins/requests.jsonl.
+namespace red.editor
+
+priv fn event_recording(name: str) -> std.json.Value needs { std.sys.Fs } fails { Error, std.json.Bad } {
+    let data = read_fixture("plugins/requests.jsonl")?
+    for line in data.lines() {
+        if recording_name(line) is .Some(found) && found == name { return std.json.Value.parse(line)? }
+    }
+    fail Error { message: "Missing plugin recording $name" }
+}
+
+priv fn event_probe(record: std.json.Value, key: str) -> std.json.Value fails { NotFound } {
+    let .List(steps) = record.get("steps")? else { fail NotFound {} }
+    for i in 0..steps.len() {
+        let .Some(state) = steps[i].get_view("state") else { continue }
+        let .Some(storage) = state.get_view("storage") else { continue }
+        if storage.get_view("probe:$key") is .Some(value) { return value.to_owned() }
+    }
+    fail NotFound {}
+}
+
+priv fn event_editor(
+    services: Services,
+    record: std.json.Value
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error, NotFound } {
+    let initial = record.get("start")?.get("buffers")?.at(0)?
+    let assert .Some(name) = initial.at(0)?.as_str()
+    let assert .Some(text) = initial.at(1)?.as_str()
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .Some(move name), move text)
+    Editor.test_with_size(
+        services, 80, 24, move red.config.Config.default(), move red.theme.Theme.default(), [move buffer]
+    )?
+}
+
+test "plugin answers include every wrapped row, indentation key and window alias" {
+    let record = provide { std.sys.Host } { event_recording("answers")? }
+    provide { InputTestHost } {
+        let editor = event_editor(input_services(), record)?
+        let viewport = plugin_viewport(mut editor)
+        let payload = plugin_viewport_layout_payload(viewport)
+        let expected = event_probe(record, "0005 editor.viewport")?.at(0)?
+        assert sorted_json(with_member(payload, "request_id", plugin_number(4))) == sorted_json(expected)
+
+        let windows = plugin_windows_in(editor, "/private/tmp/red/plugins", .None)
+        let answer = event_probe(record, "0006 editor.windows")?.at(0)?
+        assert sorted_json(plugin_windows_payload(windows, .None)) == sorted_json(answer)
+    }
+}
+
+test "plugin viewport indentation key ignores text but tracks guide geometry" {
+    // src/editor.rs:40263
+    provide { InputTestHost } {
+        let editor = core_editor(input_services(), "root\n    value\n    \n    next\n")?
+        let assert .Some(original) = plugin_viewport(mut editor).layout
+        editor.documents.buffers[0].insert_str(9, 1, "x")
+        let assert .Some(content) = plugin_viewport(mut editor).layout
+        assert content.revision != original.revision
+        assert content.indentation_key == original.indentation_key
+        editor.documents.buffers[0].insert_str(0, 1, " ")
+        let assert .Some(indent) = plugin_viewport(mut editor).layout
+        assert indent.indentation_key != original.indentation_key
+        editor.documents.buffers[0].insert_str(4, 2, "x")
+        let assert .Some(blank) = plugin_viewport(mut editor).layout
+        assert blank.indentation_key != indent.indentation_key
+    }
+}
+
+priv fn event_plugins(topics: [str]) -> Plugins {
+    let facts = PluginFacts {
+        revision: 0, commands: [], registrations: [], pending: [], stopped: [],
+        topics: [], pending_owners: [], receives_all_events: false,
+        status: [], status_left: [], status_right: []
+    }
+    for topic in topics {
+        let owners: Set<str> = []
+        owners.insert("probe")
+        facts.topics.insert(topic.clone(), move owners)
+    }
+    let plugins = Plugins.default()
+    plugins.facts = .Some(move facts)
+    plugins.cwd = .Some("/private/tmp/red/plugins")
+    move plugins
+}
+
+priv fn check_event_probe(
+    record: std.json.Value,
+    key: str,
+    note: PluginNote
+) needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Event(event) = note
+    let topic = plugin_event_topic(event)
+    assert key.ends_with(" $topic")
+    assert sorted_json(plugin_event_payload(event)) == sorted_json(event_probe(record, key)?)
+}
+
+test "plugin split publishes focus then layout then viewport after storing all views" {
+    let record = provide { std.sys.Host } { event_recording("edits_in_two_windows")? }
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = event_editor(services, record)?
+        let plugins = event_plugins([
+            "window:focused", "window:layout_changed", "viewport:changed", "cursor:moved"
+        ])
+        let before = event_snapshot(editor.documents, editor.screen, editor.mode())
+        let id = current_buffer(editor.documents).id()
+        assert split_document(mut editor.documents, editor.settings, mut editor.syntax,
+            mut editor.screen, services.window_ids, id, false)
+        let split = event_snapshot(editor.documents, editor.screen, editor.mode())
+        note_editor_event_changes(mut editor, mut plugins, move before, split,
+            "SplitHorizontal", .CheckForChanges, false)
+        let notes = take_plugin_notes(mut plugins)
+        assert notes.len() == 6
+        assert notes[0] is .Snapshot(.Viewport(_))
+        assert notes[1] is .Snapshot(.Windows(_))
+        assert notes[2] is .Snapshot(.EditorInfo(_))
+        check_event_probe(record, "0002 window:focused", notes[3])?
+        check_event_probe(record, "0003 window:layout_changed", notes[4])?
+        check_event_probe(record, "0004 viewport:changed", notes[5])?
+
+        place_cursor_snapshot(mut editor.screen, red.text.undo.CursorSnapshot.new(0, 39, 29))
+        let bottom = event_snapshot(editor.documents, editor.screen, editor.mode())
+        note_editor_event_changes(mut editor, mut plugins, move split, bottom,
+            "MoveToBottom", .CheckForChanges, false)
+        let motion = take_plugin_notes(mut plugins)
+        assert motion.len() == 4
+        assert motion[0] is .Snapshot(.Focus { .. })
+        assert motion[1] is .Snapshot(.Viewport(_))
+        check_event_probe(record, "0005 cursor:moved", motion[2])?
+        check_event_probe(record, "0006 viewport:changed", motion[3])?
+    }
+}
+
+test "plugin search and mode aliases keep the recorded order" {
+    let record = provide { std.sys.Host } { event_recording("searching")? }
+    provide { InputTestHost } {
+        let editor = event_editor(input_services(), record)?
+        let plugins = event_plugins(["mode:changed", "search:highlighted", "search:cleared"])
+        let normal = event_snapshot(editor.documents, editor.screen, .Normal)
+        let search = event_snapshot(editor.documents, editor.screen, .Search)
+        note_editor_event_changes(mut editor, mut plugins, move normal, search,
+            "EnterSearch", .CheckForChanges, false)
+        editor.search.search_term = "line"
+        editor.search.search_direction = .Forward
+        note_plugin_search(mut plugins, editor.search, .Some("CommitSearch"))
+        let committed = event_snapshot(editor.documents, editor.screen, .Normal)
+        note_editor_event_changes(mut editor, mut plugins, move search, committed,
+            "CommitSearch", .CheckForChanges, false)
+        note_plugin_search(mut plugins, editor.search, .None)
+        let notes = take_plugin_notes(mut plugins)
+        assert notes.len() == 4
+        check_event_probe(record, "0002 mode:changed", notes[0])?
+        check_event_probe(record, "0003 search:highlighted", notes[1])?
+        check_event_probe(record, "0004 mode:changed", notes[2])?
+        check_event_probe(record, "0008 search:cleared", notes[3])?
+    }
+}
+
+test "plugin resize and save capture the original dimensions and file" {
+    let resized = provide { std.sys.Host } { event_recording("resized")? }
+    let saved = provide { std.sys.Host } { event_recording("saved")? }
+    provide { InputTestHost } {
+        let plugins = event_plugins(["file:saved", "editor:resize"])
+        note_plugin_resize(mut plugins, (60, 12))
+        let editor = event_editor(input_services(), saved)?
+        editor.documents.buffers[0].file = .Some("/private/tmp/red/plugins/new.txt")
+        note_plugin_saved(mut plugins, editor.documents, 0)
+        editor.documents.buffers[0].file = .None
+        let notes = take_plugin_notes(mut plugins)
+        assert notes.len() == 2
+        check_event_probe(resized, "0002 editor:resize", notes[0])?
+        check_event_probe(saved, "0009 file:saved", notes[1])?
+    }
+}
+
+test "plugin buffer change refreshes snapshots without a listener" {
+    let record = provide { std.sys.Host } { event_recording("saved")? }
+    provide { InputTestHost } {
+        let editor = event_editor(input_services(), record)?
+        let plugins = event_plugins([])
+        note_plugin_buffer_change(mut editor, mut plugins, 0)
+        let notes = take_plugin_notes(mut plugins)
+        assert notes.len() == 3
+        let assert .Snapshot(.Viewport(viewport)) = notes[0]
+        assert notes[1] is .Snapshot(.Windows(_))
+        assert notes[2] is .Snapshot(.EditorInfo(_))
+        let assert .Some(metadata) = viewport.layout
+        assert metadata.revision == current_buffer(editor.documents).revision()
+
+        let listening = event_plugins(["buffer:changed"])
+        editor.documents.buffers[0].remove(0, 0)
+        note_plugin_buffer_change(mut editor, mut listening, 0)
+        let changed = take_plugin_notes(mut listening)
+        assert changed.len() == 4
+        check_event_probe(record, "0002 buffer:changed", changed[3])?
+    }
+}
+
+// These Rust event probes have no permission to start a child.
+priv layer EventPrograms: red.plugin.PluginPrograms {
+    fn start(move spec: red.system.children.Spec) -> red.plugin.PluginProgram
+        fails { red.system.children.Error } { assert false }
+    fn write(program: red.plugin.PluginProgram, bytes: [u8]) -> u64
+        fails { red.system.children.Error } { assert false }
+    fn close_input(program: red.plugin.PluginProgram) { assert false }
+    fn next(program: red.plugin.PluginProgram) -> Option<red.system.children.Event>
+        fails { red.system.children.Error } { assert false }
+    fn stop(program: red.plugin.PluginProgram) { assert false }
+    fn release(program: red.plugin.PluginProgram) { assert false }
+}
+
+priv bundle EventHost = {
+    InputTestHost, lua.Vm, red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live, EventPrograms
+}
+
+test "plugin repeated motion coalesces cursor events" {
+    // src/editor.rs:48583
+    provide { EventHost } {
+        let services = input_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "zero\none\ntwo\nthree")
+        let editor = Editor.test_with_size(
+            services, 40, 10, move red.config.Config.default(), move red.theme.Theme.default(), [move buffer]
+        )?
+        let plugins = event_plugins(["cursor:moved"])
+        let runtime = red.plugin.Runtime.new(std.BTreeMap.new(), red.assets.Bundled.open()?)
+        defer red.plugin.Runtime.close(move runtime)
+        runtime.load_lua_at("probe", "probe.lua", """
+            local red = require("red")
+            red.on("cursor:moved", function(_, e)
+                red.ui.message(("cursor:%s:%d,%d->%d,%d:%s"):format(
+                    e.cause, e.from.x, e.from.y, e.to.x, e.to.y, e.mode))
+            end)
+            """)?
+        refresh_plugin_snapshots(mut editor, mut plugins, ALL_PLUGIN_SNAPSHOTS)
+        for y in 1..=2 {
+            let before = event_snapshot(editor.documents, editor.screen, editor.mode())
+            place_cursor_snapshot(mut editor.screen, red.text.undo.CursorSnapshot.new(0, y, 0))
+            let after = event_snapshot(editor.documents, editor.screen, editor.mode())
+            note_editor_event_changes(mut editor, mut plugins, move before, after,
+                "MoveDown", .CheckForChanges, true)
+        }
+        flush_deferred_plugin_event(mut editor, mut plugins, .CheckForChanges)
+        deliver_event_test_notes(mut runtime, mut plugins)?
+        let assert .Some(.Action(.Messages(.Print(message)))) = runtime.try_recv_request()
+        assert message == "cursor:MoveDown:0,0->0,2:Normal"
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+priv fn deliver_event_test_notes(
+    mut runtime: red.plugin.Runtime,
+    mut plugins: Plugins
+) needs { red.plugin.PluginHost } fails { Error } {
+    let notes = take_plugin_notes(mut plugins)
+    let assert .Some(facts) = plugins.facts
+    for note in move notes {
+        match move note {
+            .Snapshot(publication) => store_plugin_snapshot(mut runtime, move publication),
+            .Event(event) => deliver_plugin_event(mut runtime, move event, facts)?,
+            .Command { .. } => { assert false },
+        }
+    }
+}
+
+test "plugin editor info orders buffers by recency and exposes byte columns" {
+    // src/editor.rs:31398
+    provide { InputTestHost } {
+        let services = input_services()
+        let buffers: Vec<red.text.buffer.Buffer> = [
+            red.text.buffer.Buffer.new(services.buffer_ids, .Some("/work/src/first.rs"), "a😀z\n"),
+            red.text.buffer.Buffer.new(services.buffer_ids, .Some("/work/src/second.rs"), "second\n"),
+            red.text.buffer.Buffer.new(services.buffer_ids, .Some("/work/docs/guide.md"), "guide\n")
+        ]
+        let editor = Editor.test_with_size(
+            services, 80, 24, move red.config.Config.default(), move red.theme.Theme.default(), move buffers
+        )?
+        for index in [1u64, 0] {
+            select_buffer(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, index)
+        }
+        window_mut(mut editor.screen) { pane => pane.cx = 2 }
+        let info = plugin_editor_info(editor, .Some("/work"))
+        let paths = [buffer.display_path.clone() for buffer in info.state.buffers]
+        assert paths == [.Some("src/first.rs"), .Some("src/second.rs"), .Some("docs/guide.md")]
+        assert info.state.buffers[0].active
+        assert !info.state.buffers[0].alternate
+        assert info.state.buffers[0].column == 5
+        assert info.state.buffers[1].alternate
+        assert !info.state.buffers[1].active
+        assert info.state.buffers[0].id != info.state.buffers[1].id
+    }
+}
+
+test "plugin window and event cursors preserve UTF-16, CRLF and missing lines" {
+    // src/editor.rs:41500, including its unbounded column on these short lines.
+    provide { InputTestHost } {
+        let services = input_services()
+        let contents: Vec<str> = [
+            "ordinary ASCII words\nnext", "first\tsecond\nnext", "control\x07 character\x7f\r\nfinal",
+            "ordinary\r\n\r\nfinal", "\n", "éclair 👋 終\nnext"
+        ]
+        for text in contents {
+            let editor = core_editor(services, text)?
+            let source = current_buffer(editor.documents)
+            for line in [0u64, 1, 2, 9] {
+                let raw = source.get(line)
+                for column in [0u64, 1, 2, 5, 9, 24, std.u64.MAX] {
+                    let pane = window(editor.screen).to_owned()
+                    pane.vtop = line
+                    pane.cy = 0
+                    pane.cx = column
+                    let expected_window = if raw is .Some(s) { event_utf16_prefix(s, column) } else { column }
+                    let expected_event = if raw is .Some(s) {
+                        let end = if s.ends_with("\n") { s.len() - 1 } else { s.len() }
+                        event_utf16_prefix(s[..end], column)
+                    } else { column }
+                    assert plugin_cursor(editor.documents, pane).lsp_character == expected_window
+                    assert plugin_lsp_character(source, line, column, false) == expected_event
+                }
+            }
+        }
+    }
+}
+
+// Rust takes at most column graphemes, then sums char::len_utf16 over their scalars.
+priv fn event_utf16_prefix(text: str, column: u64) -> u64 {
+    let end: u64 = 0
+    for _ in 0..std.num.min(column, text.len()) {
+        if end == text.len() { break }
+        end = text.next_grapheme(end)
+    }
+    let units: u64 = 0
+    for c in text[..end].chars() { units += if c > 0xffff { 2 } else { 1 } }
+    units
+}
+
+test "plugin buffer and cursor callbacks see the same completed edit" {
+    // src/editor/edit_batch.rs:752. Deliver both edits together to expose any read of later state.
+    provide { EventHost } {
+        let editor = input_editor(input_services())?
+        editor.input.mode = .Insert
+        let plugins = event_plugins(["buffer:changed", "cursor:moved"])
+        let runtime = red.plugin.Runtime.new(std.BTreeMap.new(), red.assets.Bundled.open()?)
+        defer red.plugin.Runtime.close(move runtime)
+        runtime.load_lua_at("probe", "probe.lua", """
+            local red = require("red")
+            local function record(kind)
+                local view = red.snapshot.viewport()
+                local info = red.snapshot.info()
+                red.ui.message(kind .. ":" .. view.rows[1].text .. ":" ..
+                    view.cursor.x .. ":" .. info.cx)
+                view.rows[1].text = "local"
+            end
+            red.on("buffer:changed", function() record("buffer") end)
+            red.on("cursor:moved", function() record("cursor") end)
+            """)?
+        for c in "xé".chars() {
+            let before = event_snapshot(editor.documents, editor.screen, editor.mode())
+            editor.documents.buffers[0].insert(before.cx, 0, std.text.Char(c))
+            window_mut(mut editor.screen) { pane => pane.cx += 1 }
+            note_plugin_buffer_change(mut editor, mut plugins, 0)
+            let after = event_snapshot(editor.documents, editor.screen, editor.mode())
+            note_editor_event_changes(mut editor, mut plugins, move before, after,
+                "InsertCharAtCursorPos", .AlreadyPublished, false)
+        }
+        deliver_event_test_notes(mut runtime, mut plugins)?
+        let expected: Vec<str> = [
+            "buffer:xvalue:1:1", "cursor:xvalue:1:1", "buffer:xévalue:2:2", "cursor:xévalue:2:2"
+        ]
+        for text in expected {
+            let assert .Some(.Action(.Messages(.Print(message)))) = runtime.try_recv_request()
+            assert message == text
+        }
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "plugin theme handler reads the published theme" {
+    // src/editor.rs:50014
+    provide { EventHost } {
+        let editor = input_editor(input_services())?
+        let plugins = event_plugins(["theme:changed"])
+        let runtime = red.plugin.Runtime.new(std.BTreeMap.new(), red.assets.Bundled.open()?)
+        defer red.plugin.Runtime.close(move runtime)
+        refresh_plugin_snapshots(mut editor, mut plugins, ALL_PLUGIN_SNAPSHOTS)
+        deliver_event_test_notes(mut runtime, mut plugins)?
+        runtime.load_lua_at("probe", "probe.lua", """
+            local red = require("red")
+            red.on("theme:changed", function() red.ui.message(red.snapshot.info().theme.name) end)
+            """)?
+        apply_theme(mut editor, "lackluster.json")?
+        note_plugin_theme(mut editor, mut plugins, "lackluster", false)
+        deliver_event_test_notes(mut runtime, mut plugins)?
+        let assert .Some(.Action(.Messages(.Print(name)))) = runtime.try_recv_request()
+        assert name == "lackluster"
+    }
+}
+
+test "plugin pending activation skips unrelated cursor work and can add mode listeners" {
+    // src/plugin/registry.rs:3208 and src/editor/edit_batch.rs:810
+    let record = provide { std.sys.Host } { event_recording("modes")? }
+    provide { InputTestHost } {
+        let editor = event_editor(input_services(), record)?
+        let plugins = event_plugins(["editor:ready"])
+        note_plugin_event(mut plugins, "cursor:moved", .None) { assert false }
+        assert plugins.notes.is_empty()
+        note_plugin_event(mut plugins, "editor:ready", .None) { .Ready }
+        editor.changes.replay = .Active(.{ started: 0 })
+        let modes: Vec<red.editing.Mode> = [
+            .Insert, .Normal, .Visual, .Normal, .VisualLine, .Normal,
+            .VisualBlock, .Normal, .Command, .Normal, .Search, .Normal
+        ]
+        for mode in modes {
+            let before = event_snapshot(editor.documents, editor.screen, editor.mode())
+            let cause = if mode is .Search { "EnterSearch" }
+                else if before.mode is .Search { "CancelSearch" } else { "EnterMode" }
+            editor.input.mode = mode
+            let after = event_snapshot(editor.documents, editor.screen, editor.mode())
+            note_editor_event_changes(mut editor, mut plugins, move before, after, cause, .CheckForChanges, false)
+        }
+        let notes = take_plugin_notes(mut plugins)
+        assert notes.len() == 13
+        check_event_probe(record, "0001 editor:ready", notes[0])?
+        for i in 1..notes.len() {
+            let index = if i < 9 { "000${i + 1}" } else { "00${i + 1}" }
+            check_event_probe(record, "$index mode:changed", notes[i])?
+        }
+    }
+}
+
+test "closing a window removes its bar even when no plugin receives window events" {
+    // src/editor.rs:7707 and src/plugin/window_bar.rs:218
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let plugins = event_plugins([])
+        let id = current_buffer(editor.documents).id()
+        assert split_document(mut editor.documents, editor.settings, mut editor.syntax,
+            mut editor.screen, services.window_ids, id, false)
+        let before = event_snapshot(editor.documents, editor.screen, editor.mode())
+        let assert .Some(closed) = before.window_id
+        plugins.window_bars.create("bar", .{})
+        plugins.window_bars.update("bar", closed, [.{ text: "bar" }])
+        assert plugins.window_bars.has_bar_for_window(closed)
+
+        let logger = red.system.logger.Logger.disabled()
+        defer red.system.logger.Logger.close(move logger)
+        assert editor.screen.window_manager.close_window(logger).is_some()
+        let after = event_snapshot(editor.documents, editor.screen, editor.mode())
+        note_editor_event_changes(mut editor, mut plugins, move before, after,
+            "CloseWindow", .CheckForChanges, false)
+        assert !plugins.window_bars.has_bar_for_window(closed)
+        assert plugins.notes.len() == 3
+        assert plugins.notes[0] is .Snapshot(.Viewport(_))
+        assert plugins.notes[1] is .Snapshot(.Windows(_))
+        assert plugins.notes[2] is .Snapshot(.EditorInfo(_))
+    }
+}
