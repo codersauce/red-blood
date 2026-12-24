@@ -14,7 +14,7 @@ priv fn request_diagnostics(
         report_server_failure(mut editor.notifications, error, services.now.monotonic)
         return
     }
-    if buffer.file is .Some(file) && editor.servers.manager.is_discovering(file) {
+    if editor.servers.manager.is_discovering(server_file(uri)) {
         let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.wants_diagnostics = true }
     }
     pull_diagnostics(mut editor, uri, services)
@@ -27,21 +27,32 @@ priv fn pull_diagnostics(mut editor: Editor, uri: str, services: Services) needs
     }
 }
 
-/// The document has changed. Its servers get what they're missing.
+/// The document has changed. Its servers hear of it, even if this opens it.
+priv fn notify_document_change(
+    mut editor: Editor,
+    index: u64,
+    services: Services
+) needs { ServerDocuments } fails { Error } {
+    let id = editor.documents.buffers[index].id()
+    let .Some(uri) = learn_uri(mut editor.servers, editor.documents.buffers[index])? else { return }
+    let opens = !editor.servers.opened.contains(uri)
+    sync_server_document(mut editor, index, services)?
+    if opens && editor.servers.manager.is_discovering(server_file(uri)) {
+        let _ = change_name(mut editor.servers, id) { mut name => name.changed = true }
+    }
+}
+
+/// The document's servers get what they're missing.
 priv fn sync_server_document(
     mut editor: Editor,
     index: u64,
     services: Services
 ) needs { ServerDocuments } fails { Error } {
     let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
-    let .Some(file) = buffer.file else { return }
     let .Some(uri) = learn_uri(mut editor.servers, buffer)? else { return }
     let result = try {
         open_server_document(mut editor.servers, buffer, uri)?
-        if editor.servers.manager.is_discovering(file) {
-            let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.changed = true }
-        }
-        editor.servers.manager.did_change(file, buffer)?
+        editor.servers.manager.did_change(server_file(uri), buffer)?
     }
     // The buffer has already changed. Go on even if a server can't hear of it.
     if result is .Err(error) { report_server_failure(mut editor.notifications, error, services.now.monotonic) }
@@ -54,7 +65,7 @@ priv fn open_server_document(
     uri: str
 ) fails { red.lsp.LspError } {
     if servers.opened.contains(uri) { return }
-    let .Some(file) = buffer.file else { return }
+    let file = server_file(uri)
     if servers.manager.discover(file) is .Some(lookup) { servers.lookups.push(move lookup) }
     servers.manager.did_open(file, buffer)?
     let _ = servers.opened.insert(uri.clone())
@@ -78,13 +89,13 @@ pub fn Editor.attach_language_servers(
         },
     }
     let attached = editor.servers.manager.attach(lookup.file, lookup.ticket, move result)
-    defer send_held_answers(mut editor.servers, mut editor.notifications, services.now.monotonic)
+    defer send_held_answers(mut editor, services.now.monotonic)
     if !attached && !failed && !without_servers { return }
     for index in 0..editor.documents.buffers.len() {
         let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
-        if buffer.file != .Some(lookup.file.clone()) { continue }
         let .Some(known) = known_uri(editor.servers, buffer) else { continue }
         let uri = known.to_owned()
+        if server_file(uri) != lookup.file { continue }
         if failed {
             // The next change or request looks for them again.
             let _ = editor.servers.opened.remove(uri)
@@ -118,22 +129,33 @@ pub fn Editor.attach_language_servers(
 }
 
 /// A server learns that red has applied its edit after it has seen every text that the edit changed.
-priv fn hold_answer(mut servers: LanguageServers, request: red.lsp.ServerRequest, move files: Vec<str>) {
-    servers.answers.push(HeldAnswer { request: request.clone(), files: move files })
+/// The documents count and not their files, because a file can get another name while red still looks for its server.
+priv fn hold_answer(
+    mut servers: LanguageServers,
+    request: red.lsp.ServerRequest,
+    move documents: Vec<red.text.buffer.BufferId>
+) {
+    servers.answers.push(HeldAnswer { request: request.clone(), documents: move documents })
 }
 
-priv fn send_held_answers(mut servers: LanguageServers, mut notifications: Notifications, now: u64) {
+priv fn send_held_answers(mut editor: Editor, now: u64) {
     let at: u64 = 0
-    while at < servers.answers.len() {
-        if servers.answers[at].files.any({ file => servers.manager.is_discovering(file) }) {
+    while at < editor.servers.answers.len() {
+        if editor.servers.answers[at].documents.any({ id => waits_for_servers(editor, id) }) {
             at += 1
             continue
         }
-        let held = servers.answers.remove(at) ?? break
-        servers.manager.respond_workspace_edit(held.request, true, .None) catch {
-            error => report_server_failure(mut notifications, error, now)
+        let held = editor.servers.answers.remove(at) ?? break
+        editor.servers.manager.respond_workspace_edit(held.request, true, .None) catch {
+            error => report_server_failure(mut editor.notifications, error, now)
         }
     }
+}
+
+priv fn waits_for_servers(editor: Editor, id: red.text.buffer.BufferId) -> bool {
+    buffer_index(editor.documents, id) is .Some(index)
+        && known_uri(editor.servers, editor.documents.buffers[index]) is .Some(uri)
+        && editor.servers.manager.is_discovering(server_file(uri.to_owned()))
 }
 
 /// The servers learn what was saved and then what changed since, as if they had been there.
@@ -167,7 +189,7 @@ priv fn sync_server_identity(
 
     note_change(mut editor.changes, .Everything)
     let .Some(uri) = current else { return }
-    let assert .Some(file) = buffer.file
+    let file = server_file(uri)
     if previous.is_some() {
         let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.renamed = true }
     }
@@ -201,8 +223,8 @@ priv fn forget_server_document(
 /// A failed message must not turn a saved file into a failed save.
 priv fn notify_server_saved(mut editor: Editor, index: u64, now: u64) needs { ServerDocuments } {
     let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
-    let .Some(file) = buffer.file else { return }
     let .Ok(.Some(uri)) = try learn_uri(mut editor.servers, buffer) else { return }
+    let file = server_file(uri)
     // Even if one server refuses to open the file, the others hear of the save.
     let opened = try open_server_document(mut editor.servers, buffer, uri)
     let saved = try editor.servers.manager.did_save(file, buffer)

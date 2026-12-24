@@ -342,6 +342,9 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - A plugin hears sooner that a program ended, if that program left another one running.
 - After a report that makes no sense, a language server really stops, and the message about it comes once. Rust red says so too, but lets the server run.
 - If a server reports problems for a closed file, opening it shows their signs at once. In Rust red they only appear with the next report.
+- If two buffers have the same file, a save writes the right one, but without formatting it. Rust red can write the other one's text (`BUGS.md`).
+- `:wqa` doesn't quit if a file couldn't be written, also if the buffer looks saved again without the spaces at its line ends.
+- If you type on right after `:w`, before red has found out that a new file has no server, what you typed is saved, too.
 - Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.
 
@@ -788,6 +791,11 @@ From phase 5:
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
 - `red plugin install` doesn't suggest optional language tools afterwards. That comes in phase 6, with the language tools.
 - Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
+
+From phase 6:
+
+- Formatters outside of red, such as Prettier, don't run yet. Red finds the program and then says that they aren't ported. This comes with the language tools in this phase.
+- A server's edit that brings a command with it gets applied, but its command doesn't run. That comes with code actions.
 
 ## Which Blood files each big Rust file becomes
 
