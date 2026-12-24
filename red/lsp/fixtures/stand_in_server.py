@@ -14,7 +14,7 @@ It keeps the texts of open files from the changes it gets, and answers from them
 
 LOG gets one line per message: the method, or "answer" for the answer to a question. The first line is the process id.
 Habits: "noisy" writes to the errors, "deaf" stops reading after the first file is open, "stubborn" ignores shutdown and
-signals. It ends by itself after a minute at the latest.
+signals, and "late" does nothing as long as there is a file LOG.wait. It ends by itself after a minute at the latest.
 """
 import json
 import os
@@ -107,6 +107,8 @@ def main():
     if "stubborn" in HABITS:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    while "late" in HABITS and os.path.exists(LOG + ".wait"):
+        time.sleep(0.02)
     texts = {}
     while (message := read()) is not None:
         method, params = message.get("method"), message.get("params") or {}
