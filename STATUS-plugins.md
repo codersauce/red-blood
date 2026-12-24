@@ -1,0 +1,52 @@
+# The third port session: phase 7, "Plugins"
+
+On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, in the night.
+
+**Ready to merge:** nothing yet.
+
+## Files I'm changing
+
+Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
+
+- `red/plugin/`, except `package/` and `catalog.blood`, which are finished
+- `tools/recorder/red_plugin/` (new), and its lines in `setup`, `copy-lsp` and `red_parts/mod.rs`
+- Nothing in `red/editor`
+
+## Decided overnight
+
+On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
+
+- Nothing yet.
+
+## Questions for you
+
+- None yet.
+
+## The split
+
+Everything in the first table works without `red/editor`. "Needs" names areas of this table.
+
+| Area | Rust | Blood | Improvements | Needs |
+|---|---|---|---|---|
+| A. Host calls | `runtime.rs` 1105 to 2560 and 3405 to 3560, `host.rs` | `red/plugin/calls/`, `red/plugin/host/` | 20 | the models of E, as types |
+| B. The Lua host | `lua/mod.rs`, `command.rs`, `resources.rs`, `value.rs`, `agent.rs`, `runtime.rs` 586 to 1105, 2850 to 3300 and 3664 to 4500 | `red/plugin/lua/`, `red/plugin/runtime/`, `red/plugin/registry/record` | 20, 21, 23 | A |
+| C. Source files and modules | `source.rs`, `lua/source.rs`, `metadata.rs`, `lua_bundle.rs` | the same names | - | - |
+| D. Registry for Lua plugins | `registry.rs` without JSON-RPC | `red/plugin/registry/` | 21 | B, C |
+| E. Small models | `decoration`, `gutter`, `overlay`, `window_bar`, `document`, `document_symbols`, `timer_stats`, `tree` | the same names | - | - |
+| F. File operations | `filesystem.rs` | `red/plugin/filesystem/` | - | - |
+| G. Programs of plugins | `process.rs`, `companion.rs` | `red/plugin/process/`, `companion` | 3 | - |
+| H. JSON-RPC plugins | `rpc.rs`, and their parts of `registry.rs` | `red/plugin/rpc/`, `red/plugin/registry/rpc_*` | 3, 5, 21, 22 | D |
+| I. Panels | `panel.rs` | `red/plugin/panel/` | 24, 28 | E |
+| J. Workspaces | `workspace.rs`, `workspace/` | `red/plugin/workspace/` | 6, 13 | - |
+| K. Tools for authors | `lua_catalog.rs`, `lua/check.rs`, `author/` without the test runner | `red/assets/lua_catalog`, `red/plugin/lua/check`, `red/plugin/author/` | 20 | A, B |
+
+**Later, because it needs `red/editor`:** carrying out requests (`red/editor/plugin_requests/`), drawing in the window, keys and mouse, the snapshots for improvement 23, `package_actions`, `plugin_status`, `rpc_commands`, `surfaces`, `red plugin test`, and the hook-up at startup.
+
+**Phase 10:** what the 25 calls and 22 events of agents do. Their calls are read here already, because `calls/table` lists all 149.
+
+### Order of work
+
+1. Recordings of A: every call with missing, empty, wrong and extra arguments, through real Lua code. Then the signatures for A, B and D together (Ada), because improvements 20 and 21 decide who owns what.
+2. Next to that, what depends on nothing: C, E, F, G and J, each with its recordings and signatures first.
+3. The code of A, then B and D. The 12 bundled plugins get loaded and driven here, against Rust red's requests.
+4. I, the biggest area with 8,200 lines, in about eight jobs. Then H and K.
