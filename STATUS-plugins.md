@@ -20,11 +20,30 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 
 On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
 
-- Nothing yet.
+- **The editor gets a plugin's call as it was read.** Rust red copies most of its 149 calls into a second list of 135 requests. Improvement 20 wants each call described once, so `PluginRequest` now holds the call itself. Plugins notice nothing. Commit 6bc4ea3.
 
 ## Questions for you
 
 - None yet.
+
+## Where it stands
+
+| Area | Recorded | Signatures | Tests | Code |
+|---|---|---|---|---|
+| A. Host calls | 16,782 calls | done | running | tasks written |
+| B. The Lua host | with D | done | task written | tasks written |
+| C. Sources, metadata | Rust's tests | done | running | task written |
+| D. Registry | 120 walks | done | task written | task written |
+| E. Small models, tree | walks | done | running | running |
+| F. File operations | 866 operations | done | running | task written |
+| G. Programs | Rust's tests | done | running | task written |
+| I. Panels | 96 walks | wait for the prompt field (phase 4) and Markdown (phase 6) | - | - |
+| J. Workspaces | 48 walks | running | - | - |
+| H, K | messages of H | - | - | - |
+
+- `RED_ONLY=plugins tools/recorder/record-parts` records all six fixtures again. A run with the release build and two with the quick one gave the same files.
+- The first session merges the signatures of the prompt field into `main` and tells me. I asked the second session who takes `red/ui/markdown`.
+- Not run yet on this branch: `blood test`, `tools/play-recordings`, `tools/check-linux`.
 
 ## The split
 
