@@ -1,0 +1,386 @@
+// Native grammar approval and staging tests from src/grammar.rs.
+namespace red.lsp.grammar
+
+priv bundle TestFiles = { Files, Storage.Test }
+
+// red.lsp cannot wire Libc. Use real descriptor locks and synced sibling
+// files, with link for atomic no-clobber publication and rename for updates.
+priv layer Storage.Test: Storage needs { Files } {
+    fn acquire(path: std.path.OsPath) -> red.system.private_storage.WorkspaceLock fails { std.sys.IoError } {
+        let file = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600)?
+        std.sys.Fs.lock(file, .Exclusive) catch {
+            error => {
+                std.sys.Fs.close_quiet(move file)
+                fail error
+            }
+        }
+        let claim = red.system.private_storage.WorkspaceLock.try_claim(move file)?
+        let .Some(lock) = move claim else { fail std.sys.io_of(std.os.EAGAIN, path.to_str_lossy()) }
+        move lock
+    }
+
+    fn replace(path: std.path.OsPath, bytes: [u8]) fails { red.system.save.Error } {
+        test_write(path, bytes, true, 0o600) catch {
+            error => fail red.system.save.Error { path: path.clone(), step: .Write, cause: .Io(error) }
+        }
+    }
+
+    fn cache(path: std.path.OsPath) fails { red.system.private_storage.Error } {
+        create_directories(path) catch { error => fail .Io(error) }
+        let metadata = std.sys.Fs.stat_os(path) catch { error => fail .Io(error) }
+        if metadata.kind != .Dir { fail .Invalid("grammar cache directory must be a real directory") }
+        let dir = std.sys.Fs.open_os(path, .Read) catch { error => fail .Io(error) }
+        defer std.sys.Fs.close_quiet(move dir)
+        std.sys.set_file_mode(dir, 0o700) catch { error => fail .Io(error) }
+    }
+
+    fn write_cache(
+        path: std.path.OsPath,
+        bytes: [u8],
+        options: red.system.save.Options
+    ) fails { red.system.save.Error } {
+        let .Exact(mode) = options.permissions else {
+            fail red.system.save.Error { path: path.clone(), step: .SetPermissions, cause: .Rejected("expected exact mode") }
+        }
+        test_write(path, bytes, options.replace, mode) catch {
+            error => fail red.system.save.Error { path: path.clone(), step: .Rename, cause: .Io(error) }
+        }
+    }
+}
+
+priv fn test_write(
+    path: std.path.OsPath,
+    bytes: [u8],
+    replace: bool,
+    mode: u32
+) needs { Files } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("grammar")
+    let parent = std.path.OsPath.from_bytes(path.parent() ?? b".")
+    let temp = parent.join_str(".grammar-$pid-$nonce")
+    let file = std.sys.Fs.open_mode_os(temp, .CreateNew, 0o600)?
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+    std.sys.set_file_mode(file, mode)?
+    std.sys.Fs.sync(file, .Stable)?
+    if replace { return std.sys.Fs.rename_os(temp, path)? }
+    std.sys.Fs.link_os(temp, path)?
+}
+
+priv fn test_directory() -> std.r#test.TempDir needs { Files } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/lsp")?, "grammar")?
+}
+
+priv fn staged_path(
+    store: GrammarTrustStore,
+    path: std.path.OsPath,
+    consent: bool
+) -> str needs { Approvals } fails { Error } {
+    let approved = store.approved_grammar_path(path, "tree_sitter_example", consent)?
+    let (staged, _) = ApprovedGrammar.into_parts(move approved)
+    staged
+}
+
+priv fn approve_together(
+    ready: std.sync.Latch,
+    store: GrammarTrustStore,
+    path: std.path.OsPath
+) needs { Approvals } fails { Error } {
+    ready.count_down()
+    assert ready.wait_timeout(std.time.seconds(10))
+    let _ = store.trust_path(path)?
+    let _ = staged_path(store, path, false)?
+}
+
+test "Concurrent approvals preserve every grammar." {
+    provide { TestFiles, std.tasks.PoolTasks } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root)
+        let paths: Vec<std.path.OsPath> = []
+        for i in 0u64..8 {
+            let path = root.join_str("$i.grammar")
+            std.sys.Fs.write_os(path, b"grammar")?
+            paths.push(move path)
+        }
+        let ready = std.sync.Latch.new(paths.len())
+        let _ = all {
+            approve_together(ready, store, paths[0])?,
+            approve_together(ready, store, paths[1])?,
+            approve_together(ready, store, paths[2])?,
+            approve_together(ready, store, paths[3])?,
+            approve_together(ready, store, paths[4])?,
+            approve_together(ready, store, paths[5])?,
+            approve_together(ready, store, paths[6])?,
+            approve_together(ready, store, paths[7])?
+        }
+        let data = load(store)?
+        assert data.grammars.len() == paths.len()
+    }
+}
+
+test "Trust is bound to the path and current digest." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+        let grammar = root.join_str("example.so")
+        std.sys.Fs.write_os(grammar, b"original grammar")?
+
+        assert (try staged_path(store, grammar, false)).is_err()
+        let _ = store.trust_path(grammar)?
+        let staged = staged_path(store, grammar, false)?
+        assert std.sys.Fs.read(staged)?.view_of().eq(b"original grammar")
+
+        std.sys.Fs.write_os(grammar, b"replaced grammar")?
+        assert (try staged_path(store, grammar, false)).is_err()
+    }
+}
+
+test "Explicit configuration consent persists and can be revoked." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+        let grammar = root.join_str("example.so")
+        std.sys.Fs.write_os(grammar, b"grammar")?
+
+        let _ = staged_path(store, grammar, true)?
+        let _ = staged_path(store, grammar, false)?
+        store.revoke_path(grammar)?
+        assert (try staged_path(store, grammar, false)).is_err()
+    }
+}
+
+test "Persistent configuration trust does not approve a replaced grammar." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+        let grammar = root.join_str("example.so")
+        std.sys.Fs.write_os(grammar, b"original grammar")?
+
+        let _ = staged_path(store, grammar, true)?
+        std.sys.Fs.write_os(grammar, b"replaced grammar")?
+        assert (try staged_path(store, grammar, true)).is_err()
+        assert (try staged_path(store, grammar, false)).is_err()
+
+        let _ = store.trust_path(grammar)?
+        assert (try staged_path(store, grammar, true)).is_ok()
+    }
+}
+
+test "Cached grammar bytes must match the approved digest." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+        let grammar = root.join_str("example.so")
+        std.sys.Fs.write_os(grammar, b"approved grammar")?
+
+        let digest = store.trust_path(grammar)?
+        let cache = store.config_dir.join_str("grammar-cache")
+        std.sys.Fs.create_dir_os(cache)?
+        let staged = cache.join_str("$digest.so")
+        std.sys.Fs.write_os(staged, b"unapproved grammar")?
+
+        let result = try staged_path(store, grammar, false)
+        assert result is .Err(error) && error.message.contains("approved digest")
+        assert std.sys.Fs.read_os(staged)?.view_of().eq(b"unapproved grammar")
+    }
+}
+
+test "The trust store replaces existing approvals and revocations." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+
+        let first = root.join_str("first.so")
+        let second = root.join_str("second.so")
+        std.sys.Fs.write_os(first, b"first grammar")?
+        std.sys.Fs.write_os(second, b"second grammar")?
+
+        let _ = store.trust_path(first)?
+        let _ = store.trust_path(second)?
+        assert (try staged_path(store, first, false)).is_ok()
+        assert (try staged_path(store, second, false)).is_ok()
+
+        store.revoke_path(first)?
+        assert (try staged_path(store, first, false)).is_err()
+        assert (try staged_path(store, second, false)).is_ok()
+
+        std.sys.Fs.write_os(second, b"renewed second grammar")?
+        let _ = store.trust_path(second)?
+        assert (try staged_path(store, second, false)).is_ok()
+    }
+}
+
+test "Package grammar approval is atomic when one grammar is invalid." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+
+        let valid = root.join_str("valid.so")
+        let oversized = root.join_str("oversized.so")
+        std.sys.Fs.write_os(valid, b"valid grammar")?
+        let file = std.sys.Fs.open_os(oversized, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.truncate(file, MAX_NATIVE_GRAMMAR_BYTES + 1)?
+
+        let result = try store.trust_paths([valid.clone(), oversized])
+        assert result is .Err(error) && error.message.contains("safety limit")
+        assert (try staged_path(store, valid, false)).is_err()
+    }
+}
+
+test "Two stores writing together preserve both approvals." {
+    provide { TestFiles, std.tasks.PoolTasks } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+
+        let first = root.join_str("first.so")
+        let second = root.join_str("second.so")
+        std.sys.Fs.write_os(first, b"first grammar")?
+        std.sys.Fs.write_os(second, b"second grammar")?
+        let other = GrammarTrustStore.new(root.join_str("config"))
+        let ready = std.sync.Latch.new(2)
+        let _ = all {
+            approve_together(ready, store, first)?,
+            approve_together(ready, other, second)?
+        }
+        assert (try staged_path(store, second, false)).is_ok()
+        assert (try staged_path(other, first, false)).is_ok()
+    }
+}
+
+// Interleave a plugin update at grammar.rs:248, after approval and before
+// the first cache write. Change both the link and its old canonical target.
+priv layer Storage.Swap(root: std.path.OsPath): Storage needs { Files, Storage } {
+    fn cache(path: std.path.OsPath) fails { red.system.private_storage.Error } {
+        let link = root.join_str("link.so")
+        let replacement = root.join_str("other.so")
+        try {
+            std.sys.Fs.remove_os(link)?
+            std.sys.Fs.symlink(replacement.to_str_lossy(), link.to_str_lossy())?
+            std.sys.Fs.write_os(root.join_str("example.so"), b"replaced grammar")?
+        } catch { error => fail .Io(error) }
+        Storage.cache(path)?
+    }
+    ..
+}
+
+test "Replacing the source link after the digest check cannot change the staged bytes." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+        let grammar = root.join_str("example.so")
+        std.sys.Fs.write_os(grammar, b"original grammar")?
+
+        let link = root.join_str("link.so")
+        let replacement = root.join_str("other.so")
+        std.sys.Fs.write_os(replacement, b"replaced grammar")?
+        std.sys.Fs.symlink(grammar.to_str()?, link.to_str()?)?
+        let _ = store.trust_path(link)?
+
+        let staged = provide { Storage.Swap(root) } { staged_path(store, link, false)? }
+        assert std.sys.Fs.read(staged)?.view_of().eq(b"original grammar")
+        assert (try staged_path(store, link, false)).is_err()
+    }
+}
+
+test "A previously staged copy with wrong bytes is rejected without repair." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+        let grammar = root.join_str("example.so")
+        std.sys.Fs.write_os(grammar, b"approved grammar")?
+
+        let staged = staged_path(store, grammar, true)?
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(staged))?
+        std.sys.Fs.write(staged, b"unapproved grammar")?
+        let result = try staged_path(store, grammar, false)
+        assert result is .Err(error) && error.message.contains("approved digest")
+        assert std.sys.Fs.read(staged)?.view_of().eq(b"unapproved grammar")
+    }
+}
+
+// grammar.rs:42 denies unknown fields. Lines 164 and 179-180 propagate
+// decoding errors before any replacement, even for explicit approval.
+priv fn check_invalid_store(record: str) needs { Approvals, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let dir = test_directory()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = std.path.OsPath.from_str(dir.path())
+    let grammar = root.join_str("example.so")
+    std.sys.Fs.write_os(grammar, b"grammar")?
+    let store = GrammarTrustStore.new(root)
+    let path = dir.join("trusted-grammars.json")?
+    std.sys.write_text(path, record)?
+
+    let expected = "invalid native-grammar trust store $path"
+    let opened = try staged_path(store, grammar, true)
+    assert opened is .Err(error) && error.message == expected
+    let update = try store.trust_path(grammar)
+    assert update is .Err(error) && error.message == expected
+    assert std.sys.Fs.read_text(path)? == record
+}
+
+test "A damaged approval record blocks loading and updates." {
+    provide { TestFiles } {
+        check_invalid_store("{")?
+        check_invalid_store("{}{}")?
+    }
+}
+
+test "Unknown approval fields block loading and updates." {
+    provide { TestFiles } {
+        check_invalid_store(r#"{"grammars":{},"unknown":true}"#)?
+    }
+}
+
+// From the buildspec confirmation test in src/plugin/package.rs.
+test "Exact approval refuses a changed grammar until the reviewed bytes are restored." {
+    provide { TestFiles } {
+        let dir = test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = GrammarTrustStore.new(root.join_str("config"))
+        let grammar = root.join_str("buildspec.so")
+        std.sys.Fs.write_os(grammar, b"original native grammar")?
+        let digest = GrammarTrustStore.path_digest(grammar)?
+        assert digest == std.enc.hex_str(std.crypto.sha256(b"original native grammar"))
+        let reviewed: Vec<(std.path.OsPath, str)> = [(grammar.clone(), digest.clone())]
+
+        std.sys.Fs.write_os(grammar, b"changed after confirmation")?
+        let result = try store.trust_paths_exact(reviewed)
+        assert result is .Err(error) && error.message.contains("changed since confirmation")
+
+        std.sys.Fs.write_os(grammar, b"original native grammar")?
+        store.trust_paths_exact(reviewed)?
+        let staged = staged_path(store, grammar, false)?
+        assert store.is_approved(grammar)?
+        assert store.last_approval(grammar)? == .Some(digest.clone())
+
+        // grammar.rs:249,257 and private_storage.rs:133,200.
+        let cache = store.config_dir.join_str("grammar-cache")
+        assert staged == cache.join_str("$digest.so").to_str()?
+        assert std.sys.Fs.stat_os(cache)?.mode & 0o7777 == 0o700
+        assert std.sys.Fs.stat_os(cache.join_str("$digest.so"))?.mode & 0o7777 == 0o500
+        let record = store.config_dir.join_str("trusted-grammars.json")
+        assert std.sys.Fs.stat_os(record)?.mode & 0o7777 == 0o600
+    }
+}
