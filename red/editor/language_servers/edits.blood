@@ -1,0 +1,361 @@
+// Edits that language servers ask for, in one or several files. From apply_lsp_workspace_edit in src/editor.rs:29241.
+// Improvement 2. Every document gets edited by its ID, so nothing has to visit it and come back.
+namespace red.editor
+
+/// Everything around the edit itself: who asked, and what happens afterwards.
+priv struct ServerEdit {
+    priv label: str
+    priv command: Option<view Box<red.config.LspCommand>>
+    /// The request of a server that wants to know how it went.
+    priv response: Option<view Box<red.lsp.ServerRequest>>
+    priv save_after_uri: Option<view str>
+    priv save: PendingLspFormatSave
+    priv source: Option<red.lsp.LspRequestSource>
+}
+
+priv fn execute_server_edit_action(
+    mut editor: Editor,
+    action: red.config.Language,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    step.damage = .Everything
+    match action {
+        .ApplyLspWorkspaceEdit { documents, expected_revisions, command, label, source } => {
+            let operations = [red.lsp.WorkspaceEditOperation.Document { edit: edit.clone() } for edit in documents]
+            let edit = ServerEdit {
+                label: label.clone(), command: borrowed(command), response: .None, save_after_uri: .None,
+                save: no_format_save(), source: source.clone()
+            }
+            apply_server_edit(mut editor, operations, expected_revisions, edit, services, mut step)?
+        },
+        .ApplyLspWorkspaceEditOperations {
+            operations, expected_revisions, command, label, response,
+            save_after_uri, save_as, save_previous_file, source
+        } => {
+            let producer = source.clone()
+            if producer.is_none() && response is .Some(asked) { producer = asked.view().source.clone() }
+            let save = PendingLspFormatSave {
+                save_as: save_as.clone(), previous_file: save_previous_file.clone(), retry_invalid_edits: false
+            }
+            let edit = ServerEdit {
+                label: label.clone(), command: borrowed(command), response: borrowed(response), save_after_uri: borrowed(save_after_uri),
+                save: move save, source: move producer
+            }
+            apply_server_edit(mut editor, operations, expected_revisions, edit, services, mut step)?
+        },
+        .CompleteLspFormatSave { buffer_id, uri, save_as, previous_file, warning } => {
+            let save = PendingLspFormatSave {
+                save_as: save_as.clone(), previous_file: previous_file.clone(), retry_invalid_edits: false
+            }
+            complete_lsp_format_save(mut editor, buffer_id, uri, save, warning.clone(), services, mut step)?
+        },
+        .RetryLspFormatSave { buffer_id, uri, save_as, previous_file } => {
+            let save = PendingLspFormatSave {
+                save_as: save_as.clone(), previous_file: previous_file.clone(), retry_invalid_edits: false
+            }
+            retry_lsp_format_save(mut editor, buffer_id, uri, move save, services, mut step)?
+        },
+        .RestoreLspFormatSave { buffer_id, uri, previous_file, warning } => {
+            restore_lsp_format_save_identity(mut editor, buffer_id, uri, previous_file)
+            set_legacy_message(mut editor.notifications, .Some(warning.clone()), services.now.monotonic)
+        },
+        .RespondLspWorkspaceEdit { request, applied, failure_reason } => {
+            step.damage = .Cursor
+            answer_server_edit(mut editor, request.view(), applied, failure_reason)?
+        },
+        _ => assert false,
+    }
+}
+
+priv fn no_format_save() -> PendingLspFormatSave {
+    PendingLspFormatSave { save_as: .None, previous_file: .None, retry_invalid_edits: false }
+}
+
+/// A server asks for an edit itself. It always gets an answer.
+priv fn server_workspace_edit_action(
+    mut editor: Editor,
+    request: red.lsp.ServerRequest
+) -> red.config.Action needs { std.sys.Env, std.sys.Fs } {
+    let .Some(edit) = request.params.get_view("edit") else {
+        return refuse_server_edit(request, "workspace/applyEdit request is missing edit")
+    }
+    let operations = red.lsp.workspace_edit_operations(edit) catch {
+        error => return refuse_server_edit(request, error.message())
+    }
+    let expected = open_document_revisions(editor.documents, mut editor.servers, operations)
+    let label: str = if request.params.get_view("label") is .Some(.Str(text)) { text.clone() }
+        else { "language server edit" }
+    .Language(.ApplyLspWorkspaceEditOperations {
+        operations: move operations, expected_revisions: move expected, command: .None, label: move label,
+        response: .Some(Box.new(request.clone())), save_after_uri: .None, save_as: .None,
+        save_previous_file: .None, source: .None
+    })
+}
+
+priv fn refuse_server_edit(request: red.lsp.ServerRequest, move reason: str) -> red.config.Action {
+    .Language(.RespondLspWorkspaceEdit {
+        request: Box.new(request.clone()), applied: false, failure_reason: .Some(move reason)
+    })
+}
+
+priv fn answer_server_edit(
+    mut editor: Editor,
+    request: red.lsp.ServerRequest,
+    applied: bool,
+    reason: Option<str>
+) fails { Error } {
+    editor.servers.manager.respond_workspace_edit(request, applied, reason) catch {
+        error => fail server_error(error)
+    }
+}
+
+/// The edits are for the texts as they are now.
+priv fn open_document_revisions(
+    documents: Documents,
+    mut servers: LanguageServers,
+    operations: [red.lsp.WorkspaceEditOperation]
+) -> Vec<(str, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let revisions: Vec<(str, u64)> = []
+    for operation in operations {
+        let .Document { edit } = operation else { continue }
+        let .Ok(uri) = try canonical_uri(edit.uri) else { continue }
+        for buffer in documents.buffers {
+            if (try learn_uri(mut servers, buffer)) is .Ok(.Some(known)) && known == uri {
+                revisions.push((edit.uri.clone(), buffer.revision()))
+                break
+            }
+        }
+    }
+    move revisions
+}
+
+/// Servers may write a path in another way than red does.
+priv fn canonical_uri(uri: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let file = red.lsp.file_path(uri) catch { error => fail server_error(error) }
+    document_uri(document_path(file)?.to_str_lossy())
+}
+
+/// Nothing changes unless the whole edit fits. Files get created, moved and deleted first, then come the texts.
+/// They stay unsaved, except for a document whose save waited for this.
+priv fn apply_server_edit(
+    mut editor: Editor,
+    operations: [red.lsp.WorkspaceEditOperation],
+    expected_revisions: [(str, u64)],
+    edit: ServerEdit,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    if edit.source is .Some(source) && !editor.servers.manager.request_source_is_current(source) {
+        let message = "workspace edit is stale because its language server restarted"
+        set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+        return
+    }
+    let open = touched_documents(mut editor, operations, edit.source)?
+    let size: u64 = 0
+    for document in open { size += document.contents.len_bytes() }
+    if size > red.lsp.MAX_WORKSPACE_EDIT_TOTAL_BYTES {
+        let reason = "LSP workspace edit exceeds ${red.lsp.MAX_WORKSPACE_EDIT_TOTAL_BYTES} bytes of open-buffer content"
+        return refuse_edit(mut editor, edit, reason, services, mut step)?
+    }
+    let root = server_edit_root(editor, operations, edit.source)
+    if edit.response is .Some(request) && root.is_none() {
+        let reason = "LSP workspace edit cannot be applied because its originating server is unavailable"
+        set_legacy_message(mut editor.notifications, .Some(reason.clone()), services.now.monotonic)
+        return answer_server_edit(mut editor, request.view(), false, .Some(reason))?
+    }
+    let prepared = red.lsp.prepare_workspace_edit(operations, expected_revisions, move open, borrowed(root)) catch {
+        error => return refuse_edit(
+            mut editor, edit, "invalid LSP workspace edit: ${error.message()}", services, mut step
+        )?
+    }
+    if (try red.lsp.apply_workspace_resource_operations(prepared)) is .Err(error) {
+        red.lsp.PreparedWorkspaceEdit.close(move prepared)
+        return refuse_edit(
+            mut editor, edit, "LSP resource operation failed: ${error.message()}", services, mut step
+        )?
+    }
+    if !prepared.resource_operations().is_empty() {
+        invalidate_workspace_paths(mut editor.documents, std.path.OsPath.from_str("."))
+    }
+
+    let documents = red.lsp.PreparedWorkspaceEdit.into_documents(move prepared)
+    let files = [red.lsp.file_path(document.uri) ?? "" for document in documents]
+    let opened = edit_prepared_documents(mut editor, documents, edit.label, services)?
+    if (try flush_edit_batch_changes(mut editor, services)) is .Err(error) {
+        let message = "LSP edit applied but notification failed: ${error.message}"
+        set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+    }
+    if edit.command is .Some(command) {
+        // Commands join with code actions, the only ones that bring them.
+        let message = "LSP edit applied but command failed: ${command.view().command} is not ported yet"
+        set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+    }
+    if edit.response is .Some(request) {
+        hold_answer(mut editor.servers, request.view(), move files)
+        send_held_answers(mut editor.servers)
+    }
+    if edit.save_after_uri is .Some(uri) {
+        save_after_edit(mut editor, uri, edit.save, services, mut step)?
+    } else if opened > 0 && editor.notifications.last_error.is_none() {
+        let message = "LSP edit opened $opened unsaved buffer${if opened == 1 { "" } else { "s" }}"
+        set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+    }
+}
+
+/// Says why, to the user and to whoever waits: the server, or a save that goes on without its formatter.
+priv fn refuse_edit(
+    mut editor: Editor,
+    edit: ServerEdit,
+    move reason: str,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    set_legacy_message(mut editor.notifications, .Some(reason.clone()), services.now.monotonic)
+    if edit.response is .Some(request) {
+        answer_server_edit(mut editor, request.view(), false, .Some(reason))?
+    } else if edit.save_after_uri is .Some(uri) {
+        complete_failed_format_save(mut editor, uri, edit.save, reason, services, mut step)?
+    }
+}
+
+priv fn save_after_edit(
+    mut editor: Editor,
+    uri: str,
+    save: PendingLspFormatSave,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    if document_with_uri(editor.documents, mut editor.servers, uri) is .Some(id) {
+        complete_lsp_format_save(mut editor, id, uri, save, .None, services, mut step)?
+    } else {
+        set_legacy_message(mut editor.notifications, .Some(LOST_FORMAT), services.now.monotonic)
+    }
+}
+
+/// The open documents that the edit names, with the version that its server knows.
+priv fn touched_documents(
+    mut editor: Editor,
+    operations: [red.lsp.WorkspaceEditOperation],
+    source: Option<red.lsp.LspRequestSource>
+) -> Vec<red.lsp.OpenWorkspaceDocument> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let touched: Set<str> = []
+    for operation in operations {
+        match operation {
+            .Document { edit } => { let _ = touched.insert(canonical_uri(edit.uri)?) },
+            .Create { uri, .. } | .Delete { uri, .. } => { let _ = touched.insert(canonical_uri(uri)?) },
+            .Rename { old_uri, new_uri, .. } => {
+                let _ = touched.insert(canonical_uri(old_uri)?)
+                let _ = touched.insert(canonical_uri(new_uri)?)
+            },
+        }
+    }
+    let open: Vec<red.lsp.OpenWorkspaceDocument> = []
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        let .Ok(.Some(uri)) = try learn_uri(mut editor.servers, buffer) else { continue }
+        if !touched.contains(uri) { continue }
+        let version: Option<i64> = if buffer.file is .Some(file) {
+            editor.servers.manager.document_version(file, source.clone())
+        } else { .None }
+        open.push(red.lsp.OpenWorkspaceDocument {
+            index, buffer: buffer.id(), uri: move uri, contents: buffer.contents_snapshot().to_owned(),
+            revision: buffer.revision(), version, dirty: buffer.is_dirty()
+        })
+    }
+    move open
+}
+
+/// Files outside of the server's workspace stay as they are.
+priv fn server_edit_root(
+    editor: Editor,
+    operations: [red.lsp.WorkspaceEditOperation],
+    source: Option<red.lsp.LspRequestSource>
+) -> Option<std.path.OsPath> {
+    let manager: view red.lsp.LspManager<ServerTask> = editor.servers.manager
+    if source is .Some(producer) { return manager.workspace_root(.Source(producer.clone())) }
+    if !operations.is_empty() {
+        let first: view str = match operations[0] {
+            .Document { edit } => edit.uri,
+            .Create { uri, .. } | .Delete { uri, .. } => uri,
+            .Rename { old_uri, .. } => old_uri,
+        }
+        if (try red.lsp.file_path(first)) is .Ok(file) && manager.workspace_root(.File(file)) is .Some(root) {
+            return .Some(root)
+        }
+    }
+    let .Some(file) = current_buffer(editor.documents).file else { return .None }
+    manager.workspace_root(.File(file.clone()))
+}
+
+/// Returns how many files red had to open for the edit.
+priv fn edit_prepared_documents(
+    mut editor: Editor,
+    documents: [red.lsp.PreparedWorkspaceDocument],
+    label: str,
+    services: Services
+) -> u64 needs { ActionServices } fails { Error } {
+    let opened: u64 = 0
+    let renamed: Vec<(str, u64)> = []
+    for document in documents {
+        let file = red.lsp.file_path(document.uri) catch { error => fail server_error(error) }
+        let index: u64 = if document.origin is .Some(origin) { origin.index } else {
+            opened += 1
+            let text = document.original_contents.to_str()
+            push_buffer(mut editor.documents, red.text.buffer.Buffer.new(services.buffer_ids, .Some(file.clone()), text))
+            editor.documents.buffers.len() - 1
+        }
+        if document.original_uri is .Some(old) && old != document.uri {
+            editor.documents.buffers[index].rename_backing_file(std.path.OsPath.from_str(file))
+            renamed.push((old.clone(), index))
+        }
+        editor.documents.buffers[index].file = .Some(move file)
+        if document.text_changed { edit_prepared_document(mut editor, index, document, label) }
+    }
+    for (old, index) in renamed {
+        if (try sync_server_identity(mut editor, .Some(old.clone()), index)) is .Err(error) {
+            let message = "failed to open renamed LSP document: ${error.message}"
+            set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+        }
+    }
+    opened
+}
+
+/// One undo step per document. An insertion that is still going on ends before it and starts again after it.
+priv fn edit_prepared_document(
+    mut editor: Editor,
+    index: u64,
+    document: red.lsp.PreparedWorkspaceDocument,
+    label: str
+) needs { ActionServices } {
+    let id = editor.documents.buffers[index].id()
+    let resume = false
+    with_document_edit(mut editor, id, .All(is_insert(editor.input.mode))) { mut target =>
+        resume = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+        begin_transaction_with_origin(
+            mut target.documents.buffers[index], target.screen, label.clone(), .Lsp { server: "language server" }
+        )
+        for batch in document.edit_batches {
+            // All ranges of a batch refer to the text before it.
+            let at = batch.len()
+            while at > 0 {
+                at -= 1
+                let edit: view red.lsp.PreparedWorkspaceTextEdit = batch[at]
+                let _ = replace_scalars(
+                    mut target.documents.buffers[index], mut target.marks, mut target.screen,
+                    edit.start, edit.end, edit.new_text
+                )
+            }
+        }
+    }
+    // Redo goes back to where the cursor ends up now.
+    if index == active_index(editor.documents) { let _ = check_editor_bounds(mut editor) }
+    commit_followed_edit(mut editor, index)
+    if resume {
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            resume_insert_transaction(
+                mut target.documents.buffers[index], target.screen, target.input.mode, true
+            )
+        }
+    }
+}

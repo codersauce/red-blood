@@ -1,0 +1,190 @@
+// What red still waits for from its language servers, and how each wait ends.
+// Improvement 16. The manager's table is the only one. From src/editor.rs:2136, 13902 and 14161.
+namespace red.editor
+
+/// What red does with an answer. The manager keeps it with the request.
+priv enum ServerTask {
+    /// Format a document, on request or before a save.
+    Format(PendingLspEdit)
+    /// Format what was just pasted.
+    FormatPaste(PendingLspEdit)
+}
+
+/// The document that a request is about. Its answer only counts for this revision and this name.
+@derive(Show)
+priv struct PendingLspEdit {
+    priv save: Option<PendingLspFormatSave> = .None
+    priv buffer_id: red.text.buffer.BufferId
+    priv revision: u64
+    priv uri: str
+}
+
+@derive(Show)
+priv struct PendingLspFormatSave {
+    priv save_as: Option<str>
+    priv previous_file: Option<str>
+    priv retry_invalid_edits: bool
+}
+
+priv fn task_owner(move task: ServerTask) -> red.lsp.Owner<ServerTask> {
+    red.lsp.Owner { context: .Some(move task), purpose: .Caller }
+}
+
+priv fn task_saves(task: ServerTask, id: red.text.buffer.BufferId) -> bool {
+    task is .Format(edit) && edit.buffer_id == id && edit.save.is_some()
+}
+
+/// The save of this buffer that waits for a formatter.
+priv fn pending_format_save(
+    servers: LanguageServers,
+    id: red.text.buffer.BufferId
+) -> Option<PendingLspFormatSave> {
+    let requests = servers.manager.matching { _, task => task_saves(task, id) }
+    if requests.is_empty() { return .None }
+    let .Some(.Format(edit)) = servers.manager.pending(requests[0]) else { return .None }
+    edit.save.clone()
+}
+
+/// A committed write settles every save of the buffer that still waited.
+priv fn forget_format_saves(mut servers: LanguageServers, id: red.text.buffer.BufferId) {
+    servers.manager.forget { task => task_saves(task, id) }
+}
+
+/// The document of an answer, if it still has the name that the server knows.
+priv fn server_document_index(
+    documents: Documents,
+    mut servers: LanguageServers,
+    id: red.text.buffer.BufferId,
+    uri: str
+) -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    let index = buffer_index(documents, id)?
+    let .Ok(.Some(current)) = try learn_uri(mut servers, documents.buffers[index]) else { return .None }
+    if current == uri { .Some(index) } else { .None }
+}
+
+priv fn server_edit_is_current(
+    mut editor: Editor,
+    edit: PendingLspEdit
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let index = server_document_index(editor.documents, mut editor.servers, edit.buffer_id, edit.uri)
+    index is .Some(at) && editor.documents.buffers[at].revision() == edit.revision
+}
+
+priv fn finish_server_task(
+    mut editor: Editor,
+    move task: ServerTask,
+    source: red.lsp.LspRequestSource,
+    request: Option<view red.lsp.Request>,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    reason: Option<view red.lsp.LspError>,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let next: Option<red.config.Action> = match move task {
+        // Nobody asked for this one, so a failure isn't worth a message.
+        .FormatPaste(edit) => if outcome is .Answer(value) {
+            paste_format_action(mut editor, edit, source, value)
+        } else { .None },
+        .Format(edit) => match outcome {
+            .Answer(value) => formatting_action(mut editor, move edit, source, value, services.now.monotonic),
+            .Error(.NoServer) => format_without_server(mut editor, move edit, services.now.monotonic),
+            // The request had to wait for the lookup, and only now it's clear that nobody formats this file.
+            .Error(.Local(_)) if source.key.is_empty() && edit.save.is_some()
+                && nobody_formats(editor.servers, edit.uri) => complete_format_save(move edit, .None),
+            _ => {
+                let error = failure_message(outcome, reason)
+                let told = outcome is .Error(.Remote(response)) && request is .Some(asked)
+                    && publish_response_error(mut editor, asked, response, services.now)
+                if !told {
+                    set_legacy_message(mut editor.notifications, .Some(error.clone()), services.now.monotonic)
+                }
+                failed_format_request(mut editor, move edit, error, services.now.monotonic)
+            },
+        },
+    }
+    note_change(mut editor.changes, .Cursor)
+    if next is .Some(action) { let _ = editor.execute(action, services)? }
+}
+
+priv fn nobody_formats(servers: LanguageServers, uri: str) -> bool {
+    (try red.lsp.file_path(uri)) is .Ok(file) && servers_lack(servers, file, "textDocument/formatting")
+}
+
+priv fn failure_message(
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    reason: Option<view red.lsp.LspError>
+) -> str {
+    if outcome is .Error(failure) { return failure.message() }
+    if reason is .Some(error) { return error.message() }
+    "the language server is gone"
+}
+
+/// True if the user knows enough, even if that's nothing.
+priv fn publish_response_error(
+    mut editor: Editor,
+    request: red.lsp.Request,
+    error: red.lsp.ResponseError,
+    now: red.config.NotificationTime
+) -> bool {
+    let method = request.method
+    let file: Option<str> = .None
+    if request.params.get_view("textDocument") is .Some(document) && document.get_view("uri") is .Some(uri)
+        && uri.as_str_view() is .Some(text) { file = (try red.lsp.file_path(text)).ok() }
+    if method is "textDocument/completion" | "textDocument/diagnostic" | "textDocument/inlayHint"
+        || error.code == -32800 || error.code == -32802 { return true }
+
+    let server: str = "language server"
+    if file is .Some(path) && editor.servers.manager.server_name_for_file(path) is .Some(name) { server = move name }
+    if error.code == -32801 && error.message.contains("still being resolved") {
+        let message = "$server is loading the workspace. Retry shortly."
+        set_notification_message(mut editor.notifications, .Info, .Some(move message), now.monotonic)
+        return true
+    }
+    let cause = error_cause(error.message)
+    let summary = "$server: ${operation_name(method)} failed: $cause"
+    let name: str = if file is .Some(path) { std.path.file_name(path) ?? "" } else { "" }
+    let key = "lsp:${if request.source is .Some(source) { source.key.clone() } else { server.clone() }}:$method:$name"
+    let notice = red.config.Notice.new(move .Editor, .Error, summary.clone())
+        .with_details(error_details(server, request, file, error))
+        .with_key(.Text(move key))
+        .with_attention(.IfMissed)
+    let _ = try editor.notifications.notifications.publish(move notice, now)
+    set_notification_message(mut editor.notifications, .Error, .Some(move summary), now.monotonic)
+    true
+}
+
+priv fn error_cause(message: str) -> str {
+    if message.contains("locate Cargo workspace") && message.contains("No such file or directory") {
+        return "Check Cargo on the server PATH and the workspace Cargo.toml"
+    }
+    if message.is_empty() { return "see :messages" }
+    let line = message[..message.find("\n") ?? message.len()]
+    if line.ends_with("\r") { line[..line.len() - 1].clone() } else { line.clone() }
+}
+
+priv fn error_details(
+    server: str,
+    request: red.lsp.Request,
+    file: Option<str>,
+    error: red.lsp.ResponseError
+) -> str {
+    let details = "Server: $server\nRequest: ${request.method}\nCode: ${error.code}"
+    if file is .Some(path) { details.push("\nDocument: $path") }
+    if error.data is .Some(data) { details.push("\nData: ${data.encode()}") }
+    details.push("\n\n${error.message}")
+    details
+}
+
+priv fn operation_name(method: str) -> str {
+    match method {
+        "textDocument/definition" => "Go to definition",
+        "textDocument/typeDefinition" => "Go to type definition",
+        "textDocument/implementation" => "Go to implementation",
+        "textDocument/references" => "Find references",
+        "textDocument/documentSymbol" => "Document symbols",
+        "textDocument/hover" => "Hover",
+        "textDocument/rename" => "Rename",
+        "textDocument/codeAction" => "Code actions",
+        "textDocument/formatting" => "formatting",
+        _ => method.clone(),
+    }
+}

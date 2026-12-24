@@ -21,7 +21,7 @@ priv fn request_diagnostics(
 }
 
 priv fn pull_diagnostics(mut editor: Editor, uri: str, services: Services) needs { std.sys.Clock } {
-    let owner = red.lsp.Owner<()> { context: .None, purpose: .Diagnostics }
+    let owner = red.lsp.Owner<ServerTask> { context: .None, purpose: .Diagnostics }
     if (try editor.servers.manager.request_diagnostics(uri, move owner)) is .Err(error) {
         report_server_failure(mut editor.notifications, error, services.now.monotonic)
     }
@@ -38,6 +38,9 @@ priv fn sync_server_document(
     let .Some(uri) = learn_uri(mut editor.servers, buffer)? else { return }
     let result = try {
         open_server_document(mut editor.servers, buffer, uri)?
+        if editor.servers.manager.is_discovering(file) {
+            let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.changed = true }
+        }
         editor.servers.manager.did_change(file, buffer)?
     }
     // The buffer has already changed. Go on even if a server can't hear of it.
@@ -75,6 +78,7 @@ pub fn Editor.attach_language_servers(
         },
     }
     let attached = editor.servers.manager.attach(lookup.file, lookup.ticket, move result)
+    defer send_held_answers(mut editor.servers)
     if !attached && !failed && !without_servers { return }
     for index in 0..editor.documents.buffers.len() {
         let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
@@ -88,12 +92,20 @@ pub fn Editor.attach_language_servers(
         }
         if !editor.servers.opened.contains(uri) { continue }
         let saved = change_name(mut editor.servers, buffer.id()) { mut name => name.saved.take() }
+        let changed = change_name(mut editor.servers, buffer.id()) { mut name =>
+            std.mem.replace(mut name.changed, false)
+        }
         if (move saved ?? .None) is .Some(text) {
             let told = try tell_past_save(mut editor.servers.manager, lookup.file, buffer, text, services.buffer_ids)
             if told is .Err(error) { report_lost_save(mut editor.notifications, error, services.now.monotonic) }
-        } else if (try editor.servers.manager.did_open(lookup.file, buffer)) is .Err(error) {
+        } else {
+            let opened = if changed == .Some(true) {
+                try editor.servers.manager.did_open_changed(lookup.file, buffer)
+            } else { try editor.servers.manager.did_open(lookup.file, buffer) }
             // Other servers of the file may be fine, so go on.
-            report_server_failure(mut editor.notifications, error, services.now.monotonic)
+            if opened is .Err(error) {
+                report_server_failure(mut editor.notifications, error, services.now.monotonic)
+            }
         }
         if forget_foreign_reports(mut editor.servers, buffer.id(), lookup.file, uri) {
             note_change(mut editor.changes, .Everything)
@@ -105,9 +117,27 @@ pub fn Editor.attach_language_servers(
     }
 }
 
+/// A server learns that red has applied its edit after it has seen every text that the edit changed.
+priv fn hold_answer(mut servers: LanguageServers, request: red.lsp.ServerRequest, move files: Vec<str>) {
+    servers.answers.push(HeldAnswer { request: request.clone(), files: move files })
+}
+
+priv fn send_held_answers(mut servers: LanguageServers) {
+    let at: u64 = 0
+    while at < servers.answers.len() {
+        if servers.answers[at].files.any({ file => servers.manager.is_discovering(file) }) {
+            at += 1
+            continue
+        }
+        let held = servers.answers.remove(at) ?? break
+        // A server that is gone doesn't need the answer.
+        let _ = try servers.manager.respond_workspace_edit(held.request, true, .None)
+    }
+}
+
 /// The servers learn what was saved and then what changed since, as if they had been there.
 priv fn tell_past_save(
-    mut manager: red.lsp.LspManager<()>,
+    mut manager: red.lsp.LspManager<ServerTask>,
     file: str,
     buffer: red.text.buffer.Buffer,
     text: rope.Rope,
