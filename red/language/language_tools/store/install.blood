@@ -1,0 +1,210 @@
+// Worker-only installation. The program service owns cancellation and group lifetime. From src/language_tools/store.rs.
+namespace red.language
+
+/// Bound the entire installer, including stdin. Limit retained output.
+priv const WORKER_TIMEOUT_NS: u64 = 420_000_000_000
+priv const WORKER_OUTPUT_BYTES: u64 = 4 * 1024 * 1024
+
+/// Keep the artifact lock until publication. Every exit must keep the stage
+/// or delete it and release the lock. Reused installations have no stage.
+priv linear struct Prepared {
+    priv installation: Installation
+    priv stage: Option<std.path.OsPath>
+    priv lock: red.system.private_storage.WorkspaceLock
+}
+
+/// Worker or CLI only. Publish the returned version and wall-clock check time.
+pub fn check_updates(mut tool: Tool) needs { Install, std.sys.Clock } fails { ToolError } {
+    let .Some(source) = tool.check_source() else { return }
+    let key = tool_hash(source)
+    let response = worker(update_request(source))?
+    let .Some(.Str(version)) = response.get_view("version") else { fail problem("No upstream version") }
+    let time = std.sys.Clock.wall()
+    if time.ns < 0 { fail problem("second time provided was later than self") }
+    let checked_at = time.ns.to_u64() / 1_000_000_000
+    modify_store(tool, .Upstream { key, version: version.clone(), checked_at })?
+    tool.latest = .Some(version.clone())
+    tool.upstream_checked_at = .Some(checked_at)
+}
+
+/// Worker or CLI only. Revalidate the offer before changing a selection.
+/// The editor cancels the worker scope and receives completion asynchronously.
+pub fn change(tool: Tool, action: Change) needs { Install } fails { ToolError } {
+    if tool.change_summary(action).is_none() { fail problem("Tool action is unavailable") }
+    unchanged(tool)?
+    if !tool.profiles.is_empty() { return change_profile(tool, action, .None)? }
+
+    match action {
+        .Profile { .. } => fail problem("No language profiles")
+        .Install(latest) => {
+            let prepared = prepare(tool, latest)?
+            let published = false
+            defer finish_prepared(move prepared, published)
+            publish(tool, .Some(prepared.installation.clone()), latest)?
+            published = true
+        }
+        .Forget => publish(tool, .None, false)?
+        .Rollback => {
+            if tool.context.view().choice is .Some(choice) && choice.previous is .Some(previous) {
+                return publish(tool, .Some(previous.clone()), false)?
+            }
+            fail problem("No previous installation")
+        }
+        .Locate(path) => publish(tool, .Some(external_installation(path, tool.command)?), false)?
+    }
+}
+
+priv fn tool_directory(tool: Tool) -> std.path.OsPath needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("XDG_DATA_HOME") is .Some(bytes) {
+        let base = std.path.OsPath.from_bytes(bytes)
+        if base.is_absolute() { return base.join_str("red").join_str("language-tools") }
+    }
+    tool.context.view().dir.join_str("language-tools")
+}
+
+priv fn unchanged(tool: Tool) needs { std.sys.Fs } fails { ToolError } {
+    let context = tool.context.view()
+    if context.builtin {
+        if builtin_snapshot(context.dir) != context.snapshot {
+            fail problem("Rust configuration changed. Review again.")
+        }
+        return
+    }
+
+    let packages = red.plugin.PluginPackageManager.new(context.dir).active_packages() catch {
+        error => fail problem(move error.message)
+    }
+    for package in packages {
+        if package.manifest.plugin.id.as_str() != tool.package { continue }
+        let meta = try metadata(package.root)
+        let stamp = if meta is .Ok(.Some(entries)) {
+            snapshot(package, context.dir, .Some(entries.view_of()))
+        } else { snapshot(package, context.dir, .None) }
+        if !package.manifest.languages.contains(tool.language)
+            || scoped(tool_key(package, tool.language, tool.role), borrowed(tool.project)) != context.key
+            || stamp != context.snapshot {
+            fail problem("Package or configuration changed. Review the tool again.")
+        }
+        return
+    }
+    fail problem("Package no longer active")
+}
+
+priv fn publish(
+    tool: Tool,
+    move next: Option<Installation>,
+    latest: bool
+) needs { Publication, std.sys.Env } fails { ToolError } {
+    modify_store(tool, .Choice { next: move next, latest })?
+}
+
+priv fn artifact_key(tool: Tool, release: Release) -> str {
+    tool_hash(json_list([release_value(release), .Str(tool.command.clone()), .Str(tool.role.clone()),
+        json_strings(tool.context.view().args), .Str(red.syntax.highlighter.host_target())]))
+}
+
+priv fn prepare(
+    tool: Tool,
+    latest: bool
+) -> Prepared needs { std.sys.Fs, std.sys.Env, std.os.Libc, red.system.children.Programs } fails { ToolError } {
+    let .Some(recipe) = borrowed(tool.context.view().recipe) else { fail problem("No tool recipe") }
+    let .Some(release) = select_release(recipe, latest) else { fail problem("No compatible artifact") }
+    let id = artifact_key(tool, release)
+    let base = absolute_path(tool_directory(tool))?
+    red.system.private_storage.ensure_private_directory(base, "language tools") catch {
+        error => fail problem(storage_message(error))
+    }
+    let claim = red.system.private_storage.WorkspaceLock.try_acquire(base.join_str("$id.lock")) catch {
+        error => fail io_failure(error)
+    }
+    let .Some(lock) = move claim else { fail problem("Another installation of this artifact is running") }
+    errdefer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
+
+    let store = load_store(tool.context.view().dir)?
+    if reusable_installation(store, id) is .Some(installation) {
+        return Prepared { installation, stage: .None, lock: move lock }
+    }
+
+    // The JSON request and remove_tree both need the exact directory name.
+    if !base.is_valid_utf8() { fail problem(NOT_UTF8.clone()) }
+    let stage = new_stage(base)?
+    errdefer remove_stage(stage)
+    let response = worker(installation_request(tool, recipe, release, stage))?
+    let installation = installer_receipt(response, stage, release, id)?
+    Prepared { installation, stage: .Some(move stage), lock: move lock }
+}
+
+priv fn reusable_installation(
+    store: Store,
+    id: str
+) -> Option<Installation> needs { std.sys.Fs, std.sys.Env } {
+    for key in matching_keys(store.choices, "") {
+        let .Some(choice) = store.choices.get_view(key) else { continue }
+        if matches_artifact(choice.active, id) { return .Some(choice.active.clone()) }
+        if choice.previous is .Some(file) && matches_artifact(file, id) { return .Some(file.clone()) }
+    }
+    for key in matching_keys(store.groups, "") {
+        let .Some(saved) = store.groups.get_view(key) else { continue }
+        let found: Option<Installation> = .None
+        visit_installations(saved) { file =>
+            if found.is_none() && matches_artifact(file, id) { found = .Some(file.clone()) }
+        }
+        if found.is_some() { return move found }
+    }
+    .None
+}
+
+priv fn matches_artifact(file: Installation, id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    file.artifact is .Some(key) && key == id && valid_installation(file)
+}
+
+// Use the same exclusive mkdir and retry budget as std.os.temp_dir, with
+// the install- prefix used to identify tool directories.
+priv const STAGE_ATTEMPTS: u64 = 64
+
+priv fn new_stage(base: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } fails { ToolError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("install-")
+    for i in 0..STAGE_ATTEMPTS {
+        let path = base.join_str("install-$pid-$nonce-$i")
+        match (try std.sys.Fs.create_dir_os(path)) {
+            .Ok(_) => return move path
+            .Err(error) if error.kind == .Exists => continue
+            .Err(error) => fail io_failure(error)
+        }
+    }
+    fail io_failure(std.sys.io_of(std.os.EEXIST, base.to_str_lossy()))
+}
+
+priv fn remove_stage(stage: std.path.OsPath) needs { std.sys.Fs } {
+    // TempDir::drop preserves the original installation failure on cleanup errors.
+    let _ = (try std.sys.Fs.remove_tree(stage.to_str_lossy())).is_ok()
+}
+
+/// Remove an uncommitted stage before releasing its lock, including on failure.
+priv fn finish_prepared(
+    move prepared: Prepared,
+    keep: bool
+) needs { std.sys.Fs } {
+    let Prepared { lock, stage, .. } = move prepared
+    defer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
+    if !keep && stage is .Some(path) { remove_stage(path) }
+}
+
+priv fn snapshot(
+    package: red.plugin.ActivePackage,
+    dir: std.path.OsPath,
+    recipe: Option<[toml.Entry]>
+) -> str needs { std.sys.Fs } {
+    // This key stays in memory. Include the complete source descriptor, including pins.
+    let manifest = package.manifest.to_toml() ?? (try digest(package.root.join_str("red-plugin.toml"))).ok() ?? ""
+    let sidecar = std.json.object()
+    if recipe is .Some(entries) {
+        for entry in entries {
+            let text = toml.encode_json(entry.value, true)
+            sidecar.push(entry.key, (try std.json.Value.parse(text)).ok() ?? .Str(move text))
+        }
+    }
+    tool_hash(json_list([.Str("${package.source}"), .Str(package.root.to_str_lossy()), .Str(move manifest),
+        // The order of the keys says nothing, as in Rust's toml::Table.
+        sorted_value(sidecar.finish()), json_text((try digest(dir.join_str("config.toml"))).ok())]))
+}

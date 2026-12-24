@@ -9,7 +9,7 @@ No reaper lives past serve. The OS takes over when red exits.
 - Queued. A mailbox owns the spec, write tickets and events. Its lock is short.
 - Launching. A scoped task owns setup and hands the pipes and leader to the poll worker.
 - Running. Only the worker reads, writes, signals and reaps. Full output queues pause reads.
-- Ending. Natural exit leaves descendants alone. Leader saves the bytes already
+- Ending. Natural exit leaves descendants alone, unless end_group is set. Leader saves the bytes already
   in each pipe and closes it. Drained waits for both outputs to close.
   The leader stays unreaped until red can give up the right to signal it.
 - Finished. Saved output and partial messages come before the final status.

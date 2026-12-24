@@ -1,0 +1,217 @@
+// Offline language tool tests from src/language_tools/tests.rs and the
+// launch adapters from src/lsp/config.rs, src/config.rs and src/copilot.rs.
+namespace red.language
+
+priv bundle FindingHost = {
+    std.sys.SystemFs, std.sys.Env.Test, red.assets.Data, red.filetype.Callback.Disabled
+}
+
+// tests/fixtures/language_tools/versions.json
+test "language tools: finding version_order_matches_editor_fixtures" {
+    for (scheme, installed, wanted, status) in [
+        ("numeric", "v2026.12.02", "2026.12.2", "up_to_date"),
+        ("numeric", "v2026.2.12", "v2026.12.01", "upgrade_available"),
+        ("numeric", "ALPHA", "v2026.12.02", "different"),
+        ("semver", "1.10.0", "1.9.9", "newer"),
+        ("semver", "1.0.0", "v1.0.0", "up_to_date"),
+        ("opaque", "spring", "summer", "different")
+    ] {
+        let recipe = Recipe { version_scheme: scheme.clone(), ..Recipe.default() }
+        assert version_status(recipe, installed, wanted) == status
+    }
+}
+
+test "language tools: finding latest_compatible_requires_a_stable_artifact_for_this_host" {
+    let target = Target {
+        url: "https://github.com/example/demo/releases/download/v1/server.tar.gz",
+        sha256: std.text.repeat("0", 64), executable: "server", ..Target.default()
+    }
+    let recommended = Release { version: "1.0.0", ..Release.default() }
+    recommended.targets.insert(red.syntax.highlighter.host_target(), move target)
+    let recipe = Recipe {
+        method: "archive", version_scheme: "semver", recommended, ..Recipe.default()
+    }
+    for version in ["1.10.0", "2.0.0-beta", "1.5.0"] {
+        recipe.releases.push(Release { version: version.clone(), ..recipe.recommended.clone() })
+    }
+    recipe.releases.push(Release { version: "3.0.0", ..Release.default() })
+    assert select_release(recipe, true).get()?.version == "1.10.0"
+    assert select_release(recipe, false).get()?.version == "1.0.0"
+}
+
+test "language tools: finding rust_default_and_explicit_glancer_have_different_requirements" {
+    provide { FindingHost } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "glancer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.OsPath.from_str(tmp.path())
+        let initial = session_config(dir)?
+        let tools = inspect(dir, initial.config, .None)?
+        assert tools[0].active_profile == .Some("analyzer")
+        assert tools[0].command == "rust-analyzer"
+
+        std.sys.write_text(tmp.join("config.toml")?, """
+            [lsp.servers.rust]
+            command = "rust-glancer"
+            args = ["lsp"]
+            language_id = "rust"
+            file_extensions = ["rs"]
+            root_markers = ["Cargo.toml", ".git"]
+            [lsp.servers.rust.initialization_options.diagnostics]
+            onStartup = false
+            onSave = true
+            command = "check"
+            """)?
+        let loaded = session_config(dir)?
+        let explicit = inspect(dir, loaded.config, .None)?
+        let tool: view Tool = explicit[0]
+        assert tool.active_profile == .Some("glancer")
+        assert tool.source == "user"
+        let action = Change.Profile { name: "analyzer", optional: [], update: false, latest: false }
+        assert (try tool.profile_review(action)).is_err()
+        let index = tool.profiles.find_index({ p => p.name == "glancer" }).get()?
+        let profile: view Profile = tool.profiles[index]
+        assert profile.selectable
+        let ids = [item.id.clone() for item in profile.requirements]
+        assert ids == ["rust-src", "rust-glancer"]
+        let server = loaded.config.lsp.servers.get_view("rust").get()?
+        assert server.initialization_options is .Some(options)
+            && options.get_view("diagnostics") is .Some(diagnostics)
+            && diagnostics.get_view("onSave") is .Some(.Bool(true))
+    }
+}
+
+test "language tools: finding a_sidecar_cannot_misrepresent_the_default_or_a_rustup_command" {
+    provide { FindingHost } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "sidecar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.OsPath.from_str(tmp.path())
+        let pack = dir.join_str("package")
+        write_sample_package(dir, pack)?
+        let path = pack.join_str("red-tools.toml").to_str_lossy()
+        let spec = """
+            schema_version = 2
+            [languages.sample]
+            default_profile = "main"
+            [languages.sample.profiles.main]
+            primary = "server"
+            [tools.server]
+            command = "different"
+            """
+        std.sys.write_text(path, spec)?
+        let loaded = session_config(dir)?
+        let tools = inspect_scoped(dir, loaded.config, .None)?
+        let index = tools.find_index({ t => t.language == "sample" && t.role == "lsp" }).get()?
+        assert tools[index].command == "sample-missing-server"
+        assert tools[index].profiles.is_empty()
+        assert tools[index].instructions is .Some(note) && note.contains("Default profile")
+
+        std.sys.write_text(path, "$spec\nmethod = 'rustup-component'\ncomponent = 'rust-analyzer'\nscope = 'project-toolchain'")?
+        let again = session_config(dir)?
+        let reports = inspect_scoped(dir, again.config, .None)?
+        let at = reports.find_index({ t => t.language == "sample" && t.role == "lsp" }).get()?
+        assert reports[at].instructions is .Some(note) && note.contains("Invalid rustup component")
+    }
+}
+
+// Use the recorder's local package receipt to exercise inventory without an installer.
+priv fn write_sample_package(
+    dir: std.path.OsPath,
+    pack: std.path.OsPath
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let installed = dir.join_str("plugins/sample")
+    std.sys.Fs.make_dir_all(installed.to_str_lossy())?
+    std.sys.Fs.make_dir_all(pack.to_str_lossy())?
+    let root = std.json.encode(pack.to_str_lossy())
+    std.sys.write_text(installed.join_str(".red-install.json").to_str_lossy(), """
+        {"enabled":true,"id":"sample","installed_at_ms":1,"package_root":$root,"schema_version":1,
+         "source":{"kind":"path","path":$root},"version":"0.1.0"}
+        """)?
+    std.sys.write_text(pack.join_str("red-plugin.toml").to_str_lossy(), """
+        schema_version=1
+        [plugin]
+        id="sample"
+        name="Sample"
+        version="0.1.0"
+        red_api="^0.12.0"
+        [languages.sample]
+        extensions=["sample"]
+        [languages.sample.lsp]
+        command="sample-missing-server"
+        root_markers=["project"]
+        [languages.sample.formatter]
+        name="Sample"
+        command="sample-fmt"
+        root_markers=["project"]
+        """)?
+}
+
+// The adapters preserve the supplied fields. LanguageServerConfig::documents
+// chooses the explicit list before consulting legacy extensions and filenames.
+test "language tools: finding server_config keeps every launch field and preferred selectors" {
+    let server = finding_server()?
+    let adapted = server_config(server)
+    assert adapted.command == server.command
+    assert adapted.args == server.args
+    assert adapted.language_id == server.language_id
+    assert adapted.root_markers == server.root_markers
+    assert adapted.env == server.env
+    assert adapted.initialization_options == server.initialization_options
+    assert adapted.settings == server.settings
+    assert adapted.workspace_name == server.workspace_name
+    assert adapted.documents.len() == server.documents.len()
+    assert adapted.documents[0].language_id == server.documents[0].language_id
+    assert adapted.documents[0].file_extensions == server.documents[0].file_extensions
+    assert adapted.documents[0].filenames == server.documents[0].filenames
+}
+
+test "language tools: finding manager_config keeps base, project and ordered profile routes" {
+    let config = red.config.LspConfig {
+        enabled: true, format_on_save: true, servers: std.BTreeMap.new(),
+        project_servers: std.BTreeMap.new(), profile_servers: std.BTreeMap.new()
+    }
+    let base = finding_server()?
+    let project = finding_server()?
+    project.command = "sample-missing-server"
+    project.documents.clear()
+    config.servers.insert("sample", base.clone())
+    config.project_servers.insert("sample:/project", project.clone())
+    config.profile_servers.insert("sample:/project", ["sample", "profile/sample/lint"])
+    let adapted = manager_config(config)
+    assert adapted.enabled == config.enabled
+    assert adapted.servers.get_view("sample").get()? == server_config(base)
+    let .Some(selected) = adapted.project_servers.get_view("sample:/project") else { fail NotFound {} }
+    assert selected == server_config(project)
+    assert selected.documents[0].language_id == project.language_id
+    assert selected.documents[0].file_extensions == project.file_extensions
+    assert selected.documents[0].filenames == project.filenames
+    assert adapted.profile_servers == config.profile_servers
+}
+
+priv fn finding_server() -> red.config.LanguageServerConfig fails { std.json.Bad } {
+    let env = std.BTreeMap.new<str, str>()
+    env.insert("PATH", "/project/bin")
+    red.config.LanguageServerConfig {
+        command: "custom-lsp", args: ["--stdio"], language_id: "custom",
+        file_extensions: ["custom"], filenames: ["Customfile"],
+        documents: [red.config.LanguageDocumentConfig {
+            language_id: "sample", file_extensions: ["sample"], filenames: ["Samplefile"]
+        }],
+        root_markers: ["project"], env, workspace_name: .Some("red"),
+        initialization_options: .Some(std.json.Value.parse(r#"{"mode":"strict"}"#)?),
+        settings: .Some(std.json.Value.parse(r#"{"custom":{"validation":true}}"#)?)
+    }
+}
+
+test "language tools: finding copilot_config keeps every launch and privacy field" {
+    let settings = red.config.CopilotConfig {
+        enabled: true, command: "custom-copilot", args: ["--stdio"], debounce_ms: 250,
+        max_file_bytes: 256 * 1024, excluded_patterns: [".env", ".env.*", "*.pem", "*.key", "**/.git/**"]
+    }
+    let adapted = copilot_config(settings)
+    assert adapted.enabled == settings.enabled
+    assert adapted.command == settings.command
+    assert adapted.args == settings.args
+    assert adapted.debounce_ms == settings.debounce_ms
+    assert adapted.max_file_bytes == settings.max_file_bytes
+    assert adapted.excluded_patterns == settings.excluded_patterns
+}

@@ -1,0 +1,426 @@
+// Reviewed installations and atomic selection changes. Shared record codecs live in language.blood. From src/language_tools/store.rs.
+namespace red.language
+
+/// Limit files hashed during inspection and revalidation.
+priv const MAX_TOOL_BYTES: u64 = 256 * 1024 * 1024
+
+/// Only publication needs native file operations. Installation also needs
+/// the short-command runner. Neither belongs in the editor loop.
+pub bundle Publication = { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys }
+pub bundle Install = { Publication, std.sys.Env, red.system.children.Programs }
+
+/// Validate and serialize under the same lock that protects publication.
+priv enum StoreUpdate {
+    Choice { next: Option<Installation>, latest: bool }
+    Profile { next: Option<Group>, notices: Vec<str> }
+    Upstream { key: str, version: str, checked_at: u64 }
+}
+
+/// Look up a project executable, then its reviewed choice, then the default.
+/// Local path checks only. Never launch the formatter here.
+pub fn effective_formatter(
+    config: red.config.Config,
+    id: str,
+    file: Option<view std.path.OsPath>
+) -> Option<view red.config.LanguageFormatterConfig> from { config } needs { std.sys.Fs } {
+    let .Some(language) = config.languages.get_view(id) else { return .None }
+    let .Some(choices) = config.package_tools.formatters.get_view(id) else {
+        if borrowed(language.formatter) is .Some(original) { return .Some(original) }
+        return .None
+    }
+    let global = std.path.OsPath.new()
+    if borrowed(language.formatter) is .Some(original) {
+        if file is .Some(path) {
+            let root = red.syntax.formatter.workspace_root(path, original.root_markers)
+            if red.syntax.formatter.project_command(original.command, root).is_some() { return .Some(original) }
+            if choices.get_view(root) is .Some(selected) { return .Some(selected) }
+        }
+        if choices.get_view(global) is .Some(selected) { return .Some(selected) }
+        return .Some(original)
+    }
+    if file is .Some(path) {
+        let markers: Vec<str> = []
+        let first = true
+        choices.for_each { _, format =>
+            if first {
+                markers = format.root_markers.clone()
+                first = false
+            }
+        }
+        let root = red.syntax.formatter.workspace_root(path, markers)
+        if choices.get_view(root) is .Some(selected) { return .Some(selected) }
+    }
+    choices.get_view(global)
+}
+
+/// Configuration assembly only. Unreadable stores are ignored.
+priv fn apply_tools(
+    mut config: red.config.Config,
+    dir: std.path.OsPath,
+    packages: [red.plugin.ActivePackage],
+    explicit: Set<str>
+) needs { std.sys.Fs, std.sys.Env } {
+    config.package_tools = red.config.EffectiveTools { explicit: explicit.clone() }
+    config.lsp.project_servers.clear()
+    config.lsp.profile_servers.clear()
+    let .Ok(store) = try load_store(dir) else { return }
+    if store.choices.is_empty() && store.groups.is_empty() { return }
+    let claimed = Set.new<str>()
+    for package in packages {
+        package.manifest.languages.for_each { id, lang =>
+            if !config.package_language_ids.contains(id) || !config.languages.contains(id)
+                || !claimed.insert(id.clone()) { return }
+            if lang.lsp is .Some(lsp) {
+                let name = lsp.server ?? id.clone()
+                if !explicit.contains(name) && lsp.command is .Some(command) {
+                    apply_server_choices(mut config, name, command, store, tool_key(package, id, "lsp"))
+                }
+            }
+            if lang.formatter is .Some(format) {
+                visit_launches(store, tool_key(package, id, "formatter")) { root, selected =>
+                    put_formatter(mut config, id, root, installed_formatter(selected, format), true)
+                }
+            }
+        }
+    }
+    apply_profiles(mut config, packages, store)
+}
+
+priv fn apply_server_choices(
+    mut config: red.config.Config,
+    name: str,
+    command: str,
+    store: Store,
+    key: str
+) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(original) = config.lsp.servers.get_cloned(name) else { return }
+    if command != original.command { return }
+    visit_launches(store, key) { root, selected =>
+        let server = original.clone()
+        use_installation(mut server, selected)
+        if root.is_empty() {
+            config.lsp.servers.insert(name.clone(), move server)
+        } else {
+            config.lsp.project_servers.insert(red.lsp.workspace_key(name, root), move server)
+        }
+    }
+}
+
+priv fn load_store(dir: std.path.OsPath) -> Store needs { std.sys.Fs } fails { ToolError } {
+    let path = dir.join_str("language-tools.json")
+    let saved = red.system.private_storage.read_json<Store>(path, "language tools", TOOL_STORE_LIMIT) catch {
+        red.system.private_storage.Error.Json(bad) => fail problem(store_json_message(bad, read_prefix(path, TOOL_STORE_LIMIT)?))
+        error => fail problem(storage_message(error))
+    }
+    saved ?? Store { choices: Map.new(), groups: Map.new(), upstream: Map.new() }
+}
+
+priv fn storage_message(error: red.system.private_storage.Error) -> str {
+    match error {
+        .Io(io) => io_failure(io).message
+        .Invalid(message) => message.clone()
+        .Json(bad) => "expected ${bad.expected} at byte ${bad.at}"
+        .Write(write) => match write.cause {
+            .Io(io) => io_failure(io).message
+            .Rejected(message) => message.clone()
+            .TooLarge { size, limit } => "file too large ($size bytes, limit $limit)"
+        }
+    }
+}
+
+/// Under the workspace lock, reload, apply the change and atomically replace the bounded file.
+priv fn modify_store(
+    tool: Tool,
+    move update: StoreUpdate
+) needs { Publication, std.sys.Env } fails { ToolError } {
+    let dir: view std.path.OsPath = tool.context.view().dir
+    let lock = lock_store(dir)?
+    defer { let _ = try red.system.private_storage.WorkspaceLock.release(move lock) }
+    let store = load_store(dir)?
+    let bytes = reviewed_bytes(tool, move store, move update)?
+    if std.tasks.scope_cancelled() { fail problem("Installation cancelled") }
+    red.system.private_storage.replace_contents(dir.join_str("language-tools.json"), bytes) catch {
+        error => if selection_failure(move error) is .Some(failure) { fail failure }
+    }
+}
+
+/// Nothing, once the new selection is there and names the new files. They have to stay, even if the folder
+/// couldn't be synced. Rust doesn't try to sync it.
+priv fn selection_failure(move error: red.system.save.Error) -> Option<ToolError> {
+    if error.published() { return .None }
+    .Some(problem(storage_message(.Write(move error))))
+}
+
+priv fn visit_launches(
+    store: Store,
+    key: str,
+    visit: (std.path.OsPath, Installation) -> ()
+) needs { std.sys.Fs, std.sys.Env } {
+    for name in matching_keys(store.choices, key) {
+        if store.choices.get_view(name) is .Some(choice) && valid_installation(choice.active) {
+            visit(scope_path(name), choice.active)
+        }
+    }
+}
+
+priv fn matching_keys<T>(records: Map<str, T>, base: str) -> Vec<str> {
+    let keys = [key.clone() for key in records.keys_view() if key.starts_with(base)]
+    keys.sort()
+    move keys
+}
+
+priv fn scope_path(key: str) -> std.path.OsPath {
+    let .Ok(at) = try key.find(":") else { return std.path.OsPath.new() }
+    std.path.OsPath.from_str(key[at + 1..])
+}
+
+priv fn put_formatter(
+    mut config: red.config.Config,
+    id: str,
+    root: std.path.OsPath,
+    move format: red.config.LanguageFormatterConfig,
+    replace: bool
+) {
+    let choices = config.package_tools.formatters.remove(id) ?? std.BTreeMap.new()
+    if replace || !choices.contains(root) { choices.insert(root.clone(), move format) }
+    config.package_tools.formatters.insert(id.clone(), move choices)
+}
+
+priv fn use_installation(mut server: red.config.LanguageServerConfig, file: Installation) {
+    server.command = file.path.clone()
+    if file.k1_home is .Some(home) { server.env.insert("K1_HOME", home.clone()) }
+}
+
+/// SHA-256 of serde_json compact bytes. Object ordering is part of the key.
+priv fn tool_hash(value: std.json.Value) -> str {
+    red.system.publication.hex_digest(value.encode())
+}
+
+priv fn digest(path: std.path.OsPath) -> str needs { std.sys.Fs } fails { ToolError } {
+    let info = std.sys.Fs.stat_follow_os(path) catch { error => fail io_failure(error) }
+    if info.kind != .File || info.len > MAX_TOOL_BYTES { fail problem("not a regular tool file") }
+    let file = std.sys.Fs.open_os(path, .Read) catch { error => fail io_failure(error) }
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.crypto.Sha256.new()
+    let remaining = info.len
+    let buffer = std.bytes.Bytes.new()
+    while remaining > 0 {
+        buffer.clear()
+        let n = std.sys.Fs.read_some_max(file, mut buffer, remaining) catch { error => fail io_failure(error) }
+        if n == 0 { break }
+        hash.update(buffer)
+        remaining -= n
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn tool_origin(package: red.plugin.ActivePackage) -> str {
+    match package.source {
+        .GitHub { repository, .. } => "github:$repository"
+        .Path(path) => "path:${path.to_str_lossy()}"
+        .Catalog { catalog_url, .. } => "catalog:$catalog_url:${package.manifest.plugin.repository ?? ""}"
+    }
+}
+
+priv fn tool_key(package: red.plugin.ActivePackage, id: str, role: str) -> str {
+    let .Some(language) = package.manifest.languages.get_view(id) else {
+        assert false
+        return ""
+    }
+    tool_hash(json_list([.Str(tool_origin(package)), .Str(package.manifest.plugin.id.as_str().to_owned()),
+        .Str(id.clone()), .Str(role.clone()), launch_value(language, role),
+        .Str(red.syntax.highlighter.host_target())]))
+}
+
+priv fn scoped(key: str, project: Option<view std.path.OsPath>) -> str {
+    if project is .Some(path) { return "$key:${path.to_str_lossy()}" }
+    key.clone()
+}
+
+priv const NOT_UTF8: str = "path contains invalid UTF-8 characters"
+
+priv fn external_installation(
+    path: std.path.OsPath,
+    command: str
+) -> Installation needs { std.sys.Fs } fails { ToolError } {
+    let absolute = absolute_path(path)?
+    let home: Option<str> = .None
+    if command == "k1lsp" {
+        let .Some(root) = k1_home(absolute) else { fail problem("Missing K1 modules") }
+        home = .Some(root.to_str() catch { std.Malformed { .. } => fail problem(NOT_UTF8.clone()) })
+    }
+    // Rust can't write such a path as JSON either. Its lossy spelling could name another file.
+    let name = absolute.to_str() catch { std.Malformed { .. } => fail problem(NOT_UTF8.clone()) }
+    Installation {
+        path: move name, sha256: digest(absolute)?, k1_home: move home,
+        artifact: .None, version: .None, plugins: Map.new(), required: [], hashes: Map.new()
+    }
+}
+
+priv fn valid_installation(installation: Installation) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = std.path.OsPath.from_str(installation.path)
+    if !path.is_absolute() || red.system.utils.find_executable(installation.path).is_none() { return false }
+    if !((try digest(path)) is .Ok(actual) && actual == installation.sha256) { return false }
+    for required in installation.required {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(required))).is_err() { return false }
+    }
+    for name in installation.hashes.keys_view() {
+        let .Ok(actual) = try digest(std.path.OsPath.from_str(name)) else { return false }
+        if installation.hashes.get_view(name) is .Some(hash) && hash != actual { return false }
+    }
+    for plugin in installation.plugins.values_view() {
+        if !is_tool_file(std.path.OsPath.from_str(plugin)) { return false }
+    }
+    true
+}
+
+priv fn installed_formatter(
+    installation: Installation,
+    format: red.config.LanguageFormatterConfig
+) -> red.config.LanguageFormatterConfig {
+    let result = format.clone()
+    result.command = installation.path.clone()
+    for arg in mut result.args {
+        if arg.starts_with("--plugin=") && installation.plugins.get_view(arg[9..]) is .Some(path) {
+            arg = "--plugin=$path"
+        }
+    }
+    move result
+}
+
+priv fn reviewed_bytes(
+    tool: Tool,
+    move store: Store,
+    move update: StoreUpdate
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { ToolError } {
+    if !(update is .Upstream { .. }) { unchanged(tool)? }
+    let context = tool.context.view()
+    match move update {
+        .Upstream { key, version, checked_at } => {
+            store.upstream.insert(move key, Upstream { latest: move version, checked_at })
+        }
+        .Choice { next, latest } => {
+            let old = store.choices.remove(context.key)
+            if old != context.choice { fail problem("Tool selection changed. Review it again.") }
+            if move next is .Some(active) {
+                if !valid_installation(active) { fail problem("Selected tool is missing or changed") }
+                let previous = old.map { move choice => move choice.active }
+                store.choices.insert(context.key.clone(), Choice { active, previous, latest })
+            }
+        }
+        .Profile { next, notices } => {
+            let old = store.groups.remove(context.key)
+            if old != context.group { fail problem("Profile changed. Review again.") }
+            if move next is .Some(active) {
+                if !tool.profiles.any({ p => p.name == active.name && p.binding == active.binding }) {
+                    fail problem("Profile definition changed")
+                }
+                for file in active.files.values_view() {
+                    if !valid_installation(file) { fail problem("An executable changed during installation") }
+                }
+                let previous = old.map { move saved => move saved.active }
+                store.groups.insert(context.key.clone(), Saved { active, previous, notices })
+            }
+        }
+    }
+
+    order_records(mut store.choices)
+    store.choices.for_each_mut { _, choice =>
+        order_installation(mut choice.active)
+        if move choice.previous.take() is .Some(previous) {
+            order_installation(mut previous)
+            choice.previous = .Some(move previous)
+        }
+    }
+    order_records(mut store.groups)
+    store.groups.for_each_mut { _, saved =>
+        order_group(mut saved.active)
+        if move saved.previous.take() is .Some(previous) {
+            order_group(mut previous)
+            saved.previous = .Some(move previous)
+        }
+    }
+    order_records(mut store.upstream)
+    let bytes = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(store, std.json.PrettyOptions {}, mut bytes)
+    if bytes.len() > TOOL_STORE_LIMIT { fail problem("Tool selection file is full") }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// Match BTreeMap iteration on disk, even after removal swaps two entries.
+priv fn order_records<T: Storable>(mut records: Map<str, T>) {
+    if records.len() < 2 { return }
+    let entries = Map.into_entries(std.mem.take(mut records))
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    for (key, value) in move entries { records.insert(move key, move value) }
+}
+
+priv fn order_group(mut group: Group) {
+    order_records(mut group.files)
+    group.files.for_each_mut { _, file => order_installation(mut file) }
+}
+
+priv fn order_installation(mut file: Installation) {
+    order_records(mut file.plugins)
+    if file.hashes.len() < 2 { return }
+    let entries = Map.into_entries(std.mem.take(mut file.hashes))
+    entries.sort_by { a, b => path_key(a.0).cmp(path_key(b.0)) }
+    for (path, hash) in move entries { file.hashes.insert(move path, move hash) }
+}
+
+// PathBuf compares folder by folder, so `/a/b` comes before `/a-b`.
+priv fn path_key(path: str) -> str { path.replace("/", "\0") }
+
+priv fn lock_store(
+    dir: std.path.OsPath
+) -> red.system.private_storage.WorkspaceLock needs { std.sys.Fs, std.os.Libc } fails { ToolError } {
+    if !tool_directory_exists(dir) {
+        let path = dir.to_str() catch { std.Malformed { .. } => fail problem(NOT_UTF8.clone()) }
+        std.sys.Fs.make_dir_all(path) catch { error => fail io_failure(error) }
+    }
+    let path = dir.join_str(".language-tools.lock")
+    red.system.private_storage.WorkspaceLock.acquire(path) catch { error => fail io_failure(error) }
+}
+
+// Store records live in language.blood. Like Rust's BTreeMap, equality ignores
+// the order in which a JSON object happened to list its keys.
+impl Eq for Choice {
+    fn eq(a: Choice, b: Choice) -> bool {
+        a.active == b.active && a.previous == b.previous && a.latest == b.latest
+    }
+}
+
+impl Eq for Saved {
+    fn eq(a: Saved, b: Saved) -> bool {
+        a.active == b.active && a.previous == b.previous && a.notices == b.notices
+    }
+}
+
+impl Eq for Group {
+    fn eq(a: Group, b: Group) -> bool {
+        a.name == b.name && a.binding == b.binding && a.optional == b.optional
+            && a.latest == b.latest && same_entries(a.files, b.files)
+    }
+}
+
+impl Eq for Installation {
+    fn eq(a: Installation, b: Installation) -> bool {
+        a.path == b.path && a.version == b.version && a.artifact == b.artifact
+            && a.sha256 == b.sha256 && a.k1_home == b.k1_home && a.required == b.required
+            && same_entries(a.plugins, b.plugins) && same_entries(a.hashes, b.hashes)
+    }
+}
+
+priv fn same_entries<T: Eq>(a: Map<str, T>, b: Map<str, T>) -> bool {
+    if a.len() != b.len() { return false }
+    for key in a.keys_view() {
+        let .Some(left) = a.get_view(key) else { return false }
+        let .Some(right) = b.get_view(key) else { return false }
+        if left != right { return false }
+    }
+    true
+}
+
+priv fn borrowed<T>(value: Option<T>) -> Option<view T> from { value } {
+    match value { .Some(item) => .Some(item), .None => .None }
+}

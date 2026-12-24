@@ -1,0 +1,316 @@
+// Profile catalogs and ordered transitive requirements. From src/language_tools/profiles.rs.
+namespace red.language
+
+priv const BUILTIN: str = "builtin-rust"
+
+/// Primary, companions and formatter selected together.
+priv struct Spec {
+    priv primary: str
+    priv companions: Vec<str>
+    priv formatter: Option<str>
+}
+
+/// Named profiles and the default presented to the user.
+priv struct Definition {
+    priv default_profile: str
+    priv profiles: std.BTreeMap<str, Spec>
+}
+
+/// Executable and dependency edges from version two metadata.
+priv struct Launch {
+    priv command: str
+    priv args: Vec<str>
+    priv r#requires: Vec<str>
+    priv optional: Vec<str>
+    priv component: Option<str>
+}
+
+/// Validated launch graph and recipes for one language.
+priv struct Catalog {
+    priv definition: Definition
+    priv launches: std.BTreeMap<str, Launch>
+    priv recipes: std.BTreeMap<str, Recipe>
+}
+
+/// Selectable profile with its complete dependency report.
+pub struct Profile {
+    pub name: str
+    pub primary: str
+    pub optional: Vec<str>
+    pub enabled: Vec<str>
+    pub selectable: bool
+    pub requirements: Vec<Requirement>
+    priv binding: str
+    priv spec: Spec
+}
+
+/// Private launch and installation evidence stays out of the CLI report.
+pub struct Requirement {
+    pub id: str
+    pub status: str
+    pub path: Option<std.path.OsPath>
+    pub version: Option<str>
+    pub recommended: Option<str>
+    pub role: str
+    pub required: bool
+    pub toolchain: Option<str>
+    priv launch: Launch
+    priv component: Option<red.lsp.rustup.Component>
+    priv recipe: Option<Recipe>
+    priv selected: Option<Installation>
+}
+
+/// Format cached requirements without discovery.
+pub fn Profile.summary(profile: Profile) -> str {
+    if profile.primary.is_empty() { return "Language server disabled" }
+    let parts: Vec<str> = []
+    for item in profile.requirements {
+        if item.required || profile.enabled.contains(item.id) {
+            parts.push("${item.id} · ${item.status.replace("_", " ")} ${item.version ?? ""}")
+        }
+    }
+    red.system.utils.clean(std.text.join(parts, ", "))
+}
+
+// Catalog limits bound traversal depth and the size of a single review.
+priv const MAX_PROFILES: u64 = 32
+priv const MAX_PROFILE_TOOLS: u64 = 128
+priv const MAX_DEPENDENCIES: u64 = 64
+priv const MAX_IDENTIFIER_BYTES: u64 = 96
+
+priv fn load_catalog(
+    meta: [toml.Entry],
+    id: str,
+    default_launch: Option<view red.config.LanguageLspConfig>
+) -> Catalog fails { ToolError } {
+    let .Some(.Table(languages)) = member(meta, "languages") else { fail problem("Missing language") }
+    let .Some(value) = member(languages, id) else { fail problem("Missing language") }
+    let .Table(language) = value else { fail expected(value, "struct Definition", "") }
+    let definition = profile_definition(language)?
+    let .Some(.Table(tools)) = member(meta, "tools") else { fail problem("Missing tools") }
+    if tools.len() > MAX_PROFILE_TOOLS { fail problem("Too many profile tools") }
+
+    let catalog = Catalog { definition, launches: std.BTreeMap.new(), recipes: std.BTreeMap.new() }
+    for i in ordered_entries(tools) { add_launch(mut catalog, tools[i])? }
+    catalog.definition.profiles.for_each { name, spec => validate_profile(catalog, name, spec)? }
+
+    if default_launch is .Some(server) {
+        let .Some(spec) = catalog.definition.profiles.get_view(catalog.definition.default_profile) else {
+            fail problem("Invalid default profile")
+        }
+        let .Some(launch) = catalog.launches.get_view(spec.primary) else { fail problem("Unknown tool ${spec.primary}") }
+        if !(server.command is .Some(command) && command == launch.command) || server.args != launch.args {
+            fail problem("Default profile does not match red-plugin.toml")
+        }
+    }
+    catalog.definition.profiles.insert("off", Spec { primary: "", companions: [], formatter: .None })
+    move catalog
+}
+
+// Rust's TOML map visits the first invalid entry in key order.
+priv fn ordered_entries(entries: [toml.Entry]) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for i in 0..entries.len() { indices.push(i) }
+    indices.sort_by { a, b => entries[a].key.cmp(entries[b].key) }
+    move indices
+}
+
+priv fn profile_definition(language: [toml.Entry]) -> Definition fails { ToolError } {
+    let default_name = text_option(language, "default_profile", "")?
+    let .Some(value) = member(language, "profiles") else {
+        if default_name.is_none() { fail field_problem("missing field `default_profile`", "") }
+        fail field_problem("missing field `profiles`", "")
+    }
+    let .Table(entries) = value else { fail expected(value, "a map", "profiles") }
+    let profiles = std.BTreeMap.new<str, Spec>()
+    for i in ordered_entries(entries) {
+        let path = "profiles.${entries[i].key}"
+        let .Table(fields) = entries[i].value else { fail expected(entries[i].value, "struct Spec", path) }
+        known_fields(fields, ["primary", "companions", "formatter"], path)?
+        profiles.insert(entries[i].key.clone(), Spec {
+            primary: required_text(fields, "primary", path)?,
+            companions: text_list(fields, "companions", path)?,
+            formatter: text_option(fields, "formatter", path)?
+        })
+    }
+    let .Some(default_profile) = default_name else { fail field_problem("missing field `default_profile`", "") }
+    if !profiles.contains(default_profile) || profiles.len() > MAX_PROFILES {
+        fail problem("Invalid default profile")
+    }
+    if profiles.contains("off") { fail problem("Reserved profile name off") }
+    Definition { default_profile, profiles }
+}
+
+priv fn add_launch(mut catalog: Catalog, entry: toml.Entry) fails { ToolError } {
+    if !identifier(entry.key) { fail problem("Invalid tool ID") }
+    let .Table(table) = entry.value else { fail expected(entry.value, "struct Launch", "") }
+    let launch = Launch {
+        command: text_option(table, "command", "")? ?? "",
+        args: text_list(table, "args", "")?,
+        r#requires: text_list(table, "requires", "")?,
+        optional: text_list(table, "optional", "")?,
+        component: text_option(table, "component", "")?
+    }
+    if member(table, "method") is .Some(.Str("rustup-component")) {
+        let valid = match launch.component {
+            .Some("rust-src") => launch.command.is_empty() && launch.args.is_empty()
+            .Some("rust-analyzer") => launch.command == "rust-analyzer"
+                && (launch.args.is_empty() || launch.args == ["-v"])
+            _ => false
+        }
+        if !valid || !(member(table, "scope") is .Some(.Str("project-toolchain"))) {
+            fail problem("Invalid rustup component")
+        }
+    } else {
+        if launch.component.is_some() || launch.command.is_empty() {
+            fail problem("Missing command or unexpected component")
+        }
+        let recipe = [field.clone() for field in table
+            if !(field.key is "command" | "args" | "requires" | "optional" | "component" | "scope")]
+        if member(recipe, "method").is_none() {
+            recipe.push(toml.Entry { key: "method", value: .Str("manual") })
+        }
+        catalog.recipes.insert(entry.key.clone(), recipe_from_value(recipe)?)
+    }
+    catalog.launches.insert(entry.key.clone(), move launch)
+}
+
+priv fn validate_profile(catalog: Catalog, name: str, spec: Spec) fails { ToolError } {
+    if !identifier(name) || spec.primary.is_empty() { fail problem("Invalid profile") }
+    let ids = resolve_profile(catalog, spec, .None)?
+    let roles = Set.new<str>()
+    for id in profile_roles(spec, .None) {
+        if !roles.insert(id.clone()) { fail problem("Duplicate role for $id") }
+        let .Some(launch) = catalog.launches.get_view(id) else { fail problem("Unknown tool $id") }
+        if spec.formatter is .Some(formatter) && formatter == id && launch.component.is_some() {
+            fail problem("Rustup components are not formatters")
+        }
+        if launch.command.is_empty() { fail problem("Missing launch command for $id") }
+    }
+    if ids.len() > MAX_DEPENDENCIES { fail problem("Too many dependencies") }
+}
+
+priv fn profile_roles(spec: Spec, extras: Option<[str]>) -> Vec<str> {
+    if spec.primary.is_empty() { return [] }
+    let names: Vec<str> = [spec.primary.clone()]
+    if spec.formatter is .Some(id) { names.push(id.clone()) }
+    for id in spec.companions {
+        if extras is .Some(enabled) && !has_text(enabled, id) { continue }
+        names.push(id.clone())
+    }
+    move names
+}
+
+// None visits every optional edge for validation. A concrete selection
+// visits only requested extras and their mandatory dependencies.
+priv fn resolve_profile(
+    catalog: Catalog,
+    spec: Spec,
+    extras: Option<[str]>
+) -> Vec<str> fails { ToolError } {
+    let visiting = Set.new<str>()
+    let done: Vec<str> = []
+    for name in profile_roles(spec, extras) {
+        visit_requirement(catalog, name, extras, mut visiting, mut done)?
+    }
+    move done
+}
+
+priv fn visit_requirement(
+    catalog: Catalog,
+    id: str,
+    extras: Option<[str]>,
+    mut visiting: Set<str>,
+    mut done: Vec<str>
+) fails { ToolError } {
+    if done.contains(id) { return }
+    if !visiting.insert(id.clone()) { fail problem("Dependency cycle at $id") }
+    let .Some(launch) = catalog.launches.get_view(id) else { fail problem("Unknown tool $id") }
+    for i in 0..launch.r#requires.len() {
+        visit_requirement(catalog, launch.r#requires[i], extras, mut visiting, mut done)?
+    }
+    for i in 0..launch.optional.len() {
+        if extras is .Some(enabled) && !has_text(enabled, launch.optional[i]) { continue }
+        visit_requirement(catalog, launch.optional[i], extras, mut visiting, mut done)?
+    }
+    let _removed = visiting.remove(id)
+    done.push(id.clone())
+}
+
+priv fn resolved(catalog: Catalog, spec: Spec, extras: Option<[str]>) -> Vec<str> {
+    // Catalog validation has already walked every edge.
+    resolve_profile(catalog, spec, extras) catch { ToolError { .. } => {
+        assert false
+        []
+    } }
+}
+
+priv fn binding(catalog: Catalog, spec: Spec) -> str {
+    // Version-only updates must preserve the selected launch and receipts.
+    let roles = std.json.object()
+    roles.push("companions", json_strings(spec.companions))
+    roles.push("formatter", json_text(spec.formatter))
+    roles.push("primary", .Str(spec.primary.clone()))
+    let commands = std.buf.new<std.json.Value>()
+    for name in move resolved(catalog, spec, .None) {
+        let .Some(launch) = catalog.launches.get_view(name) else {
+            assert false
+            continue
+        }
+        let command = std.json.object()
+        command.push("args", json_strings(launch.args))
+        command.push("command", .Str(launch.command.clone()))
+        command.push("component", json_text(launch.component))
+        command.push("optional", json_strings(launch.optional))
+        command.push("requires", json_strings(launch.r#requires))
+        commands.push(json_list([.Str(move name), command.finish()]))
+    }
+    tool_hash(json_list([roles.finish(), .List(move commands)]))
+}
+
+priv fn visit_installations(saved: Saved, visit: Installation -> ()) {
+    visit_group_files(saved.active, visit)
+    if saved.previous is .Some(previous) { visit_group_files(previous, visit) }
+}
+
+priv fn visit_group_files(group: Group, visit: Installation -> ()) {
+    for id in matching_keys(group.files, "") {
+        if group.files.get_view(id) is .Some(file) { visit(file) }
+    }
+}
+
+/// Indices borrow the profile's evidence without cloning recipes.
+priv fn selected_requirements(profile: Profile, extra: [str]) -> Vec<u64> fails { ToolError } {
+    if !profile.selectable { fail problem("Explicit user configuration takes precedence or LSP is disabled") }
+    for id in extra { if !profile.optional.contains(id) { fail problem("Unknown optional tool") } }
+    let needed = Set.new<str>()
+    let commands = Map.new<str, u64>()
+    let selected: Vec<u64> = []
+    // Requirements are in dependency order, so walk backwards to propagate demand.
+    let i = profile.requirements.len()
+    while i > 0 {
+        i -= 1
+        let item: view Requirement = profile.requirements[i]
+        if !item.required && !has_text(extra, item.id) && !needed.contains(item.id) { continue }
+        if !item.launch.command.is_empty() {
+            if commands.get_cloned(item.launch.command) is .Some(old)
+                && profile.requirements[old].recipe != item.recipe {
+                fail problem("Conflicting tools for ${item.launch.command}")
+            }
+            commands.insert(item.launch.command.clone(), i)
+        }
+        for dep in item.launch.r#requires { needed.insert(dep.clone()) }
+        selected.push(i)
+    }
+    selected.reverse()
+    move selected
+}
+
+priv fn identifier(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_IDENTIFIER_BYTES { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(c is '-' | '_') { return false }
+    }
+    true
+}
