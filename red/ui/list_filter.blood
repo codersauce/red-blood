@@ -61,18 +61,59 @@ pub struct ListFilter {
     priv visible: Vec<u64>
 }
 
+// Fixed boundaries give Skim the same preceding rows regardless of scheduling.
+// At the parallel threshold there are already four chunks to share.
+priv const FILTER_CHUNK_SIZE: u64 = 256
+
+@derive(Copy)
+priv struct FilterCandidates {
+    priv count: u64
+    priv refine: bool
+}
+
+@derive(Copy)
+priv struct RankedRow {
+    priv index: u64
+    priv rank: FilterRank
+}
+
+/// A worker borrows the rows for one query. Blood cannot capture an arbitrary
+/// callback inside a worker, so the scorer makes the shared data explicit.
+pub trait FilterScorer {
+    fn rank(source: Self, mut matcher: skim.Matcher, index: u64) -> Option<FilterRank>
+}
+
 /// Improvement 13 restores exact hits, then tries nonempty prefix refinement.
 /// Empty queries keep source order. Copy the query once, move old index vectors
 /// into history and borrow candidate text. Each parallel chunk owns Skim scratch.
-/// The callback is scoped to this call and captures only immutable source data.
-pub fn ListFilter.refilter(
+/// The scorer borrows its source only for the duration of this call.
+pub fn ListFilter.refilter<T: FilterScorer + std.Shareable>(
     mut filter: ListFilter,
     term: str,
     count: u64,
     reuse: FilterReuse,
-    score: (mut skim.Matcher, u64) -> Option<FilterRank>
+    source: T
 ) needs { FilterWorkers } {
-    todo.port("improvement 13 src/ui/picker.rs:761 refilter")
+    let .Some(rows) = filter_candidates(mut filter, term, count, reuse) else { return }
+    let previous = filter.indices()
+    let matches = if rows.count < PARALLEL_FILTER_MIN_ITEMS {
+        filter_chunk(previous, rows, 0, rows.count) { matcher, index =>
+            source.rank(mut matcher, index)
+        }
+    } else {
+        let chunk_count = (rows.count + FILTER_CHUNK_SIZE - 1) / FILTER_CHUNK_SIZE
+        let starts = [i * FILTER_CHUNK_SIZE for i in 0..chunk_count]
+        let chunks = std.tasks.par_map_dynamic(starts, 1) { start =>
+            let end = std.num.min(start + FILTER_CHUNK_SIZE, rows.count)
+            filter_chunk(previous, rows, start, end) { matcher, index =>
+                source.rank(mut matcher, index)
+            }
+        }
+        let result: Vec<RankedRow> = Vec.with_capacity(rows.count)
+        for chunk in move chunks { result.append_move(move chunk) }
+        move result
+    }
+    filter_finish(mut filter, term, reuse, filter_order(move matches))
 }
 
 /// Improvement 13 invalidates every index on source or scoring policy changes.
@@ -86,7 +127,7 @@ pub fn ListFilter.indices(filter: ListFilter) -> [u64] from { filter } {
 }
 
 /// Improvement 13. Component has no host services. Its serial path
-/// shares query reuse and ordering with refilter, scoring a single chunk.
+/// shares query reuse and ordering with refilter, scoring chunks in order.
 priv fn refilter_serial(
     mut filter: ListFilter,
     term: str,
@@ -94,5 +135,88 @@ priv fn refilter_serial(
     reuse: FilterReuse,
     score: (mut skim.Matcher, u64) -> Option<FilterRank>
 ) {
-    todo.port("improvement 13 src/ui/picker.rs:761 refilter_serial")
+    let .Some(rows) = filter_candidates(mut filter, term, count, reuse) else { return }
+    let matches: Vec<RankedRow> = []
+    let size = if rows.count < PARALLEL_FILTER_MIN_ITEMS { rows.count } else { FILTER_CHUNK_SIZE }
+    let start: u64 = 0
+    while start < rows.count {
+        let end = std.num.min(start + size, rows.count)
+        matches.append_move(filter_chunk(filter.indices(), rows, start, end, score))
+        start = end
+    }
+    filter_finish(mut filter, term, reuse, filter_order(move matches))
+}
+
+// An asynchronous result supplies a complete order for a new snapshot.
+priv fn filter_from_order(move order: Vec<u64>) -> ListFilter {
+    ListFilter { visible: move order, ..ListFilter.default() }
+}
+
+// A cache hit exchanges the current and historical orders without scoring.
+priv fn filter_candidates(
+    mut filter: ListFilter,
+    term: view str,
+    count: u64,
+    reuse: FilterReuse
+) -> Option<FilterCandidates> {
+    if reuse is .External || term.is_empty() {
+        filter_finish(mut filter, term, reuse, [i for i in 0..count])
+        return .None
+    }
+    if reuse is .Refine {
+        for i in 0..filter.filtered_history.len() {
+            if filter.filtered_history[i].0 == term {
+                let assert .Ok(entry) = try filter.filtered_history.remove(i)
+                filter_finish(mut filter, term, reuse, move entry.1)
+                return .None
+            }
+        }
+        if filter.filtered_query is .Some(previous) && !previous.is_empty() && term.starts_with(previous) {
+            return .Some(FilterCandidates { count: filter.visible.len(), refine: true })
+        }
+    }
+    .Some(FilterCandidates { count, refine: false })
+}
+
+priv fn filter_chunk(
+    previous: [u64],
+    rows: FilterCandidates,
+    start: u64,
+    end: u64,
+    score: (mut skim.Matcher, u64) -> Option<FilterRank>
+) -> Vec<RankedRow> {
+    let matcher = skim.Matcher.new()
+    let matches: Vec<RankedRow> = Vec.with_capacity(end - start)
+    for i in start..end {
+        let index = if rows.refine { previous[i] } else { i }
+        if score(mut matcher, index) is .Some(rank) {
+            matches.push(RankedRow { index, rank })
+        }
+    }
+    move matches
+}
+
+priv fn filter_order(move matches: Vec<RankedRow>) -> Vec<u64> {
+    matches.sort_by { a, b =>
+        a.rank.class.cmp(b.rank.class)
+            .then(b.rank.score.cmp(a.rank.score))
+            .then(a.rank.tie.cmp(b.rank.tie))
+            .then(a.index.cmp(b.index))
+    }
+    [row.index for row in matches]
+}
+
+priv fn filter_finish(
+    mut filter: ListFilter,
+    term: view str,
+    reuse: FilterReuse,
+    move visible: Vec<u64>
+) {
+    let previous = std.mem.replace(mut filter.visible, move visible)
+    let old = std.mem.replace(mut filter.filtered_query, move .Some(term.to_owned()))
+    if reuse != .Refine || previous.len() > MAX_FILTER_HISTORY_ITEMS_PER_ENTRY { return }
+    let .Some(query) = move old else { return }
+    if query.is_empty() { return }
+    let assert .Ok(_) = try filter.filtered_history.insert(0, (move query, move previous))
+    filter.filtered_history.truncate(MAX_FILTER_HISTORY_ENTRIES)
 }
