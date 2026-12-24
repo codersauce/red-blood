@@ -94,6 +94,7 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         std::fs::write(path, text)?;
     }
     let stand_ins = start.folder.is_some() && !plugins::wanted(&recording);
+    plugins::begin(stand_ins || plugins::wanted(&recording));
     let buffers = if stand_ins {
         // Like a user who starts red with these files. The recordings of one process are played one after the other.
         std::env::set_current_dir(folder.path())?;

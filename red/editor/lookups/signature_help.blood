@@ -1,0 +1,218 @@
+// The parameters of the call at the cursor. The popup never takes a key. From src/editor/signature_help.rs.
+namespace red.editor
+
+priv const MAX_SIGNATURE_DELAY_MS: u64 = 5000
+
+@derive(Copy, Eq)
+priv struct SignaturePlace {
+    priv buffer: red.text.buffer.BufferId
+    priv revision: u64
+    priv cursor: (u64, u64)
+    priv mode: red.editing.Mode
+    priv window: Option<red.editing.window.WindowId>
+}
+
+priv struct ScheduledSignature {
+    priv deadline: u64
+    priv place: SignaturePlace
+    priv trigger: Option<std.text.Char>
+    priv manual: bool
+    /// What a closing bracket has hidden. The server hears of it, in case the outer call goes on.
+    priv dismissed: Option<red.lsp.SignatureHelp>
+}
+
+@derive(Copy)
+priv struct PendingSignature {
+    priv number: u64
+    priv place: SignaturePlace
+}
+
+priv struct SignatureHelpState {
+    priv scheduled: Option<ScheduledSignature> = .None
+    priv pending: Option<PendingSignature> = .None
+    priv visible: Option<red.lsp.SignatureHelp> = .None
+}
+
+priv fn SignatureHelpState.is_active(state: SignatureHelpState) -> bool {
+    state.visible.is_some() || state.pending.is_some() || state.scheduled.is_some()
+}
+
+/// True if the popup goes.
+priv fn SignatureHelpState.clear(mut state: SignatureHelpState) -> bool {
+    let shown = state.visible.is_some()
+    state = SignatureHelpState {}
+    shown
+}
+
+priv fn signature_place(editor: Editor) -> SignaturePlace {
+    let buffer = current_buffer(editor.documents)
+    let active = window(editor.screen)
+    SignaturePlace {
+        buffer: buffer.id(), revision: buffer.revision(), cursor: (active.cursor_line(), active.cx),
+        mode: editor.input.mode, window: editor.screen.window_manager.active_stable_window_id()
+    }
+}
+
+priv fn place_before(event: EditorEventSnapshot) -> SignaturePlace {
+    SignaturePlace {
+        buffer: event.buffer_id, revision: event.buffer_revision, cursor: (event.y, event.cx),
+        mode: event.mode, window: event.window_id
+    }
+}
+
+priv fn signature_fits(editor: Editor) -> bool {
+    !has_term(editor.input.mode) && !has_focused_panel(editor) && !workspace_active(editor)
+        && dialog_accepts_passthrough(editor.dialogs)
+}
+
+/// After an action. Typing on schedules a new request, and leaving the text closes the popup. True if the screen changes.
+priv fn observe_signature_action(
+    mut editor: Editor,
+    action: red.config.Action,
+    before: SignaturePlace,
+    now: u64
+) -> bool {
+    if !signature_fits(editor) { return editor.lookups.signature.clear() }
+    let place = signature_place(editor)
+    if place == before { return false }
+    if !is_insert(editor.input.mode) || place.buffer != before.buffer || place.window != before.window {
+        return editor.lookups.signature.clear()
+    }
+    let active = editor.lookups.signature.is_active()
+    let typed: Option<std.text.Char> = if action is .Edits(.InsertCharAtCursorPos(character)) { .Some(character) } else { .None }
+    let trigger: Option<std.text.Char> = .None
+    let provided = false
+    if signature_provider(editor) is .Some(provider) {
+        provided = true
+        if typed is .Some(character) && (has_character(provider, "triggerCharacters", character)
+            || active && has_character(provider, "retriggerCharacters", character)) { trigger = typed }
+    }
+    if !provided { return editor.lookups.signature.clear() }
+
+    let config = editor.settings.config.signature_help
+    let completion = action is .Completion(.ApplyCompletion { .. })
+    if !active && !(config.auto_trigger && (trigger.is_some() || completion)) { return false }
+    let closes = typed is .Some(')' | ']' | '}')
+    let dismissed: Option<red.lsp.SignatureHelp> = if closes { editor.lookups.signature.visible.take() } else { .None }
+    let hidden = dismissed.is_some()
+    let delay = std.num.min(config.debounce_ms, MAX_SIGNATURE_DELAY_MS) * 1_000_000
+    editor.lookups.signature.pending = .None
+    editor.lookups.signature.scheduled = .Some(ScheduledSignature {
+        deadline: now.saturating_add(delay), place, trigger,
+        manual: completion && !active && trigger.is_none(), dismissed: move dismissed
+    })
+    hidden
+}
+
+/// What a ready server of this file says about its signature help.
+priv fn signature_provider(editor: Editor) -> Option<view std.json.Value> from { editor } {
+    let uri = known_uri(editor.servers, current_buffer(editor.documents))?
+    let target = red.lsp.Target.File(server_file(uri.to_owned()))
+    let server = editor.servers.manager.capabilities(target, .Some("textDocument/signatureHelp"))?
+    server.get_view("signatureHelpProvider")
+}
+
+priv fn has_character(provider: std.json.Value, list: str, character: std.text.Char) -> bool {
+    let .Some(characters) = provider.get_view(list) else { return false }
+    let wanted = std.text.from_scalar(character)
+    for at in 0..characters.len() {
+        if characters.at_view(at) is .Some(.Str(text)) && text == wanted { return true }
+    }
+    false
+}
+
+priv fn signature_context(
+    signature: SignatureHelpState,
+    trigger: Option<std.text.Char>,
+    manual: bool
+) -> red.lsp.SignatureHelpContext {
+    red.lsp.SignatureHelpContext {
+        trigger_kind: if manual { 1 } else if trigger.is_some() { 2 } else { 3 },
+        trigger_character: if trigger is .Some(character) { .Some(std.text.from_scalar(character)) } else { .None },
+        is_retrigger: signature.visible.is_some(), active_signature_help: signature.visible.clone()
+    }
+}
+
+/// On request: the next overload, or a new question. True if the screen changes.
+priv fn invoke_signature_help(mut editor: Editor) -> bool needs { ActionServices } {
+    if !signature_fits(editor) { return false }
+    if editor.lookups.signature.visible is .Some(open) && open.signatures.len() > 1 {
+        let assert .Some(help) = editor.lookups.signature.visible.take()
+        help.active_signature = .Some((help.active_signature ?? 0).wrapping_add(1) % help.signatures.len())
+        editor.lookups.signature.visible = .Some(move help)
+        return true
+    }
+    let context = signature_context(editor.lookups.signature, .None, true)
+    editor.lookups.signature.scheduled = .None
+    send_signature_help(mut editor, move context)
+}
+
+/// Typing has paused, unless something else happened since.
+priv fn service_signature_help(mut editor: Editor, services: Services) needs { ActionServices } {
+    if !(editor.lookups.signature.scheduled is .Some(waiting) && services.now.monotonic >= waiting.deadline) { return }
+    let assert .Some(scheduled) = editor.lookups.signature.scheduled.take()
+    let changed = if scheduled.place != signature_place(editor) || !signature_fits(editor) || !is_insert(editor.input.mode) {
+        editor.lookups.signature.clear()
+    } else {
+        let context = signature_context(editor.lookups.signature, scheduled.trigger, scheduled.manual)
+        if scheduled.dismissed.is_some() {
+            context.is_retrigger = true
+            context.active_signature_help = scheduled.dismissed.take()
+        }
+        send_signature_help(mut editor, move context)
+    }
+    if changed { note_change(mut editor.changes, .Everything) }
+}
+
+priv fn send_signature_help(
+    mut editor: Editor,
+    move context: red.lsp.SignatureHelpContext
+) -> bool needs { ActionServices } {
+    let place = signature_place(editor)
+    let position = cursor_lsp_position(editor)
+    if current_buffer(editor.documents).file.is_none() { return false }
+    let number = next_lookup(mut editor.lookups)
+    // Nobody waits for it, so a failure isn't worth a message.
+    let sent = try send_lookup(
+        mut editor, .SignatureHelp { position, context: .Some(move context) }, .SignatureHelp(number)
+    )
+    if sent is .Ok(true) {
+        editor.lookups.signature.pending = .Some(PendingSignature { number, place })
+        return false
+    }
+    editor.lookups.signature.clear()
+}
+
+priv fn signature_help_action(
+    mut editor: Editor,
+    number: u64,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>
+) -> Option<red.config.Action> {
+    let pending = editor.lookups.signature.pending?
+    if pending.number != number { return .None }
+    editor.lookups.signature.pending = .None
+    let .Answer(value) = outcome else {
+        return if editor.lookups.signature.clear() { .Some(.App(.Refresh)) } else { .None }
+    }
+    if pending.place != signature_place(editor) || !signature_fits(editor) { return .None }
+    let help = (try std.json.decode<red.lsp.SignatureHelp>(value.encode())).ok()
+    if help is .Some(found) && found.signatures.is_empty() { help = .None }
+    editor.lookups.signature.visible = move help
+    .Some(.App(.Refresh))
+}
+
+/// Below the dialogs, because suggestions stay in sight.
+priv fn render_signature_help(editor: Editor, frame: Frame, mut buffer: red.ui.RenderBuffer) {
+    let .Some(help) = editor.lookups.signature.visible else { return }
+    if !signature_fits(editor) { return }
+    let .Some(active) = editor.screen.window_manager.active_window() else { return }
+    let .Some(anchor) = frame.cursor else { return }
+    let viewport = red.ui.ScreenRect {
+        x: active.position.x, y: active.position.y + window_content_top(editor.documents, active),
+        width: active.inner_width(), height: window_content_height(editor.documents, active)
+    }
+    let layout = red.ui.OverlayLayout { viewport, anchor, avoid_rows: .None, protected_rows: .Some((anchor.1, anchor.1)) }
+    let completion: Option<red.ui.ScreenRect> = if editor.dialogs.current_dialog is .Some(.Completion(popup)) { popup.bounds() } else { .None }
+    let documented = editor.settings.config.signature_help.show_documentation
+    red.ui.draw_signature_help(mut buffer, editor.theme(), help, layout, completion, documented)
+}

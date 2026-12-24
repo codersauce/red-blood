@@ -47,6 +47,8 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("shortcuts.jsonl"), lines((0..60).map(|seed| shortcuts(seed, &themes))))?;
     std::fs::write(folder.join("diagnostic_infos.jsonl"), lines((0..90).map(|seed| diagnostic_info(seed, &themes))))?;
     std::fs::write(folder.join("completions.jsonl"), lines((0..170).map(|seed| completion(seed, &themes))))?;
+    std::fs::write(folder.join("hover_infos.jsonl"), lines((0..200).map(|seed| hover_info(seed, &themes))))?;
+    std::fs::write(folder.join("signature_helps.jsonl"), lines((0..400).map(|seed| signature_help(seed, &themes))))?;
     Ok(())
 }
 
@@ -481,6 +483,16 @@ fn diagnostic(random: &mut Random) -> Value {
     value
 }
 
+/// The window with the popup gets another place.
+fn place(random: &mut Random, dialog: &mut dyn Component) -> Option<Value> {
+    let (x, y) = (random.below(20), random.below(6));
+    let (width, height) = (random.below(90), random.below(24));
+    let anchor = (x + random.below(width + 3), y + random.below(height + 3));
+    let layout = OverlayLayout { viewport: ScreenRect { x, y, width, height }, anchor, avoid_rows: None, protected_rows: None };
+    dialog.update_overlay_layout(layout);
+    Some(json!(["place", x, y, width, height, anchor.0, anchor.1]))
+}
+
 /// The popup that shows the diagnostics of a line. It stays at the cursor when the window gets another place.
 fn diagnostic_info(seed: u64, themes: &[Theme; 2]) -> Value {
     let random = &mut Random(seed + 1);
@@ -489,14 +501,6 @@ fn diagnostic_info(seed: u64, themes: &[Theme; 2]) -> Value {
     let (anchor, offset) = ((random.below(size.0), random.below(size.1)), random.below(3));
     let surface = SurfaceView { theme: &themes[0], width: size.0, height: size.1 };
     let mut info = DiagnosticInfo::for_view(AnchoredView { surface, anchor, offset }, serde_json::from_value(given.clone()).unwrap());
-    let place = |random: &mut Random, dialog: &mut dyn Component| {
-        let (x, y) = (random.below(20), random.below(6));
-        let (width, height) = (random.below(90), random.below(24));
-        let anchor = (x + random.below(width + 3), y + random.below(height + 3));
-        let layout = OverlayLayout { viewport: ScreenRect { x, y, width, height }, anchor, avoid_rows: None, protected_rows: None };
-        dialog.update_overlay_layout(layout);
-        Some(json!(["place", x, y, width, height, anchor.0, anchor.1]))
-    };
     let letters = ['j', 'k', 'g', 'G', 'q', 'x', 'j', 'j', 'G'];
     let played = session(random, &mut info, size, themes, &letters, place);
     json!({"with": {"diagnostics": given, "anchor": [anchor.0, anchor.1], "offset": offset}, "size": [size.0, size.1], "played": played})
@@ -567,4 +571,173 @@ fn completion(seed: u64, themes: &[Theme; 2]) -> Value {
 
 fn asked(popup: &dyn Component) -> Value {
     json!({"bounds": popup.completion_popup_bounds(), "selected": popup.selected_completion(), "empty": popup.is_empty_completion(), "shortcuts": popup.has_shortcut_context()})
+}
+
+const DOCUMENTS: [&str; 14] = [
+    "", "fn open(path: &str) -> File", "```rust\nfn open(path: &str) -> io::Result<File>\n```", "Opens a file.\n\nSee `File::open` and [the book](https://example.com/book) for *more* **about** ~~this~~ it.",
+    "```rust\nstd::fs\n```\n\n```rust\npub fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String>\n```\n\n---\n\nReads the entire contents of a file into a string.\n\n# Errors\n\n- one\n- two\n  1. inner\n\n> a quote\n> that goes on",
+    "plain\r\ntext\twith a tab and 世界 👨\u{200d}👩\u{200d}👧 e\u{301}clair", "a sentence that goes on and on, further than most windows are wide, and-it-has/some.words_that::are<very>long,so(they)have to be broken in the middle",
+    "| a | b |\n|---|--:|\n| one | 1 |\n| a longer cell | 世界 |", "~~~json\n{\"key\": [1, true, null]}\n~~~\n***\nafter the rule", "> ---\n\n- [x] done\n- [ ] open\n\n---",
+    "```\nno language\n```\n```nosuch\nx = 1\n```\n    indented code", "one\n\ntwo\n\nthree\n\nfour\n\nfive\n\nsix\n\nseven\n\neight\n\nnine\n\nten\n\neleven\n\ntwelve", "<b>html</b> &amp; \\*escaped\\* <https://example.com>",
+    "```python\ndef one(first, second=None):\n    \"\"\"Doc.\"\"\"\n    return first  # a comment that is long enough to reach far beyond the hundred and twenty columns that such a popup may have at most, really\n```",
+];
+
+fn hover_action(random: &mut Random, places: bool) -> HoverAction {
+    use crate::action::Action;
+    use crate::plugin_contract::location::{LocationColumnEncoding, OpenLocationTarget, PluginLocation};
+    let label = ["Go to File", "Implementations", "", "Go to /work/src/a/very/long/path/that/does/not/fit/into/a/small/window.rs:12:3", "世界 é", "two\nlines"][random.below(6)];
+    let action = if places || random.below(2) == 0 {
+        let place = PluginLocation { path: format!("/work/{}", word(random)), line: random.below(90), column: random.below(9), column_encoding: LocationColumnEncoding::Utf16 };
+        Action::OpenLocation(place, OpenLocationTarget::Current)
+    } else {
+        Action::Print(word(random))
+    };
+    HoverAction { label: label.to_string(), action }
+}
+
+fn hover_actions(random: &mut Random, most: usize, places: bool) -> Vec<HoverAction> {
+    (0..random.below(most + 1)).map(|_| hover_action(random, places)).collect()
+}
+
+fn told(actions: &[HoverAction]) -> Value {
+    actions.iter().map(|item| json!([item.label, item.action])).collect()
+}
+
+/// What a server says about a name, and the same popup with parts that agents use. Focus comes with a second K, and types when a server knows them.
+fn hover_info(seed: u64, themes: &[Theme; 2]) -> Value {
+    use crate::action::Action;
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let source = DOCUMENTS[random.below(DOCUMENTS.len())];
+    let markdown = random.below(5) > 0;
+    let actions = if random.below(2) == 0 { hover_actions(random, 11, false) } else { Vec::new() };
+    let focus = [None, Some(HoverFocus::Preview), Some(HoverFocus::Preview), Some(HoverFocus::Loading(7)), Some(HoverFocus::Focused)][random.below(5)];
+    let (anchor, offset) = ((random.below(size.0), random.below(size.1)), random.below(3));
+    let surface = SurfaceView { theme: &themes[0], width: size.0, height: size.1 };
+    let format = if markdown { HoverInfoFormat::Markdown } else { HoverInfoFormat::Plaintext };
+    let focused = match focus { None => "none", Some(HoverFocus::Preview) => "preview", Some(HoverFocus::Loading(_)) => "loading", Some(HoverFocus::Focused) => "focused" };
+    let mut given = json!({"source": source, "markdown": markdown, "actions": told(&actions), "focus": focused, "anchor": [anchor.0, anchor.1], "offset": offset});
+    let mut info = HoverInfo::for_view(AnchoredView { surface, anchor, offset }, REGISTRY.clone(), source.to_string(), format, actions, focus);
+    if focus.is_none() {
+        let id = uuid::Uuid::from_u128(5);
+        if random.below(2) == 0 {
+            given["label"] = json!("A remark");
+            info = info.with_label("A remark");
+        }
+        if random.below(3) == 0 {
+            let (before, after) = ("one\ntwo\nthree\n", ["one\n2\nthree\n", "one\ntwo\nthree\nfour\n", "one\ntwo\nthree\n"][random.below(3)]);
+            given["diff"] = json!(["src/a.rs", before, after, "after"]);
+            info = info.with_diff("src/a.rs", before, after, "after");
+        }
+        if random.below(3) == 0 {
+            given["close"] = json!(Action::Refresh);
+            info = info.with_close_action(Action::Refresh);
+        }
+        if random.below(3) == 0 {
+            given["navigation"] = json!(id.to_string());
+            info = info.with_inline_navigation(id);
+        }
+        if random.below(3) == 0 {
+            given["card"] = json!(id.to_string());
+            info = info.with_inline_card(id);
+        }
+        if random.below(3) == 0 {
+            given["shortcut"] = json!(["a", "accept", Action::Undo]);
+            info = info.with_shortcut('a', "accept", Action::Undo);
+        }
+        if random.below(3) == 0 {
+            let layout = OverlayLayout { viewport: ScreenRect { x: 2, y: 1, width: size.0.saturating_sub(4), height: size.1.saturating_sub(3) }, anchor, avoid_rows: None, protected_rows: None };
+            given["source_card"] = json!(id.to_string());
+            info = info.with_inline_source(id, layout);
+        }
+    }
+    let before = json!([info.inline_comment_id().map(|id| id.to_string()), info.anchors_to_cursor()]);
+    let mut asked_types = 7;
+    let other = move |random: &mut Random, dialog: &mut dyn Component| {
+        if random.below(3) == 0 {
+            return place(random, dialog);
+        }
+        let passes = dialog.allows_event_passthrough();
+        let Some(info) = dialog.lsp_hover() else { return Some(json!(["asked", passes, null])) };
+        Some(match random.below(8) {
+            0 => {
+                info.focus();
+                json!(["focus"])
+            }
+            1 | 2 => {
+                asked_types += 1;
+                info.loading_types(asked_types);
+                json!(["loading", asked_types])
+            }
+            3..=6 => {
+                let (id, targets) = (asked_types - i64::from(random.below(5) == 0), hover_actions(random, 3, true));
+                let given = told(&targets);
+                json!(["types", id, given, info.finish_types(id, targets)])
+            }
+            _ => json!(["asked", passes, [info.is_preview(), info.needs_type_definition()]]),
+        })
+    };
+    let letters = ['j', 'k', 'j', 'g', 'G', 'q', 'K', 'h', 'l', 'a', '1', '2', '9', '0', '[', 'x'];
+    let played = session(random, &mut info, size, themes, &letters, other);
+    json!({"with": given, "asked": before, "size": [size.0, size.1], "played": played})
+}
+
+fn signature(random: &mut Random) -> Value {
+    let labels = ["open(path: &str, mode: Mode) -> File", "f()", "add(int, int, int)", "名前(世界: 文字, é: e\u{301}, 👨\u{200d}👩\u{200d}👧: x)", "",
+        "a_function_with_a_name_that_goes_on(first: Option<HashMap<String, Vec<usize>>>, second: impl Fn(&str) -> bool, third: &mut dyn Iterator<Item = u8>) -> Result<(), Box<dyn Error>>",
+        "tab\tand\nline(x: a\tb)"];
+    let label = labels[random.below(labels.len())];
+    let documentation = |random: &mut Random| {
+        let text = ["", "The path.", "words  that\n\ngo on `and` on, further than the popup is wide, so that they have to be cut off at its end, wherever that is on this screen", "世界 é"][random.below(4)];
+        if random.below(2) == 0 { json!(text) } else { json!({"kind": "markdown", "value": text}) }
+    };
+    let units = label.encode_utf16().count();
+    let parts: Vec<&str> = label.split([',', '(', ')']).map(str::trim).skip(1).collect();
+    let parameter = |random: &mut Random| {
+        let label = match random.below(3) {
+            0 => json!([random.below(units + 2), random.below(units + 2)]),
+            1 if !parts.is_empty() => json!(parts[random.below(parts.len())]),
+            _ => json!(["int", "nowhere", "", "x"][random.below(4)]),
+        };
+        let mut value = json!({"label": label});
+        if random.below(2) == 0 {
+            value["documentation"] = documentation(random);
+        }
+        value
+    };
+    let mut value = json!({"label": label});
+    if random.below(6) > 0 {
+        value["parameters"] = if random.below(3) == 0 { parts.iter().map(|part| json!({"label": part})).collect() } else { (0..random.below(5)).map(|_| parameter(random)).collect() };
+    }
+    if random.below(2) == 0 {
+        value["documentation"] = documentation(random);
+    }
+    if random.below(3) == 0 {
+        value["activeParameter"] = json!(random.below(5));
+    }
+    value
+}
+
+/// The popup with the parameters of a call. It has no keys of its own, so each line is one screen.
+fn signature_help(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let theme = random.below(2);
+    let mut help = json!({"signatures": (0..[1, 1, 1, 2, 3, 0][random.below(6)]).map(|_| signature(random)).collect::<Vec<_>>()});
+    for name in ["activeSignature", "activeParameter"] {
+        if random.below(2) == 0 {
+            help[name] = json!(random.below(4));
+        }
+    }
+    let (x, y) = (random.below(6), random.below(4));
+    let (width, height) = if random.below(8) == 0 { (random.below(14), random.below(6)) } else { (size.0.saturating_sub(x), size.1.saturating_sub(y + 1)) };
+    let anchor = (x + random.below(width + 1), y + random.below(height + 1));
+    let layout = OverlayLayout { viewport: ScreenRect { x, y, width, height }, anchor, avoid_rows: None, protected_rows: Some((anchor.1, anchor.1)) };
+    let completion = some(random, 3, |r| ScreenRect { x: anchor.0.min(r.below(size.0)), y: (anchor.1 + r.below(3)).saturating_sub(r.below(9)), width: 5 + r.below(40), height: 3 + r.below(8) });
+    let documented = random.below(4) > 0;
+    let read = serde_json::from_value::<crate::lsp::SignatureHelp>(help.clone()).unwrap();
+    let screen = Shown::default().paint(size, &themes[theme], |buffer| crate::ui::signature_help::render(buffer, &themes[theme], &read, layout, completion, documented));
+    let given = json!({"help": help, "place": [x, y, width, height, anchor.0, anchor.1], "documentation": documented, "theme": theme,
+        "completion": completion.map(|rect| [rect.x, rect.y, rect.width, rect.height])});
+    json!({"with": given, "size": [size.0, size.1], "screen": screen})
 }
