@@ -7,10 +7,15 @@ For a session that starts fresh. Last updated 2026-12-24, in the night. Update i
 Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
 
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
-- **In `red/editor`, several jobs at the same time.** Each owns its new files and connects them with a few lines in shared ones:
-  - `panes/resize.blood`: a few lines each in `actions/`, `events/`, `file_vim/{apply,targets,bindings}.blood`, `input/`, `prompt/`, `buffer/do.blood` and `rendering/`
-  - signatures only, in new files and with new fields in `state/`: `shell_command/`, `directory/`, `notifications/{persistent,browser}.blood`, `prompt/{picker_history,completion}.blood`, `input/keymap_hints.blood`, `actions/{pickers,messages}.blood`, `keyboard_shortcuts.blood`, `theme_browser.blood`, `workspace_search.blood`, `config_problems.blood`, `external_url.blood`
-  - macros, comments, the mouse, multiple cursors and `:s` are merged
+- **In `red/editor`, several jobs at the same time.** Each owns its files and connects them with a few lines in shared ones, mostly in `events/`, `rendering/`, `input/`, `actions/dispatch.blood` and `service_background.blood`:
+  - `actions/pickers.blood`, `state/{pickers,dialog_settings}.blood`, and how events and drawing reach a dialog
+  - `keyboard_shortcuts.blood`, `input/keymap_hints.blood`
+  - `prompt/{completion,picker_history}.blood`
+  - `directory/`, `external_url.blood`
+  - `state/children.blood`, the one owner of child programs, and its part of the main loop
+  - `workspace_search.blood`, `state/workspace_search.blood`
+  - next: `theme_browser.blood`, `actions/messages.blood`, `notifications/{browser,persistent}.blood`, `config_problems.blood`, `shell_command/`
+  - merged: macros, comments, the mouse, multiple cursors, `:s`, resizing panes
 
   Port syntax may keep working in `actions/` and `file_vim/`. I resolve the conflicts when I merge.
 
@@ -22,6 +27,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`gv` after `U`, `~` or `r` in the middle of a line selects the same characters again,** as Neovim does. Rust red takes one more, so `veUgvd` deletes a character too many. At the end of a line the port did this already. Commit 263d06e.
 - **`tools/crash-red` asks Rust red about `:w` too.** One run of 200 seemed to come back with another text. Rust red gives the same text once it gets the same keys: `2gp`, Escape leaves a count waiting, and `:w` uses it up. The check is stricter now, not looser. Commit 3764e04.
 - **Down or Up from a new line removes its untouched indentation,** as Neovim does and as the recording `generated_indent_cleans_up_when_insert_mode_moves_to_another_line` says. With real keys, Rust red leaves the spaces behind. Commit cceace7.
+- **`compare-keys` no longer counts a wheel turn with a very big `scrolloff` as a difference.** Improvement 33 limits the margin to half of the window. The recorder's copy of Rust red had that everywhere except for the wheel. No recording changed. Commit 70caff4.
 
 ## Questions for you
 
