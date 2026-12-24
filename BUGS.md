@@ -273,6 +273,17 @@ None of them loses work, and the port does the same unless noted.
 | `src/language_tools/store.rs:568`, `src/language_tools/mod.rs:224` | Choosing a program with *Locate* shows only its path in the question, and red reads the file after you confirm. If something replaces the file while the question is open, red selects the new one. Offers for servers that red found itself carry the hash across the question. Read in the code. The port does the same. |
 | `src/copilot.rs:146` | Copilot may see a file that's a link to a file that doesn't exist yet, even if the link leads out of the project or to an excluded name such as `.env`. Links to existing files are checked. So only text that you type into such a new file, before you save it, could reach Copilot. The port does the same, and a recording shows it for a link inside the project. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
+| `src/plugin/tree.rs:453` | In a plugin's tree, a folder with files and a notice, such as "Cannot read", draws two rows as the last branch (`└`). Read in the code. The port does the same. |
+| `src/plugin/tree.rs:65,615` | A file without a name in a plugin's tree counts as a row but isn't drawn. The bundled file tree always sends names. Read in the code. The port does the same. |
+| `src/plugin/tree.rs:588` | The file tree has no title when red's folder is `/`. Read in the code. The port does the same. |
+| `src/plugin/decoration.rs:104` | If two plugins put the same decoration on a line, and one of them removes its own, the other one's can change its place. Read in the code. The port does the same. |
+| `src/plugin/overlay.rs:246` | A plugin's overlay that's one column wide still draws a spinner of two columns. Read in the code. The port does the same. |
+| `src/plugin/window_bar.rs:332,351` | In a window that's too narrow for a wide character, the bar above it skips that character and shows the text after it. Read in the code. The port does the same. |
+| `src/plugin/workspace.rs:1889` | In the Git status with two columns, a click on the preview without a document can select a file in the same screen row. A click below a diff can select its hidden last line. Read in the code. The port does the same. |
+| `src/plugin/companion.rs`, `process.rs` | If a plugin gets reloaded while its program is still sending, the new version can receive the old one's last output. Read in the code. The port drops that output, because it belongs to improvement 3. |
+| `src/plugin/filesystem.rs` | Between the check of a path and the change itself, another program could swap a folder for a link that leads out of the project. Read in the code, and only something hostile would do it. The port keeps the same order of checks. |
+| `src/plugin/runtime.rs` (reload) | When a plugin's reload fails, red goes back to the old version. What the old version's `state_export` changed in its own memory stays changed. Read in the code. The port does the same. |
+| `src/plugin/runtime.rs` (`CloseWindowBar`) | A plugin that clears a bar without naming a window closes the whole bar, but still counts as its owner. Read in the code. The port does the same. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
