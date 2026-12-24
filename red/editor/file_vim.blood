@@ -97,7 +97,7 @@ priv fn execute_file_or_native_action(
     action: red.config.Action,
     services: Services,
     mut step: ActionStep
-) -> Option<ActionOutcome> needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+) -> Option<ActionOutcome> needs { ActionServices } fails { Error } {
     if action is .Edits(.VimletInput(input)) {
         set_legacy_message(mut editor.notifications, .None, services.now.monotonic)
         drive_file_vim(mut editor, input.clone(), .None, services, mut step)?
@@ -115,7 +115,7 @@ priv fn run_file_vim_command(
     move command: vimlet.Command,
     services: Services,
     mut step: ActionStep
-) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+) needs { ActionServices } fails { Error } {
     let input = vimlet.Input.key(.Char(key))
     input.binding = .Command(command)
     drive_file_vim(mut editor, move input, .None, services, mut step)?
@@ -127,7 +127,7 @@ priv fn continue_file_vim(
     action: red.config.Action,
     services: Services,
     mut step: ActionStep
-) -> bool needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+) -> bool needs { ActionServices } fails { Error } {
     if is_insert(editor.input.mode) && editor.input.file_vim.document == .Some(file_version(editor.documents)) {
         if file_insert_key(action) is .Some(key) {
             let input = vimlet.Input.key(move key)
@@ -136,6 +136,10 @@ priv fn continue_file_vim(
         }
     }
     editor.input.file_vim.session.lifecycle(mut editor.input.file_vim.state, .LeaveMode)
+    if editor.input.pending_semantic_change.take() is .Some(pending) {
+        pending.vimlet = false
+        editor.input.pending_semantic_change = .Some(move pending)
+    }
     false
 }
 
@@ -147,15 +151,13 @@ priv fn drive_file_vim(
     native: Option<view red.config.Action>,
     services: Services,
     mut step: ActionStep
-) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+) needs { ActionServices } fails { Error } {
     if current_buffer(editor.documents).directory.is_some() {
         set_legacy_message(mut editor.notifications, .Some("Directory buffers are read-only"), services.now.monotonic)
         return
     }
     if input.binding is .Command(command) && command.action is .Paste(_) {
-        // TODO(3c): refresh the paste register, src/editor/file_vim.rs:257.
-        let _ = editing_not_ported(mut editor.notifications, services.now)
-        return
+        if !prepare_file_paste(editor.settings, mut editor.registers, mut editor.input.file_vim) { return }
     }
 
     // Recursive native hooks see an empty session while this one owns the request.
@@ -193,7 +195,7 @@ priv fn finish_file_steps(
     native: Option<view red.config.Action>,
     services: Services,
     mut step: ActionStep
-) needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+) needs { ActionServices } fails { Error } {
     loop (current: vimlet.Step = move next) {
         match move current {
             .HostOperation(op) => {
@@ -206,14 +208,26 @@ priv fn finish_file_steps(
                     step.damage = .Everything
                     return
                 }
-                let outcome = resolve_file_operation(mut editor, vim, op, native, services, mut step)?
+                if op.kind is .Host { command, .. } && command.id == ADJUST_NUMBER {
+                    resolve_number_operation(editor.documents, editor.settings, mut editor.syntax,
+                        editor.screen, editor.input.mode, editor.selection, vim, mut op)
+                }
+                let outcome = if file_operation_edits(op.kind) {
+                    // Nested insert hooks share this scope. Each step of dot opens its own.
+                    let id = current_buffer(editor.documents).id()
+                    with_document_edit(mut editor, id, .Siblings) { mut target =>
+                        resolve_file_operation(mut target, vim, op, native, services, mut step)?
+                    }?
+                } else {
+                    resolve_file_operation(mut editor, vim, op, native, services, mut step)?
+                }
                 let accepted = !(outcome is .Rejected)
+                record_file_outcome(mut editor.input, op.kind, accepted)
                 let resumed = resume_file_operation(editor.documents, editor.settings, mut editor.syntax,
                     editor.screen, editor.input.mode, editor.selection, mut vim, op, move outcome)
                 if !accepted { vim.session.lifecycle(mut vim.state, .LeaveMode) }
                 if accepted && vim.register_revision != vim.session.registers().unnamed_revision() {
-                    // TODO(3c): synchronize red's registers, src/editor/file_vim.rs:396.
-                    let _ = editing_not_ported(mut editor.notifications, services.now)
+                    sync_file_registers(editor.settings, mut editor.registers, mut editor.screen, mut vim)
                 }
                 continue(move resumed)
             },
@@ -224,6 +238,10 @@ priv fn finish_file_steps(
             },
         }
     }
+}
+
+priv fn file_operation_edits(kind: vimlet.OperationKind) -> bool {
+    kind is .Edit { .. } | .Transform { .. } | .History { .. } | .Host { .. }
 }
 
 priv fn file_insert_key(action: red.config.Action) -> Option<vimlet.Key> {
@@ -286,7 +304,7 @@ priv fn resolve_file_operation(
     native: Option<view red.config.Action>,
     services: Services,
     mut step: ActionStep
-) -> vimlet.HostOutcome needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+) -> vimlet.HostOutcome needs { ActionServices } fails { Error } {
     if op.kind is .Resolve { request: .Search { backward, .. }, count } {
         if !op.is_current(file_version(editor.documents)) { return .Rejected }
         let .Some(pattern) = vim.last_search else { return .Rejected }
