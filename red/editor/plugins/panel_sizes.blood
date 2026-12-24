@@ -1,8 +1,14 @@
 // Panel sizes, captured dividers and layout preferences from src/editor.rs.
+// The preferences store stages edits. Wait for the saver before reporting a reset.
 namespace red.editor
 
-/// Resolve the current workspace and publish layout preference edits.
-priv bundle PanelPreferences = { std.sys.Fs }
+/// Resolve the current workspace. Replacing a zoomed panel also reflows the other panes.
+priv bundle PanelPreferences = { std.sys.Fs, red.syntax.highlighter.Queries }
+
+// Writes need the private-record saver and reflow can move a scrollback cursor.
+priv bundle PanelLayoutChanges = {
+    PanelPreferences, SessionStorage, std.tasks.Tasks, std.Log
+}
 
 // Minimum docked extents before accounting for a smaller available space.
 // Vertical composer panes use the manager's stricter readability limits.
@@ -14,8 +20,22 @@ priv fn move_focused_panel_to_edge(
     mut screen: Screen,
     mut preferences: Preferences,
     direction: red.editing.window.Direction
-) -> Option<bool> needs { PanelPreferences } {
-    todo.port("src/editor.rs:4671 move_focused_window_to_edge")
+) -> Option<bool> needs { PanelLayoutChanges } {
+    let id = screen.panels.focused_panel_id()?.to_owned()
+    let (current_side, current_size) = screen.panels.panel_layout(id)?
+    let side = panel_side_for_direction(direction)
+    let vertical = side is .Left | .Right
+    let size = if (current_side is .Left | .Right) == vertical {
+        current_size
+    } else if screen.panels.panel_preferred_size(id, side) is .Some(preferred) {
+        preferred
+    } else if vertical {
+        std.num.max(screen.size.0.to_u64() * 2 / 5, MIN_DOCKED_PANEL_WIDTH)
+    } else {
+        let rows = screen.size.1.to_u64().saturating_sub(PANE_FOOTER_ROWS)
+        std.num.max(rows / 3, MIN_DOCKED_PANEL_HEIGHT)
+    }
+    .Some(set_panel_size(mut screen, mut preferences, id, side, size))
 }
 
 /// Subtract other panes, the editor minimum and one divider. Reject zero
@@ -26,8 +46,35 @@ priv fn set_panel_size(
     id: str,
     side: red.onboarding.preferences.PanelSide,
     requested_size: u64
-) -> bool needs { PanelPreferences } {
-    todo.port("src/editor.rs:4717 set_panel_size")
+) -> bool needs { PanelLayoutChanges } {
+    let .Some((current_side, current_size)) = screen.panels.panel_layout(id) else { return false }
+    let vertical = side is .Left | .Right
+    let width = screen.size.0.to_u64()
+    let reserved = if vertical {
+        screen.panels.reserved_left_width(width).saturating_add(screen.panels.reserved_right_width(width))
+    } else {
+        screen.panels.reserved_top_height().saturating_add(screen.panels.reserved_bottom_height())
+    }
+    let other = if (current_side is .Left | .Right) == vertical {
+        reserved.saturating_sub(current_size.saturating_add(1))
+    } else { reserved }
+
+    // A conversation must leave enough columns to read both the pane and the editor.
+    let (extent, minimum_editor, minimum_panel) = if !vertical {
+        (screen.size.1.to_u64(), MIN_EDITOR_WINDOW_HEIGHT, MIN_DOCKED_PANEL_HEIGHT)
+    } else if screen.panels.panel_has_composer(id) {
+        (width, red.plugin.MIN_COMFORTABLE_EDITOR_WIDTH, red.plugin.MIN_READABLE_PANE_WIDTH)
+    } else {
+        (width, MIN_EDITOR_WINDOW_WIDTH, MIN_DOCKED_PANEL_WIDTH)
+    }
+    let maximum = extent.saturating_sub(minimum_editor).saturating_sub(other).saturating_sub(1)
+    if maximum == 0 { return false }
+    let size = std.num.clamp(requested_size, std.num.min(minimum_panel, maximum), maximum)
+    if !screen.panels.update_panel_layout(id, side, size) { return false }
+
+    persist_panel_layout(screen, mut preferences, id)
+    apply_plugin_panel_layout(mut screen)
+    true
 }
 
 /// Restore both axis preferences without rewriting them for a small terminal.
@@ -36,7 +83,17 @@ priv fn restore_panel_layout(
     preferences: Preferences,
     id: str
 ) needs { PanelPreferences } {
-    todo.port("src/editor.rs:4782 restore_panel_layout")
+    let workspace = red.system.utils.get_workspace_path()
+    let .Some(layout) = preferences.store.panel_layout(workspace, id) else { return }
+    let size = if layout.size_for(layout.side) is .Some(preferred) {
+        preferred
+    } else {
+        let .Some((_, fallback)) = screen.panels.panel_default_layout(id) else { return }
+        fallback
+    }
+    let _ = screen.panels.restore_panel_layout(
+        id, layout.side, size, layout.vertical_size, layout.horizontal_size
+    )
 }
 
 /// Save by workspace and resource ID. Left/right and top/bottom share sizes.
@@ -44,8 +101,17 @@ priv fn persist_panel_layout(
     screen: Screen,
     mut preferences: Preferences,
     id: str
-) needs { PanelPreferences } {
-    todo.port("src/editor.rs:4803 persist_panel_layout")
+) needs { PanelLayoutChanges } {
+    let .Some((side, _)) = screen.panels.panel_layout(id) else { return }
+    let layout = red.onboarding.preferences.PanelLayoutPreference {
+        side,
+        vertical_size: screen.panels.panel_preferred_size(id, .Left),
+        horizontal_size: screen.panels.panel_preferred_size(id, .Top)
+    }
+    preferences.store.set_panel_layout(red.system.utils.get_workspace_path(), id, layout)
+    publish_panel_layout(mut preferences) catch {
+        Error { message } => std.Log.error("failed to save panel layout for ${red.text.debug_string(id)}: $message"),
+    }
 }
 
 /// Reset live defaults even on save failure. Report unknown IDs and resolve
@@ -56,18 +122,43 @@ priv fn reset_panel_layout_preferences(
     mut notifications: Notifications,
     panel_id: Option<view str>,
     now: red.config.NotificationTime
-) -> bool needs { PanelPreferences } {
-    todo.port("src/editor.rs:4824 reset_panel_layout_preferences")
+) -> bool needs { PanelLayoutChanges } {
+    let preference_changed = reset_saved_panel_layout(mut preferences, mut notifications, panel_id, now)
+    let ids: Vec<str> = if panel_id is .Some(id) { [id.to_owned()] } else { screen.panels.panel_ids() }
+    let live_found = false
+    let live_changed = false
+    for id in ids {
+        if screen.panels.panel_layout(id).is_none() { continue }
+        live_found = true
+        if screen.panels.reset_panel_layout(id) { live_changed = true }
+    }
+    if panel_id is .Some(id) && !live_found && !preference_changed {
+        let message = "unknown panel ${red.text.debug_string(id)}"
+        set_legacy_message(mut notifications, .Some(move message), now.monotonic)
+    }
+    if live_changed { apply_plugin_panel_layout(mut screen) }
+    live_changed || preference_changed
 }
 
 /// Panel dividers win over split dividers, including at window edges.
 priv fn panel_divider_resize_target(screen: Screen, x: u64, y: u64) -> Option<DividerResizeTarget> {
-    todo.port("src/editor.rs:4864 divider_resize_target_at_position")
+    let (width, height) = screen.size
+    let divider = screen.panels.panel_divider_at_position(x, y, width.to_u64(), height.to_u64())?
+    .Some(.Panel { id: move divider.id, side: divider.side })
 }
 
 /// None delegates to window edges. A focused pane captures just its own axis.
 priv fn focused_panel_resize_targets(screen: Screen) -> Option<PaneResizeMode> {
-    todo.port("src/editor.rs:4914 focused_pane_resize_targets")
+    let id = screen.panels.focused_panel_id()?
+    let .Some((side, _)) = screen.panels.panel_layout(id) else {
+        return .Some(PaneResizeMode.default())
+    }
+    let target = DividerResizeTarget.Panel { id: id.to_owned(), side }
+    if side is .Left | .Right {
+        .Some(.{ vertical: .Some(move target), horizontal: .None })
+    } else {
+        .Some(.{ vertical: .None, horizontal: .Some(move target) })
+    }
 }
 
 /// Invert pointer displacement on the right and bottom.
@@ -77,8 +168,16 @@ priv fn move_panel_divider_by(
     id: str,
     side: red.onboarding.preferences.PanelSide,
     delta: i64
-) -> bool needs { PanelPreferences } {
-    todo.port("src/editor.rs:4961 move_divider_target_by")
+) -> bool needs { PanelLayoutChanges } {
+    if delta == 0 { return false }
+    let .Some((_, current_size)) = screen.panels.panel_layout(id) else { return false }
+    let size_delta = if side is .Right | .Bottom { 0i64.saturating_sub(delta) } else { delta }
+    let size = if size_delta < 0 {
+        current_size.saturating_sub(size_delta.unsigned_abs())
+    } else {
+        current_size.saturating_add(size_delta.to_u64())
+    }
+    set_panel_size(mut screen, mut preferences, id, side, size)
 }
 
 /// Right/down grow either edge on the corresponding axis.
@@ -87,14 +186,75 @@ priv fn resize_focused_panel(
     mut preferences: Preferences,
     direction: red.editing.window.Direction,
     amount: u64
-) -> bool needs { PanelPreferences } {
-    todo.port("src/editor.rs:5013 resize_window_or_panel")
+) -> bool needs { PanelLayoutChanges } {
+    let .Some(focused) = screen.panels.focused_panel_id() else { return false }
+    let id = focused.to_owned()
+    let .Some((side, current_size)) = screen.panels.panel_layout(id) else { return false }
+    if (side is .Left | .Right) != (direction is .Left | .Right) { return false }
+    let size = if direction is .Right | .Down {
+        current_size.saturating_add(amount)
+    } else {
+        current_size.saturating_sub(amount)
+    }
+    set_panel_size(mut screen, mut preferences, id, side, size)
 }
 
 /// Use the default for the current axis. Never balance the windows on failure.
 priv fn balance_focused_panel(
     mut screen: Screen,
     mut preferences: Preferences
-) -> bool needs { PanelPreferences } {
-    todo.port("src/editor.rs:5049 balance_focused_window_or_panel")
+) -> bool needs { PanelLayoutChanges } {
+    let .Some(focused) = screen.panels.focused_panel_id() else { return false }
+    let id = focused.to_owned()
+    let .Some((side, _)) = screen.panels.panel_layout(id) else { return false }
+    let .Some(size) = screen.panels.panel_default_size(id, side) else { return false }
+    set_panel_size(mut screen, mut preferences, id, side, size)
+}
+
+priv fn reset_saved_panel_layout(
+    mut preferences: Preferences,
+    mut notifications: Notifications,
+    panel_id: Option<view str>,
+    now: red.config.NotificationTime
+) -> bool needs { PanelLayoutChanges } {
+    let workspace = red.system.utils.get_workspace_path()
+    let changed = if panel_id is .Some(id) {
+        preferences.store.remove_panel_layout(workspace, id)
+    } else {
+        preferences.store.clear_panel_layouts(workspace)
+    }
+    if changed {
+        publish_panel_layout(mut preferences) catch {
+            Error { message } => {
+                std.Log.error("failed to reset panel layout preferences: $message")
+                let issue = "Unable to save panel layout reset: $message. Repair preference-file permissions and retry :panel-layout-reset."
+                report_issue(mut notifications, "panel-layout", issue, now)
+                return false
+            },
+        }
+    }
+    resolve_issue(mut notifications, .Editor, "panel-layout")
+    changed
+}
+
+// A history submission has no acknowledgment here. Use the same locked merge
+// with a scoped saver so a reset can report failure before the action finishes.
+priv fn publish_panel_layout(
+    mut preferences: Preferences
+) needs { SessionStorage, std.tasks.Tasks } fails { Error } {
+    let .Some(job) = preferences.store.take_job() else { return }
+    let (saver, worker) = red.system.save.Saver.new<red.onboarding.preferences.Change>()
+    defer red.system.save.Worker.close(move worker)
+    let result = scope {
+        let task = fork {
+            provide { red.onboarding.preferences.Fs.PrivateRecords } { worker.run() }
+        }
+        let submitted = try saver.submit(move job)
+        let finished = try red.system.save.Saver.finish(move saver)
+        std.tasks.Task.join_ok(move task)
+        if submitted.is_err() { fail Error { message: "preferences worker stopped" } }
+        move finished
+    }
+    let .Ok(failures) = result else { fail Error { message: "preferences worker stopped" } }
+    for failure in move failures { fail session_error(.Write(move failure.error)) }
 }
