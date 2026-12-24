@@ -94,6 +94,7 @@ These compile, but behave differently from the Rust they resemble.
 - **Unicode versions:** Blood knows Unicode 18, Rust 17. `is_alphanumeric` differs for 12,833 characters, and Blood's `upper_char` gives one character where Rust gives `SS` for `ß`. Use `unicode.is_alphanumeric`, and `transform_case` from vimlet, or compare every character with Rust.
 - **Printing an enum** with `$x` gives `KeyCode.Esc`, while Rust's `{:?}` gives `Esc`. Where a user or a config sees the text, use `red.text.variant_name`.
 - **Printing an `Option`** with `$x` gives `Some { value: 1 }`. Take it apart first where the text matters.
+- **A tuple of borrowed texts** as a return value, `(view str, view str) from { x }`, passes `blood check`, but the build fails. That's a bug in Blood 0.0.20. Return owned texts, or a struct.
 - **Clean-up after a crash:** Blood skips `defer`, while Rust runs `Drop` during a panic.
 - **Program arguments:** `std.os.args()[0]` is the first argument, not the program's name.
 - **Memory shared with C:** a view doesn't keep its buffer alive (Blood issue #717). Keep the buffer in a local until C is done with it.
