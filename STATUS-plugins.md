@@ -6,7 +6,7 @@ On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session own
 
 **Merged into `main`:** all of `phase-7` (PR #2, 5ead1e21): panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
-**Now:** `phase-7-packages`, two parts that go to `main` together, as soon as PR #3 (`phase-6-reload`) is there. That branch is merged in already.
+**Now:** `phase-7-packages`, two parts that go to `main` together, as soon as PRs #3, #5, #6 and #7 are there. The first session pushes them together. Then I merge `main`, push and open the PR.
 
 - **The screens of the package manager and of the language tools.** Ada's seven findings are fixed. 46 of the 47 recorded sessions match Rust red in every step. The last one is question 1 below.
 - **What plugins ask of language servers:** symbols, references, inlay hints, and the four plain actions such as hover. All 24 recorded sessions match, with 939 steps. Ada's seven findings are fixed.
