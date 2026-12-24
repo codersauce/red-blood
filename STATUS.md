@@ -10,9 +10,8 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **In `red/editor`, several jobs at the same time.** Each owns its files and connects them with a few lines in shared ones, mostly in `events/`, `rendering/`, `input/`, `actions/dispatch.blood` and `service_background.blood`:
   - `actions/pickers.blood`, `state/{pickers,dialog_settings}.blood`, and how events and drawing reach a dialog. **This one gets merged first, because both other sessions need it.**
   - `red/program.blood`, `run_loop.blood`: starting the child programs
-  - `actions/messages.blood`, `notifications/{browser,persistent}.blood`, `config_problems.blood`
   - next: `theme_browser.blood`
-  - merged: shell commands, folder listings, Git counts and opening links, diagnostics from Port syntax, macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
+  - merged: message history and problems in the settings, shell commands, folder listings, Git counts and opening links, diagnostics from Port syntax, macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
 
   Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
 
