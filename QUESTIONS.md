@@ -2,11 +2,16 @@
 
 Nothing waits for these. Each has a recommendation, which the work follows until you decide.
 
-1. **May a count before Ctrl-Z suspend only once?** After `3` and Ctrl-Z, Rust red stops three times in a row, so you'd type `fg` three times. The port stops once and drops the rest of the count. I built it that way, because copying Rust red made the port stop again before it read Ctrl-C. *Recommendation: yes.* If not, the main loop has to remember the rest of the count.
-2. **May 3c start?** `PLAN.md` has the comparison and the forecast under "3. First editor" and "Forecast".
-3. **May the first push to the public repo go ahead?** You see its file list first.
+1. **May I create the public repo `fcoury/red-blood-libs` and push the smaller copy?** It holds the libraries, vimlet and what their checks on Linux x86-64 need, without the editor. You see its file list first.
 
 ## Decided
+
+On 2026-12-23, after step 3b:
+
+- 3c may start, and 3d may follow without another stop.
+- A count before Ctrl-Z suspends only once.
+- Two ideas get built, each in a commit of its own that lists the recordings and random keys it changes: the search preview that stops at the first match, and scroll margins limited to half the window. Random keys in red's own tests come later, as a change in red.
+- The public repo gets only the libraries, for now without `red`.
 
 On 2026-12-23 you said yes to all six questions from phase 2:
 

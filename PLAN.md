@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork, the pilot, phase 2 and steps 3a and 3b are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Step 3c waits for your OK. [STATUS.md](STATUS.md) says what's running and what comes next.
+**Status:** approved on 2026-12-23. The groundwork, the pilot, phase 2 and steps 3a and 3b are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Step 3c is under way, and 3d follows without a stop. [STATUS.md](STATUS.md) says what's running and what comes next.
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
@@ -746,7 +746,7 @@ From steps 3a and 3b:
 - After `0`, `^` or `$` in a first line that's partly scrolled out, no empty or wrongly cut row appears on top (`BUGS.md`).
 - If the last line is taller than the window and there's a `scrolloff`, `G` moves the view up by the margin at once. Rust red does that at its next full paint.
 - With a `scrolloff` or `sidescrolloff` of half the window or more, Rust red's view jumps back and forth. The port's does too, but not always on the same key.
-- A count before a key whose actions contain `Suspend`, such as `3` before Ctrl-Z, suspends once. Rust red stops three times. This is my choice, and you haven't decided it yet (`QUESTIONS.md`).
+- A count before a key whose actions contain `Suspend`, such as `3` before Ctrl-Z, suspends once. Rust red stops three times. You approved this.
 - The log file gets opened again for each entry, so after a rotation the port writes to the new file.
 - Colors that get blended can differ by one step of 256 from Rust red on macOS, because Apple's `powf` rounds two values differently. On Linux both agree.
 - In very big files, comparing two versions of a text can run out of its time earlier, and then shows one large change instead of several small ones.

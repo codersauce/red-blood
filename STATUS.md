@@ -4,7 +4,7 @@ For a session that starts fresh. Last updated 2026-12-23, late evening. Update i
 
 ## In short
 
-- **Phases 3a and 3b** are finished, reviewed and merged. **3c waits for the user's OK.** They want to see the comparison and the forecast first (`PLAN.md`, "3. First editor" and "Forecast").
+- **Phases 3a and 3b** are finished, reviewed and merged. **3c is under way**, and 3d follows without a stop. Stop when phase 3 is finished, or when a decision is needed.
 - **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It opens, moves, searches, splits and quits. It can't edit yet.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 
@@ -12,7 +12,7 @@ For a session that starts fresh. Last updated 2026-12-23, late evening. Update i
 
 1. The questions in `QUESTIONS.md`.
 2. The public repo: `tools/public-copy COMMIT FOLDER` builds the copy. Show the user the file list, and ask before the first push. Then come the checks on Linux x86-64.
-3. The best ideas in `IDEAS.md` need the user's decision.
+3. Two approved ideas, each in a commit of its own: the search preview and the scroll margins (`QUESTIONS.md`, "Decided").
 
 ## How to check everything
 
