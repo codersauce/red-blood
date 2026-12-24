@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at a quarter to 6 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at a quarter past 6 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -10,7 +10,18 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
-**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`. Everything works in the editor. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". What's missing: the complete run in the CI, the recordings and `tools/crash-red`. By your order it goes to `main` after hover, code actions and `phase-7`.
+**Now: the findings of the audit** (`AUDIT.md` in the audit's worktree), in the user's order. They come before the rest of phase 9.
+
+| Who | What |
+|---|---|
+| This session | A2 with A7 (a folder of its own for the port, on branch `own-folder`), B6, B7, B8 to B11, the lines for `PLAN.md`, `:update` (phase 11), and W20 before the release |
+| Port catch-up | B4 and A3 first, as one small PR. Then B12, B13, the completions for PowerShell and Elvish, `:w ~bob/x`, B14, B2, A4, B15, B16, B17 |
+| Port syntax | `:explore` with its keys and clicks (phase 5), B5, A6, and what the audit found in its own areas |
+
+- A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
+- B6 and B7 change `red/editor/session/snapshot.blood`, `red/session/old_sessions.blood` and `red/session/journal/set_aside.blood`
+
+**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". Only `:update` is missing.
 
 - `red/onboarding/`, `red/ui/onboarding/`, `red/editor/onboarding/` (new), `red/ui/{dialogs,ui}.blood` and `red/ui/markdown/renderer.blood`
 - A few lines each in `red/editor`: `construct`, `interactive_turns`, `run_loop`, `service_background`, `state/{editor,screen,services}`, `actions/{dispatch,execute,pickers}`, `edit/blocks`, `input/modes`, `panes/layout`, `prompt/{commands,ex_commands}`, `rendering/{frame,motion,splash}`, `session/snapshot`, `detached/core`
@@ -26,10 +37,9 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 **For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
 
-- **These three tests fail on `main` too,** all from `phase-10` and only on Linux, so they don't block a hand-over. None is left out of the run. Port agents is fixing them.
-  - "projects in a repository read like in the recordings" and "projects without a repository read like in the recordings" in `red/agent`
-  - "red finds its own conversations in Claude's transcripts" in `red/providers`
-- **`tools/check-editor` needs 16 GB,** so start it with `tools/limited --gb 16 --seconds 580`. Its last check compiles a copy of the editor.
+- **No test should fail on `main` any more.** The three of `phase-10` that failed on Linux are fixed since `phase-11` came in. If your PR shows one, merge `main` first.
+- **`tools/recorder/setup` works again,** also since `phase-11`. Before that it stopped at a change that two patches made.
+- **`tools/check-editor` needs 16 GB,** so start it with `tools/limited --gb 16 --seconds 580`. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
 - **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
 - **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
 
@@ -40,7 +50,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 **For everybody: `red/assets/files.c` looks different now,** because `make-embed` changed (5e8a0531). If it conflicts in a merge, take either side and run `pkg/embed/make-embed -o red/assets/files.c bundled` again.
 
-**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. It's reviewed and on `main` (5f8eaf7d). What's missing: the comparison of speed on a quiet Mac. The test that closes the terminal at random points comes with `phase-11`.
+**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. It's reviewed and on `main` (5f8eaf7d). What's missing: the comparison of speed on a quiet Mac.
 
 - `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
 - **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
