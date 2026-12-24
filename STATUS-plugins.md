@@ -2,11 +2,11 @@
 
 On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, in the night.
 
-**Ready to merge: 8f8cbd5** (with `main` at edceea2c in it). The full check ran on a9ff8699, on macOS and Linux. The commits after it change only the recordings' reader (from `main`) and the plugins' Git tests, and I ran those tests again on 8f8cbd5. What fails, all of it known: the four plugin tests that wait for `red plugin test`, `edits` (question 1), one session with language servers (the second session's question), and the new Markdown and picture sessions of phase 8.
+**Ready to merge: dc778f0** (with `main` at c35573e in it). It repairs what Ada's review found in loading plugins. The full check ran on exactly this commit, on macOS and Linux. What fails is known: the four plugin tests that wait for `red plugin test`, `edits` (question 1), `damaged_reports` (the second session's question), and Markdown and pictures (phase 8).
 
-**Merged into `main`:** 4c886d6. Nothing in `red/plugin` stops at `todo.port` any more. Four tests there fail on purpose until the editor without a screen is ported (`red plugin test` and `try`).
+**Merged into `main`:** 7f54101. The program loads plugins, still without the repairs in dc778f0.
 
-**Now:** plugins run in the port's editor, so far only when recordings are played. The program itself doesn't load any yet. Done are events, commands, and the requests for text, cursor, windows, messages, storage, settings and what's drawn over the text. Of 124 recorded sessions of the whole Rust editor (`tools/recorder/record-editor-plugins`), 88 match in every step. 35 match until the completion list opens, which comes in phase 6, and one waits for question 1. Next: loading plugins at the start, then panels, then `red plugin test` and `try`. 59 more sessions with panels, workspaces and pickers are recorded and wait for their code.
+**Now:** plugins run in the program: they load at the start, get events and keys, change text, draw over it, keep their data, and get their time to finish at the end. Of 124 recorded sessions without panels, 88 match in every step. 35 match until the completion list opens (phase 6), and one waits for question 1. Panels and workspaces are written, and I'm connecting them to focus, sizes, keys, mouse and drawing. 63 recorded sessions wait to be played with them. A Codex job writes the editor without a screen for `red plugin test` and `try`.
 
 ## Files I'm changing
 
@@ -24,6 +24,7 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - `tools/test-parts` (new)
 - **Loading plugins in the program,** agreed with the first session: `run_loop.blood`, `events/batches.blood`, `state/{picker_driver,children}.blood`, their tests, and a check in `tools/check-editor`
 - For the theme browser: `theme_browser.blood` and its tests, `events/appearance.blood`, `state/pickers.blood`, the few lines that tell plugins about it
+- **Connecting panels and workspaces:** `panes/`, `geometry/window_layout.blood`, `windows.blood`, `state/{screen,later,services}.blood`, `actions/{windows,dispatch,app,pickers}.blood`, `events/{runtime,process,finish}.blood`, `mouse/gestures.blood`, `rendering/{frame,cursor,motion}.blood`, `themes.blood`, `session/{restore,snapshot,workspace_session}.blood`, `keyboard_shortcuts.blood`, `run_loop.blood`, `recordings/play.blood`. In many other files only the services at the head of a function change, because another layout can wrap a panel's text again. Also `red/onboarding/preferences/storage.blood`
 - Not yet: pickers of plugins (they wait for `actions/pickers.blood`), `directory/`, `workspace_search.blood`, calls to language servers
 
 ## For the morning
