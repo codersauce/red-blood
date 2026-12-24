@@ -1,0 +1,123 @@
+// A turn of a conversation with Claude: the prompt, its stop and its end. From src/claude/session.rs:264.
+namespace red.providers
+
+/// What the editor asks of this conversation. Everything else is up to the backend.
+pub fn ClaudeSession.run(mut session: ClaudeSession, move command: red.agent.Command) {
+    if session.change.is_some() { return session.waiting.push_back(move command) }
+    match move command {
+        .Prompt { turn, prompt, .. } => session.start_turn(turn, prompt),
+        .Stop { turn, .. } => session.stop_turn(turn),
+        .Ask { id, query: .SetModel { selection, .. } } => session.change_model(id, selection),
+        _ => {},
+    }
+}
+
+priv fn ClaudeSession.start_turn(mut session: ClaudeSession, turn: red.agent.TurnId, prompt: red.agent.Prompt) {
+    let permit = session.tools.permits.issue()
+    session.turn = ClaudeTurn { id: .Some(turn), permit, approvals: Approvals.new() }
+    let message = json_object([("role", json_text("user")), ("content", json_text(prompt_text(prompt)))])
+    session.send(json_object([
+        ("type", json_text("user")), ("session_id", json_text(session.id)), ("parent_tool_use_id", .Null),
+        ("uuid", json_text(turn.text())), ("message", move message)
+    ]))
+}
+
+/// Claude gets one text, with the editor's context at its end.
+priv fn prompt_text(prompt: red.agent.Prompt) -> str {
+    let text = if prompt.recap is .Some(recap) {
+        "${red.agent.RECAP_PREFIX}\n$recap${red.agent.RECAP_FOLLOW_UP}${prompt.text}"
+    } else {
+        prompt.text.clone()
+    }
+    if prompt.context is .Some(context) {
+        text.push("\n\n${red.agent.EDITOR_CONTEXT_PREFIX}${context.uri}:\n${context.text}")
+    }
+    text
+}
+
+/// Nothing of the turn can happen anymore from here on, whether Claude agrees or not.
+priv fn ClaudeSession.stop_turn(mut session: ClaudeSession, turn: red.agent.TurnId) {
+    if session.turn.id != .Some(turn) || session.turn.stop.is_some() { return }
+    session.tools.permits.revoke(session.turn.permit)
+    session.turn.offered.clear()
+    session.close_questions()
+    let request = session.request(json_object([
+        ("subtype", json_text("interrupt")), ("cancel_queued", .Bool(true))
+    ]))
+    session.turn.stop = .Some(ClaudeStop { request, deadline: session.now + CLAUDE_TIMEOUT_NS })
+    session.tell_turn(.StopRequested)
+}
+
+/// Claude's answer to a stop. The turn's result can come before it, and then waits here for the answer: only that tells
+/// a failure of Claude from an accepted stop. A prompt that was still queued has no result at all.
+pub fn ClaudeSession.take_receipt(mut session: ClaudeSession, reply: std.json.Value) needs { AgentFiles } {
+    let .Some(known) = session.turn.stop else { return }
+    if known.confirmed || text_at(reply, "request_id") != .Some(known.request.clone()) { return }
+    let .Some(taken) = session.turn.stop.take() else { return }
+    let stop = move taken
+    let result = stop.result.take()
+    let turn = if session.turn.id is .Some(running) { running.text() } else { "" }
+    let accepted = text_at(reply, "subtype") == .Some("success") && is_list_at(reply, "response/still_queued")
+        && !names_turn(reply, "response/still_queued", turn)
+    if accepted {
+        let over = names_turn(reply, "response/cancelled", turn) || result.is_some()
+        stop.confirmed = true
+        session.turn.stop = .Some(move stop)
+        if over { session.end_turn(.Stopped) }
+    } else if move result is .Some(end) {
+        session.end_turn(move end)
+    } else {
+        session.turn.permit = session.tools.permits.issue()
+        session.tell_turn(.StopFailed("Claude Code refused to stop. Try Ctrl-C again."))
+    }
+}
+
+priv fn names_turn(reply: std.json.Value, path: str, turn: str) -> bool {
+    for id in items_at(reply, path) ?? [] { if id.as_str() == .Some(turn.clone()) { return true } }
+    false
+}
+
+/// Claude is done with the turn.
+pub fn ClaudeSession.take_result(mut session: ClaudeSession, frame: std.json.Value) needs { AgentFiles } {
+    session.tools.permits.revoke(session.turn.permit)
+    let end = session.turn_end(frame)
+    if session.turn.stop.take() is .Some(asked) {
+        let stop = move asked
+        if !stop.confirmed {
+            stop.result = .Some(move end)
+            session.turn.stop = .Some(move stop)
+            return
+        }
+        end = .Stopped
+    }
+    session.end_turn(move end)
+}
+
+priv fn ClaudeSession.turn_end(mut session: ClaudeSession, frame: std.json.Value) -> red.agent.TurnEnd {
+    if flag_at(frame, "is_error") == .Some(true) || text_at(frame, "subtype") != .Some("success") {
+        let reason = red.agent.plain_label(text_at(frame, "terminal_reason") ?? "error", 80)
+        return failed_turn("Claude Code failed ($reason). Check claude auth status or retry.")
+    }
+    if !session.turn.accepted || session.red_tools.is_empty() {
+        return failed_turn("Claude Code did not confirm this prompt and its Red tools")
+    }
+    if session.turn.answer.is_empty() { session.turn.answer = text_at(frame, "result") ?? "" }
+    .Completed(.EndTurn)
+}
+
+priv fn failed_turn(message: str) -> red.agent.TurnEnd {
+    .Failed(red.agent.Failure { message: message.clone(), cause: .Agent })
+}
+
+/// Ends the running turn, with its open tools and its reply.
+priv fn ClaudeSession.end_turn(mut session: ClaudeSession, move end: red.agent.TurnEnd) needs { AgentFiles } {
+    session.let_go()
+    session.turn.native.clone().for_each { _, tool =>
+        session.tell_turn(.Activity(.ToolFinished(red.agent.ToolActivity { status: .Cancelled, ..tool.clone() })))
+    }
+    if end is .Completed(_) && !session.turn.answer.is_empty() {
+        session.tell_turn(.MessageDone(session.turn.answer.clone()))
+    }
+    session.tell_turn(.End(move end))
+    session.turn = idle_turn(mut session.tools.permits)
+}

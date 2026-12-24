@@ -1,9 +1,23 @@
-// The worker that lists and searches files for agents. It replaces spawn_blocking in src/agent_tools/dispatch.rs.
+// The worker that reads files for agents: it lists and searches the project, and reads Claude's transcripts. It replaces
+// spawn_blocking in src/agent_tools/dispatch.rs, src/claude/mod.rs and src/claude/session.rs.
 // Several workers may serve the same queue.
 namespace red.providers
 
 @derive(Copy, Eq, Hash, Show)
-pub struct ProjectJobId { priv number: u64 }
+pub struct AgentJobId { priv number: u64 }
+
+pub enum AgentJob {
+    Project(ProjectJob)
+    Transcripts(TranscriptJob)
+}
+
+/// Each kind of job has its own kind of result.
+@derive(Eq)
+pub enum AgentAnswer {
+    Tool(Result<std.json.Value, str>)
+    Sessions(Result<red.agent.SessionPage, str>)
+    History(Result<red.agent.RestoredHistory, str>)
+}
 
 pub struct ProjectJob {
     pub root: std.path.OsPath
@@ -12,39 +26,39 @@ pub struct ProjectJob {
     pub tool: red.agent.AgentTool
 }
 
-pub service ProjectFiles {
-    fn start(move job: ProjectJob) -> ProjectJobId
+pub service AgentFiles {
+    fn start(move job: AgentJob) -> AgentJobId
     /// None while the worker is at it. A result can be taken once.
-    fn take(id: ProjectJobId) -> Option<Result<std.json.Value, str>>
+    fn take(id: AgentJobId) -> Option<AgentAnswer>
     /// Nobody wants the result anymore.
-    fn cancel(id: ProjectJobId)
+    fn cancel(id: AgentJobId)
 }
 
 /// Shared by the editor and its workers, and closed after them.
-pub struct ProjectQueue {
-    priv table: Mutex<ProjectTable>
+pub struct AgentFileQueue {
+    priv table: Mutex<JobTable>
     priv jobs: std.sync.Channel<QueuedJob>
 }
 
-priv struct ProjectTable {
+priv struct JobTable {
     issued: u64 = 0
     /// The jobs that someone waits for. The worker stops a job that isn't here anymore.
     waiting: Vec<WaitingJob> = Vec.new_linear()
-    answers: Map<ProjectJobId, Result<std.json.Value, str>> = Map.new()
+    answers: Map<AgentJobId, AgentAnswer> = Map.new()
 }
 
-priv linear struct WaitingJob { id: ProjectJobId, cancel: std.tasks.CancelSource }
+priv linear struct WaitingJob { id: AgentJobId, cancel: std.tasks.CancelSource }
 
-priv linear struct QueuedJob { id: ProjectJobId, job: ProjectJob, cancel: std.tasks.CancelSource }
+priv linear struct QueuedJob { id: AgentJobId, job: AgentJob, cancel: std.tasks.CancelSource }
 
-pub bundle ProjectReader = { std.sys.Fs, std.os.Libc, std.sys.Clock }
+pub bundle AgentFileReader = { std.sys.Fs, std.os.Libc, std.sys.Clock }
 
-pub layer ProjectFiles.Queue(queue: ProjectQueue): ProjectFiles {
-    fn start(move job: ProjectJob) -> ProjectJobId {
+pub layer AgentFiles.Queue(queue: AgentFileQueue): AgentFiles {
+    fn start(move job: AgentJob) -> AgentJobId {
         let cancel = std.tasks.CancelSource.new()
         let id = queue.table.with { table =>
             table.issued += 1
-            let id = ProjectJobId { number: table.issued }
+            let id = AgentJobId { number: table.issued }
             table.waiting.push_linear(WaitingJob { id, cancel: cancel.share() })
             id
         }
@@ -55,11 +69,11 @@ pub layer ProjectFiles.Queue(queue: ProjectQueue): ProjectFiles {
         id
     }
 
-    fn take(id: ProjectJobId) -> Option<Result<std.json.Value, str>> {
+    fn take(id: AgentJobId) -> Option<AgentAnswer> {
         queue.table.with { table => table.answers.remove(id) }
     }
 
-    fn cancel(id: ProjectJobId) {
+    fn cancel(id: AgentJobId) {
         queue.table.with { table =>
             let _ = stop_waiting(mut table, id)
             let _ = table.answers.remove(id)
@@ -67,18 +81,18 @@ pub layer ProjectFiles.Queue(queue: ProjectQueue): ProjectFiles {
     }
 }
 
-pub fn ProjectQueue.new() -> ProjectQueue {
-    ProjectQueue { table: Mutex.new(ProjectTable {}), jobs: std.sync.Channel.unbounded() }
+pub fn AgentFileQueue.new() -> AgentFileQueue {
+    AgentFileQueue { table: Mutex.new(JobTable {}), jobs: std.sync.Channel.unbounded() }
 }
 
 /// Works until `shutdown`, and calls `notify` after each result.
-pub fn ProjectQueue.serve(
-    queue: ProjectQueue, engine: red.search.WorkspaceSearch, notify: () -> ()
-) needs { ProjectReader } {
+pub fn AgentFileQueue.serve(
+    queue: AgentFileQueue, engine: red.search.WorkspaceSearch, notify: () -> ()
+) needs { AgentFileReader } {
     while (try queue.jobs.recv()) is .Ok(queued) {
         defer close_queued(move queued)
         if queued.cancel.is_cancelled() { continue }
-        let answer = run_project_job(engine, queued.job, queued.cancel)
+        let answer = run_agent_job(engine, queued.job, queued.cancel)
         let wanted = queue.table.with { table =>
             if !stop_waiting(mut table, queued.id) { return false }
             table.answers.insert(queued.id, move answer)
@@ -89,7 +103,7 @@ pub fn ProjectQueue.serve(
 }
 
 /// Stops every job. The workers end after the one they're at.
-pub fn ProjectQueue.shutdown(queue: ProjectQueue) {
+pub fn AgentFileQueue.shutdown(queue: AgentFileQueue) {
     queue.table.with { table =>
         while (try table.waiting.pop_linear()) is .Ok(waiting) { stop_job(move waiting) }
     }
@@ -97,17 +111,26 @@ pub fn ProjectQueue.shutdown(queue: ProjectQueue) {
 }
 
 /// After the last worker ended.
-pub fn ProjectQueue.close(move queue: ProjectQueue) {
-    let ProjectQueue { table, jobs } = move queue
-    let ProjectTable { waiting, .. } = Mutex.into_inner(move table)
+pub fn AgentFileQueue.close(move queue: AgentFileQueue) {
+    let AgentFileQueue { table, jobs } = move queue
+    let JobTable { waiting, .. } = Mutex.into_inner(move table)
     Vec.drain_with(move waiting) { move job => stop_job(move job) }
     std.sync.Channel.close_drain(move jobs) { move job => close_queued(move job) }
 }
 
-/// Lists or searches right here.
-pub fn run_project_job(
+/// Does the job right here.
+pub fn run_agent_job(
+    engine: red.search.WorkspaceSearch, job: AgentJob, cancel: std.tasks.CancelSource
+) -> AgentAnswer needs { AgentFileReader } {
+    match job {
+        .Project(wanted) => .Tool(run_project_job(engine, wanted, cancel)),
+        .Transcripts(wanted) => run_transcript_job(wanted, cancel),
+    }
+}
+
+priv fn run_project_job(
     engine: red.search.WorkspaceSearch, job: ProjectJob, cancel: std.tasks.CancelSource
-) -> Result<std.json.Value, str> needs { ProjectReader } {
+) -> Result<std.json.Value, str> needs { AgentFileReader } {
     let workspace = red.agent.AgentWorkspace {
         root: job.root.clone(), allow_sensitive_paths: job.allow_sensitive_paths, engine: engine.clone()
     }
@@ -123,7 +146,7 @@ pub fn run_project_job(
 }
 
 /// Whether someone still waited for the job.
-priv fn stop_waiting(mut table: ProjectTable, id: ProjectJobId) -> bool {
+priv fn stop_waiting(mut table: JobTable, id: AgentJobId) -> bool {
     for i in 0..table.waiting.len_linear() {
         if table.waiting[i].id != id { continue }
         let assert .Some(waiting) = table.waiting.try_remove(i)

@@ -35,7 +35,8 @@ impl Wire {
         // It opens `to_red` before red can see a sign of it. Otherwise `end` could close the pipe too early.
         fs::write(&program, format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{version}'; exit 0; }}\n\
-             printf '%s\\0' \"$@\" > '{here}/arguments'\npwd > '{here}/cwd'\nenv > '{here}/environment'\n\
+             printf '%s\\0' \"$@\" > '{here}/arguments'\npwd > '{here}/cwd'\n\
+             env | grep -E '^(RED_TEST_GIVEN|CLAUDE_CODE_ENTRYPOINT)=' > '{here}/environment'\n\
              exec 3<&0 4< '{here}/to_red'\ncat <&3 > '{here}/from_red' &\ncat <&4\n\
              cat '{here}/complaint' >&2\nexit \"$(cat '{here}/status')\"\n",
         ))?;
@@ -82,6 +83,7 @@ impl Wire {
         Ok(text.split_terminator('\0').map(str::to_owned).collect())
     }
 
+    /// Only the variables that red sets. The rest could hold secrets of whoever records.
     pub fn environment(&self) -> anyhow::Result<String> { Ok(fs::read_to_string(self.folder.join("environment"))?) }
 
     pub fn cwd(&self) -> anyhow::Result<String> { Ok(fs::read_to_string(self.folder.join("cwd"))?.trim_end().into()) }

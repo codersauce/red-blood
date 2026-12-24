@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::Path, time::Duration};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{super::super::Random, folders, Policy, Session, NOW};
+use super::{super::super::Random, Policy, Session, NOW};
 use crate::{
     agent_backend::{backend::*, ids::*, types::*},
     config::AgentCodexFeature,
@@ -13,7 +13,6 @@ use crate::{
 const SESSIONS: usize = 260;
 
 pub async fn sessions(work: &Path) -> anyhow::Result<Vec<Value>> {
-    folders(work)?;
     let mut rows = vec![];
     for number in 0..SESSIONS {
         let random = Random(9000 + number as u64);

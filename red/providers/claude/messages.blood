@@ -1,0 +1,151 @@
+// What Claude says on its own. From src/claude/session.rs:391.
+namespace red.providers
+
+priv const MAX_ANSWER_BYTES: u64 = 4 * 1024 * 1024
+/// Ids of tool calls that one turn may use.
+priv const MAX_TOOL_IDS: u64 = 4096
+priv const MAX_CLAUDE_ID_BYTES: u64 = 256
+/// Claude's abilities that a reliable stop needs.
+priv const STOP_CAPABILITIES: [str; 2] = ["interrupt_receipt_v1", "interrupt_cancel_queued_v1"]
+
+pub fn ClaudeSession.receive(
+    mut session: ClaudeSession, frame: std.json.Value
+) needs { AgentFiles } fails { ClaudeFault } {
+    if session.change.is_some() { return session.hear_change(frame) }
+    let kind = text_at(frame, "type") ?? ""
+    match kind {
+        "control_cancel_request" => {
+            if text_at(frame, "request_id") is .Some(id) {
+                session.turn.approvals.withdraw(mut session.tools.permits, id)
+            }
+        },
+        "control_response" => if frame.get_view("response") is .Some(reply) { session.take_receipt(reply) },
+        "control_request" => session.take_request(frame)?,
+        "system" if text_at(frame, "subtype") == .Some("init") => session.take_start(frame)?,
+        _ => if session.is_about_turn(frame) { session.take_turn_message(kind, frame)? },
+    }
+}
+
+/// Claude names its tools at the start of every turn. Without red's server, or without a reliable stop, the conversation
+/// isn't safe.
+priv fn ClaudeSession.take_start(mut session: ClaudeSession, frame: std.json.Value) fails { ClaudeFault } {
+    if start_problem(frame, session.id) is .Some(message) { fail ClaudeFault { message } }
+    session.native_tools = Set.new()
+    session.red_tools = Set.new()
+    for tool in items_at(frame, "tools") ?? [] {
+        let .Some(name) = tool.as_str() else { continue }
+        if name.starts_with("mcp__red__") { let _ = session.red_tools.insert(name["mcp__red__".len()..].clone()) }
+        if !name.starts_with("mcp__") { let _ = session.native_tools.insert(name) }
+    }
+    let .Some(model) = text_at(frame, "model") else { return }
+    if model != session.model.model {
+        session.model.model = red.agent.plain_label(model, 256)
+        session.tell_model()
+    }
+}
+
+priv fn start_problem(frame: std.json.Value, session: str) -> Option<str> {
+    if text_at(frame, "session_id") != .Some(session.clone()) {
+        return .Some("Claude Code returned a different session")
+    }
+    if !is_list_at(frame, "capabilities") { return .Some("Claude omitted its interrupt capabilities") }
+    let known: Set<str> = Set.new()
+    for ability in items_at(frame, "capabilities") ?? [] {
+        if ability.as_str() is .Some(name) { let _ = known.insert(name) }
+    }
+    for needed in STOP_CAPABILITIES {
+        if !known.contains(needed) { return .Some("Claude Code lacks the required interrupt capabilities") }
+    }
+    if !is_list_at(frame, "mcp_servers") { return .Some("Claude did not report its MCP servers") }
+    if !is_list_at(frame, "tools") { return .Some("Claude did not report its tools") }
+    for server in items_at(frame, "mcp_servers") ?? [] {
+        let is_red = text_at(server, "name") == .Some("red") && text_at(server, "source") == .Some("sdk")
+        if is_red && text_at(server, "status") == .Some("connected") { return .None }
+    }
+    .Some("Claude Code disconnected the Red server")
+}
+
+/// Messages of Claude's own subagents, and late ones of another turn, don't count.
+priv fn ClaudeSession.is_about_turn(session: ClaudeSession, frame: std.json.Value) -> bool {
+    let .Some(turn) = session.turn.id else { return false }
+    if text_at(frame, "session_id") != .Some(session.id.clone()) || !is_null_at(frame, "parent_tool_use_id") {
+        return false
+    }
+    (text_at(frame, "user_message_uuid") ?? turn.text()) == turn.text()
+}
+
+priv fn is_null_at(value: std.json.Value, path: str) -> bool { value_or_null(value, path).is_null() }
+
+priv fn ClaudeSession.take_turn_message(
+    mut session: ClaudeSession, kind: str, frame: std.json.Value
+) needs { AgentFiles } fails { ClaudeFault } {
+    let is_echo = flag_at(frame, "isReplay") == .Some(true)
+    match kind {
+        "user" if !session.turn.accepted => {
+            let .Some(turn) = session.turn.id else { return }
+            if is_echo && text_at(frame, "uuid") == .Some(turn.text()) {
+                session.turn.accepted = true
+                session.tell_turn(.Accepted)
+            }
+        },
+        "user" if !is_echo => session.take_tool_results(frame),
+        "stream_event" if session.is_answering() => session.take_stream_event(frame),
+        "assistant" if session.is_answering() => {
+            for block in items_at(frame, "message/content") ?? [] { session.take_block(block)? }
+        },
+        "result" => session.take_result(frame),
+        _ => {},
+    }
+}
+
+priv fn ClaudeSession.take_stream_event(mut session: ClaudeSession, frame: std.json.Value) {
+    if text_at(frame, "event/delta/type") == .Some("text_delta") {
+        if text_at(frame, "event/delta/text") is .Some(text) { session.tell_turn(.Delta(text)) }
+        return
+    }
+    if text_at(frame, "event/type") == .Some("content_block_start")
+        && text_at(frame, "event/content_block/type") == .Some("thinking") { session.tell_turn(.Activity(.Thought)) }
+}
+
+/// A finished part of the reply, or a tool that Claude is about to use.
+priv fn ClaudeSession.take_block(mut session: ClaudeSession, block: std.json.Value) fails { ClaudeFault } {
+    match text_at(block, "type") ?? "" {
+        "text" => {
+            let text = text_at(block, "text") ?? ""
+            if !session.turn.answer.is_empty() { session.turn.answer.push("\n\n") }
+            if session.turn.answer.len() + text.len() > MAX_ANSWER_BYTES {
+                fail ClaudeFault { message: "Claude answer exceeds the text limit" }
+            }
+            session.turn.answer.push(text)
+        },
+        "tool_use" => session.take_offer(block)?,
+        _ => {},
+    }
+}
+
+/// Remembers exactly what Claude announced, because a request for a tool must match it.
+priv fn ClaudeSession.take_offer(mut session: ClaudeSession, block: std.json.Value) fails { ClaudeFault } {
+    let id = text_at(block, "id") ?? fail ClaudeFault { message: "Missing Claude tool ID" }
+    if session.turn.seen.len() >= MAX_TOOL_IDS || session.turn.offered.len() >= MAX_CLAUDE_CALLS
+        || id.len() > MAX_CLAUDE_ID_BYTES { fail ClaudeFault { message: "Too many Claude tool calls" } }
+    if !session.turn.seen.insert(id.clone()) || block.encode().len() > red.agent.MAX_TOOL_CONTENT_BYTES { return }
+    let name = text_at(block, "name") ?? ""
+    if session.native_tools.contains(name) && !id.is_empty()
+        && native_activity(id, name, value_or_null(block, "input"), session.root) is .Some(tool) {
+        session.turn.native.insert(id.clone(), tool.clone())
+        session.tell_turn(.Activity(.ToolStarted(tool.clone())))
+    }
+    session.turn.offered.insert(id, block.clone())
+}
+
+priv fn ClaudeSession.take_tool_results(mut session: ClaudeSession, frame: std.json.Value) {
+    let interrupted = flag_at(frame, "tool_use_result/interrupted") == .Some(true) || session.turn.stop.is_some()
+    for block in items_at(frame, "message/content") ?? [] {
+        if text_at(block, "type") != .Some("tool_result") { continue }
+        let .Some(id) = text_at(block, "tool_use_id") else { continue }
+        let _ = session.turn.offered.remove(id)
+        let .Some(running) = session.turn.native.remove(id) else { continue }
+        session.turn.approvals.withdraw_subject(mut session.tools.permits, id)
+        session.tell_turn(.Activity(.ToolFinished(finished_native(running, block, interrupted))))
+    }
+}
