@@ -2,7 +2,7 @@ model: astra
 effort: high
 kind: translate
 on: signatures-editor-programs
-write: red/editor
+write: red/editor/
 check: blood check && blood lint red/editor && blood test red/editor --timeout 120 -k "markdown"
 
 # Follow links in the editor
