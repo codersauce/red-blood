@@ -1,0 +1,315 @@
+// All inline conversations of a workspace, as they're saved with the session. From src/inline_history.rs.
+// Every change goes through a function here. That way the size of the JSON, which is limited, never needs a pass over
+// all of it, and the saver sees by the revision whether there's anything new (improvement 28).
+namespace red.agent
+
+pub const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024
+/// Room for the largest possible turn.
+priv const TURN_RESERVE_BYTES: u64 = 6 * 1024 * 1024
+priv const MAX_RETAINED_SOURCE_BYTES: u64 = 256 * 1024
+priv const FINGERPRINT_BYTES: u64 = 32
+
+@derive(Eq, std.Json)
+pub struct InlineConversation {
+    pub id: str
+    pub cwd: str
+    pub file: str
+    pub turns: Vec<InlineHistoryTurn>
+    @std.Json(default)
+    pub resolved: bool
+    /// The turn that shows in the code. None shows the latest result that was kept.
+    @std.Json(omit_empty)
+    pub visible_request: Option<str>
+}
+
+pub struct InlineHistory {
+    priv conversations: Vec<InlineConversation>
+    /// The JSON's length of each conversation. None after a change.
+    priv lengths: Vec<Option<u64>>
+    /// Texts that comments were written for, by their SHA-256. Comments share them.
+    priv sources: std.BTreeMap<str, str>
+    /// The JSON's length of all sources, without the commas between them.
+    priv source_bytes: u64
+    priv revision: u64
+}
+
+/// How the history is saved.
+@derive(std.Json)
+priv struct SavedInlineHistory {
+    @std.Json(default)
+    priv conversations: Vec<InlineConversation>
+    @std.Json(default)
+    priv sources: Map<str, str>
+}
+
+impl Default for InlineHistory {
+    fn default() -> InlineHistory {
+        InlineHistory { conversations: [], lengths: [], sources: std.BTreeMap.new(), source_bytes: 0, revision: 0 }
+    }
+}
+
+/// Reads a saved history and checks it.
+pub fn InlineHistory.decode(json: str) -> InlineHistory fails { HistoryError } {
+    let saved = std.json.decode<SavedInlineHistory>(json) catch {
+        std.json.Bad { expected, .. } => fail HistoryError { message: "invalid inline history, expected $expected" }
+    }
+    let history = InlineHistory.default()
+    history.lengths = Vec.filled(saved.conversations.len(), .None)
+    history.conversations = saved.conversations.clone()
+    saved.sources.for_each { id, source => add_history_source(mut history, id, source) }
+    history.validate()?
+    move history
+}
+
+pub fn InlineHistory.encode(history: InlineHistory) -> str {
+    let json = std.text.with_capacity(MAX_ANSWER_BYTES)
+    json.push("{\"conversations\":${std.json.encode(history.conversations)},\"sources\":{")
+    for id in history.sources.keys_cloned() {
+        let assert .Some(source) = history.sources.get_view(id)
+        if !json.ends_with("{") { json.push(",") }
+        json.push("${std.json.encode(id)}:")
+        json.push(std.json.encode(source))
+    }
+    json.push("}}")
+    move json
+}
+
+pub fn InlineHistory.conversations(history: InlineHistory) -> [InlineConversation] from { history } {
+    history.conversations
+}
+
+pub fn InlineHistory.source(history: InlineHistory, id: str) -> Option<view str> from { history } {
+    history.sources.get_view(id)
+}
+
+/// Goes up with every change.
+pub fn InlineHistory.revision(history: InlineHistory) -> u64 { history.revision }
+
+pub fn InlineHistory.add_conversation(mut history: InlineHistory, move conversation: InlineConversation) {
+    history.conversations.push(move conversation)
+    history.lengths.push(.None)
+    history.revision += 1
+}
+
+/// Changes one conversation, or drops it if `change` says false.
+pub fn InlineHistory.change_conversation(
+    mut history: InlineHistory, id: str, change: (mut InlineConversation) -> bool fails E
+) fails E {
+    let .Some(index) = history.conversations.find_index({ known => known.id == id }) else { return }
+    history.revision += 1
+    history.lengths[index] = .None
+    if change(mut history.conversations[index])? { return }
+    let _ = history.conversations.try_remove(index)
+    let _ = history.lengths.try_remove(index)
+}
+
+/// The newest turn of a request.
+pub fn InlineHistory.turn(history: InlineHistory, request: str) -> Option<view InlineHistoryTurn> from { history } {
+    let .Some((conversation, turn)) = find_inline_turn(history, request) else { return .None }
+    history.conversations[conversation].turns.get_view(turn)
+}
+
+/// Does nothing if there is no such request.
+pub fn InlineHistory.change_turn(
+    mut history: InlineHistory, request: str, change: (mut InlineHistoryTurn) -> () fails E
+) fails E {
+    let .Some((conversation, turn)) = find_inline_turn(history, request) else { return }
+    history.revision += 1
+    history.lengths[conversation] = .None
+    change(mut history.conversations[conversation].turns[turn])?
+}
+
+/// Keeps a text that a comment was written for. None if it's too long.
+pub fn InlineHistory.retain_source(mut history: InlineHistory, source: str) -> Option<str> {
+    if source.len() > MAX_RETAINED_SOURCE_BYTES { return .None }
+    let id = std.enc.hex_str(std.crypto.sha256(source))
+    if !history.sources.contains(id) {
+        add_history_source(mut history, id, source)
+        history.revision += 1
+    }
+    .Some(id)
+}
+
+pub fn InlineHistory.remove_unused_sources(mut history: InlineHistory) {
+    let used = std.BTreeSet.new<str>()
+    for conversation in history.conversations {
+        for turn in conversation.turns {
+            for source in turn.comment_source_ids {
+                if source is .Some(id) { let _ = used.insert(id.clone()) }
+            }
+        }
+    }
+    for id in history.sources.keys_cloned() {
+        if used.contains(id) { continue }
+        let assert .Some(source) = history.sources.remove(id)
+        history.source_bytes -= saved_source_bytes(id, source)
+        history.revision += 1
+    }
+}
+
+/// Refuses a new turn before it's sent, rather than dropping old ones for it.
+pub fn InlineHistory.check_capacity(
+    mut history: InlineHistory, prompt: str, before: str
+) fails { HistoryError } {
+    if prompt.len() > MAX_ANSWER_BYTES { fail HistoryError { message: "inline question is too large to retain" } }
+    if before.len() > MAX_REPLACEMENT_BYTES { fail HistoryError { message: "inline target is too large to retain" } }
+    if history.saved_bytes() + TURN_RESERVE_BYTES > MAX_HISTORY_BYTES {
+        fail HistoryError {
+            message: "inline history is full; export or forget old conversations before continuing"
+        }
+    }
+}
+
+/// Adds to an answer while it streams in, up to its limit.
+pub fn InlineHistory.append_answer(mut history: InlineHistory, request: str, delta: str) {
+    let visible = ""
+    for c in delta.chars() {
+        if c == '\t' || !is_hidden_character(c) { visible.push_char(c) }
+    }
+    history.change_turn(request) { turn =>
+        let room = MAX_ANSWER_BYTES.saturating_sub(turn.answer.len())
+        let kept = bounded_prefix(visible, room)
+        turn.answer.push(kept)
+        if kept.len() < visible.len() { turn.answer_truncated = true }
+    }
+}
+
+/// Ends a request that's still open.
+pub fn InlineHistory.finish(
+    mut history: InlineHistory, request: str, state: InlineTurnState, error: Option<str>
+) {
+    let .Some(turn) = history.turn(request) else { return }
+    if !(turn.state is .Pending | .Ready) { return }
+    history.change_turn(request) { turn =>
+        turn.state = state
+        turn.error = error.clone()
+    }
+}
+
+/// After a start, nothing from before is running any more.
+pub fn InlineHistory.recover(mut history: InlineHistory) {
+    history.revision += 1
+    for i in 0..history.conversations.len() {
+        history.lengths[i] = .None
+        for turn in mut history.conversations[i].turns {
+            if turn.state == .Pending {
+                turn.state = .Cancelled
+                turn.error = .Some("The editor stopped before this request completed.")
+            }
+            for outcome in mut turn.agent_outcomes {
+                if outcome.state != .Running { continue }
+                outcome.state = .Cancelled
+                outcome.error = .Some("The editor stopped before the Agent turn completed.")
+            }
+        }
+    }
+}
+
+pub fn InlineHistory.validate(mut history: InlineHistory) fails { HistoryError } {
+    if history.saved_bytes() > MAX_HISTORY_BYTES {
+        fail HistoryError { message: "inline history exceeds its storage limit" }
+    }
+    for id in history.sources.keys_cloned() {
+        let assert .Some(source) = history.sources.get_view(id)
+        if source.len() > MAX_RETAINED_SOURCE_BYTES || id != std.enc.hex_str(std.crypto.sha256(source)) {
+            fail HistoryError { message: "invalid inline history source snapshot" }
+        }
+    }
+    let requests = std.BTreeSet.new<str>()
+    for conversation in history.conversations {
+        if !shows_known_request(conversation) {
+            fail HistoryError { message: "invalid visible inline history request" }
+        }
+        for turn in conversation.turns {
+            if turn.parent_comment is .Some(context) { context.validate()? }
+            for outcome in turn.agent_outcomes { outcome.validate()? }
+            if !requests.insert(turn.request_id.clone()) {
+                fail HistoryError { message: "duplicate inline history request" }
+            }
+            check_inline_turn(turn, history.sources)?
+        }
+    }
+}
+
+/// The length of `encode`, without encoding what didn't change since the last time.
+pub fn InlineHistory.saved_bytes(mut history: InlineHistory) -> u64 {
+    let bytes = "{\"conversations\":[],\"sources\":{}}".len()
+    for i in 0..history.conversations.len() {
+        let length = history.lengths[i] ?? std.json.encode(history.conversations[i]).len()
+        history.lengths[i] = .Some(length)
+        bytes += length
+    }
+    // With the commas between them.
+    bytes + history.source_bytes + history.conversations.len().saturating_sub(1) + history.sources.len().saturating_sub(1)
+}
+
+priv fn add_history_source(mut history: InlineHistory, id: str, source: str) {
+    history.source_bytes += saved_source_bytes(id, source)
+    history.sources.insert(id.clone(), source.clone())
+}
+
+priv fn saved_source_bytes(id: str, source: str) -> u64 {
+    std.json.encode(id).len() + ":".len() + std.json.encode(source).len()
+}
+
+/// The positions of the conversation and of the turn in it.
+priv fn find_inline_turn(history: InlineHistory, request: str) -> Option<(u64, u64)> {
+    let conversation = history.conversations.len()
+    while conversation > 0 {
+        conversation -= 1
+        let turn = history.conversations[conversation].turns.len()
+        while turn > 0 {
+            turn -= 1
+            if history.conversations[conversation].turns[turn].request_id == request {
+                return .Some((conversation, turn))
+            }
+        }
+    }
+    .None
+}
+
+priv fn shows_known_request(conversation: InlineConversation) -> bool {
+    let .Some(request) = conversation.visible_request else { return true }
+    conversation.turns.any { turn =>
+        turn.request_id == request && (turn.state == .Completed || !turn.agent_outcomes.is_empty())
+    }
+}
+
+priv fn check_inline_turn(
+    turn: InlineHistoryTurn, sources: std.BTreeMap<str, str>
+) fails { HistoryError } {
+    if turn.before.len() > MAX_REPLACEMENT_BYTES || turn.answer.len() > MAX_ANSWER_BYTES
+        || turn.prompt.len() > MAX_ANSWER_BYTES {
+        fail HistoryError { message: "inline history turn exceeds its limits" }
+    }
+    if turn.location.start_char > turn.location.end_char {
+        fail HistoryError { message: "invalid inline history location" }
+    }
+    if turn.change_summary is .Some(summary) {
+        let reviewed: view str = turn.reviewed()
+        let length = reviewed.char_count()
+        let outside = summary.hunks.any { hunk => hunk.start_char > hunk.end_char || hunk.end_char > length }
+        if outside || !turn.has_code_change() { fail HistoryError { message: "invalid inline change summary" } }
+    }
+    for fingerprint in turn.comment_fingerprints {
+        if fingerprint is .Some(bytes) && bytes.len() != FINGERPRINT_BYTES {
+            fail HistoryError { message: "invalid comment fingerprint" }
+        }
+    }
+    for source in turn.comment_source_ids {
+        if source is .Some(id) && !sources.contains(id) {
+            fail HistoryError { message: "missing inline history source snapshot" }
+        }
+    }
+    if turn.result is .Some(result) { check_inline_turn_result(turn, result)? }
+}
+
+priv fn check_inline_turn_result(turn: InlineHistoryTurn, result: InlineAssistResult) fails { HistoryError } {
+    result.validate() catch { InlineAssistError { message } => fail HistoryError { message } }
+    if turn.state != .Ready || result.expanded_scope.is_none() { return }
+    let is_placed = turn.expanded_location is .Some(location) && location.file == turn.location.file
+        && location.start_char <= location.end_char
+    if !turn.allow_expansion || !is_placed {
+        fail HistoryError { message: "invalid pending wider edit location" }
+    }
+}

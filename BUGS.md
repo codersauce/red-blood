@@ -18,6 +18,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** if the folder has unsaved work, start in a new one, or always use a new one, as normal editors do.
 - **The port** always uses a new one, so `red --resume` finds the old text.
 
+### red 0.17.0: an inline edit whose new text has a lone carriage return can crash the editor
+
+- **Where:** `InlineChangeSummary::new` in `src/inline_history.rs:156`. It counts the lines of the new text by `\n` only. The diff from `similar` also ends a line at a `\r` without `\n`, so its line numbers can go past the end of the list: index out of bounds.
+- **What happens:** you ask for an inline edit, and the new text contains a `\r` that isn't part of `\r\n`. The agent can write one, or keep one that was already in the selected lines. red applies the edit and then ends while it notes which lines changed (`complete_inline_history_turn_at`, `src/editor/inline_history.rs:1473`). What you changed since the last snapshot of the session is lost. If there's no crash, the marks can be on the wrong lines.
+- **Shortest test:** `InlineChangeSummary::new("a\nend", "\nb\nc\rc\r")`.
+- **Status:** the crash in that function is confirmed: 74 of 300 generated texts in `red/agent/fixtures/change_summaries.jsonl`. That an applied edit gets there was only read in the code, not tried in a running editor.
+- **Until it's fixed:** save before an inline edit in a file with lone carriage returns.
+- **Fix:** take the positions from the diff's own lines.
+- **The port** does that. Found by the recorder for inline history.
+
 ### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
 
 - **Where:** `focus_panel` and `restore_panel_focus` in `src/plugin/panel.rs:4055` and `:4071`. They lay out the pane for a terminal of `usize::MAX` columns. Panes on the left and right have a width of their own, but one at the top or bottom gets the full width, and the frame around a message of yours is `"▄".repeat(width)`: `capacity overflow`.
@@ -578,6 +588,12 @@ None of them loses work, and the port does the same unless noted.
 - **What happens:** the next motion reports the position from before the resize as its start. Until then a plugin can draw from old data. After a resize and a search, the indent guides mark the wrong block until you move the cursor.
 - **Status:** confirmed by a recording (`indent_guides_javascript_js_without_completion`, step 63). Harmless.
 - **The port** does the same.
+
+### red 0.17.0: an agent's file tools disagree about which files are off limits
+
+- **Ignored files outside a repository:** the walk behind `list_files` and `search_files` only counts `.gitignore` below a `.git`, as Git does. `read_file` counts it everywhere (`agent_context_path_is_ignored`, `src/workspace_access.rs`). So an agent finds a file in the list and then hears that it's "ignored by the workspace".
+- **Folders with a secret name:** for an inline request, everything in a folder such as `secrets/` is off limits. The agent pane only looks at the file's own name, so `list_files` and `search_files` show `secrets/value.c` with its text, without `allow_sensitive_paths`.
+- **Status:** confirmed by `red/agent/fixtures/projects.jsonl`. The port does the same.
 
 ## Rust libraries
 

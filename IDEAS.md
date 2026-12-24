@@ -75,3 +75,21 @@ You want this one, later, as a change of its own in red.
 - **Could break:** nothing but that message.
 - **Effort:** small. The program service already knows both.
 - **My advice:** yes, it helps whoever writes such a plugin.
+
+## Small helpers that exist several times
+
+- **Where:** `red/lsp`, `red/plugin/rpc`, `red/editor/shell_command`, `red/syntax/formatter`, `red/language/language_tools/store`, `red/theme/vscode/decode`
+- **Today:** `red/providers` needed four things for all of its programs, and they're in `red/system` now: starting a program that speaks in messages (`json_rpc.MessagePrograms`), the words for how a program ended (`exit_status`), the place of a mistake in JSON (`json_problem`), and JSON with sorted keys (`sorted_json`). Other packages have their own copies: two of the first, four of the second, two each of the others. About six private functions also find a file's real path like Rust's `canonicalize`.
+- **Simpler:** everybody uses the shared ones.
+- **Could break:** nothing that shows. All of them have recordings.
+- **Effort:** small, but it touches files of three sessions.
+- **My advice:** yes, when no other session works in those files.
+
+## Read Claude's trust setting away from the editor's loop
+
+- **Where:** `red/providers/claude/process/launch.blood`, and red
+- **Today:** before a conversation starts, both read `.claude.json` in the editor's loop. It may be up to 16 MB.
+- **Simpler:** nothing gets simpler. The worker that reads transcripts could do it.
+- **Could break:** the order of the first error messages. They're recorded.
+- **Effort:** small.
+- **My advice:** only if such a file turns out to be slow. Measure it in the live test.
