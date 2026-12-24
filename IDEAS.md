@@ -66,3 +66,12 @@ You want this one, later, as a change of its own in red.
 - **Could break:** nothing that shows. Both have recordings.
 - **Effort:** small.
 - **My advice:** yes, once the jobs in `red/editing` are finished.
+
+## Say why a plugin's program ended
+
+- **Where:** `red/plugin/registry/rpc_events.blood`, and red
+- **Today:** when the program of a JSON-RPC plugin ends on its own, both only say "RPC connection closed".
+- **Better:** add its exit code or signal, and the last line that it wrote to stderr.
+- **Could break:** nothing but that message.
+- **Effort:** small. The program service already knows both.
+- **My advice:** yes, it helps whoever writes such a plugin.
