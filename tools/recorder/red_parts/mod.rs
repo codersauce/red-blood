@@ -1,7 +1,12 @@
 //! Asks red's private code and writes the answers down. Part of `tools/recorder`, not of red.
 //! `setup` puts it at `src/recorder/mod.rs`.
+pub mod colors;
 mod config;
 mod editing;
+mod explore;
+mod markdown;
+pub mod samples;
+pub mod structure;
 mod syntax;
 mod text;
 mod ui;
@@ -19,23 +24,44 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     done.unwrap_or_else(|_| anyhow::bail!("a recorder ended early"))
 }
 
+/// The languages take longest, so they get asked at the same time as the rest.
 fn parts(root: &Path) -> anyhow::Result<()> {
-    crate::theme::recorder::run(&root.join("red/theme/fixtures"))?;
-    text::run(&root.join("red/text/fixtures"))?;
-    editing::run(&root.join("red/editing/fixtures"))?;
-    ui::run(&root.join("red/ui/fixtures"))?;
-    syntax::run(&root.join("red/syntax/fixtures"))?;
-    config::run(&root.join("red/config/fixtures"))
+    std::thread::scope(|scope| {
+        let languages = scope.spawn(|| languages(&root.join("red/syntax/fixtures")));
+        crate::theme::recorder::run(&root.join("red/theme/fixtures"))?;
+        text::run(&root.join("red/text/fixtures"))?;
+        editing::run(&root.join("red/editing/fixtures"))?;
+        ui::run(&root.join("red/ui/fixtures"))?;
+        syntax::run(&root.join("red/syntax/fixtures"))?;
+        config::run(&root.join("red/config/fixtures"))?;
+        languages.join().unwrap_or_else(|_| anyhow::bail!("the recorder of the languages ended early"))
+    })
 }
 
-fn lines(values: impl IntoIterator<Item = serde_json::Value>) -> String {
+fn languages(folder: &Path) -> anyhow::Result<()> {
+    let began = std::time::Instant::now();
+    let told = |part: &str| eprintln!("{part}: {:.1} s", began.elapsed().as_secs_f32());
+    markdown::run(folder)?;
+    told("markdown");
+    colors::run(folder)?;
+    told("colors");
+    structure::run(folder)?;
+    told("objects and indentation");
+    explore::run(folder)?;
+    told("explore");
+    crate::editor::recorder::viewport::run(folder)?;
+    told("viewports");
+    Ok(())
+}
+
+pub fn lines(values: impl IntoIterator<Item = serde_json::Value>) -> String {
     values.into_iter().map(|value| format!("{value}\n")).collect()
 }
 
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
-    fn below(&mut self, limit: usize) -> usize {
+    pub fn below(&mut self, limit: usize) -> usize {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.0 >> 33) as usize % limit
     }

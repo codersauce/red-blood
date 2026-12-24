@@ -89,6 +89,11 @@ pub fn bundled_theme(name: &str) -> anyhow::Result<Theme> {
     super::load(name, Path::new("/nonexistent"))
 }
 
+/// A theme in VS Code's format, for other recorders.
+pub fn parse(contents: &str) -> anyhow::Result<Theme> {
+    vscode::parse_vscode_theme_contents(contents)
+}
+
 fn bundled() -> anyhow::Result<Vec<Value>> {
     let nowhere = Path::new("/nonexistent");
     crate::assets::bundled_theme_files().iter().map(|(name, _)| Ok(answers(name, &super::load(name, nowhere)?))).collect()
@@ -186,7 +191,7 @@ fn maybe(option: &Option<Style>) -> Option<String> {
     option.as_ref().map(style)
 }
 
-fn style(style: &Style) -> String {
+pub fn style(style: &Style) -> String {
     let color = |color: Option<Color>| color.map_or("-".to_string(), |color| color.to_string());
     let mut text = format!("{} on {}", color(style.fg), color(style.bg));
     for (set, name) in [(style.bold, " bold"), (style.italic, " italic"), (style.underline, " underline")] {
