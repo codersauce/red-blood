@@ -1,0 +1,274 @@
+// Registry fixtures and queue assertions from src/plugin/registry.rs.
+// Each test owns a runtime, so there is no global dispatcher to drain.
+namespace red.plugin
+
+priv bundle RegistryTestHost = {
+    ModuleTestFiles, lua.Vm, std.sys.Clock.Test, PluginClock.Live,
+    RegistryRandom, std.sys.Env.Empty, RegistryPrograms
+}
+
+priv bundle RegistryInstallHost = {
+    RegistryTestHost, red.system.file_io.RenameNative, red.system.file_io.RenameSys.Live,
+    red.lsp.grammar.ApprovalStorage, Offline
+}
+
+// Timer names must differ even when the clock stays still.
+priv layer RegistryRandom: std.sys.Random {
+    let sequence: Atomic<u64> = Atomic.new(0)
+
+    fn bytes(n: u64) -> Vec<u8> {
+        std.rand.stream_bytes(sequence.fetch_add(1, .Relaxed), n)
+    }
+}
+
+// None of the registry fixtures has permission to launch a program.
+priv layer RegistryPrograms: PluginPrograms {
+    fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error } {
+        assert false
+        fail .Rejected
+    }
+
+    fn write(program: PluginProgram, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        assert false
+        fail .Gone
+    }
+
+    fn close_input(program: PluginProgram) { assert false }
+
+    fn next(program: PluginProgram) -> Option<red.system.children.Event>
+        fails { red.system.children.Error } {
+        assert false
+        fail .Gone
+    }
+
+    fn stop(program: PluginProgram) { assert false }
+
+    fn release(program: PluginProgram) { assert false }
+}
+
+priv const BROKEN_LUA: str = "this is not Lua\n"
+
+// Keep examples/example-plugin verbatim so tests also run outside the Rust checkout.
+priv const EXAMPLE_PLUGIN_ENTRY: str = r#"local red = require("red")
+
+red.command {
+    name = "ExampleCommand",
+    title = "Say hello",
+    run = function(ctx)
+        ctx.ui.message("Hello from the example Lua plugin!")
+    end,
+}
+
+red.on("editor:ready", function(ctx)
+    ctx.log("Example plugin is ready")
+end)
+"#
+
+priv const EXAMPLE_PLUGIN_METADATA: str = r#"{
+  "name": "example-plugin",
+  "version": "1.0.0",
+  "description": "An example Red editor plugin with metadata",
+  "author": "Red Editor Contributors",
+  "license": "MIT",
+  "main": "index.lua",
+  "keywords": ["example", "demo", "metadata"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/codersauce/red"
+  },
+  "engines": {
+    "red": ">=0.1.0"
+  },
+  "red_api_version": "^0.23.0",
+  "capabilities": {
+    "commands": true,
+    "events": true,
+    "buffer_manipulation": false,
+    "ui_components": false,
+    "lsp_integration": false
+  },
+  "activation_events": [
+    "onCommand:ExampleCommand",
+    "onEvent:editor:ready"
+  ],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "greeting": {
+        "type": "string",
+        "default": "Hello from the example Lua plugin!",
+        "description": "The greeting message to display"
+      }
+    }
+  }
+}
+"#
+
+priv fn registry_runtime() -> Runtime needs { red.assets.Data } fails { std.Malformed } {
+    Runtime.new(std.BTreeMap.new(), red.assets.Bundled.open()?)
+}
+
+// Separate package.json files even when the entry points have the same basename.
+priv fn registry_plugin(
+    mut runtime: Runtime,
+    dir: std.r#test.TempDir,
+    name: str,
+    source: str,
+    metadata: str
+) -> str needs { SourceFiles } fails { std.sys.IoError } {
+    let root = folder(dir, name)?
+    let path = root.join_str("plugin.lua").to_str_lossy()
+    std.sys.write_text(path, source)?
+    if !metadata.is_empty() { write_file(root, "package.json", metadata)? }
+    runtime.add(name, path)
+    move path
+}
+
+priv fn registry_status(runtime: Runtime, name: str) -> PluginStatus fails { NotFound } {
+    let statuses = runtime.registry().statuses()
+    statuses.remove(name).get()?
+}
+
+priv fn registry_diagnostic(
+    runtime: Runtime,
+    name: str,
+    expected_stage: str
+) -> str needs { std.r#test.Asserts } fails { NotFound } {
+    let assert .Quarantined { stage, diagnostic, .. } = registry_status(runtime, name)?
+    assert stage == expected_stage
+    move diagnostic
+}
+
+priv fn expect_quarantine_notice(mut runtime: Runtime, name: str) needs { std.r#test.Asserts } {
+    let assert .Some(.PluginQuarantined { plugin, .. }) = runtime.try_recv_request()
+    assert plugin == name
+}
+
+priv fn expect_registry_print(mut runtime: Runtime, expected: str) needs { std.r#test.Asserts } {
+    let assert .Some(.Action(.Messages(.Print(message)))) = runtime.try_recv_request()
+    assert message == expected
+}
+
+priv fn registry_warning(mut runtime: Runtime) -> str needs { std.r#test.Asserts } {
+    let assert .Some(.Action(.Messages(.PrintWarning(message)))) = runtime.try_recv_request()
+    move message
+}
+
+priv fn registry_command(name: str, message: str) -> str {
+    """
+    local red = require("red")
+    red.command { name = "$name", run = function() red.ui.message("$message") end }
+    """
+}
+
+priv fn registry_example(
+    mut runtime: Runtime,
+    dir: std.r#test.TempDir
+) needs { SourceFiles } fails { std.sys.IoError } {
+    let root = folder(dir, "example-plugin")?
+    write_file(root, "index.lua", EXAMPLE_PLUGIN_ENTRY)?
+    write_file(root, "package.json", EXAMPLE_PLUGIN_METADATA)?
+    runtime.add("example-plugin", root.join_str("index.lua").to_str_lossy())
+}
+
+// Rust backdates the previous poll by 300 ms to clear its 250 ms throttle.
+priv fn registry_poll(mut runtime: Runtime) needs { PluginHost, std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.advance(std.time.millis(300))
+    runtime.poll_hot_reload()
+}
+
+// Like removing the recorded input in Rust, a fresh inode makes an equal-length
+// edit visible even on a filesystem with coarse timestamps.
+priv fn replace_registry_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let replacement = "$path.next"
+    std.sys.write_text(replacement, text)?
+    std.sys.Fs.rename(replacement, path)?
+}
+
+priv fn registry_inputs_changed(
+    runtime: Runtime,
+    name: str
+) -> bool needs { red.assets.plugin_manifest.Files } fails { NotFound } {
+    for slot in runtime.registry().records {
+        if slot is .Some(record) && record.name == name { return record.inputs.changed() }
+    }
+    fail NotFound {}
+}
+
+priv fn registry_dependencies(
+    mut runtime: Runtime,
+    dir: std.r#test.TempDir
+) -> str needs { PluginHost } fails { std.sys.IoError, Error } {
+    // Registration order is deliberately the reverse of dependency order.
+    let dependent = registry_command("DependentCommand", "dependent active")
+    let _ = registry_plugin(mut runtime, dir, "dependent", dependent,
+        r#"{"name":"dependent","dependencies":{"dependency":"^1.0.0"}}"#)?
+    let path = registry_plugin(mut runtime, dir, "dependency", "",
+        r#"{"name":"dependency","version":"1.2.0"}"#)?
+    runtime.initialize()?
+    move path
+}
+
+priv fn write_registry_commands(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = """
+    require("red").command { name = "$name", title = "Test", run = function() end }
+    """
+    std.sys.write_text(path, source)?
+}
+
+priv fn check_registry_install(packaged: bool)
+    needs { PluginHost, Installation, std.sys.Clock.TestControl, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed, red.system.publication.Error, NotFound, Error } {
+    let dir = package_test_root()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let runtime = registry_runtime()?
+    defer Runtime.close(move runtime)
+    let root = folder(dir, "package")?
+    let entry = if packaged {
+        write_file(root, "main.lua", r#"require("commands")"#)?
+        "main.lua"
+    } else { "commands.lua" }
+    let manifest = package_header("lifecycle", "Lifecycle", "0.1.0", CURRENT_API)
+    manifest.push("entry = \"$entry\"\n")
+    write_file(root, "red-plugin.toml", manifest)?
+    let commands = dir.join("package/commands.lua")?
+    write_registry_commands(commands, "Original")?
+
+    let manager = PluginPackageManager.new(folder(dir, "config")?)
+    let _ = manager.install_path(root)?
+    let packages = manager.active_packages()?
+    let package = packages.get_view(0).get()?
+    let path = package.manifest.script_entry(package.root).get()?
+    runtime.add(package.manifest.plugin.id.as_str(), path.to_str_lossy())
+    runtime.initialize()?
+    assert runtime.registered_commands()[0].name == "Original"
+    check_registry_edits(mut runtime, root, commands, packaged)?
+}
+
+priv fn check_registry_edits(
+    mut runtime: Runtime,
+    root: std.path.OsPath,
+    commands: str,
+    packaged: bool
+) needs { PluginHost, std.sys.Clock.TestControl, std.r#test.Asserts } fails { std.sys.IoError, NotFound } {
+    write_registry_commands(commands, "Updated")?
+    registry_poll(mut runtime)
+    assert runtime.registered_commands()[0].name == "Updated"
+    std.sys.write_text(commands, BROKEN_LUA)?
+    registry_poll(mut runtime)
+    assert runtime.registered_commands()[0].name == "Updated"
+    assert registry_status(runtime, "lifecycle")? is .ActiveWithReloadError { .. }
+    write_registry_commands(commands, "Repaired")?
+    registry_poll(mut runtime)
+    assert runtime.registered_commands()[0].name == "Repaired"
+    if packaged {
+        // The failed lookup must keep missing.lua in the watch set.
+        write_file(root, "main.lua", r#"require("missing")"#)?
+        registry_poll(mut runtime)
+        assert runtime.registered_commands()[0].name == "Repaired"
+        write_registry_commands(commands, "Discovered")?
+        std.sys.Fs.rename(commands, root.join_str("missing.lua").to_str_lossy())?
+        registry_poll(mut runtime)
+        assert runtime.registered_commands()[0].name == "Discovered"
+    }
+}

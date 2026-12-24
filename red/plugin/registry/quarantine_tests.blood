@@ -1,0 +1,226 @@
+// Runtime failures and remembered commands from src/plugin/registry.rs.
+// Lua's / returns a float, so failing callbacks raise the original Husk error explicitly.
+namespace red.plugin
+
+priv const REGISTRY_DIALOGS: str = """
+local red = require("red")
+red.command { name = "OpenChoices", run = function()
+    red.ui.open_picker("Items", red.array(), {}, { cancelled = function() end })
+end }
+red.command { name = "OpenPrompt", run = function()
+    red.ui.open_composer("Prompt", "", red.array(), {
+        submitted = function() end, cancelled = function() end
+    })
+end }
+red.command { name = "Crash", run = function() error("integer division by zero") end }
+"""
+
+test "Plugin command errors do not escape the registry" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = r#"require("red").command { name = "Fail", run = function() error(1) end }"#
+        let _ = registry_plugin(mut runtime, dir, "test", source, "")?
+        runtime.initialize()?
+        runtime.execute("Fail")?
+        let _ = registry_diagnostic(runtime, "test", "runtime")?
+    }
+}
+
+test "Runtime failure quarantines active transitive dependents" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let dependent = registry_command("DependentCommand", "dependent active")
+        let dependency = r#"require("red").command { name = "DependencyFail", run = function() error(1) end }"#
+        let _ = registry_plugin(mut runtime, dir, "dependent", dependent,
+            r#"{"name":"dependent","dependencies":{"middle":"^1.0.0"}}"#)?
+        let _ = registry_plugin(mut runtime, dir, "middle", "",
+            r#"{"name":"middle","version":"1.0.0","dependencies":{"dependency":"^1.0.0"}}"#)?
+        let _ = registry_plugin(mut runtime, dir, "dependency", dependency,
+            r#"{"name":"dependency","version":"1.0.0"}"#)?
+        runtime.initialize()?
+        assert runtime.command_plugin("DependentCommand") == .Some("dependent")
+
+        runtime.execute("DependencyFail")?
+        let _ = registry_diagnostic(runtime, "dependency", "runtime")?
+        assert registry_diagnostic(runtime, "middle", "dependency")?.contains("`dependency`")
+        assert registry_diagnostic(runtime, "dependent", "dependency")?.contains("`middle`")
+        assert runtime.command_plugin("DependencyFail").is_none()
+        assert runtime.command_plugin("DependentCommand").is_none()
+    }
+}
+
+test "Plugin notify errors do not escape the registry" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = r#"require("red").on("editor:ready", function() error(1) end)"#
+        let _ = registry_plugin(mut runtime, dir, "test", source, "")?
+        runtime.initialize()?
+        runtime.notify("editor:ready", std.json.object().finish())?
+        let _ = registry_diagnostic(runtime, "test", "runtime")?
+    }
+}
+
+test "Targeted plugin notification quarantines only the failing owner" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = r#"require("red").on("composer:submitted:802", function() error(1) end)"#
+        let _ = registry_plugin(mut runtime, dir, "owner", source, "")?
+        let _ = registry_plugin(mut runtime, dir, "observer", source, "")?
+        runtime.initialize()?
+        runtime.notify_plugin("owner", "composer:submitted:802", .Str("private prompt"))?
+        let _ = registry_diagnostic(runtime, "owner", "runtime")?
+        assert registry_status(runtime, "observer")? == .Active
+    }
+}
+
+test "Failed request callback quarantines only its owner and runs teardown" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = """
+        local red = require("red")
+        red.command { name = "OwnerAsk", run = function()
+            red.config.read("cwd", function() error("integer division by zero") end)
+        end }
+        red.lifecycle("deactivate", function() red.agent.close_session("session-1") end)
+        """
+        let _ = registry_plugin(mut runtime, dir, "owner", source, "")?
+        let observer = registry_command("Observer", "observer active")
+        let _ = registry_plugin(mut runtime, dir, "observer", observer, "")?
+        runtime.initialize()?
+        runtime.execute("OwnerAsk")?
+        let assert .Some(.Call { call: .GetConfig(key), reply: .Result(id), .. }) = runtime.try_recv_request()
+        assert key == .Some("cwd")
+        assert runtime.request_plugin(id) == .Some("owner")
+        assert runtime.resolve_request(id, std.json.Value.parse(r#"{"value":"/workspace"}"#)?)?
+
+        assert registry_diagnostic(runtime, "owner", "runtime")?.contains("integer division by zero")
+        assert registry_status(runtime, "observer")? == .Active
+        assert runtime.command_plugin("OwnerAsk").is_none()
+        let assert .Some(.Call { call: .AgentCloseSession(session), .. }) = runtime.try_recv_request()
+        assert session == "session-1"
+        expect_quarantine_notice(mut runtime, "owner")
+        assert runtime.has_command("OwnerAsk")
+        runtime.execute("OwnerAsk")?
+        let message = registry_warning(mut runtime)
+        assert message.starts_with("`OwnerAsk` is unavailable because plugin `owner` was stopped: ")
+        assert message.contains("integer division by zero")
+        runtime.execute("Observer")?
+        expect_registry_print(mut runtime, "observer active")
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Quarantine notice names the dialogs its plugin left open" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = registry_plugin(mut runtime, dir, "dialogs", REGISTRY_DIALOGS, "")?
+        runtime.initialize()?
+        runtime.execute("OpenChoices")?
+        let assert .Some(.Call { call: .OpenPicker { .. }, reply: .Picker(picker), .. }) =
+            runtime.try_recv_request()
+        runtime.execute("OpenPrompt")?
+        let assert .Some(.Call { call: .OpenComposer { .. }, reply: .Composer(composer), .. }) =
+            runtime.try_recv_request()
+        runtime.execute("Crash")?
+        let assert .Some(.PluginQuarantined { plugin, stage, diagnostic, pickers, composers, .. }) =
+            runtime.try_recv_request()
+        assert plugin == "dialogs"
+        assert stage == "runtime"
+        assert diagnostic.contains("integer division by zero")
+        assert pickers == [picker]
+        assert composers == [composer]
+
+        for command in ["OpenChoices", "OpenPrompt", "Crash"] { assert runtime.has_command(command) }
+        assert !runtime.has_command("NeverRegistered")
+        let assert .Some(warning) = runtime.registry().quarantined_command_warning("OpenPrompt extra args")
+        assert warning.starts_with("`OpenPrompt` is unavailable because plugin `dialogs` was stopped: ")
+        assert runtime.registry().quarantined_command_warning("NeverRegistered").is_none()
+        runtime.execute("OpenChoices")?
+        let message = registry_warning(mut runtime)
+        assert message.starts_with("`OpenChoices` is unavailable because plugin `dialogs` was stopped: ")
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Metadata quarantine from registration is reported once at startup" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = registry_plugin(mut runtime, dir, "invalid", "", "invalid metadata")?
+        runtime.initialize()?
+        let assert .Some(.PluginQuarantined { plugin, stage, diagnostic, .. }) = runtime.try_recv_request()
+        assert plugin == "invalid"
+        assert stage == "metadata"
+        assert diagnostic.starts_with("failed to load plugin metadata")
+        runtime.initialize()?
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Lazy command keeps explaining its failed activation" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let metadata = r#"{"name":"lazy","activation_events":["onCommand:LazyHello"]}"#
+        let _ = registry_plugin(mut runtime, dir, "lazy", BROKEN_LUA, metadata)?
+        runtime.initialize()?
+        assert runtime.try_recv_request().is_none()
+
+        runtime.execute("LazyHello")?
+        expect_quarantine_notice(mut runtime, "lazy")
+        for _ in 0..2 {
+            assert runtime.has_command("LazyHello")
+            assert runtime.command_scope("LazyHello") == .Some(.Global)
+            let warning = registry_warning(mut runtime)
+            assert warning.starts_with("`LazyHello` is unavailable because plugin `lazy` was stopped: ")
+            runtime.execute("LazyHello")?
+        }
+    }
+}
+
+test "Quarantined commands keep their registered scope" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let source = """
+        local red = require("red")
+        red.command { name = "GlobalCrash", scope = "global", run = function()
+            error("integer division by zero")
+        end }
+        red.command { name = "EditorOnly", run = function() end }
+        """
+        let _ = registry_plugin(mut runtime, dir, "scoped", source, "")?
+        runtime.initialize()?
+        assert runtime.command_scope("GlobalCrash") == .Some(.Global)
+        runtime.execute("GlobalCrash")?
+        expect_quarantine_notice(mut runtime, "scoped")
+        assert runtime.command_plugin("GlobalCrash").is_none()
+        assert runtime.command_scope("GlobalCrash") == .Some(.Global)
+        assert runtime.command_scope("EditorOnly") == .Some(.Editor)
+        assert runtime.command_scope("NeverRegistered").is_none()
+    }
+}
