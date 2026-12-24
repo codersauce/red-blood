@@ -1,19 +1,20 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10` in `~/code/red-port.agents`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 12:20.
+On branch `phase-10` in `~/code/red-port.agents`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 12:42.
 
 **Ready to merge:** nothing yet.
 
-**Now:** parts 1 to 5, all of `red/agent`, are written and agree with 8,000 recorded answers of Rust red. Ada reviews them in two jobs (`agents-review-turns`, `agents-review-tools`). Once their findings are fixed and the full suite has passed, I hand them over. Meanwhile I start part 6, the providers.
+**Now:** parts 1 to 5, all of `red/agent`, are written and agree with 8,000 recorded answers of Rust red. Two reviews are done, and what they found is fixed. Next is the full suite, and then I hand them over. Meanwhile I record part 6, Codex.
 
 ## Files I'm changing
 
 Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `STATUS-plugins.md`.
 
 - `red/agent/` and `red/providers/`
-- `red/search/{ignore,walk}.blood`, `red/system/{workspace_access,utils}.blood` and `red/system/workspace_paths/agent_files.blood` (new)
+- `red/search/`: `ignore`, `walk`, `global_ignore` (new) and `ignore_lines` (new). `red/text/{unicode_utils,indent}.blood`: Rust's `trim` and `lines` for everybody
+- `red/system/{workspace_access,utils}.blood` and `red/system/workspace_paths/agent_files.blood` (new)
 - `red/editing/printed_diff.blood` (new), `red/session/disk.blood`, `red/config/schema/features.blood`: moved a diff and a type to where everybody can use them
-- `tools/recorder/red_parts/agents.rs` and `agents/` (new), and their lines in `red_parts/mod.rs` and `setup`
+- `tools/recorder/red_parts/{agents,providers}.rs`, `agents/` and `providers/` (new), and their lines in `red_parts/mod.rs` and `setup`
 
 Not yet: `red/editor/agent/` and `red/editor/inline/`. I tell the adviser before I start them.
 
@@ -61,6 +62,17 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | Diffs in the saved history have no time limit | With one, the same edit gave different texts on a busy Mac. An edit has at most 128 KiB. | 00619a26 |
 | Changed lines of an edit with a lone carriage return are counted right | Rust red can crash there (`BUGS.md`). | 00619a26 |
 | `.gitignore` and Git's global ignore file only count in a repository, also for project search and the file picker | They counted everywhere in the merged code. Its tests ran inside this repository, so none noticed. | ead55ffe |
+| Ignore files are read as in the crate `ignore`: `.jj` counts as a repository, a submodule's `info/exclude` doesn't, and Git's second settings file is read too. A path with a space still counts (`PLAN.md`) | Found by the review of the tools. It holds for project search and the file picker too. | with this row |
+| The review of the tools was done by another Claude model | Codex's own filter stopped Ada's review of the code that keeps agents out of secret files. I didn't reword the task to get around it. | - |
+
+## Differences from Rust red that stay
+
+All small, and found by the review of the tools:
+
+- An ignore file over 4 MiB is left out. Rust red reads it.
+- A JSON object in a tool's answer has its fields in the order they're written. Rust red sorts them.
+- The texts of three errors: a number like `-0` or `1e2` where a whole one belongs, a path with a NUL, and a folder that can't be read.
+- An entry whose kind the file system doesn't tell, and that's gone when red asks, ends the listing of its folder for an inline request. Rust red only leaves out the entry.
 
 ## Questions
 
@@ -72,7 +84,7 @@ The first four areas overlap: I worked on them side by side.
 
 | Area | Rust lines | Start and end | Written by | Mistakes found later, and by what |
 |---|---|---|---|---|
-| 1 and 2. Shared types, the running turn | 3,500 with tests | 12-24, 11:38 to 12:04 | me | An event after a close wasn't covered. Found by changing the code on purpose, then by a new recording |
-| 3. Conversations | 633 | 12-24, 11:49 to 12:04 | me | none yet |
-| 4. Tools | 1,850 | 12-24, 11:40 to 12:18 | me | none yet |
-| 5. Inline requests and history | 2,240 | 12-24, 11:40 to 12:18 | me | The order of two checks, by the recording |
+| 1 and 2. Shared types, the running turn | 3,500 with tests | 12-24, 11:38 to 12:04 | me | An event after a close wasn't covered: found by changing the code on purpose, then by a new recording. Rules were applied when an event came instead of when it's read, and an old loss could end a newer turn: Ada's review |
+| 3. Conversations | 633 | 12-24, 11:49 to 12:04 | me | A folder that's gone counted as the same folder, trims that only know ASCII, and two forms of the same saved conversation: Ada's review |
+| 4. Tools | 1,850 | 12-24, 11:40 to 12:18 | me | The user's environment could switch off the protection for Git commands, six differences in ignore rules (some older), an empty map for a choice, too many open folders in a deep project: the review by another Claude model |
+| 5. Inline requests and history | 2,240 | 12-24, 11:40 to 12:18 | me | The order of two checks: the recording. A lost carriage return, a time limit for diffs, a revision that grew without a change: Ada's review |

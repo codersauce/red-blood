@@ -2,6 +2,9 @@
 // src/agent_tools/dispatch.rs and InlineContextSnapshot::files in src/inline_context.rs.
 namespace red.system.workspace_paths
 
+/// Folders above this one stay open while their subfolders are read, like in walkdir.
+priv const MAX_OPEN_FOLDERS: u64 = 10
+
 @derive(Copy)
 pub struct AgentWalkLimits {
     /// Files and folders, with the workspace itself.
@@ -21,6 +24,8 @@ priv struct AgentWalk {
     priv limits: AgentWalkLimits
     priv timer: std.time.Timer
     priv entries: u64
+    /// Folders above the current one.
+    priv depth: u64
     priv files: Vec<std.path.OsPath>
 }
 
@@ -30,7 +35,7 @@ pub fn list_agent_files(
     engine: red.search.WorkspaceSearch, root: std.path.OsPath, limits: AgentWalkLimits,
     cancel: std.tasks.CancelSource, accept: std.path.OsPath -> bool
 ) -> (Vec<std.path.OsPath>, bool) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { AgentWalkError } {
-    let walk = AgentWalk { limits, timer: std.time.Timer.start(), entries: 0, files: [] }
+    let walk = AgentWalk { limits, timer: std.time.Timer.start(), entries: 0, depth: 0, files: [] }
     let visibility = red.search.PathVisibility { hidden: true, ignored: false }
     let walker = red.search.Walker.open_paths(engine, root, visibility, cancel) catch {
         error => fail .Failed(Error { message: red.search.file_error(root, error) })
@@ -60,28 +65,66 @@ priv fn walk_agent_directory(
     let opened = try open_directory(walker, move directory)
     let reader = match move opened {
         .Ok(reader) => move reader,
-        .Err(error) => return walk.passes(move error, cancel)?,
+        .Err(error) => return walk.goes_on_after(move error, cancel)?,
     }
+    if walk.depth >= MAX_OPEN_FOLDERS { return walk_deep_directory(mut walk, walker, move reader, cancel, accept)? }
     defer close_directory(move reader)
     loop {
         let next = try next_agent_entry(mut reader, walker)
         let entry = match move next {
             .Ok(.Some(entry)) => move entry,
             .Ok(.None) => return true,
-            .Err(error) => return walk.passes(move error, cancel)?,
+            .Err(error) => return walk.goes_on_after(move error, cancel)?,
         }
-        if !walk.admits(cancel)? { return false }
-        if entry.descend {
-            let child = reader.directory.child(move entry.relative)
-            if !walk_agent_directory(mut walk, walker, move child, cancel, accept)? { return false }
-        } else if !entry.directory && accept(entry.relative) {
-            walk.files.push(move entry.relative)
-        }
+        if !visit_agent_entry(mut walk, walker, reader.directory, move entry, cancel, accept)? { return false }
     }
 }
 
-/// An unreadable folder counts as an entry too.
-priv fn AgentWalk.passes(
+/// Reads the whole folder and closes it before its subfolders, so that a deep project can't use up the open files.
+priv fn walk_deep_directory(
+    mut walk: AgentWalk, walker: red.search.Walker, move reader: Reader,
+    cancel: std.tasks.CancelSource, accept: std.path.OsPath -> bool
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { AgentWalkError } {
+    let entries: Vec<Entry> = []
+    let failed: Option<Error> = .None
+    loop {
+        let next = try next_agent_entry(mut reader, walker)
+        match move next {
+            .Ok(.Some(entry)) => entries.push(move entry),
+            .Ok(.None) => break,
+            .Err(error) => {
+                failed = .Some(move error)
+                break
+            },
+        }
+    }
+    let Reader { handle, directory, .. } = move reader
+    std.os.DirFd.close_quiet(move handle)
+    entries.reverse()
+    while entries.try_pop() is .Some(entry) {
+        if !visit_agent_entry(mut walk, walker, directory, entry, cancel, accept)? { return false }
+    }
+    if failed.take() is .Some(error) { return walk.goes_on_after(error, cancel)? }
+    true
+}
+
+priv fn visit_agent_entry(
+    mut walk: AgentWalk, walker: red.search.Walker, parent: red.search.Directory, move entry: Entry,
+    cancel: std.tasks.CancelSource, accept: std.path.OsPath -> bool
+) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { AgentWalkError } {
+    if !walk.admits(cancel)? { return false }
+    if entry.descend {
+        walk.depth += 1
+        let finished = walk_agent_directory(mut walk, walker, parent.child(move entry.relative), cancel, accept)?
+        walk.depth -= 1
+        return finished
+    }
+    if !entry.directory && accept(entry.relative) { walk.files.push(move entry.relative) }
+    true
+}
+
+/// Whether the walk may leave out what can't be read. It counts as an entry too.
+priv fn AgentWalk.goes_on_after(
     mut walk: AgentWalk, move error: Error, cancel: std.tasks.CancelSource
 ) -> bool needs { std.sys.Clock } fails { AgentWalkError } {
     if !walk.limits.skip_unreadable { fail .Failed(move error) }
