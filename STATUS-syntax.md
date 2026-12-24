@@ -1,8 +1,8 @@
 # The second port session: where the work stands
 
-On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-23, night.
+On branch `phase-6` in `~/code/red-port.syntax`. The first session owns `STATUS.md`. Last updated 2026-12-24, night.
 
-**Ready to merge:** 34a8a9f, branch `phase-5-ready`. That's phase 5, described further down. Nothing of phase 6 is ready yet.
+**Ready to merge:** READYLINE
 
 # Phase 6, "Language servers", and the program service
 
@@ -20,7 +20,7 @@ Everything here works without `red/editor`, `red/program.blood` and the command-
 | S4. Review | Against the rules of the eight Rust callers and the 15 short ones | Ada, then me |
 | S5. Move | The formatter, `git` for packages, and `curl` in `red/system/download` | Astra |
 
-It gets handed over on its own as soon as S5 is done.
+All five steps are done.
 
 ### Then: language servers without the editor
 
@@ -58,9 +58,38 @@ Completion, snippets, hover, signature help, rename, code actions, showing diagn
 4. C, E, G and H, then D.
 5. The scripted server against both versions, then rust-analyzer and a TypeScript server in a real project, through a small test program instead of the editor.
 
+## The program service
+
+`red/system/children/`, with a `README.md` that says how to use it. Everybody who starts a program uses it from now on:
+
+| Who | How |
+|---|---|
+| Long-running programs: servers, agents, plugins, `:!` | `Service.start`, then `write`, `next`, `stop` and `release`. Nothing there waits. |
+| Short programs: formatters, `git`, `curl`, installers | `needs { red.system.children.Programs }`, then `run_captured` or `Programs.run` on a worker |
+| The command line | The same, with `Programs.Alone(service)` |
+
+`red/system/json_rpc/` has one JSON-RPC connection for all four kinds of programs (improvement 5): reading and writing messages, ids, waiting requests with their deadlines, and a worker that decodes large messages.
+
+**Checked:** 77 tests with stand-in programs that stop reading, flood their output, ignore the request to stop, leave children behind or die in the middle of a message. After each one, no process and no open pipe is left. Ada reviewed the service twice and proved 16 mistakes with small tests. 13 are fixed, and each has a test now. Three stay as they are and are documented:
+
+- A program can join another one's group on purpose, as in Rust red.
+- A program that red drops or quits while it starts is stopped with everything it started, even if it ended by itself a moment before.
+- If the poller of `serve` fails, only the reports of the programs say so.
+
+**Can't be stopped:** a program that leaves its group with `setsid` survives, as in Rust red.
+
 ## For the hook-up
 
-Nothing yet.
+**Downloads (`phase-6-downloads`).** There, `curl` and the `git clone` of packages use the service too. It only compiles together with changes to three of your files, so it's a branch of its own, on top of `phase-6-ready`. `tasks/hookup-downloads.patch` has the changes: `run_utility` opens a service for `red plugin`, `Host` in `red/program.blood` gets three more services, and the tests of `red/cli/plugins` use the bundle of the package tests. With the patch, everything compiles, lint is clean and the tests pass.
+
+**The editor's service**, for the first caller in `red/editor`:
+
+- Open one `red.system.children.Service` before the main loop starts.
+- Fork `service.serve(notify)` in the editor's task scope. `notify` runs on that task and should only wake the main loop.
+- On quitting, call `service.shutdown()`, join the task, and then `Service.close`. That takes at most four seconds, and normally a few milliseconds. `serve` returns the ids of programs that it couldn't collect. Log them.
+- Workers that format, index or install get `Programs.Shared(service)`. Never provide it to the main loop, because `run` waits.
+- `Host` needs `std.sys.Poll.Live`, `std.os.KqueueSys` and `red.system.children.Native`.
+- A layer can't borrow a local variable that holds a lock. Pass the service to another function and provide the layer there, as `run_plugin` does in the patch.
 
 # Phase 5, "Syntax"
 
@@ -139,7 +168,6 @@ A key in Markdown takes longer, because Rust red keeps the old colors when a wor
 
 - `pkg/langpack` had grammars for four languages. The other ten are in `third_party/grammars`, and `pkg/grammars` links all of them. The folder has 63 MB of generated C, so a public copy grows by about 50 MB.
 - Several `blood` commands at once in one folder stop each other ("source was superseded by a newer owner"). Tests then count as refused.
-- Improvement 3 (one service for child programs) belongs to phase 4. The formatter, `git` for packages and `curl` need short programs with limits before that. They use Blood's own calls until then, each in one place.
 - **`red plugin` needs a hook-up in files you own.** The commands are finished in `red/cli/plugins.blood`:
   - `command_spec()` calls `red.cli.plugins.add_commands`.
   - `root_command` returns a new `RootCommand.Plugin(...)`, and `deferred_command` drops "plugin".
