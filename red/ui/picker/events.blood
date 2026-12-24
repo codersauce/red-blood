@@ -1,4 +1,6 @@
-// Picker events from src/ui/picker.rs.
+// Picker events and drawing from src/ui/picker.rs. Both input paths share
+// the edit and notification steps, with scoring supplied by the caller.
+// Picker help entries come from src/ui/shortcut_catalog.rs.
 namespace red.ui
 
 /// A double click accepts exactly as Enter does.
@@ -19,7 +21,13 @@ pub fn Picker.handle_input(
     event: tty.Event,
     now_ns: u64
 ) -> Option<red.config.KeyAction> needs { FilterWorkers } {
-    todo.port("improvement 13 src/ui/picker.rs:3880 handle_input")
+    match move picker_input(mut picker, event, now_ns) {
+        .Done(action) => move action,
+        .Refilter(previous) => {
+            picker.filter_parallel()
+            picker_changed_actions(mut picker, move previous)
+        },
+    }
 }
 
 pub fn Picker.picker_id(picker: Picker) -> Option<i32> {
@@ -39,19 +47,61 @@ pub fn Picker.take_selection(mut picker: Picker) -> Option<(u64, str)> {
 
 impl Component for Picker {
     fn draw(c: Self, mut buffer: RenderBuffer, theme: red.theme.Theme) {
-        todo.port("src/ui/picker.rs:4042 draw")
+        let layout = picker_layout(c)
+        c.dialog.draw(mut buffer, theme)
+        let results = layout.results
+        if c.dynamic_items.is_some() {
+            picker_draw_dynamic_items(c, mut buffer, results, theme)
+        } else {
+            picker_draw_plain_items(c, mut buffer, results, theme)
+        }
+        if c.list.is_empty() && results.height > 0 {
+            picker_placeholder_row(c).paint(
+                mut buffer, theme, theme.ui_style.picker_item, results.x, results.y, results.width
+            )
+        }
+
+        picker_draw_prompt(c, mut buffer, layout, theme)
+        if picker_current_preview(c) is .Some(preview) && layout.preview is .Some(pane) {
+            match preview {
+                .Borrowed(value) => picker_draw_preview(c, mut buffer, value, pane, theme),
+                .Owned(value) => picker_draw_preview(c, mut buffer, value, pane, theme),
+            }
+        }
+        if layout.action_y is .Some(y) {
+            picker_draw_actions(c, mut buffer, layout, y, theme)
+        }
     }
 
     fn handle_event(move c: Self, event: tty.Event, now_ns: u64, mut reply: DialogReply) -> Self {
-        todo.port("src/ui/picker.rs:3880 handle_event")
+        let picker = move c
+        let result = match move picker_input(mut picker, event, now_ns) {
+            .Done(action) => move action,
+            .Refilter(previous) => {
+                picker_filter_query(mut picker)
+                picker_changed_actions(mut picker, move previous)
+            },
+        }
+        reply = if result is .Some(action) { .Action(move action) } else { .Unhandled }
+        picker
     }
 
     fn resize(move c: Self, width: u64, height: u64, mut changed: bool) -> Self {
-        todo.port("src/ui/picker.rs:3871 resize")
+        let picker = move c
+        picker_resize_to_viewport(mut picker, width, height)
+        changed = true
+        picker
     }
 
     fn tick(move c: Self, now_ns: u64, mut changed: bool) -> Self {
-        todo.port("src/ui/picker.rs:3847 tick")
+        let picker = move c
+        changed = false
+        if picker.busy_since is .Some(since) {
+            let frame = now_ns.saturating_sub(since) / 1_000_000 / SPINNER_FRAME_INTERVAL_MS
+            changed = frame != picker.busy_frame
+            picker.busy_frame = frame
+        }
+        picker
     }
 
     fn shortcut_context(c: Self) -> str {
@@ -60,11 +110,31 @@ impl Component for Picker {
     }
 
     fn surface_actions(c: Self) -> Vec<UiAction> {
-        todo.port("src/ui/picker.rs:3821 surface_actions")
+        if !c.native_actions.is_empty() { return c.native_actions.clone() }
+        let select = UiAction.new("select", "Enter", c.accept_label.clone())
+        let actions = [select.with_priority(.Essential)]
+        for action in c.key_actions {
+            let key = action.key.replace("Ctrl-", "Ctrl+").replace("Alt-", "Alt+")
+            let label = if action.label is .Some(text) { text.clone() } else { action.action.clone() }
+            let custom = UiAction.new("custom:${action.action}", move key, move label)
+            actions.push(custom.with_priority(.Secondary))
+        }
+        if c.filter_reset_enabled {
+            actions.push(UiAction.new(
+                RESET_FILTERS_ACTION.clone(), RESET_FILTERS_KEY.clone(), "reset filters"
+            ))
+        }
+        actions.push(UiAction.new("cancel", "Esc", "close").with_priority(.Essential))
+        picker_reference_actions(mut actions)
+        actions
     }
 
     fn cursor_position(c: Self) -> Option<(u64, u64)> {
-        todo.port("src/ui/picker.rs:4101 cursor_position")
+        let status = picker_prompt_status(c)
+        let width = picker_prompt_query_width(c, picker_text_view(status))
+        let visible = picker_display_width_tail(c.query(), width)
+        let x = c.x + 3 + std.num.min(display_width(visible), width.saturating_sub(1))
+        .Some((x, picker_layout(c).query_y))
     }
 
     fn is_sensitive_input(c: Self) -> bool {
@@ -75,5 +145,149 @@ impl Component for Picker {
 /// Improvement 13. Preserve shortcut precedence and return Refilter
 /// after editing the query, including history navigation.
 priv fn picker_input(mut picker: Picker, event: tty.Event, now_ns: u64) -> PickerInput {
-    todo.port("improvement 13 src/ui/picker.rs:3880 picker_input")
+    if picker.is_filter_reset_event(event) {
+        return .Done(picker_notify_action(picker, RESET_FILTERS_ACTION))
+    }
+    if event is .Key(key) {
+        if key.kind == .Release { return .Done(.None) }
+    }
+    picker_sync_list_bounds(mut picker)
+    if picker.is_accept_click(event, now_ns) {
+        picker.clicks.clear()
+        return picker_input(mut picker, ENTER, now_ns)
+    }
+    match event {
+        .Mouse(mouse) => .Done(picker_handle_mouse(mut picker, mouse, now_ns)),
+        .Paste(text) => {
+            picker_reset_history_navigation(mut picker)
+            let previous = picker.selected_item()
+            let _ = picker.search.paste(text)
+            .Refilter(move previous)
+        },
+        .Key(key) => picker_key(mut picker, key),
+        _ => .Done(.None),
+    }
+}
+
+priv fn picker_key(mut picker: Picker, key: tty.KeyEvent) -> PickerInput {
+    let control = key.modifiers.contains(tty.KeyModifiers.CONTROL)
+    if control {
+        if key.code is .Char('h') { return picker_navigate_history_back(mut picker) }
+        if key.code is .Char('l') { return picker_navigate_history_forward(mut picker) }
+    }
+    if picker_custom_action(picker, key) is .Some(action) { return .Done(.Some(move action)) }
+    match key.code {
+        .Char('p') if key.modifiers == tty.KeyModifiers.ALT =>
+            .Done(.Some(picker_toggle_preview(mut picker))),
+        .F(4) if key.modifiers.is_empty() => .Done(.Some(picker_toggle_preview(mut picker))),
+        .Char('j' | 'n' | 'k' | 'p' | 'f' | 'b' | 'd' | 'u') if control =>
+            .Done(picker_navigate(mut picker, key.code)),
+        .PageDown | .PageUp | .Down | .Up => .Done(picker_navigate(mut picker, key.code)),
+        .Char('c') if control => .Done(picker_notify_cancelled(picker)),
+        .Esc => .Done(picker_notify_cancelled(picker)),
+        .Backspace => {
+            picker_reset_history_navigation(mut picker)
+            let previous = picker.selected_item()
+            if red.editing.keyboard.is_word_backspace(key) {
+                picker.search.delete_previous_word()
+            } else {
+                let _ = picker.search.backspace()
+            }
+            // Even an empty backspace refilters and sends the query.
+            .Refilter(move previous)
+        },
+        .Enter => .Done(picker_accept(mut picker)),
+        .Char(c) if !control && !key.modifiers.contains(tty.KeyModifiers.ALT) => {
+            picker_reset_history_navigation(mut picker)
+            let previous = picker.selected_item()
+            let _ = picker.search.insert(std.text.from_scalar(c))
+            .Refilter(move previous)
+        },
+        _ => .Done(.None),
+    }
+}
+
+priv fn picker_navigate(mut picker: Picker, code: tty.KeyCode) -> Option<red.config.KeyAction> {
+    if code is .Char('f' | 'b') && picker.dynamic_items.is_some() && picker_has_preview(picker) {
+        let height = picker_preview_page_height(picker).to_i64()
+        return picker_scroll_preview(mut picker, if code is .Char('f') { height } else { -height })
+    }
+    let previous = picker.selected_item()
+    match code {
+        .Char('j' | 'n') | .Down => picker.list.move_down(),
+        .Char('k' | 'p') | .Up => picker.list.move_up(),
+        .Char('f' | 'd') | .PageDown => picker.list.page_down(),
+        .Char('b' | 'u') | .PageUp => picker.list.page_up(),
+        _ => return .None,
+    }
+    if code is .Char('d' | 'u') { picker.preview_scroll = 0 }
+    picker_notify_selection_changed(mut picker, move previous)
+}
+
+priv fn picker_accept(mut picker: Picker) -> Option<red.config.KeyAction> {
+    if picker.list.is_empty() { return .None }
+    let action: red.config.Action = if picker.select_action is .Some(route) {
+        let item = picker.selected_item()?
+        match route {
+            .OpenFile => .Files(.OpenFile(move item)),
+            .SetSyntax => .Language(.SetSyntax(move item)),
+            .PluginManagerSelect => .Plugins(.PluginManagerSelect(move item)),
+            .Editor(id) => {
+                picker.pending_selection = .Some((id, move item))
+                return .Some(.None)
+            },
+        }
+    } else if picker.callback_handle is .Some(handle) {
+        let item = picker_selected_dynamic_item(picker)?
+        picker_callback(handle, .Selected(item.to_owned()))
+    } else if picker.dynamic_items.is_some() {
+        let id = picker.id ?? 0
+        .Plugins(.NotifyPlugins("picker:selected:$id", picker_selected_value(picker) ?? .Null))
+    } else {
+        .Pickers(.Picked(picker.list.selected_item(), picker.id))
+    }
+    .Some(picker.finish_selection(move action))
+}
+
+priv fn picker_draw_actions(
+    picker: Picker,
+    mut buffer: RenderBuffer,
+    layout: PickerLayout,
+    y: u64,
+    theme: red.theme.Theme
+) {
+    let actions = Component.surface_actions(picker)
+    if picker.filter_reset_enabled {
+        actions.retain { action => action.id != RESET_FILTERS_ACTION }
+    }
+    let reset = picker_filter_reset_rect(picker, layout)
+    let width = picker.width - if reset is .Some(rect) { rect.width } else { 0 }
+    let _ = ActionBar.new(actions).render(
+        mut buffer, picker.x + 1, y, width, theme, theme.ui_style.popup
+    )
+    if reset is .Some(rect) {
+        let style = theme.ui_style.picker_prompt.with_bg(theme.ui_style.popup.bg)
+        style.bold = true
+        buffer.set_text(rect.x, rect.y, RESET_FILTERS_BUTTON, style)
+    }
+}
+
+priv fn picker_reference_actions(mut actions: Vec<UiAction>) {
+    let entries = [
+        ("Navigation", "↑ / ↓ / Ctrl+k / Ctrl+j", "Previous / next result"),
+        ("Navigation", "Ctrl+p / Ctrl+n", "Previous / next result"),
+        ("Navigation", "PageUp / PageDown / Ctrl+u / Ctrl+d", "Previous / next result page"),
+        ("Preview", "Ctrl+b / Ctrl+f", "Previous / next preview or result page"),
+        ("Preview", "Alt+p / F4", "Toggle preview"),
+        ("History", "Ctrl+h / Ctrl+l", "Previous / next picker query"),
+        ("Search", "Type / Backspace", "Filter results / remove a character"),
+        ("Search", "Alt+Backspace / Ctrl+Backspace", "Delete the previous query word"),
+        ("Picker", "Ctrl+c", "Cancel the picker"),
+    ]
+    for entry in move entries {
+        let (group, key, label) = move entry
+        let id = "reference:$key"
+        let action = UiAction.new(move id, move key, move label).with_group(move group)
+        actions.push(action.with_priority(.Reference))
+    }
 }
