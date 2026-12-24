@@ -2,9 +2,50 @@
 // may replace the journal, after the ordered snapshot worker acknowledges sync.
 namespace red.session
 
+/// What both snapshots on disk cover. The stamps show later that neither has changed since it was read.
+pub struct Coverage {
+    priv latest: std.sys.Stat
+    priv previous: std.sys.Stat
+    priv newer: JournalPosition
+    priv older: JournalPosition
+}
+
+/// Reread and validate both generations. That can take a second for a big text, so it's
+/// done on the thread that writes them. None if a slot is missing or belongs to another stream.
+pub fn SnapshotWriter.coverage(
+    writer: SnapshotWriter
+) -> Option<Coverage> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let directory = open_read_directory(writer.store)?
+    defer close_directory(move directory)
+    verify_writer(writer, directory)?
+    read_coverage(directory)?
+}
+
+/// Require two distinct good generations with monotonic positions from one stream.
+priv fn read_coverage(
+    directory: SnapshotWriteDirectory
+) -> Option<Coverage> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if entry_metadata(directory, LATEST)?.is_none() || entry_metadata(directory, PREVIOUS)?.is_none() {
+        return .None
+    }
+    let latest = sync_slot(directory, LATEST)?
+    let previous = sync_slot(directory, PREVIOUS)?
+    let last = read_generation(directory, LATEST, .Rotate)?
+    let first = read_generation(directory, PREVIOUS, .Rotate)?
+    let .Some(newer) = checked_checkpoint(last)? else { return .None }
+    let .Some(older) = checked_checkpoint(first)? else { return .None }
+    if newer.position.stream != older.position.stream || last.generation == first.generation { return .None }
+    if first.generation > last.generation || older.position.sequence > newer.position.sequence {
+        fail .Journal("nonmonotonic snapshot coverage")
+    }
+    check_private_entry(directory, LATEST, latest)?
+    check_private_entry(directory, PREVIOUS, previous)?
+    .Some(Coverage { latest, previous, newer: newer.position, older: older.position })
+}
+
 /// Hold .snapshot.lock. Refuse an active marker or interrupted writer.
-/// Reread and validate both generations and scan the linked file through the
-/// acknowledged EOF. Skip if either slot is missing or has a different stream.
+/// Only trust the coverage while both generations still have its stamps. Scan the linked file
+/// through the acknowledged EOF. Skip if the snapshots belong to a different stream.
 /// Stage a new anchor at the lower covered position and copy the remaining
 /// bytes verbatim, including actions appended since the snapshot freeze.
 /// Sync, rename, sync the directory and reopen before releasing the old fd.
@@ -12,6 +53,7 @@ namespace red.session
 pub fn JournalWriter.trim(
     mut writer: JournalWriter,
     claim: EditorClaim,
+    coverage: Coverage,
     observe: Step -> ()
 ) -> bool needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     require_ready(writer)?
@@ -21,14 +63,12 @@ pub fn JournalWriter.trim(
     let directory: view SnapshotWriteDirectory = claim.directory
     verify_lock(directory, SNAPSHOT_LOCK, lock)?
     let end = writer.sync(claim, observe)?
-    if entry_metadata(directory, LATEST)?.is_none() || entry_metadata(directory, PREVIOUS)?.is_none() {
-        return false
-    }
-    let latest_stamp = sync_slot(directory, LATEST)?
-    let previous_stamp = sync_slot(directory, PREVIOUS)?
-    let latest = read_generation(directory, LATEST, .Rotate)?
-    let previous = read_generation(directory, PREVIOUS, .Rotate)?
-    let .Some(floor) = covered_position(latest, previous, end)? else { return false }
+    check_private_entry(directory, LATEST, coverage.latest)?
+    check_private_entry(directory, PREVIOUS, coverage.previous)?
+    // Never discard records covered by only one snapshot.
+    let floor = coverage.older
+    if floor.stream != end.stream { return false }
+    if coverage.newer.sequence > end.sequence { fail .Journal("nonmonotonic snapshot coverage") }
     let before = session_metadata(writer.file)?
     let (verified, _, covered) = scan_coverage(writer.file, before.len, floor)?
     if verified.position != end || verified.tail != .Complete || verified.valid_bytes != writer.length {
@@ -38,27 +78,11 @@ pub fn JournalWriter.trim(
     sync_directory(directory)?
     observe(.Verified)
     verify_lock(directory, SNAPSHOT_LOCK, lock)?
-    check_private_entry(directory, LATEST, latest_stamp)?
-    check_private_entry(directory, PREVIOUS, previous_stamp)?
+    check_private_entry(directory, LATEST, coverage.latest)?
+    check_private_entry(directory, PREVIOUS, coverage.previous)?
     check_private_entry(directory, JOURNAL_NAME, before)?
     replace_journal(claim, mut writer, floor, covered.unsaved_work, covered.offset, before.len, true, observe)?
     true
-}
-
-/// Require two distinct good generations with current, monotonic positions
-/// from this stream. Never discard records covered by only one snapshot.
-priv fn covered_position(
-    latest: SessionSnapshot,
-    previous: SessionSnapshot,
-    end: JournalPosition
-) -> Option<JournalPosition> fails { Error } {
-    let .Some(newer) = checked_checkpoint(latest)? else { return .None }
-    let .Some(older) = checked_checkpoint(previous)? else { return .None }
-    if newer.position.stream != end.stream || older.position.stream != end.stream ||
-        latest.generation == previous.generation { return .None }
-    if previous.generation > latest.generation || older.position.sequence > newer.position.sequence ||
-        newer.position.sequence > end.sequence { fail .Journal("nonmonotonic snapshot coverage") }
-    .Some(older.position)
 }
 
 /// Stream an anchor and verified suffix into an exclusive private sibling.
