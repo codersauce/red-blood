@@ -2,7 +2,9 @@
 
 Nothing waits for these. Each has a recommendation, which the work follows until you decide.
 
-None right now.
+1. **May a count before Ctrl-Z suspend only once?** After `3` and Ctrl-Z, Rust red stops three times in a row, so you'd type `fg` three times. The port stops once and drops the rest of the count. I built it that way, because copying Rust red made the port stop again before it read Ctrl-C. *Recommendation: yes.* If not, the main loop has to remember the rest of the count.
+2. **May 3c start?** `PLAN.md` has the comparison and the forecast under "3. First editor" and "Forecast".
+3. **May the first push to the public repo go ahead?** You see its file list first.
 
 ## Decided
 

@@ -45,7 +45,7 @@ Two habits prevent accidents:
 
 You plan, write the checks, split the work, review and merge. Codex workers in a jail write most of the code.
 
-`tools/codex-job` gives a worker one task in its own copy of this project, where it can compile and test. Then it runs the check and the linter on this machine, and commits the result to `job/NAME` if both pass. Its `--help` covers the setup and the task format. Commit the tests and fixtures first, because workers get the project as last committed. Run jobs in the background, several at a time when they touch different files. Use the script instead of `ssh`, so every job is checked and logged.
+`tools/codex-job` gives a worker one task in its own copy of this project, where it can compile and test. Then it runs the check and the linter on this machine, and commits the result to `job/NAME` if both pass. Its `--help` covers the setup and the task format. Commit the tests and fixtures first, because workers get the project as last committed. Run jobs in the background, several at a time when they touch different files. `PLAN.md`, "How jobs run", says how to keep them busy and what to do yourself. Use the script instead of `ssh`, so every job is checked and logged.
 
 | Model | Give it |
 |---|---|
@@ -60,7 +60,7 @@ You plan, write the checks, split the work, review and merge. Codex workers in a
 
 ## When an area is done
 
-- Its fixtures pass in Rust red and in the port.
+- Its fixtures pass in Rust red and in the port. For anything that keys can reach, `tools/compare-keys` also finds no new difference. Teach it the keys of each new area.
 - `blood test`, `blood check` and `blood lint` pass.
 - It meets the speed limits in `RESEARCH.md`, measured on the same machine as Rust red.
 - `PLAN.md` lists every difference that remains.

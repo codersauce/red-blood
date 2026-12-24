@@ -17,7 +17,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** don't read positions from the result. Go through it, and add up the lengths of the old and the new lines. Tested: all 14 come out right, and the other 3,760 give the same changes as today.
 - **Status:** confirmed in Rust red by applying the changes, not with a live agent.
 - **The port** adds up the lengths, as you approved. That changed 6 of 400 recordings. Found by Ada in the review of `red/editing`.
-- **Suspected as well:** `preserves_unsaved_edits` in `src/buffer.rs:664` uses such positions to decide whether an agent's edit touches your unsaved changes. A wrong one could let an edit overwrite them, or refuse a harmless one. It isn't ported yet (phase 10).
+
+### red 0.17.0: an agent's edit can overwrite your unsaved changes
+
+- **Where:** `preserves_unsaved_edits` in `src/buffer.rs:666`. It compares what you changed since the last save with what the agent wants to change, and trusts the positions from `similar` 2.6.0, like the bug above.
+- **What happens:** with a wrong position, an edit that touches your unsaved text counts as harmless. red applies it without asking. `u` brings your text back. The opposite happens too: red refuses an edit that doesn't touch your changes.
+- **Shortest test:** save `ba`, change it to `aa`, and let the agent propose `ba`. The function says that your change is preserved.
+- **How often:** in 247,923 random cases with texts of up to nine characters, it wrongly allowed 2,100 and wrongly refused 1,195. Longer real texts weren't measured.
+- **Fix:** add up the lengths, as above.
+- **Status:** confirmed by calling the function in Rust red, not with a live agent.
+- **The port** finds the differences with its own code, and refuses the case above. Phase 10, which connects it to agents, compares more cases.
 
 ### red 0.17.0: a pattern in a plugin can freeze the editor
 
@@ -142,7 +151,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:20957` | The action `MoveLineToViewportBottom` does nothing for a line on the screen. It only acts on a cursor below the window, which never happens. red binds no key to it, but a user can. |
 | `src/editor.rs:29954` | Restoring a session limits the cursor's column by a line's number of code points, but the column counts characters. After a line with accents gets shorter, the cursor can end up past its end. |
 | Locks for shared files on macOS | Two programs that create the same lock at once can fail with "no such file". The port tries once more. |
-| `src/editor/rendering.rs:1767` | After some movements in a wrapped line, only its first row keeps the background of the cursor's line, until the next full paint. |
+| `src/editor.rs:7874`, `check_bounds` | If `scrolloff` is at least half the window's height, the view jumps up and down with every key, because the upper and the lower margin take turns. It takes a small window, such as a split with 6 rows and `scrolloff = 4`. Vim limits the margin to half the window. With `wrap = true` red does so too, but only in one of two places. |
+| `src/editor.rs:5860`, `horizontal_scroll_settings` | The same happens sideways if `sidescrolloff` is about half the window's width. |
+| `src/editor.rs:22613` | After `0` or `^` in a first line that's partly scrolled out, with a `scrolloff`, an empty row appears on top, until the view moves again. |
+| `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
 | `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. |

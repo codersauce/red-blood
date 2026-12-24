@@ -1,6 +1,6 @@
 # Plan: red and vimlet in Blood
 
-**Status:** approved on 2026-12-23. The groundwork, the pilot and phase 2 are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Phase 3 is under way: steps 3a and 3b, then I stop. [STATUS.md](STATUS.md) says what's running and what comes next.
+**Status:** approved on 2026-12-23. The groundwork, the pilot, phase 2 and steps 3a and 3b are finished, except for the checks on Linux x86-64, which need the public repo that you approved. Step 3c waits for your OK. [STATUS.md](STATUS.md) says what's running and what comes next.
 
 **In one sentence:** build a small working editor first, porting the modules it needs from the bottom up, then add the rest feature by feature, and accept each piece only when it matches recordings of Rust red.
 
@@ -93,6 +93,8 @@ The port covers 201,625 lines of red and 6,688 of vimlet. Left out:
 - The recorder is a patch in `tools/recorder/`, applied to a copy of red in `.rust/`, which Git will ignore. Your red repo isn't touched.
 - Rust red replays the recordings too, and a recording made wrong on purpose has to fail in both.
 - A coverage run shows which lines of Rust red no recording reaches. I add scenarios for those before porting their area, because thin tests are where other AI ports hid their bugs.
+
+**Random keys.** `tools/compare-keys` lets Rust red record keys that nobody chose, in random texts, windows and settings, and the port plays them. 2,000 runs with 150,000 keys take about three minutes. It found five mistakes in step 3b that no recording had shown. Each phase adds its keys.
 
 **Other tests.** Another 3,164 tests don't fit into a recording: 89 integration tests and 3,075 tests that check one module each. They're translated before the code they check, into a `NAME_tests.blood` beside it.
 
@@ -387,17 +389,16 @@ That's about 640 porting jobs, 623 of them after the pilot.
 
 ### Forecast
 
-Updated on 2026-12-23 with what phase 2 really took. Its libraries stand for 14,200 lines of Rust, and phases 3 to 11 have 197,000, almost 14 times as many. The low number assumes the same effort per line, and the high one doubles it, because the editor's parts depend on each other more than libraries do. Neither is a promise. The next update comes after step 3b.
+Updated on 2026-12-23 with what steps 3a and 3b really took. They stand for 45,400 lines of Rust, and what's left has 151,600, 3.3 times as many. The low number assumes the same effort per line, and the high one doubles it, because later phases need more checks against real programs (language servers, agents) and more work where a mistake is expensive. Neither is a promise. The next update comes after phase 3.
 
-| Phases 3 to 11 | Based on | Time | Output tokens | Input tokens |
+| Steps 3c to 11 | Based on | Time | Output tokens | Input tokens |
 |---|---|---|---|---|
-| Codex: signatures and code | 34 jobs for the libraries: 3.2 h, 0.67 million output and 159 million input tokens | 45 to 90 h | 9.4 to 19 million | 2.2 to 4.4 billion |
-| Codex: about 3,170 tests | 277 s for 45 tests and their host, in the pilot | 5 to 11 h | 1.7 to 3.4 million | 0.3 to 0.6 billion |
-| Claude: checks, tasks, reviews, merges | 2.2 h, 0.52 million output and 86 million input tokens for phase 2 | 31 to 61 h | 7.2 to 14 million | 1.2 to 2.4 billion |
+| Codex: signatures, code, tests, reviews | 70 attempts for 3a and 3b: 7.6 h, 1.62 million output and 620 million input tokens | 25 to 51 h | 5.4 to 11 million | 2.1 to 4.1 billion |
+| Claude: checks, tasks, reviews, merges, fixes | 3.1 h, 0.46 million output and 113 million input tokens | 10 to 21 h | 1.5 to 3.1 million | 0.4 to 0.8 billion |
 
-- **Compared with the forecast after the pilot,** Codex needs about 1.6 times as many tokens per line, because the libraries were harder than vimlet: several share memory with C, and `rope` is new. Claude needs less time than expected, but more tokens.
+- **Compared with the forecast after phase 2** (Codex 50 to 101 h, Claude 31 to 61 h), Codex needs about two thirds of the time and output tokens per line, now with reviews included. Claude needs less than half the time, partly because most of the editor's recordings existed already.
 - **Codex** counts the time of each job. Up to six run at once, so it isn't what we wait for. 97% of its input tokens came from the cache.
-- **Claude is the slow part.** Almost all of its input comes from the cache too. This time, new recordings are included.
+- **Claude is the slow part.** Almost all of its input comes from the cache too.
 - **Your limits.** I can't see how much your two accounts allow per day or week, so I can't turn this into dates.
 
 ### 0. Groundwork
@@ -549,6 +550,45 @@ Code in this phase calls about 350 functions that belong to later ones, mostly q
 - **Speed:** key press to screen, startup and scroll output, on files without highlighting.
 - **If we stop here,** you have a small Vim-style editor that doesn't lose work.
 
+**Result of 3a and 3b (2026-12-23).** The editor opens files, moves, scrolls, splits and searches. 41,000 lines of Blood stand for 45,400 of Rust, including declarations that later steps fill in.
+
+- **Recordings:** 274 of 274 match, with 2,091 steps. As you agreed, the check leaves out 65 of the 339: 50 use Helix mode, and 15 come back in the step that `red/fixtures/later.tsv` names for each.
+- **Random keys:** 1,992 of 2,000 runs with 151,455 keys match completely. The other eight stop at `0`, `^` or `$` in a first line that's partly scrolled out, which is listed under "Differences from Rust red".
+- **Your config** loads without a complaint, on this Mac only.
+
+**How the improvements worked out.** Lines without tests, comments and empty lines:
+
+| | Rust | Planned | Real | What came of it |
+|---|---|---|---|---|
+| 1. List of latest edits | 450 | 250 | 258 | As planned. Editing uses it from 3c on. |
+| 4. One way to save | 420 | 230 | 429 | Not smaller. One version instead of eight, stopped at every step in tests. |
+| 7. One finish step, one paint per round | 1,550 | 800 | 851 | As planned, with a third of the processor time for scrolling. It also caused three of the five mistakes that random keys found, because Rust red settles the view whenever it draws. |
+| 8. Remembered rows, one walk | 760 | 420 | 932 | Twice the plan. Part of it is new: very long lines get wrapped piece by piece. |
+| 10. Settings described once | 300 | 100 | 160 | Plus `pkg/fields` with 312 lines, which any program can use. |
+| 11. Commands described once | 1,900 | 1,450 | 730 so far | Finishes in phase 4. |
+| 12. Dialogs are a closed set | 300 | 120 | 269 | Smaller by a tenth. The compiler now checks that no dialog gets forgotten. |
+
+- **Is the code as small as planned?** No. Without number 11, the six come to 2,899 lines plus `pkg/fields`, where 3,780 were in Rust and 1,920 planned. That saves 23%, or 15% with the package, instead of half.
+- **Is it harder to write?** None of Ada's 11 signature jobs failed. Of the 20 failed attempts, 19 were Astra's, and the log doesn't separate improvements from translation well enough to blame them.
+- **Does behavior get lost?** Yes, a little, and mostly in number 7. The recordings missed it, and random keys found it.
+- **What didn't work?** Nothing went back to plain translation.
+
+| Speed on the same Mac, in turns | Rust red | Port |
+|---|---|---|
+| Start (Rust red also loads plugins and highlighting, which the port doesn't have yet) | 85 to 86 ms | 12 to 13 ms |
+| Search, a typical key | 0.74 to 0.84 ms | 0.39 to 0.48 ms |
+| Search, the slowest 5% (first letters, in a 2 MB file) | 3.7 to 3.8 ms | 7.7 to 8.6 ms |
+| Processor time for 200 scroll keys | 360 to 370 ms | 110 to 130 ms |
+| Output for 200 scroll keys | 2,160 KB | 1,384 KB |
+
+The slowest search keys take twice as long as in Rust red, but stay under the limit of 16 ms.
+
+**What that means for the improvements still to come:**
+
+- **Keep** 2, 3, 5, 6, 9, 13, 15 to 18, 20 to 22, 24, 25, 28 and 29. They replace copies of the same thing with one, which worked here. Expect about half of the planned savings.
+- **Keep, with a check first:** 14, 19 and 23 change when something happens, like number 7. Their recordings and random keys come before the code.
+- **Decide again before phase 10:** 26 and 27 save little for their size (15%), and they touch work that isn't saved.
+
 ### 4. Everyday editing
 
 The command palette, pickers, substitute, macros, multiple cursors, comments, mouse, pane resizing, theme browser, shell commands, directory lists with Git status, the notification browser and key hints.
@@ -633,6 +673,9 @@ Astra ports about 87% of the lines, because a recording or a test can prove them
 How jobs run:
 
 - Up to four Astra and two Ada jobs at a time, on different files, each on its own `job/NAME` branch.
+- **Keep the places filled** while there's independent work that's already approved. I write the next tasks before the running ones end. I don't start a later step or invent work for it.
+- **No waiting loops.** Jobs, long checks and `tools/check-linux` run as background commands that report when they finish. Meanwhile I review, merge and write tasks.
+- **Small things I do myself:** fixes after a review, small modules and leftover bugs, whenever writing the task and checking the result would take longer than the change. Expected values still come from the Rust, and the full checks run. Ada reviews risky code (saving, crash recovery, shared memory, the main loop), also when I wrote it.
 - Reviews cover a whole feature, up to about 1,000 lines of Rust, so the reviewer sees how its parts fit together.
 - Every task names the improvements it includes, or says that there are none. Jobs with an improvement get `kind: improve`, so `codex-job log` shows them apart from plain translation.
 - Effort is `high`. Ada gets `xhigh` for the text buffer, the journal and anything shared with C.
@@ -678,7 +721,7 @@ Improvements: none.
 
 ## Differences from Rust red
 
-Nothing is ported yet, so this lists what we already know. Each phase adds what it finds.
+Each phase adds what it finds.
 
 - Husk, Helix mode, Mermaid, Windows and Intel Macs, as listed under "Scope and versions"
 - A crash in a background task ends the whole program. In Rust red, the file picker's two threads survive one and show an error. The journal makes up for it.
@@ -695,6 +738,18 @@ Nothing is ported yet, so this lists what we already know. Each phase adds what 
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
 - Searching for a raw byte, such as `(?-u:\xFF)`, finds nothing. Rust red shows an error.
 - The cursor treats a few characters differently (checked). Blood and Rust agree on what counts as one character, except for 57 unassigned characters, and in broken Hindi or similar text, where a vowel-killing sign has no letter before it.
+
+From steps 3a and 3b:
+
+- An agent's edit keeps its lines in the right order, and a misspelled action in a key group gets reported instead of ending red. You approved both (`BUGS.md`, top).
+- A motion that goes nowhere, such as `3k` on the first line, draws the cursor again. Rust red shows the terminal's own cursor until the next key.
+- After `0`, `^` or `$` in a first line that's partly scrolled out, no empty or wrongly cut row appears on top (`BUGS.md`).
+- If the last line is taller than the window and there's a `scrolloff`, `G` moves the view up by the margin at once. Rust red does that at its next full paint.
+- With a `scrolloff` or `sidescrolloff` of half the window or more, Rust red's view jumps back and forth. The port's does too, but not always on the same key.
+- A count before a key whose actions contain `Suspend`, such as `3` before Ctrl-Z, suspends once. Rust red stops three times. This is my choice, and you haven't decided it yet (`QUESTIONS.md`).
+- The log file gets opened again for each entry, so after a rotation the port writes to the new file.
+- Colors that get blended can differ by one step of 256 from Rust red on macOS, because Apple's `powf` rounds two values differently. On Linux both agree.
+- In very big files, comparing two versions of a text can run out of its time earlier, and then shows one large change instead of several small ones.
 
 ## Which Blood files each big Rust file becomes
 
