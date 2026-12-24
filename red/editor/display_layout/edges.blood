@@ -17,9 +17,8 @@ priv fn walk_viewport(
     visit: (LineSegment, u64) -> bool
 ) -> WalkResult {
     let result = empty_walk(walk.origin)
-    let source = RowSource.Buffer(viewport.buffer)
     let count = viewport.line_count
-    result.segment = first_draw_row(source, mut cache, count, viewport.config, walk.origin)
+    result.segment = first_view_row(viewport, mut cache, count, walk.origin)
     let edges = ViewEdges.default()
     let last = viewport.buffer.last_navigable_line()
     loop {
@@ -41,7 +40,16 @@ priv fn walk_viewport(
         }
         if !advance_viewport(viewport, mut cache, mut result, count, down) { break }
         let next_count = trial_count(viewport, walk.stop, result.position.line, last)
-        if next_count != count {
+        // A new skip can switch from a declaration to a picture, or
+        // select a different table fragment with overlapping source columns.
+        let reselect = viewport.markdown is .Some(rows) && (
+            rows.window.images is .Some(images) && images.rows.contains(result.position.line)
+            || result.segment is .Some(top) && top.kind == .Table
+        )
+        if reselect {
+            result.segment = first_view_row(viewport, mut cache, next_count, result.position)
+        }
+        if next_count != count || reselect {
             count = next_count
             edges = ViewEdges.default()
         } else if edges.height > 0 {
@@ -69,12 +77,11 @@ priv fn advance_viewport(
     count: u64,
     down: bool
 ) -> bool {
-    let source = RowSource.Buffer(viewport.buffer)
     let config: view LayoutConfig = viewport.config
     if down {
         if config.height < 2 { return false }
         let .Some(top) = result.segment else { return false }
-        let next = next_draw_row(source, mut cache, count, config, top)
+        let next = next_view_row(viewport, mut cache, count, top)
         let .Some(row) = next else { return false }
         result.position = row_position(row)
         result.segment = move next
@@ -82,7 +89,7 @@ priv fn advance_viewport(
         let prior = previous_top(viewport, mut cache, result.position)
         let .Some(position) = prior else { return false }
         result.position = position
-        result.segment = first_draw_row(source, mut cache, count, config, position)
+        result.segment = first_view_row(viewport, mut cache, count, position)
     }
     result.moved += 1
     result.physical += 1
@@ -96,14 +103,17 @@ priv fn previous_top(viewport: RowViewport, mut cache: RowCache, top: RowPositio
         return .Some(RowPosition { line: top.line - 1, column: 0 })
     }
     if config.content_width == 0 { return .None }
-    let source = RowSource.Buffer(viewport.buffer)
     if top.column > 0 {
-        let previous = line_rows(source, mut cache, config, .Scroll, top.line, .Before(top.column))
+        let previous = viewport_row(viewport, mut cache, .Scroll, top.line, .Before(top.column))
         if previous is .Some(row) { return .Some(row_position(row)) }
         return .Some(RowPosition { line: top.line, column: 0 })
     }
     if top.line == 0 { return .None }
-    let row = line_rows(source, mut cache, config, .Scroll, top.line - 1, .Last)?
+    let line = top.line - 1
+    if viewport.markdown is .Some(rows) && block_kind(rows, line) is .Some(.Hidden(anchor)) {
+        line = anchor
+    }
+    let row = viewport_row(viewport, mut cache, .Scroll, line, .Last)?
     .Some(row_position(row))
 }
 
@@ -118,21 +128,28 @@ priv fn fill_edges(
 ) {
     while edges.height < viewport.config.height {
         let next = if edges.bottom is .Some(bottom) {
-            next_draw_row(.Buffer(viewport.buffer), mut cache, count, viewport.config, bottom)
+            next_view_row(viewport, mut cache, count, bottom)
         } else { top.clone() }
         let .Some(row) = next else { break }
         let physical = edges.height
-        note_edge(mut edges, row, physical, stop, last)
+        note_edge(viewport, mut edges, row, physical, stop, last)
         edges.height += 1
         edges.bottom = move next
     }
 }
 
-priv fn note_edge(mut edges: ViewEdges, row: LineSegment, physical: u64, stop: WalkStop, last: u64) {
+priv fn note_edge(
+    viewport: RowViewport,
+    mut edges: ViewEdges,
+    row: LineSegment,
+    physical: u64,
+    stop: WalkStop,
+    last: u64
+) {
     if row.line == last && row.last_segment { edges.final_row = .Some(physical) }
     match stop {
         .Visible(p) | .InMargin(p) | .LastVisible(p) | .HalfPageVisible(p) => {
-            if row.line == p.line && row.contains_cursor_col(p.column) { edges.cursor = .Some(physical) }
+            if row.line == p.line && viewport_contains_cursor(viewport, row, p.column) { edges.cursor = .Some(physical) }
         },
         .Distance | .FullPage | .Filled => {},
     }
@@ -188,14 +205,17 @@ priv fn slide_edges(
     } else if height == 1 {
         edges.bottom = top.clone()
     } else if edges.bottom is .Some(bottom) {
-        let source = RowSource.Buffer(viewport.buffer)
         edges.bottom = if bottom.row > 0 {
-            line_rows(source, mut cache, viewport.config, .Draw, bottom.line, .Index(bottom.row - 1))
+            viewport_row(viewport, mut cache, .Draw, bottom.line, .Index(bottom.row - 1))
         } else {
-            line_rows(source, mut cache, viewport.config, .Draw, bottom.line - 1, .Last)
+            let previous = bottom.line - 1
+            if viewport.markdown is .Some(rows) && block_kind(rows, previous) is .Some(.Hidden(anchor)) {
+                previous = anchor
+            }
+            viewport_row(viewport, mut cache, .Draw, previous, .Last)
         }
     }
-    note_edge(mut edges, row, 0, stop, last)
+    note_edge(viewport, mut edges, row, 0, stop, last)
 }
 
 priv fn shifted_edge(edge: Option<u64>, down: bool, height: u64) -> Option<u64> {
@@ -206,4 +226,30 @@ priv fn shifted_edge(edge: Option<u64>, down: bool, height: u64) -> Option<u64> 
     }
     if row + 1 >= height { return .None }
     .Some(row + 1)
+}
+
+priv fn first_view_row(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    count: u64,
+    top: RowPosition
+) -> Option<LineSegment> {
+    if viewport.markdown.is_none() {
+        return first_draw_row(.Buffer(viewport.buffer), mut cache, count, viewport.config, top)
+    }
+    let local = first_markdown_draw(viewport, mut cache, count, top)?
+    .Some(local.segment.clone())
+}
+
+priv fn next_view_row(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    count: u64,
+    top: LineSegment
+) -> Option<LineSegment> {
+    if viewport.markdown.is_none() {
+        return next_draw_row(.Buffer(viewport.buffer), mut cache, count, viewport.config, top)
+    }
+    let local = next_markdown_draw(viewport, mut cache, count, top)?
+    .Some(local.segment.clone())
 }
