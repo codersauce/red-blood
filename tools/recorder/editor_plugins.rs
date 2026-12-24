@@ -44,6 +44,9 @@ pub async fn play(mut editor: Editor, recording: &Recording, folder: &Path) -> a
     }
     // Plugins are told where red was started. The recordings of one process are played one after the other.
     std::env::set_current_dir(folder)?;
+    if use_config_folder(folder) {
+        editor.config_path = Config::config_dir().join("config.toml");
+    }
     editor.recorder.root = Some(folder.to_path_buf());
     editor.recorder.started = recording.start.folder.clone();
     let started = editor.record_before(|| Input::Plugins);
@@ -57,6 +60,33 @@ pub async fn play(mut editor: Editor, recording: &Recording, folder: &Path) -> a
     }
     core.runtime.deactivate_all().await
 }
+
+/// Packages are installed in red's config folder. A recording that has one doesn't share it. Red refuses this
+/// catalog's address before it connects, so a recording gives red the packages of a catalog itself.
+fn use_config_folder(folder: &Path) -> bool {
+    std::env::set_var("RED_PLUGIN_CATALOG_URL", "http://localhost/none.json");
+    let config = folder.join("config");
+    if !config.is_dir() {
+        std::env::remove_var("XDG_CONFIG_HOME");
+        return false;
+    }
+    std::env::set_var("XDG_CONFIG_HOME", config);
+    // Red looks for language servers. What this Mac has installed doesn't belong into a recording.
+    std::env::set_var("HOME", folder.join("home"));
+    for programs in ["bin", "home/.local/bin", "home/go/bin"] {
+        for file in std::fs::read_dir(folder.join(programs)).into_iter().flatten().flatten() {
+            let _ = std::fs::set_permissions(file.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755));
+        }
+    }
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", folder.join("bin").display()));
+    for name in ["RUSTUP_HOME", "CARGO_HOME"] {
+        std::env::set_var(name, folder.join("rust"));
+    }
+    true
+}
+
+/// The picker that shows that red prepares a package or looks for tools.
+const PROGRESS: i32 = 9_105;
 
 impl DetachedEditorCore {
     /// What a step's `result` says: "quit", or nothing.
@@ -73,9 +103,24 @@ impl DetachedEditorCore {
                 wait(milliseconds);
                 // Requests have numbers from 1. An open dialog's request has no end, so it can't be open here.
                 let waiting = |runtime: &Runtime| (1..2000).any(|id| runtime.request_plugin(RequestId::from_raw(id)).is_some());
+                // Work on packages holds the runtime until it has sent its result.
+                let works = |editor: &Editor, runtime: &Runtime| {
+                    runtime.holders() > 1 || editor.current_dialog.as_ref().and_then(|dialog| dialog.picker_id()) == Some(PROGRESS)
+                };
                 let began = Instant::now();
+                let worked = works(editor, runtime);
                 editor.service_background(screen, runtime).await?;
-                while waiting(runtime) || editor.plugin_registry.waits_for_programs() {
+                // A result can come right after the turn, and it can start more work. So it takes two quiet turns.
+                let mut quiet = !worked;
+                loop {
+                    if !waiting(runtime) && !editor.plugin_registry.waits_for_programs() && !works(editor, runtime) {
+                        if quiet {
+                            break;
+                        }
+                        quiet = true;
+                    } else {
+                        quiet = false;
+                    }
                     anyhow::ensure!(began.elapsed() < Duration::from_secs(10), "a request got no answer");
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     editor.service_background(screen, runtime).await?;

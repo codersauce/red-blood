@@ -261,7 +261,13 @@ impl Editor {
         let screen = self.recorded_rows();
         let graphics = graphics::sent(self);
         let state = self.recorded_state();
-        let files = self.recorded_files();
+        let mut files = self.recorded_files();
+        if !matches!(self.recorder.recording.as_ref().and_then(|r| r.steps.last()), Some(Step { input: Input::Answers(_), .. })) {
+            // Packages are installed in the background, and only `Input::Answers` waits for that.
+            let installs = |name: &String| name.starts_with("config/");
+            files.retain(|name, _| !installs(name));
+            files.extend(self.recorder.files.iter().filter(|(name, _)| installs(name)).map(|(name, text)| (name.clone(), text.clone())));
+        }
         let too_long = self.buffer_manager.iter().any(|b| b.contents().len() > MOST_TEXT);
         if too_long || files.len() > MOST_FILES {
             return self.recorder.give_up();
