@@ -98,6 +98,10 @@ priv struct Mailbox {
     priv notify_pending: bool = false
     priv finished: bool = false
     priv retired: bool = false
+    priv collected: bool = false
+    priv output_count: u64 = 0
+    priv stdout_error: Option<ReadError> = .None
+    priv stderr_error: Option<ReadError> = .None
 }
 
 priv struct State {
@@ -155,7 +159,18 @@ pub fn Service.start(
 ) -> Id needs { std.sys.Clock } fails { Error } {
     let now = std.sys.Clock.now()
     if spec.timeout_ns is .Some(limit) && (limit == 0 || limit > std.u64.MAX - now) { fail .Invalid }
-    fail todo.port<Error>("src/plugin/process.rs:175 ProcessManager::spawn")
+    validate_spec(service, mut spec)?
+    let id = Id { number: std.sync.next_unique_id() }
+    let deadline: Option<u64> = if spec.timeout_ns is .Some(duration) { Option.Some(now + duration) } else { .None }
+    let pending = Option.Some(move spec)
+    let recipient = share_recipient(wake)
+    let error = service.state.with { state =>
+        admit(mut state, id, deadline, mut pending, mut recipient)
+    }
+    if move recipient is .Some(handle) { std.sys.Waker.release(move handle) }
+    if error is .Some(reason) { fail reason }
+    service.wake.wake()
+    id
 }
 
 /// Reserve bytes and a message atomically, copy only accepted bytes, wake
@@ -164,12 +179,26 @@ pub fn Service.start(
 /// acceptance. Copy and dispose outside the lock, publish in ticket order.
 /// A write racing exit either fails here or gets an outcome.
 pub fn Service.write(service: Service, id: Id, bytes: [u8]) -> u64 fails { Error } {
-    fail todo.port<Error>("src/plugin/rpc.rs:350 enqueue and src/lsp/client.rs:347 request_tx")
+    let ticket = service.state.with_try { state =>
+        let .Some(index) = slot_index(state, id) else { fail Error.Gone }
+        reserve_write(mut state.slots[index], bytes.len())?
+    }
+    let copy = Option.Some(bytes.to_vec())
+    service.state.with { state =>
+        if slot_index(state, id) is .Some(index) {
+            publish_write(mut state.slots[index], ticket, mut copy)
+        }
+    }
+    service.wake.wake()
+    ticket
 }
 
 /// Seal immediately, send EOF after the last accepted byte. Needs no credit.
 pub fn Service.close_input(service: Service, id: Id) {
-    todo.port("src/language_tools/store.rs:313 drop(input)")
+    service.state.with { state =>
+        if slot_index(state, id) is .Some(index) { state.slots[index].sealed = true }
+    }
+    service.wake.wake()
 }
 
 /// Fetch without waiting. Decode saved remainders outside the lock before Closed
@@ -178,7 +207,10 @@ pub fn Service.close_input(service: Service, id: Id) {
 /// Return credit and wake the poller, including on the full-to-readable
 /// transition. Finished ends delivery but a pending launch or reap still occupies its slot.
 pub fn Service.next(service: Service, id: Id) -> Option<Event> fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:315 poll_events")
+    let event = take_event(service, id)?
+    if event is .Some(.Output { .. }) { service.wake.wake() }
+    if event is .Some(.Finished(_)) { forget_slot(service, id) }
+    move event
 }
 
 /// Out-of-band, idempotent. None selects Spec.stop, Kill can escalate.
@@ -187,13 +219,20 @@ pub fn Service.next(service: Service, id: Id) -> Option<Event> fails { Error } {
 /// An explicit stop committed before retirement overrides keep.
 /// Repeated requests cannot extend a deadline. Stale IDs do nothing.
 pub fn Service.stop(service: Service, id: Id, how: Option<Stop>) {
-    todo.port("src/editor/shell_command.rs:334 cancel_child")
+    request_stop(service, id, how, .None)
 }
 
 /// Discard queued output and kill a running or launching job regardless of keep.
 /// Probe before stopping a draining job. A natural exit needs only close and reap.
 pub fn Service.release(service: Service, id: Id) {
-    todo.port("src/plugin/process.rs:327 shutdown_plugin")
+    let discarded = service.state.with { state =>
+        if slot_index(state, id) is .Some(index) {
+            abandon(mut state.slots[index])
+        } else { (Vec.new<Event>(), Option<Buffered>.None, Option<Buffered>.None) }
+    }
+    let _ = move discarded
+    forget_slot(service, id)
+    service.wake.wake()
 }
 
 pub fn Service.counts(service: Service) -> Counts {
@@ -204,7 +243,8 @@ pub fn Service.counts(service: Service) -> Counts {
 /// at QUIT_GRACE_NS, then allow CLEANUP_NS total for drain and reap.
 /// Keep queued messages for next until close. Cutoff is explicit.
 pub fn Service.shutdown(service: Service) {
-    todo.port("src/plugin/process.rs:341 shutdown")
+    let first = service.state.with { state => !std.mem.replace(mut state.quitting, move true) }
+    if first { service.wake.wake() }
 }
 
 /// After joining serve, release shared wakes, close the poller.
@@ -228,10 +268,157 @@ pub fn Service.close(move service: Service) needs { std.sys.Poll } fails { Error
 /// run supplies Rejected, TimedOut or Cancelled and keeps a local sink error
 /// even if retirement won the race.
 priv fn request_stop(service: Service, id: Id, how: Option<Stop>, cause: Option<Error>) {
-    todo.port("src/editor/shell_command.rs:334 cancel and src/download.rs:7 reject body")
+    service.state.with { state =>
+        if slot_index(state, id) is .Some(index) {
+            commit_stop(mut state.slots[index], how, cause)
+        }
+    }
+    service.wake.wake()
 }
 
 /// serve has disposed of every local handle and reported any outstanding waits.
 priv fn check_joined(service: Service) {
     assert service.counts().programs == 0
+}
+
+priv fn slot_index(state: State, id: Id) -> Option<u64> {
+    state.slots.find_index { slot => slot.id == id }
+}
+
+// Only the worker removes its program. A consumer may discard the report earlier.
+priv fn forget_slot(service: Service, id: Id) {
+    let removed: Option<Mailbox> = service.state.with { state =>
+        if slot_index(state, id) is .Some(index) &&
+            state.slots[index].collected && state.slots[index].abandoned {
+            state.counts.slots -= 1
+            state.slots.try_remove(index)
+        } else { .None }
+    }
+    if move removed is .Some(slot) {
+        let Mailbox { wake, .. } = move slot
+        if move wake is .Some(handle) { std.sys.Waker.release(move handle) }
+    }
+}
+
+priv fn abandon(mut slot: Mailbox) -> (Vec<Event>, Option<Buffered>, Option<Buffered>) {
+    slot.sealed = true
+    slot.abandoned = true
+    slot.output_bytes = 0
+    slot.output_count = 0
+    (std.mem.take(mut slot.events), slot.stdout_remainder.take(), slot.stderr_remainder.take())
+}
+
+priv fn commit_stop(mut slot: Mailbox, how: Option<Stop>, cause: Option<Error>) {
+    if slot.retired || slot.finished { return }
+    let stop = how ?? slot.default_stop
+    if slot.stop.is_none() || stop is .Kill { slot.stop = .Some(stop) }
+    if slot.cause.is_none() {
+        slot.cause = cause
+        if cause.is_none() && stop is .Kill | .Interrupt(_) { slot.cause = .Some(.Cancelled) }
+    }
+    slot.sealed = true
+}
+
+priv fn reserve_write(mut slot: Mailbox, size: u64) -> u64 fails { Error } {
+    if slot.sealed { fail .Gone }
+    let .Pipe { messages, bytes, .. } = slot.input else { fail .Gone }
+    if size > bytes { fail .Invalid }
+    if slot.submitted - slot.written >= messages || size > bytes - slot.input_bytes { fail .Full }
+    slot.input_bytes += size
+    slot.writes.push(.None)
+    slot.submitted += 1
+    slot.submitted
+}
+
+priv fn publish_write(mut slot: Mailbox, ticket: u64, mut copy: Option<Vec<u8>>) {
+    // An active write has already left the queue. Count back from the newest ticket.
+    // Exit can settle this reservation while its caller is copying the bytes.
+    if ticket > slot.submitted { return }
+    let distance = slot.submitted - ticket
+    if distance < slot.writes.len() {
+        let index = slot.writes.len() - distance - 1
+        slot.writes[index] = copy.take()
+    }
+}
+
+priv fn validate_spec(service: Service, mut spec: Spec) fails { Error } {
+    if spec.events == 0 || spec.events > MAX_QUEUE_ITEMS ||
+        spec.event_bytes == 0 || spec.event_bytes > MAX_QUEUE_BYTES { fail .Invalid }
+    for output in [spec.stdout, spec.stderr] {
+        let size = message_bound(output)
+        if output != .Null && (size == 0 || size > spec.event_bytes) { fail .Invalid }
+    }
+    if spec.stdin is .Pipe { messages, bytes, write_timeout_ns } {
+        if messages == 0 || messages > MAX_QUEUE_ITEMS || bytes == 0 ||
+            bytes > MAX_QUEUE_BYTES || write_timeout_ns == .Some(0) { fail .Invalid }
+    }
+
+    check_metadata(mut spec)?
+    let environment = launch_environment(spec.env, service.environment)?
+    check_launch_size(spec, environment)?
+}
+
+// Charge spare capacity as well as the strings that reach exec. Even an
+// overridden variable occupies storage until the launch takes the spec.
+priv fn check_metadata(mut spec: Spec) fails { Error } {
+    let size = spec.argv.cap() * std.mem.size_of<std.bytes.Bytes>()
+    if spec.cwd.take() is .Some(path) {
+        let bytes = std.path.OsPath.into_bytes(move path)
+        size += bytes.cap() + 1
+        if size > MAX_LAUNCH_BYTES || has_nul(bytes) { fail .Invalid }
+        spec.cwd = .Some(std.path.OsPath.from_owned_bytes(move bytes))
+    }
+    for word in spec.argv {
+        size += word.cap() + 1
+        if size > MAX_LAUNCH_BYTES || has_nul(word) { fail .Invalid }
+    }
+    match spec.env {
+        .Inherit(entries) | .Replace(entries) => {
+            size += entries.cap() * std.mem.size_of<std.sys.EnvEntryBytes>()
+            if size > MAX_LAUNCH_BYTES { fail .Invalid }
+            for entry in entries {
+                size += entry.key.cap() + entry.value.cap() + 2
+                if size > MAX_LAUNCH_BYTES || has_nul(entry.key) || has_nul(entry.value) {
+                    fail .Invalid
+                }
+            }
+        }
+    }
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    std.bytes.find_byte_opt(bytes, 0).is_some()
+}
+
+priv fn message_bound(output: Output) -> u64 {
+    match output {
+        .Chunks => 1
+        .Null => 0
+        .Lsp => FRAME_BYTES
+        .Lines { limit, .. } | .Raw(limit) | .Tail(limit) => limit
+    }
+}
+
+priv fn admit(
+    mut state: State,
+    id: Id,
+    deadline: Option<u64>,
+    mut pending: Option<Spec>,
+    mut recipient: Option<std.sys.Waker>
+) -> Option<Error> {
+    if state.quitting { return .Some(.Gone) }
+    if state.slots.len() >= MAX_CHILDREN { return .Some(.Full) }
+    let .Some(policy) = pending.take() else { return .Some(.Invalid) }
+    let slot = Mailbox {
+        id, deadline, input: policy.stdin, default_stop: policy.stop,
+        event_limit: policy.events, byte_limit: policy.event_bytes,
+        sealed: policy.stdin == .Null, wake: recipient.take(),
+        launch: .Some(move policy), writes: [], submitted: 0, written: 0, input_bytes: 0,
+        events: [], output_bytes: 0, stdout_remainder: .None, stderr_remainder: .None,
+        stop: .None, abandoned: false
+    }
+    state.slots.push(move slot)
+    state.counts.slots += 1
+    state.counts.programs += 1
+    .None
 }

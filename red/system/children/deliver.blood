@@ -1,0 +1,176 @@
+// Mailbox delivery for src/plugin/process.rs and src/plugin/rpc.rs.
+// The consumer finishes decoding saved bytes after the worker closes a pipe.
+namespace red.system.children
+
+// Blood 0.0.20 loses live callback arguments across a loop containing fork.
+// Keep the caller's callback on the serving task and wake it from the poll worker.
+priv struct EditorWake {
+    priv handle: std.sys.Waker
+    priv pending: Atomic<bool>
+    priv done: Atomic<bool>
+}
+
+priv fn signal_editor(editor: EditorWake) {
+    editor.pending.store(true, .Release)
+    editor.handle.wake()
+}
+
+priv fn finish_notifications(editor: EditorWake) {
+    editor.done.store(true, .Release)
+    editor.handle.wake()
+}
+
+priv fn close_notifications(move editor: EditorWake) {
+    let EditorWake { handle, .. } = move editor
+    std.sys.Waker.release(move handle)
+}
+
+priv fn share_recipient(wake: Option<view std.sys.Waker>) -> Option<std.sys.Waker> {
+    if wake is .Some(handle) { return .Some(handle.share()) }
+    .None
+}
+
+// A dispatch holds its slot through collection, even after release or Pending.
+priv fn slot_number(state: State, id: Id) -> u64 {
+    slot_index(state, id) ?? state.slots.len()
+}
+
+/// Coalesce Written and reserve one control of each other kind per child or stream.
+/// Publish under the lock, then signal the recipient or notify the editor outside it.
+/// Never run a caller's sink or decode JSON here.
+priv fn notify_consumers(service: Service) -> bool {
+    let recipients: Vec<std.sys.Waker> = Vec.new_linear()
+    let editor = service.state.with { state =>
+        let needed = false
+        for i in 0..state.slots.len() {
+            if !state.slots[i].notify_pending { continue }
+            state.slots[i].notify_pending = false
+            if state.slots[i].abandoned { continue }
+            if state.slots[i].wake is .Some(wake) {
+                recipients.push(wake.share())
+            } else {
+                needed = true
+            }
+        }
+        needed
+    }
+    Vec.drain_with(move recipients) { move wake =>
+        wake.wake()
+        std.sys.Waker.release(move wake)
+    }
+    editor
+}
+
+priv fn publish(mut slot: Mailbox, move event: Event) {
+    if slot.finished { return }
+    if event is .Finished(_) { slot.finished = true }
+    if slot.abandoned { return }
+    slot.notify_pending = true
+    if event is .Output { message, .. } {
+        slot.output_bytes += message.bytes.len()
+        slot.output_count += 1
+    }
+    if event is .Written(_) {
+        let previous = slot.events.find_index { old => old is .Written(_) }
+        if previous is .Some(i) {
+            slot.events[i] = move event
+            return
+        }
+    }
+    slot.events.push(move event)
+}
+
+priv fn take_event(service: Service, id: Id) -> Option<Event> fails { Error } {
+    let saved: Option<Buffered> = .None
+    let event = service.state.with_try { state =>
+        let .Some(index) = slot_index(state, id) else { fail Error.Gone }
+        if state.slots[index].abandoned { fail Error.Gone }
+        pop_event(mut state.slots[index], mut saved)
+    }
+    let .Some(buffered) = saved else { return move event }
+    let .Some(.Closed { stream, leader, .. }) = event else { fail .Gone }
+    deliver_saved(service, id, stream, leader, move buffered)?
+}
+
+priv fn pop_event(mut slot: Mailbox, mut saved: Option<Buffered>) -> Option<Event> {
+    let .Some(event) = slot.events.try_remove(0) else { return .None }
+    if event is .Output { message, .. } {
+        slot.output_count -= 1
+        slot.output_bytes -= message.bytes.len()
+    }
+    if event is .Closed { stream, .. } {
+        saved = match stream {
+            .Stdout => slot.stdout_remainder.take()
+            .Stderr => slot.stderr_remainder.take()
+        }
+    }
+    if event is .Finished(_) {
+        let .Finished(report) = move event else { return .None }
+        slot.abandoned = true
+        let report = move report
+        report.stdout_error = slot.stdout_error.take()
+        report.stderr_error = slot.stderr_error.take()
+        return .Some(.Finished(move report))
+    }
+    .Some(move event)
+}
+
+priv fn deliver_saved(
+    service: Service,
+    id: Id,
+    stream: Stream,
+    leader: Option<std.sys.Exit>,
+    move buffered: Buffered
+) -> Option<Event> fails { Error } {
+    let message = decode_saved(mut buffered)
+    let saved = Option.Some(move buffered)
+    service.state.with_try { state =>
+        let .Some(index) = slot_index(state, id) else { fail Error.Gone }
+        if state.slots[index].abandoned { fail Error.Gone }
+        restore_closed(mut state.slots[index], stream, leader, mut saved, mut message)
+    }
+}
+
+priv fn decode_saved(mut buffered: Buffered) -> Option<Message> {
+    while !buffered.decoder.closed {
+        let bytes = buffered.suffix[buffered.offset..]
+        let turn = decode(mut buffered.decoder, bytes, true)
+        buffered.offset += turn.consumed
+        if buffered.ending.is_none() { buffered.ending = move turn.error }
+        if move turn.message is .Some(message) {
+            let message = move message
+            if buffered.ending.is_some() && buffered.decoder.output is .Raw(_) | .Tail(_) &&
+                message.boundary == .Complete {
+                message.boundary = .Partial
+            }
+            return .Some(move message)
+        }
+    }
+    .None
+}
+
+priv fn restore_closed(
+    mut slot: Mailbox,
+    stream: Stream,
+    leader: Option<std.sys.Exit>,
+    mut saved: Option<Buffered>,
+    mut message: Option<Message>
+) -> Option<Event> {
+    if message.take() is .Some(part) {
+        match stream {
+            .Stdout => slot.stdout_remainder = saved.take()
+            .Stderr => slot.stderr_remainder = saved.take()
+        }
+        slot.events.insert(0, .Closed { stream, leader, error: .None }) catch {
+            NotFound {} => { assert false }
+        }
+        return .Some(.Output { stream, message: move part })
+    }
+    let .Some(buffered) = saved.take() else { return .None }
+    let error = move buffered.ending
+    match stream {
+        .Stdout => slot.stdout_error = error.clone()
+        .Stderr => slot.stderr_error = error.clone()
+    }
+    .Some(.Closed { stream, leader, error })
+}

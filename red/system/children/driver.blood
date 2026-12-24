@@ -10,7 +10,9 @@ pub bundle Worker = { Host, std.tasks.Tasks }
 priv const PROBE_NS: u64 = 10_000_000
 
 priv struct Reader {
-    priv pipe: Option<Descriptor>
+    priv pipe: Option<Descriptor> = .None
+    priv registered: bool = false
+    priv ready: bool = false
     priv buffered: Buffered
     priv remaining: Option<u64> = .None
 }
@@ -25,13 +27,10 @@ priv struct Buffered {
 
 @derive(Copy)
 priv enum Phase {
-    Launching
     Running
     Grace { until: u64 }
     Killing { until: u64 }
     Pending
-    Draining
-    Snapshot
 }
 
 priv struct Child {
@@ -39,13 +38,21 @@ priv struct Child {
     priv group: Group
     priv end: End
     priv keep: bool
-    priv signal_allowed: bool
+    priv launching: bool = true
+    priv done: bool = false
+    priv signal_allowed: bool = true
+    priv input_registered: bool = false
+    priv writable: bool = false
+    priv interrupt_pending: bool = false
+    priv other_first: bool = false
+    priv retry_at: Option<u64> = .None
+    priv cleanup_error: Option<i32> = .None
     priv phase: Phase
     priv leader: Option<Leader>
     priv watch: Option<Descriptor>
     priv probe_at: Option<u64>
     priv input: Option<Descriptor>
-    priv writing: Vec<u8>
+    priv writing: Option<Vec<u8>>
     priv sent: u64
     priv write_deadline: Option<u64>
     priv stdout: Reader
@@ -60,6 +67,7 @@ priv struct LaunchTask {
 }
 
 priv struct Driver {
+    priv guard: std.sys.SigpipeGuard
     priv poller: std.sys.Poller
     priv ready: Vec<std.sys.PollEvent>
     priv first: u64 = 0
@@ -74,27 +82,124 @@ pub fn Service.serve(
     service: Service,
     notify: () -> ()
 ) -> Vec<Id> needs { Worker } fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:540 spawn_process_supervisor")
+    let poller = std.sys.Poll.open() catch { error => {
+        fail_setup(service, .Poll(error.kind))
+        if notify_consumers(service) { notify() }
+        fail .Poll(error.kind)
+    } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let handle = poller.waker(std.sys.Token { raw: 0 }) catch { error => {
+        fail_setup(service, .Poll(error.kind))
+        if notify_consumers(service) { notify() }
+        fail .Poll(error.kind)
+    } }
+    let editor = EditorWake { handle: move handle, pending: Atomic.new(false), done: Atomic.new(false) }
+    defer close_notifications(move editor)
+    scope {
+        let worker = fork { try drive_children(service, editor) }
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            let done = editor.done.load(.Acquire)
+            if editor.pending.swap(false, .AcqRel) { notify() }
+            if done { break }
+            let _ = std.sys.Poll.wait(mut poller, mut events, .None) catch { error => {
+                fail_worker(service, .Poll(error.kind))
+                0u64
+            } }
+        }
+        match move std.tasks.Task.join_ok(move worker) {
+            .Ok(ids) => move ids
+            .Err(error) => fail error
+        }
+    }
+}
+
+priv fn drive_children(
+    service: Service,
+    editor: EditorWake
+) -> Vec<Id> needs { Worker } fails { Error } {
+    defer finish_notifications(editor)
+    let driver = open_driver(service) catch { error => {
+        if notify_consumers(service) { signal_editor(editor) }
+        fail error
+    } }
+    scope {
+        let tasks: Vec<LaunchTask> = Vec.new_linear()
+        loop {
+            collect_launches(mut tasks, mut driver, service)
+            if dispatch_launch(mut driver, service) is .Some(id) {
+                let task = fork { launch_dispatched(service) }
+                tasks.push(LaunchTask { id, task: move task })
+            }
+            turn(mut driver, service)
+            if notify_consumers(service) { signal_editor(editor) }
+            if tasks.is_empty() && shutdown_complete(driver, service) { break }
+            wait_for_children(mut driver, service)
+        }
+        Vec.drain_with(move tasks) { move pending =>
+            let LaunchTask { id, task } = move pending
+            adopt_launch(mut driver, service, id, std.tasks.Task.join_ok(move task))
+        }
+    }
+    close_driver(service, move driver)
+}
+
+priv fn shutdown_complete(driver: Driver, service: Service) -> bool needs { std.sys.Clock } {
+    let .Some(end) = driver.quit_deadline else { return false }
+    if driver.children.len() != service.counts().programs { return false }
+    if driver.children.is_empty() { return true }
+    if std.sys.Clock.now() < end { return false }
+    for child in driver.children {
+        if !(child.phase is .Pending) { return false }
+    }
+    true
 }
 
 /// Take the poller once for serve or standalone run. On setup failure finish
 /// every admitted ID and restore the poller for close.
 priv fn open_driver(service: Service) -> Driver needs { Host } fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:540 start supervisor")
+    let queue = service.state.with { state => state.poller.take() }
+    let .Some(poller) = move queue else { fail .Gone }
+    let guard = std.sys.ignore_sigpipe_scoped() catch { error => {
+        restore_poller(service, move poller)
+        fail_setup(service, .Io(error.code))
+        fail .Io(error.code)
+    } }
+    Driver {
+        poller: move poller, guard: move guard, ready: [], children: Vec.new_linear(),
+        quit_deadline: .None
+    }
 }
 
 /// Reserve one unclaimed dispatch slot and copy only transport policy into Child.
 /// In serve, fork { launch_dispatched(service) } and store the task with this ID.
 /// Standalone run calls launch_dispatched directly.
 priv fn dispatch_launch(mut driver: Driver, service: Service) -> Option<Id> {
-    todo.port("src/plugin/process.rs:175 reserve launch")
+    let reserved: Option<Child> = service.state.with { state =>
+        reserve_launch(mut state)
+    }
+    let .Some(child) = move reserved else { return .None }
+    let id = child.id
+    driver.children.push(move child)
+    .Some(id)
 }
 
 /// Take the spec, clear dispatch and wake before spawning so launches can overlap.
 /// Skip a cancelled launch if possible. Mark launch_ready and wake again on
 /// either outcome, returning all linear handles through the task.
 priv fn launch_dispatched(service: Service) -> Result<Pipes, Error> needs { Host } {
-    .Err(todo.port<Error>("src/plugin/process.rs:197 spawn"))
+    let now = std.sys.Clock.now()
+    let (id, spec, cancelled) = service.state.with { state =>
+        take_dispatch(mut state, now)
+    }
+    service.wake.wake()
+    let result: Result<Pipes, Error> = if cancelled { .Err(.Cancelled) } else { try launch(service, spec) }
+    service.state.with { state =>
+        let index = slot_number(state, id)
+        state.slots[index].launch_ready = true
+    }
+    service.wake.wake()
+    move result
 }
 
 /// Join only ready tasks, in any order, and adopt each result once.
@@ -104,7 +209,19 @@ priv fn collect_launches(
     mut driver: Driver,
     service: Service
 ) needs { Worker } {
-    todo.port("src/plugin/process.rs:540 collect started children")
+    let i: u64 = 0
+    while i < tasks.len() {
+        let id = tasks[i].id
+        let ready = service.state.with { state => state.slots[slot_number(state, id)].launch_ready }
+        if !ready {
+            i += 1
+            continue
+        }
+        let .Some(pending) = tasks.try_remove(i) else { break }
+        let LaunchTask { task, .. } = move pending
+        let result = std.tasks.Task.join_ok(move task)
+        adopt_launch(mut driver, service, id, move result)
+    }
 }
 
 /// Take the result and publish Started or a launch error unless already finished.
@@ -113,169 +230,267 @@ priv fn adopt_launch(
     mut driver: Driver,
     service: Service,
     id: Id,
-    mut result: Option<Result<Pipes, Error>>
+    move outcome: Result<Pipes, Error>
 ) needs { Host } {
-    todo.port("src/plugin/process.rs:540 supervise child")
+    let index = driver.children.find_index { child => child.id == id } ?? driver.children.len()
+    driver.children[index].launching = false
+    service.state.with { state =>
+        let i = slot_number(state, id)
+        state.slots[i].launch_ready = false
+        if outcome is .Ok(_) { publish(mut state.slots[i], .Started) }
+    }
+    match move outcome {
+        .Err(error) => {
+            driver.children[index].report.error = .Some(error)
+            driver.children[index].report.cleanup = .NeverStarted
+        }
+        .Ok(pipes) => {
+            let Pipes { leader, input, output, errors } = move pipes
+            install_pipe(mut driver.children[index].input, move input)
+            install_pipe(mut driver.children[index].stdout.pipe, move output)
+            install_pipe(mut driver.children[index].stderr.pipe, move errors)
+            let owner = std.mem.replace(mut driver.children[index].leader, move .Some(move leader))
+            if move owner is .Some(token) {
+                let Leader { .. } = move token
+                assert false
+            }
+            watch_leader(mut driver.poller, service, mut driver.children[index])
+        }
+    }
 }
 
 /// Rotate ready children, advancing each stream by at most CHUNK_BYTES per turn.
 /// Check deadlines and requests even without readiness, then publish and wake.
 /// Cancellation or poll failure starts shutdown and records the cause in Finished.
-priv fn turn(mut driver: Driver, service: Service, notify: () -> ()) needs { Host } {
-    todo.port("src/plugin/process.rs:549 supervisor loop")
+priv fn turn(mut driver: Driver, service: Service) needs { Host } {
+    if std.tasks.scope_cancelled() { fail_worker(service, .Cancelled) }
+    let now = std.sys.Clock.now()
+    if driver.quit_deadline.is_none() && service.state.with({ state => state.quitting }) {
+        driver.quit_deadline = .Some(now.saturating_add(QUIT_GRACE_NS + CLEANUP_NS))
+    }
+
+    let count = driver.children.len()
+    for n in 0..count {
+        let i = (driver.first + n) % count
+        let quit = driver.quit_deadline
+        advance_child(mut driver.poller, service, mut driver.children[i], driver.ready, now, quit)
+    }
+    driver.ready.clear()
+    let i = count
+    while i > 0 {
+        i -= 1
+        if driver.children[i].done && driver.children.try_remove(i) is .Some(child) {
+            dispose_child(mut driver.poller, service, move child)
+        }
+    }
+    if count > 0 { driver.first = (driver.first + 1) % count }
 }
 
 /// Recheck dispatch, launch results, credits and buffered work before sleeping.
 /// Poll.wait is the only wait, bounded by the earliest Clock deadline or wake.
 /// Standalone run returns to its caller before waiting if delivery or writing can progress.
 priv fn poll_children(mut driver: Driver, service: Service) needs { Host } fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:549 wait for work")
-}
-
-/// Deregister idle stdin, paused reads including HUP, and completed watches.
-/// Match tokens by ID and stream even within one batch so reused FDs cannot see stale events.
-priv fn update_interest(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut child: Child
-) needs { Host } fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:549 select ready streams")
-}
-
-/// Advance the oldest published ticket and acknowledge only whole writes.
-/// Retry EINTR/EAGAIN later, but close and deregister immediately on permanent failure.
-/// EPIPE preserves diagnostics and status, while a write timeout also requests Kill.
-priv fn write_input(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut child: Child,
-    now: u64
-) needs { Host } {
-    todo.port("src/plugin/rpc.rs:746 write_messages")
-}
-
-/// Reserve credit for a whole message before decoding and retain the untouched suffix.
-/// Tail can evict without credit until EOF, and Null produces no events.
-/// Probe before Closed so LSP can distinguish exit from a live peer closing stdout.
-priv fn read_output(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut child: Child,
-    stream: Stream
-) needs { Host } {
-    todo.port("src/plugin/process.rs:413 read output and src/lsp/client.rs:741 try_wait")
-}
-
-/// Coalesce Written and reserve one control of each other kind per child or stream.
-/// Publish under the lock, then signal the recipient or notify the editor outside it.
-/// Never run a caller's sink or decode JSON here.
-priv fn notify_consumers(service: Service, notify: () -> ()) {
-    todo.port("src/plugin/process.rs:315 poll_events")
-}
-
-/// Hold WatchedSpawn through kqueue creation and FD_CLOEXEC on Darwin.
-/// Arm NOTE_EXIT or a close-on-exec pidfd, then probe immediately.
-/// Close failed watches, including ESRCH or denied pidfd, and retry unwatched
-/// leaders with waitid every PROBE_NS.
-priv fn watch_leader(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut child: Child
-) needs { Host } {
-    todo.port("src/plugin/process.rs:549 watch child")
-}
-
-/// Probe only this PID with zeroed waitid(P_PID, WEXITED | WNOHANG | WNOWAIT).
-/// Save status without reaping, seal stdin and settle outstanding tickets on exit.
-/// ECHILD loses ownership and forbids further signals.
-priv fn probe_leader(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut child: Child
-) needs { Host } {
-    todo.port("src/lsp/client.rs:741 child.try_wait")
-}
-
-/// On natural Leader exit sample FIONREAD once on each open pipe before reading
-/// either, regardless of mailbox credit. Drained leaves the leader pinned until
-/// both outputs close, even when descendants keep them open.
-priv fn begin_drain(service: Service, mut child: Child) needs { Host } {
-    todo.port("src/plugin/process.rs:549 leader exit")
-}
-
-/// Append at most the sampled count to the saved suffix over fair nonblocking
-/// turns, then close without waiting for EOF or taking later writes.
-/// Retry short reads and EINTR, reporting a failed count or missing bytes as a stream error.
-priv fn read_snapshot(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut reader: Reader
-) needs { Host } {
-    todo.port("src/plugin/process.rs:549 collect final output")
-}
-
-/// Close and move the decoder and unread suffix to next even with a full mailbox.
-/// End the snapshot as logical EOF, preserving partial messages, or report CutOff
-/// on a forced drain deadline and mark interrupted captures Partial.
-priv fn finish_output(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut child: Child,
-    stream: Stream,
-    error: Option<ReadError>
-) needs { Host } {
-    todo.port("src/lsp/client.rs:481 truncated frame and src/plugin/process.rs:549 drain")
-}
-
-/// Check explicit stops and limits before release or quit, probing before deciding
-/// whether the leader ended naturally. On quit spare only an already-ended keep job
-/// and snapshot its outputs, otherwise start the configured stop with capped grace.
-priv fn apply_requests(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut child: Child,
-    now: u64,
-    quit_deadline: Option<u64>
-) needs { Host } {
-    todo.port("src/plugin/process.rs:341 shutdown and src/editor/shell_command.rs:334 cancel")
-}
-
-/// Kill immediately, interrupt then wait, or flush and close stdin within Finish grace.
-/// Pin an Own leader through the final group kill even if it exits during grace.
-/// Cap drain and reap by CLEANUP_NS after escalation, shortening to the quit deadline.
-priv fn advance_stop(
-    mut poller: std.sys.Poller,
-    service: Service,
-    mut child: Child,
-    now: u64
-) needs { Host } {
-    todo.port("src/editor/shell_command.rs:334 cancel_child and src/plugin/rpc.rs:1007 grace")
-}
-
-/// Signal -pid for Own and only pid for Shared while the token is waitable.
-/// Skip exited Shared leaders and treat ESRCH as gone.
-/// Never signal after a successful final kill or retirement.
-priv fn signal_child(mut child: Child, signal: i32) needs { Host } fails { Error } {
-    fail todo.port<Error>("src/language_tools/store.rs:285 signal process group")
-}
-
-/// Serialize retirement against stop under the mailbox lock before disabling signals.
-/// Natural completion sends no signal. Use waitpid(pid, WNOHANG) outside the lock
-/// and retain the token on EINTR or a delayed reap.
-priv fn reap_leader(service: Service, mut child: Child) needs { Host } {
-    todo.port("src/plugin/process.rs:567 child.wait")
-}
-
-/// Publish Finished once after both outputs, keeping the first cause and status.
-/// At cutoff report Pending for a late launch, failed kill or delayed reap and
-/// retry outstanding cleanup every PROBE_NS while serving.
-priv fn finish_child(service: Service, mut child: Child, now: u64) needs { Host } {
-    todo.port("src/plugin/rpc.rs:1046 reap timeout")
+    let deadline = driver.quit_deadline
+    // A stalled native launch still has a wake. Once all cutoffs have
+    // been applied, a past quit deadline must not cause a busy loop.
+    let joining = due(deadline, std.sys.Clock.now()) &&
+        driver.children.find_index({ child => child.launching }).is_some()
+    if joining { deadline = .None }
+    for child in mut driver.children {
+        update_interest(mut driver.poller, service, mut child)?
+        deadline = child_deadline(child, deadline)
+        if !(child.phase is .Pending) { deadline = earlier(deadline, driver.quit_deadline) }
+    }
+    deadline = service.state.with { state =>
+        state.counts.waits += 1
+        mailbox_deadline(state, deadline)
+    }
+    let timeout: Option<u64> = if deadline is .Some(at) {
+        .Some(at.saturating_sub(std.sys.Clock.now()))
+    } else { .None }
+    let _ = std.sys.Poll.wait(mut driver.poller, mut driver.ready, timeout) catch {
+        error => fail .Poll(error.kind)
+    }
 }
 
 /// After joining launches, take the driver, close all child descriptors and
 /// restore the poller. Consume outstanding leader tokens without further
 /// signals and return their IDs, leaving the system to reap after red exits.
-priv fn close_driver(service: Service, mut driver: Option<Driver>) -> Vec<Id> needs { Host } {
-    todo.port("src/plugin/process.rs:341 finish shutdown")
+priv fn close_driver(service: Service, move active: Driver) -> Vec<Id> needs { Host } {
+    let Driver { poller, guard, children, .. } = move active
+    let poller = move poller
+    let pending: Vec<Id> = []
+    Vec.drain_with(move children) { move child =>
+        pending.push(child.id)
+        dispose_child(mut poller, service, move child)
+    }
+    std.sys.SigpipeGuard.restore(move guard)
+    restore_poller(service, move poller)
+    move pending
+}
+
+priv fn restore_poller(service: Service, move poller: std.sys.Poller) {
+    let queue = Option.Some(move poller)
+    service.state.with { state => std.mem.swap(mut state.poller, mut queue) }
+    assert queue.is_none()
+}
+
+priv fn fail_setup(service: Service, error: Error) {
+    service.state.with { state =>
+        state.quitting = true
+        for slot in mut state.slots {
+            let report = empty_report()
+            report.error = .Some(error)
+            let (failed, _) = fail_writes(mut slot, error)
+            if failed { report.input_error = .Some(error) }
+            slot.collected = true
+            publish(mut slot, .Finished(move report))
+        }
+        state.counts.programs = 0
+    }
+}
+
+priv fn fail_worker(service: Service, error: Error) {
+    service.state.with { state =>
+        state.quitting = true
+        for slot in mut state.slots {
+            commit_stop(mut slot, .Some(.Kill), .Some(error))
+        }
+    }
+}
+
+priv fn empty_report() -> Completion {
+    Completion {
+        status: .None, error: .None, input_error: .None, stdout_error: .None,
+        stderr_error: .None, cleanup: .NeverStarted
+    }
+}
+
+priv fn reserve_launch(mut state: State) -> Option<Child> {
+    if state.dispatch.is_some() { return .None }
+    for i in 0..state.slots.len() {
+        if state.slots[i].launch is .Some(spec) {
+            let id = state.slots[i].id
+            state.dispatch = .Some(id)
+            return .Some(Child {
+                id, group: spec.group, end: spec.end, keep: spec.keep, phase: .Running,
+                leader: .None, watch: .None, probe_at: .None, input: .None,
+                writing: .None, sent: 0, write_deadline: .None,
+                stdout: new_reader(spec.stdout), stderr: new_reader(spec.stderr),
+                report: empty_report()
+            })
+        }
+    }
+    .None
+}
+
+priv fn take_dispatch(mut state: State, now: u64) -> (Id, Spec, bool) {
+    let .Some(id) = state.dispatch.take() else { return unreachable_dispatch() }
+    let i = slot_number(state, id)
+    let .Some(spec) = state.slots[i].launch.take() else { return unreachable_dispatch() }
+    let (stop, abandoned) = requested_stop(mut state.slots[i], now)
+    let cancelled = abandoned || stop is .Some(.Kill) | .Some(.Interrupt(_))
+    (id, move spec, cancelled)
+}
+
+priv fn unreachable_dispatch() -> (Id, Spec, bool) {
+    assert false
+    (Id { number: 0 }, Spec { argv: [] }, true)
+}
+
+priv fn advance_child(
+    mut poller: std.sys.Poller,
+    service: Service,
+    mut child: Child,
+    ready: [std.sys.PollEvent],
+    now: u64,
+    quit: Option<u64>
+) needs { Host } {
+    if !child.launching && child.leader.is_none() && child.report.cleanup is .NeverStarted {
+        close_input_pipe(mut poller, service, mut child, .Cancelled)
+        finish_child(service, mut child, false)
+        return
+    }
+    let exit_ready = mark_ready(mut child, ready)
+    if exit_ready || due(child.probe_at, now) { probe_leader(mut poller, service, mut child) }
+    apply_requests(mut poller, service, mut child, now, quit)
+    advance_stop(mut poller, service, mut child, now)
+    if !child.launching {
+        write_input(mut poller, service, mut child, now)
+        let first: Stream = if child.other_first { .Stderr } else { .Stdout }
+        let second: Stream = if child.other_first { .Stdout } else { .Stderr }
+        read_output(mut poller, service, mut child, first)
+        read_output(mut poller, service, mut child, second)
+        child.other_first = !child.other_first
+    }
+    if due(quit, now) || cutoff(child, now) {
+        close_input_pipe(mut poller, service, mut child, .Cancelled)
+        finish_output(mut poller, service, mut child, .Stdout, .Some(.CutOff))
+        finish_output(mut poller, service, mut child, .Stderr, .Some(.CutOff))
+    }
+    reap_leader(service, mut child)
+    let expired = due(quit, now) || cutoff(child, now)
+    finish_child(service, mut child, expired)
+}
+
+priv fn wait_for_children(mut driver: Driver, service: Service) needs { Host } {
+    poll_children(mut driver, service) catch { error => fail_worker(service, error) }
+}
+
+priv fn due(time: Option<u64>, now: u64) -> bool {
+    time is .Some(at) && at <= now
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(left) = a else { return b }
+    let .Some(right) = b else { return a }
+    .Some(std.num.min(left, right))
+}
+
+priv fn child_deadline(child: Child, limit: Option<u64>) -> Option<u64> {
+    let deadline = earlier(limit, child.probe_at)
+    deadline = earlier(deadline, child.retry_at)
+    deadline = earlier(deadline, child.write_deadline)
+    match child.phase {
+        .Grace(until) | .Killing(until) => deadline = earlier(deadline, .Some(until))
+        .Pending | .Running => ()
+    }
+    if child.stdout.ready || child.stderr.ready || child.writable { return .Some(0) }
+    deadline
+}
+
+priv fn mailbox_deadline(state: State, limit: Option<u64>) -> Option<u64> {
+    let deadline = limit
+    for slot in state.slots {
+        if slot.launch_ready || (state.dispatch.is_none() && slot.launch.is_some()) {
+            return .Some(0)
+        }
+        if !slot.finished { deadline = earlier(deadline, slot.deadline) }
+    }
+    deadline
+}
+
+priv fn dispose_child(
+    mut poller: std.sys.Poller,
+    service: Service,
+    move child: Child
+) needs { Host } {
+    let id = child.id
+    let pending = !child.done
+    let Child { input, watch, stdout, stderr, leader, .. } = move child
+    let Reader { pipe: output, .. } = move stdout
+    let Reader { pipe: errors, .. } = move stderr
+    drop_pipe(mut poller, service, move input)
+    drop_pipe(mut poller, service, move watch)
+    drop_pipe(mut poller, service, move output)
+    drop_pipe(mut poller, service, move errors)
+    consume_leader(move leader)
+    if pending {
+        service.state.with { state =>
+            let i = slot_number(state, id)
+            state.slots[i].collected = true
+            state.counts.programs -= 1
+        }
+    }
+    forget_slot(service, id)
 }
