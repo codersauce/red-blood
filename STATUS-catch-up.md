@@ -4,7 +4,7 @@ On branch `catch-up` in `~/code/red-port.catch-up`. The first session owns `STAT
 
 **Ready to merge:** nothing yet. N1 needs the new pin at the same time, see "Before the merge".
 
-**Now:** N1 to N9 of `CATCHUP.md` are done. First come the audit's points for the core, on a branch of their own, `audit-core`: B4 (tables in Markdown one row too high) and A3 (`--process-editor-replace`), then the rest that I agreed on with the adviser.
+**Now:** N1 to N9 of `CATCHUP.md` are done. The audit's points for the core come first, agreed with the adviser, on branches of their own from `main`. **PR 4** (`audit-core`) has B4 and A3. The next branch gets `:w ~bob/x`, B12, B13 and the completions for PowerShell and Elvish, then come B14, B2, A4, B15, B16 and B17.
 
 **Next:** the W rows, as their owners merge, and the new pin.
 
@@ -50,3 +50,10 @@ The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session c
 ## For the user
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
+
+## Differences found while recording Markdown under a window's bar
+
+Neither depends on the bar. `bars.jsonl` leaves them out, and nobody has decided about them yet.
+
+- After `G` onto a last line that wraps, red tells plugins `viewport_top` from before its last scroll, the port the final one.
+- With hidden markup, five rows of text and `scrolloff` 3, red keeps `skipcol` 55 after `}` in one session, the port 0. The screen is the same.
