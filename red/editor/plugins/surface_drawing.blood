@@ -23,10 +23,19 @@ priv struct PanelFrame {
 /// and prepare the panel layer. No host services enter pure composition.
 priv fn prepare_plugin_surfaces(
     mut editor: Editor,
-    mut frame: Frame,
-    services: Services
+    mut panels: Option<PanelFrame>,
+    store: red.syntax.highlighter.LanguageStore
 ) needs { PluginRequests } {
-    todo.port("src/editor/rendering.rs:1429 apply_panel_layout")
+    apply_panel_layout(mut editor.screen)
+    provide { red.filetype.FileFacts.LocalFiles } {
+        refresh_surface_colors(mut editor.screen, editor.themes, store, mut editor.syntax.work)
+    }
+
+    // A row plan cannot erase a dock that used to cover other rows.
+    let previous = if panels is .Some(layer) { layer.coverage.clone() } else { [] }
+    prepare_panel_frame(mut editor.screen, editor.themes.theme, editor.settings.config.window_borders_ascii, mut panels)
+    let changed = if panels is .Some(layer) { layer.coverage != previous } else { !previous.is_empty() }
+    if changed { note_change(mut editor.changes, .Layout) }
 }
 
 /// After layout and before projecting the cursor, prepare presented panes
@@ -38,7 +47,23 @@ priv fn prepare_panel_frame(
     use_ascii: bool,
     mut panels: Option<PanelFrame>
 ) needs { red.plugin.PanelFrameServices } {
-    todo.port("src/editor/rendering.rs:1465 render")
+    let width = screen.size.0.to_u64()
+    let height = screen.size.1.to_u64()
+    let coverage = panel_frame_coverage(screen.panels, width, height)
+    if coverage.is_empty() {
+        panels = .None
+        return
+    }
+
+    let buffer = if panels.take() is .Some(previous) {
+        let grid = move previous.buffer
+        grid.reset(width, height, theme.style)
+        grid
+    } else { red.ui.RenderBuffer.new(width, height, theme.style) }
+    let active = active_panel_dividers(screen)
+    screen.panels.render_with_active_dividers(mut buffer, theme, active, use_ascii)
+    let cursor = screen.panels.focused_text_panel_cursor_position(width, height)
+    panels = .Some(PanelFrame { buffer: move buffer, coverage: move coverage, cursor })
 }
 
 /// After separators and before status, copy covered cells on repainted rows
@@ -48,7 +73,18 @@ priv fn render_prepared_panels(
     rows: PaintRows,
     mut buffer: red.ui.RenderBuffer
 ) {
-    todo.port("src/editor/rendering.rs:1484 render_with_active_dividers")
+    for rect in panels.coverage {
+        let right = std.num.min(buffer.width, rect.x + rect.width)
+        let bottom = std.num.min(buffer.height, rect.y + rect.height)
+        for y in rect.y..bottom {
+            if !paints_row(rows, y) { continue }
+            for x in rect.x..right {
+                let source = y * panels.buffer.width + x
+                buffer.cells[y * buffer.width + x] = panels.buffer.cells[source].clone()
+            }
+        }
+    }
+    buffer.shortcut_help_regions.append_cloned(panels.buffer.shortcut_help_regions)
 }
 
 /// A modal workspace replaces editor chrome but remains below dialogs and
@@ -59,12 +95,18 @@ priv fn render_workspace(
     icons: red.theme.PickerIconsConfig,
     mut buffer: red.ui.RenderBuffer
 ) {
-    todo.port("src/editor/rendering.rs:1497 render")
+    if !workspace.is_active() { return }
+    buffer.shortcut_help_regions.clear()
+    workspace.render(mut buffer, theme, icons)
+    let (context, _) = workspace.shortcut_actions()
+    for help in mut buffer.shortcut_help_regions { help.context = context.clone() }
 }
 
 /// A visible overlay or dialog over reserved docks prevents window-only paint.
 priv fn has_docked_panels(screen: Screen) -> bool {
-    todo.port("src/editor/rendering.rs:1633 has_docked_panels")
+    let width = screen.size.0.to_u64()
+    screen.panels.reserved_left_width(width) > 0 || screen.panels.reserved_right_width(width) > 0
+        || screen.panels.reserved_top_height() > 0 || screen.panels.reserved_bottom_height() > 0
 }
 
 /// Refresh text block styles on theme installation. Rebuild workspace
@@ -75,7 +117,15 @@ priv fn refresh_surface_colors(
     store: red.syntax.highlighter.LanguageStore,
     mut work: red.filetype.Work
 ) needs { red.plugin.WorkspaceHighlighting } {
-    todo.port("src/editor.rs:25555 install_theme")
+    let change = screen.surface_color_change
+    if change == .None { return }
+    let highlighter = take_surface_highlighter(mut screen, themes)
+    if change == .Theme {
+        screen.panels.rehighlight_text_panels(mut highlighter, store)
+    }
+    screen.workspace.update_theme(mut highlighter, store, mut work)
+    screen.surface_highlighter = .Some(move highlighter)
+    screen.surface_color_change = .None
 }
 
 /// Lend the theme mapping to a content update by taking it out of Screen.
@@ -84,10 +134,60 @@ priv fn take_surface_highlighter(
     mut screen: Screen,
     themes: Themes
 ) -> red.syntax.highlighter.Highlighter {
-    todo.port("src/editor.rs:25555 install_theme")
+    let cached = screen.surface_highlighter.take()
+    if screen.surface_color_change != .Theme && move cached is .Some(highlighter) {
+        return move highlighter
+    }
+    red.syntax.highlighter.Highlighter.new(themes.theme)
 }
 
 /// Poll independently of overlay animation. Only a changed tick needs paint.
 priv fn poll_panel_animation(mut screen: Screen, mut changes: Changes) needs { std.sys.Clock } {
     if screen.panels.poll_animation() { note_change(mut changes, .Everything) }
+}
+
+// The status and command rows never belong to a panel.
+priv const PANEL_CHROME_ROWS: u64 = 2
+
+// Placements are private to the manager. Its reservations include the
+// dividers. Hit testing distinguishes hidden and zoomed presentations,
+// which retain the same logical reservations as docked panes.
+priv fn panel_frame_coverage(
+    manager: red.plugin.PanelManager,
+    width: u64,
+    height: u64
+) -> Vec<red.ui.ScreenRect> {
+    let content = height.saturating_sub(PANEL_CHROME_ROWS)
+    if width == 0 || content == 0 { return [] }
+    if manager.panel_at_position(0, 0, width, height) is .Some(first) {
+        if first.width == width && first.height == content {
+            return [red.ui.ScreenRect { x: 0, y: 0, width, height: content }]
+        }
+    } else if manager.panel_at_position(width - 1, content - 1, width, height).is_none() {
+        return []
+    }
+
+    let top = std.num.min(content, manager.reserved_top_height())
+    let bottom = std.num.min(content - top, manager.reserved_bottom_height())
+    let middle = content - top - bottom
+    let left = std.num.min(width, manager.reserved_left_width(width))
+    let right = std.num.min(width - left, manager.reserved_right_width(width))
+    let areas: Vec<red.ui.ScreenRect> = []
+    if top > 0 { areas.push(.{ x: 0, y: 0, width, height: top }) }
+    if bottom > 0 { areas.push(.{ x: 0, y: content - bottom, width, height: bottom }) }
+    if middle > 0 && left > 0 { areas.push(.{ x: 0, y: top, width: left, height: middle }) }
+    if middle > 0 && right > 0 { areas.push(.{ x: width - right, y: top, width: right, height: middle }) }
+    move areas
+}
+
+priv fn active_panel_dividers(screen: Screen) -> Vec<str> {
+    let ids: Vec<str> = []
+    if screen.divider_drag is .Some(drag) && drag.target is .Panel { id, .. } {
+        ids.push(id.clone())
+    }
+    if screen.pane_resize_mode is .Some(mode) {
+        if mode.vertical is .Some(.Panel { id, .. }) { ids.push(id.clone()) }
+        if mode.horizontal is .Some(.Panel { id, .. }) { ids.push(id.clone()) }
+    }
+    move ids
 }
