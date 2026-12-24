@@ -2,7 +2,7 @@
 
 On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, in the night.
 
-**Ready to merge: dc778f0** (with `main` at c35573e in it). It repairs what Ada's review found in loading plugins. The full check ran on exactly this commit, on macOS and Linux. What fails is known: the four plugin tests that wait for `red plugin test`, `edits` (question 1), `damaged_reports` (the second session's question), and Markdown and pictures (phase 8).
+**Ready to merge: dc778f0** (with `main` at c35573e in it). It repairs what Ada's review found in loading plugins. The full check ran on exactly this commit on macOS. **On Linux, `red/editor` was cut off without a result,** by the limit for time or memory, and in my check before that too. Everything else ran there. What fails is known: the four plugin tests that wait for `red plugin test`, `edits` (question 1), `damaged_reports` (the second session's question), and Markdown and pictures (phase 8).
 
 **Merged into `main`:** 7f54101. The program loads plugins, still without the repairs in dc778f0.
 
