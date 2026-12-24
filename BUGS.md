@@ -311,6 +311,13 @@ Read in the code by Ada, not tried in red.
 - **Status:** confirmed for the function, but red's settings don't run into it. They're written with `toml_edit`, which turns every `\r\n` into `\n` first.
 - **The port** keeps the line endings as they are. Found by Ada in the job `signatures-system`.
 
+### red 0.17.0: plugins don't hear when a long line scrolls the window sideways
+
+- **Where:** `ensure_cursor_visible` in `src/editor.rs:28494` moves the window while red draws. For keys, red draws after `notify_editor_event_changes` (line 7644) has told the plugins.
+- **What happens:** with `wrap = false`, `$` in a long line scrolls the text sideways, but there's no `viewport:changed`. Plugins also keep reading the old `vleft`, until something else refreshes it.
+- **Status:** confirmed by a recording.
+- **The port** sends the event, with the right column.
+
 ### red 0.17.0: a package that's replaced at the wrong moment gets another one's approval, or is removed
 
 - **Where:** `Action::PluginManagerTrustConsent` in `src/editor/package_actions.rs:381`, and `apply_plugin_manager_operation` in `src/editor.rs:341`.

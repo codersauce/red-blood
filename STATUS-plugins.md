@@ -9,10 +9,11 @@ On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session own
 **Now:** `phase-7-packages`, two parts that go to `main` together, as soon as PR #3 (`phase-6-reload`) is there. That branch is merged in already.
 
 - **The screens of the package manager and of the language tools.** Ada's seven findings are fixed. 46 of the 47 recorded sessions match Rust red in every step. The last one is question 1 below.
-- **What plugins ask of language servers:** symbols, references, inlay hints, and the four plain actions such as hover. All 22 recorded sessions match, with 815 steps. Ada reviews it.
+- **What plugins ask of language servers:** symbols, references, inlay hints, and the four plain actions such as hover. All 24 recorded sessions match, with 939 steps. Ada's seven findings are fixed.
+- **`:plugin-status` works now.** Its screen was there, but the command still said that it isn't ported, and long paths in it wrapped in other places. Eight new sessions, 1,176 steps.
 - **A gap from before is closed:** after `o` or `O`, plugins only heard of the text. Now they also hear of the mode and the cursor, as in Rust red.
 
-**Next:** what's left of phase 7: `.FilePicker`, the old sessions that packages brought along, and the last places that still say "not ported yet".
+**Next:** what's left of phase 7: the old sessions that packages brought along, and the last places that still say "not ported yet".
 
 ## Files I'm changing
 
@@ -68,6 +69,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **I corrected my recording of a program's storage.** It couldn't show that a plugin removed something. One step changed, in the session `storage`. Commit dfb0c74e.
 
 - **If a package changes while you decide about it, the port asks again or refuses.** Rust red approves or removes whatever is there by then, without a word (`BUGS.md`). Ada found it in the review. No recording shows the difference, because it takes a second editor. Commit 671062ce.
+
+- **Plugins hear when the window scrolls sideways.** Rust red never tells them, because it only draws after the event (`BUGS.md`). It's what the event is for, and following Rust red would leave plugins with a wrong column. The recording that showed it plays with wrapped lines now, and a test of the port covers this case.
 
 ## Questions for you
 

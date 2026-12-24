@@ -814,6 +814,7 @@ From phase 6:
 From phase 7:
 
 - **Packages:** if another red replaces a package while you decide about it, the port asks again or refuses. Rust red removes or approves whatever is there by then (`BUGS.md`).
+- With `wrap = false`, plugins hear when the window scrolls sideways. Rust red doesn't tell them (`BUGS.md`).
 - When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 
 ## Which Blood files each big Rust file becomes
