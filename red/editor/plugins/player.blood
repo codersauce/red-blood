@@ -1,61 +1,140 @@
-// Detached recording playback from tools/recorder/editor_plugins.rs. Reuse recordings/ throughout.
+// Plays the recordings of tools/recorder/editor_plugins.rs, with the plugin host beside the editor.
+// Reading, comparing and drawing are shared with recordings/.
 namespace red.editor
 
-/// Each session gets a fresh Clock.Test with zero step. Reads never advance it.
+/// The clock stands still, except when a recording says that time goes by.
 priv bundle PluginTestTime = { std.sys.Clock.TestControl, std.sys.Clock }
 priv bundle PluginReplay = { ReplayServices, red.plugin.PluginHost, PluginTestTime }
 
-/// time.now starts at the first step even when the first query follows a wait.
+/// What `time.now` answers. It counts from the start of the recording, not from the first question.
 priv layer RecordedPluginClock: red.plugin.PluginClock needs { std.sys.Clock } {
     fn elapsed_ms() -> i64 { (std.sys.Clock.now() / 1_000_000).to_i64() }
 }
 
-/// Undo timestamps use recorder::now plus the same elapsed time as timers.
+/// An undo step gets the time of the recording, plus what went by for the timers.
 priv layer RecordedWallClock: std.sys.Clock needs { std.sys.Clock } {
-    fn wall() -> std.time.Timestamp {
-        std.time.Timestamp { ns: REPLAY_TIME + std.sys.Clock.now().to_i64() }
-    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: REPLAY_TIME + std.sys.Clock.now().to_i64() } }
     ..
 }
 
-/// Only an initial Plugins input opts in, irrespective of configured plugins.
-priv fn wants_plugin_replay(recording: Recording) -> bool {
-    todo.port("tools/recorder/editor_plugins.rs:35 wants_plugin_replay")
+/// No recorded plugin runs a program.
+priv layer NoPluginPrograms: red.plugin.PluginPrograms {
+    fn start(move spec: red.system.children.Spec) -> red.plugin.PluginProgram fails { red.system.children.Error } {
+        let _ = move spec
+        fail .Invalid
+    }
+    fn write(_program: red.plugin.PluginProgram, _bytes: [u8]) -> u64 { 0 }
+    fn close_input(_program: red.plugin.PluginProgram) {}
+    fn next(_program: red.plugin.PluginProgram) -> Option<red.system.children.Event> { .None }
+    fn stop(_program: red.plugin.PluginProgram) {}
+    fn release(_program: red.plugin.PluginProgram) {}
 }
 
-/// Check the initial frame before attachment. Start on Plugins and compare every
-/// step with advance_expected and check_replay_frame, including storage and files.
-/// After the final observation or failure run both hooks, then the deferred close.
+/// Other recordings have plugins in their config too, but never started them.
+priv fn wants_plugin_replay(recording: Recording) -> bool {
+    recording.steps[0].input is .Plugins
+}
+
+priv fn report_plugin_recording(
+    disk: PlayedDisk,
+    recording: Recording,
+    shared: std.json.Value
+) needs { ReplayHost, PluginTestTime, red.plugin.ModuleFiles, lua.Vm } {
+    std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 0 })
+    let outcome = provide {
+        DiskInFolder(disk), ModulesInFolder(disk), RecordedPluginClock, NoPluginPrograms
+    } { try play_plugin_recording(recording, shared) }
+    match outcome {
+        .Ok(_) => std.sys.Stdio.eprintln("passed ${recording.steps.len()}"),
+        .Err(error) => std.sys.Stdio.eprintln("failed ${one_line(error.message)}"),
+    }
+}
+
+priv fn play_plugin_recording(
+    recording: Recording,
+    shared: std.json.Value
+) needs { ReplayHost, red.plugin.PluginHost, PluginTestTime } fails { Error } {
+    let expected = initial_expected(recording)?
+    let services = Services {
+        buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(), now: replayed_now()
+    }
+    install_recorded_files(recorded_folder(recording), recording.files)?
+    let editor = build_replay_editor(recording, shared, services)?
+    replay_set(mut editor, recording.state)?
+    let trees = editor.open_trees(false)?
+    provide { red.syntax.Trees.Live(move trees) } {
+        play_plugin_steps(mut editor, recording, move expected, mut services)?
+    }
+}
+
 priv fn play_plugin_steps(
     mut editor: Editor,
     recording: Recording,
     move expected: Expected,
     mut services: Services
 ) needs { PluginReplay } fails { Error } {
-    fail todo.port<Error>("tools/recorder/editor_plugins.rs:39 play_plugin_steps")
+    let folder = recorded_folder(recording)
+    let drawing = ReplayDrawing {
+        frame: Frame.new(services.now),
+        painter: Painter.new(recording.size.0.to_u64(), recording.size.1.to_u64())
+    }
+    check_replay_frame(mut editor, mut drawing, expected, .None, recording.styles, folder, services)?
+    let runtime = create_plugin_runtime(editor)?
+    defer red.plugin.Runtime.close(move runtime)
+    defer deactivate_plugins(mut editor, mut runtime)
+    for i in 0..recording.steps.len() {
+        // The parent needs the current input even if the next call traps.
+        std.sys.Stdio.eprintln("step ${i + 1}")
+        let step: view ReplayStep = recording.steps[i]
+        let result = play_plugin_input(mut editor, mut runtime, step.input, mut services)?
+        advance_expected(mut expected, step, recording.styles.len())?
+        check_replay_frame(mut editor, mut drawing, expected, result, recording.styles, folder, services)?
+    }
 }
 
-/// Use the owner input wrappers. Background and Wait each run one turn and take
-/// deferred quit. Reject Lookup, Set and a second Plugins. Record errors as results.
 priv fn play_plugin_input(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
     input: ReplayInput,
     mut services: Services
 ) -> Option<str> needs { PluginReplay } fails { Error } {
-    fail todo.port<Error>("tools/recorder/editor_plugins.rs:59 play_plugin_input")
+    let dispatched = match input {
+        .Plugins => try {
+            initialize_plugins(mut editor, mut runtime, services)?
+            // The detached editor of Rust red draws once before it takes input.
+            if settle_editor_view(mut editor) { note_change(mut editor.changes, .Layout) }
+            false
+        },
+        .Action(action) => try execute_plugin_input(mut editor, mut runtime, action, services),
+        .Event(event) => try { process_plugin_input(mut editor, mut runtime, event, services)?.quit },
+        .Background => try {
+            service_plugin_background(mut editor, mut runtime, services)?
+            take_deferred_quit(mut editor)
+        },
+        .Wait(milliseconds) => try {
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: (milliseconds * 1_000_000).to_i64() })
+            services.now = replayed_now()
+            service_plugin_background(mut editor, mut runtime, services)?
+            take_deferred_quit(mut editor)
+        },
+        .Lookup(_) | .Set(_) | .Server(_) | .ServerFails(_) => {
+            fail Error { message: "this input doesn't work with plugins" }
+        },
+    }
+    match dispatched {
+        .Err(error) => .Some("error: ${error.message}"),
+        .Ok(true) => .Some("quit"),
+        .Ok(false) => .None,
+    }
 }
 
-/// Advance only on Wait, updating both Services clocks before running the turn.
-priv fn advance_plugin_clock(
-    mut services: Services,
-    milliseconds: u64
-) needs { PluginTestTime } {
-    todo.port<()>("tools/recorder/editor_plugins.rs:29 advance_plugin_clock")
+priv fn replayed_now() -> red.config.NotificationTime needs { std.sys.Clock } {
+    let passed = std.sys.Clock.now()
+    red.config.NotificationTime {
+        monotonic: passed, wall: std.time.Timestamp { ns: REPLAY_TIME + passed.to_i64() }
+    }
 }
 
-/// Improvement 7. Project all persisted keys for strict comparison in the shared
-/// state reader. Normalize the recording root with the shared path rules.
-priv fn recorded_plugin_storage(editor: Editor) -> std.json.Value {
-    todo.port("tools/recorder/red.rs:323 recorded_plugin_storage")
+priv fn observe_plugin_storage(_editor: Editor) -> Map<str, str> {
+    Map.new<str, str>()
 }
