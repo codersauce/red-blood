@@ -4,6 +4,8 @@ Nothing waits for these. Each has a recommendation, which the work follows until
 
 1. **May I create the public repo `fcoury/red-blood-libs` and push the smaller copy?** It holds the libraries, vimlet and what their checks on Linux x86-64 need, without the editor. You see its file list first.
 2. **May the port keep the old file whole when the disk runs full during a save?** Rust red can cut it off (`BUGS.md`, "a full disk can cut off the file you save"). The port would write the part beyond the old end first. If that fails, it removes that part again, and the old file is untouched. It costs nothing in normal saves. I recommend it. Until you decide, the port does what Rust red does.
+3. **May red's older actions behave like the keys?** Improvement 9 sends every edit through vimlet, so there's one way to delete, change, yank and paste. Rust red still has a second one, which only your own key bindings, the command palette and plugins reach, and `gJ`. It differs in small ways: `x` and `dw` don't fill the register `-`, line deletes don't fill `1`, and a count on `.` after `gJ` joins too many lines. 47 recordings show such differences, and the port does what Vim does in each. They need new expected values, in a commit of their own. I recommend it.
+4. **May the last 38 Helix recordings be marked as left out?** The port has no Helix mode, as you decided, and 50 such recordings are marked already. These 38 became visible with editing.
 
 ## Decided
 

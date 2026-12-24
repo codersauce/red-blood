@@ -1,0 +1,248 @@
+// Journal acknowledgments and real-file interruption tests from PLAN.md, Crash safety.
+namespace red.session
+
+// A small deterministic fixture. Bound the sweep even if an operation
+// accidentally starts emitting checkpoints forever.
+priv const MAX_JOURNAL_STEPS: u64 = 64
+priv const JOURNAL_STOP_EXIT: u8 = 73
+
+priv struct JournalStop {
+    priv index: u64
+    priv crash: bool
+    priv count: u64 = 0
+    priv path: str
+}
+
+priv fn journal_claim(path: str) -> EditorClaim needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let store = SessionStore.new(std.path.OsPath.from_str(path))
+    let .Some(claim) = folder_editor(store)? else { fail .Busy("test store is claimed") }
+    move claim
+}
+
+priv fn journal_snapshot(sequence: u64) -> SessionSnapshot {
+    let snapshot = folder_snapshot("exact base")
+    let stream = JournalStream { high: 1, low: 2, base_generation: 1 }
+    snapshot.journal = .Some(JournalCheckpoint {
+        version: JOURNAL_VERSION, generation: 0, position: JournalPosition { stream, sequence },
+        next_buffer_id: 2, buffers: [JournalBuffer.capture(1, 0, snapshot.buffers[0].undo_history)]
+    })
+    snapshot
+}
+
+priv fn save_journal_snapshot(
+    claim: EditorClaim,
+    mut snapshot: SessionSnapshot
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    publish_snapshot(claim.directory, mut snapshot, { s => try encode_snapshot(s) }, .None, { _ => () })?
+}
+
+priv fn test_binding(snapshot: SessionSnapshot) -> view JournalCheckpoint from { snapshot } {
+    let assert .Some(checkpoint) = snapshot.journal
+    checkpoint
+}
+
+priv fn start_test_journal(
+    claim: EditorClaim
+) -> JournalWriter needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let snapshot = journal_snapshot(0)
+    save_journal_snapshot(claim, mut snapshot)?
+    JournalWriter.open(claim, test_binding(snapshot), { _ => () })?
+}
+
+priv fn test_action(sequence: u64) -> PendingAction fails { Error } {
+    let action = PendingAction.default()
+    action.record(JournalRecord { buffer_id: 1, event: .Save { path: .None, revision: sequence } })?
+    action.record(JournalRecord { buffer_id: 1, event: .Change(.SelectBranch(true)) })?
+    action
+}
+
+priv fn test_append(
+    mut writer: JournalWriter,
+    claim: EditorClaim,
+    sequence: u64
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let action = test_action(sequence)?
+    let position = writer.append(claim, action, sequence % 2 == 0, { _ => () })?
+    assert position.sequence == sequence
+}
+
+// Move the held lock out of the way to cause a real claim failure.
+// In crash mode the child exits without running any deferred cleanup.
+priv fn interrupt_journal(mut stop: JournalStop) needs { std.sys.Fs, std.os.Libc } {
+    stop.count += 1
+    assert stop.count <= MAX_JOURNAL_STEPS
+    if stop.count != stop.index { return }
+    if stop.crash { std.os.exit(JOURNAL_STOP_EXIT) }
+    assert (try std.sys.Fs.rename(stop.path, "${stop.path}.held")).is_ok()
+}
+
+priv fn check_interruption(
+    stop: JournalStop,
+    failed: bool
+) needs { std.sys.Fs } {
+    if stop.count < stop.index {
+        assert stop.count + 1 == stop.index && !failed
+        return
+    }
+    assert !stop.crash
+    assert (try std.sys.Fs.rename("${stop.path}.held", stop.path)).is_ok()
+    assert failed
+}
+
+priv fn sweep_journal_steps(
+    run: (EditorClaim, mut JournalStop) -> Result<(), Error>,
+    check: EditorClaim -> Result<(), Error>
+) needs { red.system.file_io.TestFiles, std.r#test.TrapChild, std.r#test.Asserts }
+    fails { std.sys.IoError, std.os.Errno, Error } {
+    for crash in [false, true] {
+        let complete = false
+        for index in 1..=MAX_JOURNAL_STEPS {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            let stop = JournalStop { index, crash, path: dir.join(EDITOR_LOCK)? }
+            if crash {
+                let status = std.r#test.run_child({ => assert run(claim, mut stop).is_ok() })?
+                assert status == 0 || status == JOURNAL_STOP_EXIT.to_i32() << 8
+                complete = status == 0
+            } else {
+                let result = run(claim, mut stop)
+                if result is .Err(error) { fail error.clone() }
+                complete = index > stop.count
+            }
+            if check(claim) is .Err(error) { fail error.clone() }
+            if complete {
+                assert index > 1
+                break
+            }
+        }
+        assert complete
+    }
+}
+
+priv fn interrupt_append(
+    claim: EditorClaim,
+    mut stop: JournalStop
+) needs { std.r#test.Asserts, red.system.file_io.TestFiles } fails { Error } {
+    let writer = start_test_journal(claim)?
+    defer JournalWriter.close(move writer)?
+    test_append(mut writer, claim, 1)?
+    let action = test_action(2)?
+    let result = try writer.append(claim, action, true, { _ => interrupt_journal(mut stop) })
+    check_interruption(stop, result.is_err())
+    if result.is_err() {
+        assert writer.position().sequence == 1
+        assert (try writer.sync(claim, { _ => () })).is_err()
+        assert (try writer.append(claim, action, true, { _ => () })).is_err()
+        assert writer.retry(claim, { _ => () })?.sequence == 2
+        assert writer.retry(claim, { _ => () })?.sequence == 2
+    }
+}
+
+priv fn check_append_restart(claim: EditorClaim) needs { std.r#test.Asserts, red.system.file_io.TestFiles } fails { Error } {
+    let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+    let end = replay_test_actions(claim, snapshot)?
+    assert end.position.sequence == 1 || end.position.sequence == 2
+    assert end.tail == .Complete
+}
+
+test "append errors and exits at every step preserve acknowledged actions" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        sweep_journal_steps({ claim, stop => try interrupt_append(claim, mut stop) },
+            { claim => try check_append_restart(claim) })?
+    }
+}
+
+test "retry resumes only the exact pending prefix even after unlink" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let writer = start_test_journal(claim)?
+        defer JournalWriter.close(move writer)?
+        test_append(mut writer, claim, 1)?
+        let file = open_append_file(claim.directory)?
+        defer std.sys.Fs.close_quiet(move file)
+        let boundary = regular_len(file)?
+        let action = test_action(2)?
+        let failed = try writer.append(claim, action, true) { step =>
+            if step == .Wrote { assert (try std.sys.Fs.truncate(file, boundary + 3)).is_ok() }
+        }
+        assert failed.is_err()
+        std.sys.Fs.write_all(file, b"x")?
+        assert (try writer.retry(claim, { _ => () })).is_err()
+        std.sys.Fs.truncate(file, boundary + 3)?
+        remove_if_exists(claim.directory, JOURNAL_NAME, file_identity(session_metadata(file)?)?)?
+        assert writer.retry(claim, { _ => () })?.sequence == 2
+        test_append(mut writer, claim, 3)?
+        let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+        assert replay_test_actions(claim, snapshot)?.position.sequence == 3
+    }
+}
+
+test "lost names require exclusive reattachment and a private unaliased journal" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let writer = start_test_journal(claim)?
+        defer JournalWriter.close(move writer)?
+        test_append(mut writer, claim, 1)?
+        let path = dir.join(JOURNAL_NAME)?
+        let original = std.sys.Fs.read(path)?
+        std.sys.Fs.remove(path)?
+        assert (try writer.sync(claim, { _ => () })).is_err()
+        std.sys.Fs.symlink(dir.join(LATEST)?, path)?
+        assert (try writer.retry(claim, { _ => () })).is_err()
+        std.sys.Fs.remove(path)?
+        let replacement = create(claim.directory, JOURNAL_NAME, .Temporary)?
+        defer std.sys.Fs.close_quiet(move replacement)
+        std.sys.Fs.write_all(replacement, original)?
+        assert (try writer.retry(claim, { _ => () })).is_err()
+        assert std.sys.Fs.read(path)? == original
+        std.sys.Fs.remove(path)?
+        assert writer.retry(claim, { _ => () })?.sequence == 1
+        assert std.sys.Fs.read(path)? == original
+        red.system.file_io.set_test_mode(path, 0o644)?
+        assert (try writer.sync(claim, { _ => () })).is_err()
+        let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+        assert journal_work(claim.store, snapshot) == .Unknown
+    }
+}
+
+priv fn interrupt_open(
+    claim: EditorClaim,
+    mut stop: JournalStop
+) needs { red.system.file_io.TestFiles } fails { Error } {
+    let snapshot = journal_snapshot(0)
+    save_journal_snapshot(claim, mut snapshot)?
+    let result = try JournalWriter.open(claim, test_binding(snapshot), { _ => interrupt_journal(mut stop) })
+    match move result {
+        .Ok(writer) => {
+            JournalWriter.close(move writer)?
+            check_interruption(stop, false)
+        },
+        .Err(_) => check_interruption(stop, true),
+    }
+}
+
+priv fn check_anchor_restart(
+    claim: EditorClaim
+) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+    assert begin_replay(claim, snapshot, { _ => () })? is .SnapshotOnly
+    let writer = JournalWriter.open(claim, test_binding(snapshot), { _ => () })?
+    defer JournalWriter.close(move writer)?
+    test_append(mut writer, claim, 1)?
+    assert replay_test_actions(claim, snapshot)?.position.sequence == 1
+}
+
+test "interrupted initial publication leaves either no anchor or a complete anchor" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        sweep_journal_steps({ claim, stop => try interrupt_open(claim, mut stop) },
+            { claim => try check_anchor_restart(claim) })?
+    }
+}

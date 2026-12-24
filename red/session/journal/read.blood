@@ -2,25 +2,20 @@
 // Ranking checks framing without executing events or trusting a partial dirty flag.
 namespace red.session
 
+priv const FRAME_BYTES: u64 = FRAME_HEADER_BYTES + FRAME_TRAILER_BYTES
+/// Bound the scratch used to verify or copy any size of action.
+priv const JOURNAL_CHUNK: u64 = 64 * 1024
+
 /// Unknown data can contain unsaved work. Protect it and offer recovery.
 @derive(Copy, Eq, Show)
-pub enum JournalWork {
-    Clean
-    Unsaved
-    Unknown
-}
+pub enum JournalWork { Clean, Unsaved, Unknown }
 
-/// Only EOF partway through the final header or verified-size body is torn.
-/// The final trailer may also be short. A complete bad checksum, magic,
-/// sequence gap or unknown version is an error.
+/// A partial last action or a bad payload CRC at verified EOF is torn.
+/// A corrupt header cannot establish a trustworthy end offset.
 @derive(Copy, Eq, Show)
-pub enum JournalTail {
-    Complete
-    Incomplete
-}
+pub enum JournalTail { Complete, Incomplete }
 
-/// An anchor uses the frame envelope with FLAG_ANCHOR and zero payload.
-/// Its sequence is the inclusive trim floor. Exactly one starts every file.
+/// Exactly one anchor starts every file. Its sequence is the inclusive floor.
 @derive(Copy)
 priv struct FrameHeader {
     priv position: JournalPosition
@@ -28,6 +23,9 @@ priv struct FrameHeader {
     priv unsaved_work: bool
     priv anchor: bool
 }
+
+@derive(Copy)
+priv struct CoveredFrame { priv offset: u64, priv unsaved_work: bool }
 
 /// A byte offset is local to one open inode. Never persist it in a snapshot.
 @derive(Copy, Eq, Show)
@@ -41,8 +39,8 @@ pub struct JournalEnd {
 /// end permits a replay acknowledgment. Opening and closing never clear markers.
 pub linear struct JournalReader {
     priv file: std.os.Fd
-    priv identity: std.sys.FileId
-    priv length: u64
+    priv stamp: std.sys.Stat
+    priv marker: ReplayMarker
     priv offset: u64
     priv position: JournalPosition
     priv end: Option<JournalEnd>
@@ -55,8 +53,8 @@ pub fn journal_work(
     store: SessionStore,
     snapshot: SessionSnapshot
 ) -> JournalWork needs { std.sys.Fs, std.os.Libc } {
-    todo.port<()>("PLAN.md Crash safety: journal_work")
-    journal_work(store, snapshot)
+    let dirty = inspect_work(store, snapshot) ?? return .Unknown
+    if dirty { .Unsaved } else { .Clean }
 }
 
 /// Require the durable replay marker. Validate the anchor and skip covered
@@ -67,58 +65,274 @@ pub fn JournalReader.open(
     marker: ReplayMarker,
     observe: Step -> ()
 ) -> JournalReader needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: open")
-    JournalReader.open(claim, marker, observe)?
+    require_marker(claim, marker)?
+    if marker.archived_journal_sha256.is_some() { fail .Journal("journal already archived") }
+    let _ = replay_base(claim.directory, marker)?
+    let .Some(base) = marker.position else { fail .Journal("missing checkpoint") }
+    sync_directory(claim.directory)?
+    let file = private_file(claim.directory, JOURNAL_NAME)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let stamp = session_metadata(file)?
+    let offset = covered_boundary(file, stamp.len, base)?
+    observe(.Verified)
+    check_private_entry(claim.directory, JOURNAL_NAME, stamp)?
+    JournalReader { file: move file, offset, position: base, stamp, marker: marker.clone(), end: .None }
 }
 
-/// Read one whole action in sequence. None denotes verified EOF or a short
-/// last frame. A complete malformed frame fails the entire replay.
+/// Read one whole action in sequence. Never decode a torn payload.
 pub fn JournalReader.next(
     mut reader: JournalReader,
     observe: Step -> ()
 ) -> Option<JournalAction> needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: next")
-    JournalReader.next(mut reader, observe)?
+    if reader.end.is_some() { return .None }
+    let payload = std.bytes.Bytes.new()
+    let frame = action_header(reader.file, reader.offset, reader.stamp.len, reader.position, mut payload, true)?
+    let .Some(header) = frame else {
+        reader.end = .Some(journal_boundary(reader.position, reader.offset, reader.stamp.len))
+        return .None
+    }
+    let records = decode_records(payload, observe)?
+    reader.position = header.position
+    reader.offset += FRAME_BYTES + header.payload_bytes
+    observe(.ReadFrame)
+    .Some(JournalAction { position: header.position, unsaved_work: header.unsaved_work, records })
 }
 
 /// Require EOF and recheck that name, identity and length still match.
-/// Sync the journal before a replay snapshot can cover it. Return the last
-/// complete boundary and close the descriptor on all paths.
+/// Sync before a replay snapshot can cover this boundary.
 pub fn JournalReader.finish(
     move reader: JournalReader,
     claim: EditorClaim,
     observe: Step -> ()
 ) -> JournalEnd needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: finish")
-    JournalReader.finish(move reader, claim, observe)?
+    defer JournalReader.close(move reader)
+    let .Some(end) = reader.end else { fail .Journal("unread actions") }
+    require_marker(claim, reader.marker)?
+    check_private_entry(claim.directory, JOURNAL_NAME, reader.stamp)?
+    sync_file(reader.file, observe)?
+    require_marker(claim, reader.marker)?
+    check_private_entry(claim.directory, JOURNAL_NAME, reader.stamp)?
+    end
 }
 
-/// Close an abandoned reader without acknowledging any records. Leave the
-/// marker and original journal intact for set_aside.
+/// Close an abandoned reader without acknowledging any records.
 pub fn JournalReader.close(move reader: JournalReader) needs { std.sys.Fs } {
     let JournalReader { file, .. } = move reader
     std.sys.Fs.close_quiet(move file)
 }
 
-/// Read a bounded header. Check the CRC before interpreting its size.
-/// Return None only for EOF or a short last header. The caller must reject
-/// even a short or absent anchor. Use checked arithmetic.
+priv fn inspect_work(
+    store: SessionStore,
+    snapshot: SessionSnapshot
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let directory = open_read_directory(store)?
+    defer close_directory(move directory)
+    require_unmarked(directory)?
+    let binding = checked_checkpoint(snapshot)?
+    let dirty = has_unsaved_work(snapshot)
+    if entry_metadata(directory, JOURNAL_NAME)?.is_none() {
+        if binding is .Some(saved) && saved.position.sequence != 0 { fail .Journal("missing journal") }
+        return dirty
+    }
+    let .Some(saved) = binding else { fail .Journal("unbound journal") }
+    let file = private_file(directory, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move file)
+    let before = session_metadata(file)?
+    let (end, last) = scan_journal(file, saved)?
+    require_unmarked(directory)?
+    check_private_entry(directory, JOURNAL_NAME, before)?
+    if end.position == saved.position { dirty } else { last }
+}
+
+priv fn journal_boundary(position: JournalPosition, offset: u64, length: u64) -> JournalEnd {
+    JournalEnd { position, valid_bytes: offset, tail: if offset == length { .Complete } else { .Incomplete } }
+}
+
+priv fn read_exact(
+    file: std.os.Fd,
+    offset: u64,
+    count: u64,
+    mut bytes: std.bytes.Bytes
+) needs { std.sys.Fs } fails { Error } {
+    bytes.clear()
+    let got = std.sys.Fs.read_at(file, offset, count, mut bytes) catch { error => fail .Io(error) }
+    if got != count { fail .Journal("file shortened while reading") }
+}
+
+/// Check the CRC before trusting the size. Reject overflow even at EOF.
 priv fn read_frame_header(
     file: std.os.Fd,
     offset: u64,
     length: u64
 ) -> Option<FrameHeader> needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: read_frame_header")
-    read_frame_header(file, offset, length)?
+    if offset > length { fail .Journal("invalid frame boundary") }
+    if length - offset < FRAME_HEADER_BYTES { return .None }
+    let bytes = std.bytes.Bytes.new()
+    read_exact(file, offset, FRAME_HEADER_BYTES, mut bytes)?
+    let raw = bytes.view_of()
+    if std.hash.crc32c(raw[..52]) != std.bytes.load_u32_le(raw, 52) ||
+        !raw[..4].eq(JOURNAL_MAGIC) || std.bytes.load_u32_le(raw, 4) != JOURNAL_VERSION {
+        fail .Journal("invalid journal header")
+    }
+    let stream = JournalStream {
+        high: std.bytes.load_u64_le(raw, 8), low: std.bytes.load_u64_le(raw, 16),
+        base_generation: std.bytes.load_u64_le(raw, 24)
+    }
+    let position = JournalPosition { stream, sequence: std.bytes.load_u64_le(raw, 32) }
+    let payload_bytes = std.bytes.load_u64_le(raw, 40)
+    let flags = std.bytes.load_u32_le(raw, 48)
+    let anchor = flags & FLAG_ANCHOR != 0
+    if flags & ~(FLAG_UNSAVED | FLAG_ANCHOR) != 0 || anchor != (payload_bytes == 0) ||
+        stream.base_generation == 0 || payload_bytes > std.u64.MAX - FRAME_BYTES ||
+        offset > std.u64.MAX - FRAME_BYTES - payload_bytes {
+        fail .Journal("invalid journal envelope")
+    }
+    .Some(FrameHeader { position, payload_bytes, unsaved_work: flags & FLAG_UNSAVED != 0, anchor })
 }
 
-/// Scan through EOF for ranking, reopening and trimming. Verify the stream,
-/// sequence and both CRCs with bounded scratch. Return the final dirty flag
-/// and complete boundary without invoking the record decoder.
+priv fn read_anchor(
+    file: std.os.Fd,
+    length: u64,
+    base: JournalPosition
+) -> FrameHeader needs { std.sys.Fs } fails { Error } {
+    let .Some(anchor) = read_frame_header(file, 0, length)? else { fail .Journal("missing anchor") }
+    if !anchor.anchor || length < FRAME_BYTES || anchor.position.stream != base.stream ||
+        anchor.position.sequence > base.sequence {
+        fail .Journal("journal does not cover snapshot")
+    }
+    let trailer = std.bytes.Bytes.new()
+    read_exact(file, FRAME_HEADER_BYTES, FRAME_TRAILER_BYTES, mut trailer)?
+    if std.bytes.load_u32_le(trailer, 0) != std.hash.crc32c(b"") { fail .Journal("damaged anchor") }
+    anchor
+}
+
+priv fn action_header(
+    file: std.os.Fd,
+    offset: u64,
+    length: u64,
+    previous: JournalPosition,
+    mut payload: std.bytes.Bytes,
+    collect: bool
+) -> Option<FrameHeader> needs { std.sys.Fs } fails { Error } {
+    let .Some(header) = read_frame_header(file, offset, length)? else { return .None }
+    if header.anchor || header.position != next_position(previous)? { fail .Journal("journal sequence gap") }
+    let end = offset + FRAME_BYTES + header.payload_bytes
+    if end > length { return .None }
+    let trailer = end - FRAME_TRAILER_BYTES
+    let at = offset + FRAME_HEADER_BYTES
+    let chunk = std.bytes.Bytes.new()
+    let crc: u32 = 0
+    while at < trailer {
+        read_exact(file, at, std.num.min(trailer - at, JOURNAL_CHUNK), mut chunk)?
+        crc = std.hash.crc32c_from(crc, chunk)
+        if collect { payload.push_bytes(chunk) }
+        at += chunk.len()
+    }
+    read_exact(file, trailer, FRAME_TRAILER_BYTES, mut chunk)?
+    if crc != std.bytes.load_u32_le(chunk, 0) {
+        if end == length { return .None }
+        fail .Journal("damaged journal action")
+    }
+    .Some(header)
+}
+
+priv fn covered_boundary(
+    file: std.os.Fd,
+    length: u64,
+    base: JournalPosition
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let position = read_anchor(file, length, base)?.position
+    let offset = FRAME_BYTES
+    let scratch = std.bytes.Bytes.new()
+    while position != base {
+        let .Some(header) = action_header(file, offset, length, position, mut scratch, false)? else {
+            fail .Journal("missing covered actions")
+        }
+        offset += FRAME_BYTES + header.payload_bytes
+        position = header.position
+    }
+    offset
+}
+
+/// Verify both CRCs through EOF without invoking the record decoder.
 priv fn scan_journal(
     file: std.os.Fd,
     checkpoint: JournalCheckpoint
 ) -> (JournalEnd, bool) needs { std.sys.Fs } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: scan_journal")
-    scan_journal(file, checkpoint)?
+    let metadata = session_metadata(file)?
+    let (end, dirty) = scan_range(file, metadata.len, checkpoint.position)?
+    if session_metadata(file)? != metadata { fail .Journal("journal changed during scan") }
+    (end, dirty)
+}
+
+priv fn scan_range(
+    file: std.os.Fd,
+    length: u64,
+    base: JournalPosition
+) -> (JournalEnd, bool) needs { std.sys.Fs } fails { Error } {
+    let (end, dirty, _) = scan_coverage(file, length, base)?
+    (end, dirty)
+}
+
+// Remember the lower snapshot's boundary while verifying through EOF.
+// Trim must preserve the dirty summary at that boundary as well as the suffix.
+priv fn scan_coverage(
+    file: std.os.Fd,
+    length: u64,
+    base: JournalPosition
+) -> (JournalEnd, bool, CoveredFrame) needs { std.sys.Fs } fails { Error } {
+    let last = read_anchor(file, length, base)?
+    let offset = FRAME_BYTES
+    let covered = CoveredFrame { offset, unsaved_work: last.unsaved_work }
+    let scratch = std.bytes.Bytes.new()
+    while action_header(file, offset, length, last.position, mut scratch, false)? is .Some(header) {
+        offset += FRAME_BYTES + header.payload_bytes
+        last = header
+        if header.position == base { covered = CoveredFrame { offset, unsaved_work: header.unsaved_work } }
+    }
+    if last.position.sequence < base.sequence { fail .Journal("missing covered actions") }
+    (journal_boundary(last.position, offset, length), last.unsaved_work, covered)
+}
+
+priv fn reject_foreign_anchor(
+    file: std.os.Fd,
+    length: u64,
+    base: JournalPosition
+) needs { std.sys.Fs } fails { Error } {
+    let header = read_frame_header(file, 0, length) catch { Error.Journal(_) => return, _ => ? }
+    if header is .Some(first) && (first.position.stream != base.stream ||
+        (first.anchor && first.position.sequence > base.sequence)) {
+        fail .Journal("journal belongs to another snapshot")
+    }
+}
+
+priv fn decode_base(bytes: [u8], marker: ReplayMarker) -> SessionSnapshot fails { Error } {
+    let snapshot = decode_snapshot(bytes)?
+    let .Some(saved) = checked_checkpoint(snapshot)? else { fail .Journal("unbound base") }
+    if snapshot.generation != marker.generation || marker.position != .Some(saved.position) {
+        fail .Journal("base binding changed")
+    }
+    snapshot
+}
+
+priv fn archived_snapshot(
+    archive: SnapshotWriteDirectory,
+    marker: ReplayMarker
+) -> SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let st = private_metadata(archive, ARCHIVED_BASE)?
+    let bytes = stamped_snapshot_bytes(archive, ARCHIVED_BASE, .Some(red.system.file_io.FileFingerprint.from_metadata(st)))?
+    if std.enc.hex_str(std.crypto.sha256(bytes)) != marker.base_sha256 { fail .Journal("archived base changed") }
+    decode_base(bytes, marker)?
+}
+
+priv fn journal_digest(file: std.os.Fd, length: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < length {
+        read_exact(file, at, std.num.min(JOURNAL_CHUNK, length - at), mut bytes)?
+        hash.update(bytes)
+        at += bytes.len()
+    }
+    std.enc.hex_str(hash.finish())
 }

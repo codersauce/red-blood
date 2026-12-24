@@ -14,8 +14,35 @@ pub fn JournalWriter.trim(
     claim: EditorClaim,
     observe: Step -> ()
 ) -> bool needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: trim")
-    JournalWriter.trim(mut writer, claim, observe)?
+    require_ready(writer)?
+    let lock = journal_lock(claim)?
+    defer release_journal_lock(move lock)?
+    observe(.Claimed)
+    let directory: view SnapshotWriteDirectory = claim.directory
+    verify_lock(directory, SNAPSHOT_LOCK, lock)?
+    let end = writer.sync(claim, observe)?
+    if entry_metadata(directory, LATEST)?.is_none() || entry_metadata(directory, PREVIOUS)?.is_none() {
+        return false
+    }
+    let latest_stamp = sync_slot(directory, LATEST)?
+    let previous_stamp = sync_slot(directory, PREVIOUS)?
+    let latest = read_generation(directory, LATEST, .Rotate)?
+    let previous = read_generation(directory, PREVIOUS, .Rotate)?
+    let .Some(floor) = covered_position(latest, previous, end)? else { return false }
+    let before = session_metadata(writer.file)?
+    let (verified, _, covered) = scan_coverage(writer.file, before.len, floor)?
+    if verified.position != end || verified.tail != .Complete || verified.valid_bytes != writer.length {
+        fail .Journal("journal changed before trim")
+    }
+    if covered.offset == FRAME_BYTES { return false }
+    sync_directory(directory)?
+    observe(.Verified)
+    verify_lock(directory, SNAPSHOT_LOCK, lock)?
+    check_private_entry(directory, LATEST, latest_stamp)?
+    check_private_entry(directory, PREVIOUS, previous_stamp)?
+    check_private_entry(directory, JOURNAL_NAME, before)?
+    replace_journal(claim, mut writer, floor, covered.unsaved_work, covered.offset, before.len, true, observe)?
+    true
 }
 
 /// Require two distinct good generations with current, monotonic positions
@@ -25,7 +52,13 @@ priv fn covered_position(
     previous: SessionSnapshot,
     end: JournalPosition
 ) -> Option<JournalPosition> fails { Error } {
-    fail todo.port<Error>("PLAN.md Crash safety: covered_position")
+    let .Some(newer) = checked_checkpoint(latest)? else { return .None }
+    let .Some(older) = checked_checkpoint(previous)? else { return .None }
+    if newer.position.stream != end.stream || older.position.stream != end.stream ||
+        latest.generation == previous.generation { return .None }
+    if previous.generation > latest.generation || older.position.sequence > newer.position.sequence ||
+        newer.position.sequence > end.sequence { fail .Journal("nonmonotonic snapshot coverage") }
+    .Some(older.position)
 }
 
 /// Stream an anchor and verified suffix into an exclusive private sibling.
@@ -44,6 +77,167 @@ priv fn replace_journal(
     replace: bool,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: replace_journal")
-    replace_journal(claim, mut writer, anchor, unsaved_work, from_byte, through_byte, replace, observe)?
+    let directory: view SnapshotWriteDirectory = claim.directory
+    let latest = entry_stamp(directory, LATEST)?
+    let previous = entry_stamp(directory, PREVIOUS)?
+    let lock = entry_stamp(directory, SNAPSHOT_LOCK)?
+    let before = session_metadata(writer.file)?
+    let name = journal_temp_name(".journal")
+    let file = create(directory, name, .Temporary)?
+    let installed = {
+        errdefer std.sys.Fs.close_quiet(move file)
+        file_identity(session_metadata(file)?)?
+    }
+    let published = false
+    defer { if !published { remove_if_exists(directory, name, installed)? } }
+    let publication = WriterState.InterruptedPublication { installed, anchor, unsaved_work, from_byte, through_byte }
+    stage_journal(move file, writer.file, publication, observe)?
+    let staged = private_file(directory, name)?
+    defer std.sys.Fs.close_quiet(move staged)
+    let stamp = verify_publication(staged, writer.file, publication)?
+    verify_unmarked_claim(claim)?
+    check_entry_stamp(directory, SNAPSHOT_LOCK, lock)?
+    check_entry_stamp(directory, LATEST, latest)?
+    check_entry_stamp(directory, PREVIOUS, previous)?
+    check_private_entry(directory, name, stamp)?
+    if before.len != through_byte || session_metadata(writer.file)? != before {
+        fail .Journal("source changed before publication")
+    }
+    if replace { check_private_entry(directory, JOURNAL_NAME, before)? }
+    else { require_unlinked(writer.file)? }
+    publish_journal_name(directory, name, replace)?
+    published = true
+    writer.state = publication
+    observe(.Renamed)
+    install_publication(claim, mut writer, observe)?
+}
+
+priv fn journal_temp_name(prefix: str) -> str needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    "$prefix-$pid-$seed"
+}
+
+priv fn require_unlinked(file: std.os.Fd) needs { std.os.Libc } fails { Error } {
+    require_owner(file, JOURNAL_NAME)?
+    let st = file.fstat() catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, JOURNAL_NAME)) }
+    if std.sys.stat_nlink(st) != 0 || std.sys.stat_mode(st) & 0o7777 != 0o600 {
+        fail .Journal("journal moved or aliased")
+    }
+}
+
+priv fn stage_journal(
+    move file: std.os.Fd,
+    source: std.os.Fd,
+    publication: WriterState,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    {
+        errdefer std.sys.Fs.close_quiet(move file)
+        let .InterruptedPublication { anchor, unsaved_work, from_byte, through_byte, .. } = publication else {
+            fail .Journal("missing publication")
+        }
+        observe(.Created)
+        let bytes = std.bytes.Bytes.new()
+        encode_anchor(mut bytes, anchor, unsaved_work)
+        write_journal_bytes(file, bytes, observe)?
+        copy_journal_bytes(source, file, from_byte, through_byte, observe)?
+        sync_file(file, observe)?
+    }
+    std.sys.Fs.close(move file) catch { error => fail .Io(error) }
+    observe(.ClosedFile)
+}
+
+priv fn copy_journal_bytes(
+    source: std.os.Fd,
+    destination: std.os.Fd,
+    start: u64,
+    end: u64,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let at = start
+    while at < end {
+        read_exact(source, at, std.num.min(JOURNAL_CHUNK, end - at), mut bytes)?
+        write_journal_bytes(destination, bytes, observe)?
+        at += bytes.len()
+    }
+}
+
+priv fn publish_journal_name(
+    directory: SnapshotWriteDirectory,
+    name: str,
+    replace: bool
+) needs { std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let raw = directory.directory.borrow().raw_fd()
+    let dir = std.os.DirFd.from_raw(raw)
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    try {
+        if replace { dir.rename_at_bytes(name, dir, JOURNAL_NAME)? }
+        else { red.system.file_io.rename_exclusive(raw, name, raw, JOURNAL_NAME)? }
+    } catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, JOURNAL_NAME)) }
+}
+
+priv fn install_publication(
+    claim: EditorClaim,
+    mut writer: JournalWriter,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let assert .InterruptedPublication { installed, from_byte, .. } = writer.state
+    sync_directory(claim.directory)?
+    observe(.SyncedDirectory)
+    let file = open_append_file(claim.directory)?
+    let stamp = {
+        errdefer std.sys.Fs.close_quiet(move file)
+        observe(.Reopened)
+        let checked = verify_publication(file, writer.file, writer.state)?
+        observe(.Verified)
+        verify_unmarked_claim(claim)?
+        check_private_entry(claim.directory, JOURNAL_NAME, checked)?
+        checked
+    }
+    let old = std.mem.replace(mut writer.file, move file)
+    writer.identity = installed
+    // The installed suffix can include unacknowledged bytes after length.
+    writer.length -= from_byte - FRAME_BYTES
+    writer.state = if writer.scratch.is_empty() { .Ready } else { .InterruptedAppend }
+    std.sys.Fs.close(move old) catch { error => fail .Io(error) }
+    verify_journal_end(claim.directory, installed, stamp.len)?
+}
+
+priv fn verify_publication(
+    file: std.os.Fd,
+    source: std.os.Fd,
+    publication: WriterState
+) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let assert .InterruptedPublication { installed, anchor, unsaved_work, from_byte, through_byte } = publication
+    let before = session_metadata(file)?
+    let original = session_metadata(source)?
+    if before.file_id() != .Some(installed) || original.len != through_byte ||
+        before.len != through_byte - from_byte + FRAME_BYTES { fail .Journal("replacement changed") }
+    let floor = read_anchor(file, before.len, anchor)?
+    if floor.position != anchor || floor.unsaved_work != unsaved_work { fail .Journal("replacement floor changed") }
+    compare_suffix(source, from_byte, file, FRAME_BYTES, through_byte - from_byte)?
+    if session_metadata(source)? != original || session_metadata(file)? != before {
+        fail .Journal("journal changed during verification")
+    }
+    before
+}
+
+priv fn compare_suffix(
+    source: std.os.Fd,
+    start: u64,
+    other: std.os.Fd,
+    offset: u64,
+    length: u64
+) needs { std.sys.Fs } fails { Error } {
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < length {
+        let count = std.num.min(length - at, JOURNAL_CHUNK)
+        read_exact(source, start + at, count, mut left)?
+        read_exact(other, offset + at, count, mut right)?
+        if !left.view_of().eq(right) { fail .Journal("journal copy differs") }
+        at += count
+    }
 }

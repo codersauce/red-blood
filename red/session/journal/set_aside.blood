@@ -12,6 +12,7 @@ priv const MAX_MARKER_BYTES: u64 = 4096
 /// Identify original bytes even if the successful replay moved them to previous.
 /// The archive leaf is fixed before replay so interrupted copies are idempotent.
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct ReplayMarker {
     pub version: u32
     pub generation: u64
@@ -51,8 +52,32 @@ pub fn begin_replay(
     snapshot: SessionSnapshot,
     observe: Step -> ()
 ) -> ResumeJournal needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: begin_replay")
-    begin_replay(claim, snapshot, observe)?
+    let lock = journal_lock(claim)?
+    defer release_journal_lock(move lock)?
+    let directory: view SnapshotWriteDirectory = claim.directory
+    if read_marker(directory)? is .Some(saved) { return .SetAside(saved.clone()) }
+    let binding = checked_checkpoint(snapshot)?
+    if entry_metadata(directory, JOURNAL_NAME)?.is_none() {
+        if binding is .Some(saved) && saved.position.sequence != 0 { fail .Journal("missing journal") }
+        return .SnapshotOnly
+    }
+    let .Some(saved) = binding else { fail .Journal("unbound journal") }
+    let marker = make_marker(directory, snapshot, saved.position)?
+    let file = private_file(directory, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move file)
+    let before = session_metadata(file)?
+    reject_foreign_anchor(file, before.len, saved.position)?
+    let scan = try scan_journal(file, saved)
+    check_private_entry(directory, JOURNAL_NAME, before)?
+    if scan is .Err(error) && !(error is .Journal(_)) { fail error.clone() }
+    if scan is .Ok(result) && result.0.position == saved.position &&
+        !saved.buffers.any({ b => b.active_history.is_some() || b.active_insert_end.is_some() }) {
+        return .SnapshotOnly
+    }
+    publish_marker(claim, marker, false, observe)?
+    verify_lock(directory, SNAPSHOT_LOCK, lock)?
+    check_private_entry(directory, JOURNAL_NAME, before)?
+    if scan.is_err() { .SetAside(move marker) } else { .Replay(move marker) }
 }
 
 /// Call only after the first successful draw and one synced Replayed
@@ -66,8 +91,21 @@ pub fn finish_replay(
     generation: u64,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: finish_replay")
-    finish_replay(claim, marker, end, generation, observe)?
+    let lock = journal_lock(claim)?
+    defer release_journal_lock(move lock)?
+    require_marker(claim, marker)?
+    if marker.archived_journal_sha256.is_some() { fail .Journal("journal already archived") }
+    let _ = replay_base(claim.directory, marker)?
+    let .Some(base) = marker.position else { fail .Journal("missing replay position") }
+    let file = private_file(claim.directory, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move file)
+    let st = session_metadata(file)?
+    let (verified, _) = scan_range(file, st.len, base)?
+    if verified != end || acknowledged_position(claim.directory, marker, generation)? != end.position {
+        fail .Journal("replay not acknowledged")
+    }
+    check_private_entry(claim.directory, JOURNAL_NAME, st)?
+    clear_marker(claim, marker, observe)?
 }
 
 /// On mismatch now, or an existing marker on restart, find the base by
@@ -87,8 +125,40 @@ pub fn set_aside(
     marker: ReplayMarker,
     observe: Step -> ()
 ) -> FailedJournal needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: set_aside")
-    set_aside(claim, config_dir, marker, observe)?
+    let lock = journal_lock(claim)?
+    defer release_journal_lock(move lock)?
+    require_marker(claim, marker)?
+    let create_missing = marker.archived_journal_sha256.is_none()
+    let root = pin_session_directory(config_dir, .None, create_missing, false)?
+    defer close_directory(move root)
+    let parent = archive_directory(root, FAILED_JOURNALS, create_missing)?
+    defer close_directory(move parent)
+    sync_directory(root)?
+    let path = config_dir.join_str(FAILED_JOURNALS).join_str(marker.archive_leaf)
+    observe(.DirectoryOpened)
+    let source = entry_metadata(claim.directory, JOURNAL_NAME)?
+    let saved = if marker.archived_journal_sha256.is_none() {
+        archive_pair(claim, root, parent, path, marker, observe)?
+    } else { marker.clone() }
+
+    // A restart can see Archived before the save's directory sync returned.
+    sync_directory(claim.directory)?
+    let archive = archive_directory(parent, saved.archive_leaf, false)?
+    defer close_directory(move archive)
+    let snapshot = archived_snapshot(archive, saved)?
+    let journal = private_file(archive, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move journal)
+    let st = session_metadata(journal)?
+    if saved.archived_journal_sha256 != .Some(journal_digest(journal, st.len)?) {
+        fail .Journal("archived journal changed")
+    }
+    verify_archive_path(path, archive)?
+    verify_lock(claim.directory, SNAPSHOT_LOCK, lock)?
+    require_marker(claim, saved)?
+    check_private_entry(archive, JOURNAL_NAME, st)?
+    remove_archived_source(claim, journal, source, observe)?
+    require_marker(claim, saved)?
+    FailedJournal { snapshot, archive: path, marker: saved }
 }
 
 /// After drawing the archived base and syncing a fresh sequence-zero
@@ -100,8 +170,18 @@ pub fn finish_set_aside(
     generation: u64,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: finish_set_aside")
-    finish_set_aside(claim, marker, generation, observe)?
+    let lock = journal_lock(claim)?
+    defer release_journal_lock(move lock)?
+    require_marker(claim, marker)?
+    if marker.archived_journal_sha256.is_none() || entry_metadata(claim.directory, JOURNAL_NAME)?.is_some() {
+        fail .Journal("archive incomplete")
+    }
+    let fresh = acknowledged_position(claim.directory, marker, generation)?
+    if fresh.sequence != 0 || fresh.stream.base_generation != generation { fail .Journal("expected fresh stream") }
+    if marker.position is .Some(old) && old.stream.high == fresh.stream.high && old.stream.low == fresh.stream.low {
+        fail .Journal("reused archived stream")
+    }
+    clear_marker(claim, marker, observe)?
 }
 
 /// Read a bounded regular private marker. An invalid marker must never
@@ -109,8 +189,25 @@ pub fn finish_set_aside(
 priv fn read_marker(
     directory: SnapshotWriteDirectory
 ) -> Option<ReplayMarker> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: read_marker")
-    read_marker(directory)?
+    if entry_metadata(directory, REPLAY_MARKER)?.is_none() { return .None }
+    let file = private_file(directory, REPLAY_MARKER)?
+    defer std.sys.Fs.close_quiet(move file)
+    let st = session_metadata(file)?
+    if st.len > MAX_MARKER_BYTES { fail .Journal("oversized replay marker") }
+    let bytes = std.bytes.Bytes.new()
+    read_exact(file, 0, st.len, mut bytes)?
+    let marker = std.json.decode_bytes<ReplayMarker>(bytes) ?? fail .Journal("invalid replay marker")
+    let .Some(base) = marker.position else { fail .Journal("unbound replay marker") }
+    if marker.version != JOURNAL_VERSION || base.stream.base_generation == 0 ||
+        marker.generation < base.stream.base_generation || !valid_digest(marker.base_sha256) ||
+        (marker.archived_journal_sha256 is .Some(digest) && !valid_digest(digest)) {
+        fail .Journal("invalid marker binding")
+    }
+    std.os.validate_single_leaf_bytes_in(false, marker.archive_leaf) catch {
+        std.os.Errno { .. } => fail .Journal("unsafe archive name")
+    }
+    check_private_entry(directory, REPLAY_MARKER, st)?
+    .Some(move marker)
 }
 
 /// Locate the marked generation by digest even after rotation. Preserve
@@ -119,6 +216,263 @@ priv fn replay_base(
     directory: SnapshotWriteDirectory,
     marker: ReplayMarker
 ) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: replay_base")
-    replay_base(directory, marker)?
+    for name in [LATEST, PREVIOUS] {
+        let stamp = entry_stamp(directory, name)?
+        if stamp.is_none() { continue }
+        let bytes = stamped_snapshot_bytes(directory, name, stamp) catch {
+            Error.Invalid(_) => continue, _ => ?
+        }
+        if std.enc.hex_str(std.crypto.sha256(bytes)) != marker.base_sha256 { continue }
+        let _ = private_metadata(directory, name)?
+        let _ = decode_base(bytes, marker)?
+        return bytes
+    }
+    fail .Journal("marked snapshot unavailable")
+}
+
+priv fn require_marker(
+    claim: EditorClaim,
+    marker: ReplayMarker
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    verify_claim(claim)?
+    let .Some(saved) = read_marker(claim.directory)? else { fail .Journal("missing marker") }
+    if saved != marker { fail .Journal("marker changed") }
+}
+
+priv fn valid_digest(digest: str) -> bool {
+    if digest.len() != 64 { return false }
+    for i in 0..digest.len() {
+        if !std.text.is_ascii_hexdigit(digest.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn make_marker(
+    directory: SnapshotWriteDirectory,
+    snapshot: SessionSnapshot,
+    position: JournalPosition
+) -> ReplayMarker needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(base) = select(.Recover, directory)? else { fail .Journal("missing snapshot") }
+    let name = if base.is_latest { LATEST } else { PREVIOUS }
+    let st = sync_slot(directory, name)?
+    let bytes = stamped_snapshot_bytes(directory, name, .Some(red.system.file_io.FileFingerprint.from_metadata(st)))?
+    if encode_snapshot(decode_snapshot(bytes)?)? != encode_snapshot(snapshot)? {
+        fail .Journal("snapshot changed before replay")
+    }
+    ReplayMarker {
+        version: JOURNAL_VERSION, generation: snapshot.generation, position: .Some(position),
+        base_sha256: std.enc.hex_str(std.crypto.sha256(bytes)), archive_leaf: journal_temp_name("failed"),
+        archived_journal_sha256: .None
+    }
+}
+
+priv fn publish_marker(
+    claim: EditorClaim,
+    marker: ReplayMarker,
+    replace: bool,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let expected = entry_stamp(claim.directory, REPLAY_MARKER)?
+    if expected.is_some() != replace { fail .Journal("marker changed before publication") }
+    let bytes = std.json.encode(marker)
+    let options = red.system.save.Options { permissions: .Exact(0o600), replace, max_bytes: .Some(MAX_MARKER_BYTES) }
+    red.system.save.write_observed(.Some(claim.directory.directory), std.path.OsPath.from_str(REPLAY_MARKER),
+        bytes, options, { _ =>
+            if (try verify_claim(claim)).is_err() ||
+                (try check_entry_stamp(claim.directory, REPLAY_MARKER, expected)).is_err() {
+                .Err(rejected_rotation("marker changed"))
+            } else { .Ok(()) }
+        }, { step => observe(.Marker(step)) }) catch { error => fail .Write(error) }
+    require_marker(claim, marker)?
+}
+
+priv fn acknowledged_position(
+    directory: SnapshotWriteDirectory,
+    marker: ReplayMarker,
+    generation: u64
+) -> JournalPosition needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let st = sync_slot(directory, LATEST)?
+    let snapshot = read_generation(directory, LATEST, .Rotate)?
+    let .Some(saved) = checked_checkpoint(snapshot)? else { fail .Journal("missing acknowledgment") }
+    if generation <= marker.generation || snapshot.generation != generation { fail .Journal("stale acknowledgment") }
+    sync_directory(directory)?
+    check_private_entry(directory, LATEST, st)?
+    saved.position
+}
+
+priv fn clear_marker(
+    claim: EditorClaim,
+    marker: ReplayMarker,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let st = private_metadata(claim.directory, REPLAY_MARKER)?
+    require_marker(claim, marker)?
+    check_private_entry(claim.directory, REPLAY_MARKER, st)?
+    remove_if_exists(claim.directory, REPLAY_MARKER, file_identity(st)?)?
+    observe(.RemovedFile)
+    sync_directory(claim.directory)?
+    observe(.SyncedDirectory)
+    verify_unmarked_claim(claim)?
+}
+
+priv fn archive_pair(
+    claim: EditorClaim,
+    root: SnapshotWriteDirectory,
+    parent: SnapshotWriteDirectory,
+    path: std.path.OsPath,
+    marker: ReplayMarker,
+    observe: Step -> ()
+) -> ReplayMarker needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let base = replay_base(claim.directory, marker)?
+    let source = private_file(claim.directory, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move source)
+    let st = session_metadata(source)?
+    let .Some(position) = marker.position else { fail .Journal("missing base") }
+    reject_foreign_anchor(source, st.len, position)?
+    if entry_metadata(parent, marker.archive_leaf)?.is_none() {
+        stage_archive(root, parent, marker.archive_leaf, base, source, observe)?
+    }
+    let archive = archive_directory(parent, marker.archive_leaf, false)?
+    defer close_directory(move archive)
+    let original = sync_slot(archive, ARCHIVED_BASE)?
+    let copy = sync_slot(archive, JOURNAL_NAME)?
+    let bytes = stamped_snapshot_bytes(archive, ARCHIVED_BASE, entry_stamp(archive, ARCHIVED_BASE)?)?
+    if bytes != base || copy.len != st.len { fail .Journal("archive collision") }
+    let file = private_file(archive, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move file)
+    compare_suffix(source, 0, file, 0, st.len)?
+    let saved = marker.clone()
+    saved.archived_journal_sha256 = .Some(journal_digest(file, st.len)?)
+    sync_directory(archive)?
+    sync_directory(parent)?
+    sync_directory(root)?
+    observe(.SyncedDirectory)
+    verify_archive_path(path, archive)?
+    check_private_entry(archive, ARCHIVED_BASE, original)?
+    check_private_entry(archive, JOURNAL_NAME, copy)?
+    check_private_entry(claim.directory, JOURNAL_NAME, st)?
+    require_marker(claim, marker)?
+    publish_marker(claim, saved, true, observe)?
+    saved
+}
+
+priv fn remove_archived_source(
+    claim: EditorClaim,
+    journal: std.os.Fd,
+    source: Option<std.sys.Stat>,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if source is .Some(st) {
+        let file = private_file(claim.directory, JOURNAL_NAME)?
+        defer std.sys.Fs.close_quiet(move file)
+        if session_metadata(journal)?.len != st.len { fail .Journal("journal changed after archival") }
+        compare_suffix(journal, 0, file, 0, st.len)?
+        check_private_entry(claim.directory, JOURNAL_NAME, st)?
+        remove_if_exists(claim.directory, JOURNAL_NAME, file_identity(st)?)?
+        observe(.RemovedFile)
+    }
+    sync_directory(claim.directory)?
+    observe(.SyncedDirectory)
+    if entry_metadata(claim.directory, JOURNAL_NAME)?.is_some() { fail .Journal("journal reappeared") }
+}
+
+priv fn archive_directory(
+    parent: SnapshotWriteDirectory,
+    name: str,
+    create_missing: bool
+) -> SnapshotWriteDirectory needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let intent: Walk = if create_missing { .CreateDirectory } else { .ReadDirectory }
+    let .Some(dir) = session_child(parent.directory, name, intent, false)? else {
+        fail .Journal("archive directory missing")
+    }
+    errdefer std.sys.Fs.close_quiet(move dir)
+    require_owner(dir, name)?
+    if session_metadata(dir)?.mode & 0o7777 != 0o700 { fail .Journal("archive directory is not private") }
+    SnapshotWriteDirectory { directory: move dir }
+}
+
+priv fn verify_archive_path(
+    path: std.path.OsPath,
+    archive: SnapshotWriteDirectory
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let current = pin_session_directory(path, .None, false, false)?
+    defer close_directory(move current)
+    require_same_file(current.directory, archive.directory, "archive")?
+}
+
+priv fn stage_archive(
+    root: SnapshotWriteDirectory,
+    parent: SnapshotWriteDirectory,
+    leaf: str,
+    base: [u8],
+    source: std.os.Fd,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    if !std.sys.Fs.allow_native_child_mutations(root.directory) ||
+        !std.sys.Fs.allow_native_child_mutations(parent.directory) { fail .Io(std.sys.io(.Denied, leaf)) }
+    let name = journal_temp_name(".archive")
+    let raw = root.directory.borrow().raw_fd()
+    let dir = std.os.DirFd.from_raw(raw)
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    dir.mkdir_at_bytes(name, 0o700) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, name)) }
+    let staged = archive_directory(root, name, false)?
+    defer close_directory(move staged)
+    let created: Vec<std.sys.FileId> = []
+    errdefer { let _ = try discard_staging(root, staged, name, created) }
+    observe(.Created)
+    let original = stage_archive_file(staged, ARCHIVED_BASE, base, source, mut created, observe)?
+    let copy = stage_archive_file(staged, JOURNAL_NAME, base, source, mut created, observe)?
+    sync_directory(staged)?
+    observe(.SyncedDirectory)
+    check_private_entry(staged, ARCHIVED_BASE, original)?
+    check_private_entry(staged, JOURNAL_NAME, copy)?
+    if entry_metadata(root, name)? != .Some(session_metadata(staged.directory)?) {
+        fail .Journal("archive staging directory changed")
+    }
+    red.system.file_io.rename_exclusive(raw, name, parent.directory.borrow().raw_fd(), leaf) catch {
+        std.os.Errno { code } => fail .Io(std.sys.io_of(code, leaf))
+    }
+    observe(.Renamed)
+}
+
+priv fn stage_archive_file(
+    staged: SnapshotWriteDirectory,
+    part: str,
+    base: [u8],
+    source: std.os.Fd,
+    mut created: Vec<std.sys.FileId>,
+    observe: Step -> ()
+) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = create(staged, part, .Temporary)?
+    let st = {
+        errdefer std.sys.Fs.close_quiet(move file)
+        created.push(file_identity(session_metadata(file)?)?)
+        observe(.Created)
+        if part == ARCHIVED_BASE { write_journal_bytes(file, base, observe)? }
+        else { copy_journal_bytes(source, file, 0, regular_len(source)?, observe)? }
+        let written = session_metadata(file)?
+        sync_file(file, observe)?
+        written
+    }
+    std.sys.Fs.close(move file) catch { error => fail .Io(error) }
+    observe(.ClosedFile)
+    st
+}
+
+// Cleanup is confined to the original sibling and the entries we created.
+// A crash can strand a sibling. Never reclaim an earlier attempt's names.
+priv fn discard_staging(
+    root: SnapshotWriteDirectory,
+    staged: SnapshotWriteDirectory,
+    name: str,
+    created: [std.sys.FileId]
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if entry_metadata(root, name)? != .Some(session_metadata(staged.directory)?) { return }
+    if created.len() > 0 { remove_if_exists(staged, ARCHIVED_BASE, created[0])? }
+    if created.len() > 1 { remove_if_exists(staged, JOURNAL_NAME, created[1])? }
+    let dir = std.os.DirFd.from_raw(root.directory.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    dir.unlink_at_bytes(name, std.os.AT_REMOVEDIR) catch {
+        std.os.Errno { code } => fail .Io(std.sys.io_of(code, name))
+    }
 }

@@ -1,0 +1,131 @@
+// Both snapshot generations must survive compaction. From PLAN.md, Crash safety.
+namespace red.session
+
+priv fn prepare_trim(
+    claim: EditorClaim,
+    mut writer: JournalWriter
+) needs { red.system.file_io.TestFiles } fails { Error } {
+    for sequence in 1u64..=2 {
+        test_append(mut writer, claim, sequence)?
+        let _ = writer.sync(claim, { _ => () })?
+        let snapshot = journal_snapshot(sequence)
+        save_journal_snapshot(claim, mut snapshot)?
+    }
+    // Neither frozen snapshot covers this action.
+    test_append(mut writer, claim, 3)?
+}
+
+priv fn interrupt_trim(
+    claim: EditorClaim,
+    mut stop: JournalStop
+) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    let writer = start_test_journal(claim)?
+    defer JournalWriter.close(move writer)?
+    prepare_trim(claim, mut writer)?
+    let old = writer.identity
+    let result = try writer.trim(claim, { _ => interrupt_journal(mut stop) })
+    check_interruption(stop, result.is_err())
+    if result.is_err() {
+        let linked = private_metadata(claim.directory, JOURNAL_NAME)?
+        if linked.file_id() != .Some(old) {
+            assert (try writer.sync(claim, { _ => () })).is_err()
+            assert (try writer.trim(claim, { _ => () })).is_err()
+        }
+        assert writer.retry(claim, { _ => () })?.sequence == 3
+        if writer.identity == old { assert writer.trim(claim, { _ => () })? }
+    } else {
+        assert result is .Ok(true)
+    }
+    assert writer.identity != old
+    assert !writer.trim(claim, { _ => () })?
+    test_append(mut writer, claim, 4)?
+}
+
+priv fn check_trim_restart(
+    claim: EditorClaim
+) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    let latest = read_generation(claim.directory, LATEST, .Recover)?
+    let previous = read_generation(claim.directory, PREVIOUS, .Recover)?
+    let file = private_file(claim.directory, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move file)
+    let checkpoint = test_binding(previous)
+    let floor = read_anchor(file, regular_len(file)?, checkpoint.position)?
+    let (end, _) = scan_journal(file, checkpoint)?
+    assert floor.position.sequence <= 1
+    assert end.position.sequence == 3 || end.position.sequence == 4
+    assert end.tail == .Complete
+    if end.position.sequence == 4 { assert floor.position.sequence == 1 }
+    assert replay_test_actions(claim, latest)? == end
+    // Verify the verbatim suffix needed by previous, including action two.
+    let offset = covered_boundary(file, regular_len(file)?, checkpoint.position)?
+    let bytes = std.bytes.Bytes.new()
+    for sequence in 2..=end.position.sequence {
+        let position = JournalPosition { sequence, ..checkpoint.position }
+        let frame = std.bytes.Bytes.new()
+        encode_frame(mut frame, position, sequence % 2 == 0, test_action(sequence)?)?
+        bytes.push_bytes(frame)
+    }
+    let actual = std.bytes.Bytes.new()
+    read_exact(file, offset, end.valid_bytes - offset, mut actual)?
+    assert actual.view_of().eq(bytes)
+}
+
+test "every trim error and exit preserves both bases and the unfrozen suffix" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        sweep_journal_steps({ claim, stop => try interrupt_trim(claim, mut stop) },
+            { claim => try check_trim_restart(claim) })?
+    }
+}
+
+test "trim cannot discard actions against one or two copies of the same generation" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let writer = start_test_journal(claim)?
+        defer JournalWriter.close(move writer)?
+        test_append(mut writer, claim, 1)?
+        assert !writer.trim(claim, { _ => () })?
+        let snapshot = journal_snapshot(1)
+        save_journal_snapshot(claim, mut snapshot)?
+        assert !writer.trim(claim, { _ => () })?
+        std.sys.Fs.write(dir.join(PREVIOUS)?, std.sys.Fs.read(dir.join(LATEST)?)?)?
+        assert !writer.trim(claim, { _ => () })?
+        assert read_anchor(writer.file, writer.length, writer.position())?.position.sequence == 0
+    }
+}
+
+test "a failed reopen refuses even an identical replacement or an altered suffix" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let writer = start_test_journal(claim)?
+        defer JournalWriter.close(move writer)?
+        prepare_trim(claim, mut writer)?
+        let path = dir.join(JOURNAL_NAME)?
+        let held = dir.join("held")?
+        let result = try writer.trim(claim) { step =>
+            if step == .Renamed { assert (try std.sys.Fs.rename(path, held)).is_ok() }
+        }
+        assert result.is_err()
+        let bytes = std.sys.Fs.read(held)?
+        let other = create(claim.directory, JOURNAL_NAME, .Temporary)?
+        defer std.sys.Fs.close_quiet(move other)
+        std.sys.Fs.write_all(other, bytes)?
+        assert (try writer.retry(claim, { _ => () })).is_err()
+        std.sys.Fs.rename(held, path)?
+        let file = open_append_file(claim.directory)?
+        defer std.sys.Fs.close_quiet(move file)
+        let last = bytes.len() - 1
+        assert file.pwrite_non_append([bytes[last] ^ 1], last)? == 1
+        assert (try writer.retry(claim, { _ => () })).is_err()
+        assert (try writer.append(claim, test_action(4)?, true, { _ => () })).is_err()
+        assert file.pwrite_non_append(bytes.view_of()[last..], last)? == 1
+        assert writer.retry(claim, { _ => () })?.sequence == 3
+        test_append(mut writer, claim, 4)?
+        check_trim_restart(claim)?
+    }
+}

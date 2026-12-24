@@ -24,6 +24,7 @@ priv enum WriterState {
 pub linear struct JournalWriter {
     priv file: std.os.Fd
     priv identity: std.sys.FileId
+    priv parent: std.sys.FileId
     priv position: JournalPosition
     priv length: u64
     priv scratch: std.bytes.Bytes
@@ -32,7 +33,7 @@ pub linear struct JournalWriter {
 
 /// Require a synced snapshot at this position and no marker. For a new
 /// stream publish an exclusive 0600 anchor at zero and sync the directory.
-/// For an existing one require verified EOF here. Remove only a proven short
+/// For an existing one require verified EOF here. Remove only a proven torn
 /// tail under lock and sync before appending. Never recreate a missing suffix.
 /// No input is acknowledged before the first snapshot and anchor are durable.
 pub fn JournalWriter.open(
@@ -40,8 +41,14 @@ pub fn JournalWriter.open(
     checkpoint: JournalCheckpoint,
     observe: Step -> ()
 ) -> JournalWriter needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: open")
-    JournalWriter.open(claim, checkpoint, observe)?
+    let lock = journal_lock(claim)?
+    let writer = {
+        errdefer { let _ = try release_journal_lock(move lock) }
+        open_writer(claim, lock, checkpoint, observe)?
+    }
+    errdefer { let _ = try JournalWriter.close(move writer) }
+    release_journal_lock(move lock)?
+    move writer
 }
 
 pub fn JournalWriter.position(writer: JournalWriter) -> JournalPosition {
@@ -61,8 +68,11 @@ pub fn JournalWriter.append(
     unsaved_work: bool,
     observe: Step -> ()
 ) -> JournalPosition needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: append")
-    JournalWriter.append(mut writer, claim, action, unsaved_work, observe)?
+    require_ready(writer)?
+    let next = next_position(writer.position)?
+    encode_frame(mut writer.scratch, next, unsaved_work, action)?
+    writer.state = .InterruptedAppend
+    finish_append(mut writer, claim, 0, observe)?
 }
 
 /// After an interrupted append, compare the suffix to scratch. Finish only
@@ -77,8 +87,27 @@ pub fn JournalWriter.retry(
     claim: EditorClaim,
     observe: Step -> ()
 ) -> JournalPosition needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: retry")
-    JournalWriter.retry(mut writer, claim, observe)?
+    if session_metadata(claim.directory.directory)?.file_id() != .Some(writer.parent) {
+        fail .Journal("wrong journal directory")
+    }
+    let lock = journal_lock(claim)?
+    defer release_journal_lock(move lock)?
+    verify_unmarked_claim(claim)?
+    if writer.state is .InterruptedPublication { install_publication(claim, mut writer, observe)? }
+    let before = session_metadata(writer.file)?
+    let pending = matching_prefix(writer, before.len)?
+    let (end, _) = scan_range(writer.file, writer.length, writer.position)?
+    if end.position != writer.position || end.tail != .Complete || session_metadata(writer.file)? != before {
+        fail .Journal("acknowledged bytes changed")
+    }
+    if entry_metadata(claim.directory, JOURNAL_NAME)?.is_none() {
+        let floor = read_anchor(writer.file, writer.length, writer.position)?
+        replace_journal(claim, mut writer, floor.position, floor.unsaved_work,
+            FRAME_BYTES, before.len, false, observe)?
+    }
+    verify_journal_end(claim.directory, writer.identity, before.len)?
+    if writer.state == .InterruptedAppend { return finish_append(mut writer, claim, pending, observe)? }
+    writer.position
 }
 
 /// Verify the claim and linked EOF, then fsync through the exact position
@@ -88,8 +117,13 @@ pub fn JournalWriter.sync(
     claim: EditorClaim,
     observe: Step -> ()
 ) -> JournalPosition needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: sync")
-    JournalWriter.sync(writer, claim, observe)?
+    require_ready(writer)?
+    verify_unmarked_claim(claim)?
+    verify_journal_end(claim.directory, writer.identity, writer.length)?
+    sync_file(writer.file, observe)?
+    verify_unmarked_claim(claim)?
+    verify_journal_end(claim.directory, writer.identity, writer.length)?
+    writer.position
 }
 
 /// Close even after an error. The caller must sync first on orderly shutdown
@@ -99,14 +133,69 @@ pub fn JournalWriter.close(move writer: JournalWriter) needs { std.sys.Fs } fail
     std.sys.Fs.close(move file) catch { error => fail .Io(error) }
 }
 
+priv fn open_writer(
+    claim: EditorClaim,
+    lock: red.system.private_storage.WorkspaceLock,
+    checkpoint: JournalCheckpoint,
+    observe: Step -> ()
+) -> JournalWriter needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let directory: view SnapshotWriteDirectory = claim.directory
+    require_unmarked(directory)?
+    let .Some(base) = select(.Rotate, directory)? else { fail .Journal("missing snapshot") }
+    let .Some(binding) = checked_checkpoint(base.snapshot)? else { fail .Journal("unbound snapshot") }
+    if binding != checkpoint { fail .Journal("snapshot does not acknowledge this position") }
+    let slot = if base.is_latest { LATEST } else { PREVIOUS }
+    let saved = sync_slot(directory, slot)?
+    sync_directory(directory)?
+
+    if entry_metadata(directory, JOURNAL_NAME)?.is_none() {
+        if checkpoint.position.sequence != 0 { fail .Journal("missing journal") }
+        publish_anchor(claim, checkpoint.position, has_unsaved_work(base.snapshot), observe)?
+    }
+    let file = open_append_file(directory)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    observe(.Reopened)
+    let before = session_metadata(file)?
+    let parent = file_identity(session_metadata(directory.directory)?)?
+    let identity = file_identity(before)?
+    let (end, _) = scan_journal(file, checkpoint)?
+    if end.position != checkpoint.position { fail .Journal("unreplayed journal") }
+    observe(.Verified)
+    verify_unmarked_claim(claim)?
+    verify_lock(directory, SNAPSHOT_LOCK, lock)?
+    check_private_entry(directory, slot, saved)?
+    check_private_entry(directory, JOURNAL_NAME, before)?
+    if end.tail == .Incomplete {
+        std.sys.Fs.truncate(file, end.valid_bytes) catch { error => fail .Io(error) }
+        observe(.Truncated)
+    }
+    sync_file(file, observe)?
+    verify_lock(directory, SNAPSHOT_LOCK, lock)?
+    check_private_entry(directory, slot, saved)?
+    verify_unmarked_claim(claim)?
+    verify_journal_end(directory, identity, end.valid_bytes)?
+    JournalWriter {
+        file: move file, parent, identity, position: end.position, length: end.valid_bytes,
+        scratch: std.bytes.Bytes.new(), state: .Ready
+    }
+}
+
 /// Open an existing journal for reading and appending under the pinned
 /// directory. Never create or truncate. Use no-follow, nonblocking and
 /// close-on-exec, then verify ownership, mode, link count and regular kind.
 priv fn open_append_file(
     directory: SnapshotWriteDirectory
 ) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: open_append_file")
-    open_append_file(directory)?
+    if !std.sys.Fs.allow_native_child_mutations(directory.directory) { fail .Io(std.sys.io(.Denied, JOURNAL_NAME)) }
+    let dir = std.os.DirFd.from_raw(directory.directory.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    let flags = std.os.O_RDWR | std.os.O_APPEND | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let file = dir.open_at_bytes(JOURNAL_NAME, flags, 0) catch {
+        std.os.Errno { code } => fail .Io(std.sys.io_of(code, JOURNAL_NAME))
+    }
+    errdefer std.sys.Fs.close_quiet(move file)
+    check_private_entry(directory, JOURNAL_NAME, session_metadata(file)?)?
+    move file
 }
 
 /// Stat the leaf without following links under the pinned parent. Require
@@ -117,6 +206,178 @@ priv fn verify_journal_end(
     identity: std.sys.FileId,
     length: u64
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    todo.port<()>("PLAN.md Crash safety: verify_journal_end")
-    verify_journal_end(directory, identity, length)?
+    if !std.sys.Fs.allow_native_child_mutations(directory.directory) { fail .Io(std.sys.io(.Denied, JOURNAL_NAME)) }
+    let st = private_metadata(directory, JOURNAL_NAME)?
+    if st.file_id() != .Some(identity) || st.len != length { fail .Journal("journal identity or length changed") }
+}
+
+priv fn require_ready(writer: JournalWriter) fails { Error } {
+    if writer.state != .Ready { fail .Journal("interrupted journal write requires retry") }
+}
+
+priv fn next_position(position: JournalPosition) -> JournalPosition fails { Error } {
+    if position.sequence == std.u64.MAX { fail .Journal("journal sequence overflow") }
+    JournalPosition { sequence: position.sequence + 1, ..position }
+}
+
+priv fn finish_append(
+    mut writer: JournalWriter,
+    claim: EditorClaim,
+    pending: u64,
+    observe: Step -> ()
+) -> JournalPosition needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let next = next_position(writer.position)?
+    let length = writer.length.checked_add(writer.scratch.len()) ?? fail .Journal("journal length overflow")
+    verify_journal_end(claim.directory, writer.identity, writer.length + pending)?
+    observe(.Verified)
+    verify_unmarked_claim(claim)?
+    verify_journal_end(claim.directory, writer.identity, writer.length + pending)?
+    write_journal_bytes(writer.file, writer.scratch.view_of()[pending..], observe)?
+    verify_unmarked_claim(claim)?
+    verify_journal_end(claim.directory, writer.identity, length)?
+    writer.length = length
+    writer.position = next
+    writer.scratch.clear()
+    writer.state = .Ready
+    next
+}
+
+priv fn matching_prefix(writer: JournalWriter, length: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if length < writer.length || length - writer.length > writer.scratch.len() {
+        fail .Journal("unexpected journal length")
+    }
+    let pending = length - writer.length
+    let chunk = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < pending {
+        let count = std.num.min(pending - at, JOURNAL_CHUNK)
+        read_exact(writer.file, writer.length + at, count, mut chunk)?
+        if !chunk.view_of().eq(writer.scratch.view_of()[at..at + count]) {
+            fail .Journal("pending journal bytes changed")
+        }
+        at += count
+    }
+    pending
+}
+
+priv fn write_journal_bytes(
+    file: std.os.Fd,
+    bytes: [u8],
+    observe: Step -> ()
+) needs { std.os.Libc } fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let count = provide { std.os.FdAtSys } {
+            std.os.FdAtSys.write(file.borrow().raw_fd(), bytes[at..std.os.io_end(at, bytes.len())]) catch {
+                std.os.Errno { code } if code == std.os.EINTR => continue,
+                std.os.Errno { code } => fail .Io(std.sys.io_of(code, JOURNAL_NAME)),
+            }
+        }
+        if count <= 0 { fail .Journal("short journal write") }
+        at += count.to_u64()
+        observe(.Wrote)
+    }
+}
+
+priv fn publish_anchor(
+    claim: EditorClaim,
+    position: JournalPosition,
+    dirty: bool,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let anchor = std.bytes.Bytes.new()
+    encode_anchor(mut anchor, position, dirty)
+    red.system.save.write_observed(.Some(claim.directory.directory), std.path.OsPath.from_str(JOURNAL_NAME),
+        anchor, snapshot_options(false), { _ => .Ok(()) }, { step =>
+            match step {
+                .CreateTemporary => observe(.Created),
+                .Write => observe(.Wrote),
+                .SyncFile => observe(.SyncedFile),
+                .CloseFile => observe(.ClosedFile),
+                .Rename => observe(.Renamed),
+                .SyncDirectory => observe(.SyncedDirectory),
+                _ => (),
+            }
+        }) catch { error => fail .Write(error) }
+}
+
+priv fn journal_lock(
+    claim: EditorClaim
+) -> red.system.private_storage.WorkspaceLock needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    verify_claim(claim)?
+    let file = create(claim.directory, SNAPSHOT_LOCK, .Lock)?
+    let acquired = red.system.private_storage.WorkspaceLock.try_claim(move file) catch { error => fail .Io(error) }
+    let .Some(lock) = acquired else { fail .Busy("session snapshot is being updated") }
+    move lock
+}
+
+priv fn release_journal_lock(
+    move lock: red.system.private_storage.WorkspaceLock
+) needs { std.sys.Fs } fails { Error } {
+    red.system.private_storage.WorkspaceLock.release(move lock) catch { error => fail .Io(error) }
+}
+
+priv fn verify_unmarked_claim(claim: EditorClaim) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    verify_claim(claim)?
+    require_unmarked(claim.directory)?
+}
+
+priv fn require_unmarked(directory: SnapshotWriteDirectory) needs { std.os.Libc } fails { Error } {
+    if entry_metadata(directory, REPLAY_MARKER)?.is_some() { fail .Journal("replay in progress") }
+}
+
+priv fn file_identity(metadata: std.sys.Stat) -> std.sys.FileId fails { Error } {
+    metadata.file_id() ?? fail .Unsupported("missing journal file identity")
+}
+
+priv fn private_metadata(
+    directory: SnapshotWriteDirectory,
+    name: str
+) -> std.sys.Stat needs { std.os.Libc } fails { Error } {
+    let dir = std.os.DirFd.from_raw(directory.directory.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    let raw = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => fail .Io(std.sys.io_of(code, name))
+    }
+    let st = std.sys.stat_meta(raw)
+    if st.kind != .File || st.mode & 0o7777 != 0o600 || std.sys.stat_nlink(raw) != 1 ||
+        std.os.current_euid() != .Some(std.sys.stat_uid(raw)) {
+        fail .Invalid("$name must be a private, singly linked regular file")
+    }
+    st
+}
+
+priv fn check_private_entry(
+    directory: SnapshotWriteDirectory,
+    name: str,
+    expected: std.sys.Stat
+) needs { std.os.Libc } fails { Error } {
+    if private_metadata(directory, name)? != expected { fail .Journal("$name changed") }
+}
+
+priv fn private_file(
+    directory: SnapshotWriteDirectory,
+    name: str
+) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = open_file(directory, name)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    check_private_entry(directory, name, session_metadata(file)?)?
+    move file
+}
+
+priv fn sync_file(file: std.os.Fd, observe: Step -> ()) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.sync(file, .Stable) catch { error => fail .Io(error) }
+    observe(.SyncedFile)
+}
+
+priv fn sync_slot(
+    directory: SnapshotWriteDirectory,
+    name: str
+) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = private_file(directory, name)?
+    defer std.sys.Fs.close_quiet(move file)
+    let st = session_metadata(file)?
+    sync_file(file, { _ => () })?
+    check_private_entry(directory, name, st)?
+    st
 }

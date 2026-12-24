@@ -8,6 +8,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: `o`, an arrow key and Escape crash the editor
+
+- **Where:** `cleanup_generated_indent` in `src/editor.rs:18177`, called when Insert mode ends. It removes the indentation of a line that stayed empty. An arrow key has already ended the undo step by then, and `replace_observing` in `src/buffer/history.rs:41` panics if text changes outside one. It's an `assert!`, so release builds have it too.
+- **What happens:** in an indented line, press `o` or Enter in Insert mode, then Left or Up, then Escape. If the new line still has nothing but its automatic indentation, red ends at once. What you changed since the last snapshot of the session is lost.
+- **Shortest test:** a Python file with the line `    a = 1`. Go to that line and press `o`, Left, Escape.
+- **Status:** confirmed with the release build.
+- **Fix:** only clean up while an undo step is open (`self.transaction_active() && self.cleanup_generated_indent()`), as the end of `execute_action_inner_body` already does. The indentation then stays. Neovim keeps it after Left as well, and removes it after Up.
+- **The port** does that. Found with random editing keys (`tools/compare-keys --edit`).
+
 ### red 0.17.0: an agent's edit can put lines in the wrong order, and red saves them
 
 - **Where:** `hunks_from_diff` in `src/editing/line_hunks.rs:55`. It trusts the positions that the diff library `similar` 2.6.0 returns. When `similar` tidies up its result, some positions of inserted and deleted lines stay as they were before, while the lengths are right.
