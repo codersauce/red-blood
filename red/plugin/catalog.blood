@@ -16,6 +16,13 @@ pub struct PluginCatalog {
     pub packages: Vec<red.assets.plugin_contract.CatalogPackage> = []
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CatalogJson {
+    priv schema_version: u32
+    priv packages: Vec<std.json.Value> = []
+}
+
 /// Returns the official catalog URL, allowing an explicit development override.
 pub fn catalog_url() -> str needs { std.sys.Env } {
     std.sys.Env.var("RED_PLUGIN_CATALOG_URL") ?? DEFAULT_PLUGIN_CATALOG_URL
@@ -25,18 +32,45 @@ pub fn catalog_url() -> str needs { std.sys.Env } {
 /// Reject unknown fields in every record. Require all fields without defaults.
 /// IDs, versions, version requirements and snake_case tiers are strings.
 pub fn PluginCatalog.from_slice(bytes: [u8]) -> PluginCatalog fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:49 from_slice")
+    if bytes.len() > MAX_CATALOG_BYTES { fail catalog_error(catalog_limit_message()) }
+    let wire = std.json.decode_bytes<CatalogJson>(bytes) catch {
+        std.json.Bad { .. } => fail catalog_error("failed to parse plugin catalog")
+    }
+    let catalog = PluginCatalog { schema_version: wire.schema_version }
+    for value in wire.packages {
+        let package = red.assets.plugin_contract.CatalogPackage.from_json(value.encode()) catch {
+            red.assets.Error { .. } => fail catalog_error("failed to parse plugin catalog")
+        }
+        catalog.packages.push(move package)
+    }
+    validate_catalog(catalog)?
+    move catalog
 }
 
 pub fn PluginCatalog.to_json(catalog: PluginCatalog) -> str fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:39 Serialize")
+    let output = "{\"schema_version\":${catalog.schema_version},\"packages\":["
+    for i in 0..catalog.packages.len() {
+        if i != 0 { output.push(",") }
+        output.push(catalog.packages[i].to_json() catch { error => fail catalog_error(error.message) })
+    }
+    output.push("]}")
+    move output
 }
 
 /// Fetches one bounded HTTPS catalog snapshot. Worker only.
 pub fn PluginCatalog.fetch(
     url: str
 ) -> PluginCatalog needs { red.system.download.Worker } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:62 fetch")
+    validate_catalog_url(url)?
+    let request = red.system.download.Request { url: url.clone() }
+    let bytes = red.system.download.bytes(request, MAX_CATALOG_BYTES, catalog_limit_message()) catch {
+        red.system.download.Error.Request(_) => fail catalog_error("failed to download plugin catalog from $url"),
+        red.system.download.Error.Status { .. } => fail catalog_error("plugin catalog download failed for $url"),
+        red.system.download.Error.Body(message)
+        | red.system.download.Error.Limit(message)
+        | red.system.download.Error.Delivery(message) => fail catalog_error(message),
+    }
+    from_catalog_bytes(url, bytes)?
 }
 
 /// Fetches the official catalog or the explicit development override. Worker only.
@@ -51,7 +85,20 @@ pub fn PluginCatalog.installable(
     id: red.assets.plugin_contract.PluginId,
     target: str
 ) -> view red.assets.plugin_contract.CatalogPackage from { catalog } fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:92 installable")
+    for i in 0..catalog.packages.len() {
+        let package = catalog.packages[i]
+        if package.id != id { continue }
+        if !supports_current_red_release(package)? {
+            let versions = [v.clone() for v in red.assets.plugin_contract.SUPPORTED_HOST_API_VERSIONS]
+            let supported = std.text.join(versions, ", ")
+            fail catalog_error("language pack `$id` requires Red API `${package.red_api}`, but this release supports $supported")
+        }
+        if !package.artifacts.contains(target) {
+            fail catalog_error("language pack `$id` has no release for `$target`")
+        }
+        return catalog.packages[i]
+    }
+    fail catalog_error("language pack `$id` is not in the catalog")
 }
 
 /// Whether this package targets any Red API version supported by this release.
@@ -69,29 +116,118 @@ priv fn is_legacy_python_pack(url: str, id: red.assets.plugin_contract.PluginId)
 
 /// Validate the entire snapshot before filtering the retired official pack.
 priv fn from_catalog_bytes(url: str, bytes: [u8]) -> PluginCatalog fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:78 from_catalog_bytes")
+    let catalog = PluginCatalog.from_slice(bytes)?
+    catalog.packages.retain { package => !is_legacy_python_pack(url, package.id) }
+    move catalog
 }
 
 priv fn validate_catalog(catalog: PluginCatalog) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:111 validate")
+    if catalog.schema_version != PLUGIN_CATALOG_SCHEMA {
+        fail catalog_error("unsupported plugin catalog schema ${catalog.schema_version}")
+    }
+    let ids: std.BTreeSet<red.assets.plugin_contract.PluginId> = std.BTreeSet.new()
+    for package in catalog.packages {
+        if !ids.insert(package.id.clone()) {
+            fail catalog_error("duplicate catalog package `${package.id}`")
+        }
+        validate_catalog_package(package)?
+    }
 }
 
 priv fn validate_catalog_package(
     package: red.assets.plugin_contract.CatalogPackage
 ) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:141 validate")
+    let label = "catalog package `${package.id}`"
+    if catalog_blank(package.name) { fail catalog_error("catalog package name is empty") }
+    if catalog_blank(package.description) { fail catalog_error("$label has an empty description") }
+    if catalog_blank(package.license) { fail catalog_error("$label has an empty license") }
+    try {
+        red.assets.plugin_contract.validate_repository(package.repository, "catalog repository")?
+        red.assets.plugin_contract.validate_relative_path(package.source_path, "catalog source")?
+    } catch { error => fail catalog_error(error.message) }
+
+    let commit: view str = package.resolved_commit
+    if commit.len() != 40 || !std.slice.all<u8>(commit, std.text.is_ascii_hexdigit) {
+        fail catalog_error("$label has an invalid resolved commit")
+    }
+    if package.languages.is_empty() { fail catalog_error("$label does not declare a language") }
+    let languages: std.BTreeSet<str> = std.BTreeSet.new()
+    for language in package.languages {
+        if !red.assets.plugin_contract.valid_identifier(language) {
+            fail catalog_error("$label has invalid language id `$language`")
+        }
+        if !languages.insert(language.clone()) {
+            fail catalog_error("$label repeats language `$language`")
+        }
+    }
+    for requirement in package.requirements {
+        if !valid_command(requirement.command) {
+            fail catalog_error("$label has invalid required command `${requirement.command}`")
+        }
+        if catalog_blank(requirement.purpose) {
+            fail catalog_error("$label has an empty requirement purpose")
+        }
+    }
+    validate_catalog_artifacts(package, languages)?
+}
+
+priv fn validate_catalog_artifacts(
+    package: red.assets.plugin_contract.CatalogPackage,
+    languages: std.BTreeSet<str>
+) fails { red.system.publication.Error } {
+    let id = package.id.as_str()
+    if package.artifacts.is_empty() {
+        fail catalog_error("catalog package `$id` has no release artifacts")
+    }
+    package.artifacts.for_each { target, artifact =>
+        if catalog_blank(target) { fail catalog_error("catalog artifact target is empty") }
+        red.assets.plugin_contract.validate_release_url(artifact.url, "catalog") catch {
+            error => fail catalog_error(error.message)
+        }
+        validate_digest(artifact.sha256, "catalog artifact")?
+        if artifact.size == 0 {
+            fail catalog_error("catalog package `$id` has an empty artifact for `$target`")
+        }
+        artifact.grammars.for_each { language, digest =>
+            if !languages.contains(language) {
+                fail catalog_error("catalog artifact for `$id` names unknown grammar `$language`")
+            }
+            validate_digest(digest, "catalog grammar")?
+        }
+    }
 }
 
 /// Catalog roots allow github.com and raw.githubusercontent.com over HTTPS.
 /// Release URLs use the separate allowlist in the portable contract.
 priv fn validate_catalog_url(url: str) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:228 validate_catalog_url")
+    if !url.starts_with("https://raw.githubusercontent.com/") && !url.starts_with("https://github.com/") {
+        fail catalog_error("plugin catalog must use a GitHub HTTPS URL")
+    }
 }
 
 priv fn valid_command(value: str) -> bool {
-    todo.port("src/plugin/catalog.rs:237 valid_command")
+    !value.is_empty() && std.slice.all<u8>(value, { byte =>
+        std.text.is_ascii_alnum(byte) || byte is '-' | '_' | '.' | '+'
+    })
 }
 
 priv fn validate_digest(digest: str, label: str) fails { red.system.publication.Error } {
-    fail todo.port<red.system.publication.Error>("src/plugin/catalog.rs:244 validate_digest")
+    if !red.system.download.valid_sha256(digest) {
+        fail catalog_error("$label has an invalid SHA-256 digest")
+    }
+}
+
+priv fn catalog_blank(value: str) -> bool {
+    for c in value.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn catalog_limit_message() -> str {
+    "plugin catalog exceeds the $MAX_CATALOG_BYTES byte safety limit"
+}
+
+priv fn catalog_error(move message: str) -> red.system.publication.Error {
+    red.system.publication.Error { message: move message }
 }
