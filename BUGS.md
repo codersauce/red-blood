@@ -191,6 +191,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: the guided tour stops at "press u to undo"
+
+- **Where:** `TutorialSession::observe` in `src/tutorial.rs` waits for `Action::Undo`. Since vimlet, the key `u` arrives as `Action::VimletInput`.
+- **What happens:** in the first lesson of `:tutorial`, you type `i`, a letter, Escape and `u`, as asked. The letter goes away, but the tour stays at the same step.
+- **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
+- **The port** notices the undo and goes on.
+
+### red 0.17.0: a lesson of Learn Red swallows what other parts of red still had to do
+
+Read in the code by Ada, not tried in red.
+
+- **A file that waits for its formatter** isn't written if you start a lesson before the answer comes. The lesson refuses every action except its own, also the one that saves the file. The port asks you to start the lesson after the save.
+- **A language server that wants to change files** never gets an answer during a lesson. The port says no at once.
+- **A plugin's preview** can disappear during a lesson, and its window comes back without a buffer. The port keeps the preview.
+
 ### red 0.17.0: quitting the editor inside an attached session ends with an error
 
 - **Where:** `src/headless/mod.rs:205`. After the last frame the owner only closes the connection. `attach_session` in `src/main.rs` then sends its next heartbeat and gets `Broken pipe`.
