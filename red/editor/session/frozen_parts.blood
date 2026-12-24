@@ -1,0 +1,178 @@
+// Copies of the editor's buffers, windows, marks and selections for a snapshot, from src/editor.rs and
+// src/editor/session_manager.rs.
+namespace red.editor
+
+/// Last pane in tree order wins, then the active pane overrides it.
+/// Use the same precedence as remember_window_positions in windows.blood.
+priv fn visible_buffer_positions(screen: Screen) -> Map<red.text.buffer.BufferId, (u64, u64, u64)> {
+    let positions: Map<red.text.buffer.BufferId, (u64, u64, u64)> = []
+    for pane in screen.window_manager.windows() {
+        positions.insert(pane.buffer_id, pane.position_in_buffer())
+    }
+    let active = window(screen)
+    positions.insert(active.buffer_id, active.position_in_buffer())
+    move positions
+}
+
+/// Hidden documents use their remembered position.
+priv fn session_buffer_position(
+    buffer: red.text.buffer.Buffer,
+    positions: Map<red.text.buffer.BufferId, (u64, u64, u64)>
+) -> (u64, u64, u64) {
+    positions.lookup(buffer.id()) ?? (buffer.pos.0, buffer.vtop + buffer.pos.1, buffer.vtop)
+}
+
+/// Copy text, the live tree, saved contents and known disk base. Journal images
+/// keep the live step. Only durable snapshot copies commit at this cursor.
+priv fn snapshot_buffer(
+    buffer: red.text.buffer.Buffer,
+    index: u64,
+    position: (u64, u64, u64)
+) -> red.session.SessionBufferSnapshot {
+    let image = live_buffer_image(buffer, index, position)
+    if buffer.backing_file is .Some(base) {
+        image.disk_contents = match base.contents {
+            .Saved => image.saved_contents.clone(),
+            .Separate(text) => .Some(text.clone()),
+            .Missing => .None,
+        }
+    }
+    move image
+}
+
+// The disk base for a durable image comes from the worker's verified read.
+// Only journal records need a separate copy of the previously known base.
+priv fn live_buffer_image(
+    buffer: red.text.buffer.Buffer,
+    index: u64,
+    position: (u64, u64, u64)
+) -> red.session.SessionBufferSnapshot {
+    let saved = buffer.saved_contents_snapshot().map { move text => text.to_owned() }
+    red.session.SessionBufferSnapshot {
+        index, path: buffer.file.clone(),
+        directory: if buffer.directory is .Some(dir) { .Some(dir.path.clone()) } else { .None },
+        contents: buffer.contents(), saved_contents: move saved,
+        dirty: buffer.is_dirty(), revision: buffer.revision(),
+        cursor_x: position.0, cursor_y: position.1, viewport_top: position.2,
+        undo_history: buffer.undo_history().to_owned()
+    }
+}
+
+/// Keep scalar offset, fallback, path and affinity. Skip missing IDs.
+priv fn snapshot_mark(
+    name: std.text.Char,
+    anchor: EditAnchor,
+    indices: Map<red.text.buffer.BufferId, u64>
+) -> Option<red.session.SessionMark> {
+    let buffer_index = indices.lookup(anchor.buffer_id)?
+    let affinity: red.session.SessionAnchorAffinity = match anchor.affinity {
+        .Left => .Left,
+        .Right => .Right,
+    }
+    .Some(red.session.SessionMark {
+        name, buffer_index, file: anchor.file.clone(), char_index: anchor.char_index,
+        fallback: anchor.fallback, affinity
+    })
+}
+
+/// Keep the absolute scalar offset and derive the legacy grapheme position.
+priv fn snapshot_jump(
+    documents: Documents,
+    jump: red.editing.window.JumpEntry,
+    indices: Map<red.text.buffer.BufferId, u64>
+) -> Option<red.session.SessionJump> {
+    let index = indices.lookup(jump.buffer_id)?
+    // Dense indices differ from live ones only if previews were excluded.
+    let live = if documents.buffers.len() == indices.len() { index } else { buffer_index(documents, jump.buffer_id)? }
+    let buffer = documents.buffers.get_view(live)?
+    let fallback = buffer.char_idx_to_position(jump.char_index)
+    let line = buffer.get(fallback.line) ?? ""
+    let content = red.text.unicode_utils.trim_line_ending(line)
+    .Some(red.session.SessionJump {
+        file: buffer.file.clone(), x: red.text.unicode_utils.char_to_grapheme(content, fallback.character),
+        y: fallback.line, buffer_index: .Some(index), char_index: .Some(jump.char_index)
+    })
+}
+
+/// Keep previous context and clamp indices after filtering. Mirror the
+/// active window into the legacy jumps and jump_index fields.
+priv fn snapshot_window_jumps(
+    documents: Documents,
+    screen: Screen,
+    indices: Map<red.text.buffer.BufferId, u64>,
+    mut snapshot: red.session.SessionSnapshot
+) {
+    for pane in screen.window_manager.windows() {
+        let list = pane.jump_list()
+        let jumps: Vec<red.session.SessionJump> = []
+        for entry in list.entries {
+            if snapshot_jump(documents, entry, indices) is .Some(saved) { jumps.push(move saved) }
+        }
+        let window_index = snapshot.window_jumps.len()
+        let jump_index = std.num.min(list.index, jumps.len())
+        if window_index == screen.window_manager.active_window_id() {
+            snapshot.jumps = jumps.clone()
+            snapshot.jump_index = jump_index
+        }
+        let previous_context = list.previous_context.and_then { move entry =>
+            snapshot_jump(documents, entry, indices)
+        }
+        snapshot.window_jumps.push(red.session.SessionWindowJumps {
+            window_index, jumps, jump_index, previous_context
+        })
+    }
+}
+
+/// Include local, global and special marks and the three Visual modes only.
+priv fn snapshot_marks(
+    marks: Marks,
+    indices: Map<red.text.buffer.BufferId, u64>,
+    mut snapshot: red.session.SessionSnapshot
+) {
+    snapshot_mark_banks(marks, indices, mut snapshot)
+    snapshot_visual_selections(marks, indices, mut snapshot)
+}
+
+priv fn snapshot_mark_banks(
+    marks: Marks,
+    indices: Map<red.text.buffer.BufferId, u64>,
+    mut snapshot: red.session.SessionSnapshot
+) {
+    for bank in marks.local_marks.values_view() {
+        snapshot_mark_bank(bank, indices, mut snapshot.local_marks)
+    }
+    snapshot_mark_bank(marks.global_marks, indices, mut snapshot.global_marks)
+    for bank in marks.special_marks.values_view() {
+        snapshot_mark_bank(bank, indices, mut snapshot.special_marks)
+    }
+}
+
+priv fn snapshot_mark_bank(
+    bank: Map<u32, EditAnchor>,
+    indices: Map<red.text.buffer.BufferId, u64>,
+    mut saved: Vec<red.session.SessionMark>
+) {
+    bank.for_each { name, anchor =>
+        if snapshot_mark(std.text.Char(name), anchor, indices) is .Some(mark) { saved.push(move mark) }
+    }
+}
+
+priv fn snapshot_visual_selections(
+    marks: Marks,
+    indices: Map<red.text.buffer.BufferId, u64>,
+    mut snapshot: red.session.SessionSnapshot
+) {
+    for id in marks.last_visual_selections.keys_view() {
+        let .Some(buffer_index) = indices.lookup(id) else { continue }
+        let assert .Some(selection) = marks.last_visual_selections.lookup(id)
+        let mode: red.session.SessionVisualMode = match selection.mode {
+            .Visual => .Character,
+            .VisualLine => .Line,
+            .VisualBlock => .Block,
+            _ => continue,
+        }
+        snapshot.last_visual_selections.push(red.session.SessionVisualSelection {
+            buffer_index, mode, anchor_at_start: selection.anchor_at_start
+        })
+    }
+}

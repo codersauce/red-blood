@@ -1,0 +1,121 @@
+// Two crashes in a row, and a resume that ends with an error. Rust red has no journal, so the rules are
+// those of "Crash safety" in PLAN.md.
+namespace red.editor
+
+/// What happens in one life of the editor, which always ends without a last snapshot.
+priv struct EditorLife {
+    priv resumes: bool = true
+    priv draws: bool = true
+    /// Typed at the start of the buffer in Insert mode.
+    priv typed: str = ""
+    priv leaves_insert: bool = true
+}
+
+priv fn live_once(
+    config: std.path.OsPath,
+    life: EditorLife
+) -> str needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let host = SessionHost.new()
+    let text = try live_in_host(host, config, life)
+    SessionHost.close(move host)?
+    (move text)?
+}
+
+priv fn live_in_host(
+    host: SessionHost,
+    config: std.path.OsPath,
+    life: EditorLife
+) -> str needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let editor = if life.resumes { resumed_editor(services, config)? } else { fresh_editor(services, config)? }
+    if !life.draws { return editor.documents.buffers[0].contents() }
+
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    assert requests.try_send(.Start(host.writer()?)).is_ok()
+    scope {
+        let task = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move task)
+        defer requests.close()
+        start_session_after_draw(mut editor, services)?
+        if !life.typed.is_empty() { type_at_start(mut editor, services, life) }
+        editor.documents.buffers[0].contents()
+    }
+}
+
+priv fn fresh_editor(
+    services: Services,
+    config: std.path.OsPath
+) -> Editor needs { RestartHost } fails { Error } {
+    let editor = input_editor(services)?
+    let root = config.join_str("sessions")
+    let store = red.session.SessionStore.for_owner(root, "editor-twice") catch { error => fail session_error(error) }
+    let claim = store.for_editor() catch { error => fail session_error(error) }
+    editor.set_session_store(services, move claim, config, root, .None, .Initial)?
+    editor
+}
+
+priv fn resumed_editor(
+    services: Services,
+    config: std.path.OsPath
+) -> Editor needs { RestartHost, std.r#test.Asserts } fails { Error } {
+    let root = config.join_str("sessions")
+    let (claim, base) = red.session.SessionStore.resume_for_editor(root) catch { error => fail session_error(error) }
+    let recovered = try recover_session_journal(claim, config, services.buffer_ids, move base, { _ => () })
+    let assert .Ok((snapshot, first)) = move recovered
+    assert !(first is .Archived { .. })
+    let editor = {
+        errdefer red.session.EditorClaim.release(move claim) ?? ()
+        Editor.test_with_size(
+            services, 80, 20, move red.config.Config.default(), move red.theme.Theme.default(),
+            move buffers_from_session_snapshot(services.buffer_ids, snapshot)
+        )?
+    }
+    let assert .Some(binding) = snapshot.journal
+    editor.set_session_store(services, move claim, config, root, .Some(binding), move first)?
+    editor
+}
+
+priv fn type_at_start(
+    mut editor: Editor,
+    services: Services,
+    life: EditorLife
+) needs { SessionStorage, TransactionServices } {
+    journal_insert(mut editor.documents.buffers[0], 0, life.typed)
+    finish_journal_action(mut editor, services)
+    if !life.leaves_insert { return }
+    assert editor.documents.buffers[0].commit_transaction(journal_cursor())
+    finish_journal_action(mut editor, services)
+}
+
+test "session a resume that fails before its first snapshot costs nothing" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        for _ in 0..3 {
+            assert live_once(config, EditorLife { draws: false })? == "one value\n"
+        }
+        assert live_once(config, EditorLife { typed: "two " })? == "two one value\n"
+        assert live_once(config, EditorLife {})? == "two one value\n"
+    }
+}
+
+test "session the older snapshot repeats an insertion that a crash left open" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one ", leaves_insert: false })?
+        assert live_once(config, EditorLife { typed: "two " })? == "two one value\n"
+
+        let latest = config.join_str("sessions").join_str("editor-twice").join_str("latest.json")
+        std.sys.Fs.write(latest.to_str_lossy(), b"")?
+        assert live_once(config, EditorLife {})? == "two one value\n"
+    }
+}
