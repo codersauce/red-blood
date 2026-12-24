@@ -106,6 +106,8 @@ These compile, but behave differently from the Rust they resemble.
 - **A test that names a missing function breaks every test in its package.** The signatures come first.
 - **`blood lint` takes your files or packages,** as in `blood lint vimlet`. Without a name, it also reports on packages that aren't ours.
 - **"no method" in another test file** also appears if the method is public but needs a private `bundle` or takes a private struct. Make those public too.
+- **Files in memory** (`std.sys.MemFs`) have no current folder, and red can't create a file there, because it writes new ones with system calls on the folder. Give a test `DiskInFolder` instead: the whole disk is then a temporary folder (`red/editor/recordings/disk.blood`).
+- **Inside `with_document_edit`, nobody has heard of the edit yet.** What needs the servers or plugins to know the new text has to wait until it closes, as `wants_diagnostics` does.
 - **Closures can't use services,** so a helper that starts servers or files can't take the test's body as a closure. Give each body a name in an enum, and let the helper call it (`red/lsp/live_tests.blood`).
 - **A scripted service isn't enough.** The program service reports a missing program later, through its events, but the script failed at once, so the wrong message went unnoticed. Each service also needs a test with the real thing.
 - **A test needs a check on every path.** `let .Some(x) = y else { return }` can pass without checking anything, so write `else { assert false; return }`.

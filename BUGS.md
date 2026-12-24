@@ -227,6 +227,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:6150` | The last line of a file has no colors if the file doesn't end with a line feed, because red counts only finished lines there. A JSON file with just `0` shows it. |
 | `src/textobjects.rs:290` | Swapping parameters can swap values of two unrelated tuples, as in `(1,);(2,);`, because a tuple doesn't count as a list of its own. |
 | `src/textobjects.rs:698` | In a query of your own, a pattern without parentheses, such as `_ @call.outer`, is ignored without a message. |
+| `src/ui/diagnostic_info.rs:285` | If the code of a problem, such as `E0308`, wraps to the next row of the popup, it gets the color of the message instead of its own. The port does the same. |
+| `src/editor.rs:12932` | A server reports problems for a file that isn't open. When you open it with `:e`, the messages show up without the signs next to the line numbers, until the next report. Neovim shows the signs at once, and so does the port. |
+| `src/lsp/manager.rs:1504` | After a report that makes no sense, red says "Language server … stopped", but the server runs on. Red ignores what it says and repeats the message with every other bad report. The port stops the server. |
 | `src/plugin/package.rs:357` | For a name that a plugin manifest sets twice inside braces, such as `a={b=0,b=1}`, the message points at the first one instead of the second. |
 | `src/clipboard.rs:320` | "text kept in Red's register" appears twice for a detached copy of more than 1 MB. |
 | `src/command.rs:135` | `e` finds the command `edit` as the initials of its one word, so a command that should need its full name doesn't. |
