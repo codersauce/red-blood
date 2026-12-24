@@ -6,7 +6,7 @@ On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS
 
 **Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
 
-**Now:** panels, workspaces, pickers, inputs and confirmations of plugins work in the editor. Of 187 recorded sessions, 147 match in every step. 39 match until the completion list opens (phase 6), and one waits for question 1. Next is the editor without a screen for `red plugin test` and `try`, which a Codex job has written.
+**Now:** panels, workspaces, pickers, inputs and confirmations of plugins work in the editor. Of 187 recorded sessions, 147 match in every step. 39 match until the completion list opens (phase 6), and one waits for question 1. `red plugin test` and `try` work, and all recorded commands of plugin authors match. Next are the requests for directories, Git, searches and watching files.
 
 ## Files I'm changing
 
@@ -17,7 +17,7 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - `red/ui/markdown/` and `red/ui/text_link.blood` (new), agreed with the second session, which builds hover and completion on them. Also their recorder, `tools/recorder/red_parts/rendered.rs`
 - `pkg/unicode` (new: `words.blood`, its tables and recordings), `tools/recorder/crates` and `record-crates`
 - In `red/text/buffer/names.blood` only `lowercase_name`, which is public now
-- `red/cli/plugins.blood`, `red/system/executable.blood` (new), and a few lines in `red/cli.blood` and `red/utilities.blood`: the commands for writing plugins (agreed with the second session). They work, and `test` and `try` wait for the editor without a screen
+- `red/cli/plugins.blood`, `red/system/executable.blood` (new), and a few lines in `red/cli.blood` and `red/utilities.blood`: the commands for writing plugins (agreed with the second session).
 - `tools/recorder/`: new are `editor_plugins.rs`, `record-editor-plugins` and `plugins/`. A few lines each in `red.rs`, `replay.rs`, `record-red`, `setup` and `red.patch`
 - **In `red/editor`** new files in `plugins/`, and `state/plugins.blood`. **A few lines each that connect them,** after the signatures are there: `state/{editor,later}.blood`, `construct.blood`, `events/{changes,finish,runtime,process,batches}.blood`, `documents/{changes,buffers}.blood`, `actions/{dispatch,search}.blood`, `prompt/commands.blood`, `save/write.blood`, `file_watch/conflicts.blood`, `edit_history.blood`, `service_background.blood`, `rendering/{content,gutter,overlays,window_bar,frame}.blood`, `mouse/gestures.blood`, `run_loop.blood`, `recordings/{read,play}.blood`, and `red/program.blood`
 - **Also in `red/editor`, a few lines each:** `diagnostics/draw.blood`, `notifications/persistent.blood`, `keyboard_shortcuts.blood`, `prompt/{command_line,completion}.blood`, `actions/{execute,pickers,files}.blood`, `input/{key_actions,enter_mode}.blood`, `file_vim/apply.blood`, `geometry/window_layout.blood`, `state/{documents,services}.blood`, `rendering/motion.blood`, `recordings/{state,compare,editor,suite,cli,choose,disk}.blood`, `search/substitute_tests.blood`
@@ -29,6 +29,8 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - `red/syntax/live.blood`: a new call `share_languages`, so that panels color code with the languages that are loaded
 - `prompt/ex_commands.blood` for `:panel-layout-reset`, `state/sessions.blood` and `session/` for the panels in a saved session
 - Not yet: `directory/`, `workspace_search.blood`, Git requests, calls to language servers
+
+The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
 ## For the morning
 
@@ -84,7 +86,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | done, all renderings pass |
 | J. Workspaces | 48 walks | done | done | done, all walks pass |
 | H. JSON-RPC plugins | 2,235 requests | done | done | done |
-| K. Tools for authors | 2,142 commands | done | done | done but `test` and `try`, which need the editor without a screen |
+| K. Tools for authors | 2,142 commands | done | done | done, all commands pass |
 | Bundled plugins | Rust's tests | - | done | all 96 tests pass, 20 of them with a real Git |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.
