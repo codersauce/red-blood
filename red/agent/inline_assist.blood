@@ -1,0 +1,293 @@
+// Bounded results that the tools of an inline request return, without the editor. From src/inline_assist.rs.
+namespace red.agent
+
+pub const MAX_REPLACEMENT_BYTES: u64 = 128 * 1024
+pub const MAX_COMMENTS: u64 = 16
+pub const MAX_COMMENT_BYTES: u64 = 4096
+pub const MAX_EXPANDED_SOURCE_BYTES: u64 = 64 * 1024
+
+/// A linewise proposal in the same file, which the editor checks before review.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ExpandedInlineScope {
+    pub start_line: u64
+    pub end_line: u64
+    pub expected_revision: u64
+    pub before: str
+    pub reason: str
+}
+
+/// One inclusive, one-based line range relative to the target or replacement.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InlineCommentInput {
+    pub start_line: u64
+    pub end_line: Option<u64>
+    pub message: str
+}
+
+/// Exactly one completed submission per turn. An empty list of comments is a
+/// valid review: the model must not invent findings merely to finish a turn.
+@derive(Eq, Default, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InlineAssistResult {
+    @std.Json(omit_empty)
+    pub expanded_scope: Option<ExpandedInlineScope>
+    pub replacement: Option<str>
+    @std.Json(default)
+    pub comments: Vec<InlineCommentInput>
+    /// A broader request that should continue in the full Agent workflow.
+    @std.Json(omit_empty)
+    pub needs_agent: Option<str>
+}
+
+/// Shown to the agent and the user.
+@derive(Eq)
+pub struct InlineAssistError { pub message: str }
+
+pub fn InlineCommentInput.last_line(comment: InlineCommentInput) -> u64 {
+    comment.end_line ?? comment.start_line
+}
+
+/// Whether accepting this result would change the reviewed source text.
+pub fn InlineAssistResult.changes_text(result: InlineAssistResult, before: str) -> bool {
+    let .Some(replacement) = result.replacement else { return false }
+    if result.expanded_scope is .Some(wider) { return replacement != wider.before }
+    replacement != before
+}
+
+/// Whether a tool ends an inline request with a result.
+pub fn is_inline_submission(tool: str) -> bool {
+    tool is "submit_replacement" | "submit_comments" | "request_agent" | "propose_expanded_replacement"
+}
+
+pub fn InlineAssistResult.from_tool(
+    tool: str,
+    arguments: std.json.Value
+) -> InlineAssistResult fails { InlineAssistError } {
+    if !is_inline_submission(tool) { fail inline_error("unsupported inline-assist submission tool") }
+    let result = read_submission(tool, arguments) catch {
+        ArgumentError { .. } => fail inline_error("invalid $tool arguments")
+    }
+    for comment in mut result.comments {
+        let message = comment.message.replace("\r\n", "\n").replace("\t", "    ")
+        comment.message = red.text.unicode_utils.trim_text(message).to_owned()
+    }
+    result.validate()?
+    if result.replacement is .Some(replacement) { result.validate_for_target(replacement)? }
+    move result
+}
+
+pub fn InlineAssistResult.validate(result: InlineAssistResult) fails { InlineAssistError } {
+    if result.expanded_scope is .Some(wider) { check_wider_scope(result, wider)? }
+    if result.needs_agent is .Some(reason) {
+        if result.replacement.is_some() || !result.comments.is_empty() {
+            fail inline_error("an Agent handoff cannot also edit code or submit comments")
+        }
+        if !is_plain_reason(reason) { fail inline_error("invalid Agent handoff reason") }
+    }
+    if result.replacement is .Some(replacement) {
+        if replacement.is_empty() && !result.comments.is_empty() {
+            fail inline_error("comments cannot target a deleted replacement")
+        }
+        if replacement.len() > MAX_REPLACEMENT_BYTES {
+            fail inline_error("inline replacement exceeds the 128 KiB limit")
+        }
+        if replacement.contains("\0") { fail inline_error("inline replacement contains binary data") }
+    }
+    if result.comments.len() > MAX_COMMENTS {
+        fail inline_error("inline result exceeds $MAX_COMMENTS comments")
+    }
+    for comment in result.comments { check_inline_comment(comment)? }
+}
+
+pub fn InlineAssistResult.validate_for_target(
+    result: InlineAssistResult,
+    target: str
+) fails { InlineAssistError } {
+    result.validate()?
+    let lines = target_line_count(target)
+    for comment in result.comments {
+        if comment.last_line() > lines {
+            fail inline_error("inline comment is outside the $lines-line target")
+        }
+    }
+}
+
+/// The tools that end an inline request, as a provider announces them.
+pub fn inline_submission_definitions() -> Vec<std.json.Value> {
+    let comments = """
+        {"type": "array", "maxItems": $MAX_COMMENTS, "items": {
+            "type": "object",
+            "properties": {
+                "start_line": {"type": "integer", "minimum": 1},
+                "end_line": {"type": "integer", "minimum": 1, "description": "Inclusive end; omit for one line."},
+                "message": {"type": "string", "minLength": 1, "maxLength": $MAX_COMMENT_BYTES}},
+            "required": ["start_line", "message"],
+            "additionalProperties": false}}
+        """
+    [
+        tool_definition(
+            "submit_replacement",
+            "Submit the complete replacement and optional comments. Comment lines are one-based and inclusive, relative to the replacement text. Call exactly one submission tool per turn.",
+            "{\"replacement\": {\"type\": \"string\"}, \"comments\": $comments}",
+            .Some(["replacement"])
+        ),
+        tool_definition(
+            "submit_comments",
+            "Leave inline comments without editing code. Lines are one-based and inclusive, relative to the supplied target (not the surrounding file). An empty list means no findings. Call exactly one submission tool per turn.",
+            "{\"comments\": $comments}",
+            .Some(["comments"])
+        ),
+        tool_definition(
+            "request_agent",
+            "Request a contextual handoff when the user's task needs code or edits outside the supplied target. Explain what needs to change. This does not edit code, add a comment, or start the Agent automatically. Call exactly one submission tool per turn.",
+            "{\"reason\": {\"type\": \"string\", \"minLength\": 1, \"maxLength\": $MAX_COMMENT_BYTES}}",
+            .Some(["reason"])
+        ),
+        tool_definition(
+            "propose_expanded_replacement",
+            "Propose a wider linewise replacement in the SAME active file when scope expansion is allowed. Read the source first. The inclusive one-based file range must contain and extend the original target. Supply the exact original text and editor revision. This only proposes an edit: the user must review its diff and approve it. Comments refer to replacement-relative lines. Call exactly one submission tool per turn.",
+            """
+            {"start_line": {"type": "integer", "minimum": 1},
+             "end_line": {"type": "integer", "minimum": 1},
+             "expected_revision": {"type": "integer", "minimum": 0},
+             "before": {"type": "string", "minLength": 1},
+             "replacement": {"type": "string"},
+             "reason": {"type": "string", "minLength": 1, "maxLength": $MAX_COMMENT_BYTES},
+             "comments": $comments}
+            """,
+            .Some(["start_line", "end_line", "expected_revision", "before", "replacement", "reason"])
+        ),
+    ]
+}
+
+/// An empty text counts as one line.
+pub fn target_line_count(text: str) -> u64 {
+    let count = std.bytes.count_byte(text, '\n')
+    if text.is_empty() || !text.ends_with("\n") { count + 1 } else { count }
+}
+
+/// Characters that hide or reorder what a person reads. A line feed is fine.
+priv fn is_hidden_character(c: u32) -> bool {
+    let control = c < 0x20 || (c >= 0x7f && c <= 0x9f)
+    (control && c != '\n') || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+priv fn has_hidden_characters(text: str) -> bool {
+    for c in text.chars() {
+        if is_hidden_character(c) { return true }
+    }
+    false
+}
+
+priv fn is_plain_reason(reason: str) -> bool {
+    !red.text.unicode_utils.trim_text(reason).is_empty() && reason.len() <= MAX_COMMENT_BYTES && !has_hidden_characters(reason)
+}
+
+priv fn check_wider_scope(
+    result: InlineAssistResult,
+    wider: ExpandedInlineScope
+) fails { InlineAssistError } {
+    let .Some(replacement) = result.replacement else {
+        fail inline_error("a wider proposal requires a replacement, not an Agent handoff")
+    }
+    if result.needs_agent.is_some() {
+        fail inline_error("a wider proposal requires a replacement, not an Agent handoff")
+    }
+    if wider.start_line == 0 || wider.end_line < wider.start_line {
+        fail inline_error("invalid wider edit range")
+    }
+    if wider.before.is_empty() || wider.before.len() > MAX_EXPANDED_SOURCE_BYTES || wider.before.contains("\0") {
+        fail inline_error("invalid wider edit source")
+    }
+    if target_line_count(wider.before) - 1 != wider.end_line - wider.start_line {
+        fail inline_error("wider edit source does not match its line range")
+    }
+    if !is_plain_reason(wider.reason) { fail inline_error("invalid wider edit reason") }
+    if replacement == wider.before { fail inline_error("wider proposal does not change source") }
+}
+
+priv fn check_inline_comment(comment: InlineCommentInput) fails { InlineAssistError } {
+    if comment.start_line == 0 || comment.last_line() < comment.start_line {
+        fail inline_error("invalid inline comment range")
+    }
+    if red.text.unicode_utils.trim_text(comment.message).is_empty() { fail inline_error("inline comment cannot be empty") }
+    if comment.message.len() > MAX_COMMENT_BYTES {
+        fail inline_error("inline comment exceeds $MAX_COMMENT_BYTES bytes")
+    }
+    if has_hidden_characters(comment.message) {
+        fail inline_error("inline comment contains control characters")
+    }
+}
+
+priv fn inline_error(move message: str) -> InlineAssistError { InlineAssistError { message: move message } }
+
+priv fn read_submission(
+    tool: str,
+    arguments: std.json.Value
+) -> InlineAssistResult fails { ArgumentError } {
+    let result = InlineAssistResult.default()
+    match tool {
+        "submit_replacement" => {
+            let shape = Shape {
+                name: "Replacement", fields: ["replacement", "comments"], optional: ["comments"]
+            }
+            read_shape(arguments, shape) { name, value =>
+                if name == "replacement" { result.replacement = .Some(read_text(value)?) }
+                else { result.comments = read_items(value, read_inline_comment)? }
+            }?
+        },
+        "submit_comments" => {
+            read_shape(arguments, Shape { name: "Comments", fields: ["comments"], optional: [] }) { _, value =>
+                result.comments = read_items(value, read_inline_comment)?
+            }?
+        },
+        "request_agent" => {
+            read_shape(arguments, Shape { name: "NeedsAgent", fields: ["reason"], optional: [] }) { _, value =>
+                result.needs_agent = .Some(red.text.unicode_utils.trim_text(read_text(value)?).to_owned())
+            }?
+        },
+        _ => read_wider_submission(mut result, arguments)?,
+    }
+    move result
+}
+
+priv fn read_wider_submission(
+    mut result: InlineAssistResult,
+    arguments: std.json.Value
+) fails { ArgumentError } {
+    let wider = ExpandedInlineScope { start_line: 0, end_line: 0, expected_revision: 0, before: "", reason: "" }
+    let shape = Shape {
+        name: "ExpandedReplacement",
+        fields: ["start_line", "end_line", "expected_revision", "before", "replacement", "reason", "comments"],
+        optional: ["comments"],
+    }
+    read_shape(arguments, shape) { name, value =>
+        match name {
+            "start_line" => wider.start_line = read_usize(value)?,
+            "end_line" => wider.end_line = read_usize(value)?,
+            "expected_revision" => wider.expected_revision = read_u64(value)?,
+            "before" => wider.before = read_text(value)?,
+            "replacement" => result.replacement = .Some(read_text(value)?),
+            "reason" => wider.reason = red.text.unicode_utils.trim_text(read_text(value)?).to_owned(),
+            _ => result.comments = read_items(value, read_inline_comment)?,
+        }
+    }?
+    result.expanded_scope = .Some(move wider)
+}
+
+priv fn read_inline_comment(value: std.json.Value) -> InlineCommentInput fails { ArgumentError } {
+    let comment = InlineCommentInput { start_line: 0, end_line: .None, message: "" }
+    let shape = Shape {
+        name: "InlineCommentInput", fields: ["start_line", "end_line", "message"], optional: ["end_line"]
+    }
+    read_shape(value, shape) { name, field =>
+        match name {
+            "start_line" => comment.start_line = read_usize(field)?,
+            "end_line" => comment.end_line = read_optional(field, read_usize)?,
+            _ => comment.message = read_text(field)?,
+        }
+    }?
+    move comment
+}

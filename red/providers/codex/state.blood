@@ -1,0 +1,262 @@
+// What red remembers about its conversations with one app-server. From src/codex/mod.rs:480, src/codex/models.rs,
+// src/codex/sessions.rs and src/codex/history.rs.
+//
+// The Rust passes the pipe, the channels and three tables to every function. Here they're one worker, which never
+// waits: it takes messages and commands in, and leaves frames and events to be taken out (improvements 3 and 25).
+namespace red.providers
+
+/// What the user allows Codex beyond red's own tools. The default allows nothing.
+@derive(Eq, Default)
+pub struct CodexPolicy {
+    /// Codex may use its own tools, with its own sandbox and approvals.
+    pub native: bool = false
+    pub allow_sensitive_paths: bool = false
+    pub servers: Vec<str> = []
+    pub features: Vec<red.config.AgentCodexFeature> = []
+}
+
+pub struct CodexWorker {
+    priv policy: CodexPolicy
+    /// The time of this turn of the editor, in monotonic nanoseconds.
+    priv now: u64
+    /// Frames for the app-server, and events for the editor.
+    priv outgoing: std.VecDeque<std.json.Value> = std.VecDeque.new()
+    priv events: std.VecDeque<red.agent.Event> = std.VecDeque.new()
+    /// red's requests without an answer yet, by their id.
+    priv requests: std.OrderedMap<str, CodexRequest> = std.OrderedMap.new()
+    priv sessions: std.BTreeMap<str, CodexSession> = std.BTreeMap.new()
+    /// The turn that the editor started in each session. Codex's messages don't name it.
+    priv live: Map<str, LiveTurn> = Map.new()
+    /// Codex's calls of red's tools. The editor takes and answers them here.
+    pub tools: ToolRunner<CodexCall>
+    priv issued: u64 = 0
+    /// Lines for red's log.
+    priv notes: std.VecDeque<str> = std.VecDeque.new()
+}
+
+@derive(Copy)
+priv struct LiveTurn {
+    turn: red.agent.TurnId
+    /// The editor closed the session, so the next `StopRequested` is the last event of this turn.
+    closing: bool = false
+}
+
+pub struct CodexSession {
+    cwd: std.path.OsPath
+    work: SessionWork
+    model: Option<red.agent.ModelInfo>
+    /// Only for a conversation that may use Codex's own tools.
+    native: Option<NativeTurn>
+    /// Codex's name for the turn that runs.
+    running: Option<str> = .None
+    red_turn: Option<red.agent.TurnId> = .None
+    /// The turn that red asked Codex to stop.
+    interrupted: Option<str> = .None
+    /// Taken back once the turn is over or stopped. A refused stop gets a new one, so that earlier calls stay revoked.
+    permit: Permit
+}
+
+pub enum SessionWork {
+    Agent
+    Inline { request: str, result: Option<red.agent.InlineAssistResult> }
+    CommitMessage { id: red.agent.QueryId, output: str, too_long: bool, started: u64 }
+}
+
+/// A new or resumed thread. Codex answers three requests in a row before it exists.
+pub struct SessionRequest {
+    cwd: std.path.OsPath
+    model: Option<red.agent.ModelSelection> = .None
+    launch: SessionLaunch
+}
+
+pub enum SessionLaunch {
+    New
+    Resume { session: str }
+    /// A new thread that starts with what another one said.
+    Continue { source: str, thread: SavedThread }
+    Inline { request: str, prompt: str, context: str }
+    CommitMessage { id: red.agent.QueryId, prompt: str }
+}
+
+/// Oldest turn first.
+pub struct SavedThread {
+    turns: Vec<std.json.Value>
+    truncated: bool
+}
+
+/// What red does with the answer to one of its requests.
+pub enum CodexRequest {
+    DefaultModel { id: red.agent.QueryId }
+    Models(ModelSearch)
+    SetModel {
+        id: red.agent.QueryId, session: str, selection: red.agent.ModelSelection, previous: Option<red.agent.ModelInfo>
+    }
+    Sessions(SessionSearch)
+    History(HistorySearch)
+    WholePreview { id: red.agent.QueryId, session: str }
+    WholeThread { cwd: std.path.OsPath, source: str }
+    Import { source: str, session: str, thread: SavedThread, model: Option<red.agent.ModelInfo> }
+    Config(SessionRequest)
+    Requirements { request: SessionRequest, servers: Vec<str> }
+    Start(SessionRequest)
+    Turn { session: str }
+    Interrupt { session: str, turn: str }
+}
+
+/// What red needs to answer a tool call or a question of Codex.
+priv enum CodexCall {
+    Tool(CodexToolCall)
+    Question { session: str, id: std.json.Value, permit: Permit }
+}
+
+priv struct CodexToolCall {
+    id: std.json.Value
+    session: str
+    turn: str
+    tool: str
+    error_context: std.json.Value
+    /// The inline request and what it reads, to tell the user.
+    inline: Option<(str, red.agent.InlineContextCall)>
+}
+
+/// Codex gets one editor tool at a time.
+priv const CODEX_TOOLS_TIMEOUT: str = "Codex dynamic tool timed out"
+
+/// `run` counts the starts of Codex.
+pub fn CodexWorker.new(move policy: CodexPolicy, run: u64, now: u64) -> CodexWorker {
+    let rules = ToolRules { one_at_a_time: true, timeout_message: CODEX_TOOLS_TIMEOUT.clone() }
+    CodexWorker { policy: move policy, now, tools: ToolRunner.new(ToolSource { backend: .Codex, run }, move rules) }
+}
+
+/// The next frame for the app-server.
+pub fn CodexWorker.next_frame(mut worker: CodexWorker) -> Option<std.json.Value> { worker.outgoing.pop_front() }
+
+pub fn CodexWorker.next_event(mut worker: CodexWorker) -> Option<red.agent.Event> { worker.events.pop_front() }
+
+/// The next line for red's log.
+pub fn CodexWorker.next_note(mut worker: CodexWorker) -> Option<str> { worker.notes.pop_front() }
+
+pub fn CodexWorker.has_events(worker: CodexWorker) -> bool { !worker.events.is_empty() }
+
+/// Deals with everything that's over at this time: finished tools, and commit messages that take too long.
+pub fn CodexWorker.advance(mut worker: CodexWorker, now: u64) needs { AgentFiles } {
+    worker.now = now
+    worker.finish_tools()
+    worker.expire_commit_messages()
+}
+
+/// When `advance` has something to do again, if nothing else happens before.
+pub fn CodexWorker.deadline(worker: CodexWorker) -> Option<u64> {
+    let tools = worker.tools.deadline()
+    let messages = worker.commit_message_deadline()
+    if tools is .Some(first) && messages is .Some(second) { return .Some(std.num.min(first, second)) }
+    if tools.is_some() { tools } else { messages }
+}
+
+/// Sends a request and remembers what its answer is for.
+pub fn CodexWorker.ask(mut worker: CodexWorker, method: str, move params: std.json.Value, move request: CodexRequest) {
+    let id = worker.next_id()
+    worker.outgoing.push_back(rpc_request(id, method, params))
+    worker.requests.insert(move id, move request)
+}
+
+/// A frame of the setup, which comes before all others.
+pub fn CodexWorker.send(mut worker: CodexWorker, move frame: std.json.Value) { worker.outgoing.push_back(move frame) }
+
+/// A line for red's log.
+pub fn CodexWorker.log(mut worker: CodexWorker, move line: str) { worker.notes.push_back(move line) }
+
+pub fn CodexWorker.next_id(mut worker: CodexWorker) -> str {
+    worker.issued += 1
+    "red-${worker.issued}"
+}
+
+pub fn CodexWorker.answer(mut worker: CodexWorker, id: std.json.Value, move result: std.json.Value) {
+    worker.outgoing.push_back(json_object([("id", id.clone()), ("result", move result)]))
+}
+
+pub fn CodexWorker.refuse(mut worker: CodexWorker, id: std.json.Value, code: i64, message: str) {
+    let error = json_object([("code", std.json.Value.from_i64(code)), ("message", json_text(message))])
+    worker.outgoing.push_back(json_object([("id", id.clone()), ("error", move error)]))
+}
+
+priv fn rpc_request(id: str, method: str, params: std.json.Value) -> std.json.Value {
+    let request = std.json.object()
+    request.push("id", json_text(id))
+    request.push("method", json_text(method))
+    if !params.is_null() { request.push("params", params) }
+    request.finish()
+}
+
+priv fn CodexWorker.tell(mut worker: CodexWorker, move event: red.agent.Event) { worker.events.push_back(move event) }
+
+pub fn CodexWorker.tell_session(mut worker: CodexWorker, move event: red.agent.SessionEvent) {
+    worker.tell(.Session(move event))
+}
+
+pub fn CodexWorker.tell_inline(mut worker: CodexWorker, move event: red.agent.InlineEvent) {
+    worker.tell(.Inline(move event))
+}
+
+pub fn CodexWorker.reply(
+    mut worker: CodexWorker, id: red.agent.QueryId, kind: red.agent.QueryKind,
+    move result: Result<red.agent.ReplyBody, str>
+) {
+    worker.tell(.Reply { id, kind, result: move result })
+}
+
+/// An event of the turn that the editor started in this session. Without one the event comes late: that turn's end was
+/// already told.
+pub fn CodexWorker.tell_turn(mut worker: CodexWorker, session: str, move kind: red.agent.TurnEventKind) {
+    let .Some(live) = worker.live.get_cloned(session) else { return }
+    if kind is .End(_) || (kind is .StopRequested && live.closing) { let _ = worker.live.remove(session) }
+    let event = red.agent.TurnEvent { session: session_id(session), turn: live.turn, kind: move kind }
+    worker.tell(.Turn(move event))
+}
+
+/// Ends the running turn. A session without one has just failed.
+pub fn CodexWorker.tell_failure(mut worker: CodexWorker, session: str, message: str) {
+    if worker.live.contains(session) {
+        worker.tell_turn(session, .End(.Failed(red.agent.Failure { message: message.clone(), cause: .Agent })))
+    } else {
+        worker.tell_session(.Failed { session: session_id(session), message: message.clone() })
+    }
+}
+
+priv fn session_id(raw: str) -> red.agent.SessionId { red.agent.SessionId { raw: raw.clone() } }
+
+pub fn CodexWorker.is_cancelled(worker: CodexWorker, session: CodexSession) -> bool {
+    !worker.tools.permits.is_valid(session.permit)
+}
+
+/// The session that runs this turn, unless the turn was stopped.
+pub fn CodexWorker.active_session(
+    worker: CodexWorker, session: str, turn: str
+) -> Option<view CodexSession> from { worker } {
+    let found = worker.sessions.get_view(session)?
+    if !(found.running is .Some(running) && running == turn) || worker.is_cancelled(found) { return .None }
+    .Some(found)
+}
+
+/// Changes a session, if it still exists.
+pub fn CodexWorker.change_session(
+    mut worker: CodexWorker, session: str, change: (mut CodexSession, mut Permits) -> ()
+) {
+    let .Some(found) = worker.sessions.remove(session) else { return }
+    let found = move found
+    change(mut found, mut worker.tools.permits)
+    worker.sessions.insert(session.clone(), move found)
+}
+
+/// Codex is gone or about to be, so nothing that it asked for may still happen. What it said can still be read.
+pub fn CodexWorker.let_go(mut worker: CodexWorker) needs { AgentFiles } {
+    for session in worker.sessions.keys_cloned() { worker.forget_session(session) }
+    worker.tools.abandon()
+}
+
+/// Forgets a session. Its open calls and questions can't do anything anymore.
+pub fn CodexWorker.forget_session(mut worker: CodexWorker, session: str) {
+    let .Some(gone) = worker.sessions.remove(session) else { return }
+    worker.tools.permits.revoke(gone.permit)
+    if gone.native is .Some(native) { native.approvals.refuse_all(mut worker.tools.permits) }
+}

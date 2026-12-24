@@ -1,0 +1,109 @@
+// The frames that red writes to Claude Code, and the requests of Claude that need no conversation.
+// From src/claude/launch.rs:222.
+namespace red.providers
+
+priv fn control_request(id: str, move body: std.json.Value) -> std.json.Value {
+    json_object([
+        ("type", json_text("control_request")), ("request_id", json_text(id)), ("request", move body)
+    ])
+}
+
+/// An answer that Claude's request succeeded. What it says inside can still be a refusal.
+priv fn control_success(id: str, move response: std.json.Value) -> std.json.Value {
+    control_response([
+        ("subtype", json_text("success")), ("request_id", json_text(id)), ("response", move response)
+    ])
+}
+
+priv fn control_response(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    json_object([("type", json_text("control_response")), ("response", json_object(move fields))])
+}
+
+/// The result of a call to red's MCP server. A notification has no id, and gets no result.
+priv fn mcp_reply(id: str, rpc: std.json.Value, move result: std.json.Value) -> std.json.Value {
+    if rpc.is_null() { return control_success(id, json_object([])) }
+    control_success(id, json_object([("mcp_response", json_object([
+        ("jsonrpc", json_text("2.0")), ("id", rpc.clone()), ("result", move result)
+    ]))]))
+}
+
+priv fn mcp_text(text: str, is_error: bool) -> std.json.Value {
+    let content = json_object([("type", json_text("text")), ("text", json_text(text))])
+    json_object([("content", json_list([move content])), ("isError", .Bool(is_error))])
+}
+
+/// Answers a request that no turn has to do with. A tool gets refused, because only a running turn may use one.
+priv fn plain_answer(frame: std.json.Value) -> std.json.Value fails { ClaudeFault } {
+    let id = text_at(frame, "request_id") ?? fail ClaudeFault { message: "Claude control request lacks an ID" }
+    match text_at(frame, "request/subtype") ?? "" {
+        "mcp_message" if text_at(frame, "request/server_name") == .Some("red") => plain_mcp_answer(id, frame),
+        "can_use_tool" => control_success(id, json_object([
+            ("behavior", json_text("deny")), ("message", json_text("Unsupported or inactive tool request"))
+        ])),
+        _ => control_response([
+            ("subtype", json_text("error")), ("request_id", json_text(id)),
+            ("error", json_text("Unsupported Claude control request"))
+        ]),
+    }
+}
+
+priv fn plain_mcp_answer(id: str, frame: std.json.Value) -> std.json.Value {
+    let rpc = value_or_null(frame, "request/message/id")
+    let result = match text_at(frame, "request/message/method") ?? "" {
+        "initialize" => json_object([
+            ("protocolVersion", value_or_null(frame, "request/message/params/protocolVersion")),
+            ("capabilities", json_object([("tools", json_object([]))])),
+            ("serverInfo", json_object([("name", json_text("red")), ("version", json_text(RED_MCP_VERSION))]))
+        ]),
+        "tools/list" => json_object([("tools", red.agent.tool_definitions())]),
+        "tools/call" => mcp_text("No matching active Red tool call", true),
+        "ping" | "notifications/initialized" | "notifications/cancelled" => json_object([]),
+        _ => {
+            let error = json_object([
+                ("code", std.json.Value.from_i64(-32601)), ("message", json_text("Unknown method"))
+            ])
+            return control_success(id, json_object([("mcp_response", json_object([
+                ("jsonrpc", json_text("2.0")), ("id", move rpc), ("error", move error)
+            ]))]))
+        },
+    }
+    mcp_reply(id, rpc, move result)
+}
+
+/// The version of the red that this is a port of.
+priv const RED_MCP_VERSION: str = "0.17.0"
+
+priv fn value_or_null(value: std.json.Value, path: str) -> std.json.Value {
+    if json_at(value, path) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+/// What a message means for a request of red that nothing else may overtake.
+priv enum Heard {
+    Nothing
+    Answer(std.json.Value)
+    Refused(str)
+}
+
+/// Listens for the answer to a request. Requests of Claude get answered meanwhile, and everything else is dropped.
+priv fn hear_answer(frame: std.json.Value, request: str, mut outgoing: std.VecDeque<std.json.Value>) -> Heard {
+    match text_at(frame, "type") ?? "" {
+        "control_request" => match (try plain_answer(frame)) {
+            .Ok(answer) => {
+                outgoing.push_back(answer.clone())
+                .Nothing
+            },
+            .Err(fault) => .Refused(fault.message.clone()),
+        },
+        "control_response" if text_at(frame, "response/request_id") == .Some(request.clone()) => {
+            if text_at(frame, "response/subtype") == .Some("success") {
+                .Answer(value_or_null(frame, "response/response"))
+            } else {
+                .Refused("Claude Code refused the control request")
+            }
+        },
+        "result" if flag_at(frame, "is_error") == .Some(true) => {
+            .Refused("Claude Code could not open the conversation. Check your login and session.")
+        },
+        _ => .Nothing,
+    }
+}

@@ -1,0 +1,249 @@
+// What a recording of Claude Code can't show: time limits, losses, and two conversations at once. From
+// src/claude/tests.rs, with the program as a script.
+namespace red.providers
+
+/// Closures can't use services, so the tests only name what happens.
+@derive(Copy)
+priv enum ClaudePlay { SlowStart, SlowStop, SlowModel, Damage, Lock, Close, Alone, Refusals, Models, Lookup, Full }
+
+priv bundle ClaudePlayNeeds = { ClaudeNeeds, std.sys.Random, std.sys.Clock, std.r#test.Asserts }
+
+priv fn with_claude(play: ClaudePlay) needs { std.sys.Host, std.os.Libc, std.r#test.Asserts } fails {
+    std.sys.IoError, red.agent.AgentError
+} {
+    let folder = std.r#test.TempDir.with_prefix("red-claude-script")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let work = std.sys.Fs.resolve(folder.path())?
+    make_work_folders(work)?
+    write_claude_settings(work)?
+    let script = Mutex.new(ScriptedPrograms {})
+    defer { let _ = Mutex.into_inner(move script) }
+    script_claude(script, work, play)?
+}
+
+priv fn script_claude(
+    script: Mutex<ScriptedPrograms>, work: str, play: ClaudePlay
+) needs { std.sys.Host, std.os.Libc, std.r#test.Asserts } fails { red.agent.AgentError } {
+    provide { ProgramScript(script), FilesNever } { play_claude(script, work, play)? }
+}
+
+priv fn play_claude(
+    script: Mutex<ScriptedPrograms>, work: str, play: ClaudePlay
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    match play {
+        .SlowStart => start_takes_too_long(script, work)?,
+        .SlowStop => stop_takes_too_long(script, work)?,
+        .SlowModel => model_change_takes_too_long(script, work)?,
+        .Damage => damage_only_fails_what_waits(script, work)?,
+        .Lock => two_windows(script, work)?,
+        .Close => closing_ends_everything(script, work)?,
+        .Alone => a_loss_stays_alone(script, work)?,
+        .Refusals => claude_refuses(script, work)?,
+        .Models => questions_share_a_start(script, work)?,
+        .Lookup => lookup_takes_too_long(work)?,
+        .Full => claude_reads_slowly(script, work)?,
+    }
+}
+
+/// Any program that's there. The script never runs it.
+priv fn scripted_claude(work: str) -> ClaudeBackend {
+    ClaudeBackend.new(ClaudeLaunch {
+        command: "/bin/sh", settings: .Some(std.path.OsPath.from_str(std.path.join(work, "claude"))),
+        settings_given: true, locks: std.path.OsPath.from_str(std.path.join(work, "locks"))
+    })
+}
+
+priv fn workspace(work: str) -> std.path.OsPath { std.path.OsPath.from_str(std.path.join(work, "w")) }
+
+priv fn another_claude(work: str) -> red.agent.Command { .NewSession { cwd: workspace(work), model: .None } }
+
+priv fn saved_claude(work: str) -> red.agent.Command {
+    .Restore { cwd: workspace(work), saved: red.agent.SavedSession {
+        backend: .Claude, session: session_id(SAVED_CONVERSATION), contract: .None, model: .None
+    } }
+}
+
+/// The version is fine.
+priv fn tells_version(script: Mutex<ScriptedPrograms>) {
+    does(script, .Started)
+    does(script, .Output { stream: .Stdout, message: red.system.children.Message {
+        bytes: std.bytes.of_str("2.1.322 (Claude Code)\n"), boundary: .Complete
+    } })
+    ends(script, .Some(.Code(0)))
+}
+
+priv fn tells_settings(script: Mutex<ScriptedPrograms>) {
+    replies(script, CLAUDE_GREETING_ID, "{'models':[{'value':'default'}]}")
+    replies(script, CLAUDE_SETTINGS_ID, "{'applied':{'model':'opus'}}")
+}
+
+priv fn replies(script: Mutex<ScriptedPrograms>, id: str, response: str) {
+    says(script, "{'type':'control_response','response':{'subtype':'success','request_id':'$id','response':$response}}")
+}
+
+/// Opens a conversation, and returns its id.
+priv fn opened_claude(
+    script: Mutex<ScriptedPrograms>, mut backend: ClaudeBackend, work: str
+) -> red.agent.SessionId needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    backend.run(another_claude(work), 0)?
+    tells_version(script)
+    let _ = backend.advance(0)
+    does(script, .Started)
+    tells_settings(script)
+    while backend.advance(0) {}
+    let .Some(.Session(.Created { session })) = backend.next_event() else { fail .Gone("not created") }
+    assert backend.next_event() is .Some(.Session(.ModelChanged { .. }))
+    let _ = written_kinds(script)
+    session
+}
+
+/// Starts a turn, in which Claude asks for an edit. Returns the call.
+priv fn asks_claude_edit(
+    script: Mutex<ScriptedPrograms>, mut backend: ClaudeBackend, session: red.agent.SessionId
+) -> ToolTicket needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let turn = red.agent.TurnId { uuid: std.Uuid.nil() }
+    backend.run(.Prompt {
+        session: session.clone(), turn, prompt: red.agent.Prompt { text: "edit", context: .None, recap: .None }
+    }, 0)?
+    let about = "'session_id':'${session.raw}'"
+    let needed = "'capabilities':['interrupt_receipt_v1','interrupt_cancel_queued_v1']"
+    let server = "'mcp_servers':[{'name':'red','source':'sdk','status':'connected'}]"
+    says(script, "{'type':'system','subtype':'init',$about,$needed,$server,'tools':['Bash','mcp__red__write_file']}")
+    says(script, "{'type':'user','isReplay':true,'uuid':'${turn.text()}',$about}")
+    let input = "{'path':'a','expected_revision':1,'content':'x'}"
+    let offer = "{'type':'tool_use','id':'t1','name':'mcp__red__write_file','input':$input}"
+    says(script, "{'type':'assistant',$about,'message':{'content':[$offer]}}")
+    let params = "{'name':'write_file','arguments':$input,'_meta':{'claudecode/toolUseId':'t1'}}"
+    let call = "{'id':1,'method':'tools/call','params':$params}"
+    let request = "{'subtype':'mcp_message','server_name':'red','message':$call}"
+    says(script, "{'type':'control_request','request_id':'c1','request':$request}")
+    while backend.advance(0) {}
+    let .Some((ticket, _)) = backend.next_tool() else { fail .Gone("no call") }
+    assert backend.is_tool_live(ticket)
+    while backend.next_event() is .Some(_) {}
+    let _ = written_kinds(script)
+    ticket
+}
+
+/// What red wrote since the last time: the kind of each request, or the type of any other message.
+priv fn written_kinds(script: Mutex<ScriptedPrograms>) -> Vec<str> {
+    let kinds: Vec<str> = []
+    for frame in script.with({ state => std.mem.take(mut state.written) }) {
+        kinds.push(text_at(frame, "request/subtype") ?? text_at(frame, "type") ?? "")
+    }
+    kinds
+}
+
+priv fn refused_claude(
+    mut backend: ClaudeBackend, move command: red.agent.Command
+) -> str needs { ClaudePlayNeeds } {
+    match (try backend.run(move command, 0)) {
+        .Err(.Unavailable(message)) => message.clone(),
+        .Err(.Gone(_)) => "gone",
+        .Ok(_) => "accepted",
+    }
+}
+
+priv fn lost_claude(session: red.agent.SessionId, message: str) -> red.agent.Event {
+    .Lost(red.agent.Lost { r#scope: .Session(session.clone()), message: message.clone(), had_sessions: true })
+}
+
+priv fn stop_of(session: red.agent.SessionId) -> red.agent.Command {
+    .Stop { session: session.clone(), turn: red.agent.TurnId { uuid: std.Uuid.nil() } }
+}
+
+priv fn wants_model(session: red.agent.SessionId, number: i64) -> red.agent.Command {
+    .Ask { id: red.agent.QueryId { number }, query: .SetModel {
+        session: session.clone(), selection: red.agent.ModelSelection { model: "next", effort: .Some("high") }
+    } }
+}
+
+test "Claude's start may take 30 seconds" { provide { std.sys.Host, std.os.Libc } { with_claude(.SlowStart)? } }
+
+priv fn start_takes_too_long(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    backend.run(another_claude(work), 0)?
+    // The check of the version counts too.
+    let _ = backend.advance(20 * SECOND)
+    tells_version(script)
+    let _ = backend.advance(20 * SECOND)
+    assert script.with({ state => state.started.len() }) == 2
+    does(script, .Started)
+    let _ = backend.advance(20 * SECOND)
+    assert written_kinds(script) == ["initialize"]
+    assert backend.deadline() == .Some(30 * SECOND) && backend.next_event().is_none()
+    let _ = backend.advance(30 * SECOND)
+    assert backend.next_event() == .Some(.Session(.CreateFailed { message: "Claude Code startup timed out" }))
+    assert script.with({ state => state.released.contains(2) }) && backend.next_event().is_none()
+}
+
+/// Nothing happens for this long before the user does something. Waiting doesn't count towards the time limits.
+priv const QUIET: u64 = 100 * SECOND
+
+test "a stop may take 30 seconds" { provide { std.sys.Host, std.os.Libc } { with_claude(.SlowStop)? } }
+
+priv fn stop_takes_too_long(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    let session = opened_claude(script, mut backend, work)?
+    let edit = asks_claude_edit(script, mut backend, session)?
+    backend.run(stop_of(session), QUIET)?
+    assert !backend.is_tool_live(edit)
+    let _ = backend.advance(QUIET)
+    assert written_kinds(script).contains("interrupt")
+    assert backend.next_event() is .Some(.Turn(red.agent.TurnEvent { kind: .StopRequested, .. }))
+    let _ = backend.advance(QUIET + 30 * SECOND - 1)
+    assert backend.next_event().is_none()
+    let _ = backend.advance(QUIET + 30 * SECOND)
+    assert backend.next_event() == .Some(lost_claude(session, "Claude Code did not finish stopping the turn"))
+    assert !backend.is_connected(session) && script.with({ state => state.released.contains(2) })
+}
+
+test "a change of the model may take 30 seconds" {
+    provide { std.sys.Host, std.os.Libc } { with_claude(.SlowModel)? }
+}
+
+priv fn model_change_takes_too_long(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    let session = opened_claude(script, mut backend, work)?
+    backend.run(wants_model(session, 1), QUIET)?
+    let _ = backend.advance(QUIET)
+    assert backend.deadline() == .Some(QUIET + 30 * SECOND)
+    let _ = backend.advance(QUIET + 30 * SECOND)
+    let reason = "Claude model change timed out"
+    assert backend.next_event() == .Some(lost_claude(session, reason))
+    assert backend.next_event() == .Some(.Reply {
+        id: red.agent.QueryId { number: 1 }, kind: .SetModel, result: .Err(reason.clone())
+    })
+}
+
+test "a line that isn't JSON only fails a change of the model" {
+    provide { std.sys.Host, std.os.Libc } { with_claude(.Damage)? }
+}
+
+priv fn damage_only_fails_what_waits(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    let session = opened_claude(script, mut backend, work)?
+    backend.run(wants_model(session, 1), 0)?
+    let _ = backend.advance(0)
+    says_nonsense(script)
+    let _ = backend.advance(0)
+    assert backend.next_event() == .Some(.Reply {
+        id: red.agent.QueryId { number: 1 }, kind: .SetModel, result: .Err("Invalid Claude stream-json response")
+    })
+    assert backend.is_connected(session) && backend.next_event().is_none()
+    says_nonsense(script)
+    let _ = backend.advance(0)
+    assert backend.next_event() == .Some(lost_claude(session, "Invalid Claude stream-json response"))
+}
+
+priv fn says_nonsense(script: Mutex<ScriptedPrograms>) {
+    said(script, .Message(.Err(.InvalidJson { detail: "broken", reply: .None })))
+}
