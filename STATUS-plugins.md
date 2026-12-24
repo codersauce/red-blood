@@ -42,9 +42,9 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | Area | Recorded | Signatures | Tests | Code |
 |---|---|---|---|---|
 | A. Host calls | 17,630 calls | done | done | done, all calls pass |
-| B. The Lua host | with D | done | done | commands, timers and helpers done, the host itself running |
+| B. The Lua host | with D | done | done | done, 67 of 68 tests pass and the last needs D |
 | C. Sources, metadata | Rust's tests | done | done | done |
-| D. Registry | 120 walks | done | done | after B |
+| D. Registry | 120 walks | done | done | running |
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
 | G. Programs | Rust's tests | done | done | done |
@@ -75,6 +75,8 @@ Everything in the first table works without `red/editor`. "Needs" names areas of
 | I. Panels | `panel.rs` | `red/plugin/panel/` | 24, 28 | E |
 | J. Workspaces | `workspace.rs`, `workspace/` | `red/plugin/workspace/` | 6, 13 | - |
 | K. Tools for authors | `lua_catalog.rs`, `lua/check.rs`, `author/` without the test runner | `red/assets/lua_catalog`, `red/plugin/lua/check`, `red/plugin/author/` | 20 | A, B |
+
+**For the start of the editor:** `Runtime.set_logger` has to get a shared handle of red's log before the first plugin loads. Without it, what plugins write to the log is dropped.
 
 **Later, because it needs `red/editor`:** carrying out requests (`red/editor/plugin_requests/`), drawing in the window, keys and mouse, the snapshots for improvement 23, `package_actions`, `plugin_status`, `rpc_commands`, `surfaces`, `red plugin test`, and the hook-up at startup.
 
