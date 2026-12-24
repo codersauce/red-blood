@@ -1,0 +1,150 @@
+// Formatting around the servers: spaces at line ends, saves that start before red knows the servers, and
+// formatters outside of red. The recordings in server_edits.jsonl show everything that a ready server can do.
+namespace red.editor
+
+priv const FORMATS: str = r#"{"jsonrpc":"2.0","id":0,"result":{"capabilities":{
+    "textDocumentSync":2,"documentFormattingProvider":true}}}"#
+priv const EDITS: str = r#"{"jsonrpc":"2.0","id":0,"result":[
+    {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"A"}]}"#
+
+test "only spaces and tabs at the ends of lines go" {
+    // src/editor.rs:44331
+    assert trim_trailing_horizontal_whitespace("one  \r\ntwo\t\nthree  ") == .Some("one\r\ntwo\nthree")
+    assert trim_trailing_horizontal_whitespace("one\r\ntwo\n") == .None
+    assert trim_trailing_horizontal_whitespace("") == .None
+    assert trim_trailing_horizontal_whitespace(" \t \n\r\n  a") == .Some("\n\r\n  a")
+    // Only the last carriage return belongs to the line ending.
+    assert trim_trailing_horizontal_whitespace("a \r\r\nb \r") == .Some("a \r\r\nb\r")
+    assert trim_trailing_horizontal_whitespace("é \u{a0}\n") == .None
+}
+
+/// Saves "a one" while a worker still looks for the server.
+priv fn save_too_early(mut stage: LateStage) -> Vec<red.lsp.Discovery> needs { ReplayServices } fails { Error } {
+    stage.editor.settings.config.formatting.on_save = true
+    run(mut stage, .Edits(.InsertString("a ")))?
+    run(mut stage, .Files(.Save))?
+    let id = current_buffer(stage.editor.documents).id()
+    assert has_pending_format_save(stage.editor, id)
+    assert current_buffer(stage.editor.documents).is_dirty()
+    run(mut stage, .Files(.Save))?
+    assert stage.editor.notifications.last_error == .Some(PENDING_FORMAT)
+    stage.editor.take_server_lookups()
+}
+
+test "a save that waits for the search always ends" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            for failed in [false, true] {
+                let dir = save_test_directory()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let script = Mutex.new(StandIns {})
+                defer { let _ = Mutex.into_inner(move script) }
+                let stage = late_stage(dir.path())?
+                let lookups = save_too_early(mut stage)?
+                assert lookups.len() == 1
+                assert std.sys.Fs.read_text(dir.join("a.zz")?)? == "one\n"
+                let found: Result<Vec<red.lsp.ServerLaunch>, red.lsp.LspError> =
+                    if failed { .Err(.ProtocolError("no such folder")) } else { .Ok([]) }
+                stage.editor.attach_language_servers(lookups[0], move found, stage.services)
+                exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+                assert std.sys.Fs.read_text(dir.join("a.zz")?)? == "a one\n"
+                assert !current_buffer(stage.editor.documents).is_dirty()
+                assert stage.editor.notifications.last_error is .Some(message)
+                    && message.contains(if failed { "saved unformatted" } else { "written" })
+            }
+        }
+    }
+}
+
+test "a save that waits for the search gets formatted by the server" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let stage = late_stage(dir.path())?
+            let lookups = save_too_early(mut stage)?
+            find_servers(mut stage, lookups[0])
+            server_says(mut stage, script, FORMATS, .Some(1))?
+            server_says(mut stage, script, EDITS, .Some(2))?
+            assert std.sys.Fs.read_text(dir.join("a.zz")?)? == "A one\n"
+            assert !current_buffer(stage.editor.documents).is_dirty()
+        }
+    }
+}
+
+test "a server's edit is only confirmed once the server has seen the file" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let stage = late_stage(dir.path())?
+            std.sys.write_text(dir.join("b.zz")?, "two\n")?
+            run(mut stage, .Language(.RefreshDiagnostics))?
+            server_says(mut stage, script, FORMATS, .Some(1))?
+            let _ = sent_to_servers(script)
+            let uri = document_uri(dir.join("b.zz")?)
+            let edit = r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"T"}]"#
+            let ask = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace/applyEdit\",\"params\":{\"edit\":{\"changes\":{\"$uri\":$edit}}}}"
+            let assert .Ok(message) = try std.json.Value.parse(ask)
+            let _ = replay_server_input(script, .Server(ServerLine { server: 0, message: move message, to: .None }))
+            deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+            assert stage.editor.buffers()[1].contents() == "Two\n" && stage.editor.buffers()[1].is_dirty()
+            // Nothing goes out before the worker has found the server of the new file.
+            assert stage.editor.servers.answers.len() == 1
+            let lookups = stage.editor.take_server_lookups()
+            assert lookups.len() == 1
+            find_servers(mut stage, lookups[0])
+            exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+            let methods: Vec<str> = []
+            script.with { state =>
+                for sent in std.mem.take(mut state.servers[0].sent) { methods.push(sent_method(sent)) }
+            }
+            std.r#test.assert_msg(
+                methods == ["textDocument/didOpen", "textDocument/didChange", ""], std.json.encode(methods)
+            )
+        }
+    }
+}
+
+test "a formatter outside of red says why it can't run, and the file gets saved" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let missing = "\n[languages.zz]\nextensions = [\"zz\"]\n[languages.zz.formatter]\nname = \"Tidy\"\ncommand = \"/no/such/tidy\"\n"
+            for (extra, reason) in [
+                ("", "no external formatter is configured for this language"),
+                (missing, "formatter Tidy is not installed or not executable"),
+            ] {
+                let dir = save_test_directory()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let stage = late_stage(dir.path(), extra)?
+                stage.editor.settings.config.formatting.on_save = true
+                stage.editor.settings.config.formatting.provider = .External
+                run(mut stage, .Edits(.InsertString("a ")))?
+                run(mut stage, .Files(.Save))?
+                assert std.sys.Fs.read_text(dir.join("a.zz")?)? == "a one\n"
+                let saved = "format-on-save unavailable; saved unformatted: $reason"
+                assert stage.editor.notifications.last_error == .Some(saved)
+                run(mut stage, .Language(.FormatDocument))?
+                assert stage.editor.notifications.last_error == .Some(reason.clone())
+            }
+        }
+    }
+}
+
+priv fn server_says(
+    mut stage: LateStage,
+    script: Mutex<StandIns>,
+    text: str,
+    to: Option<u64>
+) needs { ReplayServices } fails { Error } {
+    exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+    let _ = sent_to_servers(script)
+    let assert .Ok(message) = try std.json.Value.parse(text)
+    let _ = replay_server_input(script, .Server(ServerLine { server: 0, message: move message, to }))
+    deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)?
+    exchange_with_servers(mut stage.editor, script, mut stage.arrived, stage.services)?
+}
