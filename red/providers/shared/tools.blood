@@ -1,0 +1,247 @@
+// Runs the tool calls of both providers. From src/agent_tools/dispatch.rs:52, src/agent_tools.rs:466,
+// src/codex/mod.rs:2350 and src/claude/session.rs:595. Improvement 25 replaces their two runners with this one.
+//
+// A task per call becomes an entry in a table. The editor takes calls with `next_request` and answers them later.
+// Listing and searching files goes to a worker, `ProjectFiles`. Nothing here waits.
+namespace red.providers
+
+/// Names a call between the editor and its provider.
+@derive(Copy, Eq, Ord, Show)
+pub struct ToolTicket { priv number: u64 }
+
+/// What one turn, or one question to the user, may still do. Taking it back is final.
+@derive(Copy, Eq, Hash, Show)
+pub struct Permit { priv number: u64 }
+
+pub struct Permits {
+    priv issued: u64 = 0
+    priv valid: Set<Permit> = Set.new()
+}
+
+/// Where the two providers differ.
+pub struct ToolRules {
+    /// The next call reaches the editor only when the one before it is over. Questions count too.
+    pub one_at_a_time: bool
+    pub timeout_message: str
+}
+
+/// Whose call it is, and which files it may read.
+pub struct ToolCaller {
+    pub session: red.agent.SessionId
+    pub turn: Option<red.agent.TurnId>
+    pub permit: Permit
+    pub root: std.path.OsPath
+    pub allow_sensitive_paths: bool
+}
+
+/// `T` is what the provider needs to answer the call.
+pub struct ToolRunner<T> {
+    pub permits: Permits
+    priv rules: ToolRules
+    priv issued: u64
+    priv running: std.BTreeMap<ToolTicket, RunningTool<T>>
+}
+
+pub struct FinishedTool<T> {
+    pub origin: T
+    pub result: Result<std.json.Value, str>
+    pub elapsed_ns: u64
+    /// Its permit was taken back, whatever the result says.
+    pub revoked: bool
+}
+
+priv struct RunningTool<T> {
+    origin: T
+    permit: Permit
+    started: u64
+    deadline: u64
+    stage: ToolStage
+    /// Checked against the editor's answer to a read.
+    expected_revision: Option<u64>
+}
+
+priv enum ToolStage {
+    Project(ProjectJobId)
+    Queued(red.agent.EditorToolRequest)
+    AtEditor
+    Done(Result<std.json.Value, str>)
+}
+
+priv const TOOL_TIMEOUT_NS: u64 = 30_000_000_000
+/// An edit can wait for the user to decide about unsaved changes, and a question always waits for them.
+priv const DECISION_TIMEOUT_NS: u64 = 600_000_000_000
+
+pub fn Permits.issue(mut permits: Permits) -> Permit {
+    permits.issued += 1
+    let permit = Permit { number: permits.issued }
+    permits.valid.insert(permit)
+    permit
+}
+
+pub fn Permits.revoke(mut permits: Permits, permit: Permit) { let _ = permits.valid.remove(permit) }
+
+pub fn Permits.is_valid(permits: Permits, permit: Permit) -> bool { permits.valid.contains(permit) }
+
+pub fn ToolRunner.new<T>(move rules: ToolRules) -> ToolRunner<T> {
+    ToolRunner { permits: Permits {}, rules: move rules, issued: 0, running: std.BTreeMap.new() }
+}
+
+/// A call from a model. One that can't be read is over at once, with the reason.
+pub fn ToolRunner.start<T>(
+    mut runner: ToolRunner<T>, caller: ToolCaller, tool: str, arguments: std.json.Value, now: u64, move origin: T
+) needs { ProjectFiles } {
+    let expected: Option<u64> = .None
+    let stage: ToolStage = match (try red.agent.AgentTool.parse(tool, arguments)) {
+        .Err(error) => .Done(.Err(error.message.clone())),
+        .Ok(.Editor { call, expected_revision }) => {
+            expected = expected_revision
+            .Queued(tool_request(caller, call.clone()))
+        },
+        .Ok(job) => .Project(ProjectFiles.start(ProjectJob {
+            root: caller.root.clone(), allow_sensitive_paths: caller.allow_sensitive_paths, tool: job.clone()
+        })),
+    }
+    let timeout = if tool is "apply_edits" | "write_file" { DECISION_TIMEOUT_NS } else { TOOL_TIMEOUT_NS }
+    runner.admit(caller.permit, move stage, now, timeout, expected, move origin)
+}
+
+/// A call that's already read, such as one of an inline request.
+pub fn ToolRunner.start_editor_call<T>(
+    mut runner: ToolRunner<T>, caller: ToolCaller, move call: red.agent.EditorToolCall, now: u64, move origin: T
+) {
+    let timeout = if call is .ApproveNative { .. } { DECISION_TIMEOUT_NS } else { TOOL_TIMEOUT_NS }
+    runner.admit(caller.permit, .Queued(tool_request(caller, move call)), now, timeout, .None, move origin)
+}
+
+/// The next call for the editor, in the order they came in.
+pub fn ToolRunner.next_request<T>(mut runner: ToolRunner<T>) -> Option<(ToolTicket, red.agent.EditorToolRequest)> {
+    retire_revoked(mut runner)
+    let ticket = next_queued(runner)?
+    let running = runner.running.remove(ticket)?
+    let running = move running
+    let stage = std.mem.replace(mut running.stage, .AtEditor)
+    runner.running.insert(ticket, move running)
+    let .Queued(request) = move stage else { return .None }
+    .Some((ticket, move request))
+}
+
+/// Checked before the editor starts a call, after the user approved it, and right before an edit.
+pub fn ToolRunner.is_live<T>(runner: ToolRunner<T>, ticket: ToolTicket) -> bool {
+    let .Some(running) = runner.running.get_view(ticket) else { return false }
+    running.stage is .AtEditor && runner.permits.is_valid(running.permit)
+}
+
+/// The editor's answer. One that comes too late changes nothing.
+pub fn ToolRunner.answer<T>(mut runner: ToolRunner<T>, ticket: ToolTicket, move result: Result<std.json.Value, str>) {
+    if !(runner.running.get_view(ticket) is .Some(known) && known.stage is .AtEditor) { return }
+    let .Some(running) = runner.running.remove(ticket) else { return }
+    let running = move running
+    running.stage = .Done(checked_page(move result, running.expected_revision))
+    runner.running.insert(ticket, move running)
+}
+
+/// The editor won't answer this call, for example because its turn is over.
+pub fn ToolRunner.drop_request<T>(mut runner: ToolRunner<T>, ticket: ToolTicket) {
+    runner.answer(ticket, .Err("editor tool dispatcher dropped the response"))
+}
+
+/// Forgets every call without a result, as when the program that made them is gone.
+pub fn ToolRunner.abandon<T>(mut runner: ToolRunner<T>) needs { ProjectFiles } {
+    runner.running.for_each { _, running => if running.stage is .Project(job) { ProjectFiles.cancel(job) } }
+    runner.running.clear()
+}
+
+pub fn ToolRunner.len<T>(runner: ToolRunner<T>) -> u64 { runner.running.len() }
+
+/// One call that's over, by its result, its deadline or its permit.
+pub fn ToolRunner.next_finished<T>(
+    mut runner: ToolRunner<T>, now: u64
+) -> Option<FinishedTool<T>> needs { ProjectFiles } {
+    retire_revoked(mut runner)
+    for ticket in runner.running.keys_cloned() {
+        let .Some(running) = runner.running.remove(ticket) else { continue }
+        let running = move running
+        let revoked = !runner.permits.is_valid(running.permit)
+        running.stage = advance(move running.stage, revoked, now >= running.deadline, runner.rules.timeout_message)
+        if running.stage is .Done(_) {
+            let RunningTool { origin, started, stage, .. } = move running
+            let .Done(result) = move stage else { return .None }
+            return .Some(FinishedTool {
+                origin: move origin, result: move result, elapsed_ns: now.saturating_sub(started), revoked
+            })
+        }
+        runner.running.insert(ticket, move running)
+    }
+    .None
+}
+
+/// When the next call runs out of time.
+pub fn ToolRunner.deadline<T>(runner: ToolRunner<T>) -> Option<u64> {
+    let first: Option<u64> = .None
+    runner.running.for_each { _, running =>
+        first = .Some(std.num.min(first ?? running.deadline, running.deadline))
+    }
+    first
+}
+
+priv fn ToolRunner.admit<T>(
+    mut runner: ToolRunner<T>, permit: Permit, move stage: ToolStage, now: u64, timeout: u64,
+    expected_revision: Option<u64>, move origin: T
+) {
+    runner.issued += 1
+    runner.running.insert(ToolTicket { number: runner.issued }, RunningTool {
+        origin: move origin, permit, started: now, deadline: now.saturating_add(timeout), stage: move stage,
+        expected_revision
+    })
+}
+
+priv fn tool_request(caller: ToolCaller, move call: red.agent.EditorToolCall) -> red.agent.EditorToolRequest {
+    red.agent.EditorToolRequest { session: caller.session.clone(), turn: caller.turn, call: move call }
+}
+
+/// Ends the calls that would come next but belong to a stopped turn.
+priv fn retire_revoked<T>(mut runner: ToolRunner<T>) {
+    while next_queued(runner) is .Some(ticket) {
+        if runner.running.get_view(ticket) is .Some(known) && runner.permits.is_valid(known.permit) { return }
+        let .Some(running) = runner.running.remove(ticket) else { return }
+        let running = move running
+        running.stage = .Done(.Err("inactive agent turn"))
+        runner.running.insert(ticket, move running)
+    }
+}
+
+priv fn next_queued<T>(runner: ToolRunner<T>) -> Option<ToolTicket> {
+    let first: Option<ToolTicket> = .None
+    let editor_busy = false
+    runner.running.for_each { ticket, running =>
+        match running.stage {
+            .Queued(_) => if first.is_none() { first = .Some(ticket) },
+            .AtEditor => editor_busy = true,
+            _ => {},
+        }
+    }
+    if editor_busy && runner.rules.one_at_a_time { .None } else { first }
+}
+
+/// A call at the editor stays there when its permit is taken back, until the editor lets go of it.
+priv fn advance(
+    move stage: ToolStage, revoked: bool, expired: bool, timeout_message: str
+) -> ToolStage needs { ProjectFiles } {
+    if stage is .Done(_) { return move stage }
+    if stage is .Project(job) {
+        let answer = ProjectFiles.take(job)
+        if move answer is .Some(result) { return .Done(move result) }
+        if revoked || expired { ProjectFiles.cancel(job) }
+        if revoked { return .Done(.Err("agent turn was cancelled")) }
+    }
+    if expired { .Done(.Err(timeout_message.clone())) } else { move stage }
+}
+
+priv fn checked_page(
+    move result: Result<std.json.Value, str>, expected: Option<u64>
+) -> Result<std.json.Value, str> {
+    if result is .Ok(page) && (try red.agent.check_read_revision(page, expected)) is .Err(error) {
+        return .Err(error.message.clone())
+    }
+    move result
+}

@@ -1,0 +1,182 @@
+// Reading a saved thread in pages. A long one can hold hundreds of megabytes of tool output, so red reads the newest
+// turns until it has as much as the pane keeps, and never a whole thread at once. From src/codex/history.rs.
+namespace red.providers
+
+pub struct HistorySearch {
+    purpose: HistoryPurpose
+    session: str
+    /// Tool calls matter too, because they carry red's annotations.
+    full: bool
+    cursor: Option<str> = .None
+    /// Newest first, as the pages arrive.
+    turns: Vec<std.json.Value> = []
+    text_bytes: u64 = 0
+    pages: u64 = 0
+    /// Some pages came without tool calls, so annotations may be missing even at the last page.
+    summarized: bool = false
+}
+
+pub enum HistoryPurpose {
+    Preview { id: red.agent.QueryId }
+    /// red tells the model after the transcript, as after every restoration.
+    Resume { model: Option<red.agent.ModelInfo> }
+    Continue { cwd: std.path.OsPath }
+}
+
+priv const SUMMARY_PAGE_TURNS: u64 = 50
+priv const FULL_PAGE_TURNS: u64 = 10
+/// The latest exchange is almost always among the newest few turns.
+priv const PREVIEW_TURNS: u64 = 5
+/// Matches the 512 items that a restored transcript keeps.
+priv const MAX_HISTORY_TURNS: u64 = 256
+priv const MAX_HISTORY_TEXT_BYTES: u64 = 1024 * 1024
+priv const MAX_HISTORY_PAGES: u64 = 64
+priv const METHOD_NOT_FOUND: i64 = -32601
+
+pub fn CodexWorker.read_history(mut worker: CodexWorker, move purpose: HistoryPurpose, session: str) {
+    let full = purpose is .Resume { .. }
+    worker.ask_history(HistorySearch { purpose: move purpose, session: session.clone(), full })
+}
+
+priv fn CodexWorker.ask_history(mut worker: CodexWorker, move search: HistorySearch) {
+    let limit = if search.purpose is .Preview { .. } {
+        PREVIEW_TURNS
+    } else if search.full {
+        FULL_PAGE_TURNS
+    } else {
+        SUMMARY_PAGE_TURNS
+    }
+    let params = json_object([
+        ("threadId", json_text(search.session)), ("cursor", json_optional(search.cursor)),
+        ("limit", std.json.Value.from_u64(limit)), ("sortDirection", json_text("desc")),
+        ("itemsView", json_text(if search.full { "full" } else { "summary" }))
+    ])
+    worker.ask("thread/turns/list", move params, .History(move search))
+}
+
+pub fn CodexWorker.history_page(mut worker: CodexWorker, move asked: HistorySearch, message: std.json.Value) {
+    let search = move asked
+    if message.get_view("error") is .Some(error) {
+        let code = whole_number_at(error, "code")
+        if code == .Some(red.system.json_rpc.FRAME_TOO_LARGE_CODE) && search.full {
+            // Tool output made this page too large, so the rest comes with messages only.
+            search.full = false
+            search.summarized = true
+            return worker.ask_history(move search)
+        }
+        if code == .Some(METHOD_NOT_FOUND) && search.pages == 0 { return worker.read_whole_thread(move search) }
+        let reason = text_at(error, "message") ?? "Codex could not read the session history"
+        return worker.finish_history(move search, false, .Some(move reason))
+    }
+    let .Ok(page) = try items_at(message, "result/data") else {
+        return worker.finish_history(move search, false, .Some("Codex returned an invalid session history"))
+    }
+    for turn in page {
+        search.text_bytes += turn_text_bytes(turn)
+        search.turns.push(turn.clone())
+    }
+    search.pages += 1
+    search.cursor = text_at(message, "result/nextCursor")
+    let complete = search.cursor.is_none()
+    let enough = search.purpose is .Preview { .. } || search.turns.len() >= MAX_HISTORY_TURNS
+        || search.text_bytes >= MAX_HISTORY_TEXT_BYTES || search.pages >= MAX_HISTORY_PAGES
+    if complete || enough { return worker.finish_history(move search, complete, .None) }
+    worker.ask_history(move search)
+}
+
+/// For an app-server that can't send a thread in pages. A resumed thread keeps the transcript that red saved.
+priv fn CodexWorker.read_whole_thread(mut worker: CodexWorker, move search: HistorySearch) {
+    let session = search.session.clone()
+    let request: CodexRequest = match search.purpose {
+        .Preview { id } => .WholePreview { id, session: session.clone() },
+        .Continue { cwd } => .WholeThread { cwd: cwd.clone(), source: session.clone() },
+        .Resume { .. } => return worker.finish_history(move search, false, .None),
+    }
+    worker.ask("thread/read", json_object([
+        ("threadId", json_text(session)), ("includeTurns", .Bool(true))
+    ]), move request)
+}
+
+priv fn CodexWorker.finish_history(
+    mut worker: CodexWorker, move search: HistorySearch, complete: bool, move reason: Option<str>
+) {
+    let HistorySearch { purpose, session, turns, summarized, .. } = move search
+    let turns = move turns
+    turns.reverse()
+    // What arrived before a failure still counts.
+    let failure: Option<str> = if turns.is_empty() { move reason } else { .None }
+    let thread = SavedThread { turns: move turns, truncated: !complete || summarized }
+    match move purpose {
+        .Preview { id } => {
+            let preview: Result<red.agent.ReplyBody, str> = if move failure is .Some(reason) {
+                .Err(move reason)
+            } else {
+                .Ok(.Preview(latest_exchange(session, thread.turns)))
+            }
+            worker.reply(id, .PreviewSession, move preview)
+        },
+        .Continue { cwd } => {
+            if move failure is .Some(reason) {
+                return worker.tell_session(.RestoreFailed { requested: session_id(session), message: move reason })
+            }
+            worker.request_thread(SessionRequest {
+                cwd: move cwd, launch: .Continue { source: move session, thread: move thread }
+            })
+        },
+        .Resume { model } => {
+            if move failure is .Some(reason) {
+                worker.notes.push_back("Codex history for $session is unavailable: $reason")
+            }
+            worker.tell_restored(session, thread)
+            worker.tell_model(session, model)
+        },
+    }
+}
+
+pub fn CodexWorker.tell_restored(mut worker: CodexWorker, session: str, thread: SavedThread) {
+    let history = restored_history(thread.turns, thread.truncated)
+    worker.tell_session(.Restored { session: session_id(session), history: move history })
+}
+
+pub fn CodexWorker.tell_model(mut worker: CodexWorker, session: str, model: Option<red.agent.ModelInfo>) {
+    if model is .Some(info) {
+        worker.tell_session(.ModelChanged { session: session_id(session), model: info.clone() })
+    }
+}
+
+/// The answer to `thread/read`, when a new thread goes on from this one.
+pub fn CodexWorker.whole_thread_read(
+    mut worker: CodexWorker, move cwd: std.path.OsPath, source: str, message: std.json.Value
+) {
+    let failure = if message.get_view("error") is .Some(error) {
+        text_at(error, "message") ?? "Codex could not read the selected session"
+    } else if json_at(message, "result/thread") is .Some(thread) && thread.is_object() {
+        ""
+    } else {
+        "Codex returned an invalid session history"
+    }
+    if !failure.is_empty() {
+        return worker.tell_session(.RestoreFailed { requested: session_id(source), message: move failure })
+    }
+    let turns: Vec<std.json.Value> = []
+    for turn in items_at(message, "result/thread/turns") ?? [] { turns.push(turn.clone()) }
+    let truncated = flag_at(message, "result/thread/historyTruncated") ?? false
+    worker.request_thread(SessionRequest {
+        cwd: move cwd,
+        launch: .Continue { source: source.clone(), thread: SavedThread { turns: move turns, truncated } }
+    })
+}
+
+priv fn turn_text_bytes(turn: std.json.Value) -> u64 {
+    let bytes: u64 = 0
+    for item in items_at(turn, "items") ?? [] {
+        match text_at(item, "type") ?? "" {
+            "userMessage" => for part in items_at(item, "content") ?? [] {
+                bytes += (text_at(part, "text") ?? "").len()
+            },
+            "agentMessage" => bytes += (text_at(item, "text") ?? "").len(),
+            _ => {},
+        }
+    }
+    bytes
+}

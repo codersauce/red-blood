@@ -1,0 +1,102 @@
+// What the recordings leave out, because it takes long or needs megabytes: timeouts and frames that are too large.
+namespace red.providers
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// A project job that never ends.
+priv layer ProjectsNever: ProjectFiles {
+    fn start(move _job: ProjectJob) -> ProjectJobId { ProjectJobId { number: 1 } }
+    fn take(_id: ProjectJobId) -> Option<Result<std.json.Value, str>> { .None }
+    fn cancel(_id: ProjectJobId) {}
+}
+
+priv bundle LimitNeeds = { std.sys.Fs, std.sys.Clock, ProjectFiles }
+
+/// Answers the next request of red.
+priv fn answer_next(mut worker: CodexWorker, result: str) needs { LimitNeeds } {
+    let assert .Some(frame) = worker.next_frame()
+    let id = text_at(frame, "id") ?? ""
+    worker.receive(parsed("{'id':'$id','result':$result}"))
+}
+
+/// A worker with a thread that runs a turn. The command starts the thread.
+priv fn busy_worker(move command: red.agent.Command) -> CodexWorker needs { LimitNeeds } {
+    let worker = CodexWorker.new(CodexPolicy {}, 0)
+    worker.run(move command)
+    answer_next(mut worker, "{'config':{'mcp_servers':{}}}")
+    answer_next(mut worker, "{}")
+    answer_next(mut worker, "{'thread':{'id':'thread'}}")
+    move worker
+}
+
+priv fn agent_worker() -> CodexWorker needs { LimitNeeds } {
+    let worker = busy_worker(.NewSession { cwd: std.path.OsPath.from_str("/w"), model: .None })
+    let assert .Ok(turn) = try numbered_turn(1)
+    worker.run(.Prompt {
+        session: session_id("thread"), turn, prompt: red.agent.Prompt { text: "hi", context: .None, recap: .None }
+    })
+    answer_next(mut worker, "{'turn':{'id':'turn'}}")
+    while worker.next_event().is_some() {}
+    move worker
+}
+
+priv fn tool_call(id: str, tool: str) -> std.json.Value {
+    let params = "{'threadId':'thread','turnId':'turn','tool':'$tool'}"
+    parsed("{'id':'$id','method':'item/tool/call','params':$params}")
+}
+
+test "a commit message that takes 45 seconds fails and stops its turn" {
+    provide { std.sys.Host, ProjectsNever } {
+        let id = red.agent.QueryId { number: 7 }
+        let cwd = std.path.OsPath.from_str("/w")
+        let worker = busy_worker(.Ask { id, query: .CommitMessage { cwd: move cwd, prompt: "diff" } })
+        answer_next(mut worker, "{'turn':{'id':'turn'}}")
+        assert worker.deadline() == .Some(45 * SECOND)
+        worker.advance(45 * SECOND - 1)
+        assert worker.next_event().is_none()
+        worker.advance(45 * SECOND)
+        let failure = "Codex commit-message generation timed out after 45 seconds"
+        assert worker.next_event() == .Some(.Reply { id, kind: .CommitMessage, result: .Err(move failure) })
+        let assert .Some(frame) = worker.next_frame()
+        assert text_at(frame, "method") == .Some("turn/interrupt")
+        assert text_at(frame, "params/turnId") == .Some("turn")
+        // Its answer means nothing anymore.
+        worker.receive(parsed("{'id':'red-5','error':{'message':'no'}}"))
+        assert worker.next_event().is_none()
+        assert worker.deadline().is_none()
+    }
+}
+
+test "a tool gets 30 seconds" {
+    provide { std.sys.Host, ProjectsNever } {
+        let worker = agent_worker()
+        worker.receive(tool_call("1", "list_files"))
+        assert worker.deadline() == .Some(30 * SECOND)
+        worker.advance(30 * SECOND - 1)
+        assert worker.next_frame().is_none()
+        worker.advance(30 * SECOND)
+        let assert .Some(frame) = worker.next_frame()
+        assert flag_at(frame, "result/success") == .Some(false)
+        assert frame.encode().contains("Codex dynamic tool timed out")
+    }
+}
+
+test "a frame that's too large only fails its own request" {
+    provide { std.sys.Host, ProjectsNever } {
+        let worker = agent_worker()
+        worker.run(.Ask { id: red.agent.QueryId { number: 3 }, query: .ListModels })
+        let assert .Some(frame) = worker.next_frame()
+        worker.receive_oversized(.None, 9_000_000)
+        assert worker.next_event().is_none() && worker.next_frame().is_none()
+        worker.receive_oversized(.Some(json_text(text_at(frame, "id") ?? "")), 9_000_000)
+        let reason = "Codex sent a 8.6 MiB response, more than Red reads at once"
+        assert worker.next_event() == .Some(.Reply {
+            id: red.agent.QueryId { number: 3 }, kind: .ListModels, result: .Err(reason.clone())
+        })
+        // A request of Codex that red can't read gets a refusal, so that Codex doesn't wait.
+        worker.receive_oversized(.Some(json_text("theirs")), 9_000_000)
+        let assert .Some(refusal) = worker.next_frame()
+        assert text_at(refusal, "id") == .Some("theirs")
+        assert text_at(refusal, "error/message") == .Some(move reason)
+    }
+}

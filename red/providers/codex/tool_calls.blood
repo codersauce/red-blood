@@ -1,0 +1,206 @@
+// Codex's calls of red's tools, and its questions to the user. From src/codex/mod.rs:795, 2350 and 2632, and
+// src/codex/native.rs:252.
+namespace red.providers
+
+/// Starts a call, or answers at once why not.
+pub fn CodexWorker.call_tool(
+    mut worker: CodexWorker, session: str, message: std.json.Value, params: std.json.Value
+) needs { ProjectFiles } {
+    let .Some(id) = message.get_view("id") else { return }
+    let arguments = json_object([])
+    if params.get_view("arguments") is .Some(given) { arguments = given.to_owned() }
+    let call = CodexToolCall {
+        id: id.to_owned(), session: session.clone(), turn: text_at(params, "turnId") ?? "",
+        tool: text_at(params, "tool") ?? "", error_context: red.agent.error_context(arguments), inline: .None
+    }
+    if arguments.encode().len() > red.agent.MAX_TOOL_CONTENT_BYTES {
+        return worker.refuse_tool(call, "tool arguments exceed the limit")
+    }
+    let .Some(found) = worker.sessions.get_view(session) else {
+        return worker.refuse_tool(call, "unknown Codex session")
+    }
+    if found.work is .CommitMessage { .. } {
+        return worker.refuse_tool(call, "tools are unavailable during commit-message generation")
+    }
+    if found.running != .Some(call.turn.clone()) || worker.is_cancelled(found) {
+        return worker.refuse_tool(call, "inactive Codex turn")
+    }
+    let caller = ToolCaller {
+        session: session_id(session), turn: found.red_turn, permit: found.permit, root: found.cwd.clone(),
+        allow_sensitive_paths: worker.policy.allow_sensitive_paths
+    }
+    if found.work is .Inline { request, result } {
+        let submitted = result.is_some()
+        return worker.call_inline_tool(move call, caller, request.clone(), submitted, arguments)
+    }
+    let tool = call.tool.clone()
+    worker.tools.start(caller, tool, arguments, worker.now, .Tool(move call))
+}
+
+/// An inline request submits one result. Until then, it may only read.
+priv fn CodexWorker.call_inline_tool(
+    mut worker: CodexWorker, move made: CodexToolCall, caller: ToolCaller, request: str, submitted: bool,
+    arguments: std.json.Value
+) {
+    let call = move made
+    if submitted { return worker.refuse_tool(call, "inline result was already submitted") }
+    if red.agent.is_inline_submission(call.tool) {
+        let result = red.agent.InlineAssistResult.from_tool(call.tool, arguments) catch {
+            red.agent.InlineAssistError { message } => return worker.refuse_tool(call, message)
+        }
+        worker.change_session(call.session) { mut found, mut _permits =>
+            found.work = .Inline { request: request.clone(), result: .Some(result.clone()) }
+        }
+        return worker.answer_tool(call.id, .Ok(json_object([("accepted", .Bool(true))])))
+    }
+    let wanted = red.agent.InlineContextCall.parse(call.tool, arguments) catch {
+        red.agent.ToolError { message } => return worker.refuse_tool(call, message)
+    }
+    call.inline = .Some((request.clone(), wanted.clone()))
+    let at_editor: red.agent.EditorToolCall = .InlineContext { request: request.clone(), call: move wanted }
+    worker.tools.start_editor_call(caller, move at_editor, worker.now, .Tool(move call))
+}
+
+/// Puts a question about one of Codex's own tools to the user. "No" is the answer if red can't show all of it.
+pub fn CodexWorker.ask_user(
+    mut worker: CodexWorker, session: str, id: std.json.Value, method: str, params: std.json.Value
+) {
+    let asked = false
+    if worker.active_session(session, text_at(params, "turnId") ?? "") is .Some(found)
+        && found.red_turn is .Some(turn) && found.native is .Some(native)
+        && native.approvals.len() < MAX_NATIVE_ITEMS && text_at(params, "itemId") is .Some(item)
+        && native.question(method, params) is .Some(question) {
+        let root = found.cwd.clone()
+        let text = "Codex session ${red.text.debug_string(session)} · ↑/↓ to scroll\n$question"
+        worker.put_question(session, turn, move root, id, item, move text)
+        asked = true
+    }
+    if !asked { worker.answer(id, json_object([("decision", json_text("decline"))])) }
+}
+
+priv fn CodexWorker.put_question(
+    mut worker: CodexWorker, session: str, turn: red.agent.TurnId, move root: std.path.OsPath, id: std.json.Value,
+    item: str, move text: str
+) {
+    let key = id.encode()
+    let issued: Option<Permit> = .None
+    worker.change_session(session) { mut found, mut permits =>
+        if std.mem.take(mut found.native) is .Some(native) {
+            let native = move native
+            issued = .Some(native.approvals.ask(mut permits, key, item, ()))
+            found.native = .Some(move native)
+        }
+    }
+    let .Some(permit) = issued else { return }
+    let caller = ToolCaller {
+        session: session_id(session), turn: .Some(turn), permit, root: move root,
+        allow_sensitive_paths: worker.policy.allow_sensitive_paths
+    }
+    worker.tools.start_editor_call(caller, .ApproveNative { message: move text }, worker.now, .Question {
+        session: session.clone(), id: id.clone(), permit
+    })
+}
+
+/// Codex doesn't need the answer anymore, so an open dialog closes.
+pub fn CodexWorker.question_resolved(mut worker: CodexWorker, session: str, params: std.json.Value) {
+    let .Some(id) = params.get_view("requestId") else { return }
+    let key = id.encode()
+    worker.change_session(session) { mut found, mut permits =>
+        if std.mem.take(mut found.native) is .Some(native) {
+            let native = move native
+            native.approvals.withdraw(mut permits, key)
+            found.native = .Some(move native)
+        }
+    }
+}
+
+/// Answers Codex for every call that's over.
+pub fn CodexWorker.finish_tools(mut worker: CodexWorker) needs { ProjectFiles } {
+    while worker.tools.next_finished(worker.now) is .Some(finished) {
+        let FinishedTool { origin, result, elapsed_ns, revoked } = move finished
+        match move origin {
+            .Tool(call) => worker.finish_tool(call, move result, elapsed_ns, revoked),
+            .Question { session, id, permit } => {
+                worker.answer_question(session, id, permit, is_approval(result))
+            },
+        }
+    }
+}
+
+priv fn CodexWorker.finish_tool(
+    mut worker: CodexWorker, call: CodexToolCall, move result: Result<std.json.Value, str>, elapsed_ns: u64,
+    revoked: bool
+) {
+    let answer: Result<std.json.Value, str> = if revoked {
+        .Err(tool_failure(call, "Codex tool references an inactive turn"))
+    } else {
+        match move result {
+            .Ok(value) => .Ok(move value),
+            .Err(reason) => .Err(tool_failure(call, reason)),
+        }
+    }
+    worker.note_tool(call.tool, elapsed_ns, answer)
+    if answer is .Ok(value) && call.inline is .Some((request, wanted)) {
+        worker.tell_inline(.ContextRead {
+            request: request.clone(), description: wanted.describe_result(value)
+        })
+    }
+    worker.answer_tool(call.id, move answer)
+}
+
+priv fn CodexWorker.note_tool(
+    mut worker: CodexWorker, tool: str, elapsed_ns: u64, result: Result<std.json.Value, str>
+) {
+    let code: Option<str> = .None
+    if result is .Err(reason) { code = red.agent.encoded_error_code(reason) }
+    worker.notes.push_back(json_object([
+        ("duration_ms", std.json.Value.from_u64(elapsed_ns / 1_000_000)), ("error_code", json_optional(code)),
+        ("event", json_text("agent_tool_completed")), ("success", .Bool(result.is_ok())), ("tool", json_text(tool))
+    ]).encode())
+}
+
+priv fn CodexWorker.answer_question(
+    mut worker: CodexWorker, session: str, id: std.json.Value, permit: Permit, approved: bool
+) {
+    let decision: Option<bool> = .None
+    let key = id.encode()
+    worker.change_session(session) { mut found, mut permits =>
+        let may = permits.is_valid(found.permit)
+        if std.mem.take(mut found.native) is .Some(native) {
+            let native = move native
+            if native.approvals.settle(mut permits, key, permit, approved && may) is .Some((_, allowed)) {
+                decision = .Some(allowed)
+            }
+            found.native = .Some(move native)
+        }
+    }
+    let .Some(allowed) = decision else { return }
+    worker.answer(id, json_object([("decision", json_text(if allowed { "accept" } else { "decline" }))]))
+}
+
+priv fn tool_failure(call: CodexToolCall, message: str) -> str {
+    red.agent.encode_tool_error(call.tool, call.error_context, message)
+}
+
+priv fn CodexWorker.refuse_tool(mut worker: CodexWorker, call: CodexToolCall, message: str) {
+    worker.answer_tool(call.id, .Err(tool_failure(call, message)))
+}
+
+/// Codex counts every result that isn't `ok` as a failure.
+priv fn CodexWorker.answer_tool(
+    mut worker: CodexWorker, id: std.json.Value, move result: Result<std.json.Value, str>
+) {
+    let success = result is .Ok(value) && flag_at(value, "ok") != .Some(false)
+    let text = match move result {
+        .Ok(value) => red.system.sorted_json(value).encode(),
+        .Err(reason) => move reason,
+    }
+    if text.len() > red.agent.MAX_TOOL_CONTENT_BYTES {
+        success = false
+        text = red.agent.encode_tool_error(
+            "dynamic_tool", json_object([]), "Codex dynamic-tool response exceeds the size limit"
+        )
+    }
+    let content = json_object([("type", json_text("inputText")), ("text", json_text(text))])
+    worker.answer(id, json_object([("contentItems", json_list([move content])), ("success", .Bool(success))]))
+}

@@ -1,0 +1,145 @@
+// The worker that lists and searches files for agents. It replaces spawn_blocking in src/agent_tools/dispatch.rs.
+// Several workers may serve the same queue.
+namespace red.providers
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ProjectJobId { priv number: u64 }
+
+pub struct ProjectJob {
+    pub root: std.path.OsPath
+    pub allow_sensitive_paths: bool
+    /// Only `ListFiles` and `SearchFiles`. The editor does the rest.
+    pub tool: red.agent.AgentTool
+}
+
+pub service ProjectFiles {
+    fn start(move job: ProjectJob) -> ProjectJobId
+    /// None while the worker is at it. A result can be taken once.
+    fn take(id: ProjectJobId) -> Option<Result<std.json.Value, str>>
+    /// Nobody wants the result anymore.
+    fn cancel(id: ProjectJobId)
+}
+
+/// Shared by the editor and its workers, and closed after them.
+pub struct ProjectQueue {
+    priv table: Mutex<ProjectTable>
+    priv jobs: std.sync.Channel<QueuedJob>
+}
+
+priv struct ProjectTable {
+    issued: u64 = 0
+    /// The jobs that someone waits for. The worker stops a job that isn't here anymore.
+    waiting: Vec<WaitingJob> = Vec.new_linear()
+    answers: Map<ProjectJobId, Result<std.json.Value, str>> = Map.new()
+}
+
+priv linear struct WaitingJob { id: ProjectJobId, cancel: std.tasks.CancelSource }
+
+priv linear struct QueuedJob { id: ProjectJobId, job: ProjectJob, cancel: std.tasks.CancelSource }
+
+pub bundle ProjectReader = { std.sys.Fs, std.os.Libc, std.sys.Clock }
+
+pub layer ProjectFiles.Queue(queue: ProjectQueue): ProjectFiles {
+    fn start(move job: ProjectJob) -> ProjectJobId {
+        let cancel = std.tasks.CancelSource.new()
+        let id = queue.table.with { table =>
+            table.issued += 1
+            let id = ProjectJobId { number: table.issued }
+            table.waiting.push_linear(WaitingJob { id, cancel: cancel.share() })
+            id
+        }
+        match queue.jobs.send(QueuedJob { id, job: move job, cancel: move cancel }) {
+            .Ok(_) => {},
+            .Err(.Closed(queued)) | .Err(.Full(queued)) => close_queued(move queued),
+        }
+        id
+    }
+
+    fn take(id: ProjectJobId) -> Option<Result<std.json.Value, str>> {
+        queue.table.with { table => table.answers.remove(id) }
+    }
+
+    fn cancel(id: ProjectJobId) {
+        queue.table.with { table =>
+            let _ = stop_waiting(mut table, id)
+            let _ = table.answers.remove(id)
+        }
+    }
+}
+
+pub fn ProjectQueue.new() -> ProjectQueue {
+    ProjectQueue { table: Mutex.new(ProjectTable {}), jobs: std.sync.Channel.unbounded() }
+}
+
+/// Works until `shutdown`, and calls `notify` after each result.
+pub fn ProjectQueue.serve(
+    queue: ProjectQueue, engine: red.search.WorkspaceSearch, notify: () -> ()
+) needs { ProjectReader } {
+    while (try queue.jobs.recv()) is .Ok(queued) {
+        defer close_queued(move queued)
+        if queued.cancel.is_cancelled() { continue }
+        let answer = run_project_job(engine, queued.job, queued.cancel)
+        let wanted = queue.table.with { table =>
+            if !stop_waiting(mut table, queued.id) { return false }
+            table.answers.insert(queued.id, move answer)
+            true
+        }
+        if wanted { notify() }
+    }
+}
+
+/// Stops every job. The workers end after the one they're at.
+pub fn ProjectQueue.shutdown(queue: ProjectQueue) {
+    queue.table.with { table =>
+        while (try table.waiting.pop_linear()) is .Ok(waiting) { stop_job(move waiting) }
+    }
+    queue.jobs.close()
+}
+
+/// After the last worker ended.
+pub fn ProjectQueue.close(move queue: ProjectQueue) {
+    let ProjectQueue { table, jobs } = move queue
+    let ProjectTable { waiting, .. } = Mutex.into_inner(move table)
+    Vec.drain_with(move waiting) { move job => stop_job(move job) }
+    std.sync.Channel.close_drain(move jobs) { move job => close_queued(move job) }
+}
+
+/// Lists or searches right here.
+pub fn run_project_job(
+    engine: red.search.WorkspaceSearch, job: ProjectJob, cancel: std.tasks.CancelSource
+) -> Result<std.json.Value, str> needs { ProjectReader } {
+    let workspace = red.agent.AgentWorkspace {
+        root: job.root.clone(), allow_sensitive_paths: job.allow_sensitive_paths, engine: engine.clone()
+    }
+    let answer = match job.tool {
+        .ListFiles { offset, limit } => try red.agent.list_workspace_files(workspace, offset, limit, cancel),
+        .SearchFiles { query } => try red.agent.search_workspace_files(workspace, query, cancel),
+        .Editor { .. } => return .Err("unsupported editor tool"),
+    }
+    match move answer {
+        .Ok(value) => .Ok(move value),
+        .Err(error) => .Err(error.message.clone()),
+    }
+}
+
+/// Whether someone still waited for the job.
+priv fn stop_waiting(mut table: ProjectTable, id: ProjectJobId) -> bool {
+    for i in 0..table.waiting.len_linear() {
+        if table.waiting[i].id != id { continue }
+        let assert .Some(waiting) = table.waiting.try_remove(i)
+        stop_job(move waiting)
+        return true
+    }
+    false
+}
+
+priv fn stop_job(move waiting: WaitingJob) {
+    let WaitingJob { cancel, .. } = move waiting
+    cancel.cancel()
+    std.tasks.CancelSource.close(move cancel)
+}
+
+priv fn close_queued(move queued: QueuedJob) {
+    let QueuedJob { cancel, .. } = move queued
+    std.tasks.CancelSource.close(move cancel)
+}
