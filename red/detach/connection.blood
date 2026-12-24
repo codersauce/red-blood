@@ -1,13 +1,13 @@
-// Nonblocking attachment phases replace the local connection futures. From src/headless/mod.rs.
+// One client of a detached session, as phases that never block. From src/headless/mod.rs.
 namespace red.detach
 
 // Busy connections have one second to authenticate StopControl.
 priv const BUSY_HANDSHAKE_TIMEOUT: u64 = 1_000_000_000
-// Clipboard replies share ClientClipboard’s three-second deadline.
-priv const CLIPBOARD_RESPONSE_TIMEOUT: u64 = 3_000_000_000
-priv const CLIPBOARD_MESSAGE_BYTES: u64 = 4096
-// Split at UTF-8 boundaries so escaping every byte still fits a frame.
-priv const CLIPBOARD_CHUNK_BYTES: u64 = 128 * 1024
+
+priv const MISMATCH: str = "detach protocol version or reconnect token mismatch"
+priv const NOT_CONNECTED: str = "first detach message must be a connect handshake"
+priv const INITIALIZED: str = "connection is already initialized"
+priv const BUSY: str = "detach session already has an attached client"
 
 @derive(Copy, Eq)
 priv enum ConnectionPhase {
@@ -19,68 +19,262 @@ priv enum ConnectionPhase {
     Stopped
 }
 
-/// The poll driver owns the descriptors. Only completed writes acknowledge presentation.
-priv struct Connection {
+/// The owner's loop owns the stream. Only a completed write tells the editor that a frame was seen.
+priv linear struct ClientLink {
+    priv stream: std.os.Fd
     priv reader: red.session.ipc.FrameReader
-    // Retain the slot identity through Writing, including failed StopControl replies.
+    // Turned away because another client is attached. Such a client may still stop the session.
     priv busy: bool
     priv phase: ConnectionPhase
-    priv after_write: ConnectionPhase
+    priv after_write: ConnectionPhase = .Closed
     priv deadline: u64
-    priv client_revision: u64
-    priv displayed_whats_new: bool
-    priv output: std.VecDeque<std.bytes.Bytes>
-    priv written: u64
+    priv client_revision: u64 = 0
+    priv displayed_whats_new: bool = false
+    priv output: std.VecDeque<std.bytes.Bytes> = std.VecDeque.new()
+    priv written: u64 = 0
 }
 
-/// Run the same driver on one borrowed Unix.pair endpoint. True means stop.
-pub fn serve_editor_connection(
-    stream: std.os.Fd,
+pub fn ClientLink.new(move stream: std.os.Fd, busy: bool, now: u64) -> ClientLink {
+    ClientLink {
+        stream: move stream, reader: red.session.ipc.FrameReader.new(), busy,
+        phase: if busy { .Busy } else { .Handshake },
+        deadline: now + if busy { BUSY_HANDSHAKE_TIMEOUT } else { red.session.ipc.CLIENT_HANDSHAKE_TIMEOUT }
+    }
+}
+
+pub fn ClientLink.close(move peer: ClientLink) needs { std.sys.Net } {
+    let ClientLink { stream, .. } = move peer
+    std.sys.Net.close_quiet(move stream)
+}
+
+/// Do what's possible without waiting. True means that there may be more to do at once.
+/// An error closes this connection only. It never reaches the editor's owner.
+priv fn advance_connection(
+    mut peer: ClientLink,
+    expected_token: str,
+    mut core: red.editor.DetachedEditorCore,
+    mut services: red.editor.Services
+) -> bool needs { OwnerLoop } {
+    let result = match peer.phase {
+        .Closed | .Stopped => return false,
+        .Writing => try flush_connection(mut peer, mut core, services),
+        .Handshake | .Busy | .Attached => try receive_message(mut peer, expected_token, mut core, mut services),
+    }
+    match result {
+        .Ok(progress) => progress,
+        .Err(_) => {
+            // Somebody who may stop the session has asked for it, even if they are gone by now.
+            let stopping = peer.phase == .Writing && peer.after_write == .Stopped
+            peer.phase = if stopping { .Stopped } else { .Closed }
+            false
+        },
+    }
+}
+
+/// Send what's queued, then go to the next phase. All frames of one answer share a deadline.
+priv fn flush_connection(
+    mut peer: ClientLink,
+    mut core: red.editor.DetachedEditorCore,
+    services: red.editor.Services
+) -> bool needs { OwnerLoop } fails { Error } {
+    while peer.output.get(0) is .Some(line) {
+        if !(red.session.ipc.write_ready(peer.stream, line, mut peer.written) catch { e => fail client_error(e) }) {
+            if std.sys.Clock.now() >= peer.deadline { fail Error { message: "detach IPC client write timed out" } }
+            return false
+        }
+        let _ = peer.output.pop_front()
+        peer.written = 0
+    }
+    peer.phase = peer.after_write
+    if peer.phase != .Attached { return false }
+    if peer.displayed_whats_new {
+        peer.displayed_whats_new = false
+        core.mark_whats_new_presented()
+    }
+    core.mark_frame_presented(peer.client_revision, services.now)
+    peer.deadline = std.sys.Clock.now() + red.session.ipc.CLIENT_HEARTBEAT_LEASE
+    true
+}
+
+/// A partial line keeps its deadline. Only a complete message starts a new one.
+priv fn receive_message(
+    mut peer: ClientLink,
     expected_token: str,
     mut core: red.editor.DetachedEditorCore,
     mut services: red.editor.Services
 ) -> bool needs { OwnerLoop } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:89 serve_editor_connection")
+    let read = try red.session.ipc.read_ready(mut peer.reader, peer.stream)
+    if read is .Ok(.Pending) && std.sys.Clock.now() < peer.deadline { return false }
+    let line: Result<Option<std.bytes.Bytes>, Error> = match move read {
+        .Ok(.Line(line)) => .Ok(.Some(move line)),
+        .Ok(.Eof) => .Ok(.None),
+        .Ok(.Pending) => .Err(Error { message: "detach IPC client timed out" }),
+        .Err(e) => .Err(client_error(e)),
+    }
+    if peer.busy {
+        let message = try decode_message(move line)
+        answer_busy(mut peer, message.ok() ?? .None, expected_token)?
+        return true
+    }
+    let message = decode_message(move line)?
+    if peer.phase == .Handshake {
+        answer_handshake(mut peer, move message, expected_token, mut core, mut services)?
+        return true
+    }
+    let .Some(request) = move message else {
+        peer.phase = .Closed
+        return false
+    }
+    answer_client(mut peer, move request, mut core, mut services)?
+    true
 }
 
-// On readiness or timeout, advance without blocking other peers. Compare exact
-// version and token before size checks, resize, focus, welcome and release modal.
-// Start a fresh 15 s lease after each response. Control renders use sequence 0.
-priv fn advance_connection(
-    mut peer: Connection,
-    stream: std.os.Fd,
+priv fn decode_message(
+    move line: Result<Option<std.bytes.Bytes>, Error>
+) -> Option<red.session.ipc.ClientMessage> fails { Error } {
+    let .Some(bytes) = (move line)? else { return .None }
+    .Some(red.session.ipc.decode_client(bytes) catch { e => fail client_error(e) })
+}
+
+/// A client that comes while another is attached can only stop the session.
+priv fn answer_busy(
+    mut peer: ClientLink,
+    message: Option<red.session.ipc.ClientMessage>,
+    expected_token: str
+) needs { std.sys.Clock } fails { Error } {
+    if message is .Some(.StopControl { protocol_version, reconnect_token })
+        && authenticated(protocol_version, reconnect_token, expected_token) {
+        peer.answer(.Stopped, .Stopped)?
+        return
+    }
+    peer.answer(.Error { message: BUSY.clone() }, .Closed)?
+}
+
+/// Check version and token before anything else, then prepare the first frame for this terminal.
+priv fn answer_handshake(
+    mut peer: ClientLink,
+    move message: Option<red.session.ipc.ClientMessage>,
     expected_token: str,
     mut core: red.editor.DetachedEditorCore,
     mut services: red.editor.Services
 ) needs { OwnerLoop } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:89 serve_editor_connection")
+    match move message {
+        .Some(.StopControl { protocol_version, reconnect_token }) => {
+            if authenticated(protocol_version, reconnect_token, expected_token) {
+                peer.answer(.Stopped, .Stopped)?
+            } else {
+                peer.answer(.Error { message: MISMATCH.clone() }, .Closed)?
+            }
+        },
+        .Some(.Connect { protocol_version, reconnect_token, last_revision, columns, rows, focused }) => {
+            if !authenticated(protocol_version, reconnect_token, expected_token) {
+                peer.answer(.Error { message: MISMATCH.clone() }, .Closed)?
+                return
+            }
+            check_size(columns, rows)?
+            core.clear_pending_paste()
+            try {
+                let _ = core.resize(columns, rows, mut services)?
+                let _ = core.focus(focused, mut services)?
+                let _ = core.prepare_startup_welcome(mut services)?
+                peer.displayed_whats_new = core.prepare_startup_whats_new(mut services)?
+            } catch { e => fail editor_error(e) }
+            let render = core.snapshot(last_revision)
+            peer.client_revision = render.revision
+            peer.answer(.Connected {
+                protocol_version: red.session.ipc.IPC_PROTOCOL_VERSION,
+                render: move render,
+                clipboard: core.clipboard_config(),
+            }, .Attached)?
+        },
+        _ => peer.answer(.Error { message: NOT_CONNECTED.clone() }, .Closed)?,
+    }
 }
 
-// Scope a socket worker to this input. It alone borrows the reader and stream
-// while the core runs on the owner thread. Close requests and join on every exit.
-priv fn input_with_client_clipboard(
+priv fn answer_client(
+    mut peer: ClientLink,
+    move request: red.session.ipc.ClientMessage,
     mut core: red.editor.DetachedEditorCore,
-    move event: red.session.ipc.InputEvent,
-    capabilities: Option<red.system.clipboard.ClipboardCapabilities>,
-    mut reader: red.session.ipc.FrameReader,
-    stream: std.os.Fd,
     mut services: red.editor.Services
-) -> red.session.ipc.RenderDelta needs { OwnerLoop } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:369 input_with_client_clipboard")
+) needs { OwnerLoop } fails { Error } {
+    match move request {
+        .Input { sequence, event, clipboard } => {
+            let delta = input_with_client_clipboard(mut core, move event, clipboard, mut peer, mut services)?
+            if core.take_clipboard_write() is .Some(text) { queue_clipboard_effect(mut peer, text)? }
+            peer.render(sequence, move delta, if core.stopped() { .Stopped } else { .Attached })?
+            // Rust red only closes the connection, and its client ends with "Broken pipe".
+            if core.stopped() { peer.send(.Stopped)? }
+        },
+        .Resize { columns, rows } => {
+            check_size(columns, rows)?
+            let delta = core.resize(columns, rows, mut services) catch { e => fail editor_error(e) }
+            peer.render(0, move delta, .Attached)?
+        },
+        .ClipboardResult { message } => {
+            if message.len() > CLIPBOARD_MESSAGE_BYTES { fail Error { message: "clipboard result message too large" } }
+            let delta = core.clipboard_result(move message, mut services) catch { e => fail editor_error(e) }
+            peer.render(0, move delta, .Attached)?
+        },
+        .Focus { focused } => {
+            let delta = core.focus(focused, mut services) catch { e => fail editor_error(e) }
+            peer.render(0, move delta, .Attached)?
+        },
+        .Heartbeat => {
+            let delta = core.snapshot(.Some(peer.client_revision))
+            if core.take_clipboard_write() is .Some(text) { queue_clipboard_effect(mut peer, text)? }
+            peer.render(0, move delta, .Attached)?
+        },
+        .Detach => peer.answer(.Detached, .Closed)?,
+        .Stop => peer.answer(.Stopped, .Stopped)?,
+        .Connect { .. } | .ClipboardReadResult { .. } | .StopControl { .. } =>
+            peer.answer(.Error { message: INITIALIZED.clone() }, .Attached)?,
+    }
 }
 
-// Forward ReadSystem, ReadPrimary or base64 RegisterWrite. Validate the reply
-// (1 MiB text, 4096 error bytes). On loss respond with an error and close the
-// queue to wake the action. Never replay effects on the next connection.
-priv fn service_clipboard_requests(
-    requests: std.sync.Channel<red.system.clipboard.ClipboardRequest>,
-    mut reader: red.session.ipc.FrameReader,
-    stream: std.os.Fd
-) needs { red.session.ipc.Transport } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:369 input_with_client_clipboard")
+pub fn ClientLink.render(
+    mut peer: ClientLink,
+    sequence: u64,
+    move delta: red.session.ipc.RenderDelta,
+    next: ConnectionPhase
+) needs { std.sys.Clock } fails { Error } {
+    peer.client_revision = delta.revision
+    peer.answer(.Render { sequence, delta: move delta }, next)?
 }
 
-/// Send one complete copy in bounded IPC frames. The client reassembles it before delivery.
-priv fn write_clipboard_effect(mut peer: Connection, text: str) fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:408 write_clipboard_effect")
+/// Queue the last message of an answer. The phase after it only starts once the client has it all.
+pub fn ClientLink.answer(
+    mut peer: ClientLink,
+    message: red.session.ipc.ServerMessage,
+    next: ConnectionPhase
+) needs { std.sys.Clock } fails { Error } {
+    peer.phase = .Writing
+    peer.after_write = next
+    peer.deadline = std.sys.Clock.now() + red.session.ipc.CLIENT_WRITE_TIMEOUT
+    peer.send(message)?
+}
+
+pub fn ClientLink.send(mut peer: ClientLink, message: red.session.ipc.ServerMessage) fails { Error } {
+    peer.output.push_back(red.session.ipc.encode_server(message) catch { e => fail client_error(e) })
+}
+
+/// Tell a client that the session is over, after any answer that's on its way.
+priv fn say_goodbye(mut peer: ClientLink) needs { std.sys.Clock } {
+    if peer.phase == .Attached && (try peer.answer(.Stopped, .Stopped)).is_err() { peer.phase = .Closed }
+}
+
+/// Look at every byte, so that the time doesn't tell how much of a token was right.
+priv fn authenticated(version: u32, token: str, expected: str) -> bool {
+    let different: u32 = if token.len() == expected.len() { 0 } else { 1 }
+    for i in 0..std.num.min(token.len(), expected.len()) {
+        different |= (token.byte(i) ^ expected.byte(i)).to_u32()
+    }
+    version == red.session.ipc.IPC_PROTOCOL_VERSION && different == 0
+}
+
+priv fn check_size(columns: u16, rows: u16) fails { Error } {
+    red.session.ipc.validate_terminal_size(columns, rows) catch { e => fail client_error(e) }
+}
+
+priv fn editor_error(error: red.editor.Error) -> Error {
+    Error { message: error.message.clone() }
 }

@@ -10,6 +10,7 @@ pub linear struct HeadlessClient {
     pub initial_render: red.session.ipc.RenderDelta
     pub clipboard_config: red.system.clipboard.ClipboardConfig
     priv clipboard_write: Option<str>
+    priv owner_stopped: bool = false
 }
 
 pub bundle ClientTransport = { red.session.ipc.Transport, std.sys.Unix, std.sys.Fs }
@@ -23,6 +24,29 @@ pub service ClipboardOutput {
 
 pub bundle ClientOutput = { ClientInput, ClipboardOutput }
 pub bundle ClientStdout = { ClientInput, std.sys.Stdio }
+
+priv layer DiscardClipboardOutput: ClipboardOutput {
+    fn write(bytes: [u8]) {}
+}
+
+pub layer ClipboardOutput.Stdout: ClipboardOutput needs { std.sys.Stdio } {
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+    }
+}
+
+/// Everything the owner sent before it ended is here already.
+priv const GOODBYE_WAIT: u64 = 50_000_000
+
+// One response may carry one copy, including an empty final chunk.
+priv enum PendingCopy {
+    Empty
+    Receiving(str)
+    Complete
+}
+
+// Bound native diagnostics before escaping them for the wire.
+priv const CLIPBOARD_ERROR_SCALARS: u64 = 1024
 
 /// Connect and negotiate the exact IPC protocol version.
 ///
@@ -47,8 +71,39 @@ pub fn HeadlessClient.connect_session(
     size: (u16, u16),
     focused: bool
 ) -> HeadlessClient needs { red.session.ipc.Transport } fails { Error } {
-    defer close_client_stream(move stream)?
-    fail todo.port<Error>("src/headless/mod.rs:465 connect_session")
+    errdefer { let _ = try close_client_stream(move stream) }
+    red.session.ipc.validate_terminal_size(size.0, size.1) catch { e => fail client_error(e) }
+    write_request(stream, .Connect {
+        protocol_version: red.session.ipc.IPC_PROTOCOL_VERSION,
+        reconnect_token: reconnect_token.clone(),
+        last_revision,
+        columns: size.0,
+        rows: size.1,
+        focused,
+    })?
+
+    let reader = red.session.ipc.FrameReader.new()
+    let response = read_response(
+        mut reader, stream, red.session.ipc.CLIENT_HANDSHAKE_TIMEOUT,
+        "detach IPC connect response timed out"
+    )?
+    match move response {
+        .Some(.Connected { protocol_version, render, clipboard }) => {
+            if protocol_version != red.session.ipc.IPC_PROTOCOL_VERSION {
+                fail Error { message: "detach owner selected unsupported protocol version $protocol_version" }
+            }
+            HeadlessClient {
+                reader: move reader,
+                stream: move stream,
+                next_sequence: 1,
+                initial_render: move render,
+                clipboard_config: clipboard,
+                clipboard_write: .None,
+            }
+        },
+        .Some(.Error(message)) => fail Error { message: move message },
+        _ => fail Error { message: "detach owner did not return a connect response" },
+    }
 }
 
 /// Release the socket even after a failed detach. Closing never sends Stop.
@@ -78,7 +133,8 @@ pub fn HeadlessClient.clipboard_result(
     mut client: HeadlessClient,
     move message: str
 ) -> red.session.ipc.RenderDelta needs { ClientInput } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:530 clipboard_result")
+    write_request(client.stream, .ClipboardResult(move message))?
+    expect_control_render(mut client)?
 }
 
 pub fn HeadlessClient.input_with_clipboard(
@@ -86,7 +142,15 @@ pub fn HeadlessClient.input_with_clipboard(
     move event: red.session.ipc.InputEvent,
     move clipboard: Option<str>
 ) -> red.session.ipc.RenderDelta needs { ClientInput } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:539 input_with_clipboard")
+    let memory = red.system.clipboard.MemoryClipboardProvider.from_shared_text(
+        move Shared.new_mutex(move clipboard)
+    )
+    let provider = red.system.clipboard.ClipboardProvider.from_memory(move memory)
+    defer red.system.clipboard.ClipboardProvider.close(move provider)
+    let sequence = send_input(mut client, move event, .None)?
+    provide { DiscardClipboardOutput } {
+        expect_render(mut client, sequence, .None, provider)?
+    }
 }
 
 /// Service clipboard requests only while the owner is executing this input.
@@ -95,7 +159,9 @@ pub fn HeadlessClient.input_with_provider(
     move event: red.session.ipc.InputEvent,
     clipboard: red.system.clipboard.ClipboardProvider
 ) -> red.session.ipc.RenderDelta needs { ClientStdout } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:553 input_with_provider")
+    provide { ClipboardOutput.Stdout } {
+        client.input_with_provider_and_output(move event, clipboard)?
+    }
 }
 
 pub fn HeadlessClient.input_with_provider_and_output(
@@ -103,7 +169,12 @@ pub fn HeadlessClient.input_with_provider_and_output(
     move event: red.session.ipc.InputEvent,
     clipboard: red.system.clipboard.ClipboardProvider
 ) -> red.session.ipc.RenderDelta needs { ClientOutput } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:562 input_with_provider_and_output")
+    let capabilities = red.system.clipboard.ClipboardCapabilities {
+        primary: clipboard.primary_selection(),
+        system_write_only: clipboard.uses_saved_yank(),
+    }
+    let sequence = send_input(mut client, move event, .Some(capabilities))?
+    expect_render(mut client, sequence, .Some(capabilities), clipboard)?
 }
 
 /// Updates the remote viewport size and returns the resulting render.
@@ -112,7 +183,9 @@ pub fn HeadlessClient.resize(
     columns: u16,
     rows: u16
 ) -> red.session.ipc.RenderDelta needs { ClientInput } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:688 resize")
+    red.session.ipc.validate_terminal_size(columns, rows) catch { e => fail client_error(e) }
+    write_request(client.stream, .Resize { columns, rows })?
+    expect_control_render(mut client)?
 }
 
 /// Updates interactive focus and returns the resulting render.
@@ -120,28 +193,55 @@ pub fn HeadlessClient.focus(
     mut client: HeadlessClient,
     focused: bool
 ) -> red.session.ipc.RenderDelta needs { ClientInput } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:695 focus")
+    write_request(client.stream, .Focus(focused))?
+    expect_control_render(mut client)?
 }
 
 /// Renews the owner lease and obtains any render newer than the client state.
 pub fn HeadlessClient.heartbeat(
     mut client: HeadlessClient
 ) -> red.session.ipc.RenderDelta needs { ClientInput } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:701 heartbeat")
+    write_request(client.stream, .Heartbeat)?
+    expect_control_render(mut client)?
 }
 
 /// Closes this attachment while leaving the remote editor owner running.
 pub fn HeadlessClient.detach(
     mut client: HeadlessClient
 ) needs { red.session.ipc.Transport } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:707 detach")
+    write_request(client.stream, .Detach)?
+    let reply = read_response(
+        mut client.reader, client.stream, red.session.ipc.CLIENT_HANDSHAKE_TIMEOUT,
+        "detach IPC detach response timed out"
+    )?
+    if !(reply is .Some(.Detached)) {
+        fail Error { message: "unexpected detach response: ${debug_response(reply)}" }
+    }
 }
 
 /// Requests shutdown through this authenticated attachment.
 pub fn HeadlessClient.stop(
     mut client: HeadlessClient
 ) needs { red.session.ipc.Transport } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:722 stop")
+    write_request(client.stream, .Stop)?
+    let reply = read_response(
+        mut client.reader, client.stream, red.session.ipc.CLIENT_HANDSHAKE_TIMEOUT,
+        "detach IPC stop response timed out"
+    )?
+    if !(reply is .Some(.Stopped)) {
+        fail Error { message: "unexpected stop response: ${debug_response(reply)}" }
+    }
+}
+
+/// After a failed request: whether the editor quit and said so. The message can still be unread.
+pub fn HeadlessClient.session_ended(mut client: HeadlessClient) -> bool needs { red.session.ipc.Transport } {
+    while !client.owner_stopped {
+        let next = try read_response(mut client.reader, client.stream, GOODBYE_WAIT, "")
+        if !(next is .Ok(.Some(_))) { return false }
+        // An answer that nobody waits for any more can come first.
+        client.owner_stopped = next is .Ok(.Some(.Stopped))
+    }
+    true
 }
 
 priv fn send_input(
@@ -149,7 +249,10 @@ priv fn send_input(
     move event: red.session.ipc.InputEvent,
     capabilities: Option<red.system.clipboard.ClipboardCapabilities>
 ) -> u64 needs { red.session.ipc.Transport } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:577 send_input")
+    let sequence = client.next_sequence
+    client.next_sequence = sequence.saturating_add(1)
+    write_request(client.stream, .Input { sequence, event: move event, clipboard: capabilities })?
+    sequence
 }
 
 priv fn expect_render(
@@ -158,13 +261,52 @@ priv fn expect_render(
     capabilities: Option<red.system.clipboard.ClipboardCapabilities>,
     clipboard: red.system.clipboard.ClipboardProvider
 ) -> red.session.ipc.RenderDelta needs { ClientOutput } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:596 expect_render")
+    let pending: PendingCopy = .Empty
+    loop {
+        let reply = read_response(
+            mut client.reader, client.stream, red.session.ipc.CLIENT_RESPONSE_TIMEOUT,
+            "detach IPC input response timed out"
+        )?
+        let result = match move reply {
+            .Some(.PrimaryRead) => {
+                if !(capabilities is .Some(c) && c.primary == .ReadWrite) {
+                    fail Error { message: "primary clipboard read was not advertised" }
+                }
+                read_clipboard(clipboard, .Primary)
+            },
+            .Some(.RegisterWrite { target, base64 }) => {
+                if !(capabilities is .Some(c) && (target == .System || c.primary != .Unavailable)) {
+                    fail Error { message: "clipboard write was not advertised" }
+                }
+                write_register(clipboard, target, base64)?
+            },
+            .Some(.ClipboardRead) => read_clipboard(clipboard, .System),
+            .Some(.Render { sequence: response_sequence, delta }) if response_sequence == sequence => {
+                if pending is .Receiving(_) { fail Error { message: "incomplete clipboard effect" } }
+                return move delta
+            },
+            .Some(.ClipboardWrite { text, final_chunk }) => {
+                receive_copy(mut client, mut pending, text, final_chunk)?
+                continue
+            },
+            .Some(.Error(message)) => fail Error { message: move message },
+            other => {
+                client.owner_stopped = other is .Some(.Stopped)
+                fail Error { message: "unexpected detach input response" }
+            },
+        }
+        write_request(client.stream, clipboard_read_result(move result))?
+    }
 }
 
 priv fn expect_control_render(
     mut client: HeadlessClient
 ) -> red.session.ipc.RenderDelta needs { ClientInput } fails { Error } {
-    fail todo.port<Error>("src/headless/mod.rs:736 expect_control_render")
+    let provider = red.system.clipboard.ClipboardProvider.disabled()
+    defer red.system.clipboard.ClipboardProvider.close(move provider)
+    provide { DiscardClipboardOutput } {
+        expect_render(mut client, 0, .None, provider)?
+    }
 }
 
 // Truncate errors to 1024 scalars. Check the escaped frame, including LF,
@@ -172,9 +314,142 @@ priv fn expect_control_render(
 priv fn clipboard_read_result(
     move result: Result<Option<str>, str>
 ) -> red.session.ipc.ClientMessage {
-    todo.port("src/headless/mod.rs:749 clipboard_read_result")
+    if result is .Ok(.Some(text)) && text.len() > red.system.clipboard.MAX_CLIPBOARD_BYTES {
+        return .ClipboardReadResult(.Err("clipboard read exceeds 1 MiB"))
+    }
+    if result is .Err(error) {
+        let end: u64 = 0
+        for _ in 0..CLIPBOARD_ERROR_SCALARS {
+            if end == error.len() { break }
+            end += error.decode_char(end).len
+        }
+        let bounded: view str = error[..end]
+        return .ClipboardReadResult(.Err(bounded.to_owned()))
+    }
+
+    let message = red.session.ipc.ClientMessage.ClipboardReadResult(move result)
+    if (try red.session.ipc.encode_client(message)).is_err() {
+        return .ClipboardReadResult(.Err(
+            "clipboard text exceeds the detach frame limit; using Red's register"
+        ))
+    }
+    move message
 }
 
 priv fn close_client_stream(move stream: std.os.Fd) needs { std.sys.Net } fails { Error } {
     std.sys.Net.close(move stream) catch { error => fail Error { message: "$error" } }
+}
+
+priv fn client_error(error: red.session.ipc.Error) -> Error {
+    Error { message: error.message.clone() }
+}
+
+priv fn write_request(
+    stream: std.os.Fd,
+    request: red.session.ipc.ClientMessage
+) needs { red.session.ipc.Transport } fails { Error } {
+    let line = red.session.ipc.encode_client(request) catch { e => fail client_error(e) }
+    red.session.ipc.write_frame(stream, line) catch { e => fail client_error(e) }
+}
+
+priv fn read_response(
+    mut reader: red.session.ipc.FrameReader,
+    stream: std.os.Fd,
+    timeout: u64,
+    message: str
+) -> Option<red.session.ipc.ServerMessage> needs { red.session.ipc.Transport } fails { Error } {
+    let line = red.session.ipc.read_frame_with_timeout(mut reader, stream, timeout, message) catch {
+        e => fail client_error(e)
+    }
+    let .Some(bytes) = line else { return .None }
+    .Some(red.session.ipc.decode_server(bytes) catch { e => fail client_error(e) })
+}
+
+priv fn receive_copy(
+    mut client: HeadlessClient,
+    mut pending: PendingCopy,
+    text: str,
+    final_chunk: bool
+) fails { Error } {
+    let previous = std.mem.replace(mut pending, move .Complete)
+    let copy = match move previous {
+        .Empty => "",
+        .Receiving(partial) => move partial,
+        .Complete => fail Error { message: "multiple clipboard effects for one response" },
+    }
+    if copy.len().saturating_add(text.len()) > red.system.clipboard.MAX_CLIPBOARD_BYTES {
+        fail Error { message: "clipboard effect exceeds 1 MiB" }
+    }
+    copy.push(text)
+    if final_chunk {
+        client.clipboard_write = .Some(move copy)
+    } else {
+        pending = .Receiving(move copy)
+    }
+}
+
+// Detach and Stop include the Rust Debug representation of any unexpected
+// answer, even an owner Error. Other requests propagate its message directly.
+priv fn debug_response(reply: Option<red.session.ipc.ServerMessage>) -> str {
+    let .Some(message) = reply else { return "None" }
+    let body = match message {
+        .Error(text) => "Error { message: ${red.text.debug_string(text)} }",
+        .ClipboardWrite { text, final_chunk } =>
+            "ClipboardWrite { text: ${red.text.debug_string(text)}, final_chunk: $final_chunk }",
+        .RegisterWrite { target, base64 } => {
+            let name = red.text.variant_name.variant_name(target)
+            "RegisterWrite { target: $name, base64: ${red.text.debug_string(base64)} }"
+        },
+        .Connected { protocol_version, render, clipboard } => {
+            let out = "Connected { protocol_version: $protocol_version, render: ${debug_delta(render)}"
+            out.push(", clipboard: ClipboardConfig { enabled: ${clipboard.enabled}")
+            out.push(", sync_on_yank: ${clipboard.sync_on_yank}, sync_on_paste: ${clipboard.sync_on_paste}")
+            out.push(", backend: ${red.text.variant_name.variant_name(clipboard.backend)}")
+            out.push(", max_bytes: ${clipboard.max_bytes} } }")
+            move out
+        },
+        .Render { sequence, delta } => "Render { sequence: $sequence, delta: ${debug_delta(delta)} }",
+        .ClipboardRead => "ClipboardRead",
+        .PrimaryRead => "PrimaryRead",
+        .Detached => "Detached",
+        .Stopped => "Stopped",
+    }
+    "Some($body)"
+}
+
+priv fn debug_delta(delta: red.session.ipc.RenderDelta) -> str {
+    let out = "RenderDelta { revision: ${delta.revision}, lines: ["
+    for i in 0..delta.lines.len() {
+        if i > 0 { out.push(", ") }
+        let line: view red.session.ipc.LinePatch = delta.lines[i]
+        out.push("LinePatch { row: ${line.row}, text: ${red.text.debug_string(line.text)}, spans: [")
+        for j in 0..line.spans.len() {
+            if j > 0 { out.push(", ") }
+            let span: view red.session.ipc.StyledSpan = line.spans[j]
+            let style = span.style
+            out.push("StyledSpan { text: ${red.text.debug_string(span.text)}, style: Style { ")
+            out.push("fg: ${debug_color(style.fg)}, bg: ${debug_color(style.bg)}, bold: ${style.bold}")
+            out.push(", italic: ${style.italic}, underline: ${style.underline} } }")
+        }
+        out.push("] }")
+    }
+    let (x, y) = delta.cursor
+    out.push("], cursor: ($x, $y), cursor_state: ")
+    if delta.cursor_state is .Some(cursor) {
+        let position = if cursor.position is .Some((col, row)) { "Some(($col, $row))" } else { "None" }
+        let shape = red.text.variant_name.variant_name(cursor.shape)
+        out.push("Some(CursorState { position: $position, shape: $shape, color: ${debug_color(cursor.color)} })")
+    } else {
+        out.push("None")
+    }
+    out.push(" }")
+    move out
+}
+
+priv fn debug_color(color: Option<red.theme.Color>) -> str {
+    match color {
+        .Some(.Rgb { r, g, b }) => "Some(Rgb { r: $r, g: $g, b: $b })",
+        .Some(.Rgba { r, g, b, a }) => "Some(Rgba { r: $r, g: $g, b: $b, a: $a })",
+        .None => "None",
+    }
 }

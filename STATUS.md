@@ -4,24 +4,30 @@ For a session that starts fresh. Last updated 2026-12-24, at noon. Update it at 
 
 ## Files I'm changing
 
-Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
+Current at every start of an area. The other sessions read this first, and I read theirs before I start one.
 
-**Phase 8, "Markdown and images".** The Markdown rows are merged. Two jobs run: following links, and showing pictures.
+**Phase 8, "Markdown and images".** Finished and merged, with links and pictures. All 146 picture recordings pass. Only the comparison of its speed is missing, for a quiet Mac.
 
-- `red/editor/markdown/`, `red/editor/display_layout/`, `red/editor/scroll/`, and in `red/editor/geometry/` the file `window_layout`
-- **Links, a few lines each:** `panes/layout.blood`, `windows.blood`, `documents/buffers.blood`, `actions/dispatch.blood`
-- **Pictures, a few lines each:** `red/program_hosts.blood`, `service_background.blood`, `run_loop.blood`, `terminal_state.blood`, `state/services.blood`, `rendering/{frame,content}.blood`, `recordings/play.blood`
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
-**Phase 9, "Detach".** The protocol and the files of a session are merged. Three jobs run: what an attached terminal draws, the client, and the editor without a terminal.
+**Phase 11, first parts:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`.
+
+- `red/onboarding/`, later `red/ui/{learn,welcome,whats_new}/` and `red/editor/onboarding/`
+- `red/assets/bundled/release/` (new) with its lines in `bundled.blood` and `files.c`, one field in `red/system/download.blood`
+- `tools/recorder/`: `whats_new.rs` and `red_parts/onboarding.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`
+
+**For everybody: `red/assets/files.c` looks different now,** because `make-embed` changed (5e8a0531). If it conflicts in a merge, take either side and run `pkg/embed/make-embed -o red/assets/files.c bundled` again.
+
+**Phase 9, "Detach".** `--attach` and `--stop` work, also with a session that Rust red keeps. The part that keeps the editor without a terminal is written and connected, but its core is still missing, so `--detach` fails for now. Ada writes the core.
 
 - `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
 - **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
-- Later a few lines in `red/cli.blood`, `red/program.blood`, `red/startup.blood` and `red/session/old_sessions.blood`
+- In `red/syntax`, one word in the tests that compare trees (`Documents.without_time_limits()`), done
+- `red/cli.blood`, `red/program.blood`, `red/program_hosts.blood`, `red/program_sessions.blood` (new), `red/startup.blood` and `tools/check-sessions` (new). Later a few lines in `red/session/old_sessions.blood`
 
 The plugin session writes its own test editor for `red plugin test` and `try` in `red/editor/plugins/fixture.blood`. It doesn't wait for this.
 
-Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
+The other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
 
 ## Decided overnight
 
@@ -50,11 +56,16 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`later.tsv` has two new rows, both "never",** as you approved: the Husk file and `damaged_reports`. The two with Markdown tables pass, so they never got in. Three that waited for Markdown pass too and are off the list. Commits 2b155f8 and 5078a66.
 - **A click in Visual mode finds the text that's on the screen, in all of Markdown.** Rust red does that only for tables. With tables off, it looks at the rows as they will be after Visual mode ends, and can hit another character.
 - **A detached session never waits for a special file.** Rust red hangs if a FIFO is in the place of a session's PID file. The port refuses anything but a regular file there.
+- **A detached session that ended with unsaved text keeps it when you start one with the same name.** The new session uses another folder, and `red --resume` brings the old text back. Rust red deletes it (`BUGS.md`, at the top).
+- **With pictures switched off, a picture's text no longer says "not found" or "unsupported image".** The plan says that nothing gets read from disk then (improvement 19), and without reading, nobody knows. The recorder's copy of Rust red follows the same rule, so five recordings with pictures off changed (68b17153).
+- **Quitting the editor inside an attached session ends without an error.** Rust red's client says `Broken pipe` and ends with status 1, because nobody tells it that the session is over. The port's owner does.
+- **Files given to `--detach` can't be mistaken for options.** Rust red passes them on as they are, so a file named `plugin` would start something else.
 
 ## New bugs in your installed red
 
 All of them are at the top of `BUGS.md`. The third session lists more in `STATUS-plugins.md`.
 
+- **Starting a detached session again after a crash deletes its unsaved text.** `red --detach` starts over in the same folder, and your second edit removes the old snapshot. Until it's fixed, run `red --resume` first.
 - **A damaged PNG in a Markdown file crashes red 0.17.0,** also when the picture comes from a web address. So somebody else's file can end your editor. It takes a PNG made for that. `markdown_images = "off"` avoids it.
 - **red 0.17.0 crashes on a Markdown table with a split flag,** such as ``🇦`🇧🇨`|`` followed by `-|`. It's rare, but red ends as soon as it opens such a file. `--resume` works afterwards.
 - **Saving with a formatter can write another buffer's text,** in an unusual order of steps.
@@ -67,8 +78,8 @@ They also wait in `QUESTIONS.md`.
 
 ## In short
 
-- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** the editor draws Markdown and moves in it, with tables, hidden markup, folded front matter, formulas, task lists and the outline. Links and pictures are being connected. Mermaid diagrams stay as text for now. **Phase 9, "Detach", is running too:** see above.
-- **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
+- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** the editor draws Markdown and moves in it, with tables, hidden markup, folded front matter, formulas, task lists and the outline. Links can be followed. All 223 Markdown recordings pass. Pictures are being connected. Mermaid diagrams stay as text for now. **Phase 9, "Detach", is running too:** see above.
+- **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It works from any folder, and so does `blood run` inside `red/`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 
 ## Results of phase 3
@@ -181,19 +192,20 @@ From `IDEAS.md`, none of them built:
 ## The other sessions
 
 - **Port syntax** works in `~/code/red-port.syntax` on phases 5 and 6, and keeps its state in `STATUS-syntax.md`. The program service (`ca215f8`), downloads (`863c3e0`), language servers with Copilot, and installing language servers (`ce7941e`) are merged. Next it takes what's left of both phases in `red/editor`, one area at a time.
-- **Port plugins** works in `~/code/red-port.plugins` on phase 7, and keeps its state in `STATUS-plugins.md`. Its text panels wait for the signatures of `PromptBuffer`, which phase 4 merges first.
-- **This session owns `main`:** it reviews, checks and merges what the others finish, and pushes. It never changes their worktrees or branches.
+- **Port plugins** works in `~/code/red-port.plugins` on phase 7, and keeps its state in `STATUS-plugins.md`. Plugins load and run in the program. Panels and workspaces come next.
+- **Port agents** works in `~/code/red-port.agents` on phase 10, branch `phase-10`, and keeps its state in `STATUS-agents.md`. It writes most of it itself, first `red/agent` and `red/providers`, which don't need the editor. It hands over whole areas, and its jobs are called `agents-*`.
+- **This session owns `main`:** it reviews, checks and merges what the others finish, and pushes. It never changes their worktrees or branches, and reads their lists of files before it starts an area.
 - **Jobs:** the jail allows 20 at once. This session keeps to 6. Its pins and packages only change with the user's OK.
 - **The Mac is full.** One full test suite at a time, and no higher time limits.
 - **Changes here that could break their work,** in a shared file, get a line below:
-  - `red/syntax` is unchanged since its merge.
+  - `red/syntax`: tests that compare trees use `Documents.without_time_limits()` (f2f3e0a). No code changed.
 
 ## Open
 
 1. **The public repo** `fcoury/red-blood-libs` has one commit, `91547cc`. [Its first run on Linux x86-64](https://github.com/fcoury/red-blood-libs/actions/runs/51500171102) passed. It covers the libraries as of `76b7862`. Later changes to them, and all of `red`, haven't run on x86-64. Every later push needs the user's OK. `tools/linux/workflow.yml` has the newer `actions/checkout@v7` for then.
 2. **13 finished job folders** in `.jobs` can't be cleaned, because workers left extra files in them. They take space but do no harm.
 3. **Two tests can hit the 30-second limit** on a very busy Mac: `resident memory stays bounded over 20000 edits and questions` and `rust indents after edits agree with Rust`. The full checks use `--timeout 120`.
-4. **One test in `red/syntax` failed once** (24 December, 10:15, while a full check was running next to it) and passed in five runs after that. I didn't keep its name. The tests in `programs_tests.blood` that give a child program one second to end are the most likely.
+4. **The test in `red/syntax` that failed once** (24 December, 10:15) ran into the time that red allows for a parse: 1.5 seconds, and 25 ms for an indentation. On a busy Mac that isn't always enough. The parse is then refused, as in Rust red, and tests that only wanted to compare trees failed with it. I don't have the name of the test from that morning, but with the tests slowed down on purpose (`taskpolicy -b`), `sample edits` and `resident memory stays bounded` failed in the second run. Those comparisons run without the limit now, as the recordings do, and the limit keeps its own tests. Commit f2f3e0a.
 5. **`red/editor` isn't fully tested on Linux at the moment.** Its tests take more than the 300 seconds or 8 GB that `tools/linux/check` allows, and the check ended without saying so. The plugin session changes it to run the tests in parts, and to fail if the last line is missing.
 
 ## Killing the editor while someone types

@@ -116,3 +116,8 @@ These compile, but behave differently from the Rust they resemble.
 - **Closures can't use services,** so a helper that starts servers or files can't take the test's body as a closure. Give each body a name in an enum, and let the helper call it (`red/lsp/live_tests.blood`).
 - **A scripted service isn't enough.** The program service reports a missing program later, through its events, but the script failed at once, so the wrong message went unnoticed. Each service also needs a test with the real thing.
 - **A test needs a check on every path.** `let .Some(x) = y else { return }` can pass without checking anything, so write `else { assert false; return }`.
+- **A test must not depend on how fast the machine is.** A time budget that ends early gives another result on a busy Mac. Give the test one without a limit, as `Documents.without_time_limits()` does, and test the budget itself apart, with a clock that the test sets.
+- **Run `blood check` first.** `blood test` shows only what the chosen tests reach, and says it for each test again.
+- **One build per folder.** A second `blood build` or `blood test` there, or an edit to a `.blood` file, cancels the first one ("superseded").
+- **A method for another file is `pub fn Type.name`.** With `priv` the type seems to have no such method, also in the same package. For the element of a `for x in mut list`, use a plain function instead: `advance(mut x)`.
+- **A `fork` only reads what it captures.** Pass state that both sides change in a `Mutex`, and hand over a linear value in a `Mutex<Option<T>>`.

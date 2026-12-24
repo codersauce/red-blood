@@ -159,8 +159,17 @@ def next_attempt(job):
     return number, job / f"{number:02}"
 
 
+LOST_CONNECTION = """
+
+######## The session before this one was cut off ########
+
+The connection dropped while it worked. Its files are in your folder: look at `git diff HEAD~1` first, and go on from there.
+"""
+
+
 def run_session(task, sent, tree, problem, number, stem):
-    """Run one session in a fresh copy of the project. A lost connection gets one more session."""
+    """Run one session in a fresh copy of the project. A lost connection gets one more, which goes on from the
+    files of the first."""
     prompt = build_prompt(task, tree, jail.folder_of(task.name), problem)
     Path(f"{stem}-prompt.md").write_text(prompt, encoding="utf-8")
     say(f"{task.name}: attempt {number} with {MODELS[task.model]}, {task.effort} effort.")
@@ -173,6 +182,8 @@ def run_session(task, sent, tree, problem, number, stem):
                 raise Stop(3, f"The connection dropped twice during the session: {lost}") from None
             say(f"The connection dropped. Starting the session again in {WAIT_SECONDS} seconds.")
             time.sleep(WAIT_SECONDS)
+            sent = jail.collect(task.name)
+            prompt += LOST_CONNECTION
         else:
             Path(f"{stem}-reply.md").write_text(session.answer, encoding="utf-8")
             return session

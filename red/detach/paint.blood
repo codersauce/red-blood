@@ -7,7 +7,9 @@ priv fn paint_detached_if_changed(
     delta: red.session.ipc.RenderDelta,
     mut last_revision: u64
 ) fails { Error } {
-    fail todo.port<Error>("src/main.rs:1157 paint_detached_if_changed")
+    if delta.revision == last_revision && delta.lines.is_empty() { return }
+    paint_detached_delta(mut output, mut rows, delta)?
+    last_revision = delta.revision
 }
 
 priv fn paint_detached_delta(
@@ -15,7 +17,10 @@ priv fn paint_detached_delta(
     mut rows: Vec<red.session.ipc.LinePatch>,
     delta: red.session.ipc.RenderDelta
 ) fails { Error } {
-    fail todo.port<Error>("src/main.rs:1194 paint_detached_delta")
+    update_detached_rows(mut rows, delta.lines, .None)?
+    detached_frame(mut output) { frame =>
+        try paint_detached_rows(mut frame, delta.lines, delta)
+    }?
 }
 
 priv fn paint_detached_resize(
@@ -24,7 +29,40 @@ priv fn paint_detached_resize(
     delta: red.session.ipc.RenderDelta,
     rows_count: u16
 ) fails { Error } {
-    fail todo.port<Error>("src/main.rs:1302 paint_detached_resize")
+    update_detached_rows(mut rows, delta.lines, .Some(rows_count))?
+    detached_frame(mut output) { frame =>
+        frame.push_str("\x1b[H\x1b[2J")
+        try paint_detached_rows(mut frame, rows, delta)
+    }?
+}
+
+priv fn update_detached_rows(
+    mut rows: Vec<red.session.ipc.LinePatch>,
+    patches: [red.session.ipc.LinePatch],
+    height: Option<u16>
+) fails { Error } {
+    // Reject the whole update before even truncating the cache on resize.
+    let needed: u64 = 0
+    for patch in patches {
+        check_detached_row(patch.row)?
+        needed = std.num.max(needed, patch.row + 1)
+    }
+
+    if height is .Some(count) { rows.truncate(count.to_u64()) }
+    if needed > rows.len() {
+        // Rust leaves gaps addressed to row zero, including on a full repaint.
+        rows.reserve(needed - rows.len())
+        while rows.len() < needed {
+            rows.push(red.session.ipc.LinePatch { row: 0, text: "" })
+        }
+    }
+    for patch in patches { rows[patch.row] = patch.clone() }
+}
+
+priv fn check_detached_row(row: u64) fails { Error } {
+    if row >= red.session.ipc.MAX_TERMINAL_ROWS {
+        fail Error { message: "detach terminal row $row is out of range" }
+    }
 }
 
 // Queue wrap restoration and end-sync even on paint failure. The caller must
@@ -33,20 +71,106 @@ priv fn detached_frame(
     mut output: std.bytes.Bytes,
     paint: (mut std.bytes.Bytes) -> Result<(), Error>
 ) fails { Error } {
-    fail todo.port<Error>("src/main.rs:1172 detached_frame")
+    tty.begin_synchronized_update(mut output)
+    tty.hide_cursor(mut output)
+    tty.disable_line_wrap(mut output)
+    let result = paint(mut output)
+    tty.enable_line_wrap(mut output)
+    tty.end_synchronized_update(mut output)
+    if move result is .Err(error) { fail move error }
+}
+
+priv fn paint_detached_rows(
+    mut output: std.bytes.Bytes,
+    rows: [red.session.ipc.LinePatch],
+    delta: red.session.ipc.RenderDelta
+) fails { Error } {
+    for row in rows { paint_detached_row(mut output, row)? }
+    finish_detached_paint(mut output, delta)?
 }
 
 priv fn finish_detached_paint(
     mut output: std.bytes.Bytes,
     delta: red.session.ipc.RenderDelta
 ) fails { Error } {
-    fail todo.port<Error>("src/main.rs:1218 finish_detached_paint")
+    for patch in delta.lines { check_detached_row(patch.row)? }
+    tty.reset_color(mut output)
+    tty.set_attribute(mut output, .Reset)
+    let cursor = delta.cursor_state ?? red.ui.CursorState.visible(delta.cursor)
+    cursor.queue(mut output)
 }
 
-// Set the last background before clearing the row, including on colored erasure.
 priv fn paint_detached_row(
     mut output: std.bytes.Bytes,
     row: red.session.ipc.LinePatch
 ) fails { Error } {
-    fail todo.port<Error>("src/main.rs:1233 paint_detached_row")
+    check_detached_row(row.row)?
+    // Establish the final span's background before clearing. Its blank suffix
+    // is then already painted, including on terminals with colored erasure.
+    let count = row.spans.len()
+    let background: Option<red.theme.Color> = if count == 0 {
+        .None
+    } else {
+        row.spans[count - 1].style.bg
+    }
+    tty.reset_color(mut output)
+    tty.set_attribute(mut output, .Reset)
+    if background.is_some() {
+        tty.set_background_color(mut output, detached_color(background), false)
+    }
+    tty.move_to(mut output, 0, row.row.to_u16())
+    output.push_str("\x1b[2K")
+    if count == 0 {
+        output.push_str(detached_trim_spaces(row.text))
+        return
+    }
+
+    let previous = red.theme.Style { bg: background, ..red.theme.Style.default() }
+    for index in 0..count {
+        let span = row.spans[index]
+        let text: view str = if index + 1 == count {
+            detached_trim_spaces(span.text)
+        } else {
+            span.text
+        }
+        if text.is_empty() { continue }
+        queue_detached_style(mut output, previous, span.style)
+        output.push_str(text)
+        previous = span.style
+    }
+}
+
+priv fn detached_trim_spaces(text: str) -> view str from { text } {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == ' ' { end -= 1 }
+    text[..end]
+}
+
+// Compare the original colors, including alpha, before converting them to RGB.
+priv fn queue_detached_style(
+    mut output: std.bytes.Bytes,
+    previous: red.theme.Style,
+    style: red.theme.Style
+) {
+    if style.fg != previous.fg {
+        tty.set_foreground_color(mut output, detached_color(style.fg), false)
+    }
+    if style.bg != previous.bg {
+        tty.set_background_color(mut output, detached_color(style.bg), false)
+    }
+    if style.bold != previous.bold {
+        tty.set_attribute(mut output, if style.bold { .Bold } else { .NormalIntensity })
+    }
+    if style.italic != previous.italic {
+        tty.set_attribute(mut output, if style.italic { .Italic } else { .NoItalic })
+    }
+    if style.underline != previous.underline {
+        tty.set_attribute(mut output, if style.underline { .Underlined } else { .NoUnderline })
+    }
+}
+
+priv fn detached_color(color: Option<red.theme.Color>) -> tty.Color {
+    let .Some(value) = color else { return .Reset }
+    let (r, g, b) = value.to_rgb()
+    .Rgb { r, g, b }
 }

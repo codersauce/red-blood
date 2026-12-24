@@ -342,6 +342,997 @@
 #define SYMBOL(i) "red_embed_file_" #i
 #endif
 
+#ifdef __has_embed
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wc23-extensions"
+#endif
+static const unsigned char red_embed_file_0[] = {
+#embed "bundled/author/host_api.json" suffix(,)
+0};
+static const unsigned char red_embed_file_1[] = {
+#embed "bundled/author/skills/red-plugin-author/SKILL.md" suffix(,)
+0};
+static const unsigned char red_embed_file_2[] = {
+#embed "bundled/author/skills/red-plugin-port/SKILL.md" suffix(,)
+0};
+static const unsigned char red_embed_file_3[] = {
+#embed "bundled/author/skills/red-plugin-use/SKILL.md" suffix(,)
+0};
+static const unsigned char red_embed_file_4[] = {
+#embed "bundled/author/templates/agent.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_5[] = {
+#embed "bundled/author/templates/agent.test.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_6[] = {
+#embed "bundled/author/templates/command.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_7[] = {
+#embed "bundled/author/templates/command.test.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_8[] = {
+#embed "bundled/author/templates/debounce.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_9[] = {
+#embed "bundled/author/templates/debounce.test.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_10[] = {
+#embed "bundled/author/templates/edit.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_11[] = {
+#embed "bundled/author/templates/edit.test.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_12[] = {
+#embed "bundled/author/templates/model.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_13[] = {
+#embed "bundled/author/templates/model.test.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_14[] = {
+#embed "bundled/author/templates/picker.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_15[] = {
+#embed "bundled/author/templates/picker.test.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_16[] = {
+#embed "bundled/author/templates/process.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_17[] = {
+#embed "bundled/author/templates/process.test.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_18[] = {
+#embed "bundled/author/templates/two-buffers.json" suffix(,)
+0};
+static const unsigned char red_embed_file_19[] = {
+#embed "bundled/author/types.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_20[] = {
+#embed "bundled/default_config.toml" suffix(,)
+0};
+static const unsigned char red_embed_file_21[] = {
+#embed "bundled/plugins/agent.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_22[] = {
+#embed "bundled/plugins/agent/activity.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_23[] = {
+#embed "bundled/plugins/agent/changes.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_24[] = {
+#embed "bundled/plugins/agent/controller.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_25[] = {
+#embed "bundled/plugins/agent/history.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_26[] = {
+#embed "bundled/plugins/agent/models.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_27[] = {
+#embed "bundled/plugins/agent/pane.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_28[] = {
+#embed "bundled/plugins/agent/permissions.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_29[] = {
+#embed "bundled/plugins/agent/recovery.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_30[] = {
+#embed "bundled/plugins/agent/sessions.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_31[] = {
+#embed "bundled/plugins/agent/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_32[] = {
+#embed "bundled/plugins/agent/transcript.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_33[] = {
+#embed "bundled/plugins/agent/turns.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_34[] = {
+#embed "bundled/plugins/barbecue.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_35[] = {
+#embed "bundled/plugins/barbecue/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_36[] = {
+#embed "bundled/plugins/buffer_picker.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_37[] = {
+#embed "bundled/plugins/buffer_picker/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_38[] = {
+#embed "bundled/plugins/cool_search.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_39[] = {
+#embed "bundled/plugins/cool_search/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_40[] = {
+#embed "bundled/plugins/fidget.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_41[] = {
+#embed "bundled/plugins/fidget/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_42[] = {
+#embed "bundled/plugins/git.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_43[] = {
+#embed "bundled/plugins/git/commands.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_44[] = {
+#embed "bundled/plugins/git/commit.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_45[] = {
+#embed "bundled/plugins/git/commit_view.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_46[] = {
+#embed "bundled/plugins/git/controller.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_47[] = {
+#embed "bundled/plugins/git/dashboard.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_48[] = {
+#embed "bundled/plugins/git/detail.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_49[] = {
+#embed "bundled/plugins/git/hunks.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_50[] = {
+#embed "bundled/plugins/git/menus.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_51[] = {
+#embed "bundled/plugins/git/operations.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_52[] = {
+#embed "bundled/plugins/git/patch.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_53[] = {
+#embed "bundled/plugins/git/push.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_54[] = {
+#embed "bundled/plugins/git/range.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_55[] = {
+#embed "bundled/plugins/git/range_diff.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_56[] = {
+#embed "bundled/plugins/git/refresh.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_57[] = {
+#embed "bundled/plugins/git/repository.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_58[] = {
+#embed "bundled/plugins/git/signs.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_59[] = {
+#embed "bundled/plugins/git/status.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_60[] = {
+#embed "bundled/plugins/git/tests/commands.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_61[] = {
+#embed "bundled/plugins/git/tests/patch.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_62[] = {
+#embed "bundled/plugins/git/tests/range.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_63[] = {
+#embed "bundled/plugins/git/tests/refresh.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_64[] = {
+#embed "bundled/plugins/git/tests/status.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_65[] = {
+#embed "bundled/plugins/indent_guides.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_66[] = {
+#embed "bundled/plugins/indent_guides/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_67[] = {
+#embed "bundled/plugins/inlay_hints.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_68[] = {
+#embed "bundled/plugins/inlay_hints/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_69[] = {
+#embed "bundled/plugins/lsp_symbols.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_70[] = {
+#embed "bundled/plugins/lsp_symbols/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_71[] = {
+#embed "bundled/plugins/neotree.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_72[] = {
+#embed "bundled/plugins/neotree/controller.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_73[] = {
+#embed "bundled/plugins/neotree/files.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_74[] = {
+#embed "bundled/plugins/neotree/navigation.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_75[] = {
+#embed "bundled/plugins/neotree/panel.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_76[] = {
+#embed "bundled/plugins/neotree/path.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_77[] = {
+#embed "bundled/plugins/neotree/search.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_78[] = {
+#embed "bundled/plugins/neotree/tests/document_root.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_79[] = {
+#embed "bundled/plugins/neotree/tests/path.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_80[] = {
+#embed "bundled/plugins/project_search.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_81[] = {
+#embed "bundled/plugins/project_search/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_82[] = {
+#embed "bundled/plugins/session_restore.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_83[] = {
+#embed "bundled/plugins/session_restore/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_84[] = {
+#embed "bundled/plugins/theme_browser.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_85[] = {
+#embed "bundled/plugins/theme_browser/tests/editor.lua" suffix(,)
+0};
+static const unsigned char red_embed_file_86[] = {
+#embed "bundled/plugins/unicode_demo.md" suffix(,)
+0};
+static const unsigned char red_embed_file_87[] = {
+#embed "bundled/queries/grammars/bash.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_88[] = {
+#embed "bundled/queries/grammars/fish.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_89[] = {
+#embed "bundled/queries/grammars/html.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_90[] = {
+#embed "bundled/queries/grammars/javascript.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_91[] = {
+#embed "bundled/queries/grammars/json.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_92[] = {
+#embed "bundled/queries/grammars/jsx.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_93[] = {
+#embed "bundled/queries/grammars/lua.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_94[] = {
+#embed "bundled/queries/grammars/powershell.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_95[] = {
+#embed "bundled/queries/grammars/python.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_96[] = {
+#embed "bundled/queries/grammars/rust.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_97[] = {
+#embed "bundled/queries/grammars/toml.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_98[] = {
+#embed "bundled/queries/grammars/typescript.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_99[] = {
+#embed "bundled/queries/grammars/yaml.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_100[] = {
+#embed "bundled/queries/highlights/blood.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_101[] = {
+#embed "bundled/queries/highlights/python.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_102[] = {
+#embed "bundled/queries/indents/bash.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_103[] = {
+#embed "bundled/queries/indents/blood.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_104[] = {
+#embed "bundled/queries/indents/ecma.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_105[] = {
+#embed "bundled/queries/indents/fish.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_106[] = {
+#embed "bundled/queries/indents/json.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_107[] = {
+#embed "bundled/queries/indents/lua.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_108[] = {
+#embed "bundled/queries/indents/powershell.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_109[] = {
+#embed "bundled/queries/indents/python.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_110[] = {
+#embed "bundled/queries/indents/rust.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_111[] = {
+#embed "bundled/queries/indents/toml.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_112[] = {
+#embed "bundled/queries/indents/yaml.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_113[] = {
+#embed "bundled/queries/textobjects/LICENSE.Apache-2.0" suffix(,)
+0};
+static const unsigned char red_embed_file_114[] = {
+#embed "bundled/queries/textobjects/README.md" suffix(,)
+0};
+static const unsigned char red_embed_file_115[] = {
+#embed "bundled/queries/textobjects/bash.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_116[] = {
+#embed "bundled/queries/textobjects/blood.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_117[] = {
+#embed "bundled/queries/textobjects/c-sharp.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_118[] = {
+#embed "bundled/queries/textobjects/c.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_119[] = {
+#embed "bundled/queries/textobjects/cpp.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_120[] = {
+#embed "bundled/queries/textobjects/css.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_121[] = {
+#embed "bundled/queries/textobjects/ecma.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_122[] = {
+#embed "bundled/queries/textobjects/fish.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_123[] = {
+#embed "bundled/queries/textobjects/go.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_124[] = {
+#embed "bundled/queries/textobjects/html.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_125[] = {
+#embed "bundled/queries/textobjects/java.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_126[] = {
+#embed "bundled/queries/textobjects/javascript.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_127[] = {
+#embed "bundled/queries/textobjects/json.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_128[] = {
+#embed "bundled/queries/textobjects/jsx.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_129[] = {
+#embed "bundled/queries/textobjects/kotlin.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_130[] = {
+#embed "bundled/queries/textobjects/lua.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_131[] = {
+#embed "bundled/queries/textobjects/markdown.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_132[] = {
+#embed "bundled/queries/textobjects/php.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_133[] = {
+#embed "bundled/queries/textobjects/powershell.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_134[] = {
+#embed "bundled/queries/textobjects/python.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_135[] = {
+#embed "bundled/queries/textobjects/rust.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_136[] = {
+#embed "bundled/queries/textobjects/svelte.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_137[] = {
+#embed "bundled/queries/textobjects/swift.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_138[] = {
+#embed "bundled/queries/textobjects/toml.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_139[] = {
+#embed "bundled/queries/textobjects/tsx.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_140[] = {
+#embed "bundled/queries/textobjects/typescript.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_141[] = {
+#embed "bundled/queries/textobjects/vue.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_142[] = {
+#embed "bundled/queries/textobjects/yaml.scm" suffix(,)
+0};
+static const unsigned char red_embed_file_143[] = {
+#embed "bundled/themes/THIRD_PARTY.md" suffix(,)
+0};
+static const unsigned char red_embed_file_144[] = {
+#embed "bundled/themes/andromeda-bordered.json" suffix(,)
+0};
+static const unsigned char red_embed_file_145[] = {
+#embed "bundled/themes/andromeda-colorizer.json" suffix(,)
+0};
+static const unsigned char red_embed_file_146[] = {
+#embed "bundled/themes/andromeda-italic-bordered.json" suffix(,)
+0};
+static const unsigned char red_embed_file_147[] = {
+#embed "bundled/themes/andromeda-italic.json" suffix(,)
+0};
+static const unsigned char red_embed_file_148[] = {
+#embed "bundled/themes/andromeda.json" suffix(,)
+0};
+static const unsigned char red_embed_file_149[] = {
+#embed "bundled/themes/atom-one-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_150[] = {
+#embed "bundled/themes/atom-one-light.json" suffix(,)
+0};
+static const unsigned char red_embed_file_151[] = {
+#embed "bundled/themes/aura-dark-soft-text.json" suffix(,)
+0};
+static const unsigned char red_embed_file_152[] = {
+#embed "bundled/themes/aura-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_153[] = {
+#embed "bundled/themes/aura-soft-dark-soft-text.json" suffix(,)
+0};
+static const unsigned char red_embed_file_154[] = {
+#embed "bundled/themes/aura-soft-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_155[] = {
+#embed "bundled/themes/ayu-dark-bordered.json" suffix(,)
+0};
+static const unsigned char red_embed_file_156[] = {
+#embed "bundled/themes/ayu-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_157[] = {
+#embed "bundled/themes/ayu-light-bordered.json" suffix(,)
+0};
+static const unsigned char red_embed_file_158[] = {
+#embed "bundled/themes/ayu-light.json" suffix(,)
+0};
+static const unsigned char red_embed_file_159[] = {
+#embed "bundled/themes/ayu-mirage-bordered.json" suffix(,)
+0};
+static const unsigned char red_embed_file_160[] = {
+#embed "bundled/themes/ayu-mirage.json" suffix(,)
+0};
+static const unsigned char red_embed_file_161[] = {
+#embed "bundled/themes/bamboo.json" suffix(,)
+0};
+static const unsigned char red_embed_file_162[] = {
+#embed "bundled/themes/bluloco-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_163[] = {
+#embed "bundled/themes/bluloco-light.json" suffix(,)
+0};
+static const unsigned char red_embed_file_164[] = {
+#embed "bundled/themes/cobalt2.json" suffix(,)
+0};
+static const unsigned char red_embed_file_165[] = {
+#embed "bundled/themes/community-material-theme-darker-high-contrast.json" suffix(,)
+0};
+static const unsigned char red_embed_file_166[] = {
+#embed "bundled/themes/community-material-theme-darker.json" suffix(,)
+0};
+static const unsigned char red_embed_file_167[] = {
+#embed "bundled/themes/community-material-theme-high-contrast.json" suffix(,)
+0};
+static const unsigned char red_embed_file_168[] = {
+#embed "bundled/themes/community-material-theme-lighter-high-contrast.json" suffix(,)
+0};
+static const unsigned char red_embed_file_169[] = {
+#embed "bundled/themes/community-material-theme-lighter.json" suffix(,)
+0};
+static const unsigned char red_embed_file_170[] = {
+#embed "bundled/themes/community-material-theme-ocean-high-contrast.json" suffix(,)
+0};
+static const unsigned char red_embed_file_171[] = {
+#embed "bundled/themes/community-material-theme-ocean.json" suffix(,)
+0};
+static const unsigned char red_embed_file_172[] = {
+#embed "bundled/themes/community-material-theme-palenight-high-contrast.json" suffix(,)
+0};
+static const unsigned char red_embed_file_173[] = {
+#embed "bundled/themes/community-material-theme-palenight.json" suffix(,)
+0};
+static const unsigned char red_embed_file_174[] = {
+#embed "bundled/themes/community-material-theme.json" suffix(,)
+0};
+static const unsigned char red_embed_file_175[] = {
+#embed "bundled/themes/cyberdream.json" suffix(,)
+0};
+static const unsigned char red_embed_file_176[] = {
+#embed "bundled/themes/dracula-soft.json" suffix(,)
+0};
+static const unsigned char red_embed_file_177[] = {
+#embed "bundled/themes/dracula.json" suffix(,)
+0};
+static const unsigned char red_embed_file_178[] = {
+#embed "bundled/themes/duckbones.json" suffix(,)
+0};
+static const unsigned char red_embed_file_179[] = {
+#embed "bundled/themes/edge.json" suffix(,)
+0};
+static const unsigned char red_embed_file_180[] = {
+#embed "bundled/themes/everforest.json" suffix(,)
+0};
+static const unsigned char red_embed_file_181[] = {
+#embed "bundled/themes/fluoromachine.json" suffix(,)
+0};
+static const unsigned char red_embed_file_182[] = {
+#embed "bundled/themes/forestbones.json" suffix(,)
+0};
+static const unsigned char red_embed_file_183[] = {
+#embed "bundled/themes/frappe.json" suffix(,)
+0};
+static const unsigned char red_embed_file_184[] = {
+#embed "bundled/themes/github-dark-colorblind-beta.json" suffix(,)
+0};
+static const unsigned char red_embed_file_185[] = {
+#embed "bundled/themes/github-dark-default.json" suffix(,)
+0};
+static const unsigned char red_embed_file_186[] = {
+#embed "bundled/themes/github-dark-dimmed.json" suffix(,)
+0};
+static const unsigned char red_embed_file_187[] = {
+#embed "bundled/themes/github-dark-high-contrast.json" suffix(,)
+0};
+static const unsigned char red_embed_file_188[] = {
+#embed "bundled/themes/github-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_189[] = {
+#embed "bundled/themes/github-light-colorblind-beta.json" suffix(,)
+0};
+static const unsigned char red_embed_file_190[] = {
+#embed "bundled/themes/github-light-default.json" suffix(,)
+0};
+static const unsigned char red_embed_file_191[] = {
+#embed "bundled/themes/github-light-high-contrast.json" suffix(,)
+0};
+static const unsigned char red_embed_file_192[] = {
+#embed "bundled/themes/github-light.json" suffix(,)
+0};
+static const unsigned char red_embed_file_193[] = {
+#embed "bundled/themes/gruvbox.json" suffix(,)
+0};
+static const unsigned char red_embed_file_194[] = {
+#embed "bundled/themes/iceberg.json" suffix(,)
+0};
+static const unsigned char red_embed_file_195[] = {
+#embed "bundled/themes/jellybeans-mono.json" suffix(,)
+0};
+static const unsigned char red_embed_file_196[] = {
+#embed "bundled/themes/jellybeans-muted.json" suffix(,)
+0};
+static const unsigned char red_embed_file_197[] = {
+#embed "bundled/themes/jellybeans.json" suffix(,)
+0};
+static const unsigned char red_embed_file_198[] = {
+#embed "bundled/themes/kanagawa-dragon.json" suffix(,)
+0};
+static const unsigned char red_embed_file_199[] = {
+#embed "bundled/themes/kanagawa-lotus.json" suffix(,)
+0};
+static const unsigned char red_embed_file_200[] = {
+#embed "bundled/themes/kanagawa-wave.json" suffix(,)
+0};
+static const unsigned char red_embed_file_201[] = {
+#embed "bundled/themes/kanagawa.json" suffix(,)
+0};
+static const unsigned char red_embed_file_202[] = {
+#embed "bundled/themes/kanagawabones.json" suffix(,)
+0};
+static const unsigned char red_embed_file_203[] = {
+#embed "bundled/themes/kanso.json" suffix(,)
+0};
+static const unsigned char red_embed_file_204[] = {
+#embed "bundled/themes/koda.json" suffix(,)
+0};
+static const unsigned char red_embed_file_205[] = {
+#embed "bundled/themes/lackluster-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_206[] = {
+#embed "bundled/themes/lackluster-hack.json" suffix(,)
+0};
+static const unsigned char red_embed_file_207[] = {
+#embed "bundled/themes/lackluster-mint.json" suffix(,)
+0};
+static const unsigned char red_embed_file_208[] = {
+#embed "bundled/themes/lackluster-night.json" suffix(,)
+0};
+static const unsigned char red_embed_file_209[] = {
+#embed "bundled/themes/lackluster.json" suffix(,)
+0};
+static const unsigned char red_embed_file_210[] = {
+#embed "bundled/themes/latte.json" suffix(,)
+0};
+static const unsigned char red_embed_file_211[] = {
+#embed "bundled/themes/licenses/ahmadawais-shades-of-purple.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_212[] = {
+#embed "bundled/themes/licenses/akamud-vscode-theme-onedark.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_213[] = {
+#embed "bundled/themes/licenses/akamud-vscode-theme-onelight.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_214[] = {
+#embed "bundled/themes/licenses/alexvzyl-nordic-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_215[] = {
+#embed "bundled/themes/licenses/azemoh-one-monokai.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_216[] = {
+#embed "bundled/themes/licenses/baliestri-aura-theme.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_217[] = {
+#embed "bundled/themes/licenses/bluz71-vim-moonfly-colors.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_218[] = {
+#embed "bundled/themes/licenses/bluz71-vim-nightfly-colors.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_219[] = {
+#embed "bundled/themes/licenses/cocopon-iceberg-vim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_220[] = {
+#embed "bundled/themes/licenses/craftzdog-solarized-osaka-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_221[] = {
+#embed "bundled/themes/licenses/datsfilipe-vesper-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_222[] = {
+#embed "bundled/themes/licenses/dracula-theme-theme-dracula.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_223[] = {
+#embed "bundled/themes/licenses/edeneast-nightfox-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_224[] = {
+#embed "bundled/themes/licenses/eliverlara-andromeda.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_225[] = {
+#embed "bundled/themes/licenses/enkia-tokyo-night.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_226[] = {
+#embed "bundled/themes/licenses/equinusocio-vsc-community-material-theme.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_227[] = {
+#embed "bundled/themes/licenses/fcancelinha-nordern-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_228[] = {
+#embed "bundled/themes/licenses/fcoury-termy-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_229[] = {
+#embed "bundled/themes/licenses/folke-tokyonight-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_230[] = {
+#embed "bundled/themes/licenses/github-github-vscode-theme.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_231[] = {
+#embed "bundled/themes/licenses/hiroya-w-sequoia-moonlight-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_232[] = {
+#embed "bundled/themes/licenses/johnpapa-winteriscoming.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_233[] = {
+#embed "bundled/themes/licenses/maxmx03-fluoromachine-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_234[] = {
+#embed "bundled/themes/licenses/mofiqul-vscode-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_235[] = {
+#embed "bundled/themes/licenses/morhetz-gruvbox.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_236[] = {
+#embed "bundled/themes/licenses/navarasu-onedark-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_237[] = {
+#embed "bundled/themes/licenses/nyoom-engineering-oxocarbon-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_238[] = {
+#embed "bundled/themes/licenses/oskarnurm-koda-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_239[] = {
+#embed "bundled/themes/licenses/ramojus-mellifluous-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_240[] = {
+#embed "bundled/themes/licenses/rebelot-kanagawa-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_241[] = {
+#embed "bundled/themes/licenses/ribru17-bamboo-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_242[] = {
+#embed "bundled/themes/licenses/rmehri01-onenord-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_243[] = {
+#embed "bundled/themes/licenses/robbowen-synthwave-vscode.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_244[] = {
+#embed "bundled/themes/licenses/rose-pine-neovim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_245[] = {
+#embed "bundled/themes/licenses/sainnhe-edge.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_246[] = {
+#embed "bundled/themes/licenses/sainnhe-everforest.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_247[] = {
+#embed "bundled/themes/licenses/sainnhe-sonokai.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_248[] = {
+#embed "bundled/themes/licenses/scottmckendry-cyberdream-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_249[] = {
+#embed "bundled/themes/licenses/sdras-night-owl.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_250[] = {
+#embed "bundled/themes/licenses/slugbyte-lackluster-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_251[] = {
+#embed "bundled/themes/licenses/tahayvr-matteblack-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_252[] = {
+#embed "bundled/themes/licenses/tal7aouy-theme.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_253[] = {
+#embed "bundled/themes/licenses/teabyii-ayu.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_254[] = {
+#embed "bundled/themes/licenses/uloco-bluloco-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_255[] = {
+#embed "bundled/themes/licenses/webhooked-kanso-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_256[] = {
+#embed "bundled/themes/licenses/wesbos-theme-cobalt2.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_257[] = {
+#embed "bundled/themes/licenses/whizkydee-material-palenight-theme.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_258[] = {
+#embed "bundled/themes/licenses/wtfox-jellybeans-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_259[] = {
+#embed "bundled/themes/licenses/zenbones-theme-zenbones-nvim.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_260[] = {
+#embed "bundled/themes/licenses/zhuangtongfa-material-theme.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_261[] = {
+#embed "bundled/themes/macchiato.json" suffix(,)
+0};
+static const unsigned char red_embed_file_262[] = {
+#embed "bundled/themes/matteblack.json" suffix(,)
+0};
+static const unsigned char red_embed_file_263[] = {
+#embed "bundled/themes/mellifluous.json" suffix(,)
+0};
+static const unsigned char red_embed_file_264[] = {
+#embed "bundled/themes/mocha.json" suffix(,)
+0};
+static const unsigned char red_embed_file_265[] = {
+#embed "bundled/themes/moonfly.json" suffix(,)
+0};
+static const unsigned char red_embed_file_266[] = {
+#embed "bundled/themes/neobones.json" suffix(,)
+0};
+static const unsigned char red_embed_file_267[] = {
+#embed "bundled/themes/night-owl-light-no-italics.json" suffix(,)
+0};
+static const unsigned char red_embed_file_268[] = {
+#embed "bundled/themes/night-owl-light.json" suffix(,)
+0};
+static const unsigned char red_embed_file_269[] = {
+#embed "bundled/themes/night-owl-no-italics.json" suffix(,)
+0};
+static const unsigned char red_embed_file_270[] = {
+#embed "bundled/themes/night-owl.json" suffix(,)
+0};
+static const unsigned char red_embed_file_271[] = {
+#embed "bundled/themes/nightfly.json" suffix(,)
+0};
+static const unsigned char red_embed_file_272[] = {
+#embed "bundled/themes/nightfox.json" suffix(,)
+0};
+static const unsigned char red_embed_file_273[] = {
+#embed "bundled/themes/nord.json" suffix(,)
+0};
+static const unsigned char red_embed_file_274[] = {
+#embed "bundled/themes/nordbones.json" suffix(,)
+0};
+static const unsigned char red_embed_file_275[] = {
+#embed "bundled/themes/nordern.json" suffix(,)
+0};
+static const unsigned char red_embed_file_276[] = {
+#embed "bundled/themes/nordic.json" suffix(,)
+0};
+static const unsigned char red_embed_file_277[] = {
+#embed "bundled/themes/one-dark-pro-darker.json" suffix(,)
+0};
+static const unsigned char red_embed_file_278[] = {
+#embed "bundled/themes/one-dark-pro-flat.json" suffix(,)
+0};
+static const unsigned char red_embed_file_279[] = {
+#embed "bundled/themes/one-dark-pro-mix.json" suffix(,)
+0};
+static const unsigned char red_embed_file_280[] = {
+#embed "bundled/themes/one-dark-pro-night-flat.json" suffix(,)
+0};
+static const unsigned char red_embed_file_281[] = {
+#embed "bundled/themes/one-dark-pro.json" suffix(,)
+0};
+static const unsigned char red_embed_file_282[] = {
+#embed "bundled/themes/one-monokai.json" suffix(,)
+0};
+static const unsigned char red_embed_file_283[] = {
+#embed "bundled/themes/onedark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_284[] = {
+#embed "bundled/themes/onenord.json" suffix(,)
+0};
+static const unsigned char red_embed_file_285[] = {
+#embed "bundled/themes/oxocarbon.json" suffix(,)
+0};
+static const unsigned char red_embed_file_286[] = {
+#embed "bundled/themes/palenight-italic.json" suffix(,)
+0};
+static const unsigned char red_embed_file_287[] = {
+#embed "bundled/themes/palenight-mild-contrast.json" suffix(,)
+0};
+static const unsigned char red_embed_file_288[] = {
+#embed "bundled/themes/palenight-operator.json" suffix(,)
+0};
+static const unsigned char red_embed_file_289[] = {
+#embed "bundled/themes/palenight-theme.json" suffix(,)
+0};
+static const unsigned char red_embed_file_290[] = {
+#embed "bundled/themes/red-light.json" suffix(,)
+0};
+static const unsigned char red_embed_file_291[] = {
+#embed "bundled/themes/red.json" suffix(,)
+0};
+static const unsigned char red_embed_file_292[] = {
+#embed "bundled/themes/rose-pine-dawn.json" suffix(,)
+0};
+static const unsigned char red_embed_file_293[] = {
+#embed "bundled/themes/rose-pine-main.json" suffix(,)
+0};
+static const unsigned char red_embed_file_294[] = {
+#embed "bundled/themes/rose-pine-moon.json" suffix(,)
+0};
+static const unsigned char red_embed_file_295[] = {
+#embed "bundled/themes/rosebones.json" suffix(,)
+0};
+static const unsigned char red_embed_file_296[] = {
+#embed "bundled/themes/seoulbones.json" suffix(,)
+0};
+static const unsigned char red_embed_file_297[] = {
+#embed "bundled/themes/sequoia.json" suffix(,)
+0};
+static const unsigned char red_embed_file_298[] = {
+#embed "bundled/themes/shades-of-purple-super-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_299[] = {
+#embed "bundled/themes/shades-of-purple.json" suffix(,)
+0};
+static const unsigned char red_embed_file_300[] = {
+#embed "bundled/themes/solarized-osaka-day.json" suffix(,)
+0};
+static const unsigned char red_embed_file_301[] = {
+#embed "bundled/themes/solarized-osaka.json" suffix(,)
+0};
+static const unsigned char red_embed_file_302[] = {
+#embed "bundled/themes/sonokai.json" suffix(,)
+0};
+static const unsigned char red_embed_file_303[] = {
+#embed "bundled/themes/synthwave-84.json" suffix(,)
+0};
+static const unsigned char red_embed_file_304[] = {
+#embed "bundled/themes/tal7aouy-theme.json" suffix(,)
+0};
+static const unsigned char red_embed_file_305[] = {
+#embed "bundled/themes/terafox.json" suffix(,)
+0};
+static const unsigned char red_embed_file_306[] = {
+#embed "bundled/themes/termy-dark.json" suffix(,)
+0};
+static const unsigned char red_embed_file_307[] = {
+#embed "bundled/themes/theme-darker.json" suffix(,)
+0};
+static const unsigned char red_embed_file_308[] = {
+#embed "bundled/themes/theme-flat.json" suffix(,)
+0};
+static const unsigned char red_embed_file_309[] = {
+#embed "bundled/themes/theme-mix.json" suffix(,)
+0};
+static const unsigned char red_embed_file_310[] = {
+#embed "bundled/themes/tokyo-night-light.json" suffix(,)
+0};
+static const unsigned char red_embed_file_311[] = {
+#embed "bundled/themes/tokyo-night-storm.json" suffix(,)
+0};
+static const unsigned char red_embed_file_312[] = {
+#embed "bundled/themes/tokyo-night.json" suffix(,)
+0};
+static const unsigned char red_embed_file_313[] = {
+#embed "bundled/themes/tokyonight-moon.json" suffix(,)
+0};
+static const unsigned char red_embed_file_314[] = {
+#embed "bundled/themes/tokyonight-night.json" suffix(,)
+0};
+static const unsigned char red_embed_file_315[] = {
+#embed "bundled/themes/tokyonight-storm.json" suffix(,)
+0};
+static const unsigned char red_embed_file_316[] = {
+#embed "bundled/themes/tokyonight.json" suffix(,)
+0};
+static const unsigned char red_embed_file_317[] = {
+#embed "bundled/themes/vesper.json" suffix(,)
+0};
+static const unsigned char red_embed_file_318[] = {
+#embed "bundled/themes/vscode.json" suffix(,)
+0};
+static const unsigned char red_embed_file_319[] = {
+#embed "bundled/themes/winter-is-coming-dark-black-no-italics.json" suffix(,)
+0};
+static const unsigned char red_embed_file_320[] = {
+#embed "bundled/themes/winter-is-coming-dark-black.json" suffix(,)
+0};
+static const unsigned char red_embed_file_321[] = {
+#embed "bundled/themes/winter-is-coming-dark-blue-no-italics.json" suffix(,)
+0};
+static const unsigned char red_embed_file_322[] = {
+#embed "bundled/themes/winter-is-coming-dark-blue.json" suffix(,)
+0};
+static const unsigned char red_embed_file_323[] = {
+#embed "bundled/themes/winter-is-coming-light-no-italics.json" suffix(,)
+0};
+static const unsigned char red_embed_file_324[] = {
+#embed "bundled/themes/winter-is-coming-light.json" suffix(,)
+0};
+static const unsigned char red_embed_file_325[] = {
+#embed "bundled/themes/zenbones.json" suffix(,)
+0};
+static const unsigned char red_embed_file_326[] = {
+#embed "bundled/themes/zenburned.json" suffix(,)
+0};
+static const unsigned char red_embed_file_327[] = {
+#embed "bundled/themes/zenwritten.json" suffix(,)
+0};
+#define CHECK(i, path, size, hash) _Static_assert(sizeof(red_embed_file_##i) == size + 1, "rerun make-embed");
+FILES(CHECK)
+#else
 // The first .org refuses a file that is longer than its row says, and the second a shorter one.
 // A separate byte keeps even empty files at distinct addresses on Mach-O.
 #define INCLUDE(i, path, size, hash) \
@@ -351,6 +1342,7 @@
             ".org 0b /* rerun make-embed */\n" \
             ".byte 0\n.text\n");
 FILES(INCLUDE)
+#endif
 
 static const struct {
     const char *path;
