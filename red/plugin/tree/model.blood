@@ -1,4 +1,5 @@
-// Tree payloads and row index from src/plugin/tree.rs. Directory entries own Lua data.
+// Tree payloads and constructors from src/plugin/tree.rs. Lua arguments are borrowed,
+// so the index owns just the fields needed after the call instead of sharing Husk arrays.
 namespace red.plugin
 
 /// An ordered, caller-decorated tree. IDs are opaque and need not be file paths.
@@ -21,11 +22,6 @@ priv struct TreeDirectory {
     priv notice: str
 }
 
-priv enum TreeEntries {
-    Filesystem(Vec<lua.Data>)
-    Rows(Vec<PanelRow>)
-}
-
 priv struct PathMatch {
     priv path: str
     priv ranges: Vec<[u64; 2]>
@@ -44,19 +40,6 @@ priv struct TreeRow {
     priv parent: Option<u32> = .None
     priv last: bool
     priv expanded: bool
-}
-
-@derive(Copy, Eq)
-priv enum GitStatus {
-    Added
-    Deleted
-    Modified
-    Renamed
-    Untracked
-    Ignored
-    Staged
-    Conflict
-    Unknown
 }
 
 @derive(Copy, Eq)
@@ -82,25 +65,266 @@ pub struct TreePanelModel {
 
 /// Build a reusable tree without filesystem or Neo-tree conventions.
 pub fn TreePanelModel.new(move spec: TreePanelSpec) -> TreePanelModel fails { Error } {
-    fail todo.port<Error>("src/plugin/tree.rs:242 new")
+    validate_tree(spec)?
+    let expanded: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    for id in move spec.expanded { expanded.insert(move id, ()) }
+    let open = spec.root.kind == .Directory && expanded.contains(spec.root.id)
+
+    let indices: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let directories: Vec<TreeDirectory> = []
+    for children in move spec.children {
+        if indices.replace(move children.parent, directories.len()).is_some() {
+            fail Error { message: "duplicate tree child listing" }
+        }
+        directories.push(TreeDirectory { entries: .Rows(move children.rows), notice: "" })
+    }
+
+    let model = TreePanelModel {
+        root: .Some(move spec.root),
+        cwd: "",
+        status_root: "",
+        directories: move directories,
+        rows: [TreeRow { source: .Root, last: true, expanded: open }],
+        last_position: .None,
+        statuses: std.BTreeMap.new(),
+        selected: std.BTreeMap.new(),
+        clipboard: std.BTreeMap.new(),
+        matches: std.BTreeMap.new(),
+    }
+    index_children(mut model, indices, expanded)?
+    move model
 }
 
+/// Build a complete index from the directory arrays passed by Lua.
 pub fn TreePanelModel.from_directory(args: [lua.Data]) -> TreePanelModel fails { Error } {
-    fail todo.port<Error>("src/plugin/tree.rs:307 from_husk_values")
+    if !(args.len() is 7 | 8) {
+        fail Error { message: "a filesystem tree requires seven arguments and optional match ranges" }
+    }
+    let .String(cwd) = args[0] else {
+        fail Error { message: "tree panel cwd must be a string" }
+    }
+    let children = value_array(args[1], "children")?
+    let expanded = tree_paths(value_array(args[2], "expanded")?)
+    let selected = tree_paths(value_array(args[3], "selected")?)
+    let clipboard = tree_clipboard(value_array(args[4], "clipboard")?)
+    let status_root = if args[5] is .String(path) { normalize_path(path) } else { "" }
+    let statuses = tree_statuses(value_array(args[6], "statuses")?)
+
+    let indices: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let directories = tree_directories(children, expanded, mut indices)
+    let open = expanded.contains(".")
+    let model = TreePanelModel {
+        cwd: cwd.clone(),
+        status_root: move status_root,
+        directories: move directories,
+        rows: [TreeRow { source: .Root, last: true, expanded: open }],
+        last_position: .None,
+        statuses: move statuses,
+        selected: move selected,
+        clipboard: move clipboard,
+        matches: tree_matches(args[7..])?,
+    }
+    index_children(mut model, indices, expanded)?
+    move model
 }
 
-pub fn TreePanelModel.len(model: TreePanelModel) -> u64 {
-    model.rows.len()
+priv fn validate_tree(spec: TreePanelSpec) fails { Error } {
+    let ids: std.BTreeMap<str, PanelRowKind> = std.BTreeMap.new()
+    ids.insert(spec.root.id.clone(), spec.root.kind)
+    let reserved = spec.root.id.starts_with("notice:")
+    for children in spec.children {
+        for row in children.rows {
+            if ids.replace(row.id.clone(), row.kind).is_some() {
+                fail Error { message: "duplicate tree node id `${row.id}`" }
+            }
+            if row.id.starts_with("notice:") { reserved = true }
+        }
+    }
+    if reserved {
+        fail Error { message: "tree node ids starting with `notice:` are reserved for loading rows" }
+    }
+    for children in spec.children {
+        if ids.get_cloned(children.parent) != .Some(.Directory) {
+            fail Error { message: "tree parent `${children.parent}` must name a directory node" }
+        }
+    }
 }
 
-pub fn TreePanelModel.is_empty(model: TreePanelModel) -> bool {
-    model.rows.is_empty()
+priv fn value_array(value: lua.Data, name: str) -> [lua.Data] from { value } fails { Error } {
+    let .Array(items) = value else { fail Error { message: "tree panel $name must be an array" } }
+    items.view_of()
 }
 
-pub fn TreePanelModel.position(mut model: TreePanelModel, id: str) -> Option<u64> {
-    todo.port("src/plugin/tree.rs:491 position")
+priv fn value_field(value: lua.Data, name: str) -> Option<view lua.Data> from { value } {
+    let .Object(fields) = value else { return .None }
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(fields[i].value) }
+    }
+    .None
 }
 
-pub fn TreePanelModel.row(model: TreePanelModel, index: u64) -> Option<PanelRow> {
-    todo.port("src/plugin/tree.rs:524 row")
+priv fn value_field_string(value: lua.Data, name: str) -> Option<view str> from { value } {
+    let .String(text) = value_field(value, name)? else { return .None }
+    .Some(text)
+}
+
+priv fn tree_paths(values: [lua.Data]) -> std.BTreeMap<str, ()> {
+    let paths: std.BTreeMap<str, ()> = std.BTreeMap.new()
+    for value in values {
+        if value is .String(path) { paths.insert(path.clone(), ()) }
+    }
+    move paths
+}
+
+priv fn tree_clipboard(values: [lua.Data]) -> std.BTreeMap<str, ClipboardAction> {
+    let clipboard: std.BTreeMap<str, ClipboardAction> = std.BTreeMap.new()
+    for value in values {
+        let .Some(path) = value_field_string(value, "path") else { continue }
+        let .Some(name) = value_field_string(value, "action") else { continue }
+        let action: ClipboardAction = match name {
+            "copy" => .Copy,
+            "move" => .Move,
+            _ => continue,
+        }
+        clipboard.insert(path.to_owned(), action)
+    }
+    move clipboard
+}
+
+priv fn normalize_path(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    let end = normalized.len()
+    while end > 1 && normalized.byte(end - 1) == '/' { end -= 1 }
+    if end == normalized.len() { return move normalized }
+    normalized[..end].clone()
+}
+
+priv fn tree_statuses(values: [lua.Data]) -> std.BTreeMap<str, GitStatus> {
+    let statuses: std.BTreeMap<str, GitStatus> = std.BTreeMap.new()
+    for value in values {
+        let .Some(path) = value_field_string(value, "path") else { continue }
+        let .Some(status) = value_field_string(value, "status") else { continue }
+        statuses.insert(path.to_owned(), parse_git_status(status))
+    }
+    move statuses
+}
+
+priv fn tree_directories(
+    children: [lua.Data],
+    expanded: std.BTreeMap<str, ()>,
+    mut indices: std.BTreeMap<str, u64>
+) -> Vec<TreeDirectory> {
+    let directories: Vec<TreeDirectory> = Vec.with_capacity(children.len())
+    for child in children {
+        let .Some(path) = value_field_string(child, "path") else { continue }
+        let .Some(.Array(entries)) = value_field(child, "entries") else { continue }
+        indices.insert(path.to_owned(), directories.len())
+        // Only open directories can contribute rows to this immutable index.
+        let files: Vec<Option<TreeEntry>> = if expanded.contains(path) {
+            [tree_entry(entry) for entry in entries]
+        } else {
+            []
+        }
+        let notice = if value_field_string(child, "notice") is .Some(text) { text.to_owned() } else { "" }
+        directories.push(TreeDirectory { entries: .Filesystem(move files), notice: move notice })
+    }
+    move directories
+}
+
+priv fn tree_entry(value: lua.Data) -> Option<TreeEntry> {
+    let kind = value_field_string(value, "kind")?
+    if !(kind is "file" | "directory") { return .None }
+    let path = value_field_string(value, "path")?
+    let name: Option<str> = if value_field_string(value, "name") is .Some(text) {
+        .Some(text.to_owned())
+    } else {
+        .None
+    }
+    .Some(TreeEntry { path: path.to_owned(), directory: kind == "directory", name: move name })
+}
+
+// Only the optional eighth argument goes through serde_json in Rust.
+// An omitted argument defaults to an empty list. A present nil is JSON null.
+priv fn tree_matches(optional: [lua.Data]) -> std.BTreeMap<str, Vec<[u64; 2]>> fails { Error } {
+    let matches: std.BTreeMap<str, Vec<[u64; 2]>> = std.BTreeMap.new()
+    if optional.is_empty() { return move matches }
+    let .Array(items) = optional[0] else { fail tree_invalid_type(optional[0], "a sequence") }
+    for item in items {
+        let entry = tree_path_match(item)?
+        matches.insert(move entry.path, move entry.ranges)
+    }
+    move matches
+}
+
+// Serde accepts structs as records or sequences in field order. Decode present
+// members before reporting missing fields, including when path is absent.
+priv fn tree_path_match(value: lua.Data) -> PathMatch fails { Error } {
+    if value is .Array(items) {
+        let expected = "struct PathMatch with 2 elements"
+        if items.is_empty() { fail invalid_length(0, expected) }
+        let path = tree_match_path(items[0])?
+        if items.len() < 2 { fail invalid_length(1, expected) }
+        let ranges = tree_ranges(items[1])?
+        if items.len() > 2 { fail invalid_length(items.len(), "fewer elements in array") }
+        return PathMatch { path: move path, ranges: move ranges }
+    }
+    let .Object(fields) = value else { fail tree_invalid_type(value, "struct PathMatch") }
+    let path: Option<str> = .None
+    let ranges: Option<Vec<[u64; 2]>> = .None
+    for field in fields {
+        match field.name {
+            "path" => path = .Some(tree_match_path(field.value)?),
+            "ranges" => ranges = .Some(tree_ranges(field.value)?),
+            _ => {}
+        }
+    }
+    let .Some(name) = move path else { fail missing_field("path") }
+    let .Some(pairs) = move ranges else { fail missing_field("ranges") }
+    PathMatch { path: move name, ranges: move pairs }
+}
+
+priv fn tree_match_path(value: lua.Data) -> str fails { Error } {
+    let .String(path) = value else { fail tree_invalid_type(value, "a string") }
+    path.clone()
+}
+
+priv fn tree_ranges(value: lua.Data) -> Vec<[u64; 2]> fails { Error } {
+    let .Array(items) = value else { fail tree_invalid_type(value, "a sequence") }
+    let ranges: Vec<[u64; 2]> = Vec.with_capacity(items.len())
+    let expected = "an array of length 2"
+    for item in items {
+        let .Array(pair) = item else { fail tree_invalid_type(item, expected) }
+        if pair.is_empty() { fail invalid_length(0, expected) }
+        let start = tree_offset(pair[0])?
+        if pair.len() < 2 { fail invalid_length(1, expected) }
+        let end = tree_offset(pair[1])?
+        if pair.len() > 2 { fail invalid_length(pair.len(), "fewer elements in array") }
+        ranges.push([start, end])
+    }
+    move ranges
+}
+
+priv fn tree_offset(value: lua.Data) -> u64 fails { Error } {
+    let .Int(number) = value else { fail tree_invalid_type(value, "usize") }
+    if number < 0 { fail Error { message: "invalid value: integer `$number`, expected usize" } }
+    number.to_u64()
+}
+
+priv fn tree_invalid_type(value: lua.Data, expected: str) -> Error {
+    let actual = match value {
+        .Nil | .Null => "null",
+        .Bool(flag) => "boolean `$flag`",
+        .Int(number) => "integer `$number`",
+        .Float(number) if number.is_finite() => {
+            let text = ""
+            text.push_f64_shortest(number)
+            if text.contains("e") && !text.contains("e-") { text = text.replace("e", "e+") }
+            "floating point `$text`"
+        },
+        .Float(_) => "null",
+        .String(text) => "string ${red.text.debug_string(text)}",
+        .Array(_) => "sequence",
+        .Object(_) => "map",
+    }
+    Error { message: "invalid type: $actual, expected $expected" }
 }
