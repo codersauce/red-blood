@@ -20,7 +20,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 ### red 0.17.0: a flag split by markup in a Markdown table crashes the editor
 
 - **Where:** `merge_cell_graphemes` in `src/editor/markdown_tables.rs:764`. It joins the pieces of a cell that markup has split. Flags consist of two letters each, so with one letter before a code span and two inside it, the letters pair up differently once joined. The loop then reads past the last piece: `index out of bounds`.
-- **What happens:** red ends as soon as it opens a file with such a table, or when you paste one. The file can't be opened with red until something else changes it, or `markdown_tables` is off. What you changed since the last snapshot of the session is lost.
+- **What happens:** red ends as soon as it opens a file with such a table, or when you paste one. The file can't be opened with red until something else changes it, or `markdown_tables` is off. What you changed since the last snapshot of the session is lost. `red --resume` brings back the rest.
 - **Shortest test:** a Markdown file with the lines ``🇦`🇧🇨`|`` and `-|`.
 - **How likely:** rare, because it takes single flag letters next to markup.
 - **Status:** confirmed with the release build, by opening and by pasting.
