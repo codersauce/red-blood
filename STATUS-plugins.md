@@ -49,15 +49,16 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
 | G. Programs | Rust's tests | done | done | done |
-| I. Panels | 96 walks | done | 118 from Rust done, the walks later | running, four of seven parts |
+| I. Panels | 96 walks | done | 118 from Rust done, the walks later | four of seven parts done, the others running |
 | Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | done, all renderings pass |
 | J. Workspaces | 48 walks | done | done | done, all walks pass |
-| H. JSON-RPC plugins | 2,235 requests | done | running | after the tests |
-| K. Tools for authors | - | - | - | - |
+| H. JSON-RPC plugins | 2,235 requests | done | done | next |
+| K. Tools for authors | 2,017 commands | running | - | - |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.
-- The signatures of the prompt field are in `main` since f514de3. The first session writes their code next.
-- Not run yet on this branch: `blood test`, `tools/play-recordings`, `tools/check-linux`.
+- Full checks on b00ddc1: 2,210 of 2,369 tests in `red` pass, and the other 159 stop at `todo.port` in `red/plugin`. All other packages pass. `tools/play-recordings` couldn't build, because test helpers were in files that a normal build includes. Fixed since. The same checks run again on 0edf1ad, this time with Linux.
+- **What the editor has to do for panels:** measure the time of `panel:paint` around drawing, as `editor.rs` does with the others. The panels have no access to its trace.
+- **Not recorded:** a plugin whose state can't be exported after it changed its own tables, and copied files' times and attributes. Folders with names that aren't UTF-8 can't be deleted with their contents, and modules behind links with such names are refused.
 
 ## The split
 
