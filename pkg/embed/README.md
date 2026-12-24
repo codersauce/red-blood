@@ -51,9 +51,9 @@ the next mutable cache read.
 
 Run the generator after adding, editing, renaming or removing files.
 Check in the generated C alongside the assets. `--check` exits 1 for a
-missing or stale C file and writes nothing. Build and test from the
-workspace root (the package root for a standalone package). Clang resolves
-`.incbin` relative to the build directory.
+missing or stale C file and writes nothing. Build and test from any
+folder. With a compiler that lacks `#embed` (before Clang 19 and GCC 15),
+use the workspace root, because the assembler looks in the build directory.
 
 Blood 0.0.19 reused the cached C object after an asset-only edit. Changing
 just the SHA-256 in the C source produced a new object even with the old
