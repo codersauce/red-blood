@@ -1,16 +1,31 @@
-// The ignore sources used by Visibility::walker in crates/red-workspace-search/src/lib.rs.
+// Which ignore files count in a folder, for searches (Visibility::walker in crates/red-workspace-search/src/lib.rs)
+// and for lists of files (the defaults of WalkBuilder in the crate `ignore`).
 // walk.Ignore owns precedence, byte globs, negation and repository boundaries.
 namespace red.search
+
+/// The rules that hold in one folder.
+priv struct FolderRules {
+    priv ignore: walk.Ignore
+    /// Only content search knows `.rgignore`.
+    priv rgignore: bool
+    /// Git's own ignore files only count below a `.git` or a `.jj`.
+    priv in_repo: bool
+    /// Git's ignore file for all repositories, which waits for the first one.
+    priv global: Option<str>
+}
+
+priv fn no_folder_rules(rgignore: bool) -> FolderRules {
+    FolderRules { ignore: walk.Ignore.empty(), rgignore, in_repo: false, global: .None }
+}
 
 priv fn root_rules(
     engine: WorkspaceSearch,
     root: std.path.OsPath,
-    run: SearchRun
-) -> walk.Ignore needs { std.sys.Fs } {
-    let rules = walk.Ignore.empty()
-    if walk.resolve_global_ignore(engine.home, engine.xdg_config_home) is .Some(path) {
-        add_rules(mut rules, path, "", .UnderRoot, .Global)
-    }
+    rgignore: bool,
+    cancel: std.tasks.CancelSource
+) -> FolderRules needs { std.sys.Fs } {
+    let rules = no_folder_rules(rgignore)
+    rules.global = global_ignore_file(engine.home, engine.xdg_config_home)
     let name = root.to_str() catch { std.Malformed { .. } => return rules }
     let resolved = std.path.resolve(name) ?? std.path.normalize(name)
     let parents: Vec<str> = []
@@ -22,7 +37,7 @@ priv fn root_rules(
     }
     parents.reverse()
     for parent in parents {
-        if stopped(run) { return rules }
+        if cancel.is_cancelled() { return rules }
         let prefix = std.path.relative(parent, resolved)
         load_rules(mut rules, parent, prefix, .Ancestor)
     }
@@ -30,7 +45,7 @@ priv fn root_rules(
     rules
 }
 
-priv fn directory_rules(walker: Walker, directory: Directory) -> view walk.Ignore from { walker, directory } {
+priv fn directory_rules(walker: Walker, directory: Directory) -> view FolderRules from { walker, directory } {
     if !directory.local.is_empty() { return directory.local[0] }
     walker.rules
 }
@@ -42,7 +57,7 @@ priv fn extend_rules(
     entries: Vec<std.sys.DirEntry>
 ) needs { std.sys.Fs } {
     for entry in entries {
-        if entry.name != ".git" && entry.name != ".gitignore"
+        if entry.name != ".git" && entry.name != ".jj" && entry.name != ".gitignore"
             && entry.name != ".ignore" && entry.name != ".rgignore" { continue }
         let rules = directory_rules(walker, directory).to_owned()
         load_rules(mut rules, path, directory.relative.view_of(), .UnderRoot)
@@ -52,33 +67,40 @@ priv fn extend_rules(
 }
 
 priv fn load_rules(
-    mut rules: walk.Ignore,
+    mut rules: FolderRules,
     folder: str,
     base: [u8],
     kind: walk.BaseKind
 ) needs { std.sys.Fs } {
     let git = std.path.join(folder, ".git")
-    if (try std.sys.Fs.stat(git)).ok() is .Some(stat) {
-        rules.enter_repo()
-        let metadata = if stat.kind == .File { git_directory(folder, git) } else { git }
-        add_rules(mut rules, std.path.join(metadata, "info/exclude"), base, kind, .Exclude)
+    let marker = (try std.sys.Fs.stat(git)).ok()
+    if marker.is_some() || (try std.sys.Fs.stat(std.path.join(folder, ".jj"))).is_ok() {
+        if rules.global is .Some(path) { add_rules(mut rules.ignore, path, "", .UnderRoot, .Global) }
+        rules.global = .None
+        rules.in_repo = true
+        rules.ignore.enter_repo()
+        let is_file = marker is .Some(stat) && stat.kind == .File
+        let metadata: Option<str> = if is_file { common_git_directory(folder, git) } else { .Some(git) }
+        if metadata is .Some(place) {
+            add_rules(mut rules.ignore, std.path.join(place, "info/exclude"), base, kind, .Exclude)
+        }
     }
-    add_rules(mut rules, std.path.join(folder, ".gitignore"), base, kind, .Gitignore)
-    add_rules(mut rules, std.path.join(folder, ".ignore"), base, kind, .Ignore)
-    add_rules(mut rules, std.path.join(folder, ".rgignore"), base, kind, .Rgignore)
+    if rules.in_repo { add_rules(mut rules.ignore, std.path.join(folder, ".gitignore"), base, kind, .Gitignore) }
+    add_rules(mut rules.ignore, std.path.join(folder, ".ignore"), base, kind, .Ignore)
+    if rules.rgignore { add_rules(mut rules.ignore, std.path.join(folder, ".rgignore"), base, kind, .Rgignore) }
 }
 
-// Linked worktrees can point to a common repository outside the search root.
-priv fn git_directory(folder: str, marker: str) -> str needs { std.sys.Fs } {
-    let .Ok(bytes) = walk.read_ignore_file_fs(marker) else { return marker.clone() }
+/// The repository that a linked worktree belongs to, which can be outside the search root.
+/// None for a submodule: its own `info/exclude` doesn't count in the crate.
+priv fn common_git_directory(folder: str, marker: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = walk.read_ignore_file_fs(marker) else { return .None }
     let text = bytes.to_str() ?? ""
-    if !text.starts_with("gitdir: ") { return marker.clone() }
+    if !text.starts_with("gitdir: ") { return .None }
     let dir = std.path.join(folder, text[8..].trim())
-    if walk.read_ignore_file_fs(std.path.join(dir, "commondir")) is .Ok(data) {
-        let common = (data.to_str() ?? "").trim()
-        if !common.is_empty() { return std.path.join(dir, common) }
-    }
-    dir
+    let .Ok(data) = walk.read_ignore_file_fs(std.path.join(dir, "commondir")) else { return .None }
+    let common = (data.to_str() ?? "").trim()
+    if common.is_empty() { return .None }
+    .Some(std.path.join(dir, common))
 }
 
 // Unreadable or malformed ignore sources are not file search errors.
@@ -90,6 +112,6 @@ priv fn add_rules(
     tier: walk.Tier
 ) needs { std.sys.Fs } {
     if walk.read_ignore_file_fs(path) is .Ok(data) {
-        rules.add_bytes_tiered_raw(base, kind, data, tier)
+        rules.add_bytes_tiered_raw(base, kind, std.bytes.of_str(usable_ignore_lines(data)), tier)
     }
 }

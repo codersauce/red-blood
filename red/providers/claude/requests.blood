@@ -1,0 +1,180 @@
+// Claude's calls of red's tools, and its questions to the user. From src/claude/session.rs:595 and
+// src/claude/native.rs:87.
+//
+// Both only count for a tool that Claude announced in the running turn, with the same name and input.
+namespace red.providers
+
+priv const MAX_QUESTION_BYTES: u64 = 16 * 1024
+/// Where Claude says which announced call this is.
+priv const TOOL_USE_KEY: str = "claudecode/toolUseId"
+
+pub fn ClaudeSession.take_request(
+    mut session: ClaudeSession, frame: std.json.Value
+) needs { AgentFiles } fails { ClaudeFault } {
+    // A late answer must never approve another request that got the same id.
+    if text_at(frame, "request_id") is .Some(id) { session.turn.approvals.withdraw(mut session.tools.permits, id) }
+    let handled = match text_at(frame, "request/subtype") ?? "" {
+        "can_use_tool" => session.ask_user(frame),
+        "mcp_message" => is_tool_call(frame) && session.call_tool(frame)?,
+        _ => false,
+    }
+    if !handled { session.send(plain_answer(frame)?) }
+}
+
+priv fn is_tool_call(frame: std.json.Value) -> bool {
+    text_at(frame, "request/server_name") == .Some("red")
+        && text_at(frame, "request/message/method") == .Some("tools/call")
+}
+
+/// Whether tools may be used now.
+priv fn ClaudeSession.takes_calls(session: ClaudeSession) -> bool {
+    session.turn.accepted && !session.red_tools.is_empty() && !session.is_stopped()
+}
+
+/// Puts a question about one of Claude's own tools to the user. False if red has to refuse it.
+priv fn ClaudeSession.ask_user(mut session: ClaudeSession, frame: std.json.Value) -> bool {
+    let .Some(turn) = session.turn.id else { return false }
+    if !session.takes_calls() || !session.is_question_of_turn(frame, turn) { return false }
+    let .Some(id) = text_at(frame, "request_id") else { return false }
+    let .Some(tool) = text_at(frame, "request/tool_use_id") else { return false }
+    let .Some(name) = text_at(frame, "request/tool_name") else { return false }
+    let input = red.system.sorted_json(value_or_null(frame, "request/input"))
+    if id.is_empty() || id.len() > MAX_CLAUDE_ID_BYTES || tool.is_empty() || name.is_empty() || !input.is_object()
+        || !session.is_offered(tool, name, input) || session.open_questions() >= MAX_CLAUDE_CALLS { return false }
+    if !session.turn.asked.insert(id.clone()) { return false }
+    let workspace = red.text.debug_string(session.root.to_str_lossy())
+    let message = "Allow Claude Code to use $name once?\n${input.encode()}\nWorkspace $workspace"
+    if message.len() > MAX_QUESTION_BYTES { return false }
+    let permit = session.turn.approvals.ask(mut session.tools.permits, id, tool, move input)
+    let caller = session.caller(permit)
+    session.tools.start_editor_call(
+        caller, .ApproveNative { message: move message }, session.now, .Question { request: move id, permit }
+    )
+    true
+}
+
+/// A field that's missing doesn't matter, but one that says something else does.
+priv fn ClaudeSession.is_question_of_turn(
+    session: ClaudeSession, frame: std.json.Value, turn: red.agent.TurnId
+) -> bool {
+    is_null_at(frame, "parent_tool_use_id") && is_null_at(frame, "request/parent_tool_use_id")
+        && (frame.get_view("session_id").is_none() || text_at(frame, "session_id") == .Some(session.id.clone()))
+        && (frame.get_view("user_message_uuid").is_none()
+            || text_at(frame, "user_message_uuid") == .Some(turn.text()))
+}
+
+/// `input` has sorted keys.
+priv fn ClaudeSession.is_offered(session: ClaudeSession, id: str, name: str, input: std.json.Value) -> bool {
+    let .Some(offer) = session.turn.offered.get_view(id) else { return false }
+    text_at(offer, "name") == .Some(name.clone()) && red.system.sorted_json(value_or_null(offer, "input")) == input
+}
+
+/// Also counts questions that Claude took back while the user still has the dialog.
+priv fn ClaudeSession.open_questions(session: ClaudeSession) -> u64 {
+    session.tools.count { call => call is .Question { .. } }
+}
+
+priv fn ClaudeSession.caller(session: ClaudeSession, permit: Permit) -> ToolCaller {
+    ToolCaller {
+        session: session_id(session.id), turn: session.turn.id, permit, root: session.root.clone(),
+        allow_sensitive_paths: session.allow_sensitive_paths
+    }
+}
+
+/// Starts a call of one of red's tools. False if red has to refuse it.
+priv fn ClaudeSession.call_tool(
+    mut session: ClaudeSession, frame: std.json.Value
+) -> bool needs { AgentFiles } fails { ClaudeFault } {
+    if session.turn.id.is_none() || !session.takes_calls() { return false }
+    let tool = text_at(frame, "request/message/params/name") ?? ""
+    let meta = value_or_null(frame, "request/message/params/_meta")
+    // The key has a slash itself, so it's no path.
+    let id = if meta.get_view(TOOL_USE_KEY) is .Some(found) { found.as_str() ?? "" } else { "" }
+    let arguments = value_or_null(frame, "request/message/params/arguments")
+    let rpc = value_or_null(frame, "request/message/id")
+    let matches = session.is_offered(id, "mcp__red__$tool", red.system.sorted_json(arguments))
+    // Each announced call can be made once.
+    if session.turn.offered.remove(id).is_none() { return false }
+    if !matches || !session.red_tools.contains(tool) || id.is_empty() || !arguments.is_object() || rpc.is_null()
+        || session.running_tools() >= MAX_CLAUDE_CALLS { return false }
+    let request = text_at(frame, "request_id") ?? fail ClaudeFault { message: "Missing tool request ID" }
+    let activity = red.agent.started_activity(id, tool, arguments, session.root)
+    session.tell_turn(.Activity(.ToolStarted(activity.clone())))
+    let call = ClaudeToolCall {
+        request, rpc, tool: tool.clone(), activity, error_context: red.agent.error_context(arguments)
+    }
+    let caller = session.caller(session.turn.permit)
+    session.tools.start(caller, tool, arguments, session.now, .Tool(move call))
+    true
+}
+
+priv fn ClaudeSession.running_tools(session: ClaudeSession) -> u64 {
+    session.tools.count { call => call is .Tool(_) }
+}
+
+/// Closes every open question without an answer to Claude.
+pub fn ClaudeSession.close_questions(mut session: ClaudeSession) {
+    session.turn.approvals.withdraw_all(mut session.tools.permits)
+    session.tools.forget { call => call is .Question { .. } }
+}
+
+/// Answers Claude for every call that's over.
+pub fn ClaudeSession.finish_tools(mut session: ClaudeSession) needs { AgentFiles } {
+    while session.tools.next_finished(session.now) is .Some(finished) {
+        let FinishedTool { origin, result, elapsed_ns, revoked } = move finished
+        match move origin {
+            .Tool(call) => session.finish_tool(move call, move result, elapsed_ns, revoked),
+            .Question { request, permit } => session.answer_question(request, permit, is_approval(result)),
+        }
+    }
+}
+
+priv fn ClaudeSession.finish_tool(
+    mut session: ClaudeSession, move made: ClaudeToolCall, move result: Result<std.json.Value, str>, elapsed_ns: u64,
+    revoked: bool
+) {
+    let call = move made
+    let text = match move result {
+        .Ok(_) if revoked => failed_call(mut call, "Editor tool cancelled", revoked),
+        .Ok(value) => finished_call(mut call, value, elapsed_ns),
+        .Err(reason) => failed_call(mut call, reason, revoked),
+    }
+    // Claude only counts what didn't work or was declined as an error.
+    let is_error = call.activity.status != .Completed
+    session.tell_turn(.Activity(.ToolFinished(call.activity.clone())))
+    session.send(mcp_reply(call.request, call.rpc, mcp_text(text, is_error)))
+}
+
+/// Notes how it went, and returns what Claude reads.
+priv fn finished_call(mut call: ClaudeToolCall, value: std.json.Value, elapsed_ns: u64) -> str {
+    let text = red.system.sorted_json(value).encode()
+    if text.len() > red.agent.MAX_TOOL_CONTENT_BYTES {
+        return failed_call(mut call, "Editor tool result too large", false)
+    }
+    call.activity.status = .Completed
+    call.activity.detail = "${elapsed_ns / 1_000_000} ms"
+    call.activity.show_edit_outcome(value)
+    text
+}
+
+/// Notes why there's no result, and returns what Claude reads about it.
+priv fn failed_call(mut call: ClaudeToolCall, reason: str, revoked: bool) -> str {
+    call.activity.status = if revoked { .Cancelled } else { .Failed }
+    call.activity.detail = red.agent.plain_label(reason, NATIVE_OUTPUT_LIMIT)
+    red.agent.encode_tool_error(call.tool, call.error_context, call.activity.detail)
+}
+
+priv fn ClaudeSession.answer_question(mut session: ClaudeSession, request: str, permit: Permit, approved: bool) {
+    let settled = session.turn.approvals.settle(mut session.tools.permits, request, permit, approved)
+    let .Some((question, allowed)) = move settled else { return }
+    let decision = if allowed {
+        json_object([("behavior", json_text("allow")), ("updatedInput", question.detail.clone())])
+    } else {
+        if session.turn.native.remove(question.subject) is .Some(tool) {
+            let declined = red.agent.ToolActivity { status: .Cancelled, ..tool.clone() }
+            session.turn.native.insert(question.subject.clone(), move declined)
+        }
+        json_object([("behavior", json_text("deny")), ("message", json_text("Tool declined"))])
+    }
+    session.send(control_success(request, move decision))
+}
