@@ -1,0 +1,233 @@
+// Compact, non-interactive signature help from src/ui/signature_help.rs.
+// All coordinates are terminal cells. Parameter ranges are UTF-8 byte offsets.
+namespace red.ui
+
+@derive(Default)
+priv struct SignatureRow {
+    priv parts: Vec<(str, bool)>
+    priv width: u64
+    priv active: bool
+}
+
+// Bound the work on server-provided labels and documentation.
+priv const MAX_SIGNATURE_GRAPHEMES: u64 = 4096
+priv const MAX_SIGNATURE_WORDS: u64 = 80
+
+// Content dimensions exclude the two border cells. Prefer at least 20 columns
+// but allow narrower panes down to eight, with room for one row and borders.
+priv const MAX_SIGNATURE_WIDTH: u64 = 88
+priv const PREFERRED_SIGNATURE_WIDTH: u64 = 20
+priv const MIN_SIGNATURE_WIDTH: u64 = 8
+priv const MIN_SIGNATURE_HEIGHT: u64 = 3
+priv const MAX_SIGNATURE_ROWS: u64 = 3
+
+/// The shown signature and its current parameter, as positions in the lists.
+pub fn active_parameter(help: red.lsp.SignatureHelp) -> Option<(u64, u64)> {
+    if help.signatures.is_empty() { return .None }
+    let index = help.active_signature ?? 0
+    if index >= help.signatures.len() { index = 0 }
+
+    let signature: view red.lsp.SignatureHelpSignature = help.signatures[index]
+    let parameter = signature.active_parameter ?? (help.active_parameter ?? 0)
+    if signature.parameters is .Some(parameters) && parameter < parameters.len() {
+        return .Some((index, parameter))
+    }
+    .Some((index, 0))
+}
+
+/// Draw the signature above or below the cursor, leaving completion visible.
+pub fn draw_signature_help(
+    mut buffer: RenderBuffer,
+    theme: red.theme.Theme,
+    help: red.lsp.SignatureHelp,
+    layout: OverlayLayout,
+    completion: Option<ScreenRect>,
+    show_documentation: bool
+) {
+    let .Some((index, parameter)) = active_parameter(help) else { return }
+    let available = std.num.min(layout.viewport.width.saturating_sub(2), MAX_SIGNATURE_WIDTH)
+    if available < MIN_SIGNATURE_WIDTH || layout.viewport.height < MIN_SIGNATURE_HEIGHT { return }
+
+    let signature: view red.lsp.SignatureHelpSignature = help.signatures[index]
+    let rows = signature_rows(signature.label, parameter_range(signature, parameter), available)
+    let active_row = rows.find_index { row => row.active } ?? 0
+    let docs = if show_documentation { signature_documentation(signature, parameter) } else { "" }
+    let width = signature_width(rows, docs, available)
+    let desired_height = std.num.min(rows.len(), MAX_SIGNATURE_ROWS)
+    if !docs.is_empty() { desired_height += 1 }
+    let (x, y, height) = signature_geometry(layout, completion, width, desired_height)
+    if height == 0 { return }
+    let dialog = DialogFrame.new(.Some(signature_title(help)), x, y, width, height, .Popup)
+    if completion is .Some(other) && intersects(dialog.bounds(), other) { return }
+
+    // On short panes the active parameter matters more than preceding rows or docs.
+    let count = std.num.min(std.num.min(rows.len(), MAX_SIGNATURE_ROWS), height)
+    let first = std.num.min(active_row.saturating_sub((count - 1) / 2), rows.len() - count)
+    dialog.draw(mut buffer, theme)
+    draw_signature_rows(mut buffer, theme, dialog, rows[first..first + count], docs)
+}
+
+priv fn parameter_range(
+    signature: red.lsp.SignatureHelpSignature,
+    index: u64
+) -> Option<(u64, u64)> {
+    let .Some(parameters) = signature.parameters else { return .None }
+    let parameter = parameters.get_view(index)?
+    match parameter.label {
+        .Offsets(offsets) => {
+            let start = (try red.text.text_position.utf16_boundary(signature.label, offsets[0])).ok()?
+            let end = (try red.text.text_position.utf16_boundary(signature.label, offsets[1])).ok()?
+            if start <= end { .Some((start, end)) } else { .None }
+        },
+        .Text(label) => {
+            // String labels may repeat, for example two parameters both labelled int.
+            let after: u64 = 0
+            for previous in parameters[..index] {
+                if previous.label is .Text(text) {
+                    if (try signature.label.find_from(text, after)) is .Ok(start) {
+                        after = start + text.len()
+                    }
+                }
+            }
+            let start = (try signature.label.find_from(label, after)).ok()?
+            .Some((start, start + label.len()))
+        },
+    }
+}
+
+priv fn signature_rows(
+    label: str,
+    active: Option<(u64, u64)>,
+    width: u64
+) -> Vec<SignatureRow> {
+    let rows: Vec<SignatureRow> = []
+    let row = SignatureRow.default()
+    let byte: u64 = 0
+    for _ in 0..MAX_SIGNATURE_GRAPHEMES {
+        if byte == label.len() { break }
+        let end = label.next_grapheme(byte)
+        let text = signature_grapheme(label[byte..end])
+        let cells = display_width(text)
+        let selected = active is .Some(range) && byte < range.1 && end > range.0
+        byte = end
+        if cells > width { continue }
+        if row.width + cells > width {
+            rows.push(std.mem.take(mut row))
+        }
+        row.parts.push((text.to_owned(), selected))
+        row.width += cells
+        row.active = row.active || selected
+    }
+    rows.push(move row)
+    rows
+}
+
+priv fn signature_grapheme(text: str) -> view str from { text } {
+    // Unicode Cc includes DEL and the C1 controls.
+    for c in text.chars() {
+        if c < ' ' || (c >= 0x7f && c < 0xa0) { return " " }
+    }
+    text
+}
+
+priv fn signature_documentation(signature: red.lsp.SignatureHelpSignature, index: u64) -> str {
+    if signature.parameters is .Some(parameters) && parameters.get_view(index) is .Some(parameter) {
+        if parameter.documentation is .Some(doc) { return documentation_text(doc) }
+    }
+    if signature.documentation is .Some(doc) { documentation_text(doc) } else { "" }
+}
+
+priv fn documentation_text(documentation: red.lsp.Documentation) -> str {
+    let text: view str = match documentation {
+        .String(value) => value,
+        .MarkupContent(markup) => markup.value,
+    }
+    // Rust splits on Unicode White_Space, including non-breaking spaces.
+    let docs = ""
+    let words: u64 = 0
+    let in_word = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            if words == MAX_SIGNATURE_WORDS { break }
+            in_word = false
+            continue
+        }
+        if !in_word {
+            if words > 0 { docs.push(" ") }
+            words += 1
+            in_word = true
+        }
+        docs.push_char(c)
+    }
+    docs
+}
+
+priv fn signature_width(rows: [SignatureRow], docs: str, available: u64) -> u64 {
+    let width = std.num.max(display_width(docs), PREFERRED_SIGNATURE_WIDTH)
+    for row in rows { width = std.num.max(width, row.width) }
+    std.num.min(width, available)
+}
+
+priv fn signature_geometry(
+    layout: OverlayLayout,
+    completion: Option<ScreenRect>,
+    width: u64,
+    desired_height: u64
+) -> (u64, u64, u64) {
+    let viewport = layout.viewport
+    let first = layout.anchor.1
+    let last = first
+    if completion is .Some(rect) {
+        first = std.num.min(first, rect.y)
+        last = std.num.max(last, rect.y.saturating_add(rect.height).saturating_sub(1))
+    }
+    let (x, y, height) = anchored_popup_geometry_avoiding_rows(
+        (layout.anchor.0.saturating_sub(viewport.x), signature_local_row(viewport, layout.anchor.1)),
+        (signature_local_row(viewport, first), signature_local_row(viewport, last)),
+        viewport.width,
+        viewport.height,
+        width,
+        desired_height,
+    )
+    (x + viewport.x, y + viewport.y, height)
+}
+
+priv fn signature_local_row(viewport: ScreenRect, row: u64) -> u64 {
+    std.num.min(row.saturating_sub(viewport.y), viewport.height.saturating_sub(1))
+}
+
+priv fn intersects(a: ScreenRect, b: ScreenRect) -> bool {
+    a.x < b.x.saturating_add(b.width) && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height) && b.y < a.y.saturating_add(a.height)
+}
+
+priv fn signature_title(help: red.lsp.SignatureHelp) -> str {
+    let count = help.signatures.len()
+    if count == 1 { return "Signature" }
+    // Rust clamps the title to the last overload even when the body falls back to the first.
+    let index = std.num.min(help.active_signature ?? 0, count - 1)
+    "Signature ${index + 1}/$count · Ctrl-k next"
+}
+
+priv fn draw_signature_rows(
+    mut buffer: RenderBuffer,
+    theme: red.theme.Theme,
+    dialog: DialogFrame,
+    rows: [SignatureRow],
+    docs: str
+) {
+    let base = theme.ui_style.popup
+    let selected = theme.selected_style(base, theme.ui_style.picker_selected_item, .Selection)
+    selected.bold = true
+    for i in 0..rows.len() {
+        let column = dialog.x + 1
+        for part in rows[i].parts {
+            buffer.set_text(column, dialog.y + 1 + i, part.0, if part.1 { selected } else { base })
+            column += display_width(part.0)
+        }
+    }
+    if !docs.is_empty() && dialog.height > rows.len() {
+        let text = red.text.unicode_utils.truncate_display_width(docs, dialog.width)
+        buffer.set_text(dialog.x + 1, dialog.y + 1 + rows.len(), text, theme.ui_style.muted.fallback_bg(base))
+    }
+}
