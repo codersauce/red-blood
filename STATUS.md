@@ -13,7 +13,7 @@ Current at every start of an area. The other sessions read this first, and I rea
   - `shell_command/`, then `red/program.blood`, which starts the child programs
   - `actions/messages.blood`, `notifications/{browser,persistent}.blood`, `config_problems.blood`
   - next: `theme_browser.blood`
-  - merged: macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
+  - merged: diagnostics from Port syntax, macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
 
   Both other sessions may keep working in `red/editor`. I resolve the conflicts when I merge.
 
@@ -32,9 +32,13 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 They also wait in `QUESTIONS.md`.
 
-1. **May I list three recordings in `later.tsv`?** Of the 23 I first asked about, 20 pass by now, plus the one that waited for phase 4. What's left:
+1. **May I list seven recordings in `later.tsv`?** Of the 23 I first asked about, 20 pass by now, plus the one that waited for phase 4. The first three below are left of those. The other four came with the diagnostics:
    - two tests of `editor.markdown_tables` in `lib.jsonl`, for phase 8
    - `comment_templates_follow_the_active_language-6`, as "never": it opens a Husk file, and the port leaves Husk out
+   - `a_missing_program`, `it_never_gets_ready` and `random_18` in `servers.jsonl`, for phase 6: they need formatting or removing spaces before a save, which Port syntax is working on
+   - `damaged_reports` in `servers.jsonl`, as "never": Rust red says that a server stopped but keeps reading it, and the port stops it
+
+   Port syntax had listed these four already. I took them out again when I merged, because that list is yours to decide. **Until then one test fails on purpose:** "phase 6 replays servers.jsonl, first third".
 2. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 
 ## In short
