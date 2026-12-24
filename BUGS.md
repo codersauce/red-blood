@@ -306,6 +306,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/companion.rs`, `process.rs` | If a plugin gets reloaded while its program is still sending, the new version can receive the old one's last output. Read in the code. The port drops that output, because it belongs to improvement 3. |
 | `src/plugin/filesystem.rs` | Between the check of a path and the change itself, another program could swap a folder for a link that leads out of the project. Read in the code, and only something hostile would do it. The port keeps the same order of checks. |
 | `src/plugin/runtime.rs` (reload) | When a plugin's reload fails, red goes back to the old version. What the old version's `state_export` changed in its own memory stays changed. Read in the code. The port does the same. |
+| `src/plugin/runtime.rs:1085` | A timer that a plugin starts while it exports its state for a reload still fires afterwards, although nobody owns it any more. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/runtime.rs` (`CloseWindowBar`) | A plugin that clears a bar without naming a window closes the whole bar, but still counts as its owner. Read in the code. The port does the same. |
 | `src/ui/text_link.rs:201` | `a:0:1` in a text becomes a link to line 1 of a file called `a:0`. A position on line 0 should be no link at all. |
 | `src/plugin/filesystem.rs:579` | Creating files from a pattern may make a few more than the limit of 256, because names without braces aren't counted: `{{0..255},x}` gives 257. |
