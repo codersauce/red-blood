@@ -16,6 +16,8 @@ pub struct PreviewRequest {
     priv focus_line: Option<u64>
     priv scroll: i64
     priv height: u64
+    priv width: u64 = 0
+    priv selection: Option<u64> = .None
     priv cached_window: Option<PreviewStamp>
     priv checkpoint: Option<(PreviewStamp, u64, u64)>
 }
@@ -32,7 +34,18 @@ pub struct PreviewResult {
 /// reads off-thread. Supersede pending work on hide, resize or selection.
 /// A worker reply must not by itself trigger another metadata check.
 pub fn Picker.prepare(mut picker: Picker) -> Option<PreviewRequest> {
-    todo.port("improvement 12 src/ui/picker.rs:2762 prepare")
+    let layout = picker_layout(picker)
+    prepare_picker_columns(mut picker)
+    if !picker.transient_spans.is_empty() {
+        picker.transient_spans = []
+        picker.preview_highlight_cache = .None
+    }
+    let .Some(pane) = layout.preview else {
+        cancel_pending_preview(mut picker)
+        let _ = schedule_preview_syntax(mut picker, .None)
+        return .None
+    }
+    prepare_preview_pane(mut picker, pane.rect)
 }
 
 /// Improvement 12. Only the worker (or synchronous fixture driver) calls
@@ -41,20 +54,71 @@ pub fn PreviewRequest.read(
     request: PreviewRequest,
     cancel: std.tasks.CancelSource
 ) -> PreviewResult needs { std.sys.Fs } {
-    let _metadata = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(request.path))).ok()
-    todo.port("improvement 12 src/ui/picker.rs:2762 read")
+    let generation = request.generation
+    let cancelled = PreviewResult { generation, preview: .None, cacheable: false }
+    if cancel.is_cancelled() { return move cancelled }
+    let path = std.path.OsPath.from_str(request.path)
+    let metadata = (try std.sys.Fs.stat_follow_os(path)).ok()
+    let stamp = if metadata is .Some(info) {
+        PreviewStamp { modified: .Some(info.modified.ns), len: info.len }
+    } else { PreviewStamp { modified: .None, len: 0 } }
+    if cancel.is_cancelled() { return move cancelled }
+    if metadata.is_some() && request.cached_window == .Some(stamp) {
+        return PreviewResult { generation, preview: .None, cacheable: true }
+    }
+
+    let preview = read_disk_preview(request, stamp, cancel)
+    if cancel.is_cancelled() { return move cancelled }
+    PreviewResult { generation, preview: move preview, cacheable: metadata.is_some() }
 }
 
 /// Improvement 12. Reject stale generations, update the location LRU and
 /// recalculate reachable scroll offsets before the next input or frame.
 pub fn Picker.apply_preview(mut picker: Picker, move result: PreviewResult) -> bool {
-    todo.port("improvement 12 src/ui/picker.rs:2762 apply_preview")
+    if result.generation != picker.preview_generation { return false }
+    let .Some(request) = std.mem.take(mut picker.pending_preview) else { return false }
+    // A restored file may confirm a cached stamp while a transient
+    // missing-file diagnostic is still on screen.
+    let changed = result.preview.is_some() || picker.transient_preview.is_some()
+    if move result.preview is .Some(preview) {
+        if result.cacheable {
+            picker.transient_preview = .None
+            cache_location_preview(mut picker.preview_text_cache, move preview)
+        } else {
+            picker.transient_preview = .Some(move preview)
+        }
+    } else {
+        if !result.cacheable { return false }
+        picker.transient_preview = .None
+        let start = location_preview_start(request.focus_line, request.scroll, request.height, .None)
+        promote_preview(mut picker.preview_text_cache, request.path, start, request.height)
+    }
+    settle_location_scroll(mut picker, request.path, request.focus_line, request.height)
+    changed
 }
 
 /// Improvement 12. Prepare, replace obsolete requests and drain the ready
 /// slot for this session. Only the worker may stat or open a path.
 pub fn Picker.service(mut picker: Picker, workers: PickerWorkers, session: PickerSession) -> bool {
-    todo.port("improvement 12 src/ui/picker.rs:2762 service")
+    // Prepare before taking the reply. An unchanged request is still pending
+    // here, so a ready notification cannot enqueue its own successor.
+    let request = picker.prepare()
+    let generation = picker.preview_generation
+    let ready: Option<PreviewResult> = .None
+    let wake = false
+    workers.inbox.with_mutex { inbox =>
+        let _ = inbox.sessions.modify(session.id()) { mailbox =>
+            if mailbox.preview_generation != generation {
+                mailbox.preview_generation = generation
+                mailbox.preview = std.mem.take(mut request)
+                wake = true
+            }
+            ready = std.mem.take(mut mailbox.ready)
+        }
+    }
+    if wake { workers.wake.wake() }
+    if move ready is .Some(result) { return picker.apply_preview(move result) }
+    false
 }
 
 priv fn picker_location_preview(
@@ -64,5 +128,284 @@ priv fn picker_location_preview(
     preview_scroll: i64,
     preview_height: u64
 ) -> Option<view CachedLocationPreview> from { picker } {
-    todo.port("src/ui/picker.rs:2762 location_preview")
+    let count = preview_override_count(picker, path)
+    if count.is_none() && picker.transient_preview is .Some(preview) && preview.path == path {
+        return .Some(preview)
+    }
+    let start = location_preview_start(focus_line, preview_scroll, preview_height, count)
+    let index = cached_preview_index(picker.preview_text_cache, path, start, preview_height)?
+    picker.preview_text_cache.get_view(index)
+}
+
+priv fn prepare_picker_columns(mut picker: Picker) {
+    if picker.dynamic_items.is_none() { return }
+    if picker.tree_guides && !picker.background_filter && picker.tree_prefixes.is_none() {
+        let assert .Some(items) = picker_rows_view(picker)
+        picker.tree_prefixes = .Some(picker_tree_prefixes(picker, items) ?? [])
+    }
+    // Cache intrinsic widths. Each draw fits these to its current pane.
+    if picker.command_column_widths.is_none() {
+        let assert .Some(items) = picker_rows_view(picker)
+        picker.command_column_widths = .Some(picker_command_columns(picker, items, std.u64.MAX))
+    }
+    if picker.item_layout is .LabelFirst && picker.label_first_column_widths.is_none()
+        && picker.reserved_annotation_width == 0 {
+        let assert .Some(items) = picker_rows_view(picker)
+        picker.label_first_column_widths = .Some(picker_label_first_columns(picker, items, std.u64.MAX))
+    }
+}
+
+priv fn prepare_preview_pane(mut picker: Picker, rect: ScreenRect) -> Option<PreviewRequest> {
+    if rect.width == 0 || rect.height == 0 {
+        cancel_pending_preview(mut picker)
+        let _ = schedule_preview_syntax(mut picker, .None)
+        return .None
+    }
+    let .Some(current) = picker_current_preview(picker) else {
+        cancel_pending_preview(mut picker)
+        return .None
+    }
+    match current_preview_value(current) {
+        .Text { text, language } => {
+            let count = if picker.wrap_preview && language.is_none() {
+                preview_text_count(wrap_preview_text(text, rect.width))
+            } else { preview_text_count(text) }
+            cancel_pending_preview(mut picker)
+            picker.preview_scroll_range = preview_scroll_bounds(.None, rect.height, .Some(count))
+            .None
+        },
+        .Location { path, line, .. } => {
+            let location = path.clone()
+            let focus = line
+            prepare_location_preview(mut picker, location, focus, rect)
+        },
+    }
+}
+
+priv fn cancel_pending_preview(mut picker: Picker) {
+    if picker.pending_preview.is_some() {
+        picker.preview_generation = picker.preview_generation.wrapping_add(1)
+        picker.pending_preview = .None
+    }
+    picker.transient_preview = .None
+}
+
+priv fn prepare_location_preview(
+    mut picker: Picker,
+    path: str,
+    focus: Option<u64>,
+    rect: ScreenRect
+) -> Option<PreviewRequest> {
+    let scroll = picker.preview_scroll
+    let height = rect.height
+    let count = preview_override_count(picker, path)
+    let start = location_preview_start(focus, scroll, height, count)
+    if count.is_some() {
+        cancel_pending_preview(mut picker)
+        if !promote_preview(mut picker.preview_text_cache, path, start, height) {
+            let assert .Some(contents) = picker.location_preview_overrides.get_view(path)
+            let stamp = PreviewStamp { modified: .None, len: contents.len_bytes() }
+            let complete = stamp.len <= MAX_COMPLETE_LOCATION_PREVIEW_BYTES
+            let window = read_rope_location_preview(contents, complete, focus, scroll, height)
+            let preview = make_location_preview(path, stamp, move window, start, height, .None)
+            cache_location_preview(mut picker.preview_text_cache, move preview)
+        }
+        settle_location_scroll(mut picker, path, focus, height)
+        return .None
+    }
+
+    let selection: Option<u64> = if picker.preview.is_none() {
+        picker.list.selected_index()
+    } else { .None }
+    let cache = picker.preview_text_cache.view_of()
+    let cached: Option<PreviewStamp> = if cached_preview_index(cache, path, start, height) is .Some(i) {
+        .Some(preview_stamp(cache[i]))
+    } else { .None }
+    let request = PreviewRequest {
+        generation: picker.preview_generation, path: path.clone(), focus_line: focus,
+        scroll, height, width: rect.width, selection, cached_window: cached,
+        checkpoint: preview_checkpoint(cache, path, start)
+    }
+    if picker.pending_preview is .Some(pending) {
+        if pending == request { return .None }
+    }
+
+    picker.preview_generation = picker.preview_generation.wrapping_add(1)
+    request.generation = picker.preview_generation
+    picker.pending_preview = .Some(request.clone())
+    settle_location_scroll(mut picker, path, focus, height)
+    .Some(move request)
+}
+
+priv fn preview_override_count(picker: Picker, path: str) -> Option<u64> {
+    let contents = picker.location_preview_overrides.get_view(path)?
+    .Some(rope_preview_line_count(contents))
+}
+
+priv fn settle_location_scroll(mut picker: Picker, path: str, focus: Option<u64>, height: u64) {
+    let location = picker_location_preview(picker, path, focus, picker.preview_scroll, height)
+    let count: Option<u64> = if location is .Some(preview) && preview.complete {
+        .Some(preview.line_starts.len())
+    } else { .None }
+    picker.preview_scroll_range = preview_scroll_bounds(focus, height, count)
+}
+
+priv fn preview_scroll_bounds(focus: Option<u64>, height: u64, count: Option<u64>) -> (i64, i64) {
+    let centered = location_preview_start(focus, 0, height, count).to_i64()
+    // A partly read file has no known end, so only its start is a bound.
+    let last = if count is .Some(lines) { lines.saturating_sub(height).to_i64() - centered }
+        else { std.i64.MAX }
+    let zero: i64 = 0
+    (zero.wrapping_sub(centered), last)
+}
+
+priv fn cached_preview_index(
+    cache: [CachedLocationPreview],
+    path: str,
+    start: u64,
+    height: u64
+) -> Option<u64> {
+    for i in 0..cache.len() {
+        if cache[i].path != path { continue }
+        let same_window = cache[i].requested_start == start && cache[i].requested_height == height
+        if cache[i].complete || same_window {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn preview_stamp(location: CachedLocationPreview) -> PreviewStamp {
+    PreviewStamp { modified: location.modified, len: location.len }
+}
+
+priv fn preview_checkpoint(
+    cache: [CachedLocationPreview],
+    path: str,
+    start: u64
+) -> Option<(PreviewStamp, u64, u64)> {
+    let best: Option<(PreviewStamp, u64, u64)> = .None
+    for entry in cache {
+        if entry.path != path || entry.modified.is_none() || entry.first_line > start { continue }
+        if entry.first_line != 0 && entry.source_offset == 0 { continue }
+        if best is .Some(pair) && pair.1 > entry.first_line { continue }
+        best = .Some((preview_stamp(entry), entry.first_line, entry.source_offset))
+    }
+    best
+}
+
+priv fn promote_preview(
+    mut cache: Vec<CachedLocationPreview>,
+    path: str,
+    start: u64,
+    height: u64
+) -> bool {
+    let .Some(index) = cached_preview_index(cache, path, start, height) else { return false }
+    if index > 0 {
+        let assert .Some(entry) = cache.try_remove(index)
+        let assert .Ok(_) = try cache.insert(0, move entry)
+    }
+    true
+}
+
+priv fn cache_location_preview(
+    mut cache: Vec<CachedLocationPreview>,
+    move preview: CachedLocationPreview
+) {
+    let stamp = preview_stamp(preview)
+    cache.retain { old => old.path != preview.path || preview_stamp(old) == stamp }
+    for old in cache {
+        if old.path == preview.path {
+            preview.language_store = old.language_store
+            preview.language = old.language.clone()
+            break
+        }
+    }
+    let assert .Ok(_) = try cache.insert(0, move preview)
+    cache.truncate(LOCATION_PREVIEW_CACHE_CAPACITY)
+}
+
+priv fn make_location_preview(
+    path: str,
+    stamp: PreviewStamp,
+    move window: (str, u64, u64),
+    start: u64,
+    height: u64,
+    move prefix: Option<str>
+) -> CachedLocationPreview {
+    let (text, first_line, source_offset) = move window
+    let line_starts = preview_line_starts(text)
+    CachedLocationPreview {
+        path: path.clone(), detection_prefix: move prefix, modified: stamp.modified, len: stamp.len,
+        text: move text, line_starts: move line_starts, first_line, source_offset,
+        requested_start: start, requested_height: height,
+        complete: stamp.len <= MAX_COMPLETE_LOCATION_PREVIEW_BYTES
+    }
+}
+
+priv fn read_disk_preview(
+    request: PreviewRequest,
+    stamp: PreviewStamp,
+    cancel: std.tasks.CancelSource
+) -> Option<CachedLocationPreview> needs { std.sys.Fs } {
+    let path: view str = request.path
+    let start = location_preview_start(request.focus_line, request.scroll, request.height, .None)
+    let complete = stamp.len <= MAX_COMPLETE_LOCATION_PREVIEW_BYTES
+    let checkpoint: Option<(u64, u64)> = match request.checkpoint {
+        .Some((saved, line, offset)) if saved == stamp => .Some((line, offset)),
+        _ => .None,
+    }
+    let window: (str, u64, u64) = read_location_preview(
+        path, complete, request.focus_line, request.scroll, request.height, checkpoint, cancel
+    ) catch {
+        std.sys.IoError { kind, .. } => {
+            let message = if path.contains("\0") {
+                "file name contained an unexpected NUL byte"
+            } else { preview_io_message(kind) }
+            ("Unable to preview $path: $message", start, 0)
+        },
+        PreviewReadError.Cancelled => return .None,
+        PreviewReadError.NotRegular => {
+            let message = "location preview target is not a regular file: $path"
+            ("Unable to preview $path: $message", start, 0)
+        },
+        PreviewReadError.ScanLimit => {
+            let message = "location preview scan exceeds $MAX_LOCATION_PREVIEW_SCAN_BYTES bytes"
+            ("Unable to preview $path: $message", start, 0)
+        },
+        PreviewReadError.InvalidUtf8(at, length) => {
+            let message = preview_utf8_message(at, length)
+            ("Unable to preview $path: $message", start, 0)
+        },
+    }
+    let prefix: Option<str> = if complete { .None } else {
+        let header = std.bytes.Bytes.new()
+        let read: Option<()> = try read_preview_prefix(path, PREVIEW_PREFIX_BYTES, mut header, cancel)
+        if read.is_none() && cancel.is_cancelled() { return .None }
+        .Some(std.text.from_utf8_lossy(header.view_of()))
+    }
+    .Some(make_location_preview(request.path, stamp, move window, start, request.height, move prefix))
+}
+
+priv fn preview_utf8_message(at: u64, length: Option<u64>) -> str {
+    if length is .Some(size) { return "invalid utf-8 sequence of $size bytes from index $at" }
+    "incomplete utf-8 byte sequence from index $at"
+}
+
+priv fn preview_io_message(kind: std.sys.IoKind) -> str {
+    let code = match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .Other(code) => code,
+        .UnexpectedEof => return kind.message(),
+    }
+    "${kind.message()} (os error $code)"
 }
