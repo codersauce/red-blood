@@ -1,0 +1,335 @@
+// Clipboard requests and transient effects from src/headless/mod.rs and tests/detach.rs.
+// The owner is scripted. Only memory providers and disabled routes handle test text.
+namespace red.detach
+
+// Bound all generated clipboard payloads independently of the protocol constant.
+priv const TEST_CLIPBOARD_BYTES: u64 = 1024 * 1024
+
+test "escaped_clipboard_reads_report_a_bounded_error_without_disconnect" {
+    let plain = clipboard_read_result(move .Ok(.Some("x".repeat(TEST_CLIPBOARD_BYTES))))
+    assert plain is .ClipboardReadResult(.Ok(.Some(text))) && text.len() == TEST_CLIPBOARD_BYTES
+    let escaped = clipboard_read_result(move .Ok(.Some("\0".repeat(TEST_CLIPBOARD_BYTES))))
+    assert escaped == .ClipboardReadResult(.Err(
+        "clipboard text exceeds the detach frame limit; using Red's register"
+    ))
+
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let reader = red.session.ipc.FrameReader.new()
+        owner_send(owner, .ClipboardRead)?
+        owner_send(owner, client_render(1))?
+        let value = "\0".repeat(TEST_CLIPBOARD_BYTES)
+        let delta = client.input_with_clipboard(move client_press('p'), move .Some(move value))?
+        assert delta == client_delta()
+        assert owner_read(mut reader, owner)? == .Input { sequence: 1, event: client_press('p') }
+        assert owner_read(mut reader, owner)? == escaped
+
+        owner_send(owner, .ClipboardRead)?
+        owner_send(owner, client_render(2))?
+        let paste = client.input_with_clipboard(move client_press('P'), move .Some("from this client "))?
+        assert paste == client_delta()
+        assert owner_read(mut reader, owner)? == .Input { sequence: 2, event: client_press('P') }
+        assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Ok(.Some("from this client ")))
+    }
+}
+
+test "clipboard_read_result limits bytes before encoding and errors by scalar" {
+    let oversize = "x".repeat(TEST_CLIPBOARD_BYTES + 1)
+    let read = clipboard_read_result(move .Ok(.Some(move oversize)))
+    assert read == .ClipboardReadResult(.Err("clipboard read exceeds 1 MiB"))
+    let error = clipboard_read_result(move .Err("👻".repeat(1025)))
+    assert error == .ClipboardReadResult(.Err("👻".repeat(1024)))
+}
+
+test "clipboard_effect_survives_subsequent_paste_chunks_until_consumed" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let expected: Vec<red.session.ipc.InputEvent> = []
+        for chunk in 0..3 {
+            expected.push(.PasteChunk { text: "x".repeat(128 * 1024), final_chunk: chunk == 2 })
+        }
+        scope {
+            let worker = fork { try paste_owner(owner, expected, true) }
+            defer { assert std.tasks.Task.join_ok(move worker).is_ok() }
+            for chunk in 0..3 {
+                let delta = client.input(move .PasteChunk {
+                    text: "x".repeat(128 * 1024), final_chunk: chunk == 2
+                })?
+                assert delta == client_delta()
+            }
+        }
+        assert client.take_clipboard_write() == .Some("background plugin copy 👻")
+        assert client.take_clipboard_write().is_none()
+    }
+}
+
+// Sizes recorded by running write_clipboard_effect on the Rust test payload.
+priv fn unicode_copy_owner(
+    owner: std.os.Fd,
+    text: str
+) needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    let lengths: [u64; 9] = [131071, 131070, 131070, 131070, 131070, 131070, 131070, 131070, 11]
+    let start: u64 = 0
+    for length in lengths {
+        let end = start + length
+        let chunk: view str = text[start..end]
+        owner_send(owner, .ClipboardWrite { text: chunk.to_owned(), final_chunk: end == text.len() })?
+        start = end
+    }
+    owner_send(owner, client_render(1))?
+}
+
+test "clipboard_ipc_chunks_reassemble_unicode_without_repeating_writes" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let text = "\0👻\n".repeat(TEST_CLIPBOARD_BYTES / 6)
+        scope {
+            let worker = fork { try unicode_copy_owner(owner, text) }
+            let result = try client.input(move client_press('y'))
+            std.tasks.Task.join_ok(move worker)?
+            assert result? == client_delta()
+        }
+        assert client.take_clipboard_write() == .Some(move text)
+        assert client.take_clipboard_write().is_none()
+    }
+}
+
+test "wrong sequence wins over an unfinished copy and a second copy preserves the first" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        owner_send(owner, .ClipboardWrite { text: "a", final_chunk: false })?
+        owner_send(owner, client_render(1))?
+        let wrong = try client.heartbeat()
+        assert wrong is .Err(e) && e.message == "unexpected detach input response"
+        assert client.take_clipboard_write().is_none()
+
+        owner_send(owner, .ClipboardWrite { text: "a", final_chunk: false })?
+        owner_send(owner, client_render(1))?
+        let partial = try client.input(move client_press('y'))
+        assert partial is .Err(e) && e.message == "incomplete clipboard effect"
+        assert client.take_clipboard_write().is_none()
+
+        owner_send(owner, .ClipboardWrite { text: "a", final_chunk: true })?
+        owner_send(owner, .ClipboardWrite { text: "a", final_chunk: true })?
+        let repeated = try client.input(move client_press('y'))
+        assert repeated is .Err(e) && e.message == "multiple clipboard effects for one response"
+        assert client.take_clipboard_write() == .Some("a")
+        assert client.take_clipboard_write().is_none()
+    }
+}
+
+test "only advertised clipboard operations are accepted before a render" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        owner_send(owner, .PrimaryRead)?
+        let primary = try client.input(move client_press('p'))
+        assert primary is .Err(e) && e.message == "primary clipboard read was not advertised"
+        owner_send(owner, .RegisterWrite { target: .System, base64: "not base64" })?
+        let write = try client.heartbeat()
+        assert write is .Err(e) && e.message == "clipboard write was not advertised"
+    }
+}
+
+test "one input serves system and primary requests before its render" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let memory = red.system.clipboard.MemoryClipboardProvider.with_text(move "system")
+        let provider = red.system.clipboard.ClipboardProvider.from_memory(move memory)
+        defer red.system.clipboard.ClipboardProvider.close(move provider)
+        owner_send(owner, .ClipboardRead)?
+        owner_send(owner, .RegisterWrite { target: .Primary, base64: "YQ==" })?
+        owner_send(owner, .PrimaryRead)?
+        owner_send(owner, .RegisterWrite { target: .System, base64: "AA==" })?
+        owner_send(owner, .ClipboardRead)?
+        owner_send(owner, client_render(1))?
+        let delta = client.input_with_provider(move client_press('y'), provider)?
+        assert delta == client_delta()
+        assert provider.read_primary()? == .Some("a")
+        assert provider.get_text()? == .Some("\0")
+        assert client.take_clipboard_write().is_none()
+
+        let reader = red.session.ipc.FrameReader.new()
+        assert owner_read(mut reader, owner)? == .Input {
+            sequence: 1, event: client_press('y'),
+            clipboard: .Some(red.system.clipboard.ClipboardCapabilities {
+                primary: .ReadWrite, system_write_only: false
+            })
+        }
+        assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Ok(.Some("system")))
+        assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Ok(.None))
+        assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Ok(.Some("a")))
+        assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Ok(.None))
+        assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Ok(.Some("\0")))
+    }
+}
+
+test "osc52_primary_selection_uses_a_separate_bounded_target" {
+    provide { ClientTest } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.set_tty(true)
+            let (client, owner) = connected_pair()?
+            defer std.sys.Net.close(move owner)?
+            defer HeadlessClient.close(move client)?
+            let session = red.system.clipboard.SessionClipboard.new(
+                red.system.clipboard.ClipboardConfig { backend: .Osc52, max_bytes: 5 }
+            )
+            let provider = red.system.clipboard.ClipboardProvider.from_session(move session)
+            defer red.system.clipboard.ClipboardProvider.close(move provider)
+            owner_send(owner, .RegisterWrite { target: .System, base64: "Yg==" })?
+            owner_send(owner, .RegisterWrite { target: .Primary, base64: "YQ==" })?
+            owner_send(owner, client_render(1))?
+            let delta = client.input_with_provider(move client_press('y'), provider)?
+            assert delta == client_delta()
+            assert std.sys.Stdio.Capture.stdout_text()? == "\x1b]52;c;Yg==\x07\x1b]52;p;YQ==\x07"
+
+            let reader = red.session.ipc.FrameReader.new()
+            assert owner_read(mut reader, owner)? == .Input {
+                sequence: 1, event: client_press('y'),
+                clipboard: .Some(red.system.clipboard.ClipboardCapabilities {
+                    primary: .WriteOnly, system_write_only: true
+                })
+            }
+            assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Ok(.None))
+            assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Ok(.None))
+        }
+    }
+}
+
+test "failed register writes reply with an error and keep reading" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let session = red.system.clipboard.SessionClipboard.new(
+            red.system.clipboard.ClipboardConfig { enabled: false }
+        )
+        let provider = red.system.clipboard.ClipboardProvider.from_session(move session)
+        defer red.system.clipboard.ClipboardProvider.close(move provider)
+        owner_send(owner, .RegisterWrite { target: .System, base64: "Yg==" })?
+        owner_send(owner, client_render(1))?
+        assert client.input_with_provider(move client_press('y'), provider)? == client_delta()
+        let reader = red.session.ipc.FrameReader.new()
+        assert owner_read(mut reader, owner)? is .Input { sequence: 1, .. }
+        assert owner_read(mut reader, owner)? == .ClipboardReadResult(.Err("clipboard.enabled = false"))
+    }
+}
+
+// src/main.rs:1017-1041, with an unpainted edit and overlapping feedback rows.
+test "failed copy overlays feedback without losing edits" {
+    provide { ClientTest, DiscardClipboardOutput } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let session = red.system.clipboard.SessionClipboard.new(
+            red.system.clipboard.ClipboardConfig { enabled: false }
+        )
+        let provider = red.system.clipboard.ClipboardProvider.from_session(move session)
+        defer red.system.clipboard.ClipboardProvider.close(move provider)
+        let edit = red.session.ipc.LinePatch { row: 0, text: "abc" }
+        let status = red.session.ipc.LinePatch { row: 1, text: "new" }
+        let notice = red.session.ipc.LinePatch { row: 2, text: "error" }
+        let cursor = red.ui.CursorState.visible((3, 4))
+        owner_send(owner, .ClipboardWrite { text: "private", final_chunk: true })?
+        owner_send(owner, .Render {
+            sequence: 1,
+            delta: red.session.ipc.RenderDelta {
+                lines: [edit.clone(), red.session.ipc.LinePatch { row: 1, text: "old" }],
+                ..client_delta()
+            }
+        })?
+        owner_send(owner, .Render {
+            sequence: 0,
+            delta: red.session.ipc.RenderDelta {
+                revision: 7, lines: [status.clone(), notice.clone()],
+                cursor: (3, 4), cursor_state: .Some(cursor)
+            }
+        })?
+        let result = send_detached_input(mut client, provider, move client_press('y'))?
+        assert result == red.session.ipc.RenderDelta {
+            revision: 7, lines: [move edit, move status, move notice],
+            cursor: (3, 4), cursor_state: .Some(cursor)
+        }
+        assert client.take_clipboard_write().is_none()
+        let reader = red.session.ipc.FrameReader.new()
+        assert owner_read(mut reader, owner)? is .Input { sequence: 1, .. }
+        assert owner_read(mut reader, owner)? == .ClipboardResult(
+            "clipboard: clipboard.enabled = false; text kept in Red's register"
+        )
+    }
+}
+
+test "the attached clipboard receives a completed copy once" {
+    provide { ClientTest, DiscardClipboardOutput } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let memory = red.system.clipboard.MemoryClipboardProvider.new()
+        let provider = red.system.clipboard.ClipboardProvider.from_memory(move memory)
+        defer red.system.clipboard.ClipboardProvider.close(move provider)
+        owner_send(owner, .ClipboardWrite { text: "alpha ", final_chunk: false })?
+        owner_send(owner, .ClipboardWrite { text: "👻\n", final_chunk: true })?
+        owner_send(owner, client_render(1))?
+        let delta = send_detached_input(mut client, provider, move client_press('y'))?
+        assert delta == client_delta()
+        assert provider.get_text()? == .Some("alpha 👻\n")
+        assert client.take_clipboard_write().is_none()
+        let reader = red.session.ipc.FrameReader.new()
+        assert owner_read(mut reader, owner)? is .Input { sequence: 1, .. }
+        assert red.session.ipc.read_ready(mut reader, owner)? is .Pending
+    }
+}
+
+priv fn oversized_copy_owner(
+    owner: std.os.Fd
+) needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
+    owner_send(owner, .ClipboardWrite { text: "x".repeat(TEST_CLIPBOARD_BYTES), final_chunk: false })?
+    owner_send(owner, .ClipboardWrite { text: "x", final_chunk: true })?
+}
+
+test "copy size is bounded across frames" {
+    provide { ClientTest, std.tasks.PoolTasks } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        scope {
+            let worker = fork { try oversized_copy_owner(owner) }
+            let result = try client.input(move client_press('y'))
+            std.tasks.Task.join_ok(move worker)?
+            assert result is .Err(e) && e.message == "clipboard effect exceeds 1 MiB"
+        }
+        assert client.take_clipboard_write().is_none()
+    }
+}
+
+test "register text must be valid complete UTF-8" {
+    provide { ClientTest } {
+        let (client, owner) = connected_pair()?
+        defer std.sys.Net.close(move owner)?
+        defer HeadlessClient.close(move client)?
+        let memory = red.system.clipboard.MemoryClipboardProvider.new()
+        let provider = red.system.clipboard.ClipboardProvider.from_memory(move memory)
+        defer red.system.clipboard.ClipboardProvider.close(move provider)
+        owner_send(owner, .RegisterWrite { target: .System, base64: "/w==" })?
+        let invalid = try client.input_with_provider(move client_press('y'), provider)
+        assert invalid is .Err(e) && e.message == "invalid utf-8 sequence of 1 bytes from index 0"
+        owner_send(owner, .RegisterWrite { target: .Primary, base64: "wg==" })?
+        let partial = try client.input_with_provider(move client_press('y'), provider)
+        let .Err(e) = partial else {
+            assert false
+            return
+        }
+        assert e.message == "incomplete utf-8 byte sequence from index 0"
+    }
+}

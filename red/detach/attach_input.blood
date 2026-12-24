@@ -1,0 +1,131 @@
+// Input, clipboard delivery and UTF-8 paste boundaries from src/main.rs.
+// Register delivery and decoding come from src/headless/mod.rs.
+namespace red.detach
+
+priv fn send_detached_input(
+    mut client: HeadlessClient,
+    clipboard: red.system.clipboard.ClipboardProvider,
+    move event: red.session.ipc.InputEvent
+) -> red.session.ipc.RenderDelta needs { ClientOutput } fails { Error } {
+    let delta = client.input_with_provider_and_output(move event, clipboard)?
+    deliver_detached_clipboard(mut client, clipboard, move delta)?
+}
+
+priv fn deliver_detached_clipboard(
+    mut client: HeadlessClient,
+    clipboard: red.system.clipboard.ClipboardProvider,
+    move delta: red.session.ipc.RenderDelta
+) -> red.session.ipc.RenderDelta needs { ClientOutput } fails { Error } {
+    let .Some(text) = client.take_clipboard_write() else { return move delta }
+    let outcome = try clipboard.copy_text(text, { frame => try ClipboardOutput.write(frame) })
+    if outcome.is_ok() { return move delta }
+
+    // Neither frame has been painted yet. Keep edits on rows the new
+    // feedback did not touch, and use the newer cursor and revision.
+    let message = red.system.clipboard.SessionClipboard.report(outcome)
+    let feedback = client.clipboard_result(move message)?
+    let lines = std.mem.take(mut delta.lines)
+    for patch in move feedback.lines {
+        if lines.find_index({ previous => previous.row == patch.row }) is .Some(index) {
+            lines[index] = move patch
+        } else {
+            lines.push(move patch)
+        }
+    }
+    red.session.ipc.RenderDelta { lines: move lines, ..feedback }
+}
+
+priv fn send_detached_paste(
+    mut client: HeadlessClient,
+    move text: str
+) -> red.session.ipc.RenderDelta needs { ClientInput } fails { Error } {
+    if text.len() <= DETACHED_PASTE_CHUNK_BYTES {
+        return client.input(move .Paste(move text))?
+    }
+
+    let start: u64 = 0
+    loop {
+        let limit = std.num.min(start.saturating_add(DETACHED_PASTE_CHUNK_BYTES), text.len())
+        let end = text.floor_char_boundary(limit)
+        let final_chunk = end == text.len()
+        let part: view str = text[start..end]
+        let delta = client.input(move .PasteChunk { text: part.to_owned(), final_chunk })?
+        if final_chunk { return move delta }
+        start = end
+    }
+}
+
+priv fn read_clipboard(
+    provider: red.system.clipboard.ClipboardProvider,
+    target: red.system.clipboard.ClipboardTarget
+) -> Result<Option<str>, str> needs { clipboard.PasteboardSys, std.sys.Process } {
+    let text = try {
+        match target {
+            .System => provider.read_text()?,
+            .Primary => provider.read_primary()?,
+        }
+    } catch { e => return .Err(e.message.clone()) }
+    .Ok(move text)
+}
+
+priv fn write_register(
+    provider: red.system.clipboard.ClipboardProvider,
+    target: red.system.clipboard.ClipboardTarget,
+    base64: str
+) -> Result<Option<str>, str> needs { ClientOutput } fails { Error } {
+    let bytes = std.enc.base64_decode_vec(base64, .Standard) catch {
+        e => fail invalid_base64(base64, e.at)
+    }
+    let text = std.text.from_utf8(bytes) catch { e => fail invalid_register_text(bytes, e.at) }
+    if text.len() > red.system.clipboard.MAX_CLIPBOARD_BYTES {
+        fail Error { message: "clipboard write exceeds 1 MiB" }
+    }
+
+    try {
+        match target {
+            .Primary => provider.copy_primary(text, { frame => try ClipboardOutput.write(frame) })?,
+            .System => {
+                let _ = provider.copy_text(text, { frame => try ClipboardOutput.write(frame) })?
+            },
+        }
+    } catch { e => return .Err(e.message.clone()) }
+    .Ok(.None)
+}
+
+// Rust's base64 error distinguishes a bad byte from missing padding
+// and a final symbol with nonzero unused bits.
+priv fn invalid_base64(text: str, at: u64) -> Error {
+    let data = text.len()
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == '=' {
+            data = std.num.min(data, i)
+            if i % 4 >= 2 && i + 2 >= text.len() { continue }
+        } else if data == text.len() && (std.text.is_ascii_alnum(byte) || byte is '+' | '/') {
+            continue
+        }
+        let index = std.num.min(data, i)
+        return Error { message: "Invalid symbol ${text.byte(index)}, offset $index." }
+    }
+    if data % 4 == 1 {
+        return Error { message: "Invalid input length: $data symbols." }
+    }
+    if text.len() % 4 != 0 { return Error { message: "Invalid padding" } }
+    Error { message: "Invalid last symbol ${text.byte(at)}, offset $at." }
+}
+
+priv fn invalid_register_text(bytes: [u8], offset: u64) -> Error {
+    // Blood can point at a missing continuation byte. Rust reports the
+    // start of the malformed scalar, including when the input ends there.
+    let at = std.bytes.utf8_safe_prefix_len(bytes, offset)
+    let tail = bytes[at..]
+    let length: u64 = 1
+    while length <= tail.len() && std.bytes.utf8_safe_prefix_len(tail, length) == 0 {
+        length += 1
+    }
+    if length > tail.len() {
+        return Error { message: "incomplete utf-8 byte sequence from index $at" }
+    }
+    let count = std.num.max(1, length - 1)
+    Error { message: "invalid utf-8 sequence of $count bytes from index $at" }
+}
