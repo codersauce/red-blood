@@ -309,6 +309,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/picker.rs:1671` | In a picker three cells wide, the icon gets drawn over the frame. The port does the same. |
 | `src/editor/multi_cursor.rs:118` | With several cursors in one split, a change in another file on the screen can hide them, because red compares the wrong file's version. Read in the code, not tested. The port does the same. |
 | `src/editor.rs:16335` | A binding with the action `Substitute` whose last line comes before the first replaces up to the end of the file, because the number of lines wraps around. `:s` checks its range first. The port does the same. |
+| `src/editor.rs:30634` | The Git status for plugins calls a file with status `AD` a conflict. That status only means that a new file was staged and then deleted. Read in the code, not tested. The port does the same. |
+| `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. |
+| `src/editor.rs`, marks of a selection | After `Vrf`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one. Confirmed. The port changes one. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 | `src/plugin/tree.rs:453` | In a plugin's tree, a folder with files and a notice, such as "Cannot read", draws two rows as the last branch (`└`). Read in the code. The port does the same. |
 | `src/plugin/tree.rs:65,615` | A file without a name in a plugin's tree counts as a row but isn't drawn. The bundled file tree always sends names. Read in the code. The port does the same. |
