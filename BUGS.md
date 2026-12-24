@@ -403,6 +403,8 @@ None of them loses work, and the port does the same unless noted.
 | `zune-jpeg` 0.5.15 in `Cargo.lock` | JPEG pictures get slightly wrong colors, by up to 4 of 255. Version 0.5.17 fixes it. The port has the right ones. |
 | `src/editor/markdown_images.rs:1139` | The answer `i=31;OK` counts as a terminal with Kitty's pictures even without the frame of an escape sequence around it. |
 | `src/editor/markdown_images.rs:1953` | Drawn with block characters, a see-through part of a picture shows the color stored under it, as with Sixel. |
+| `src/editor/markdown_images.rs:686,2834` | Two splits that show the same line with a picture share one number for it, so only one of the two is kept as drawn. Suspected, reported by Ada. |
+| `src/editor/markdown_conceal.rs:1236`, `src/editor/markdown_tables.rs:238` | With several cursors, red shows the source of every line except the last one if the file doesn't end with a line break. Shortest test: the text `*a* *a*`, then Ctrl-N twice. |
 | `src/editor/markdown_conceal.rs:751` | `<i>text</em>` counts as a matching pair, because both tags mean italics. |
 | `src/editor/markdown_conceal.rs:1147` | The label of `> [!IMPORTANT]` isn't cut at the edge of a narrow split and can cover the next one. Reported by a worker, not tried. |
 | `src/editor.rs:6999`, `src/editor/display_layout.rs:943` | Suspected. In a pane two columns wide, scrolling down over the source of `![](x)` can take column 2 of the source for the second row of the picture. |
