@@ -6,11 +6,12 @@ For a session that starts fresh. Last updated 2026-12-24, in the night. Update i
 
 Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
 
-- `red/editor/geometry`, `scroll`, `motions`, `actions/scrolling.blood`, `selection.blood`, `marks.blood`, `events/finish.blood`, `run_loop.blood`: the view and cursor differences below
-- `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt's text area and the command palette
-- `red/editor/input/macros.blood`, `run_loop.blood`, `events/batches.blood` and `process.blood`, and the `PlayMacro` arm in `actions/edits.blood`: macros
-- `red/editor/multi_cursor/`, `mouse/`, `search/substitute.blood`, `edit/comments.blood`, `panes/resize.blood` (all new) and `state/`: signatures for the next editing commands. Connecting them to `actions/` and `file_vim/` comes later, and I'll list those files then.
-- `red/editor/file_vim/apply.blood`: done, free for Port syntax
+- `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
+- **In `red/editor`, six jobs at the same time.** Each owns its new files and connects them with a few lines in shared ones:
+  - macros: `input/macros.blood`, `run_loop.blood`, `events/batches.blood` and `process.blood`, `actions/edits.blood`
+  - `multi_cursor/`, `search/substitute.blood`, `edit/comments.blood`, `mouse/`, `panes/resize.blood`: a few lines each in `actions/`, `events/`, `file_vim/{apply,targets,bindings}.blood`, `input/`, `prompt/`, `buffer/do.blood` and `rendering/`
+
+  Port syntax may keep working in `actions/` and `file_vim/`. I resolve the conflicts when I merge.
 
 ## Decided overnight
 
