@@ -233,6 +233,14 @@ None of them loses work, and the port does the same unless noted.
 | `src/explore/index.rs:448` | Code exploring overlooks a changed file whose name starts or ends with a space, because it trims the names that `git diff` prints. |
 | `src/explore/mod.rs:786` | A name that you follow while exploring is remembered without its file. In another file with the same function at the same place, the same name counts as followed too. |
 | `src/plugin/package.rs:1960` | A package from the catalog installs even if the end of its archive is missing or damaged, because unpacking stops at the first empty block. The checksum of the whole file is checked before, so it takes a wrong entry in the catalog. |
+| `src/plugin/runtime.rs:3585` | A plugin that asks for the brightness of a color such as `#€€` ends the editor, because red cuts the text in the middle of a character. The same goes for `red.color.blend`. The port answers as for any other text that isn't a color. Not tested. |
+| `src/plugin/runtime.rs:1774`, `lua/resources.rs:127` | `red.window_bar.close("a", nil)` closes the whole bar, but red still counts it as the plugin's, because it looks at the number of arguments. Another plugin can't use the name `a` until this one is unloaded. |
+| `src/plugin/runtime.rs:1416`, `lua/resources.rs:52` | A plugin that clears decorations or gutter signs without a name clears those called `default`, even if they belong to another plugin. With the name written out, red refuses. |
+| `src/plugin/workspace/diff.rs:33` | A changed line whose text starts with `-` or `+` shows no changed words, because red takes `--a` for a file header. The same goes for a change next to `\ No newline at end of file`. |
+| `src/plugin/workspace.rs:542` | In the Git status, select the second of two equal added lines and refresh. The selection jumps to the first. |
+| `src/plugin/workspace.rs:840` | Below a hunk that's followed by folded metadata, a click selects the hidden line. |
+| `src/plugin/workspace.rs:1942` | With a preview that can't get the focus next to the files, a click on the preview selects the file at the same height. |
+| `src/ui/markdown.rs:953,824` | A carriage return at the very end of a file is missing in a diff. If a file holds one in the middle, a diff in a conversation can show a line twice, because red counts its lines in two ways. |
 | `src/editor.rs:6150` | The last line of a file has no colors if the file doesn't end with a line feed, because red counts only finished lines there. A JSON file with just `0` shows it. |
 | `src/textobjects.rs:290` | Swapping parameters can swap values of two unrelated tuples, as in `(1,);(2,);`, because a tuple doesn't count as a list of its own. |
 | `src/textobjects.rs:698` | In a query of your own, a pattern without parentheses, such as `_ @call.outer`, is ignored without a message. |

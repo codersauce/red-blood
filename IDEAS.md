@@ -57,3 +57,12 @@ You want this one, later, as a change of its own in red.
 - **Could break:** the exact texts. All of them have recordings.
 - **Effort:** medium.
 - **My advice:** yes, after phase 7, when it's clear what all of them need.
+
+## One copy of the line diff
+
+- **Where:** `red/editing/diff.blood` and `red/plugin/workspace/word_diff.blood`
+- **Today:** both hold the same algorithm, from Rust's `similar`. The first compares lines, the second words, with a time limit.
+- **Simpler:** one function that compares two lists of numbers, with an optional time limit. Both number their lines or words first.
+- **Could break:** nothing that shows. Both have recordings.
+- **Effort:** small.
+- **My advice:** yes, once the jobs in `red/editing` are finished.

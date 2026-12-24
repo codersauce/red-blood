@@ -11,6 +11,8 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - `red/plugin/`, except `package/` and `catalog.blood`, which are finished
 - `tools/recorder/red_parts/plugins.rs` and `plugins/` (new), their lines in `red_parts/mod.rs`, and the plugin host's lines in `red.patch`. Also `tools/recorder/record-parts` (`RED_QUICK=1` records with a faster build, and an interrupted run cleans up)
 - `red/ui/markdown/` and `red/ui/text_link.blood` (new), agreed with the second session, which builds hover and completion on them. Also their recorder, `tools/recorder/red_parts/rendered.rs`
+- `pkg/unicode` (new: `words.blood`, its tables and recordings), `tools/recorder/crates` and `record-crates`
+- In `red/text/buffer/names.blood` only `lowercase_name`, which is public now
 - Nothing in `red/editor`
 
 ## For the morning
@@ -28,6 +30,9 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **I corrected my recording of loading and unloading plugins.** Rust red lists the open dialogs of a broken plugin in a random order. The recorder sorts them now, which changed one line. The port lists them oldest first. Commit 73253ac.
 - **I build the Markdown view (`red/ui/markdown`),** which the plan has in phase 6, because panels need it first. Agreed with the second session.
 
+- **`red.color.is_light("#€€")` won't end the port.** Rust red cuts such a text in the middle of a character and ends. The port answers as for any text that isn't a color.
+- **Clicks in a conversation will hit what's drawn.** Improvement 24 asks for that. Rust red counts differently when a row of shortcuts, the session picker or a preview is on the screen. Where a recording shows the old place, I'll fix the recorder's copy of red, as the patch for the scroll margins does, and list it here.
+
 ## Questions for you
 
 - None yet.
@@ -36,17 +41,17 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 | Area | Recorded | Signatures | Tests | Code |
 |---|---|---|---|---|
-| A. Host calls | 17,630 calls | done | done | dialogs, surfaces and panels running, the rest done |
-| B. The Lua host | with D | done | done | commands, timers and helpers running, the host itself next |
+| A. Host calls | 17,630 calls | done | done | done, all calls pass |
+| B. The Lua host | with D | done | done | commands, timers and helpers done, the host itself running |
 | C. Sources, metadata | Rust's tests | done | done | done |
 | D. Registry | 120 walks | done | done | after B |
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
 | G. Programs | Rust's tests | done | done | done |
-| I. Panels | 96 walks | running | - | - |
-| Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | links and wrapping done, code blocks running, tables and the rest next |
-| J. Workspaces | 48 walks | done | done | running, in three jobs |
-| H. JSON-RPC plugins | messages | running | - | - |
+| I. Panels | 96 walks | done | running, in three jobs | next, in seven parts |
+| Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | links, wrapping, code and diffs done, tables and the rest running |
+| J. Workspaces | 48 walks | done | done | all but the drawing, which is running |
+| H. JSON-RPC plugins | messages | done | next | - |
 | K. Tools for authors | - | - | - | - |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all six fixtures again. A run with the release build and two with the quick one gave the same files.
