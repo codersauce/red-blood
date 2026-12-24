@@ -1,5 +1,39 @@
 // Protocol selection and terminal queries from src/editor/markdown_images.rs.
+// The live layer owns the raw file descriptor calls so tests can script startup.
 namespace red.editor
+
+// Match the final read in Rust, including the chunk that crosses the limit.
+priv const PROBE_REPLY_LIMIT: u64 = 8192
+
+// TCGETS on Linux and TIOCGETA on Darwin, as in pkg/tty/mode.blood.
+priv const PROBE_GET_MODE: u64 = if std.os.linux() { 0x5401 } else { 0x40487413 }
+
+priv service ProbeDevice {
+    fn stdin_is_terminal() -> bool
+    fn response(timeout: u64) -> Vec<u8>
+    fn cell_pixels() -> Option<(u16, u16)>
+}
+
+priv layer ProbeDevice.Live: ProbeDevice needs { tty.InputServices } {
+    fn stdin_is_terminal() -> bool {
+        let mode = std.os.SockValue { bytes: [0; 128] }
+        (try std.os.Libc.ioctl(0, PROBE_GET_MODE, mut mode)).is_ok()
+    }
+    fn response(timeout: u64) -> Vec<u8> { read_probe_response(timeout) }
+    fn cell_pixels() -> Option<(u16, u16)> { ioctl_cell_pixels() }
+}
+
+priv service ProbeInput {
+    fn read(millis: i32, mut bytes: [u8]) -> u64
+}
+
+priv layer ProbeInput.Live: ProbeInput needs { std.os.Libc } {
+    fn read(millis: i32, mut bytes: [u8]) -> u64 {
+        if std.os.term_poll(0, std.os.POLLIN, millis) <= 0 { return 0 }
+        let count = std.os.Libc.read(0, mut bytes) ?? 0
+        if count <= 0 { 0 } else { count.to_u64() }
+    }
+}
 
 // The startup query owns stdin until the interactive reader starts.
 priv bundle GraphicsProbe = { tty.InputServices, tty.SizeServices, std.sys.Env, Terminal }
@@ -9,7 +43,17 @@ priv fn choose_presentation(
     hints: TerminalHints,
     probe: Probe
 ) -> ImagePresentation {
-    todo.port("src/editor/markdown_images.rs:1086 choose_presentation")
+    match mode {
+        .Off => .Placeholder,
+        .Halfblocks => .Halfblocks,
+        .Kitty => .Graphics(.Kitty),
+        .Iterm2 => .Graphics(.Iterm2),
+        .Sixel => .Graphics(.Sixel),
+        .Auto => {
+            if detected_graphics(hints, probe) is .Some(protocol) { return .Graphics(protocol) }
+            if hints.truecolor { .Halfblocks } else { .Placeholder }
+        },
+    }
 }
 
 /// Kitty, then iTerm2, then Sixel.
@@ -20,44 +64,178 @@ priv fn choose_presentation(
 /// after the query fails and only outside a multiplexer. GNU screen does not
 /// relay graphics; a failed query there stays on half-blocks.
 priv fn detected_graphics(hints: TerminalHints, probe: Probe) -> Option<GraphicsProtocol> {
-    todo.port("src/editor/markdown_images.rs:1116 detected_graphics")
+    if probe.kitty { return .Some(.Kitty) }
+    if TerminalHints.query_required(hints) {
+        return if probe.sixel { .Some(.Sixel) } else { .None }
+    }
+    if TerminalHints.prefer_kitty(hints) { return .Some(.Kitty) }
+    if TerminalHints.prefer_iterm(hints) { return .Some(.Iterm2) }
+    if probe.sixel || TerminalHints.prefer_sixel(hints) { return .Some(.Sixel) }
+    .None
 }
 
 priv fn parse_probe_response(bytes: [u8]) -> Probe {
-    todo.port("src/editor/markdown_images.rs:1135 parse_probe_response")
+    let (cell_height, cell_width) = parse_cell_pixels(bytes) ?? (0, 0)
+    // The ASCII marker also matches the longer "_Gi=31;OK" in a lossy UTF-8 reply.
+    Probe {
+        kitty: bytes.find(0, bytes.len(), b"i=31;OK") < bytes.len(),
+        sixel: da1_has_sixel(bytes),
+        cell_width,
+        cell_height
+    }
 }
 
 /// `CSI 6 ; height ; width t` from `CSI 16 t`.
 priv fn parse_cell_pixels(bytes: [u8]) -> Option<(u16, u16)> {
-    todo.port("src/editor/markdown_images.rs:1147 parse_cell_pixels")
+    let cursor: u64 = 0
+    while cursor < bytes.len() {
+        let start = bytes.find(cursor, bytes.len(), b"\x1b[")
+        if start == bytes.len() { break }
+        cursor = start + 2
+
+        // Only the first three fields matter, but validate the whole reply.
+        let fields: [u16; 3] = [0; 3]
+        let count: u64 = 0
+        while cursor < bytes.len() && std.text.is_ascii_digit(bytes[cursor]) {
+            let number = probe_number(bytes, mut cursor)
+            if count < fields.len() { fields[count] = number }
+            count += 1
+            if cursor == bytes.len() { break }
+            if bytes[cursor] == 't' {
+                // The first complete t reply ends the search, even for another query.
+                if fields[0] != 6 || fields[1] == 0 || fields[2] == 0 { return .None }
+                return .Some((fields[1], fields[2]))
+            }
+            if bytes[cursor] != ';' { break }
+            cursor += 1
+        }
+    }
+    .None
 }
 
 priv fn da1_has_sixel(bytes: [u8]) -> bool {
-    todo.port("src/editor/markdown_images.rs:1198 da1_has_sixel")
+    let cursor: u64 = 0
+    while cursor < bytes.len() {
+        let start = bytes.find(cursor, bytes.len(), b"\x1b[?")
+        if start == bytes.len() { break }
+        cursor = start + 3
+        let saw_four = false
+
+        // Resume here after each DA1 instead of recursing on the remaining bytes.
+        while cursor < bytes.len() {
+            let number = probe_number(bytes, mut cursor)
+            if cursor == bytes.len() { break }
+            saw_four = saw_four || number == 4
+            match bytes[cursor] {
+                ';' => cursor += 1,
+                'c' => {
+                    if saw_four { return true }
+                    cursor += 1
+                    break
+                },
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+// Empty DA1 parameters are allowed and never select Sixel.
+priv fn probe_number(bytes: [u8], mut cursor: u64) -> u16 {
+    let number: u16 = 0
+    while cursor < bytes.len() && std.text.is_ascii_digit(bytes[cursor]) {
+        number = number.saturating_mul(10).saturating_add((bytes[cursor] - '0').to_u16())
+        cursor += 1
+    }
+    number
 }
 
 priv fn tmux_passthrough(sequence: str) -> str {
-    todo.port("src/editor/markdown_images.rs:1250 tmux_passthrough")
+    let out = "\x1bPtmux;\x1b"
+    out.push(sequence.replace("\x1b", "\x1b\x1b"))
+    out.push("\x1b\\")
+    out
 }
 
 priv fn probe_query(tmux: bool) -> str {
-    todo.port("src/editor/markdown_images.rs:1262 probe_query")
+    let query = ""
+    for part in [KITTY_GRAPHICS_QUERY, DA1_QUERY, CELL_SIZE_QUERY] {
+        query.push(wrap_protocol(tmux, part))
+    }
+    query
 }
 
 priv fn probe_terminal() -> Probe needs { GraphicsProbe } {
-    todo.port("src/editor/markdown_images.rs:1279 probe_terminal")
+    provide { ProbeDevice.Live } { probe_graphics() }
+}
+
+priv fn probe_graphics() -> Probe needs { ProbeDevice, Terminal, std.sys.Env } {
+    // ConPTY can deliver an unanswered device-attributes reply as keystrokes.
+    if !(std.os.target() is .Linux | .MacOs) || !ProbeDevice.stdin_is_terminal() {
+        return Probe.default()
+    }
+    let query = probe_query(std.sys.Env.var_bytes("TMUX").is_some())
+    // Terminal.write flushes the complete buffer to stdout.
+    if (try Terminal.write(query)).is_err() { return Probe.default() }
+
+    let probe = parse_probe_response(ProbeDevice.response(PROBE_TIMEOUT_MS))
+    if probe.cell_width == 0 || probe.cell_height == 0 {
+        if ProbeDevice.cell_pixels() is .Some(size) {
+            probe.cell_width = size.0
+            probe.cell_height = size.1
+        }
+    }
+    probe
 }
 
 priv fn wrap_protocol(tmux: bool, sequence: str) -> str {
-    todo.port("src/editor/markdown_images.rs:1271 wrap_protocol")
+    if tmux { tmux_passthrough(sequence) } else { sequence.clone() }
 }
 
 priv fn ioctl_cell_pixels() -> Option<(u16, u16)> needs { tty.SizeServices } {
-    todo.port("src/editor/markdown_images.rs:1302 ioctl_cell_pixels")
+    // One ioctl on stdout. tty.window_size prefers /dev/tty and
+    // std.os.term_winsize retries EINTR, while Rust treats it as no size.
+    if !(std.os.target() is .Linux | .MacOs) { return .None }
+    let size = std.os.SockValue { bytes: [0; 128] }
+    let rc = std.os.Libc.ioctl(1, std.os.TIOCGWINSZ, mut size) ?? return .None
+    if rc != 0 { return .None }
+    // POSIX winsize has four native u16 fields on both little-endian targets.
+    probe_cell_pixels(std.sys.Winsize {
+        rows: std.bytes.load_u16_le(size.bytes, 0),
+        cols: std.bytes.load_u16_le(size.bytes, 2),
+        x_pixels: std.bytes.load_u16_le(size.bytes, 4),
+        y_pixels: std.bytes.load_u16_le(size.bytes, 6),
+    })
+}
+
+priv fn probe_cell_pixels(size: std.sys.Winsize) -> Option<(u16, u16)> {
+    if size.cols == 0 || size.rows == 0 { return .None }
+    // Multiplexers often report a character grid and zero pixel dimensions.
+    let width = size.x_pixels / size.cols
+    let height = size.y_pixels / size.rows
+    if width == 0 || height == 0 { return .None }
+    .Some((width, height))
 }
 
 priv fn read_probe_response(
     timeout: u64
 ) -> Vec<u8> needs { tty.InputServices } {
-    todo.port("src/editor/markdown_images.rs:1330 read_probe_response")
+    if !(std.os.target() is .Linux | .MacOs) { return [] }
+    provide { ProbeInput.Live } { collect_probe_response(timeout) }
+}
+
+priv fn collect_probe_response(timeout: u64) -> Vec<u8> needs { ProbeInput, std.sys.Clock } {
+    let reply = std.bytes.Bytes.new()
+    // Each poll consumes at most one 2048-byte read.
+    let chunk: [u8; 2048] = [0; 2048]
+    let deadline = std.sys.Clock.now().saturating_add(timeout.saturating_mul(1_000_000))
+    while std.sys.Clock.now() < deadline {
+        let remaining = deadline.saturating_sub(std.sys.Clock.now()) / 1_000_000
+        let millis = std.num.clamp(remaining, 1, std.i32.MAX.to_u64())
+        let count = ProbeInput.read(millis.to_i32(), mut chunk)
+        if count == 0 { break }
+        reply.push_bytes(chunk[..count])
+        if reply.len() > PROBE_REPLY_LIMIT { break }
+    }
+    std.bytes.Bytes.into_vec(move reply)
 }

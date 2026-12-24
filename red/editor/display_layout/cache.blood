@@ -18,6 +18,9 @@ priv fn cached_rows(
     let left = if clipped { config.vleft } else { 0 }
     let normalized: RowUse = if clipped && (width != std.u64.MAX || left > 0) { .Draw } else { .Source }
     let index = nearest_page(cache, version, line, width, left, normalized, config, lookup)
+    if index.is_none() && !cache.markdown_pages.is_empty() {
+        expire_markdown_pages(mut cache, version)
+    }
     if index is .Some(i) && cache.pages[i].key.version != version {
         let assert .Buffer(buffer) = source
         let revision = cache.pages[i].key.version.revision
@@ -106,6 +109,7 @@ priv fn nearest_page(
 }
 
 priv fn forget_document(mut cache: RowCache, id: u64) {
+    forget_markdown_pages(mut cache, id)
     let index = cache.pages.len()
     while index > 0 {
         index -= 1
@@ -116,8 +120,12 @@ priv fn forget_document(mut cache: RowCache, id: u64) {
 
 priv fn release_empty_cache(mut cache: RowCache) {
     if cache.pages.is_empty() {
+        cache.retained_bytes -= cache.pages.cap() * std.mem.size_of<RowPage>()
         cache.pages = []
-        cache.retained_bytes = 0
+    }
+    if cache.markdown_pages.is_empty() {
+        cache.retained_bytes -= cache.markdown_pages.cap() * std.mem.size_of<MarkdownPage>()
+        cache.markdown_pages = []
     }
 }
 
@@ -141,19 +149,7 @@ priv fn take_page(mut cache: RowCache, index: u64) -> RowPage {
 
 priv fn retain_page(mut cache: RowCache, move page: RowPage) {
     let bytes = page_bytes(page)
-    if bytes + MIN_PAGE_CAPACITY * std.mem.size_of<RowPage>() > MAX_ROW_CACHE_BYTES { return }
-    while !cache.pages.is_empty() {
-        let growth = if cache.pages.len() == cache.pages.cap() {
-            cache.pages.cap() * std.mem.size_of<RowPage>()
-        } else { 0u64 }
-        if cache.retained_bytes + bytes + growth <= MAX_ROW_CACHE_BYTES { break }
-        let oldest: u64 = 0
-        for i in 1..cache.pages.len() {
-            if cache.pages[i].touched < cache.pages[oldest].touched { oldest = i }
-        }
-        let _ = take_page(mut cache, oldest)
-    }
-    if cache.retained_bytes + bytes > MAX_ROW_CACHE_BYTES { release_empty_cache(mut cache) }
+    if !reserve_row_bytes(mut cache, bytes, false) { return }
     let capacity = cache.pages.cap()
     cache.clock += 1
     page.touched = cache.clock
@@ -174,5 +170,108 @@ priv fn cached_markdown_row(
     line: u64,
     lookup: RowLookup
 ) -> Option<MarkdownRow> {
-    todo.port("improvement 8 cached_markdown_row")
+    let .Some(rows) = viewport.markdown else {
+        return ordinary_row(viewport, mut cache, purpose, line, lookup)
+    }
+    let config: view LayoutConfig = viewport.config
+    if config.content_width == 0 && (config.wrap || purpose == .Draw) { return .None }
+    assert rows.window.generation != 0
+    assert rows.window.key.buffer_id == viewport.buffer.id()
+    assert rows.window.key.revision == viewport.buffer.revision()
+    let kind = markdown_line_kind(rows, purpose, line)
+    if kind == .Source { return ordinary_row(viewport, mut cache, purpose, line, lookup) }
+    let version = vimlet.DocumentVersion { id: viewport.buffer.id().as_u64(), revision: viewport.buffer.revision() }
+    expire_markdown_pages(mut cache, version)
+    match kind {
+        .Source | .Hidden(_) => .None,
+        .Concealed => {
+            let assert .Some(inline) = rows.inline_source
+            let hidden: view Concealment = inline.lines.lines[line]
+            if !config.wrap && (purpose != .Draw || config.vleft > 0 || hidden.swaps.is_empty()) {
+                return ordinary_row(viewport, mut cache, purpose, line, lookup)
+            }
+            cached_concealed(viewport, mut cache, purpose, line, lookup, hidden, version)
+        },
+        .Table => {
+            let assert .Some(tables) = rows.tables
+            let assert .Some(table) = tables.lines.get_view(line)
+            projected_row(rows, table.rows, lookup)
+        },
+        .Block => {
+            let assert .Some(blocks) = rows.blocks
+            let assert .Some(block) = blocks.rows.get_view(line)
+            projected_row(rows, block.view_of(), lookup)
+        },
+        .Image(declaration) => {
+            let assert .Some(images) = rows.window.images
+            let assert .Some(image) = images.rows.get_view(line)
+            if declaration && !(lookup is .Top(skip) && skip > 0) {
+                let text = ordinary_row(viewport, mut cache, purpose, line, lookup)
+                if lookup is .Cursor(_) { return text }
+                if text is .Some(local) && (!(lookup is .Last) || local.segment.row + 1 >= image.len()) {
+                    return text
+                }
+            }
+            projected_row(rows, image.view_of(), lookup)
+        },
+    }
+}
+
+priv fn ordinary_row(
+    viewport: RowViewport,
+    mut cache: RowCache,
+    purpose: RowUse,
+    line: u64,
+    lookup: RowLookup
+) -> Option<MarkdownRow> {
+    let row = line_rows(.Buffer(viewport.buffer), mut cache, viewport.config, purpose, line, lookup)?
+    .Some(MarkdownRow { segment: move row, decoration: .None })
+}
+
+/// These rows already live in the immutable layout. Duplicating them in
+/// evictable pages would displace text without saving any layout work.
+priv fn projected_row(
+    rows: MarkdownRows,
+    segments: [LineSegment],
+    lookup: RowLookup
+) -> Option<MarkdownRow> {
+    if segments.is_empty() { return .None }
+    let index = match lookup {
+        .Last => segments.len() - 1,
+        .Index(n) => n,
+        .Top(col) | .Before(col) => {
+            let first: u64 = 0
+            while first < segments.len() && segments[first].start_col < col { first += 1 }
+            if lookup is .Before(_) {
+                if first == 0 { return .None }
+                first -= 1
+            }
+            first
+        },
+        .Cursor(col) => {
+            for i in 0..segments.len() {
+                let candidate = pin_segment(segments[i], rows.window.generation)
+                if projected_cursor(rows, candidate, col) { return .Some(MarkdownRow {
+                    segment: move candidate, decoration: .None
+                }) }
+            }
+            return .None
+        },
+    }
+    if index >= segments.len() { return .None }
+    .Some(MarkdownRow { segment: pin_segment(segments[index], rows.window.generation), decoration: .None })
+}
+
+priv fn pin_segment(segment: LineSegment, generation: u64) -> LineSegment {
+    assert segment.payload > 0 && (segment.generation == 0 || segment.generation == generation)
+    let pinned = segment.clone()
+    pinned.generation = generation
+    pinned
+}
+
+priv fn projected_cursor(rows: MarkdownRows, row: LineSegment, col: u64) -> bool {
+    if row.kind == .Text { return row.contains_cursor_col(col) }
+    let payload = row_payload(row, rows, [], 0)
+    let resolved = ResolvedRow { segment: row, payload }
+    ResolvedRow.contains_cursor_col(resolved, col)
 }

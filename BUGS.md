@@ -17,6 +17,27 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** give both functions the terminal's real width, as all the others get it.
 - **The port** will do that. Found by the recorder for panels.
 
+### red 0.17.0: a damaged PNG in a Markdown file crashes the editor
+
+- **Where:** `png` 0.18.1, which red gets through `image` 0.25.10: `src/decoder/transform/palette.rs:74`. A palette whose length isn't divisible by three, together with a `tRNS` chunk, reads past the end of the palette: `range end index 3 out of range`. red calls the decoder in `decode_image_bytes`, `src/editor/markdown_images.rs:2027`.
+- **What happens:** red ends within two seconds after opening a Markdown file that shows such a picture. **Pictures from web addresses do it too,** so somebody else's file, or a picture that changes on a server, can end your red. What you changed since the last snapshot of the session is lost.
+- **Shortest test:** a 64 by 64 palette PNG with a `PLTE` chunk of 5 bytes, a `tRNS` chunk of 3 bytes and correct checksums, and `![](bad.png)` in a Markdown file.
+- **How likely:** by accident almost never, because the checksums have to be right. On purpose it's easy.
+- **Status:** confirmed with the release build, from disk and from a local web server.
+- **Until it's fixed:** `markdown_images = "off"` in the settings avoids it.
+- **Fix:** run the decoder inside `std::panic::catch_unwind` and treat a panic as "unsupported image". Also report it to the `png` crate.
+- **The port** shows the picture's text instead. I tried 6,000 damaged pictures, and none ended it. 18 of them end Rust red.
+
+### red 0.17.0: a flag split by markup in a Markdown table crashes the editor
+
+- **Where:** `merge_cell_graphemes` in `src/editor/markdown_tables.rs:764`. It joins the pieces of a cell that markup has split. Flags consist of two letters each, so with one letter before a code span and two inside it, the letters pair up differently once joined. The loop then reads past the last piece: `index out of bounds`.
+- **What happens:** red ends as soon as it opens a file with such a table, or when you paste one. The file can't be opened with red until something else changes it, or `markdown_tables` is off. What you changed since the last snapshot of the session is lost. `red --resume` brings back the rest.
+- **Shortest test:** a Markdown file with the lines ``🇦`🇧🇨`|`` and `-|`.
+- **How likely:** rare, because it takes single flag letters next to markup.
+- **Status:** confirmed with the release build, by opening and by pasting.
+- **Fix:** once the pieces are used up, take the last one again.
+- **The port** does that. Found by the worker for the tables.
+
 ### red 0.17.0: a plugin that closes its own buffer can throw away your unsaved file
 
 - **Where:** `CloseScratchBuffer` in `src/editor.rs:10762`. It deletes the active buffer with `force` if its number fits, without checking that a plugin opened it. Numbers move up when an earlier buffer closes, and get used again.
@@ -376,6 +397,15 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/text_link.rs:58` | In Markdown, a link to `Mailto:` with a capital M counts as a file. The port does the same. |
 | `src/ui/markdown.rs:1122,1186` | In a pane one column wide, a control character right before a wide one, such as `界`, gets lost. The port does the same. |
 | `src/ui/markdown.rs:1447` | A table with only a header, such as `|a` followed by `|-`, isn't shown at all in a pane five columns wide. Reported by a worker, read in the code. The port does the same. |
+| `src/editor/markdown_images.rs:2496` | With Sixel, see-through parts of a picture show the color stored under them, so a transparent red pixel becomes red. Reported by a worker, read in the code. The port does the same. |
+| `src/editor/markdown_images.rs:1193` | When red asks a terminal for the size of its cells, it stops at the first size it gets, also if that answers another question. A valid answer after it is ignored, and red falls back to the size from the system. Reported by a worker, read in the code. The port does the same. |
+| `src/editor/markdown_images.rs:562` | Suspected. If a file with `![](a.png)` gets saved under a name in another folder, red keeps looking for the picture in the old folder until the text changes, because it only checks the revision. |
+| `zune-jpeg` 0.5.15 in `Cargo.lock` | JPEG pictures get slightly wrong colors, by up to 4 of 255. Version 0.5.17 fixes it. The port has the right ones. |
+| `src/editor/markdown_images.rs:1139` | The answer `i=31;OK` counts as a terminal with Kitty's pictures even without the frame of an escape sequence around it. |
+| `src/editor/markdown_images.rs:1953` | Drawn with block characters, a see-through part of a picture shows the color stored under it, as with Sixel. |
+| `src/editor/markdown_conceal.rs:751` | `<i>text</em>` counts as a matching pair, because both tags mean italics. |
+| `src/editor/markdown_conceal.rs:1147` | The label of `> [!IMPORTANT]` isn't cut at the edge of a narrow split and can cover the next one. Reported by a worker, not tried. |
+| `src/editor.rs:6999`, `src/editor/display_layout.rs:943` | Suspected. In a pane two columns wide, scrolling down over the source of `![](x)` can take column 2 of the source for the second row of the picture. |
 | `src/ui/markdown.rs:259` | In a pane one column wide, the bar in front of a quote (`>---`) is wider than the pane. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/workspace.rs:3050` | Showing a diff in a column too narrow for a wide character such as `界` treats the rest of the line as visible, although nothing is drawn. No effect was found. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/registry.rs:1716`, `src/editor/rpc_commands.rs:86` | A plugin in another language can answer a command and ask for an edit right after it. If red sees the answer first, it no longer knows which document the command belonged to, so the check that the edit goes to the same document is skipped. Suspected by a worker, not tested. |
