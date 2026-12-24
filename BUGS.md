@@ -116,6 +116,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** keep the mark on the last character of the new text, for example by moving a mark right behind the selection instead, and stepping back one character for `gv`.
 - **The port** does what Neovim does, except in the middle of a line, where both reds select one character too many (`veUgvd`). Found by `tools/compare-keys --edit`.
 
+### red 0.17.0: a new line above can leave the first line starting in its middle
+
+- **Where:** red keeps `skipcol`, how much of a long wrapped first line is scrolled away, when an edit changes which line is first. The next line then starts at that offset too.
+- **What happens:** scroll into a very long wrapped line, then press `O`. The window starts at another line, but red still leaves out as many columns as before, so that line shows from its middle. It's only drawn wrong. The text and the cursor are right.
+- **Shortest test:** a window of 30 by 9 with `scrolloff = 99` and a file that starts with a few long lines, and the keys `o`, Escape, `312a)`, Escape, `O`. red keeps a `skipcol` of 130.
+- **Status:** confirmed with red's own code in the recorder, not in a terminal.
+- **The port** starts the line at its beginning. Found by `tools/compare-keys --edit`, seeds 70216 and 70283.
+
 ### red 0.17.0: `dd` can delete two lines at a form feed
 
 - **Where:** red's text buffer uses `ropey` with its default features (`Cargo.toml:122`), which also end a line at VT, FF, NEL, U+2028, U+2029 and a lone `\r`. vimlet's `line_end` (`src/text.rs:101`) only ends one at `\n`.
