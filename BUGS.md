@@ -26,6 +26,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** let dot join as many lines from the cursor as the selection had, as Neovim does.
 - **The port** does that. Found by `tools/crash-red`.
 
+### red 0.17.0: `--resume` can drop the notes you left in a folder's workspace
+
+- **Where:** `red --resume` claims the saved workspace of the folder without reading it, and replaces it when red quits (`src/startup.rs:82`).
+- **What happens:** you start red in a folder without a file, type something into the unnamed buffer, and quit with `:q`. red keeps that text for the next start. Then you open a single file there, red crashes, you run `red --resume` and quit. From then on a plain start only shows that file. Your text is still in the older session's folder under `sessions/`, but `--resume` opens the newest one, so you'd have to look for it by hand.
+- **Shortest test:** `red`, `iscratch words`, Escape, `:q`. Then `red a`, change it, wait six seconds, kill red. Then `red --resume`, `:wq`, and `red`.
+- **Status:** confirmed with the release build.
+- **Fix:** if the workspace holds unsaved text that the resumed session doesn't have, leave the workspace alone when quitting.
+- **The port** does the same so far. Found by Ada in the review `review-session-hookup`.
+
 ### red 0.17.0: an agent's edit can put lines in the wrong order, and red saves them
 
 - **Where:** `hunks_from_diff` in `src/editing/line_hunks.rs:55`. It trusts the positions that the diff library `similar` 2.6.0 returns. When `similar` tidies up its result, some positions of inserted and deleted lines stay as they were before, while the lengths are right.
