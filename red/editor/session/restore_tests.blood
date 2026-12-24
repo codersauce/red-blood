@@ -1,0 +1,485 @@
+// Session restoration from src/editor.rs and src/editor/notifications.rs.
+// Rust's schema-2 recordings supply the expected views and editing state.
+namespace red.editor
+
+@derive(std.Json)
+priv struct RestoreRecording {
+    priv name: str
+    priv crash: RestoreGenerations
+    priv workspace: Option<RestoreGenerations>
+}
+
+@derive(std.Json)
+priv struct RestoreGenerations {
+    priv latest: str
+    priv previous: Option<str>
+}
+
+priv bundle RestoreHost = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.Clock.Fixed,
+    red.assets.Data, red.filetype.Callback.Disabled
+}
+
+test "session restores every recorded crash and workspace generation" {
+    provide { RestoreHost } {
+        let lines = std.sys.Fs.read_text("red/session/fixtures/snapshots.jsonl")?.lines()
+        assert lines.len() == 13
+        for line in lines {
+            let row = std.json.decode<RestoreRecording>(line)?
+            check_restored_generations(row.name, row.crash)?
+            if row.workspace is .Some(workspace) { check_restored_generations(row.name, workspace)? }
+        }
+    }
+}
+
+priv fn restore_test_services() -> Services {
+    Services {
+        buffer_ids: red.text.buffer.BufferIds.new(),
+        window_ids: red.editing.window.WindowIds.new(),
+        now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+}
+
+priv fn restore_test_editor(
+    services: Services,
+    snapshot: red.session.SessionSnapshot
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    let buffers = buffers_from_session_snapshot(services.buffer_ids, snapshot)
+    Editor.test_with_size(
+        services, 80, 24, move red.config.Config.default(), move red.theme.Theme.default(), move buffers
+    )?
+}
+
+priv fn check_restored_generations(
+    name: str,
+    recorded: RestoreGenerations
+) needs { RestoreHost, std.r#test.Asserts } fails { Error, red.session.Error, NotFound } {
+    check_restored_snapshot(name, red.session.decode_snapshot(recorded.latest)?)?
+    if recorded.previous is .Some(text) {
+        check_restored_snapshot(name, red.session.decode_snapshot(text)?)?
+    }
+}
+
+priv fn check_restored_snapshot(
+    name: str,
+    snapshot: red.session.SessionSnapshot
+) needs { RestoreHost, std.r#test.Asserts } fails { Error, NotFound } {
+    let services = restore_test_services()
+    let editor = restore_test_editor(services, snapshot)?
+    let _ = editor.restore_session_snapshot(services, snapshot)?
+    assert editor.buffers().len() == snapshot.buffers.len()
+    let indices: Map<red.text.buffer.BufferId, u64> = Map.new()
+    for i in 0..snapshot.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[i]
+        let saved: view red.session.SessionBufferSnapshot = snapshot.buffers[i]
+        indices.insert(buffer.id(), saved.index)
+        assert buffer.file == saved.path
+        assert buffer.contents() == saved.contents
+        assert buffer.is_dirty() == saved.dirty
+        assert buffer.revision() == saved.revision
+        assert buffer.saved_contents_snapshot().is_some() == saved.saved_contents.is_some()
+        if saved.saved_contents is .Some(baseline) {
+            let assert .Some(actual) = buffer.saved_contents_snapshot()
+            assert actual == baseline
+        }
+        assert std.json.encode(buffer.undo_history()) == std.json.encode(saved.undo_history)
+        assert buffer.pos.0 == saved.cursor_x
+        assert buffer.vtop + buffer.pos.1 == saved.cursor_y
+        assert buffer.vtop == saved.viewport_top
+    }
+
+    assert indices.get(current_buffer(editor.documents).id())? == snapshot.current_buffer_index
+    let layout = editor.windows().snapshot(indices).get()?
+    assert layout == expected_session_layout(name, snapshot)
+    check_restored_jumps(editor, snapshot, indices)?
+    check_restored_marks(editor.marks, snapshot, indices)?
+    assert editor.registers.values.len() == snapshot.registers.len()
+    snapshot.registers.for_each { name, saved =>
+        let assert .Some(content) = editor.registers.values.get_view(name)
+        assert content == saved
+        // Recorded numeric registers contain literal text, including newlines.
+        if name >= '0' && name <= '9' {
+            let bank = editor.input.file_vim.session.registers()
+            let assert .Some(register) = bank.get(std.text.Char(name))
+            assert register.text() == saved.text
+        }
+    }
+}
+
+// open_insertion was captured in Insert at the end of the line. Rust's
+// check_bounds in Normal stops on the final inserted character, recorded
+// by the dot mark. The remembered buffer position above stays in Insert.
+priv fn expected_session_layout(
+    name: str,
+    snapshot: red.session.SessionSnapshot
+) -> red.editing.window.WindowManagerSnapshot {
+    if name != "open_insertion" { return snapshot.window_layout.clone() }
+    let assert .Window {
+        buffer_index, vtop, vleft, skipcol, wrap, cy, scroll_lines, scroll_height, vx, ..
+    } = snapshot.window_layout.root
+    let cx = snapshot.special_marks[0].fallback.character
+    .{
+        active_window_id: snapshot.window_layout.active_window_id,
+        root: .Window { buffer_index, vtop, vleft, skipcol, wrap, cx, cy, scroll_lines, scroll_height, vx }
+    }
+}
+
+priv fn check_restored_jumps(
+    editor: Editor,
+    snapshot: red.session.SessionSnapshot,
+    indices: Map<red.text.buffer.BufferId, u64>
+) needs { std.r#test.Asserts } fails { NotFound } {
+    // The workspace recording carries only the legacy jump fields.
+    if snapshot.window_jumps.is_empty() {
+        let list = window(editor.screen).jump_list()
+        assert list.entries.len() == snapshot.jumps.len()
+        assert list.index == snapshot.jump_index
+        for i in 0..snapshot.jumps.len() {
+            check_restored_jump(list.entries[i], snapshot.jumps[i], indices)?
+        }
+        assert list.previous_context.is_none()
+    } else {
+        assert editor.windows().window_count() == snapshot.window_jumps.len()
+    }
+    for saved in snapshot.window_jumps {
+        let assert .Some(pane) = editor.windows().window_at_index(saved.window_index)
+        let list = pane.jump_list()
+        assert list.index == saved.jump_index
+        assert list.entries.len() == saved.jumps.len()
+        for i in 0..saved.jumps.len() {
+            check_restored_jump(list.entries[i], saved.jumps[i], indices)?
+        }
+        assert list.previous_context.is_some() == saved.previous_context.is_some()
+        if saved.previous_context is .Some(previous) {
+            check_restored_jump(list.previous_context.get()?, previous, indices)?
+        }
+    }
+}
+
+// All recorded jump targets have ASCII prefixes, so their grapheme columns
+// also give the scalar columns in the live fallback positions.
+priv fn check_restored_jump(
+    entry: red.editing.window.JumpEntry,
+    saved: red.session.SessionJump,
+    indices: Map<red.text.buffer.BufferId, u64>
+) needs { std.r#test.Asserts } fails { NotFound } {
+    assert indices.get(entry.buffer_id)? == saved.buffer_index.get()?
+    assert entry.char_index == saved.char_index.get()?
+    assert entry.fallback.line == saved.y
+    assert entry.fallback.character == saved.x
+}
+
+priv fn check_restored_marks(
+    marks: Marks,
+    snapshot: red.session.SessionSnapshot,
+    indices: Map<red.text.buffer.BufferId, u64>
+) needs { std.r#test.Asserts } fails { NotFound } {
+    check_buffer_marks(marks.local_marks, snapshot.local_marks, indices)?
+    check_buffer_marks(marks.special_marks, snapshot.special_marks, indices)?
+    assert marks.global_marks.len() == snapshot.global_marks.len()
+    for mark in snapshot.global_marks {
+        let assert .Some(anchor) = marks.global_marks.get_view(mark.name)
+        check_restored_anchor(anchor, mark, indices)?
+    }
+    assert marks.last_visual_selections.len() == snapshot.last_visual_selections.len()
+    for selection in snapshot.last_visual_selections {
+        let id = indices.keys_view()[selection.buffer_index]
+        let actual = marks.last_visual_selections.get(id)?
+        assert actual.anchor_at_start == selection.anchor_at_start
+        assert actual.mode == match selection.mode {
+            .Character => red.editing.Mode.Visual,
+            .Line => red.editing.Mode.VisualLine,
+            .Block => red.editing.Mode.VisualBlock
+        }
+    }
+}
+
+priv fn check_buffer_marks(
+    banks: Map<red.text.buffer.BufferId, Map<u32, EditAnchor>>,
+    saved: [red.session.SessionMark],
+    indices: Map<red.text.buffer.BufferId, u64>
+) needs { std.r#test.Asserts } fails { NotFound } {
+    let count: u64 = 0
+    for bank in banks.values_view() { count += bank.len() }
+    assert count == saved.len()
+    for mark in saved {
+        let id = indices.keys_view()[mark.buffer_index]
+        let assert .Some(bank) = banks.get_view(id)
+        let assert .Some(anchor) = bank.get_view(mark.name)
+        check_restored_anchor(anchor, mark, indices)?
+    }
+}
+
+priv fn check_restored_anchor(
+    anchor: EditAnchor,
+    saved: red.session.SessionMark,
+    indices: Map<red.text.buffer.BufferId, u64>
+) needs { std.r#test.Asserts } fails { NotFound } {
+    assert indices.get(anchor.buffer_id)? == saved.buffer_index
+    assert anchor.file == saved.file
+    assert anchor.char_index == saved.char_index
+    assert anchor.fallback == saved.fallback
+    assert (anchor.affinity is .Left) == (saved.affinity is .Left)
+}
+
+priv fn restore_recording(
+    name: str
+) -> red.session.SessionSnapshot needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, red.session.Error, NotFound } {
+    for line in std.sys.Fs.read_text("red/session/fixtures/snapshots.jsonl")?.lines() {
+        let row = std.json.decode<RestoreRecording>(line)?
+        if row.name == name { return red.session.decode_snapshot(row.crash.latest)? }
+    }
+    fail NotFound {}
+}
+
+priv fn restore_directory() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "red-restore")?
+}
+
+priv fn restore_file(index: u64, path: str, contents: str) -> red.session.SessionBufferSnapshot {
+    .{
+        index, path: .Some(path.clone()), contents: contents.clone(), saved_contents: .Some(contents.clone()),
+        dirty: false, revision: 0, cursor_x: 0, cursor_y: 0, viewport_top: 0,
+        undo_history: red.text.undo.UndoHistory.default(), disk_contents: .Some(contents.clone())
+    }
+}
+
+test "session restore repairs persisted file aliases" {
+    provide { RestoreHost } {
+        let dir = restore_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let absolute = dir.join("main.c")?
+        std.sys.write_text(absolute, "int game = 1;\n")?
+        let relative = std.path.relative(std.sys.Fs.resolve(".")?, absolute)
+        let snapshot = restore_recording("untouched")?
+        snapshot.buffers = [
+            restore_file(0, absolute, "int game = 1;\n"),
+            restore_file(1, relative, "unsaved duplicate\n")
+        ]
+        let buffers = buffers_from_session_snapshot(red.text.buffer.BufferIds.new(), snapshot)
+        assert buffers.len() == 2
+        assert buffers[0].file == .Some(absolute)
+        assert buffers[1].file.is_none()
+        assert buffers[1].is_dirty()
+        assert buffers[1].contents() == "unsaved duplicate\n"
+    }
+}
+
+test "session restore detaches symlink and hardlink duplicates even if an alias disappears" {
+    provide { RestoreHost } {
+        let dir = restore_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let original = dir.join("original.rs")?
+        let symlink = dir.join("symlink.rs")?
+        let hardlink = dir.join("hardlink.rs")?
+        std.sys.write_text(original, "original\n")?
+        std.sys.Fs.symlink(original, symlink)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(original), std.path.OsPath.from_str(hardlink))?
+        let snapshot = restore_recording("untouched")?
+        snapshot.buffers = [
+            restore_file(0, original, "original\n"),
+            restore_file(1, symlink, "unsaved symlink\n"),
+            restore_file(2, hardlink, "unsaved hardlink\n")
+        ]
+        let services = restore_test_services()
+        let editor = restore_test_editor(services, snapshot)?
+        assert editor.buffers().len() == 3
+        assert editor.buffers()[0].file == .Some(original)
+        assert editor.buffers()[1].file.is_none() && editor.buffers()[1].is_dirty()
+        assert editor.buffers()[1].contents() == "unsaved symlink\n"
+        assert editor.buffers()[2].file.is_none() && editor.buffers()[2].is_dirty()
+        assert editor.buffers()[2].contents() == "unsaved hardlink\n"
+
+        std.sys.Fs.remove(hardlink)?
+        let _ = editor.restore_session_snapshot(services, snapshot)?
+        let assert .Some(detached) = editor.notifications.recovery_issue_buffers.get_view("recovery-duplicates")
+        assert detached.len() == 2
+        assert detached.contains(editor.buffers()[1].id())
+        assert detached.contains(editor.buffers()[2].id())
+    }
+}
+
+test "session directory buffers refresh entries and retain identity after removal" {
+    provide { RestoreHost } {
+        let dir = restore_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("root")?
+        std.sys.Fs.make_dir_all(path)?
+        let file = std.path.join(path, "file.txt")
+        std.sys.write_text(file, "ordinary\n")?
+        let snapshot = restore_recording("untouched")?
+        let directory = restore_file(0, path, "./\n../\nfile.txt\n")
+        directory.directory = .Some(path.clone())
+        directory.path = .None
+        snapshot.buffers = [move directory, restore_file(1, file, "ordinary\n")]
+        let differences = red.session.detect_disk_divergence(snapshot)
+        std.sys.write_text(std.path.join(path, "after.txt"), "")?
+        let ids = red.text.buffer.BufferIds.new()
+        let buffers = buffers_from_session_snapshot(ids, snapshot)
+        assert buffers[0].contents() == "./\n../\nafter.txt\nfile.txt\n"
+        assert buffers[0].name() == path
+        assert !buffers[0].is_unnamed()
+        assert !buffers[0].is_dirty()
+        assert buffers[1].contents() == "ordinary\n"
+
+        std.sys.Fs.rename(path, dir.join("moved")?)?
+        let restored = buffers_from_session_snapshot(ids, snapshot)
+        assert restored[0].directory.is_some()
+        assert restored[0].file.is_none()
+        assert restored[0].contents().contains("Cannot read directory")
+        let expected: Vec<red.session.RecoveryDivergence> = []
+        assert differences == expected
+    }
+}
+
+// src/editor/notifications.rs checks the inbox after SaveAs and DeleteBuffer.
+// Exercise their recovery group operation directly while sessions are disabled.
+test "session recovery resolves only after every affected buffer is handled" {
+    provide { RestoreHost } {
+        let dir = restore_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("original.txt")?
+        std.sys.write_text(path, "original")?
+        let snapshot = restore_recording("untouched")?
+        snapshot.buffers = [restore_file(0, path, "original"), restore_file(1, path, "duplicate")]
+        snapshot.buffers[1].disk_contents = .Some("original")
+        std.sys.write_text(path, "changed externally")?
+        let services = restore_test_services()
+        let editor = restore_test_editor(services, snapshot)?
+        let _ = editor.restore_session_snapshot(services, snapshot)?
+        let first = editor.buffers()[0].id()
+        let second = editor.buffers()[1].id()
+        assert editor.notifications.notifications.inbox_counts(services.now.monotonic).total == 2
+        resolve_recovery_issues(mut editor.notifications, first)
+        assert editor.notifications.notifications.inbox_counts(services.now.monotonic).total == 2
+        resolve_recovery_issues(mut editor.notifications, second)
+        assert editor.notifications.notifications.inbox_counts(services.now.monotonic).total == 0
+    }
+}
+
+test "session missing and shorter disk files preserve the recovered buffer and saved baseline" {
+    provide { RestoreHost } {
+        let dir = restore_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("recovered.txt")?
+        let snapshot = restore_recording("edited_not_saved")?
+        snapshot.buffers[0].path = .Some(path.clone())
+        let services = restore_test_services()
+        for missing in [true, false] {
+            if !missing { std.sys.write_text(path, "external change\n")? }
+            let editor = restore_test_editor(services, snapshot)?
+            let differences = editor.restore_session_snapshot(services, snapshot)?
+            assert differences.len() == 1
+            assert differences[0].path == path
+            let assert .Some(warning) = editor.notifications.last_error
+            assert warning.contains("changed on disk")
+            assert warning.contains(path)
+            let buffer = current_buffer(editor.documents)
+            assert buffer.contents() == snapshot.buffers[0].contents
+            let assert .Some(saved) = buffer.saved_contents_snapshot()
+            let assert .Some(expected) = snapshot.buffers[0].saved_contents
+            assert saved == expected
+            assert buffer.is_dirty() == snapshot.buffers[0].dirty
+        }
+    }
+}
+
+test "session restore falls back to one document when a split leaf is missing" {
+    provide { RestoreHost } {
+        let snapshot = restore_recording("two_files_and_splits")?
+        let single = restore_recording("untouched")?
+        let _ = snapshot.buffers.pop()?
+        let services = restore_test_services()
+        let editor = restore_test_editor(services, snapshot)?
+        let _ = editor.restore_session_snapshot(services, snapshot)?
+        assert editor.windows().window_count() == single.window_jumps.len()
+        assert editor.windows().active_window_id() == single.window_layout.active_window_id
+        assert current_buffer(editor.documents).file == single.buffers[0].path
+        let pane = window(editor.screen)
+        assert pane.buffer_id == current_buffer(editor.documents).id()
+        assert pane.cx == single.buffers[0].cursor_x
+        assert pane.cy == single.buffers[0].cursor_y
+    }
+}
+
+test "session restore clamps cursor and jumps on shorter text and retains saved marks" {
+    provide { RestoreHost } {
+        let snapshot = restore_recording("marks_jumps_registers")?
+        let empty = restore_recording("empty_file")?
+        let services = restore_test_services()
+        let editor = restore_test_editor(services, empty)?
+        let _ = editor.restore_session_snapshot(services, snapshot)?
+        let pane = window(editor.screen)
+        assert pane.cx == empty.buffers[0].cursor_x
+        assert pane.cy == empty.buffers[0].cursor_y
+        let indices: Map<red.text.buffer.BufferId, u64> = Map.new()
+        indices.insert(pane.buffer_id, empty.buffers[0].index)
+        check_restored_marks(editor.marks, snapshot, indices)?
+        // The first recorded jump is at the only position in the empty file.
+        let list = pane.jump_list()
+        assert list.entries.len() == snapshot.jumps.len()
+        for entry in list.entries {
+            check_restored_jump(entry, snapshot.jumps[0], indices)?
+        }
+        check_restored_jump(list.previous_context.get()?, snapshot.jumps[0], indices)?
+    }
+}
+
+test "session restore keeps later phase fields and unknown plugin data" {
+    provide { RestoreHost } {
+        // The transcript comes from tests/editing.rs. The former plugin
+        // payload is from unknown_top_level_session_fields_survive_for_plugin_migration.
+        let snapshot = restore_recording("untouched")?
+        snapshot.agent_transcript = .Some("You: recover me\nAgent: retained\n")
+        snapshot.agent_session_resumable = true
+        let legacy = std.json.Value.parse(r#"{"version":1,"reviews":[1,2]}"#)?
+        snapshot.legacy_extensions.insert("former_plugin", legacy.clone())
+
+        let services = restore_test_services()
+        let editor = restore_test_editor(services, snapshot)?
+        // set_session_store belongs to the writer. Only its state is needed here.
+        editor.sessions = .Some(SessionManager {
+            config_dir: std.path.OsPath.new(), sessions_root: std.path.OsPath.new(),
+            first: .Some(.Initial), last_snapshot_at: 0,
+            position: .{ stream: .{ high: 0, low: 0, base_generation: 0 }, sequence: 0 },
+            serial: 0, revisions: red.session.Revisions.default(), positions: Map.new(),
+            saved: .None, in_flight: .None, next_ticket: 0, warning: .None,
+            extensions: SessionExtensions.default()
+        })
+        let _ = editor.restore_session_snapshot(services, snapshot)?
+        let assert .Some(manager) = editor.sessions
+        let fields: view SessionExtensions = manager.extensions
+        assert fields.panels == snapshot.panels
+        assert fields.agent_transcript == snapshot.agent_transcript
+        assert fields.agent_conversation == snapshot.agent_conversation
+        assert fields.legacy_agent_workspace == snapshot.legacy_agent_workspace
+        assert fields.agent_session_resumable == snapshot.agent_session_resumable
+        assert fields.inline_history == snapshot.inline_history
+        assert fields.plugin_extensions == snapshot.plugin_extensions
+        let assert .Some(payload) = fields.legacy_extensions.get_view("former_plugin")
+        assert payload == legacy
+    }
+}
+
+test "session legacy file and grapheme jumps agree with the recorded scalar destinations" {
+    provide { RestoreHost } {
+        let snapshot = restore_recording("marks_jumps_registers")?
+        snapshot.window_jumps.clear()
+        let recorded = snapshot.jumps.clone()
+        for jump in mut snapshot.jumps {
+            jump.buffer_index = .None
+            jump.char_index = .None
+        }
+        let services = restore_test_services()
+        let editor = restore_test_editor(services, snapshot)?
+        let _ = editor.restore_session_snapshot(services, snapshot)?
+        let pane = window(editor.screen)
+        let indices: Map<red.text.buffer.BufferId, u64> = Map.new()
+        indices.insert(pane.buffer_id, snapshot.buffers[0].index)
+        let list = pane.jump_list()
+        assert list.entries.len() == recorded.len()
+        assert list.index == snapshot.jump_index
+        for i in 0..recorded.len() { check_restored_jump(list.entries[i], recorded[i], indices)? }
+    }
+}
