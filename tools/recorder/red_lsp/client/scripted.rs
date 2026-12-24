@@ -47,7 +47,7 @@ pub(in crate::lsp::client) fn start(config: &LanguageServerConfig, root: &Path) 
 pub async fn say(server: usize, mut message: Value, to: Option<usize>) {
     let found = SERVERS.with_borrow(|servers| {
         let server = servers.as_ref()?.get(server)?;
-        Some((server.to_red.clone(), to.map(|to| server.requests.get(to - 1).copied())))
+        Some((server.to_red.clone(), to.map(|to| server.requests.get(to.checked_sub(1)?).copied())))
     });
     let Some((to_red, id)) = found else { return };
     match id {
@@ -58,6 +58,11 @@ pub async fn say(server: usize, mut message: Value, to: Option<usize>) {
     if let Err(error) = process_lsp_message(message.to_string().as_bytes(), &to_red).await {
         let _ = to_red.send(InboundMessage::ProcessingError(error)).await;
     }
+}
+
+/// How many requests red has sent to a server.
+pub fn asked(server: usize) -> usize {
+    SERVERS.with_borrow(|servers| servers.as_ref().and_then(|servers| servers.get(server)).map_or(0, |server| server.requests.len()))
 }
 
 /// The connection to a server breaks.

@@ -1,0 +1,274 @@
+// Completion candidates, filtering, selection and placement from src/ui/completion.rs.
+// Improvement 13 keeps the query in a line field and the ranked indices in ListFilter.
+namespace red.ui
+
+/// A snapshot of completion items and the selection derived from the current query.
+/// Accepting an item produces an action for the editor without changing the buffer.
+pub struct CompletionPopup {
+    priv all_items: Vec<red.lsp.CompletionResponseItem>
+    priv item_widths: Vec<u64>
+    priv items: ListFilter
+    priv filter: red.editing.LineField
+    priv viewport: SelectionViewport
+    priv selection_manually_changed: bool
+    priv anchor: Point
+    priv surface: SurfaceView
+    priv rect: ScreenRect
+    priv commit_chars: Vec<u32>
+}
+
+@derive(Copy)
+priv struct CompletionRows {
+    priv items: [red.lsp.CompletionResponseItem]
+    priv filter: view str
+    priv normalized_filter: view str
+}
+
+// Width limits exclude the border. A page moves ten rows even on a shorter surface.
+priv const MIN_INNER_WIDTH: u64 = 15
+priv const MAX_INNER_WIDTH: u64 = 78
+priv const PAGE_SIZE: u64 = 10
+
+// The label starts after one blank cell and a fixed column for the icon and gap.
+priv const LEFT_PADDING: u64 = 1
+priv const RIGHT_PADDING: u64 = 1
+priv const ICON_COLUMN_WIDTH: u64 = 2
+
+/// Installs server candidates directly against the already-typed prefix.
+/// The anchor is the cursor's cell. Without a surface, use the limits of Rust's show.
+pub fn CompletionPopup.new(
+    move items: Vec<red.lsp.CompletionResponseItem>,
+    filter: str,
+    anchor: (u64, u64),
+    surface: Option<SurfaceView>
+) -> CompletionPopup {
+    let bounds = surface ?? SurfaceView { width: std.u64.MAX, height: std.u64.MAX }
+    completion_replace_items(move items, filter, Point.new(anchor.0, anchor.1), bounds, .None)
+}
+
+/// Only a manual selection takes precedence over a new server preselection.
+pub fn CompletionPopup.update_items(
+    mut popup: CompletionPopup,
+    move items: Vec<red.lsp.CompletionResponseItem>,
+    filter: str
+) {
+    let selected: Option<view red.lsp.CompletionResponseItem> = if popup.selection_manually_changed {
+        popup.selected_item()
+    } else { .None }
+    let next = completion_replace_items(move items, filter, popup.anchor, popup.surface, selected)
+    popup = move next
+}
+
+pub fn CompletionPopup.selected_item(
+    popup: CompletionPopup
+) -> Option<view red.lsp.CompletionResponseItem> from { popup } {
+    let indices = popup.items.indices()
+    let selected = popup.viewport.selected()
+    if selected >= indices.len() { return .None }
+    popup.all_items.get_view(indices[selected])
+}
+
+pub fn CompletionPopup.is_empty(popup: CompletionPopup) -> bool {
+    popup.items.indices().is_empty()
+}
+
+pub fn CompletionPopup.bounds(popup: CompletionPopup) -> Option<ScreenRect> {
+    if popup.has_shortcut_context() { .Some(popup.rect) } else { .None }
+}
+
+pub fn CompletionPopup.has_shortcut_context(popup: CompletionPopup) -> bool {
+    !popup.is_empty() && popup.rect.width >= 2 && popup.rect.height > 2
+}
+
+/// The editor can supply its worker pool when changing the query directly.
+pub fn CompletionPopup.set_filter(mut popup: CompletionPopup, filter: str) needs { FilterWorkers } {
+    if popup.filter.text() == filter && popup.items.filtered_query is .Some(previous) && previous == filter {
+        return
+    }
+    popup.filter.set_text(filter.clone())
+    completion_refilter_parallel(mut popup)
+}
+
+pub fn CompletionPopup.move_selection(mut popup: CompletionPopup, delta: i64) {
+    if popup.is_empty() || popup.rect.height <= 2 { return }
+    let previous = popup.viewport.selected()
+    popup.viewport.move_by(delta)
+    if popup.viewport.selected() != previous { popup.selection_manually_changed = true }
+}
+
+// Borrow the old selection until the new snapshot has been ranked. This keeps
+// even a large insert text in place while comparing the three identity fields.
+priv fn completion_replace_items(
+    move items: Vec<red.lsp.CompletionResponseItem>,
+    filter: str,
+    anchor: Point,
+    surface: SurfaceView,
+    selected: Option<view red.lsp.CompletionResponseItem>
+) -> CompletionPopup {
+    let commit_chars = completion_commit_chars(items)
+    items.sort_by { a, b =>
+        (b.preselect ?? false).cmp(a.preselect ?? false)
+            .then(completion_sort_text(a).cmp(completion_sort_text(b)))
+            .then(a.label.cmp(b.label))
+    }
+    let item_widths = [completion_item_inner_width(item) for item in items]
+    let field = red.editing.LineField.new(COMPLETION_FIELD)
+    field.set_text(filter.clone())
+    let popup = CompletionPopup {
+        all_items: move items, item_widths,
+        items: ListFilter { ignore_case: true, ..ListFilter.default() }, filter: move field,
+        viewport: SelectionViewport.default(), selection_manually_changed: false,
+        anchor, surface, rect: ScreenRect.default(), commit_chars
+    }
+    completion_refilter_items(mut popup, selected)
+    popup
+}
+
+priv fn completion_commit_chars(items: [red.lsp.CompletionResponseItem]) -> Vec<u32> {
+    let chars: Vec<u32> = []
+    for item in items {
+        if item.commit_characters is .Some(values) {
+            for value in values {
+                if value.is_empty() { continue }
+                let c: u32 = value.decode_char(0).c
+                chars.push(c)
+            }
+        }
+    }
+    chars.sort()
+    chars.dedup()
+    chars
+}
+
+priv fn completion_sort_text(item: red.lsp.CompletionResponseItem) -> view str from { item } {
+    if item.sort_text is .Some(text) { text } else { item.label }
+}
+
+// Servers can prefix a label with spaces and bullet markers.
+priv fn completion_item_display_name(item: red.lsp.CompletionResponseItem) -> view str from { item } {
+    for (at, c) in item.label.char_indices() {
+        if c != 0x2022 && !std.text.is_whitespace(c) { return item.label[at..] }
+    }
+    ""
+}
+
+priv fn completion_item_inner_width(item: red.lsp.CompletionResponseItem) -> u64 {
+    let width = LEFT_PADDING + ICON_COLUMN_WIDTH + RIGHT_PADDING
+    width += display_width(completion_item_display_name(item))
+    if item.label_details is .Some(details) {
+        if details.detail is .Some(detail) { width += display_width(detail) }
+        if details.description is .Some(description) { width += display_width(description) + 1 }
+    }
+    width
+}
+
+impl FilterScorer for CompletionRows {
+    fn rank(source: Self, mut matcher: skim.Matcher, index: u64) -> Option<FilterRank> {
+        let item: view red.lsp.CompletionResponseItem = source.items[index]
+        let candidate: view str = if item.filter_text is .Some(text) {
+            text
+        } else { completion_item_display_name(item) }
+        let filter = source.filter
+        let score = matcher.score(candidate, filter)?
+
+        // ListFilter sorts classes ascending: exact, prefix, then fuzzy.
+        let class: u8 = if candidate.is_ascii() && filter.is_ascii() {
+            if candidate.eq_ignore_ascii_case(filter) { 0 }
+            else if candidate.len() >= filter.len() && candidate[..filter.len()].eq_ignore_ascii_case(filter) { 1 }
+            else { 2 }
+        } else {
+            let normalized = red.system.lowercase(candidate)
+            if normalized == source.normalized_filter { 0 }
+            else if normalized.starts_with(source.normalized_filter) { 1 }
+            else { 2 }
+        }
+        .Some(FilterRank { class, score })
+    }
+}
+
+priv fn completion_refilter_items(
+    mut popup: CompletionPopup,
+    selected: Option<view red.lsp.CompletionResponseItem>
+) {
+    let filter = popup.filter.text()
+    let normalized_filter = red.system.lowercase(filter)
+    let rows = CompletionRows { items: popup.all_items.view_of(), filter, normalized_filter }
+    refilter_serial(mut popup.items, filter, rows.items.len(), .Refine) { matcher, index =>
+        rows.rank(mut matcher, index)
+    }
+    completion_install_filter(mut popup, selected)
+}
+
+priv fn completion_refilter_parallel(mut popup: CompletionPopup) needs { FilterWorkers } {
+    let filter = popup.filter.text()
+    let normalized_filter = red.system.lowercase(filter)
+    let rows = CompletionRows { items: popup.all_items.view_of(), filter, normalized_filter }
+    popup.items.refilter(filter, rows.items.len(), .Refine, rows)
+    completion_install_filter(mut popup, .None)
+}
+
+priv fn completion_install_filter(
+    mut popup: CompletionPopup,
+    selected: Option<view red.lsp.CompletionResponseItem>
+) {
+    popup.rect = completion_recalculate_layout(popup)
+    popup.viewport = SelectionViewport.new(popup.items.indices().len(), popup.rect.height - 2)
+    completion_restore_selection(mut popup, selected)
+}
+
+priv fn completion_restore_selection(
+    mut popup: CompletionPopup,
+    selected: Option<view red.lsp.CompletionResponseItem>
+) {
+    let indices = popup.items.indices()
+    let matching_label: Option<u64> = .None
+    let preselected: Option<u64> = .None
+    for i in 0..indices.len() {
+        let item: view red.lsp.CompletionResponseItem = popup.all_items[indices[i]]
+        if selected is .Some(old) && old.label == item.label {
+            if old.sort_text == item.sort_text && old.insert_text == item.insert_text {
+                matching_label = .Some(i)
+                break
+            }
+            if matching_label.is_none() { matching_label = .Some(i) }
+        }
+        if preselected.is_none() && item.preselect == .Some(true) {
+            preselected = .Some(i)
+            if selected.is_none() { break }
+        }
+    }
+    popup.selection_manually_changed = matching_label.is_some()
+    if matching_label is .Some(row) { popup.viewport.select(row) }
+    else if preselected is .Some(row) { popup.viewport.select(row) }
+}
+
+priv fn completion_calculate_inner_width(popup: CompletionPopup) -> u64 {
+    let width = MIN_INNER_WIDTH
+    for index in popup.items.indices() {
+        width = std.num.max(width, popup.item_widths[index])
+        if width >= MAX_INNER_WIDTH { return MAX_INNER_WIDTH }
+    }
+    width
+}
+
+priv fn completion_recalculate_layout(popup: CompletionPopup) -> ScreenRect {
+    let available = if popup.surface.width == std.u64.MAX { MAX_INNER_WIDTH + 2 } else { popup.surface.width }
+    let width = std.num.max(std.num.min(completion_calculate_inner_width(popup) + 2, available), 2)
+    let label_offset = 1 + LEFT_PADDING + ICON_COLUMN_WIDTH
+    let desired_x = popup.anchor.x.saturating_sub(display_width(popup.filter.text())).saturating_sub(label_offset)
+    let x = std.num.min(desired_x, available.saturating_sub(width))
+
+    let below = popup.anchor.y.saturating_add(1)
+    let desired_height = std.num.min(popup.items.indices().len(), PAGE_SIZE) + 2
+    if popup.surface.height == std.u64.MAX {
+        return ScreenRect { x, y: below, width, height: desired_height }
+    }
+
+    let rows_below = popup.surface.height.saturating_sub(below)
+    let rows_above = popup.anchor.y
+    let above = rows_below < desired_height && rows_above > rows_below
+    let available_height = if above { rows_above } else { rows_below }
+    let height = std.num.min(desired_height, available_height)
+    let y = if above { popup.anchor.y.saturating_sub(height) } else { below }
+    ScreenRect { x, y, width, height: std.num.max(height, 2) }
+}
