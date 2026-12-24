@@ -1,10 +1,14 @@
-// Focused pane input from src/editor.rs and src/editor/keyboard_shortcuts.rs.
+// Focused pane input from src/editor.rs and src/editor/{agent_follow,keyboard_shortcuts}.rs.
+// events/runtime.blood owns paste cancellation and waiting bindings before this route.
 namespace red.editor
 
 /// Reflow, composer edits, clipboard writes and file links share this input path.
 priv bundle PanelInputServices = {
     red.plugin.PanelFrameServices, red.editing.AreaEditServices, Clipboard, red.commands.CompletionPaths
 }
+
+// The status and command lines sit below the docked panes.
+priv const PANEL_INPUT_FOOTER_ROWS: u64 = 2
 
 /// Command alias, count, local input, global mapping. Never fall through
 /// to the file on keys or paste. Disable counts in text input and row search.
@@ -14,7 +18,18 @@ priv fn resolve_panel_input(
     runtime: Option<view Services>,
     now: u64
 ) -> Option<red.config.KeyAction> needs { PanelInputServices } {
-    todo.port("src/editor.rs:14539 handle_event_unrecorded")
+    let mode = editor.screen.panels.command_mode_keymap()
+    if panel_command_mode_key_action(editor.settings.config.keys, event, mode) is .Some(action) {
+        return .Some(move action)
+    }
+    let editing = editor.screen.panels.focused_text_input_active()
+        || editor.screen.panels.focused_row_search_active()
+    if handle_repeater(mut editor.input, event, editing) { return .None }
+    if handle_panel_event(mut editor, event, runtime, now) is .Some(action) {
+        return .Some(move action)
+    }
+    let plugins: Option<view Plugins> = if runtime.is_some() { .Some(editor.plugins) } else { .None }
+    panel_global_key_action(editor.settings.config.keys, event, plugins)
 }
 
 /// Header, row search, Tab region, composer, counted transcript, then
@@ -25,19 +40,265 @@ priv fn handle_panel_event(
     runtime: Option<view Services>,
     now: u64
 ) -> Option<red.config.KeyAction> needs { PanelInputServices } {
-    todo.port("src/editor.rs:14771 handle_panel_event")
+    if event is .Key(key) && key.modifiers == tty.KeyModifiers.ALT
+        && editor.screen.panels.focused_panel_id() is .Some(id) && id == "agent-conversation"
+        && panel_follow_key(mut editor.settings, mut editor.screen.panels, mut editor.notifications, key.code, now) {
+        return .Some(.Single(.App(.Refresh)))
+    }
+    if key_string_for_event(event) is .Some(name)
+        && editor.screen.panels.header_shortcut_event(name) is .Some(header) {
+        return panel_event_key_action(move header)
+    }
+    let width = editor.screen.size.0.to_u64()
+    let height = editor.screen.size.1.to_u64().saturating_sub(PANEL_INPUT_FOOTER_ROWS)
+    if editor.screen.panels.handle_focused_row_search(event, width, height) is .Some(search) {
+        return panel_event_key_action(move search)
+    }
+    if event is .Key(key) && key.code is .Tab | .BackTab
+        && editor.screen.panels.toggle_focused_text_region(width) {
+        editor.input.repeater = .None
+        return .Some(.Single(.App(.Refresh)))
+    }
+    if runtime is .Some(host) {
+        return panel_body_input(mut editor, event, width, height, host.buffer_ids, true, now)
+    }
+    // Detached input has no process allocator. Only prompt-local buffers need IDs here.
+    panel_body_input(mut editor, event, width, height, red.text.buffer.BufferIds.new(), false, now)
+}
+
+// Alt-f works even without a preview. Alt-q/j/k only belong to an active
+// agent edit preview, which cannot exist while agents are disabled.
+priv fn panel_follow_key(
+    mut settings: Settings,
+    mut panels: red.plugin.PanelManager,
+    mut notifications: Notifications,
+    code: tty.KeyCode,
+    now: u64
+) -> bool {
+    if !(code is .Char('f')) {
+        if code is .Char('q' | 'j' | 'k') { assert red.config.disabled(.Agents) }
+        return false
+    }
+    let follow = !settings.config.agent.follow_tool_calls
+    settings.config.agent.follow_tool_calls = follow
+    let label = if follow { "Detach" } else { "Follow" }
+    panels.set_header_action_label("agent-conversation", "agent_follow", label)
+    let message = if follow {
+        "Following agent edits · Alt-f to detach"
+    } else {
+        "Follow off · Agent continues in the background"
+    }
+    set_quiet_message(mut notifications, .Some(move message), now)
+    true
+}
+
+priv fn panel_body_input(
+    mut editor: Editor,
+    event: tty.Event,
+    width: u64,
+    height: u64,
+    ids: red.text.buffer.BufferIds,
+    attached: bool,
+    now: u64
+) -> Option<red.config.KeyAction> needs { PanelInputServices } {
+    if editor.screen.panels.handle_focused_text_input(event, width, ids) is .Some(input) {
+        return panel_event_key_action(move input)
+    }
+    let count = (editor.input.repeater ?? 1).to_u64()
+    if editor.screen.panels.handle_focused_scrollback_input(event, height, width, count, ids) is .Some(input) {
+        editor.input.repeater = .None
+        return .Some(panel_scrollback_action(mut editor, move input, now))
+    }
+    match event {
+        .Key(key) => panel_key_action(mut editor, event, key, width, height, attached, now),
+        .Mouse(mouse) => panel_mouse_action(mut editor, mouse, now),
+        _ => .None,
+    }
+}
+
+priv fn panel_scrollback_action(
+    mut editor: Editor,
+    move input: red.plugin.TextPanelScrollbackInput,
+    now: u64
+) -> red.config.KeyAction needs { Clipboard } {
+    match move input {
+        .Handled => .Single(.App(.Refresh)),
+        .OpenTurnActions => .Single(.Agent(.OpenTextPanelTurnActions)),
+        .Yank(yank) => {
+            let red.plugin.TextPanelYank { text, linewise } = move yank
+            let message = if linewise {
+                "${std.num.max(text.lines_views().len(), 1)} lines yanked"
+            } else {
+                "${text.grapheme_count()} characters yanked"
+            }
+            let content = if linewise { red.editing.Content.linewise(move text) }
+                else { red.editing.Content.charwise(move text) }
+            panel_copy_content(mut editor, move content, move message, now)
+            .Single(.App(.Refresh))
+        },
+    }
+}
+
+priv fn panel_copy_content(
+    mut editor: Editor,
+    move content: red.editing.Content,
+    move message: str,
+    now: u64
+) needs { Clipboard } {
+    set_default_register(
+        editor.settings, mut editor.registers, mut editor.screen, mut editor.input.file_vim, move content
+    )
+    set_quiet_message(mut editor.notifications, .Some(move message), now)
+}
+
+priv fn panel_key_action(
+    mut editor: Editor,
+    event: tty.Event,
+    key: tty.KeyEvent,
+    width: u64,
+    height: u64,
+    attached: bool,
+    now: u64
+) -> Option<red.config.KeyAction> needs { PanelInputServices } {
+    if key.code is .Char('y' | 'Y') {
+        let all = key.code is .Char('Y')
+        if editor.screen.panels.focused_text_for_copy(all, width) is .Some(text) {
+            let message = if all { "conversation copied" } else { "answer copied" }
+            panel_copy_content(mut editor, red.editing.Content.charwise(move text), move message, now)
+            return .Some(.Single(.App(.Refresh)))
+        }
+        if !editor.screen.panels.focused_row_panel() {
+            set_legacy_message(mut editor.notifications, .Some("selected turn has no answer to copy"), now)
+            return .Some(.Single(.App(.Refresh)))
+        }
+    }
+    if key.code is .Enter && editor.screen.panels.focused_text_link_target(width) is .Some(target) {
+        return .Some(follow_text_panel_link(
+            editor.documents, mut editor.screen, mut editor.notifications, move target, now
+        ))
+    }
+    if editor.screen.panels.action_shortcut_event(event) is .Some(shortcut) {
+        return panel_event_key_action(move shortcut)
+    }
+    if key.code is .Esc {
+        editor.screen.panels.focus_editor()
+        return .Some(.Single(.App(.Refresh)))
+    }
+    let plugins: Option<view Plugins> = if attached { .Some(editor.plugins) } else { .None }
+    panel_navigation(
+        mut editor.screen.panels, editor.settings.config, event, key, width, height, plugins
+    )
+}
+
+priv fn panel_navigation(
+    mut panels: red.plugin.PanelManager,
+    config: red.config.Config,
+    event: tty.Event,
+    key: tty.KeyEvent,
+    width: u64,
+    height: u64,
+    plugins: Option<view Plugins>
+) -> Option<red.config.KeyAction> needs { red.syntax.highlighter.Queries } {
+    if key.code is .Char(' ') && key.modifiers.is_empty()
+        && panel_space_prefix(panels, config.keys, event, plugins) is .Some(prefix) {
+        return .Some(move prefix)
+    }
+    let row = panels.focused_row_panel()
+    let name = if panel_navigation_name(key, row) is .Some(local) {
+        move local
+    } else {
+        let name = key_string_for_event(event)?
+        if !(row && row_panel_prefers_key(key))
+            && panel_global_key_action(config.keys, event, plugins) is .Some(global) {
+            return .Some(move global)
+        }
+        move name
+    }
+    let handled = panels.handle_focused_key(name, height, width, config.scrolloff ?? 0)?
+    panel_event_key_action(move handled)
 }
 
 /// Plain and shifted characters reach row panels before global mappings.
 priv fn row_panel_prefers_key(event: tty.KeyEvent) -> bool {
-    todo.port("src/editor.rs:14999 row_panel_prefers_key")
+    let modified = tty.KeyModifiers.CONTROL.union(tty.KeyModifiers.ALT).union(tty.KeyModifiers.SUPER)
+        .union(tty.KeyModifiers.HYPER).union(tty.KeyModifiers.META)
+    !event.modifiers.intersects(modified) && event.code is .Char(_)
+}
+
+priv fn panel_navigation_name(key: tty.KeyEvent, row: bool) -> Option<str> {
+    let control = key.modifiers.contains(tty.KeyModifiers.CONTROL)
+    let name = match key.code {
+        .Char('h') if control && !row => "up",
+        .Up | .Char('k') => "up",
+        .Down | .Char('j') => "down",
+        .PageUp => "page_up",
+        .PageDown => "page_down",
+        .Char('b') if control => "page_up",
+        .Char('f') if control => "page_down",
+        .Char('g') => "top",
+        .Char('G') => "bottom",
+        .Char('c') if control => "interrupt",
+        .Char('r') if row && control => "Ctrl-r",
+        .Char('H') if row => "history",
+        .Char('N') => "new",
+        .Char('a' | 'i') if key.modifiers.is_empty() && !row => "composer_focus",
+        .Char('x') if !row => "clear",
+        .Left | .Char('h') => "collapse",
+        .Right | .Char('l') => "expand",
+        .Enter => "activate",
+        .Char(' ') => "toggle",
+        .Char('q') => "close",
+        .Char('R') => "refresh",
+        _ => return .None,
+    }
+    .Some(move name)
+}
+
+priv fn panel_space_prefix(
+    panels: red.plugin.PanelManager,
+    keys: red.config.Keys,
+    event: tty.Event,
+    plugins: Option<view Plugins>
+) -> Option<red.config.KeyAction> {
+    if panels.focused_text_panel_has_composer() && !panels.focused_text_input_active() {
+        let prefix = panel_global_key_action(keys, event, plugins)?
+        if prefix is .Nested(_) { return .Some(move prefix) }
+        return .None
+    }
+
+    // A tree keeps single-key activation unless Space leads to its own command.
+    let id = panels.focused_panel_id()?
+    if id != "neotree" { return .None }
+    let host = plugins?
+    let prefix = panel_global_key_action(keys, event, plugins)?
+    let .Nested(bindings) = move prefix else { return .None }
+    let tree: std.BTreeMap<str, red.config.KeyAction> = std.BTreeMap.new()
+    while bindings.pop_first() is .Some((key, action)) {
+        if action is .Single(.Plugins(.PluginCommand(command)))
+            && plugin_command_owner(host, command) is .Some(owner) && owner == "neotree" {
+            tree.insert(move key, move action)
+        }
+    }
+    if tree.is_empty() { .None } else { .Some(.Nested(move tree)) }
 }
 
 /// Give enabled owned actions and non-reference keys a Surface target.
 priv fn focused_panel_shortcuts(
     panels: red.plugin.PanelManager
 ) -> (str, Vec<red.ui.ShortcutEntry>) {
-    todo.port("src/editor/keyboard_shortcuts.rs:68 open_keyboard_shortcuts")
+    let context = panels.shortcut_context()
+    let actions = panels.surface_actions()
+    let entries = red.ui.ShortcutEntry.from_actions(context, actions)
+    let index: u64 = 0
+    for action in actions {
+        if !action.enabled { continue }
+        if panels.owns_surface_action(action.id)
+            || (action.priority != .Reference && action.event().is_some()) {
+            entries[index].target = .Some(.Surface(action.id.clone()))
+        }
+        index += 1
+    }
+    (move context, move entries)
 }
 
 /// Try the owned action before replaying its key through handle_panel_event.
@@ -47,5 +308,14 @@ priv fn activate_panel_shortcut(
     runtime: Option<view Services>,
     now: u64
 ) -> Option<red.config.KeyAction> needs { PanelInputServices } {
-    todo.port("src/editor/keyboard_shortcuts.rs:151 handle_keyboard_shortcuts_event")
+    if editor.screen.panels.activate_surface_action(id) is .Some(event)
+        && panel_event_key_action(move event) is .Some(action) {
+        return .Some(move action)
+    }
+    for action in editor.screen.panels.surface_actions() {
+        if action.id == id && action.enabled {
+            return handle_panel_event(mut editor, action.event()?, runtime, now)
+        }
+    }
+    .None
 }
