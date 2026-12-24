@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at noon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at 3 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -10,15 +10,24 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
-**Phase 11, first parts:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`.
+**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". On branch `phase-11`, which also holds `phase-6-hover`. The panels are done, and the editor's side is written and gets its tests.
 
-- `red/onboarding/`, later `red/ui/{learn,welcome,whats_new}/` and `red/editor/onboarding/`
+- `red/onboarding/`, `red/ui/onboarding/`, `red/editor/onboarding/` (new), `red/ui/{dialogs,ui}.blood` and `red/ui/markdown/renderer.blood`
+- A few lines each in `red/editor`: `construct`, `interactive_turns`, `run_loop`, `service_background`, `state/{editor,screen,services}`, `actions/{dispatch,execute,pickers}`, `edit/blocks`, `input/modes`, `panes/layout`, `prompt/{commands,ex_commands}`, `rendering/{frame,motion,splash}`, `session/snapshot`, `detached/core`
+- `red/startup.blood`, `red/program_{hosts,sessions}.blood`, `red/cli.blood` and `red/config/later.blood`
 - `red/assets/bundled/release/` (new) with its lines in `bundled.blood` and `files.c`, one field in `red/system/download.blood`
 - `tools/recorder/`: `whats_new.rs` and `red_parts/onboarding.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`
 
+**For everybody: the port moves to Blood 0.0.22.** The branch `blood-0.0.22` is ready and waits until the jail has that version. Once it's on `main`:
+
+- **On the branch now:** single lines in `red/editor/{session,edit,actions,plugins,rendering,detached}`, `red/editor/{file_vim,service_background}.blood`, `red/session/journal`, `red/system/children`, `red/syntax/live.blood`, `red/text/{buffer,undo}`, `red/ui/confirmation` and `red/plugin/{overlay,registry}`.
+- **Merge `main` at your next good point.** Codex workers that still run on 0.0.20 finish first. Your first build takes longer, because Blood's caches start over.
+- **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
+- **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
+
 **For everybody: `red/assets/files.c` looks different now,** because `make-embed` changed (5e8a0531). If it conflicts in a merge, take either side and run `pkg/embed/make-embed -o red/assets/files.c bundled` again.
 
-**Phase 9, "Detach".** `--attach` and `--stop` work, also with a session that Rust red keeps. The part that keeps the editor without a terminal is written and connected, but its core is still missing, so `--detach` fails for now. Ada writes the core.
+**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. It's reviewed and on `main` (5f8eaf7d). What's missing: the comparison of speed on a quiet Mac. The test that closes the terminal at random points comes with `phase-11`.
 
 - `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
 - **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
@@ -60,6 +69,10 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **With pictures switched off, a picture's text no longer says "not found" or "unsupported image".** The plan says that nothing gets read from disk then (improvement 19), and without reading, nobody knows. The recorder's copy of Rust red follows the same rule, so five recordings with pictures off changed (68b17153).
 - **Quitting the editor inside an attached session ends without an error.** Rust red's client says `Broken pipe` and ends with status 1, because nobody tells it that the session is over. The port's owner does.
 - **Files given to `--detach` can't be mistaken for options.** Rust red passes them on as they are, so a file named `plugin` would start something else.
+- **A session without a terminal shows Markdown pictures as blocks,** as Rust red does, because it can't know what the terminal of its next client can draw. Commit 21606cb4.
+- **`tools/check-sessions` reads the screen while it types,** as a terminal does. It used to type first, and then both sides waited for each other. No check got looser. Commit 8281feec.
+- **OpenAI refused Ada's review of the detached session's owner** as a possible security risk. I didn't send it again in other words. A separate Claude that hadn't seen my reasoning reviewed it instead. It found no way to lose text, hang for good or get in without the token. Its three findings are fixed: big frames left in pieces with a pause after each, a session that was ending used a whole processor core for up to 5 seconds if its client had stalled, and a crashed client recommended `--resume` although the session went on.
+- **`tools/test-parts` lets a part use 18 GB instead of 15.** Compiling five files of `red/editor` needs slightly more than 15 now. The limit only stops a program that runs away. The time limits stay.
 
 ## New bugs in your installed red
 
@@ -78,7 +91,7 @@ They also wait in `QUESTIONS.md`.
 
 ## In short
 
-- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** the editor draws Markdown and moves in it, with tables, hidden markup, folded front matter, formulas, task lists and the outline. Links can be followed. All 223 Markdown recordings pass. Pictures are being connected. Mermaid diagrams stay as text for now. **Phase 9, "Detach", is running too:** see above.
+- **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** the editor draws Markdown and moves in it, with tables, hidden markup, folded front matter, formulas, task lists and the outline. Links can be followed. All 223 Markdown recordings pass. Pictures are being connected. Mermaid diagrams stay as text for now. **Phase 9, "Detach", is almost finished, and phase 11 is running:** see above. Completion works too, from Port syntax, and its Linux run passed.
 - **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It works from any folder, and so does `blood run` inside `red/`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 

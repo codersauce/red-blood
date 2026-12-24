@@ -22,6 +22,9 @@ pub linear struct DetachedEditorCore {
     priv cursor_state: red.ui.CursorState
     priv stopped: bool
     priv pending_paste: str
+    priv unpresented: Set<u64> = Set.new()
+    priv more_replies: bool = true
+    priv turn_time: red.config.NotificationTime
 }
 
 /// The owner lends its worker hosts. A fixture supplies local layers without a socket or tty.
@@ -55,7 +58,7 @@ pub fn DetachedEditorCore.service_background(
     mut core: DetachedEditorCore,
     mut services: Services
 ) needs { DetachedTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:2244 service_background")
+    run_detached_turn(mut core, .Background, mut services)?
 }
 
 /// Advance terminal-independent background work while no client is attached.
@@ -66,7 +69,12 @@ pub fn DetachedEditorCore.tick(
     mut core: DetachedEditorCore,
     mut services: Services
 ) -> Option<red.session.ipc.RenderDelta> needs { DetachedTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:2439 tick")
+    let generation = core.render_generation
+    core.service_background(mut services)?
+    if generation == core.render_generation { return .None }
+    let delta = finish_detached_render(mut core)?
+    for patch in delta.lines { let _ = core.unpresented.insert(patch.row) }
+    .Some(move delta)
 }
 
 pub fn DetachedEditorCore.stopped(core: DetachedEditorCore) -> bool {
@@ -86,8 +94,8 @@ pub fn DetachedEditorCore.test_rpc_command_pending(core: DetachedEditorCore, own
 pub fn DetachedEditorCore.persist(
     mut core: DetachedEditorCore,
     services: Services
-) needs { SessionStorage } {
-    todo.port("src/editor.rs:2473 persist")
+) needs { SessionStorage, red.syntax.highlighter.Queries } {
+    finish_session_writes(mut core.editor, services)
 }
 
 /// Prepares a pending release modal only after a client authenticates.
@@ -95,7 +103,10 @@ pub fn DetachedEditorCore.prepare_startup_whats_new(
     mut core: DetachedEditorCore,
     mut services: Services
 ) -> bool needs { DetachedTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:2512 prepare_startup_whats_new")
+    if !red.editor.prepare_startup_whats_new(mut core.editor) { return false }
+    paint_detached(mut core, services)
+    let _ = finish_detached_render(mut core)?
+    true
 }
 
 /// Opens fresh-install onboarding only after a detached client authenticates.
@@ -103,14 +114,18 @@ pub fn DetachedEditorCore.prepare_startup_welcome(
     mut core: DetachedEditorCore,
     mut services: Services
 ) -> bool needs { DetachedTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:2522 prepare_startup_welcome")
+    if !red.editor.prepare_startup_welcome(mut core.editor) { return false }
+    paint_detached(mut core, services)
+    let _ = finish_detached_render(mut core)?
+    true
 }
 
 /// Claims the version only after its first frame reaches an attached client.
 pub fn DetachedEditorCore.mark_whats_new_presented(
     mut core: DetachedEditorCore
 ) needs { DetachedTurn } {
-    todo.port("src/editor.rs:2532 mark_whats_new_presented")
+    if red.config.disabled(.ReleaseNotes) { return }
+    todo.port("src/editor.rs:4098 mark_whats_new_presented")
 }
 
 /// Starts exposure only for the exact frame successfully sent to a client.
@@ -119,10 +134,20 @@ pub fn DetachedEditorCore.mark_frame_presented(
     revision: u64,
     now: red.config.NotificationTime
 ) {
-    todo.port("src/editor.rs:2537 mark_frame_presented")
+    core.client_clipboard.set_attached(true)
+    core.editor.notifications.notification_client_attached = true
+    if revision != core.revision {
+        core.editor.notifications.notification_exposure = .None
+        return
+    }
+    core.unpresented.clear()
+    notification_frame_presented(
+        mut core.editor.notifications, core.editor.screen, core.editor.input.mode, now.monotonic
+    )
 }
 
 pub fn DetachedEditorCore.client_disconnected(mut core: DetachedEditorCore) {
+    core.clear_pending_paste()
     core.client_clipboard.set_attached(false)
     core.editor.client_disconnected()
 }
@@ -133,21 +158,105 @@ pub fn DetachedEditorCore.shutdown(
     move core: DetachedEditorCore,
     services: Services
 ) needs { DetachedTurn } {
-    todo.port<()>("src/editor.rs:2561 shutdown")
-    let DetachedEditorCore { runtime, client_clipboard, .. } = move core
+    let DetachedEditorCore { editor, embedded, runtime, client_clipboard, .. } = move core
+    let provider = red.system.clipboard.ClipboardProvider.from_client(client_clipboard.share())
+    if embedded {
+        shutdown_with_plugins(mut editor, mut runtime, services)
+    } else {
+        provide { Clipboard.Live(provider) } { shutdown_with_plugins(mut editor, mut runtime, services) }
+    }
+    red.system.clipboard.ClipboardProvider.close(move provider)
     red.plugin.Runtime.close(move runtime)
     red.system.clipboard.ClientClipboard.close(move client_clipboard)
 }
 
-// Install Clipboard.Live with a shared client handle unless embedded. Initialize
-// plugins, open LSP and commit the first draw before start_session_after_draw.
+/// Workers signal the owner's existing reader_wake. No terminal size poll is
+/// needed. A bounded drain must run again even if worker wakes coalesced.
+pub fn DetachedEditorCore.next_deadline(core: DetachedEditorCore, now: u64) -> Option<u64> {
+    if core.more_replies || core.stopped { return .Some(now) }
+    let next = std.num.min(
+        editor_deadline(core.editor, core.turn_time),
+        plugin_deadline(core.editor, core.runtime, core.turn_time.monotonic)
+    )
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
 priv fn initialize_detached_core(
     move editor: Editor,
     embedded: bool,
     mut services: Services
 ) -> DetachedEditorCore needs { DetachedTurn } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:2203 initialize")
+    editor.screen.output.terminal_output_enabled = false
+    editor.notifications.notification_exposure = .None
+    // There is no terminal to ask, but its environment tells whether blocks can show a picture.
+    if editor.settings.config.markdown_images != .Off {
+        editor.markdown.images = .Some(Box.new(ImageRuntime.new(interactive_image_hints())))
+    }
+    let runtime = create_plugin_runtime(editor) catch { error => {
+        editor.shutdown(services)
+        fail error
+    } }
+    let client_clipboard = red.system.clipboard.ClientClipboard.new()
+    let provider = red.system.clipboard.ClipboardProvider.from_client(client_clipboard.share())
+    defer red.system.clipboard.ClipboardProvider.close(move provider)
+    let started = if embedded {
+        try start_detached_editor(mut editor, mut runtime, services)
+    } else {
+        provide { Clipboard.Live(provider) } { try start_detached_editor(mut editor, mut runtime, services) }
+    }
+    errdefer red.system.clipboard.ClientClipboard.close(move client_clipboard)
+    errdefer red.plugin.Runtime.close(move runtime)
+    let (frame, painter) = (move started)?
+    let grid = detached_grid(editor)
+    let width = grid.width
+    let rows = render_text_rows(grid)
+    let row_spans = render_styled_rows(grid, editor.themes.theme.style)
+    let cursor = detached_cursor(editor)
+    let cursor_state = editor.terminal_cursor_state()
+    DetachedEditorCore {
+        editor: move editor, embedded, runtime: move runtime, client_clipboard: move client_clipboard,
+        frame: move frame, painter: move painter, rows: move rows, row_spans: move row_spans,
+        revision: 0, render_generation: 0, serialized_render_generation: 0, serialized_width: width,
+        cursor, cursor_state, stopped: false, pending_paste: "", turn_time: services.now
+    }
 }
 
-// TEMPORARY until Ada's core is merged.
-pub fn DetachedEditorCore.next_deadline(core: DetachedEditorCore, now: u64) -> Option<u64> { .Some(now) }
+priv fn start_detached_editor(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) -> (Frame, Painter) needs { DetachedTurn } fails { Error } {
+    errdefer shutdown_with_plugins(mut editor, mut runtime, services)
+    initialize_plugins(mut editor, mut runtime, services)?
+    if active_buffer(editor.documents) is .Some(buffer) {
+        if learn_uri(mut editor.servers, buffer)? is .Some(uri) {
+            open_server_document(mut editor.servers, buffer, uri) catch {
+                error => fail Error { message: error.message() }
+            }
+        }
+    }
+    let (width, height) = editor.screen.size
+    let frame = Frame.new(services.now)
+    let painter = Painter.new(width.to_u64(), height.to_u64())
+    let _ = settle_editor_view(mut editor)
+    editor.screen.force_full_redraw = true
+    editor.prepare_frame(mut frame, services.now, services.images)
+    editor.paint_headless(frame, mut painter)
+    if editor.sessions.is_some() { start_session_after_draw(mut editor, services)? }
+    (move frame, move painter)
+}
+
+priv fn detached_grid(editor: Editor) -> view red.ui.RenderBuffer from { editor } {
+    let assert .Some(grid) = editor.screen()
+    grid
+}
+
+priv fn prepare_startup_whats_new(mut editor: Editor) -> bool {
+    if red.config.disabled(.ReleaseNotes) { return false }
+    todo.port("src/editor.rs:4091 prepare_startup_whats_new")
+}
+
+priv fn prepare_startup_welcome(mut editor: Editor) -> bool {
+    if red.config.disabled(.Welcome) { return false }
+    todo.port("src/editor.rs:4133 prepare_startup_welcome")
+}
