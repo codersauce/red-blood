@@ -101,11 +101,6 @@ pub fn questions(root: &Path) -> anyhow::Result<()> {
                 continue;
             }
         };
-        if ["photo.jpg", "gray.png"].contains(&name.as_str()) {
-            // Decoders round these differently, so all bytes are here to measure by how much.
-            let pixels = base64::engine::general_purpose::STANDARD.encode(&image.rgba);
-            asked.push(json!(["pixels", name, [json!(image.width), json!(image.height), json!(pixels)]]));
-        }
         asked.push(json!(["decode", name, [image.width, image.height, checksum(&image.rgba)]]));
         for (width, height) in [(1, 1), (2, 40), (7, 5), (20, 20), (33, 90), (64, 32), (119, 39), (200, 130), (500, 300)] {
             let pixels = resample_rgba(&image, width, height);

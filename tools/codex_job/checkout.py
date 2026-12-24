@@ -92,9 +92,9 @@ def run_sandboxed(script, folder, log):
     script = ('export PATH="$HOME/.blood/bin:$PATH"\n'
               f'export BLOOD_PKG_CACHE="$(git rev-parse --show-toplevel)/{BLOOD_PACKAGES}"\n{script}')
     with log.open("wb") as out:
-        # `limited` also ends anything the script left running, such as a program stuck in a loop.
+        # With `nice`, the user's own commands go first. `limited` also ends anything the script left running, such as a program stuck in a loop.
         status = subprocess.run(
-            [ROOT / "tools/limited", "--gb", str(CHECK_GB), "--seconds", str(CHECK_MINUTES * 60), "--",
+            ["nice", "-n", "10", ROOT / "tools/limited", "--gb", str(CHECK_GB), "--seconds", str(CHECK_MINUTES * 60), "--",
              "codex", "sandbox", "-P", ":workspace", "--", "sh", "-c", script],
             cwd=folder, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
         ).returncode

@@ -83,6 +83,7 @@ priv fn run_with_plugins(
         fail error
     } }
     defer red.plugin.Runtime.close(move runtime)
+    runtime.set_logger(trace.logger.share())
     let result = try run_interactive(mut editor, mut runtime, mut services, mut trace)
     let startup = trace.startup.take()
     finish_span(trace, move startup)
@@ -167,7 +168,7 @@ priv fn run_interactive(
 
         if !more && pending.is_empty() {
             let deadline = std.num.min(
-                next_deadline(editor, services.now, last_size_check), plugin_deadline(runtime, services.now.monotonic)
+                next_deadline(editor, services.now, last_size_check), plugin_deadline(editor, runtime, services.now.monotonic)
             )
             let wait = deadline.saturating_sub(InputSource.now().monotonic)
             let .Some(event) = InputSource.read(wait)? else { continue }
@@ -327,6 +328,9 @@ priv fn finish_with_plugins(
     let restored = try editor.cleanup()
     finish_span(trace, move restore)
     let shutdown = start_span(trace, "shutdown:services")
+    // Older entries of the history go first, because plugins write to the same file.
+    flush_command_history(mut editor.prompt.preferences)
+    submit_preferences(mut editor)
     before_plugin_exit(mut editor, mut runtime, services)
     save_on_shutdown(mut editor, services)
     deactivate_plugins(mut editor, mut runtime)
@@ -370,26 +374,17 @@ priv fn stop_services(mut editor: Editor, services: Services) needs { Workers } 
 
 /// Invalidate even on a same-size resize event. Publish settled geometry and
 /// service changes without painting.
-priv fn publish_resize(
-    mut editor: Editor,
-    services: Services
-) needs { ActionServices } fails { Error } {
+priv fn publish_resize(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
     invalidate_terminal_render_state(mut editor.screen, mut editor.changes)
     // NotifyPlugins also ends Vimlet's insert transaction before dispatch.
     if file_inserting(editor.input.file_vim) { leave_file_insert(mut editor.input) }
     // Rust tells the plugins with an action. Each starts by clearing these two, and ends with a bounds check.
     editor.screen.half_page_keeps_screen_row = false
     set_legacy_message(mut editor.notifications, .None, services.now.monotonic)
-    let _ = check_bounds(
-        editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout,
-        editor.selection, mut editor.screen
-    )
+    let _ = check_editor_bounds(mut editor)
     let _ = settle_editor_view(mut editor)
-    if plugins_attached(editor.plugins) {
-        note_plugin_resize(mut editor)
-    } else {
-        editor.service_background(services)?
-    }
+    if plugins_attached(editor.plugins) { note_plugin_resize(mut editor) }
+    else { editor.service_background(services)? }
 }
 
 /// Unlike an explicit resize event, skip an unchanged size sample.
@@ -408,7 +403,7 @@ priv fn reconcile_observed_terminal_size(
 }
 
 /// Improvement 7. Consume the request, restore before SIGSTOP, reenter on resume,
-/// refresh the clocks and size, and invalidate even if the grid is unchanged.
+/// and refresh the clocks and size. Without a new size it's no resize, so an insertion goes on.
 priv fn suspend_interactive(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
@@ -421,10 +416,7 @@ priv fn suspend_interactive(
     JobControl.suspend()?
     reenter_terminal(mut editor.screen, mut editor.themes, mut editor.dialogs, mut editor.changes)?
     services.now = InputSource.now()
-    if !reconcile_observed_terminal_size(mut editor, mut runtime, Terminal.size()?, services, mut trace)? {
-        publish_resize(mut editor, services)?
-        settle_plugin_input(mut editor, mut runtime, services)?
-    }
+    let _ = reconcile_observed_terminal_size(mut editor, mut runtime, Terminal.size()?, services, mut trace)?
 }
 
 /// The first turn starts after the invoking key's action scope unwinds.
@@ -443,7 +435,7 @@ priv fn replay_macro_turn(
     }
     let result = try {
         let more = run_macro_slice(mut editor, mut runtime, mut pending, mut services)?
-        if more {
+        if more && !editor.screen.output.suspend_requested {
             red.system.perf.increment(trace.perf, "edit:replay_slices", 1)
             publish_plugin_replay_slice(mut editor, mut runtime, services)?
             present_frame(mut editor, mut frame, mut painter, services.now, mut trace)?
@@ -487,6 +479,8 @@ priv fn run_macro_slice(
         }
         if !played { break }
         deliver_plugin_notes(mut editor, mut runtime, services)?
+        // The loop suspends red and finishes this key's mapping before the next key.
+        if editor.screen.output.suspend_requested { return true }
         services.now = InputSource.now()
         match macro_checkpoint(mut editor.changes, services.now.monotonic) {
             .Continue => {},

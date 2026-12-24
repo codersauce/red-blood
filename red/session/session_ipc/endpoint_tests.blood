@@ -1,0 +1,290 @@
+// Endpoint tests from src/headless/mod.rs and recordings of src/session_ipc/endpoint.rs.
+namespace red.session.ipc
+
+priv bundle EndpointTest = { BindEndpoint, std.sys.SystemStdio }
+
+// Relative paths keep a long checkout prefix out of sockaddr_un.
+priv fn endpoint_temp() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "endpoint")?
+}
+
+priv fn endpoint_root(dir: std.r#test.TempDir) -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.path.OsPath.from_str(std.path.relative(std.sys.Fs.resolve(".")?, dir.path()))
+}
+
+// Native tests report an opaque error tag for a propagated endpoint failure.
+// Include the path and OS error when a host refuses a local socket.
+priv fn expect_owner(
+    root: std.path.OsPath,
+    name: str
+) -> BoundSession needs { EndpointTest } fails { Error } {
+    bind_session(root, name) catch {
+        error => {
+            std.sys.Stdio.eprintln("bind_session ${root.to_str_lossy()}/$name: ${error.message}")
+            fail error
+        }
+    }
+}
+
+priv fn expect_listener(
+    path: std.path.OsPath
+) -> std.os.Fd needs { std.os.Libc, std.sys.Stdio } fails { std.Malformed, std.os.Errno } {
+    let socket = path.to_str()?
+    std.os.unix_listen(socket, 8) catch {
+        error => {
+            std.sys.Stdio.eprintln("unix_listen $socket: ${endpoint_errno(error).message}")
+            fail error
+        }
+    }
+}
+
+priv fn bind_error(
+    directory: std.path.OsPath,
+    name: str
+) -> str needs { BindEndpoint } fails { std.sys.IoError } {
+    let unexpected = bind_session(directory, name) catch { error => return error.message.clone() }
+    BoundSession.close(move unexpected)?
+    assert false
+    ""
+}
+
+test "a_second_owner_cannot_replace_incomplete_rendezvous_files" {
+    provide { EndpointTest } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let paths = SessionPaths.new(root, "writing-pid")?
+        {
+            let owner = expect_owner(root, "writing-pid")?
+            defer BoundSession.close(move owner)?
+            std.sys.Fs.remove_os(paths.pid)?
+            assert bind_error(root, "writing-pid")? == "detach session `writing-pid` is already running"
+            assert std.sys.Fs.read_text(paths.token.to_str()?)? == owner.token()
+            std.sys.Fs.close(std.sys.Unix.connect(paths.socket.to_str()?)?)?
+        }
+
+        let retry = expect_owner(root, "writing-pid")?
+        defer BoundSession.close(move retry)?
+        std.sys.Fs.close(std.sys.Unix.connect(paths.socket.to_str()?)?)?
+    }
+}
+
+test "stale_private_files_are_recreated_without_following_symlinks" {
+    provide { EndpointTest } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let target = dir.join("outside-token")?
+        std.sys.write_text(target, "leave-me-alone")?
+        let paths = SessionPaths.new(root, "stale")?
+        std.sys.Fs.symlink(target, paths.token.to_str()?)?
+        std.sys.write_text(paths.pid.to_str()?, "not-a-pid")?
+        endpoint_chmod(paths.pid, 0o666)?
+
+        let session = expect_owner(root, "stale")?
+        defer BoundSession.close(move session)?
+        assert std.sys.Fs.read_text(target)? == "leave-me-alone"
+        assert std.sys.Fs.stat_os(paths.token)?.kind == .File
+        assert std.sys.Fs.stat_os(paths.token)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat_os(paths.pid)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat_os(paths.socket)?.mode & 0o777 == 0o600
+    }
+}
+
+test "a_live_but_unrelated_pid_does_not_keep_a_stale_detach_socket_active" {
+    provide { EndpointTest, std.sys.SystemProcess } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let paths = SessionPaths.new(root, "stale-owner")?
+        let stale_listener = expect_listener(paths.socket)?
+        defer std.sys.Fs.close(move stale_listener)?
+        let child = std.sys.spawn_stdin(std.sys.command("/bin/cat"))?
+        defer std.sys.PipeChild.abort(move child)
+        assert child.pid() != std.os.current_pid()
+        assert process_is_alive(child.pid().to_i32())
+        std.sys.write_text(paths.token.to_str()?, "stale-token")?
+        std.sys.write_text(paths.pid.to_str()?, "${child.pid()}")?
+
+        assert !session_is_active(root, "stale-owner")?
+        let replacement = expect_owner(root, "stale-owner")?
+        defer BoundSession.close(move replacement)?
+        assert session_is_active(root, "stale-owner")?
+    }
+}
+
+test "crashed owner leaves socket and credentials but cannot keep the name" {
+    provide { EndpointTest } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let paths = SessionPaths.new(root, "x")?
+        let listener = expect_listener(paths.socket)?
+        std.sys.Fs.close(move listener)?
+        std.sys.write_text(paths.pid.to_str()?, "${std.os.current_pid()}")?
+        std.sys.write_text(paths.token.to_str()?, "old")?
+        assert !session_is_active(root, "x")?
+        {
+            let owner = expect_owner(root, "x")?
+            defer BoundSession.close(move owner)?
+            assert owner.token() != "old"
+            assert any_session_active(root)?
+            std.sys.write_text(paths.pid.to_str()?, "　+${std.os.current_pid()}　")?
+            assert session_is_active(root, "x")?
+        }
+        assert !any_session_active(root)?
+        assert !any_session_active(root.join_str("missing"))?
+        let entries = std.sys.Fs.list(root.to_str()?)?
+        assert entries.len() == 1
+        assert entries[0].name == "x.lock"
+    }
+}
+
+test "directory permissions precede name validation but never follow a directory link" {
+    provide { EndpointTest } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let link = root.join_str("link")
+        std.sys.Fs.symlink(".", link.to_str()?)?
+        endpoint_chmod(root, 0o755)?
+        assert bind_error(link, "x")? == "detach session directory must not be a symlink"
+        assert std.sys.Fs.stat_os(root)?.mode & 0o777 == 0o755
+        assert bind_error(root, "")? == "detach session names may contain only letters, numbers, dash, underscore, and dot"
+        assert std.sys.Fs.stat_os(root)?.mode & 0o777 == 0o700
+    }
+}
+
+test "a linked lock prevents binding and stale socket and PID links are replaced" {
+    provide { EndpointTest } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let target = dir.join("target")?
+        std.sys.write_text(target, "keep")?
+        let lock = root.join_str("x.lock")
+        std.sys.Fs.symlink(target, lock.to_str()?)?
+        assert !bind_error(root, "x")?.is_empty()
+        assert std.sys.Fs.read_text(target)? == "keep"
+        std.sys.Fs.remove_os(lock)?
+
+        for suffix in ["sock", "pid"] {
+            std.sys.Fs.symlink(target, root.join_str("x.$suffix").to_str()?)?
+            let owner = expect_owner(root, "x")?
+            defer BoundSession.close(move owner)?
+            assert session_is_active(root, "x")?
+            assert std.sys.Fs.read_text(target)? == "keep"
+        }
+    }
+}
+
+test "a writerless FIFO cannot establish ownership" {
+    provide { EndpointTest, std.sys.SystemProcess } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        for suffix in ["pid", "token"] {
+            let owner = expect_owner(root, "x")?
+            defer BoundSession.close(move owner)?
+            let path = root.join_str("x.$suffix")
+            std.sys.Fs.remove_os(path)?
+            let cmd = std.sys.command("mkfifo")
+            cmd.args = [path.to_str()?]
+            cmd.timeout_ns = 5_000_000_000
+            assert std.sys.run_bytes(cmd, 4096)?.status == .Code(0)
+            // Rust needs a writer to finish the PID check. The port must not wait.
+            assert !session_is_active(root, "x")?
+        }
+    }
+}
+
+test "socket length includes the directory and is checked after claiming the name" {
+    provide { EndpointTest } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path()).join_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        assert bind_error(root, "x")? == "path must be shorter than SUN_LEN"
+        assert std.sys.Fs.stat_os(root.join_str("x.lock"))?.kind == .File
+    }
+}
+
+// Neither contender may drop its claim until both attempts have completed.
+priv fn compete_for_name(
+    root: std.path.OsPath,
+    barrier: std.sync.Barrier
+) -> bool needs { BindEndpoint } fails { Error } {
+    let _ = barrier.wait()
+    let outcome = try bind_session(root, "x")
+    let _ = barrier.wait()
+    match move outcome {
+        .Ok(owner) => {
+            BoundSession.close(move owner) catch { error => fail endpoint_io(error) }
+            true
+        }
+        .Err(error) => {
+            if error.message != "detach session `x` is already running" { fail error }
+            false
+        }
+    }
+}
+
+test "simultaneous owners cannot both claim a session" {
+    provide { EndpointTest, std.tasks.PoolTasks } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let barrier = std.sync.Barrier.new(2)
+        scope {
+            let worker = fork { try compete_for_name(root, barrier) }
+            let first = try compete_for_name(root, barrier)
+            let second = std.tasks.Task.join_ok(move worker)
+            if first is .Err(error) { std.sys.Stdio.eprintln(error.message) }
+            if second is .Err(error) { std.sys.Stdio.eprintln(error.message) }
+            assert first? != second?
+        }
+    }
+}
+
+test "a live matching socket protects the name even without a lock" {
+    provide { EndpointTest } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let paths = SessionPaths.new(root, "x")?
+        let listener = expect_listener(paths.socket)?
+        defer std.sys.Fs.close(move listener)?
+        std.sys.write_text(paths.pid.to_str()?, "${std.os.current_pid()}")?
+        std.sys.write_text(paths.token.to_str()?, "old")?
+        endpoint_chmod(paths.token, 0o666)?
+        assert session_is_active(root, "x")?
+        assert bind_error(root, "x")? == "detach session `x` is already running"
+        assert std.sys.Fs.read_text(paths.token.to_str()?)? == "old"
+    }
+}
+
+test "failure unlinking the token leaves the PID intact and releases the claim" {
+    provide { EndpointTest } {
+        let dir = endpoint_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = endpoint_root(dir)?
+        let paths = SessionPaths.new(root, "x")?
+        let listener = expect_listener(paths.socket)?
+        std.sys.Fs.close(move listener)?
+        std.sys.Fs.create_dir_os(paths.token)?
+        std.sys.write_text(paths.pid.to_str()?, "${std.os.current_pid()}")?
+        assert !bind_error(root, "x")?.is_empty()
+        assert !std.sys.Fs.exists(paths.socket.to_str()?)?
+        assert std.sys.Fs.stat_os(paths.token)?.kind == .Dir
+        assert std.sys.Fs.stat_os(paths.pid)?.kind == .File
+
+        std.sys.Fs.remove_os(paths.token)?
+        std.sys.write_text(dir.join(".pid")?, "0")?
+        std.sys.write_text(dir.join("a b.pid")?, "0")?
+        {
+            let owner = expect_owner(root, "x")?
+            defer BoundSession.close(move owner)?
+            assert any_session_active(root)?
+        }
+        assert !any_session_active(root)?
+    }
+}

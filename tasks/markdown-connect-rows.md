@@ -2,7 +2,7 @@ model: ada
 effort: high
 kind: translate
 on: signatures-editor-programs
-write: red/editor
+write: red/editor/
 check: blood check && blood lint red/editor && blood test red/editor --timeout 120 -k "markdown" && blood test red/editor/display_layout --timeout 120 && blood test red/editor/scroll --timeout 120
 
 # Show Markdown in the editor
