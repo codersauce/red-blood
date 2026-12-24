@@ -1,0 +1,196 @@
+// Bounded transfers from src/editor/markdown_images.rs and worker cancellation
+// from improvement 19. No command in these tests contacts a network.
+namespace red.editor
+
+priv const PICTURE_TEST_URL: str = "http://example.invalid/a.png"
+priv const PICTURE_TEST_WAIT: u64 = 2_000_000_000
+
+priv layer PictureCurl(script: str, started: std.sync.Channel<bool>): red.system.children.Programs needs { red.system.children.Programs } {
+    fn run(
+        move spec: red.system.children.Spec,
+        input: [u8],
+        deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        assert input.is_empty() && spec.group == .Shared
+        assert spec.timeout_ns == .Some(5_000_000_000)
+        assert spec.argv[0].view_of().eq("curl") && spec.argv[1].view_of().eq("--disable")
+        assert spec.argv[spec.argv.len() - 2].view_of().eq("--")
+        assert spec.argv[spec.argv.len() - 1].view_of().eq(PICTURE_TEST_URL)
+        let args = [word.to_str() ?? "" for word in spec.argv]
+        assert args.contains("--globoff") && args.contains("--location")
+        for flag in ["--proto", "--proto-redir", "--max-redirs", "--max-time"] {
+            let assert .Some(i) = args.find_index({ arg => arg == flag })
+            let value = if flag == "--max-redirs" { "10" } else if flag == "--max-time" { "5" } else { "=http,https" }
+            assert args[i + 1] == value
+        }
+        spec.argv = [program_argument("/bin/sh"), program_argument("-c"), program_argument(script)]
+        red.system.children.Programs.run(move spec, input, { stream, chunk =>
+            let accepted = deliver(stream, chunk)
+            let _ = started.try_send(true)
+            accepted
+        })?
+    }
+}
+
+test "markdown picture bounded_append_stops_before_the_cap" {
+    let bytes: Vec<u8> = [1, 2, 3]
+    assert append_bounded(mut bytes, b"\x04\x05", 5)
+    assert bytes == [1, 2, 3, 4, 5]
+    assert !append_bounded(mut bytes, b"\x06", 5)
+    assert bytes == [1, 2, 3, 4, 5]
+}
+
+test "markdown picture remote_body_stops_when_it_exceeds_the_image_cap" {
+    provide { GitTestHost } {
+        let service = red.system.children.Service.open()?
+        defer red.system.children.Service.close(move service)?
+        let cancelled = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancelled)
+        let script = r"printf 'HTTP/1.1 200 OK\r\nContent-Length: 48\r\nConnection: close\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+        let started = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move started)
+        let result = try bounded_picture_test(service, script, cancelled, started)
+        assert result is .Err(error) && error.message == "too large"
+    }
+}
+
+test "markdown picture shared downloads survive one close and stale replies cannot replace new requests" {
+    provide { std.sys.MemFs } {
+        let host = ImageHost.open()
+        defer ImageHost.close(move host)
+        defer ImageHost.shutdown(host)
+        let images = picture_runtime()
+        let first = picture_document(1, 1, "![alt]($PICTURE_TEST_URL)")
+        let second = picture_document(2, 1, first.source)
+        ImageRuntime.sync_document(mut images, first, "", .Kitty, .Some(host))
+        ImageRuntime.sync_document(mut images, second, "", .Kitty, .Some(host))
+        let assert .Ok(job) = host.jobs.try_recv()
+        defer release_image_job(move job)
+        assert host.jobs.len() == 0
+        ImageRuntime.forget_document(mut images, first.id, .Some(host))
+        assert !job.cancelled.is_cancelled()
+        ImageRuntime.sync_document(mut images, second, "", .Off, .Some(host))
+        assert job.cancelled.is_cancelled()
+        ImageRuntime.sync_document(mut images, second, "", .Kitty, .Some(host))
+        let epoch = images.epoch
+        let reply = ImageReply { request: job.request, url: job.url.clone(), result: .Err(.{ message: "late" }) }
+        assert host.replies.try_send(move reply).is_ok()
+        assert !ImageRuntime.poll(mut images, host)
+        assert images.epoch == epoch
+        assert images.remote.get_view(PICTURE_TEST_URL) is .Some(.Loading)
+    }
+}
+
+test "markdown picture shutdown interrupts a silent child before the download deadline" {
+    provide { GitTestHost, tty.WakeSys } {
+        let service = red.system.children.Service.open()?
+        defer red.system.children.Service.close(move service)?
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let wake = poller.waker(std.sys.Token { raw: 1 })?
+        defer std.sys.Waker.release(move wake)
+        let host = ImageHost.open()
+        defer ImageHost.close(move host)
+        scope {
+            let driver = fork { try service.serve({ => () }) }
+            defer {
+                let result = std.tasks.Task.join_ok(move driver)
+                assert result == .Ok([])
+            }
+            defer service.shutdown()
+            let started = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move started)
+            let script = r"printf 'HTTP/1.1 200 OK\r\n\r\n'; exec sleep 6"
+            let worker = fork { serve_picture_test(service, host, wake, script, started) }
+            assert ImageHost.submit(host, 1, PICTURE_TEST_URL.clone())
+            assert started.recv_timeout(PICTURE_TEST_WAIT).is_ok()
+            assert service.counts().programs > 0
+            let start = std.sys.Clock.now()
+            ImageHost.shutdown(host)
+            std.tasks.Task.join_ok(move worker)
+            assert std.sys.Clock.now() - start < PICTURE_TEST_WAIT
+            assert service.counts().programs == 0
+        }
+    }
+}
+
+priv fn bounded_picture_test(
+    service: red.system.children.Service,
+    script: str,
+    cancelled: std.tasks.CancelSource,
+    started: std.sync.Channel<bool>
+) -> Vec<u8> needs { red.system.children.Host } fails { Error } {
+    provide { red.system.children.Programs.Alone(service), PictureCurl(script, started) } {
+        read_bounded_body(PICTURE_TEST_URL, cancelled, 16)?
+    }
+}
+
+priv fn serve_picture_test(
+    service: red.system.children.Service,
+    host: ImageHost,
+    wake: std.sys.Waker,
+    script: str,
+    started: std.sync.Channel<bool>
+) needs { red.system.children.Worker, std.sys.Fs, tty.WakeSys } {
+    provide { red.system.children.Programs.Shared(service), PictureCurl(script, started) } {
+        ImageHost.serve(host, wake)
+    }
+}
+
+test "markdown picture worker publishes decoded pixels after a redirect" {
+    provide { GitTestHost, tty.WakeSys } {
+        let service = red.system.children.Service.open()?
+        defer red.system.children.Service.close(move service)?
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let wake = poller.waker(std.sys.Token { raw: 1 })?
+        defer std.sys.Waker.release(move wake)
+        let host = ImageHost.open()
+        defer ImageHost.close(move host)
+        let started = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move started)
+        let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [0, 255, 0, 255] })?
+        let encoded = std.enc.base64_str(png, .Standard)
+        let script = "printf 'HTTP/1.1 302 Found\\r\\nLocation: /next\\r\\n\\r\\nHTTP/2 200\\r\\n\\r\\n'; echo $encoded | base64 -d"
+        scope {
+            let driver = fork { try service.serve({ => () }) }
+            defer {
+                let result = std.tasks.Task.join_ok(move driver)
+                assert result == .Ok([])
+            }
+            defer service.shutdown()
+            let worker = fork { serve_picture_test(service, host, wake, script, started) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer ImageHost.shutdown(host)
+            let images = picture_runtime()
+            ImageRuntime.ensure_remote(mut images, PICTURE_TEST_URL.clone(), .Some(host))
+            let assert .Ok(reply) = host.replies.recv_timeout(PICTURE_TEST_WAIT)
+            assert host.replies.try_send(move reply).is_ok()
+            assert ImageRuntime.poll(mut images, host)
+            let source = ImageSource.Remote(PICTURE_TEST_URL.clone())
+            let id = ImageRuntime.pixels_for(images, source).0.get()?
+            let decoded = ImageRuntime.decoded(images, id)
+            assert (decoded.width, decoded.height) == (1, 1)
+            assert decoded.rgba[..3].eq(b"\x00\xff\x00")
+        }
+    }
+}
+
+// Improvement 19 bounds queued jobs, without forgetting the ninth address.
+test "markdown picture admission resumes when the queue has space" {
+    let host = ImageHost.open()
+    defer ImageHost.close(move host)
+    defer ImageHost.shutdown(host)
+    let images = picture_runtime()
+    for i in 0..=IMAGE_JOB_LIMIT {
+        ImageRuntime.ensure_remote(mut images, "$PICTURE_TEST_URL?$i", .Some(host))
+    }
+    assert host.jobs.len() == IMAGE_JOB_LIMIT
+    let assert .Ok(job) = host.jobs.try_recv()
+    defer release_image_job(move job)
+    let _ = ImageRuntime.poll(mut images, host)
+    assert images.deferred.is_empty()
+    assert host.jobs.len() == IMAGE_JOB_LIMIT
+    ImageRuntime.disable(mut images, .Some(host))
+    assert job.cancelled.is_cancelled()
+}

@@ -156,6 +156,29 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: a FIFO in place of a session's PID file hangs red
+
+- **Where:** `src/session_ipc/endpoint.rs:132`. `session_is_active` reads the PID file with `read_to_string`, which waits until somebody writes into a FIFO. Reading the token file has the same problem (`src/headless/mod.rs:334` and `343`).
+- **What happens:** `red --detach=x` and `red --attach=x` never return. Only somebody who may write into `~/.config/red/run` can cause it, so it's no danger from outside.
+- **Shortest test:** `mkfifo ~/.config/red/run/x.pid` next to a socket and a token with that name, then `red --attach=x`.
+- **Status:** confirmed with red's own function. The port refuses anything but a regular file.
+
+### red 0.17.0: an attached terminal makes room for any row number
+
+- **Where:** `src/main.rs:1201` and `1311`: `rows.resize_with(patch.row + 1, …)`. A row of `usize::MAX` overflows, and a merely big one takes all memory.
+- **Status:** found by reading. It takes a broken or hostile owner, which could do worse anyway. The port refuses rows from 4096 on.
+
+### red 0.17.0: changed rows may never reach an attached terminal
+
+- **Where:** `src/headless/mod.rs:198`. The owner redraws in the background, then a piece of a big paste arrives that isn't the last, then a heartbeat. The client's revision goes up without the rows that changed.
+- **Status:** suspected. A test of the port's version is being written.
+
+### red 0.17.0: with tables off, a click in Visual mode can hit another character
+
+- **Where:** `src/editor/mouse.rs:297`. A press ends Visual mode, which hides Markdown's markup again. Red remembers the rows from before the press only if tables are on.
+- **What happens:** the click is looked up in rows that aren't on the screen yet, so the cursor lands beside the character under the mouse.
+- **Status:** found by reading, not tried. The port uses the rows on the screen in all of Markdown.
+
 ### red 0.17.0: with suggestions open, a count before typed text gets lost
 
 - **Where:** `src/ui/completion.rs:844`. While suggestions are open, Escape closes them and switches to Normal mode directly. The Vim engine, which would repeat the text, never sees the key, and `cancel_pending` throws the count away (`src/editor.rs:18331`).
@@ -403,6 +426,8 @@ None of them loses work, and the port does the same unless noted.
 | `zune-jpeg` 0.5.15 in `Cargo.lock` | JPEG pictures get slightly wrong colors, by up to 4 of 255. Version 0.5.17 fixes it. The port has the right ones. |
 | `src/editor/markdown_images.rs:1139` | The answer `i=31;OK` counts as a terminal with Kitty's pictures even without the frame of an escape sequence around it. |
 | `src/editor/markdown_images.rs:1953` | Drawn with block characters, a see-through part of a picture shows the color stored under it, as with Sixel. |
+| `src/editor/markdown_images.rs:686,2834` | Two splits that show the same line with a picture share one number for it, so only one of the two is kept as drawn. Suspected, reported by Ada. |
+| `src/editor/markdown_conceal.rs:1236`, `src/editor/markdown_tables.rs:238` | With several cursors, red shows the source of every line except the last one if the file doesn't end with a line break. Shortest test: the text `*a* *a*`, then Ctrl-N twice. |
 | `src/editor/markdown_conceal.rs:751` | `<i>text</em>` counts as a matching pair, because both tags mean italics. |
 | `src/editor/markdown_conceal.rs:1147` | The label of `> [!IMPORTANT]` isn't cut at the edge of a narrow split and can cover the next one. Reported by a worker, not tried. |
 | `src/editor.rs:6999`, `src/editor/display_layout.rs:943` | Suspected. In a pane two columns wide, scrolling down over the source of `![](x)` can take column 2 of the source for the second row of the picture. |

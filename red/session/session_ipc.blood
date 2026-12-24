@@ -1,0 +1,359 @@
+// Detachable terminal protocol shared by editor, client and owner. From src/session_ipc.rs.
+namespace red.session.ipc
+
+/// Current wire version of Red's detachable-core IPC protocol.
+pub const IPC_PROTOCOL_VERSION: u32 = 5
+
+/// Includes LF. Bound reads before appending and reject partial EOF.
+pub const MAX_FRAME_BYTES: u64 = 2 * 1024 * 1024
+
+/// Maximum aggregate size accepted for a chunked paste operation.
+///
+/// The owner rejects the paste once accumulated UTF-8 bytes exceed this
+/// boundary and clears the pending paste state.
+pub const MAX_PENDING_PASTE_BYTES: u64 = 16 * 1024 * 1024
+
+// Nanoseconds. Partial reads and writes never restart a deadline.
+pub const CLIENT_HEARTBEAT_LEASE: u64 = 15_000_000_000
+pub const CLIENT_HANDSHAKE_TIMEOUT: u64 = 5_000_000_000
+pub const CLIENT_WRITE_TIMEOUT: u64 = 5_000_000_000
+pub const CLIENT_RESPONSE_TIMEOUT: u64 = 15_000_000_000
+
+// Check both nonzero dimensions and their widened product before allocating a surface.
+pub const MAX_TERMINAL_COLUMNS: u16 = 4096
+pub const MAX_TERMINAL_ROWS: u16 = 4096
+pub const MAX_TERMINAL_CELLS: u64 = 12 * 1024
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+/// Terminal-independent input sent by an attached client.
+@derive(Eq, Show)
+pub enum InputEvent {
+    /// Appearance reported by the terminal attached to this connection.
+    TerminalAppearance {
+        appearance: tty.TerminalAppearance
+    }
+    /// A normalized keyboard event.
+    Key {
+        /// Key identity independent of the terminal backend.
+        code: KeyCode
+        /// Active modifiers; order has no semantic meaning.
+        modifiers: Vec<KeyModifier>
+        /// Press or repeat; omitted by older clients, which sent presses only.
+        key_kind: KeyKind = .Press
+    }
+    /// A complete paste payload.
+    Paste {
+        /// UTF-8 text to insert.
+        text: str
+    }
+    /// One frame of a paste split across protocol messages.
+    PasteChunk {
+        /// UTF-8 fragment to append to the pending paste.
+        text: str
+        /// Whether this fragment completes and applies the paste.
+        final_chunk: bool
+    }
+    /// A terminal mouse event represented by Crossterm's portable DTO.
+    Mouse {
+        /// Mouse kind, location, and modifiers.
+        event: tty.MouseEvent
+    }
+}
+
+/// Terminal-independent key identity used by [`InputEvent::Key`].
+@derive(Copy, Eq, Show)
+pub enum KeyCode {
+    /// Unicode character input.
+    Character(std.text.Char)
+    /// Enter or Return.
+    Enter
+    /// Delete the preceding character.
+    Backspace
+    /// Escape.
+    Escape
+    /// Forward tab.
+    Tab
+    /// Reverse tab.
+    BackTab
+    /// Numbered function key.
+    Function(u8)
+    /// Delete the character at the cursor.
+    Delete
+    /// Move left.
+    Left
+    /// Move right.
+    Right
+    /// Move up.
+    Up
+    /// Move down.
+    Down
+    /// Move to the beginning of a line or region.
+    Home
+    /// Move to the end of a line or region.
+    End
+    /// Move one viewport page upward.
+    PageUp
+    /// Move one viewport page downward.
+    PageDown
+}
+
+/// Keyboard modifier transmitted with a normalized key event.
+@derive(Copy, std.Json, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum KeyModifier {
+    /// Control modifier.
+    Control
+    /// Alt or Option modifier.
+    Alt
+    /// Shift modifier.
+    Shift
+}
+
+/// Key lifecycle preserved across attachment IPC so repeats cannot resend prompts.
+@derive(Copy, Default, std.Json, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum KeyKind {
+    @std.Default(default)
+    Press
+    Repeat
+}
+
+/// Client-to-owner protocol messages.
+@derive(Eq, Show)
+pub enum ClientMessage {
+    /// Authenticate and attach a rendering client.
+    Connect {
+        /// Protocol version understood by the client.
+        protocol_version: u32
+        /// Secret read from the owner-created token file.
+        reconnect_token: str = ""
+        /// Last rendered owner revision, used to avoid redundant line patches.
+        last_revision: Option<u64> = .None
+        /// Client viewport width.
+        columns: u16 = default_columns()
+        /// Client viewport height.
+        rows: u16 = default_rows()
+        /// Whether this client currently owns interactive focus.
+        focused: bool = default_focused()
+    }
+    /// Authenticate a control-only request to stop the owner process.
+    StopControl {
+        /// Protocol version understood by the controller.
+        protocol_version: u32
+        /// Secret read from the owner-created token file.
+        reconnect_token: str
+    }
+    /// Apply one ordered input event.
+    Input {
+        /// Client sequence used to correlate the returned render.
+        sequence: u64
+        /// Normalized input payload.
+        event: InputEvent
+        /// Older clients omit this field and receive legacy system clipboard effects.
+        clipboard: Option<red.system.clipboard.ClipboardCapabilities> = .None
+    }
+    /// Result of an input-scoped clipboard request. Successful writes return no text.
+    ClipboardReadResult {
+        result: Result<Option<str>, str>
+    }
+    /// Delivery feedback from this terminal; clipboard contents are never part of the message.
+    ClipboardResult { message: str }
+    /// Update the client's viewport dimensions.
+    Resize {
+        /// Viewport width.
+        columns: u16
+        /// Viewport height.
+        rows: u16
+    }
+    /// Update whether this attachment owns interactive focus.
+    Focus {
+        /// New focus state.
+        focused: bool
+    }
+    /// Renew the client's owner lease without changing editor state.
+    Heartbeat
+    /// Close this attachment while leaving the owner alive.
+    Detach
+    /// Stop the owner after authenticating through an attached connection.
+    Stop
+}
+
+/// A complete logical line replacement in the next client frame.
+@derive(std.Json, Eq, Show)
+pub struct LinePatch {
+    /// Zero-based screen row replaced by this patch.
+    pub row: u64
+    /// Plain-text fallback for clients that do not consume styled spans.
+    pub text: str
+    /// Run-length encoded cells. `text` remains as a plain fallback for older clients.
+    pub spans: Vec<StyledSpan> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StyledSpan {
+    /// Text cells sharing the accompanying style.
+    pub text: str
+    /// Resolved display style for this run.
+    pub style: red.theme.Style
+}
+
+/// Minimal render delta returned by the headless owner.
+@derive(Eq, Show)
+pub struct RenderDelta {
+    /// Monotonic owner render revision represented by this frame.
+    pub revision: u64
+    /// Complete replacements for changed logical screen rows.
+    pub lines: Vec<LinePatch>
+    /// Cursor as `(character column, zero-based row)`.
+    pub cursor: (u64, u64)
+    /// Native cursor visibility and appearance; absent on older owners.
+    pub cursor_state: Option<red.ui.CursorState> = .None
+}
+
+/// Owner-to-client protocol messages.
+@derive(Eq, Show)
+pub enum ServerMessage {
+    /// Successful handshake and initial render state.
+    Connected {
+        /// Protocol version spoken by the owner.
+        protocol_version: u32
+        /// Initial full or revision-aware render.
+        render: RenderDelta
+        /// Owner's clipboard policy, interpreted using the current attachment's environment.
+        clipboard: red.system.clipboard.ClipboardConfig
+    }
+    /// Read only in response to an explicit paste action; no polling or reconnect reads.
+    ClipboardRead
+    /// These requests are sent only during an input that advertised a primary selection.
+    PrimaryRead
+    /// Base64 keeps even 1 MiB of control characters within the bounded JSON frame.
+    RegisterWrite {
+        target: red.system.clipboard.ClipboardTarget
+        base64: str
+    }
+    /// Transient input effect, sent before its Render response and never included in snapshots.
+    ClipboardWrite { text: str, final_chunk: bool }
+    /// Render response correlated with an input sequence.
+    Render {
+        /// Sequence from the triggering [`ClientMessage::Input`].
+        sequence: u64
+        /// Resulting render state.
+        delta: RenderDelta
+    }
+    /// Confirmation that the connection detached cleanly.
+    Detached
+    /// Confirmation that the owner accepted a stop request.
+    Stopped
+    /// Protocol or editor error safe to report to the client.
+    Error {
+        /// Human-readable failure detail.
+        message: str
+    }
+}
+
+// Serde's unit key names are shared by both directions. Character and
+// Function carry values and use externally tagged objects instead.
+priv const UNIT_KEYS: [(KeyCode, str); 14] = [
+    (.Enter, "enter"), (.Backspace, "backspace"), (.Escape, "escape"),
+    (.Tab, "tab"), (.BackTab, "back_tab"), (.Delete, "delete"),
+    (.Left, "left"), (.Right, "right"), (.Up, "up"), (.Down, "down"),
+    (.Home, "home"), (.End, "end"), (.PageUp, "page_up"), (.PageDown, "page_down"),
+]
+
+// Crossterm bitflags are printed in declaration order, then any unknown bits.
+priv const MOUSE_FLAGS: [(tty.KeyModifiers, str); 6] = [
+    (tty.KeyModifiers.SHIFT, "SHIFT"),
+    (tty.KeyModifiers.CONTROL, "CONTROL"),
+    (tty.KeyModifiers.ALT, "ALT"),
+    (tty.KeyModifiers.SUPER, "SUPER"),
+    (tty.KeyModifiers.HYPER, "HYPER"),
+    (tty.KeyModifiers.META, "META"),
+]
+
+pub fn validate_terminal_size(columns: u16, rows: u16) fails { Error } {
+    if columns == 0 || rows == 0 {
+        fail Error { message: "detach terminal size must be non-zero" }
+    }
+    if columns > MAX_TERMINAL_COLUMNS || rows > MAX_TERMINAL_ROWS
+        || columns.to_u64() * rows.to_u64() > MAX_TERMINAL_CELLS {
+        fail Error { message: "detach terminal size is too large" }
+    }
+}
+
+pub fn KeyKind.is_press(kind: KeyKind) -> bool {
+    kind == .Press
+}
+
+priv fn default_columns() -> u16 {
+    80
+}
+
+priv fn default_rows() -> u16 {
+    24
+}
+
+priv fn default_focused() -> bool {
+    true
+}
+
+priv fn mouse_flags(keys: tty.KeyModifiers) -> str {
+    let names: Vec<str> = []
+    let remaining = keys
+    for entry in MOUSE_FLAGS {
+        if remaining.contains(entry.0) {
+            names.push(entry.1.clone())
+            remaining = remaining.difference(entry.0)
+        }
+    }
+    if !remaining.is_empty() {
+        names.push("0x${std.text.fmt_hex_u64(remaining.bits.to_u64(), 1)}")
+    }
+    std.text.join(names, " | ")
+}
+
+priv fn read_mouse_flags(text: str) -> tty.KeyModifiers fails { Error } {
+    let keys = tty.KeyModifiers.NONE
+    if trim_flag(text).is_empty() { return keys }
+    let start: u64 = 0
+    loop {
+        let end = text.find_from("|", start) ?? text.len()
+        let name = trim_flag(text[start..end])
+        keys = keys.union(mouse_flag(name)?)
+        if end == text.len() { return keys }
+        start = end + 1
+    }
+}
+
+priv fn mouse_flag(name: str) -> tty.KeyModifiers fails { Error } {
+    if name.is_empty() { fail Error { message: "encountered empty flag" } }
+    if name.starts_with("0x") {
+        let number = std.num.parse_u64_radix(name[2..], 16) ?? std.u64.MAX
+        if number > std.u8.MAX { fail Error { message: "invalid hex flag `$name`" } }
+        return tty.KeyModifiers { bits: number.to_u8() }
+    }
+    for entry in MOUSE_FLAGS {
+        if name == entry.1 { return entry.0 }
+    }
+    fail Error { message: "unrecognized named flag `$name`" }
+}
+
+// bitflags trims Rust's Unicode whitespace on both sides of each name.
+priv fn trim_flag(text: str) -> view str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let scalar = text.decode_char(start)
+        if !std.text.is_whitespace(scalar.c) { break }
+        start += scalar.len
+    }
+    while end > start {
+        let last = text.char_start_before(end)
+        if !std.text.is_whitespace(text.decode_char(last).c) { break }
+        end = last
+    }
+    text[start..end]
+}

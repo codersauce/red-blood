@@ -1,0 +1,505 @@
+// Navigation and split history from src/editor/markdown_links.rs.
+// Until key dispatch is connected, drive the same action boundary directly.
+namespace red.editor
+
+priv const FOLLOW_WRAPPED: str = "${"word ".repeat(28)}[read](target.rs:2) ${"tail ".repeat(24)}\n"
+priv const FOLLOW_OVERSIZE: str = "x".repeat(MAX_MARKDOWN_DOCUMENT_BYTES + 1)
+
+priv fn follow_test_editor(
+    services: Services,
+    files: [(str, str)]
+) -> Editor needs { ActionServices } fails { Error, std.Malformed, red.config.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/docs")?
+    let (name, text) = files[0]
+    let editor = markdown_file_editor(services, 80, 25, "/docs/$name", text)?
+    for (other, contents) in files[1..] {
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some("/docs/$other"), contents.clone())
+        push_buffer(mut editor.documents, move buffer)
+    }
+    move editor
+}
+
+priv fn follow_test_link(
+    mut editor: Editor,
+    opening: LinkOpening,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let action: red.config.Action = if opening == .Split {
+        .Markdown(.FollowLinkInSplit)
+    } else { .Markdown(.FollowLink) }
+    let step = begin_action(editor, action, true)
+    follow_markdown_link(mut editor, opening, services, mut step) catch {
+        Error { message } => set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic),
+    }
+    let _ = finish(mut editor, action, move step, .Ok(.Continue), services)?
+}
+
+priv fn follow_activate(
+    mut editor: Editor,
+    id: red.editing.window.WindowId
+) needs { red.syntax.highlighter.Queries } {
+    let assert .Some(index) = editor.screen.window_manager.window_index(id)
+    let _ = set_active_window(mut editor.documents, mut editor.screen, index)
+}
+
+test "markdown follow gx_follows_heading_and_control_o_i_restore_exact_source_cursor" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let source = "é [jump](#hello-world)\n\nBefore\n\n# Hello **world**\nAfter\n"
+        let editor = markdown_file_editor(services, 80, 25, "/docs/red-follow.md", source)?
+        markdown_cursor_at(mut editor, "jump")?
+        let origin = current_jump_entry(editor.documents, editor.screen)
+        let revision = current_buffer(editor.documents).revision()
+        follow_test_link(mut editor, .Default, services)?
+        assert buffer_line(editor.screen) == 4
+        assert active_jump_list(editor.screen).entries.len() == 1
+        type_macro_keys(mut editor, "<C-o>", services)?
+        assert current_jump_entry(editor.documents, editor.screen) == origin
+        type_macro_keys(mut editor, "<C-i>", services)?
+        assert buffer_line(editor.screen) == 4
+        assert current_buffer(editor.documents).contents() == source
+        assert current_buffer(editor.documents).revision() == revision
+        assert !current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "markdown follow follows_document_relative_encoded_file_and_heading" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let target = "/docs/café #notes.md"
+        let source = "[next](caf%C3%A9%20%23notes.md#target)\n"
+        let editor = follow_test_editor(services, [("index.md", source)])?
+        std.sys.write_text(target, "# First\n\n# Target\nend\n")?
+        let origin = current_buffer(editor.documents).id()
+        markdown_cursor_at(mut editor, "next")?
+        follow_test_link(mut editor, .Default, services)?
+        assert current_buffer(editor.documents).file == .Some(target.clone())
+        assert buffer_line(editor.screen) == 2
+        assert buffer_count(editor.documents) == 2
+        assert active_jump_list(editor.screen).entries.len() == 1
+        type_macro_keys(mut editor, "<C-o>", services)?
+        assert current_buffer(editor.documents).id() == origin
+        type_macro_keys(mut editor, "<C-i>", services)?
+        assert buffer_line(editor.screen) == 2
+        assert current_buffer(editor.documents).file == .Some(target)
+    }
+}
+
+test "markdown follow reuses_unsaved_target_and_finds_its_unsaved_heading" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = follow_test_editor(services, [
+            ("index.md", "[read](guide.md#unsaved)\n"), ("guide.md", "# Old\n")
+        ])?
+        editor.documents.buffers[1].insert_line(1, "# Unsaved")
+        let target = editor.documents.buffers[1].id()
+        markdown_cursor_at(mut editor, "read")?
+        follow_test_link(mut editor, .Default, services)?
+        assert current_buffer(editor.documents).id() == target
+        assert buffer_line(editor.screen) == 1
+        assert buffer_count(editor.documents) == 2
+        assert current_buffer(editor.documents).is_dirty()
+        assert !std.sys.Fs.exists("/docs/guide.md")?
+    }
+}
+
+test "markdown follow failures_leave_current_buffer_cursor_and_history_unchanged" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let source = "[missing](missing.md)\n[anchor](guide.md#absent)\n[directory](.)\n[unsafe](javascript:alert)\n[reference][unknown]\n"
+        let editor = follow_test_editor(services, [("index.md", source)])?
+        std.sys.write_text("/docs/guide.md", "# Existing\n")?
+        let cases: [(str, str)] = [
+            ("missing", "Cannot open linked file"), ("anchor", "heading not found"),
+            ("directory", "not a file"), ("unsafe", "Unsupported link scheme"),
+            ("reference", "Undefined Markdown reference")
+        ]
+        for (needle, message) in cases {
+            markdown_cursor_at(mut editor, needle)?
+            let origin = current_jump_entry(editor.documents, editor.screen)
+            follow_test_link(mut editor, .Default, services)?
+            let assert .Some(error) = editor.notifications.last_error
+            assert error.contains(message)
+            assert current_jump_entry(editor.documents, editor.screen) == origin
+            assert buffer_count(editor.documents) == 1
+            assert active_jump_list(editor.screen).entries.is_empty()
+        }
+        assert !std.sys.Fs.exists("/docs/missing.md")?
+    }
+}
+
+test "markdown follow split_reuse_preserves_source_and_records_only_target_history_in_both_focus_modes" {
+    provide { InputTestHost } {
+        let modes: [red.config.MarkdownLinkSplitFocus] = [.Source, .Target]
+        for focus in modes {
+            let services = input_services()
+            let text = "[first](target.rs:2)\n[second](target.rs:3)\n"
+            let editor = follow_test_editor(services, [("report.md", text)])?
+            std.sys.write_text("/docs/target.rs", "first\nsecond\nthird\n")?
+            editor.settings.config.markdown_link_split_focus = focus
+            let source = window(editor.screen).id
+            markdown_cursor_at(mut editor, "first")?
+            let origin = current_jump_entry(editor.documents, editor.screen)
+            push_history_entry(mut editor.screen, origin)
+            follow_test_link(mut editor, .Split, services)?
+            let target = editor.markdown.link_destinations.get(source)?.window
+            let expected = if focus == .Source { source } else { target }
+            assert editor.windows().window_count() == 2
+            assert window(editor.screen).id == expected
+            follow_activate(mut editor, target)
+            assert buffer_line(editor.screen) == 1
+            assert active_jump_list(editor.screen).entries.is_empty()
+            follow_activate(mut editor, source)
+            assert current_jump_entry(editor.documents, editor.screen) == origin
+
+            markdown_cursor_at(mut editor, "second")?
+            let second = current_jump_entry(editor.documents, editor.screen)
+            follow_test_link(mut editor, .Default, services)?
+            assert window(editor.screen).id == expected
+            follow_activate(mut editor, target)
+            assert buffer_line(editor.screen) == 2
+            assert active_jump_list(editor.screen).entries.len() == 1
+            type_macro_keys(mut editor, "<C-o>", services)?
+            assert buffer_line(editor.screen) == 1
+            type_macro_keys(mut editor, "<C-i>", services)?
+            assert buffer_line(editor.screen) == 2
+            follow_activate(mut editor, source)
+            assert current_jump_entry(editor.documents, editor.screen) == second
+            assert active_jump_list(editor.screen).entries.len() == 1
+            follow_test_link(mut editor, .Split, services)?
+            assert editor.windows().window_count() == 2
+        }
+    }
+}
+
+test "markdown follow split_handles_same_document_anchors_and_table_links_without_changing_source" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "Name | Value\n--- | ---\n[**Read**](#destination) | é\n\n# Destination\n"
+        let editor = markdown_file_editor(services, 80, 25, "/docs/red-split-table.md", text)?
+        markdown_cursor_at(mut editor, "Read")?
+        let origin = current_jump_entry(editor.documents, editor.screen)
+        follow_test_link(mut editor, .Split, services)?
+        let target = markdown_link_destination(editor).get()?
+        assert current_jump_entry(editor.documents, editor.screen) == origin
+        assert current_buffer(editor.documents).contents() == text
+        assert !current_buffer(editor.documents).is_dirty()
+        follow_activate(mut editor, target)
+        assert current_buffer(editor.documents).id() == origin.buffer_id
+        assert buffer_line(editor.screen) == 4
+    }
+}
+
+test "markdown follow failed_split_links_do_not_change_layout_focus_or_history" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "[missing](absent.md)\n[heading](target.md#absent)\n[valid](target.md)\n"
+        let editor = follow_test_editor(services, [("report.md", text)])?
+        std.sys.write_text("/docs/target.md", "# Existing\n")?
+        for needle in ["missing", "heading"] {
+            markdown_cursor_at(mut editor, needle)?
+            let origin = current_jump_entry(editor.documents, editor.screen)
+            follow_test_link(mut editor, .Split, services)?
+            assert current_jump_entry(editor.documents, editor.screen) == origin
+            assert editor.windows().window_count() == 1
+            assert buffer_count(editor.documents) == 1
+            assert editor.markdown.link_destinations.is_empty()
+            assert active_jump_list(editor.screen).entries.is_empty()
+        }
+        markdown_cursor_at(mut editor, "valid")?
+        follow_test_link(mut editor, .Split, services)?
+        let target = markdown_link_destination(editor).get()?
+        markdown_cursor_at(mut editor, "missing")?
+        follow_test_link(mut editor, .Default, services)?
+        assert markdown_link_destination(editor) == .Some(target)
+        assert editor.windows().window_count() == 2
+        let pane = editor.windows().window(target).get()?
+        assert pane.jump_list().entries.is_empty()
+    }
+}
+
+test "markdown follow destination_edits_and_manual_buffer_changes_keep_route_and_unsaved_contents" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = follow_test_editor(services, [
+            ("report.md", "[one](one.rs)\n[two](two.rs)\n"), ("one.rs", "one\n"), ("two.rs", "two\n")
+        ])?
+        let source = window(editor.screen).id
+        markdown_cursor_at(mut editor, "one")?
+        follow_test_link(mut editor, .Split, services)?
+        let target = markdown_link_destination(editor).get()?
+        follow_activate(mut editor, target)
+        let _ = editor.execute(.Edits(.InsertCharAtCursorPos(std.text.Char('X'))), services)?
+        let edited = current_buffer(editor.documents).id()
+        assert current_buffer(editor.documents).is_dirty()
+        follow_activate(mut editor, source)
+        markdown_cursor_at(mut editor, "two")?
+        follow_test_link(mut editor, .Default, services)?
+        follow_activate(mut editor, target)
+        type_macro_keys(mut editor, "<C-o>", services)?
+        assert current_buffer(editor.documents).id() == edited
+        assert current_buffer(editor.documents).contents() == "Xone\n"
+        let other = editor.documents.buffers[2].id().as_u64()
+        let _ = editor.execute(.Files(.OpenBufferById(other)), services)?
+        reconcile_markdown_link_destinations(mut editor)
+        follow_activate(mut editor, source)
+        assert markdown_link_destination(editor) == .Some(target)
+        markdown_cursor_at(mut editor, "one")?
+        follow_test_link(mut editor, .Default, services)?
+        follow_activate(mut editor, target)
+        assert current_buffer(editor.documents).contents() == "Xone\n"
+    }
+}
+
+test "markdown follow routes_survive_reordering_but_clear_on_source_change_explicit_clear_and_closure" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = follow_test_editor(services, [
+            ("report.md", "[jump](#heading)\n# Heading\n"), ("other.md", "other\n")
+        ])?
+        let source = window(editor.screen).id
+        let source_buffer = current_buffer(editor.documents).id().as_u64()
+        markdown_cursor_at(mut editor, "jump")?
+        follow_test_link(mut editor, .Split, services)?
+        let target = markdown_link_destination(editor).get()?
+        let _ = editor.execute(.Windows(.MoveWindowToRight), services)?
+        reconcile_markdown_link_destinations(mut editor)
+        assert markdown_link_destination(editor) == .Some(target)
+        follow_test_link(mut editor, .Default, services)?
+        clear_link_destination(mut editor)
+        assert markdown_link_destination(editor).is_none()
+        assert editor.windows().window_count() == 2
+
+        follow_test_link(mut editor, .Split, services)?
+        let next = markdown_link_destination(editor).get()?
+        let other = editor.documents.buffers[1].id().as_u64()
+        let _ = editor.execute(.Files(.OpenBufferById(other)), services)?
+        reconcile_markdown_link_destinations(mut editor)
+        let _ = editor.execute(.Files(.OpenBufferById(source_buffer)), services)?
+        assert markdown_link_destination(editor).is_none()
+        markdown_cursor_at(mut editor, "jump")?
+        follow_test_link(mut editor, .Split, services)?
+        let current = markdown_link_destination(editor).get()?
+        assert current != next
+        follow_activate(mut editor, current)
+        let _ = editor.execute(.Windows(.CloseWindow), services)?
+        reconcile_markdown_link_destinations(mut editor)
+        follow_activate(mut editor, source)
+        assert markdown_link_destination(editor).is_none()
+        let count = editor.windows().window_count()
+        follow_test_link(mut editor, .Default, services)?
+        assert editor.windows().window_count() == count
+        assert buffer_line(editor.screen) == 1
+    }
+}
+
+test "markdown follow two_panes_of_one_document_keep_independent_destinations" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "[one](#one)\n[two](#two)\n# One\n# Two\n"
+        let editor = follow_test_editor(services, [("report.md", text)])?
+        let first = window(editor.screen).id
+        let _ = editor.execute(.Windows(.SplitHorizontal), services)?
+        let second = window(editor.screen).id
+        markdown_cursor_at(mut editor, "two")?
+        follow_test_link(mut editor, .Split, services)?
+        let second_target = markdown_link_destination(editor).get()?
+        follow_activate(mut editor, first)
+        markdown_cursor_at(mut editor, "one")?
+        follow_test_link(mut editor, .Split, services)?
+        let first_target = markdown_link_destination(editor).get()?
+        assert first_target != second_target
+        assert editor.windows().window_count() == 4
+        assert editor.markdown.link_destinations.len() == 2
+        follow_activate(mut editor, first_target)
+        assert buffer_line(editor.screen) == 2
+        follow_activate(mut editor, second_target)
+        assert buffer_line(editor.screen) == 3
+        follow_activate(mut editor, second)
+        assert markdown_link_destination(editor) == .Some(second_target)
+    }
+}
+
+test "markdown follow nested_routes_take_one_hop_and_source_replacement_releases_outgoing_route" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = follow_test_editor(services, [
+            ("a.md", "[read](b.md)\n[replace](c.md)\n"), ("b.md", "[next](c.md)\n"), ("c.md", "# End\n")
+        ])?
+        let a = window(editor.screen).id
+        markdown_cursor_at(mut editor, "read")?
+        follow_test_link(mut editor, .Split, services)?
+        let b = markdown_link_destination(editor).get()?
+        follow_activate(mut editor, b)
+        markdown_cursor_at(mut editor, "next")?
+        follow_test_link(mut editor, .Split, services)?
+        let c = markdown_link_destination(editor).get()?
+        follow_activate(mut editor, a)
+        follow_test_link(mut editor, .Default, services)?
+        assert editor.windows().window_count() == 3
+        assert editor.windows().window(b).get()?.buffer_id == editor.documents.buffers[1].id()
+        assert editor.markdown.link_destinations.get(b)?.window == c
+        markdown_cursor_at(mut editor, "replace")?
+        follow_test_link(mut editor, .Default, services)?
+        assert editor.windows().window(b).get()?.buffer_id == editor.documents.buffers[2].id()
+        assert !editor.markdown.link_destinations.contains(b)
+        assert markdown_link_destination(editor) == .Some(b)
+    }
+}
+
+test "markdown follow restored_layout_keeps_panes_but_forgets_link_routes" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = follow_test_editor(services, [("report.md", "[jump](#heading)\n# Heading\n")])?
+        markdown_cursor_at(mut editor, "jump")?
+        follow_test_link(mut editor, .Split, services)?
+        let id = current_buffer(editor.documents).id()
+        let saved: Map<red.text.buffer.BufferId, u64> = []
+        saved.insert(id, 0)
+        let snapshot = editor.windows().snapshot(saved).get()?
+        let restored: Map<u64, red.text.buffer.BufferId> = []
+        restored.insert(0, id)
+        editor.screen.window_manager = red.editing.window.WindowManager.from_snapshot(
+            services.window_ids, snapshot, (80, 25), restored
+        ).get()?
+        select_window_buffer(mut editor.documents, editor.screen)
+        reconcile_markdown_link_destinations(mut editor)
+        assert editor.windows().window_count() == 2
+        assert editor.markdown.link_destinations.is_empty()
+        follow_test_link(mut editor, .Default, services)?
+        assert buffer_line(editor.screen) == 1
+        assert editor.windows().window_count() == 2
+    }
+}
+
+test "markdown follow buffer_reindexing_preserves_routes_and_source_closure_removes_them" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = follow_test_editor(services, [
+            ("unused.txt", "unused\n"), ("report.md", "[jump](#heading)\n# Heading\n")
+        ])?
+        let unused = window(editor.screen).id
+        let _ = editor.execute(.Windows(.SplitHorizontal), services)?
+        let id = editor.documents.buffers[1].id().as_u64()
+        let _ = editor.execute(.Files(.OpenBufferById(id)), services)?
+        let source = window(editor.screen).id
+        markdown_cursor_at(mut editor, "jump")?
+        follow_test_link(mut editor, .Split, services)?
+        let target = markdown_link_destination(editor).get()?
+        follow_activate(mut editor, unused)
+        let _ = editor.execute(.Files(.DeleteBuffer(false)), services)?
+        reconcile_markdown_link_destinations(mut editor)
+        follow_activate(mut editor, source)
+        assert markdown_link_destination(editor) == .Some(target)
+        follow_test_link(mut editor, .Default, services)?
+        let _ = editor.execute(.Windows(.CloseWindow), services)?
+        reconcile_markdown_link_destinations(mut editor)
+        assert editor.markdown.link_destinations.is_empty()
+        assert editor.windows().window(target).is_some()
+    }
+}
+
+test "markdown follow returned_wrapped_link_survives_screen_line_down_and_up" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = follow_test_editor(services, [("index.md", FOLLOW_WRAPPED.clone())])?
+        std.sys.write_text("/docs/target.rs", "first\nsecond\nthird\n")?
+        markdown_cursor_at(mut editor, "read")?
+        let origin = current_jump_entry(editor.documents, editor.screen)
+        follow_test_link(mut editor, .Default, services)?
+        assert current_buffer(editor.documents).file == .Some("/docs/target.rs")
+        assert buffer_line(editor.screen) == 1
+        type_macro_keys(mut editor, "<C-o>", services)?
+        assert current_jump_entry(editor.documents, editor.screen) == origin
+        type_macro_keys(mut editor, "gjgk", services)?
+        assert current_jump_entry(editor.documents, editor.screen) == origin
+        follow_test_link(mut editor, .Default, services)?
+        assert current_buffer(editor.documents).file == .Some("/docs/target.rs")
+        assert buffer_line(editor.screen) == 1
+    }
+}
+
+test "markdown follow follows_table_reference_using_source_coordinates" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let source = "Name | Value\n--- | ---\n[**Read**][guide] | text\n\n[guide]: #destination\n\n# Destination\n"
+        let editor = markdown_file_editor(services, 80, 25, "/docs/red-follow.md", source)?
+        markdown_cursor_at(mut editor, "Read")?
+        prepare_test_markdown(mut editor)
+        assert test_table_projected(editor, 2)
+        follow_test_link(mut editor, .Default, services)?
+        assert buffer_line(editor.screen) == 6
+        assert current_buffer(editor.documents).contents() == source
+    }
+}
+
+test "markdown follow source_locations_clamp_to_unicode_grapheme_boundaries" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "[emoji](code.rs:2:3) [combining](code.rs#L2C7) [end](code.rs:999:999)\n"
+        let editor = follow_test_editor(services, [("index.md", text)])?
+        std.sys.write_text("/docs/code.rs", "first\n😀é end")?
+        let cases: [(str, u64)] = [("emoji", 0), ("combining", 1), ("end", 5)]
+        for (needle, column) in cases {
+            markdown_cursor_at(mut editor, needle)?
+            follow_test_link(mut editor, .Default, services)?
+            assert window(editor.screen).cx == column
+            assert buffer_line(editor.screen) == 1
+            type_macro_keys(mut editor, "<C-o>", services)?
+        }
+    }
+}
+
+test "markdown follow cached_index_refreshes_after_unsaved_edits_and_has_a_size_bound" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let source = "[old](#old)\n# Old\n"
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some("/docs/red-follow.md"), source.clone())
+        let documents = MarkdownDocuments.default()
+        let document = open_markdown_document(buffer.id(), buffer.revision(), move source)
+        document.links = .Some(test_link_index(document.source))
+        documents.files.insert(buffer.id(), move document)
+        let _ = markdown_link_index(documents, buffer)?
+        let before = documents.parses
+        buffer.insert_line(0, "[new](#new)")
+        buffer.insert_line(3, "# New")
+        assert prepare_markdown_links(mut documents, buffer)
+        assert documents.parses != before
+        let after = markdown_link_index(documents, buffer)?
+        assert LinkIndex.destination_at(after, 2)? == "#new"
+        assert after.headings.contains("new")
+        let parsed = documents.parses
+        assert prepare_markdown_links(mut documents, buffer)
+        let _ = markdown_link_index(documents, buffer)?
+        assert documents.parses == parsed
+        let huge = red.text.buffer.Buffer.new(services.buffer_ids, .None, FOLLOW_OVERSIZE.clone())
+        assert (try markdown_link_index(documents, huge)).is_err()
+    }
+}
+
+test "markdown follow external_links_prepare_existing_opener_actions_without_a_local_jump" {
+    provide {
+        GitTestHost, red.syntax.highlighter.Queries, red.filetype.Callback.Disabled, red.syntax.Trees.None,
+        Clipboard.Memory, RenameHost
+    } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let services = save_test_services()
+        services.children = .Some(host)
+        let source = "[web](HTTPS://example.test/a#b) <user@example.test>\n"
+        let editor = markdown_file_editor(services, 80, 25, "red-follow.md", source)?
+        let cases: [(str, str)] = [("web", "HTTPS://example.test/a#b"), ("user@", "mailto:user@example.test")]
+        for (needle, url) in cases {
+            markdown_cursor_at(mut editor, needle)?
+            let prepared = prepare_markdown_link(mut editor, services)?
+            assert prepared.destination is .External(actual) && actual == url
+            assert prepared.new_buffer.is_none()
+            follow_test_link(mut editor, .Default, services)?
+            assert active_jump_list(editor.screen).entries.is_empty()
+            // As in external_url_tests, abandon the request before the worker can run.
+            host.service().release(editor.link_openers.pop()?)
+        }
+        host.shutdown()
+        assert host.service().serve({ => () })?.is_empty()
+    }
+}
