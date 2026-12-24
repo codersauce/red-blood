@@ -1080,7 +1080,7 @@ The files are inside `red/editor/`. This table goes by function and type, becaus
 | `editor/agent_lsp.rs` | 1,369 | `red/editor/agent/lsp/` | `types` 1, `start` and `queries` 227, `messages` 616, `plan`\* 925, `rename`\* 1236 | 10 | 2, 16 |
 | `editor/agent_pane.rs` | 896 | `red/editor/agent/pane/` | `types` 1, `lifecycle` 194, `restore` 564 | 10 | 27 |
 | `editor/display_layout.rs` | 1,425 | `red/editor/display_layout/` | `inline_comments` 1 (phase 10), `options` 99, `images` 171 and 930, `concealment` 221, `segment` 372, `layout` 678, `lines` 984, `wrap` 1160 | 3 | 8 |
-| `editor/explore_ui.rs` | 1,478 | `red/editor/explore_ui/` | `commands` 1, `paint` 159 and 670, `sync` 216, `index` 399, `palette` 835, `sidebar` 969, `breadcrumb` 1249, `rows` 1342 | 5 | 15 |
+| `editor/explore_ui.rs` | 1,478 | `red/editor/explore_ui/` | `commands` 64, `view` 159 and 637, `sync` 216, `worker`, `index` 399, `paint` 670, 969 and 1249, `palette` 835, `rows` 1077 | 5 | 15 |
 | `editor/file_watch.rs` | 553 | `red/editor/file_watch/` | `watcher`\* 1, `conflicts`\* 316 | 3 | 2 |
 | `editor/inline_actions.rs` | 755 | `red/editor/inline/actions/` | `dispatch`, `submit` and `review` 1 | 10 | 26 |
 | `editor/inline_agent_outcomes.rs` | 615 | `red/editor/inline/agent_outcomes/` | `outcomes` 1, `views` 362 | 10 | 28 |
