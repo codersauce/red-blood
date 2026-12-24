@@ -29,7 +29,34 @@ priv fn adjust_number(
     services: Services,
     mut step: ActionStep
 ) needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor/file_vim/number.rs:27 adjust_number")
+    let mode = editor.input.mode
+    if editor.settings.config.editing_model != .Vim || !(is_normal(mode) || is_visual(mode)) || delta == 0 {
+        return
+    }
+    let before = file_version(editor.documents)
+    let count = delta.to_i64().unsigned_abs()
+    let visual: Option<Extent> = .None
+    if is_visual(mode) {
+        let indent = file_indent(editor.documents, editor.settings, mut editor.syntax)
+        let geometry = FileGeometry { tabs: indent.tab_width }
+        let text = FileText { rope: current_buffer(editor.documents).contents_snapshot() }
+        let document = file_view(editor.documents, editor.screen, mode, editor.selection, text, geometry)
+        if document.selection is .Some(selection) {
+            visual = .Some(Extent.capture(document, selection, count))
+        }
+    }
+    let previous = editor.input.file_vim.number_change
+    editor.input.file_vim.number_change = .Some(NumberChange { decrement: delta < 0, progressive, visual })
+    defer {
+        if before == file_version(editor.documents) { editor.input.file_vim.number_change = previous }
+    }
+    let host = vimlet.HostCommand { id: ADJUST_NUMBER, repeatable: true }
+    let key: std.text.Char = if delta < 0 { 'x' } else { 'a' }
+    let input = vimlet.Input.key(.Ctrl(key))
+    input.binding = .Command(vimlet.Command.new(.Host(host), count))
+    // The view retains its selection, but the command ends in Normal.
+    editor.input.file_vim.state.sync_mode(.Normal)
+    drive_file_vim(mut editor, move input, .None, services, mut step)?
 }
 
 /// Rebuild the plan against the current revision for dot.
@@ -38,7 +65,37 @@ priv fn number_change_edit(
     document: vimlet.DocumentView<FileText, FileGeometry>,
     count: u64
 ) -> vimlet.OperationKind {
-    todo.port("src/editor/file_vim/number.rs:114 edit")
+    let selection = document.selection
+    let amount = count
+    if change.visual is .Some(extent) {
+        if selection.is_none() { selection = .Some(extent.restore(document)) }
+        amount = extent.count
+    }
+    let ranges = number_ranges(document, selection)
+    let cursor = if selection.is_some() { ranges[0].start } else { document.cursor }
+    let step = std.bigint.BigInt.from_u64(amount)
+    if change.decrement { step = step.neg() }
+    let delta = step.clone()
+    let replacements: Vec<vimlet.Replacement> = []
+    for range in ranges {
+        let start = range.start.value
+        while start < range.end.value {
+            let end = std.num.min(document.text.line_end(start), range.end.value)
+            let from = if selection.is_some() { 0 } else { cursor.value - start }
+            let line = document.text.slice(start, end)
+            if adjust(line.as_str(), from, delta) is .Some(edit) {
+                edit.range.start.value += start
+                edit.range.end.value += start
+                if selection.is_none() { cursor.value = edit.range.start.value + edit.text.len() - 1 }
+                replacements.push(move edit)
+                if change.progressive { delta = delta.add(step) }
+            }
+            if end == range.end.value { break }
+            start = document.text.next_line(start)
+        }
+    }
+    if replacements.is_empty() { return .Move { cursor, selection: .None } }
+    .Edit { replacements: move replacements, cursor, selection: .None, transaction: .Atomic }
 }
 
 priv fn Extent.capture(
@@ -46,14 +103,35 @@ priv fn Extent.capture(
     selection: vimlet.Selection,
     count: u64
 ) -> Extent {
-    todo.port("src/editor/file_vim/number.rs:75 capture")
+    let resolver = vimlet.MotionResolver.from_view(document)
+    let start = std.num.min(selection.anchor.value, selection.cursor.value)
+    let end = std.num.max(selection.anchor.value, selection.cursor.value)
+    let rows = document.text.rope.byte_to_line(end) - document.text.rope.byte_to_line(start)
+    let columns: u64 = match selection.shape {
+        .Line => 0,
+        .Block(_) => {
+            let span = resolver.block_columns(selection)
+            span.end - span.cur - 1
+        },
+        .Character if rows == 0 => resolver.column(end) - resolver.column(start),
+        .Character => resolver.column(end),
+    }
+    Extent { shape: selection.shape, rows, columns, count }
 }
 
 priv fn Extent.restore(
     extent: Extent,
     document: vimlet.DocumentView<FileText, FileGeometry>
 ) -> vimlet.Selection {
-    todo.port("src/editor/file_vim/number.rs:94 restore")
+    let resolver = vimlet.MotionResolver.from_view(document)
+    let line = document.text.rope.byte_to_line(document.cursor.value)
+    let last = document.text.rope.line_to_byte(std.num.min(line + extent.rows, document.text.rope.len_lines()))
+    let column = extent.columns
+    if extent.rows == 0 || extent.shape is .Block(_) {
+        column += resolver.column(document.cursor.value)
+    }
+    let cursor = vimlet.ByteOffset { value: resolver.at_column(last, column) }
+    vimlet.Selection { anchor: document.cursor, cursor, shape: extent.shape }
 }
 
 /// Before resume, rebuild ADJUST_NUMBER from the detached FileVim and current
@@ -68,6 +146,113 @@ priv fn resolve_number_operation(
     vim: FileVim,
     mut op: vimlet.HostOperation
 ) needs { red.filetype.Callback } {
-    todo.port<()>("src/editor/file_vim.rs:334 resolve_number_operation")
-    resolve_number_operation(documents, settings, mut syntax, screen, mode, selection, vim, mut op)
+    if !op.is_current(file_version(documents)) { return }
+    let .Host { command, count } = op.kind else { return }
+    if command.id != ADJUST_NUMBER { return }
+    let .Some(change) = vim.number_change else { return }
+    let indent = file_indent(documents, settings, mut syntax)
+    let geometry = FileGeometry { tabs: indent.tab_width }
+    let text = FileText { rope: current_buffer(documents).contents_snapshot() }
+    let document = file_view(documents, screen, mode, selection, text, geometry)
+    op.kind = number_change_edit(change, document, count)
+}
+
+priv fn number_ranges(
+    document: vimlet.DocumentView<FileText, FileGeometry>,
+    selection: Option<vimlet.Selection>
+) -> Vec<vimlet.TextRange> {
+    let .Some(selected) = selection else {
+        let at = document.cursor.value
+        return [vimlet.TextRange.new(document.text.line_start(at), document.text.line_end(at))]
+    }
+    let resolver = vimlet.MotionResolver.from_view(document)
+    let start = std.num.min(selected.anchor.value, selected.cursor.value)
+    let end = std.num.max(selected.anchor.value, selected.cursor.value)
+    match selected.shape {
+        .Block(_) => resolver.block_range(selected).ranges,
+        .Line => [vimlet.TextRange.new(document.text.line_start(start), document.text.line_end(end))],
+        .Character => [vimlet.TextRange.new(start, resolver.next(end))],
+    }
+}
+
+// Scan whole tokens so a cursor on a prefix or hex letter includes the leading digits.
+// Visual callers pass only the selected slice, even when it cuts through a number.
+priv fn adjust(line: str, from: u64, delta: std.bigint.BigInt) -> Option<vimlet.Replacement> {
+    let pos: u64 = 0
+    while pos < line.len() {
+        if !std.text.is_ascii_digit(line.byte(pos)) {
+            pos += 1
+            continue
+        }
+        let start = pos
+        let radix = number_radix(line, pos)
+        if radix != 10 {
+            pos += 2
+        } else if start > 0 && line.byte(start - 1) == '-' {
+            start -= 1
+        }
+        let digits = pos
+        while pos < line.len() && number_digit(line.byte(pos), radix) { pos += 1 }
+        if pos <= from { continue }
+
+        let raw: view str = line[digits..pos]
+        let prefix: view str = line[start..digits]
+        let width = if radix != 10 || raw.starts_with("0") { raw.len() } else { 0 }
+        let value = std.num.parse_u64_radix(raw, radix) ?? std.u64.MAX
+        let text = if radix == 10 {
+            adjusted_decimal(value, prefix == "-", delta, width)
+        } else {
+            let wrapped = value.wrapping_add(delta.to_u64_wrapping())
+            let result = prefix.to_owned()
+            let number = std.bigint.BigInt.from_u64(wrapped).to_str_radix(radix.to_u32())
+            if radix == 16 && uppercase_number(line[start..pos]) { number = number.ascii_upper_str() }
+            result.push_pad_start(number, width, std.text.Char('0'))
+            move result
+        }
+        return .Some(vimlet.Replacement { range: vimlet.TextRange.new(start, pos), text })
+    }
+    .None
+}
+
+// Rust's i128 sum wraps once across [-u64::MAX, u64::MAX], even for a larger progressive step.
+priv fn adjusted_decimal(value: u64, negative: bool, delta: std.bigint.BigInt, width: u64) -> str {
+    let signed = std.bigint.BigInt.from_u64(value)
+    if negative { signed = signed.neg() }
+    let sum = signed.add(delta)
+    let limit = std.bigint.BigInt.from_u64(std.u64.MAX)
+    if sum.abs() > limit {
+        let span = limit.add(limit).add(std.bigint.BigInt.from_u64(1))
+        sum = if sum.is_neg() { sum.add(span) } else { sum.sub(span) }
+    }
+    let text = if sum.is_neg() { "-" } else { "" }
+    text.push_pad_start(sum.abs().to_str(), width, std.text.Char('0'))
+    text
+}
+
+priv fn number_radix(line: str, pos: u64) -> u8 {
+    if line.byte(pos) != '0' || line.len() - pos < 3 { return 10 }
+    let radix: u8 = match line.byte(pos + 1) {
+        'x' | 'X' => 16,
+        'b' | 'B' => 2,
+        _ => return 10,
+    }
+    if number_digit(line.byte(pos + 2), radix) { radix } else { 10 }
+}
+
+priv fn number_digit(byte: u8, radix: u8) -> bool {
+    match radix {
+        16 => std.text.is_ascii_hexdigit(byte),
+        2 => byte is '0' | '1',
+        _ => std.text.is_ascii_digit(byte),
+    }
+}
+
+priv fn uppercase_number(token: str) -> bool {
+    let at = token.len()
+    while at > 0 {
+        at -= 1
+        let byte = token.byte(at)
+        if std.text.is_ascii_alpha(byte) { return std.text.is_ascii_upper(byte) }
+    }
+    false
 }

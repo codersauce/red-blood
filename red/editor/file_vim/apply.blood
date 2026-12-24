@@ -1,13 +1,9 @@
-// Revision checks, movement and resolution from src/editor/file_vim/apply.rs.
+// Revision-checked host operations and edit acknowledgements from src/editor/file_vim/apply.rs.
 namespace red.editor
 
 /// Reject stale operations before using any byte offset. Preserve the read-only
 /// guard for Edit, Transform, History and Host. Only accepted requests update history or registers.
-/// Improvement 7. For editing VimletInput and insert keys, finish_file_steps
-/// needs one with_document_edit around the drain, including resume and dot.
-/// Release on suspended search. Its continuation takes a fresh scope.
-/// resolve_file_operation answers FILE_ACTION_RANGE from the detached session
-/// with file_action_range_target after checking the revision.
+/// The caller owns the publication scope through resume and any steps of dot.
 priv fn apply_file_operation(
     mut editor: Editor,
     op: vimlet.HostOperation,
@@ -58,8 +54,7 @@ priv fn apply_file_operation(
     }
 }
 
-/// The parent file_vim.blood still calls this for paste preparation and
-/// register synchronization. Comment and syntax targets also use it.
+/// Comment, formatting and syntax targets belong to phase 4.
 priv fn editing_not_ported(
     mut notifications: Notifications,
     now: red.config.NotificationTime
@@ -141,7 +136,15 @@ priv fn apply_file_host(
     services: Services,
     mut step: ActionStep
 ) -> vimlet.HostOutcome needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor/file_vim/apply.rs:35 apply_file_host")
+    let .Host { command, count } = op.kind else { return .Rejected }
+    if command.id != REPEAT_HOST_CHANGE { return .Rejected }
+    let .Some(recipe) = editor.input.last_semantic_change.clone() else { return .Rejected }
+    for _ in 0..count {
+        replay_semantic_change(mut editor, recipe, services)?
+        if editor.notifications.unported { return .Rejected }
+    }
+    step.damage = merge_damage(step.damage, .Cursor)
+    .Applied { edits: [], changed: file_version(editor.documents) != op.expected }
 }
 
 /// Reject UndoLine. Traverse count existing steps with replay_transaction,
@@ -159,10 +162,17 @@ priv fn apply_file_history(
     op: vimlet.HostOperation,
     now: red.config.NotificationTime
 ) -> vimlet.HostOutcome needs { red.filetype.Callback } {
-    todo.port<()>("src/editor/file_vim/apply.rs:71 apply_file_history")
-    apply_file_history(
-        mut documents, settings, mut syntax, mut layout, mut screen, mut marks,
-        mut input, selection, mut notifications, op, now)
+    let .History { command, count } = op.kind else { return .Rejected }
+    let direction: red.text.undo.HistoryDirection = match command {
+        .Undo => .Undo,
+        .Redo => .Redo,
+        .UndoLine => return .Rejected,
+    }
+    for _ in 0..count {
+        replay_transaction(mut documents, settings, mut syntax, mut layout, mut screen, mut marks,
+            mut input, selection, mut notifications, direction, now)
+    }
+    .Applied { edits: [], changed: file_version(documents) != op.expected }
 }
 
 /// End Visual before shifting. Exclude a final column-zero boundary. Selection
@@ -174,7 +184,28 @@ priv fn apply_file_transform(
     services: Services,
     mut step: ActionStep
 ) -> vimlet.HostOutcome needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor/file_vim/apply.rs:122 apply_file_transform")
+    let .Transform { operator, range, count } = op.kind else { return .Rejected }
+    let source = current_buffer(editor.documents)
+    let assert .Some(start) = source.byte_idx_to_position(range.ranges[0].start.value)
+    let assert .Some(end) = source.byte_idx_to_position(range.ranges[range.ranges.len() - 1].end.value)
+    if is_visual(editor.input.mode) {
+        let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
+    }
+    let first = start.line
+    let last = if end.character == 0 && end.line > first { end.line - 1 } else { end.line }
+    let levels: u16 = if command is .Some(c) && c.action is .Operate { target: .Selection, .. } {
+        std.num.min(count, std.u16.MAX.to_u64()).to_u16()
+    } else { 1 }
+    let changed = match operator {
+        .Indent => indent_line_range(mut editor.documents, editor.settings, mut editor.syntax,
+            mut editor.layout, mut editor.screen, mut editor.marks, mut editor.selection, first, last, levels),
+        .Outdent => unindent_line_range(mut editor.documents, editor.settings, mut editor.syntax,
+            mut editor.layout, mut editor.screen, mut editor.marks, mut editor.selection, first, last, levels),
+        .Comment | .Format => return editing_not_ported(mut editor.notifications, services.now),
+        _ => return .Rejected,
+    }
+    step.damage = merge_damage(step.damage, .Cursor)
+    .Applied { edits: [], changed }
 }
 
 /// Improvements 1 and 7. Hold before native hooks and defer release by ID.
@@ -190,7 +221,46 @@ priv fn apply_file_edit(
     services: Services,
     mut step: ActionStep
 ) -> vimlet.HostOutcome needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor/file_vim/apply.rs:222 apply_file_edit")
+    let .Edit { replacements, cursor, transaction, .. } = op.kind else { return .Rejected }
+    let index = active_index(editor.documents)
+    let id = editor.documents.buffers[index].id()
+    let .Some(edits) = file_preimages(editor.documents.buffers[index], replacements) else { return .Rejected }
+    let hold = editor.documents.buffers[index].hold_changes()
+    defer {
+        let held = held_buffer_index(editor.documents, id)
+        editor.documents.buffers[held].release_changes(move hold)
+    }
+    if command is .Some(c) && c.action is .Insert(style) && style is .OpenAbove | .OpenBelow {
+        open_insert_line(mut editor.documents, editor.settings, mut editor.syntax, mut editor.layout,
+            mut editor.screen, mut editor.marks, mut editor.input, style == .OpenBelow, mut step)
+        return acknowledge_file_edit(editor, op, hold, [], false)
+    }
+    if is_visual(editor.input.mode) {
+        let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
+        if command is .Some(c) && c.action is .Host(host) && host.id == ADJUST_NUMBER
+            && current_buffer(editor.documents).byte_idx_to_position(cursor.value) is .Some(pos) {
+            move_file_edit_cursor(mut editor, pos, false)
+        }
+    }
+    if transaction == .BreakInsert {
+        return break_file_insert(mut editor, cursor, native, services, mut step)?
+    }
+    if native is .Some(action) && is_insert(editor.input.mode) && transaction is .Begin | .Continue {
+        if transaction == .Begin { begin_transaction(mut editor.documents.buffers[index], editor.screen, "insert") }
+        let _ = editor.execute(action, services)?
+        let exact = edits.len() == 1 && file_version(editor.documents).revision == op.expected.revision.wrapping_add(1)
+            && file_cursor_byte(editor.documents, editor.screen) == cursor
+        return acknowledge_file_edit(editor, op, hold, move edits, exact)
+    }
+
+    let paste = command is .Some(c) && c.action is .Paste(_)
+    replace_file_edits(mut editor, edits, cursor, transaction, paste, services, mut step)?
+    if paste && file_version(editor.documents) != op.expected {
+        let buffer = current_buffer(editor.documents)
+        request_file_paste_format(editor.settings, buffer, buffer.held_changes(hold))
+    }
+    refresh_action_goal(mut editor)
+    acknowledge_file_edit(editor, op, hold, move edits, true)
 }
 
 /// Improvement 1. Native indentation can replace more than the requested key.
@@ -200,5 +270,229 @@ priv fn actual_file_edit(
     buffer: red.text.buffer.Buffer,
     edits: [red.text.buffer.Change]
 ) -> Option<vimlet.AppliedEdit> {
-    todo.port("src/editor/file_vim/apply.rs:380 actual_file_edit")
+    let first = std.u64.MAX
+    let end: u64 = 0
+    for change in edits {
+        if change is .Replace(edit) {
+            first = std.num.min(first, edit.start.char_index)
+            end = edit.new_end.char_index + end.saturating_sub(edit.old_end.char_index)
+        }
+    }
+    if first == std.u64.MAX { return .None }
+    let after = buffer.contents_snapshot()
+    let inserted = after.slice(first, end).to_str()
+    // Undo the log on just the touched span. Each inverse then sees its own revision.
+    let before = rope.Rope.from_str(inserted)
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        if edits[i] is .Replace(edit) {
+            let at = edit.start.char_index - first
+            before.remove(at, edit.new_end.char_index - first)
+            before.insert(at, edit.removed)
+        }
+    }
+    trim_file_edit(after, after.char_to_byte(first), before.to_str(), inserted)
+}
+
+priv fn file_preimages(
+    buffer: red.text.buffer.Buffer,
+    replacements: [vimlet.Replacement]
+) -> Option<Vec<vimlet.AppliedEdit>> {
+    let text = buffer.contents_snapshot()
+    let edits: Vec<vimlet.AppliedEdit> = Vec.with_capacity(replacements.len())
+    let end: u64 = 0
+    for replacement in replacements {
+        let range = replacement.range
+        if range.start.value < end { return .None }
+        end = range.end.value
+        let .Some(old) = text.get_byte_slice(range.start.value, end) else { return .None }
+        edits.push(vimlet.AppliedEdit { range, removed: old.to_str(), inserted: replacement.text.clone() })
+    }
+    .Some(move edits)
+}
+
+priv fn break_file_insert(
+    mut editor: Editor,
+    cursor: vimlet.ByteOffset,
+    native: Option<view red.config.Action>,
+    services: Services,
+    mut step: ActionStep
+) -> vimlet.HostOutcome needs { ActionServices } fails { Error } {
+    let index = active_index(editor.documents)
+    commit_transaction(mut editor.documents.buffers[index], cursor_snapshot(editor.screen))
+    if native is .Some(action) {
+        let _ = editor.execute(action, services)?
+        if editor.notifications.unported { return .Rejected }
+    } else if current_buffer(editor.documents).byte_idx_to_position(cursor.value) is .Some(position) {
+        move_file_edit_cursor(mut editor, position, true)
+        finish_cursor_motion(mut step, false)
+    }
+    editor.input.insert_entry_cursor = .Some(cursor_snapshot(editor.screen))
+    .Applied { edits: [], changed: false }
+}
+
+priv fn replace_file_edits(
+    mut editor: Editor,
+    edits: [vimlet.AppliedEdit],
+    cursor: vimlet.ByteOffset,
+    transaction: vimlet.Transaction,
+    paste: bool,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let index = active_index(editor.documents)
+    if transaction is .Begin | .Atomic {
+        begin_transaction(mut editor.documents.buffers[index], editor.screen, "vim edit")
+    }
+    let i = edits.len()
+    while i > 0 {
+        i -= 1
+        let text = current_buffer(editor.documents).contents_snapshot()
+        let start = text.byte_to_char(edits[i].range.start.value)
+        let end = text.byte_to_char(edits[i].range.end.value)
+        let applied = replace_scalars(mut editor.documents.buffers[index], mut editor.marks, mut editor.screen,
+            start, end, edits[i].inserted)
+        if !applied && edits[i].inserted != edits[i].removed {
+            fail Error { message: "file Vim replacement refused" }
+        }
+    }
+    if paste && edits.len() == 1 && edits[0].inserted.contains("\n") {
+        let first = current_buffer(editor.documents).contents_snapshot().byte_to_line(edits[0].range.start.value)
+        let indent = indentation(editor.documents, editor.settings, mut editor.syntax)
+        reindent_pasted_lines(mut editor.documents.buffers[index], mut editor.marks, mut editor.screen,
+            editor.settings, mut editor.syntax, indent, first, edits[0].inserted)
+    }
+
+    let pos = current_buffer(editor.documents).byte_idx_to_position(cursor.value)
+    if transaction == .End { let _ = editor.execute(.App(.EnterMode(.Normal)), services)? }
+    if pos is .Some(position) {
+        let inserting = transaction is .Continue | .Begin
+        move_file_edit_cursor(mut editor, position, inserting)
+        if !inserting {
+            let last = line_length(editor.documents, editor.screen).saturating_sub(1)
+            window_mut(mut editor.screen) { active => active.cx = std.num.min(active.cx, last) }
+        }
+    }
+    if transaction == .Begin && !is_insert(editor.input.mode) {
+        let _ = editor.execute(.App(.EnterMode(.Insert)), services)?
+    } else if transaction == .Atomic {
+        commit_transaction(mut editor.documents.buffers[index], cursor_snapshot(editor.screen))
+    }
+    step.damage = merge_damage(step.damage, .Cursor)
+}
+
+priv fn move_file_edit_cursor(
+    mut editor: Editor,
+    position: red.text.undo.TextPosition,
+    inserting: bool
+) needs { red.filetype.Callback } {
+    let indent = file_indent(editor.documents, editor.settings, mut editor.syntax)
+    let context = MotionContext {
+        documents: editor.documents, settings: editor.settings, mode: editor.input.mode,
+        break_indent: indent, inline_comments: false, expanded_markdown: false, tables_or_blocks: false
+    }
+    if inserting {
+        move_to_insert_text_position(context, mut editor.layout.line_rows, mut editor.screen, position)
+    } else {
+        move_to_text_position(context, mut editor.layout.line_rows, mut editor.screen, position)
+    }
+}
+
+priv fn request_file_paste_format(
+    settings: Settings,
+    buffer: red.text.buffer.Buffer,
+    changes: [red.text.buffer.Change]
+) {
+    if !settings.config.formatting.on_paste || !settings.config.lsp.enabled
+        || settings.config.formatting.provider == .External || buffer.file.is_none()
+        || red.config.disabled(.LanguageServers) { return }
+    if paste_format_range(buffer, changes).is_some() {
+        todo.port<()>("src/editor/save.rs:364 request_format_on_paste")
+    }
+}
+
+priv fn acknowledge_file_edit(
+    editor: Editor,
+    op: vimlet.HostOperation,
+    hold: red.text.buffer.ChangeHold,
+    move edits: Vec<vimlet.AppliedEdit>,
+    exact: bool
+) -> vimlet.HostOutcome {
+    let version = file_version(editor.documents)
+    if editor.notifications.unported || version.id != op.expected.id { return .Rejected }
+    let buffer = current_buffer(editor.documents)
+    let changes = buffer.held_changes(hold)
+    if exact && matches_file_edits(changes, edits) {
+        // Empty linewise deletes and changes to line end still set a register.
+        return .Applied { edits: move edits, changed: version != op.expected }
+    }
+    if version == op.expected { return .Applied { edits: [], changed: false } }
+    let actual: Vec<vimlet.AppliedEdit> = []
+    if actual_file_edit(buffer, changes) is .Some(edit) { actual.push(move edit) }
+    .Applied { edits: move actual, changed: true }
+}
+
+priv fn matches_file_edits(changes: [red.text.buffer.Change], edits: [vimlet.AppliedEdit]) -> bool {
+    let i = edits.len()
+    for change in changes {
+        let .Replace(edit) = change else { continue }
+        while i > 0 && edits[i - 1].removed == edits[i - 1].inserted { i -= 1 }
+        if i == 0 { return false }
+        i -= 1
+        if edit.start.byte != edits[i].range.start.value || edit.removed != edits[i].removed
+            || edit.inserted != edits[i].inserted { return false }
+    }
+    while i > 0 && edits[i - 1].removed == edits[i - 1].inserted { i -= 1 }
+    i == 0
+}
+
+priv fn trim_file_edit(after: rope.Rope, base: u64, old: str, new: str) -> Option<vimlet.AppliedEdit> {
+    let common = std.num.min(old.len(), new.len())
+    let prefix: u64 = 0
+    while prefix < common && old.byte(prefix) == new.byte(prefix) { prefix += 1 }
+    prefix = old.floor_char_boundary(prefix)
+    if prefix == old.len() && prefix == new.len() { return .None }
+
+    let suffix: u64 = 0
+    while suffix < common - prefix && old.byte(old.len() - suffix - 1) == new.byte(new.len() - suffix - 1) {
+        suffix += 1
+    }
+    while !old.is_char_boundary(old.len() - suffix) { suffix -= 1 }
+    let start = base + prefix
+    let old_span: view str = old[prefix..old.len() - suffix]
+    let removed = old_span.to_owned()
+    let new_span: view str = new[prefix..new.len() - suffix]
+    let inserted = new_span.to_owned()
+    // Rust takes the longest prefix first, even through repeated text beyond the edited span.
+    if prefix == common {
+        if removed.is_empty() {
+            start += slide_file_edit(after, base + new.len(), mut inserted)
+        } else {
+            start += slide_file_edit(after, base + new.len(), mut removed)
+        }
+    }
+    let range = vimlet.TextRange.new(start, start + removed.len())
+    .Some(vimlet.AppliedEdit { range, removed, inserted })
+}
+
+priv fn slide_file_edit(after: rope.Rope, tail: u64, mut pattern: str) -> u64 {
+    let at = tail
+    while at < after.len_bytes() {
+        let chunk = after.chunk_at_byte(at)
+        while at < chunk.byte + chunk.text.len()
+            && chunk.text.byte(at - chunk.byte) == pattern.byte((at - tail) % pattern.len()) {
+            at += 1
+        }
+        if at < chunk.byte + chunk.text.len() { break }
+    }
+    let remainder = (at - tail) % pattern.len()
+    let pivot = pattern.floor_char_boundary(remainder)
+    if pivot > 0 {
+        let rotated = ""
+        rotated.push(pattern[pivot..])
+        rotated.push(pattern[..pivot])
+        pattern = move rotated
+    }
+    at - tail - remainder + pivot
 }
