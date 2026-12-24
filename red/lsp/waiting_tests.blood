@@ -1,0 +1,266 @@
+// Request ownership from src/editor.rs:2136, editor/signature_help.rs and
+// editor/agent_lsp.rs. Improvement 16 gives each caller the same completion rules.
+namespace red.lsp
+
+// A method can have more than one caller, each with its own pending state.
+priv const REQUEST_KINDS: [(str, str); 21] = [
+    ("plugin document symbols", "textDocument/documentSymbol"),
+    ("plugin workspace symbols", "workspace/symbol"),
+    ("plugin references", "textDocument/references"),
+    ("plugin inlay hints", "textDocument/inlayHint"),
+    ("format", "textDocument/formatting"),
+    ("format and save", "textDocument/formatting"),
+    ("paste format", "textDocument/rangeFormatting"),
+    ("code action picker", "textDocument/codeAction"),
+    ("rename with revisions", "textDocument/rename"),
+    ("completion", "textDocument/completion"),
+    ("hover", "textDocument/hover"),
+    ("hover type", "textDocument/typeDefinition"),
+    ("definition", "textDocument/definition"),
+    ("resolve completion", "completionItem/resolve"),
+    ("refresh completion", "textDocument/completion"),
+    ("signature help", "textDocument/signatureHelp"),
+    ("pull diagnostics", "textDocument/diagnostic"),
+    ("agent diagnostics", "textDocument/diagnostic"),
+    ("agent prepare rename", "textDocument/prepareRename"),
+    ("agent preview rename", "textDocument/rename"),
+    ("execute command", "workspace/executeCommand"),
+]
+
+@derive(Copy)
+priv enum RequestEnd { Answer, Empty, Remote, Local, Timeout, Crash, Reload }
+
+@derive(Eq)
+priv struct Snapshot {
+    priv file: str
+    priv revision: u64
+}
+
+priv struct PendingRequests {
+    priv sequence: red.system.json_rpc.Sequence
+    priv table: red.system.json_rpc.Waiting<i64, LspRequestSource, RequestOrigin<Snapshot>, str>
+}
+
+test "every pending action returns its snapshot and request exactly once on every exit" {
+    let waiting = PendingRequests {
+        sequence: red.system.json_rpc.Sequence.new(), table: red.system.json_rpc.Waiting.new()
+    }
+    let alpha = LspRequestSource { key: "alpha", instance: 1 }
+    let beta = LspRequestSource { key: "beta", instance: 2 }
+    for end in [RequestEnd.Answer, .Empty, .Remote, .Local, .Timeout, .Crash, .Reload] {
+        let first = reserve_kinds(mut waiting, alpha)?
+        let second = reserve_kinds(mut waiting, beta)?
+        assert waiting.table.len() == first.len() + second.len()
+        assert finish_reply(mut waiting.table, first[0], beta, move .Answer(.Null)).is_none()
+        if end is .Timeout {
+            assert waiting.table.expired(REQUEST_TIMEOUT_NS).is_empty()
+            let expired = waiting.table.expired(REQUEST_TIMEOUT_NS + 1)
+            assert expired.len() == waiting.table.len()
+            for id in first { assert expired.contains(id) }
+            for id in second { assert expired.contains(id) }
+        }
+        check_completions(mut waiting, first, alpha, end)?
+        assert waiting.table.len() == second.len()
+        check_completions(mut waiting, second, beta, end)?
+        assert waiting.table.len() == 0
+    }
+}
+
+priv fn reserve_kinds(
+    mut waiting: PendingRequests,
+    server: LspRequestSource
+) -> Vec<i64> fails { LspError, NotFound } {
+    let ids: Vec<i64> = []
+    for (purpose, method) in REQUEST_KINDS {
+        let revision = ids.len()
+        let snapshot = Snapshot { file: server.key.clone(), revision }
+        let id = start_request(
+            mut waiting.table, waiting.sequence, .Some(server.clone()), method,
+            move .Str(purpose.clone()), 0, .After(REQUEST_TIMEOUT_NS), move snapshot, move purpose.clone()
+        )?.get()?
+        assert id > 0
+        let entry = waiting.table.get_view(id).get()?
+        assert entry.origin.request is .Some(request) && request.id == id
+        ids.push(id)
+    }
+    ids
+}
+
+priv fn check_completions(
+    mut waiting: PendingRequests,
+    ids: [i64],
+    server: LspRequestSource,
+    end: RequestEnd
+) fails { NotFound } {
+    if end is .Crash | .Reload {
+        let lost = waiting.table.matching { _, entry => entry.server == server }
+        assert lost.len() == ids.len()
+        for id in ids { assert lost.contains(id) }
+    }
+    for index in 0..ids.len() {
+        let id = ids[index]
+        let outcome = request_outcome(id, end)
+        let finished = if end is .Answer | .Empty | .Remote {
+            finish_reply(mut waiting.table, id, server, move outcome)
+        } else {
+            waiting.table.finish(id, server, move outcome)
+        }
+        let done = finished.get()?
+        let (purpose, method) = REQUEST_KINDS[index]
+        assert done.id == id
+        assert done.entry.server == server
+        assert done.entry.deadline == .After(REQUEST_TIMEOUT_NS)
+        assert done.entry.origin.context == Snapshot { file: server.key.clone(), revision: index }
+        assert done.entry.purpose == purpose
+        let request = done.entry.origin.request.get()?
+        assert request.id == id && request.method == method
+        assert request.source == .Some(server.clone())
+        assert request.params == .Str(purpose.clone())
+        assert request.timestamp == 0
+        check_request_outcome(done.outcome, id, end)
+        assert finish_reply(mut waiting.table, id, server, move .Answer(.Null)).is_none()
+    }
+}
+
+// The reply payloads and server error are from language_server.jsonl.
+// Editor errors use different wording for a remote rejection and a local failure.
+priv fn request_outcome(id: i64, end: RequestEnd) -> red.system.json_rpc.Outcome<RequestFailure> {
+    match end {
+        .Answer => .Answer(std.json.Value.from_i64(1)),
+        .Empty => .Answer(.Null),
+        .Remote => .Error(.Remote(ResponseError {
+            id: .Some(id), code: -32601, message: "no such method", data: .None, request: .None,
+        })),
+        .Local => .Error(.Local(.ProtocolError("stopped"))),
+        .Timeout => .Timeout,
+        .Crash | .Reload => .LostServer,
+    }
+}
+
+priv fn check_request_outcome(
+    outcome: red.system.json_rpc.Outcome<RequestFailure>,
+    id: i64,
+    end: RequestEnd
+) {
+    match end {
+        .Answer => { assert outcome is .Answer(value) && value.as_i64() == .Some(1) },
+        .Empty => { assert outcome is .Answer(.Null) },
+        .Remote => {
+            assert outcome is .Error(.Remote(error)) && error.id == .Some(id) && error.code == -32601
+            assert outcome is .Error(error) && error.message() == "no such method"
+        },
+        .Local => {
+            assert outcome is .Error(.Local(.ProtocolError("stopped")))
+            assert outcome is .Error(error) && error.message() == "LSP protocol error: stopped"
+        },
+        .Timeout => { assert outcome is .Timeout },
+        .Crash | .Reload => { assert outcome is .LostServer },
+    }
+}
+
+test "a definition without a server reserves neither a waiter nor an id" {
+    let sequence = red.system.json_rpc.Sequence.new()
+    let table: red.system.json_rpc.Waiting<i64, LspRequestSource, RequestOrigin<u64>, str> =
+        red.system.json_rpc.Waiting.new()
+    let id = start_request(
+        mut table, sequence, .None, "textDocument/definition", move .Null, 0, .Never, 0, "definition"
+    )?
+    assert id.is_none()
+    assert table.len() == 0
+    assert sequence.next_number() == 1
+}
+
+test "reloading the same key cannot route a stale answer to a new format and save" {
+    let sequence = red.system.json_rpc.Sequence.new()
+    let table: red.system.json_rpc.Waiting<i64, LspRequestSource, RequestOrigin<u64>, str> =
+        red.system.json_rpc.Waiting.new()
+    let old = LspRequestSource { key: "rust", instance: sequence.next_number() }
+    let id = start_request(
+        mut table, sequence, .Some(old.clone()), "textDocument/formatting", move .Null, 1, .Never, 3, "save"
+    )?.get()?
+    let lost = table.finish(id, old, move request_outcome(id, .Reload)).get()?
+    assert lost.entry.purpose == "save" && lost.outcome is .LostServer
+
+    let current = LspRequestSource { key: old.key.clone(), instance: sequence.next_number() }
+    let next = start_request(
+        mut table, sequence, .Some(current.clone()), "textDocument/formatting", move .Null, 2, .Never, 4, "save"
+    )?.get()?
+    assert next != id
+    assert finish_reply(mut table, id, old, move .Answer(.Null)).is_none()
+    assert finish_reply(mut table, next, old, move .Answer(.Null)).is_none()
+    let done = finish_reply(mut table, next, current, move .Answer(.Null)).get()?
+    assert done.entry.origin.context == 4
+    assert done.entry.origin.request is .Some(request) && request.timestamp == 2
+    assert table.len() == 0
+}
+
+// manager.rs code_actions_reach_every_capable_attachment_with_owned_diagnostics.
+test "two servers contribute independently to one code action picker" {
+    let sequence = red.system.json_rpc.Sequence.new()
+    let table: red.system.json_rpc.Waiting<i64, LspRequestSource, RequestOrigin<u64>, u64> =
+        red.system.json_rpc.Waiting.new()
+    let servers = [
+        LspRequestSource { key: "alpha", instance: 1 },
+        LspRequestSource { key: "beta", instance: 2 },
+    ]
+    let range = Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } }
+    let picker: u64 = 9
+    let ids: Vec<i64> = []
+    for server in servers {
+        let diagnostic = std.json.decode<Diagnostic>("""
+            {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},
+             "message":"diagnostic-${ids.len()}"}
+            """)?
+        let params = code_action_params("file:///manager-code-actions.ts", range, [move diagnostic])
+        let id = start_request(
+            mut table, sequence, .Some(server.clone()), "textDocument/codeAction",
+            move params, 0, .After(REQUEST_TIMEOUT_NS), 3, picker
+        )?.get()?
+        ids.push(id)
+    }
+    assert ids.len() == 2 && ids[0] != ids[1]
+    assert table.matching({ _, entry => entry.purpose == picker }) == ids
+    for index in [1u64, 0] {
+        let done = finish_reply(mut table, ids[index], servers[index], move .Answer(.Null)).get()?
+        assert done.entry.purpose == picker
+        let request = done.entry.origin.request.get()?
+        assert request.source == .Some(servers[index].clone())
+        let context = request.params.get_view("context").get()?
+        let diagnostics = context.get_view("diagnostics").get()?
+        let first = diagnostics.at_view(0).get()?
+        assert text_of(first, "message")? == "diagnostic-$index"
+        assert table.len() == index
+    }
+}
+
+// agent_lsp.rs:589. The report sequence and document version belong to the
+// waiting tool. Only a push from this producer or a local decision ends it.
+test "local diagnostics never consume a wire reply even when its signed id matches" {
+    let sequence = red.system.json_rpc.Sequence.new()
+    let table: red.system.json_rpc.Waiting<i64, LspRequestSource, RequestOrigin<(u64, i64)>, str> =
+        red.system.json_rpc.Waiting.new()
+    let producer = LspRequestSource { key: "rust", instance: 1 }
+    let stamp: (u64, i64) = (7, 3)
+    let pull = start_request(
+        mut table, sequence, .Some(producer.clone()), "textDocument/diagnostic",
+        move .Null, 0, .After(REQUEST_TIMEOUT_NS), stamp, "pull"
+    )?.get()?
+    for end in [RequestEnd.Answer, .Empty, .Local, .Timeout, .Crash, .Reload] {
+        let id = wait_for_diagnostics(mut table, sequence, producer, 100, stamp, "tool")?
+        assert id < 0 && -id != pull
+        assert table.expired(99).is_empty()
+        assert table.expired(100) == [id]
+        assert finish_reply(mut table, id, producer, move .Answer(.Null)).is_none()
+        assert finish_reply(mut table, id, producer, move request_outcome(id, .Remote)).is_none()
+        assert table.len() == 2
+        let done = table.finish(id, producer, move request_outcome(id, end)).get()?
+        assert done.id == id && done.entry.server == producer
+        assert done.entry.origin.request.is_none()
+        assert done.entry.origin.context == stamp && done.entry.purpose == "tool"
+        check_request_outcome(done.outcome, id, end)
+        assert table.finish(id, producer, move request_outcome(id, end)).is_none()
+    }
+    let response = finish_reply(mut table, pull, producer, move .Answer(.Null)).get()?
+    assert response.entry.purpose == "pull"
+    assert table.len() == 0
+}

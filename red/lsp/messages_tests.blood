@@ -1,0 +1,124 @@
+// LSP errors and wire records from src/lsp/mod.rs and src/lsp/client.rs.
+namespace red.lsp
+
+// Captured from LspError::fmt with Duration::from_nanos.
+test "timeouts keep all significant digits across Rust duration units" {
+    let times: Vec<(u64, str)> = [
+        (0, "0ns"), (1, "1ns"), (999, "999ns"), (1000, "1µs"), (1001, "1.001µs"),
+        (999_999, "999.999µs"), (1_000_000, "1ms"), (1_000_001, "1.000001ms"),
+        (1_500_000, "1.5ms"), (999_999_999, "999.999999ms"), (1_000_000_000, "1s"),
+        (1_500_000_000, "1.5s"), (30_000_000_000, "30s"), (std.u64.MAX, "18446744073.709551615s"),
+    ]
+    for (ns, duration) in times {
+        assert LspError.RequestTimeout(ns).message() == "LSP request timed out after $duration"
+    }
+}
+
+test "LSP failures keep the Rust display text" {
+    let missing = LspError.MissingRustAnalyzer { toolchain: "stable", rustup_home: .Some("/rustup") }
+    assert missing.message() == "rust-analyzer is missing for stable"
+    assert LspError.ServerError("no").message() == "LSP server error: no"
+    assert LspError.ProtocolError("stopped").message() == "LSP protocol error: stopped"
+    let io = std.sys.io_of(std.os.ENOENT, "server")
+    assert LspError.IoError(move io).message() == "IO error: No such file or directory (os error 2)"
+    let bad = LspError.JsonError("data did not match any variant of untagged enum ParsedNotification")
+    assert bad.message() == "JSON error: data did not match any variant of untagged enum ParsedNotification"
+    assert LspError.ParseError("invalid result").message() == "Parse error: invalid result"
+    assert LspError.NotInitialized.message() == "LSP client not initialized yet"
+}
+
+// Requests from language_server.jsonl. Serde skips the local producer in both directions.
+test "server requests echo opaque ids and omit the local source" {
+    let requests = [
+        r#"{"id":5,"method":"workspace/configuration","params":{"items":[{"section":"a"}]}}"#,
+        r#"{"id":"five","method":"window/showDocument","params":null}"#,
+        r#"{"id":null,"method":"x","params":null}"#,
+        r#"{"id":{"a":1},"method":"x","params":{}}"#,
+        r#"{"id":1.5,"method":"x","params":{}}"#,
+    ]
+    for json in requests {
+        let request = std.json.decode<ServerRequest>(json)?
+        assert request.source.is_none()
+        request.source = .Some(LspRequestSource { key: "rust", instance: 1 })
+        assert std.json.encode(request) == json
+    }
+    let sent = std.json.decode<ServerRequest>(r#"{"id":5,"method":"x","params":[1,2],"source":3}"#)?
+    assert sent.source.is_none()
+    assert sent.id == std.json.Value.from_i64(5)
+    assert sent.method == "x"
+    assert sent.params.encode() == "[1,2]"
+}
+
+test "recognized notifications round trip the untagged parameters in language_server recordings" {
+    let report = r#"{"uri":"file:///a","version":3,"diagnostics":[]}"#
+    let parsed = std.json.decode<ParsedNotification>(report)?
+    assert parsed is .PublishDiagnostics(d) && d.version == .Some(3) && d.source.is_none()
+    assert std.json.encode(parsed) == report
+
+    let progress = r#"{"token":"t","value":{"kind":"report","percentage":"41.5"}}"#
+    let parsed = std.json.decode<ParsedNotification>(progress)?
+    assert parsed is .Progress(p) && p.token == .String("t")
+    assert std.json.encode(parsed) == progress
+
+    for malformed in [r#"{"token":-1,"value":{}}"#, r#"{"value":1}"#, r#"{"token":"t"}"#, "[1]"] {
+        assert (try std.json.decode<ParsedNotification>(malformed)).is_err()
+    }
+}
+
+// src/lsp/types.rs progress_params_preserve_raw_value_and_add_plugin_fields.
+test "typed progress retains the plugin fields alongside the original value" {
+    let json = r#"{
+        "token":"rustAnalyzer/Indexing",
+        "value":{"kind":"report","title":"Indexing","message":"17/21 (unicode_width)",
+                 "percentage":80,"cancellable":false},
+        "kind":"report","title":"Indexing","message":"17/21 (unicode_width)",
+        "percentage":80.0,"cancellable":false,
+        "lspClient":{"name":"rust-analyzer","workspaceRoot":"/repo"}
+    }"#
+    let parsed = std.json.decode<ParsedNotification>(json)?
+    assert parsed is .Progress(_)
+    expect_json("progress", std.json.Value.parse(json)?, std.json.Value.parse(std.json.encode(parsed))?)
+}
+
+test "a malformed typed notification keeps the untagged enum error" {
+    let result = try read_message(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":-1,"value":{}}}"#)
+    assert result is .Err(.JsonError("data did not match any variant of untagged enum ParsedNotification"))
+}
+
+// The recorder stores invalid UTF-8 as bytes, outside the text-only replay.
+test "a non UTF-8 message is a protocol failure" {
+    let result = try read_message(b"{\"id\":1,\"result\":\"\xff\xfe\"}")
+    assert result is .Err(.ProtocolError("LSP message body is not valid UTF-8"))
+}
+
+// client.rs diagnostic_test_client and daily_driver_requests_use_encoded_file_uris_and_lsp_positions.
+// Supply the resolved URI at the boundary with edit.rs.
+test "document and position parameters use the resolved URI and the LSP column" {
+    let uri = "file:///tmp/diagnostics.rs"
+    let document = std.json.Value.parse(r#"{"textDocument":{"uri":"file:///tmp/diagnostics.rs"}}"#)?
+    expect_json("document", document, document_params(uri, .None))
+    let positioned = std.json.Value.parse(r#"{
+        "textDocument":{"uri":"file:///tmp/diagnostics.rs"},
+        "position":{"line":1,"character":3}
+    }"#)?
+    expect_json("position", positioned, document_params(uri, .Some((3, 1))))
+}
+
+test "explicit code actions include the range and the requesting server's diagnostics" {
+    let uri = "file:///tmp/diagnostics.rs"
+    let range = Range { start: Position { line: 1, character: 3 }, end: Position { line: 1, character: 7 } }
+    let diagnostic = std.json.decode<Diagnostic>(r#"{
+        "range":{"start":{"line":1,"character":3},"end":{"line":1,"character":7}},
+        "severity":1,"message":"example diagnostic"
+    }"#)?
+    let params = code_action_params(uri, range, [move diagnostic])
+    let document = params.get_view("textDocument").get()?
+    assert text_of(document, "uri")? == uri
+    let actual = params.get_view("range").get()?
+    expect_json("range", std.json.Value.parse(std.json.encode(range))?, actual)
+    let context = params.get_view("context").get()?
+    assert context.get_view("triggerKind").get()?.as_u64() == .Some(1)
+    let diagnostics = context.get_view("diagnostics").get()?
+    let first = diagnostics.at_view(0).get()?
+    assert text_of(first, "message")? == "example diagnostic"
+}
