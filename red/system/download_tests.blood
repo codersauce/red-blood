@@ -1,0 +1,80 @@
+// Offline curl transport tests for the bounded receiver from src/download.rs.
+namespace red.system.download
+
+// Every response and delay is finite even if the caller fails to stop the child.
+priv const CURL_SCRIPT: str = r#"#!/bin/sh
+for url do :; done
+case "$url" in
+    */overflow) printf 'HTTP/2 200\r\n\r\n12345' ;;
+    */declared) printf 'HTTP/2 200\r\nContent-Length: 5\r\n\r\n' ;;
+    */status) printf 'HTTP/2 404\r\nContent-Length: 5\r\n\r\nerror' ;;
+    */slow) exec /bin/sleep 3 ;;
+    *) printf 'HTTP/2 302\r\nLocation: https://example.com/\r\n\r\nHTTP/2 200\r\n\r\n'
+       printf '<%s>' "$@" ;;
+esac
+"#
+
+priv fn curl_fixture() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = red.system.file_io.test_directory("curl")?
+    errdefer std.r#test.TempDir.close_quiet(move dir)
+    let script = std.path.join(dir.path(), "curl")
+    std.sys.write_text(script, CURL_SCRIPT)?
+    red.system.file_io.set_test_mode(script, 0o700)?
+    move dir
+}
+
+test "The receiver checks both declared and streamed lengths before delivery" {
+    provide { std.sys.Host } {
+        let dir = curl_fixture()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "curl")
+        for suffix in ["overflow", "declared"] {
+            let request = Request { url: "https://example.com/$suffix" }
+            let result = try receive_with(program, request, 4, "too large", { _ =>
+                .Err(.Delivery("unexpected delivery"))
+            })
+            assert result is .Err(.Limit("too large"))
+        }
+    }
+}
+
+test "The receiver reports the HTTP error before inspecting the body" {
+    provide { std.sys.Host } {
+        let dir = curl_fixture()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "curl")
+        let request = Request { url: "https://example.com/status" }
+        let result = try receive_with(program, request, 4, "limit", { _ => .Ok(()) })
+        assert result is .Err(.Status { code: 404, url: "https://example.com/status" })
+    }
+}
+
+test "The worker enforces the timeout even when curl never sends headers" {
+    provide { std.sys.Host } {
+        let dir = curl_fixture()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "curl")
+        let request = Request { url: "https://example.com/slow", timeout_seconds: .Some(1) }
+        let result = try receive_with(program, request, 4, "limit", { _ => .Ok(()) })
+        assert result is .Err(.Request("TimedOut"))
+    }
+}
+
+test "Curl receives the exact HTTPS options and a single literal URL after the separator" {
+    provide { std.sys.Host } {
+        let dir = curl_fixture()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "curl")
+        let url = "https://example.com/[1-2]?a=1&b=2"
+        let request = Request { url: url.clone(), user_agent: .Some("red test"), timeout_seconds: .Some(30) }
+        let body = std.bytes.Bytes.new()
+        let _ = receive_with(program, request, 1024, "limit", { chunk =>
+            body.push_bytes(chunk)
+            .Ok(())
+        })?
+        let expected = "<--disable><--silent><--globoff><--proto><=https><--proto-redir><=https>"
+        expected.push("<--location><--max-redirs><10><--suppress-connect-headers><--include>")
+        expected.push("<--user-agent><red test><--max-time><30><--><$url>")
+        assert body.to_str()? == expected
+    }
+}
