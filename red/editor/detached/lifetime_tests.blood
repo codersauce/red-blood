@@ -1,0 +1,188 @@
+// Save and quit guards from src/editor.rs:27223, 47362 and reconnects from src/headless/mod.rs.
+// Recovery uses the port's journal and the same writer as the resume tests.
+namespace red.editor
+
+test "detached production_editor_owner_survives_client_drop_and_reattach" {
+    provide { DetachedHost } {
+        let dir = detached_test_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let editor = detached_test_editor(services, "base\n")?
+        let core = DetachedEditorCore.new(move editor, mut services)?
+        defer DetachedEditorCore.shutdown(move core, services)
+        let _ = core.key(.Character(std.text.Char('i')), mut services)?
+        let _ = core.input(.Paste("kept "), mut services)?
+        let _ = core.input(detached_chunk("must-not-cross-clients ", false), mut services)?
+        core.client_disconnected()
+        assert !core.stopped()
+        let _ = core.resize(40, 10, mut services)?
+        let _ = core.focus(true, mut services)?
+        assert detached_has_text(core.snapshot(.None), "kept base")
+        let applied = core.input(detached_chunk("fresh ", true), mut services)?
+        assert detached_has_text(applied, "fresh")
+        assert !detached_has_text(applied, "must-not-cross-clients")
+    }
+}
+
+test "detached duplex_stream_tracks_edits_background_frames_and_reconnects" {
+    provide { DetachedHost } {
+        let dir = detached_test_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let editor = detached_test_editor(services, "abc\n")?
+        let core = DetachedEditorCore.new(move editor, mut services)?
+        defer DetachedEditorCore.shutdown(move core, services)
+        let _ = core.resize(40, 10, mut services)?
+        let _ = core.focus(true, mut services)?
+        assert detached_has_text(core.snapshot(.None), "abc")
+        core.mark_frame_presented(core.revision, services.now)
+        let insert = core.key(.Character(std.text.Char('i')), mut services)?
+        let edit = core.key(.Character(std.text.Char(0x03bb)), mut services)?
+        assert edit.revision == insert.revision + 1
+        assert detached_has_text(edit, "λabc")
+        for patch in edit.lines { assert detached_span_text(patch.spans) == patch.text }
+        assert edit.cursor == (insert.cursor.0 + 1, insert.cursor.1)
+        assert edit.cursor_state.is_some()
+        let _ = core.input(detached_chunk("after ", true), mut services)?
+        let refreshed = core.snapshot(.Some(edit.revision))
+        assert detached_has_text(refreshed, "λafter abc")
+        assert core.snapshot(.Some(refreshed.revision)).lines.is_empty()
+        core.client_disconnected()
+        assert !core.stopped()
+        let _ = core.resize(40, 10, mut services)?
+        let _ = core.focus(true, mut services)?
+        let reconnected = core.snapshot(.Some(refreshed.revision))
+        assert reconnected.revision == refreshed.revision && reconnected.lines.is_empty()
+    }
+}
+
+test "detached ordinary quit keeps unsaved text" {
+    provide { DetachedHost } {
+        let dir = detached_test_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let editor = detached_test_editor(services, "base\n")?
+        let core = DetachedEditorCore.new(move editor, mut services)?
+        defer DetachedEditorCore.shutdown(move core, services)
+        let _ = core.key(.Character(std.text.Char('i')), mut services)?
+        let _ = core.input(.Paste("kept "), mut services)?
+        let _ = core.window_action(.App(.Quit(false)), mut services)?
+        assert !core.stopped() && !core.quit_pending()
+        assert current_buffer(core.editor.documents).is_dirty()
+        assert current_buffer(core.editor.documents).contents() == "kept base\n"
+    }
+}
+
+test "detached native_close_waits_for_pending_format_save" {
+    provide { DetachedHost } {
+        let dir = detached_test_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let path = dir.join("native.rs")?
+        std.sys.write_text(path, "unformatted\n")?
+        let buffer = red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(path.clone()))?
+        let editor = save_test_editor(services, [move buffer])?
+        editor.settings.config.log_file = .None
+        editor.settings.config.formatting.on_save = true
+        editor.connect_language_servers(red.lsp.Initialization { template: [], process_id: 1 })
+        let core = DetachedEditorCore.embedded(move editor, mut services)?
+        defer DetachedEditorCore.shutdown(move core, services)
+        let _ = core.window_action(.Files(.Save), mut services)?
+        let _ = core.window_action(.App(.Quit(false)), mut services)?
+        assert core.quit_pending() && !core.stopped()
+        // Supply the formatter's reply at the write boundary, as in save/write_tests.
+        complete_test_writes(mut core.editor, services)?
+        let _ = core.tick(mut services)?
+        assert core.stopped()
+        assert std.sys.Fs.read_text(path)? == "value\n"
+    }
+}
+
+test "detached shutdown publishes changed text before releasing the journal" {
+    provide { DetachedHost } {
+        let dir = detached_test_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let host = SessionHost.new()
+        let result = try check_detached_journal(host, config)
+        SessionHost.close(move host)?
+        (move result)?
+        let resumed = SessionHost.new()
+        defer { assert (try SessionHost.close(move resumed)).is_ok() }
+        let services = save_test_services()
+        services.session = .Some(resumed)
+        let restored = resumed_editor(services, config, false)?
+        assert restored.documents.buffers[0].contents() == "one value\n"
+    }
+}
+
+priv fn check_detached_journal(
+    host: SessionHost,
+    config: std.path.OsPath
+) needs { DetachedHost, std.r#test.Asserts } fails { Error } {
+    let services = save_test_services()
+    services.session = .Some(host)
+    let editor = fresh_editor(services, config)?
+    editor.settings.config.log_file = .None
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    assert requests.try_send(.Start(host.writer()?)).is_ok()
+    scope {
+        let task = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move task)
+        defer requests.close()
+        let core = DetachedEditorCore.new(move editor, mut services)?
+        defer DetachedEditorCore.shutdown(move core, services)
+        // Leave an open insertion for shutdown to journal.
+        journal_insert(mut core.editor.documents.buffers[0], 0, "one ")
+        assert core.editor.documents.buffers[0].is_dirty()
+    }
+}
+
+// Independently verify the final uncommitted insertion at the journal boundary.
+// With no file host the staged action remains available for byte-for-byte replay.
+test "detached shutdown seals the last edit when publication is blocked" {
+    provide { DetachedHost } {
+        let dir = detached_test_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let editor = input_editor(services)?
+        editor.settings.config.log_file = .None
+        let (documents, base) = journal_base(services.buffer_ids)
+        editor.documents = move documents
+        seed_capture(mut editor)?
+        let replay = begin_journal_replay(services.buffer_ids, mut base)?
+        journal_insert(mut editor.documents.buffers[0], 0, "one ")
+        editor.shutdown(services)
+
+        let assert .Some(journal) = editor.documents.journal
+        let assert .Some(frame) = journal.waiting.front()
+        let action = decode_staged_action(frame, next_journal_position(replay.position)?)?
+        apply_journal_action(mut replay, services.buffer_ids, move action)?
+        assert_live_journal(editor.documents, replay)
+    }
+}
+
+// Check the two histories the writer publishes independently of disk access.
+test "detached shutdown snapshot restores the open step at its saved cursor" {
+    provide { DetachedHost } {
+        let dir = detached_test_folder()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let editor = input_editor(services)?
+        editor.settings.config.log_file = .None
+        let core = DetachedEditorCore.new(move editor, mut services)?
+        defer DetachedEditorCore.shutdown(move core, services)
+        journal_insert(mut core.editor.documents.buffers[0], 0, "one ")
+        let buffer = current_buffer(core.editor.documents)
+        let position = session_buffer_position(buffer, visible_buffer_positions(core.editor.screen))
+        let image = live_buffer_image(buffer, 0, position)
+        let saved = red.session.JournalBuffer.capture(0, image.index, image.undo_history)
+        commit_snapshot_copy(mut image)
+        saved.restore_history(mut image)?
+        assert image.contents == buffer.contents()
+        assert std.json.encode(image.undo_history) == std.json.encode(buffer.undo_history())
+        assert image.undo_history.active_insert_end() == buffer.undo_history().active_insert_end()
+    }
+}

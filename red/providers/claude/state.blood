@@ -1,0 +1,189 @@
+// One conversation with Claude Code, as red remembers it. From src/claude/session.rs.
+//
+// The Rust runs a task per conversation that waits for the pipe, the editor and its tools. Here the conversation never
+// waits: it takes messages and commands in, and leaves frames, events and tool calls to be taken out (improvements 3
+// and 25).
+namespace red.providers
+
+pub struct ClaudeSession {
+    priv id: str
+    priv root: std.path.OsPath
+    priv allow_sensitive_paths: bool
+    /// The time of this turn of the editor, in monotonic nanoseconds.
+    priv now: u64
+    /// Frames for Claude, and events for the editor.
+    priv outgoing: std.VecDeque<std.json.Value> = std.VecDeque.new()
+    priv events: std.VecDeque<red.agent.Event> = std.VecDeque.new()
+    priv model: red.agent.ModelInfo
+    /// red's tools, as Claude reported them. Without any, red doesn't trust what Claude says.
+    priv red_tools: Set<str> = Set.new()
+    /// The tools that Claude runs itself.
+    priv native_tools: Set<str> = Set.new()
+    priv turn: ClaudeTurn
+    /// A change of the model. Commands wait until it's done.
+    priv change: Option<ModelChange> = .None
+    priv waiting: std.VecDeque<red.agent.Command> = std.VecDeque.new()
+    /// Claude's calls of red's tools, and its questions. The editor takes and answers them here.
+    pub tools: ToolRunner<ClaudeCall>
+    priv issued: u64 = 0
+}
+
+/// Everything that ends with a turn.
+priv struct ClaudeTurn {
+    /// None while nothing runs.
+    id: Option<red.agent.TurnId> = .None
+    /// Claude echoed the prompt.
+    accepted: bool = false
+    /// Taken back once the turn is over or stopped. A refused stop gets a new one, so that earlier calls stay revoked.
+    permit: Permit
+    stop: Option<ClaudeStop> = .None
+    /// Tool calls that Claude announced, by their id. red only runs or approves exactly what was announced.
+    offered: Map<str, std.json.Value> = Map.new()
+    /// Every id that Claude used, because none counts twice.
+    seen: Set<str> = Set.new()
+    /// The reply so far.
+    answer: str = ""
+    /// Claude's own tools that run, as the agent pane shows them.
+    native: std.OrderedMap<str, red.agent.ToolActivity> = std.OrderedMap.new()
+    /// Claude's open questions. The detail is the input that the user approves.
+    approvals: Approvals<std.json.Value>
+    /// Ids of all questions. A second one with the same id could get the answer to the first.
+    asked: Set<str> = Set.new()
+}
+
+/// red asked Claude to stop. The turn ends once Claude confirmed that and, unless the prompt was still queued, sent the
+/// turn's result. Both can come first.
+priv struct ClaudeStop {
+    request: str
+    deadline: u64
+    confirmed: bool = false
+    result: Option<red.agent.TurnEnd> = .None
+}
+
+/// Three requests in a row: the model, the effort, and what Claude made of them.
+priv struct ModelChange {
+    query: red.agent.QueryId
+    effort: Option<str>
+    step: ChangeStep
+    request: str
+    deadline: u64
+}
+
+@derive(Copy, Eq)
+priv enum ChangeStep { Model, Effort, Confirm }
+
+/// What red needs to answer a tool call or a question of Claude.
+priv enum ClaudeCall {
+    Tool(ClaudeToolCall)
+    Question { request: str, permit: Permit }
+}
+
+priv struct ClaudeToolCall {
+    /// Claude's request, and the id of the call in it.
+    request: str
+    rpc: std.json.Value
+    tool: str
+    activity: red.agent.ToolActivity
+    error_context: std.json.Value
+}
+
+/// The conversation can't go on, for the reason that the user reads.
+@derive(Eq)
+pub struct ClaudeFault { pub message: str }
+
+/// For the start, for a stop and for a change of the model.
+priv const CLAUDE_TIMEOUT_NS: u64 = 30_000_000_000
+/// At the same time in one turn.
+priv const MAX_CLAUDE_CALLS: u64 = 32
+
+/// `run` tells this conversation's tool calls from those of any other.
+pub fn ClaudeSession.new(
+    id: str, root: std.path.OsPath, allow_sensitive_paths: bool, model: red.agent.ModelInfo, run: u64, now: u64
+) -> ClaudeSession {
+    let rules = ToolRules { one_at_a_time: false, timeout_message: "Editor tool timed out" }
+    let tools = ToolRunner.new<ClaudeCall>(ToolSource { backend: .Claude, run }, move rules)
+    let turn = idle_turn(mut tools.permits)
+    ClaudeSession {
+        id: id.clone(), root: root.clone(), allow_sensitive_paths, now, model: model.clone(), turn: move turn,
+        tools: move tools
+    }
+}
+
+priv fn idle_turn(mut permits: Permits) -> ClaudeTurn {
+    let permit = permits.issue()
+    permits.revoke(permit)
+    ClaudeTurn { permit, approvals: Approvals.new() }
+}
+
+/// The next frame for Claude.
+pub fn ClaudeSession.next_frame(mut session: ClaudeSession) -> Option<std.json.Value> {
+    session.outgoing.pop_front()
+}
+
+pub fn ClaudeSession.next_event(mut session: ClaudeSession) -> Option<red.agent.Event> { session.events.pop_front() }
+
+pub fn ClaudeSession.has_events(session: ClaudeSession) -> bool { !session.events.is_empty() }
+
+/// Deals with everything that's over at this time: finished tools, and what Claude doesn't answer.
+pub fn ClaudeSession.advance(
+    mut session: ClaudeSession, now: u64
+) needs { AgentFiles } fails { ClaudeFault } {
+    session.now = now
+    session.finish_tools()
+    if session.turn.stop is .Some(stop) && now >= stop.deadline {
+        fail ClaudeFault { message: "Claude Code did not finish stopping the turn" }
+    }
+    if session.change is .Some(change) && now >= change.deadline {
+        fail ClaudeFault { message: "Claude model change timed out" }
+    }
+}
+
+/// When `advance` has something to do again, if nothing else happens before.
+pub fn ClaudeSession.deadline(session: ClaudeSession) -> Option<u64> {
+    let first = session.tools.deadline()
+    if session.turn.stop is .Some(stop) { first = .Some(std.num.min(first ?? stop.deadline, stop.deadline)) }
+    if session.change is .Some(change) { first = .Some(std.num.min(first ?? change.deadline, change.deadline)) }
+    first
+}
+
+/// Claude is gone or about to be, so nothing that it asked for may still happen. What it said can still be read.
+pub fn ClaudeSession.let_go(mut session: ClaudeSession) needs { AgentFiles } {
+    session.tools.permits.revoke(session.turn.permit)
+    session.turn.approvals.withdraw_all(mut session.tools.permits)
+    session.tools.abandon()
+}
+
+pub fn ClaudeSession.is_stopped(session: ClaudeSession) -> bool {
+    !session.tools.permits.is_valid(session.turn.permit)
+}
+
+/// Whether what Claude says about the turn counts.
+pub fn ClaudeSession.is_answering(session: ClaudeSession) -> bool {
+    session.turn.accepted && !session.red_tools.is_empty() && session.turn.stop.is_none()
+}
+
+pub fn ClaudeSession.send(mut session: ClaudeSession, move frame: std.json.Value) {
+    session.outgoing.push_back(move frame)
+}
+
+/// Sends a request of red, and returns the id that its answer will carry.
+pub fn ClaudeSession.request(mut session: ClaudeSession, move body: std.json.Value) -> str {
+    session.issued += 1
+    let id = "red-${session.issued}"
+    session.send(control_request(id, move body))
+    id
+}
+
+pub fn ClaudeSession.tell_session(mut session: ClaudeSession, move event: red.agent.SessionEvent) {
+    session.events.push_back(.Session(move event))
+}
+
+/// An event of the running turn.
+pub fn ClaudeSession.tell_turn(mut session: ClaudeSession, move kind: red.agent.TurnEventKind) {
+    let .Some(turn) = session.turn.id else { return }
+    session.events.push_back(.Turn(red.agent.TurnEvent { session: session_id(session.id), turn, kind: move kind }))
+}
+
+pub fn ClaudeSession.tell_model(mut session: ClaudeSession) {
+    session.tell_session(.ModelChanged { session: session_id(session.id), model: session.model.clone() })
+}

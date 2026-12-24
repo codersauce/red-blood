@@ -1,0 +1,170 @@
+// Finding saved conversations for the session picker, by title and then by text. From src/codex/sessions.rs.
+namespace red.providers
+
+/// A search that arrives in pages.
+pub struct SessionSearch {
+    id: red.agent.QueryId
+    query: red.agent.SessionQuery
+    /// Codex searches the text of conversations. Before that, red compares titles.
+    in_contents: bool = false
+    /// Every thread of this half of the search, also those that didn't match.
+    seen: Set<str> = Set.new()
+    found: Vec<red.agent.SessionSummary> = []
+    cursors: Set<str> = Set.new()
+    cursor: Option<str> = .None
+    /// Threads per page. Older ones can carry a whole pasted prompt, so a page that's too large gets asked for again
+    /// at half the size.
+    limit: u64 = SESSION_PAGE
+    /// Matching threads were left out.
+    more: bool = false
+}
+
+priv const SESSION_PAGE: u64 = 100
+priv const MAX_SESSIONS: u64 = 4096
+/// Searching reaches older ones. A longer list costs the plugin more to draw than anyone scrolls through.
+priv const MAX_LISTED_SESSIONS: u64 = 200
+priv const MAX_SESSION_PAGES: u64 = 100
+
+pub fn CodexWorker.list_sessions(mut worker: CodexWorker, move search: SessionSearch) needs { std.sys.Fs } {
+    let params = std.json.object()
+    if search.in_contents {
+        params.push("searchTerm", json_text(red.text.unicode_utils.trim_text(search.query.query).to_owned()))
+    }
+    params.push("limit", std.json.Value.from_u64(search.limit))
+    params.push("cursor", json_optional(search.cursor))
+    params.push("archived", .Bool(false))
+    params.push("sortKey", json_text("updated_at"))
+    params.push("sortDirection", json_text("desc"))
+    params.push("sourceKinds", source_kinds(search.query.r#scope))
+    if !search.in_contents {
+        params.push("modelProviders", json_list([]))
+        // Codex's database answers without reading every thread's file, which takes seconds for a thousand threads.
+        params.push("useStateDbOnly", .Bool(true))
+        if search.query.r#scope != .All { params.push("cwd", workspace_paths(search.query.cwd)) }
+    }
+    let method = if search.in_contents { "thread/search" } else { "thread/list" }
+    worker.ask(method, params.finish(), .Sessions(move search))
+}
+
+priv fn source_kinds(r#scope: red.agent.SessionScope) -> std.json.Value {
+    let kinds: Vec<std.json.Value> = if r#scope == .Red {
+        [json_text("appServer"), json_text("vscode")]
+    } else {
+        [json_text("cli"), json_text("vscode"), json_text("appServer"), json_text("unknown")]
+    }
+    json_list(move kinds)
+}
+
+/// The folder as Codex may have written it down, before and after resolving links.
+priv fn workspace_paths(cwd: std.path.OsPath) -> std.json.Value needs { std.sys.Fs } {
+    let paths: Vec<std.json.Value> = [json_path(cwd)]
+    if resolved_folder(cwd) is .Some(resolved) && resolved != cwd { paths.push(json_path(resolved)) }
+    json_list(move paths)
+}
+
+pub fn CodexWorker.session_page(
+    mut worker: CodexWorker, move asked: SessionSearch, message: std.json.Value
+) needs { std.sys.Fs, std.sys.Clock } {
+    let search = move asked
+    if message.get_view("error") is .Some(error) { return worker.session_page_failed(move search, error) }
+    let .Ok(page) = try items_at(message, "result/data") else {
+        return worker.reply(search.id, .ListSessions, .Err("Codex returned an invalid session list"))
+    }
+    search.add_page(page)
+    let next = text_at(message, "result/nextCursor") ?? ""
+    // Each half stops at the limit, and `finish_sessions` keeps the newest of both. So a list full of titles doesn't
+    // hide newer matches in the text.
+    let matches = if search.in_contents { search.seen.len() } else { search.found.len() }
+    if matches >= MAX_LISTED_SESSIONS {
+        search.more = search.more || !next.is_empty()
+    } else if !next.is_empty() {
+        let few = search.seen.len() <= MAX_SESSIONS && search.cursors.len() < MAX_SESSION_PAGES
+        if few && search.cursors.insert(next.clone()) {
+            search.cursor = .Some(move next)
+            return worker.list_sessions(move search)
+        }
+        search.more = true
+    }
+    let query = red.text.unicode_utils.trim_text(search.query.query)
+    if !search.in_contents && search.query.search_contents && !query.is_empty() {
+        let SessionSearch { id, query, found, more, .. } = move search
+        return worker.list_sessions(SessionSearch {
+            id, query: move query, in_contents: true, found: move found, more
+        })
+    }
+    worker.finish_sessions(move search)
+}
+
+priv fn CodexWorker.session_page_failed(
+    mut worker: CodexWorker, move asked: SessionSearch, error: std.json.Value
+) needs { std.sys.Fs } {
+    let search = move asked
+    if whole_number_at(error, "code") == .Some(red.system.json_rpc.FRAME_TOO_LARGE_CODE) && search.limit > 1 {
+        search.limit /= 2
+        return worker.list_sessions(move search)
+    }
+    let reason = text_at(error, "message") ?? "Codex session search failed"
+    if search.found.is_empty() { return worker.reply(search.id, .ListSessions, .Err(move reason)) }
+    // One thread that's too large, or a failed search for text, still leaves what was found before.
+    worker.notes.push_back("Codex session listing stopped early: $reason")
+    search.more = true
+    worker.finish_sessions(move search)
+}
+
+priv fn SessionSearch.add_page(
+    mut search: SessionSearch, page: [std.json.Value]
+) needs { std.sys.Fs, std.sys.Clock } {
+    let terms = search_terms(search.query.query)
+    for entry in page {
+        let snippet = if search.in_contents { clean_text(text_at(entry, "snippet") ?? "") } else { "" }
+        if search.in_contents {
+            if entry.get_view("thread") is .Some(thread) { search.add_thread(thread, move snippet, terms) }
+        } else {
+            search.add_thread(entry, move snippet, terms)
+        }
+    }
+}
+
+priv fn SessionSearch.add_thread(
+    mut search: SessionSearch, thread: std.json.Value, move snippet: str, terms: [str]
+) needs { std.sys.Fs, std.sys.Clock } {
+    let id = text_at(thread, "id") ?? ""
+    if id.is_empty() || !search.seen.insert(id.clone()) { return }
+    for i in 0..search.found.len() {
+        if search.found[i].id != id { continue }
+        // A title that matched before now also shows where the text did.
+        if search.found[i].snippet.is_empty() { search.found[i].snippet = move snippet }
+        return
+    }
+    if !search.in_contents && !title_matches(thread, terms) { return }
+    if session_summary(search.query, thread, snippet) is .Some(summary) { search.found.push(move summary) }
+}
+
+/// Tells the newest sessions.
+priv fn CodexWorker.finish_sessions(mut worker: CodexWorker, move search: SessionSearch) {
+    let SessionSearch { id, found, more, .. } = move search
+    let sessions = move found
+    sessions.sort_by({ left, right =>
+        if left.updated_at != right.updated_at { return right.updated_at.cmp(left.updated_at) }
+        right.id.cmp(left.id)
+    })
+    let more = more || sessions.len() > MAX_LISTED_SESSIONS
+    if sessions.len() > MAX_LISTED_SESSIONS { sessions.truncate(MAX_LISTED_SESSIONS) }
+    worker.reply(id, .ListSessions, .Ok(.Sessions(red.agent.SessionPage { sessions: move sessions, more })))
+}
+
+priv fn search_terms(query: str) -> Vec<str> {
+    let words = clean_text(query)
+    if words.is_empty() { return [] }
+    let terms: Vec<str> = []
+    for word in words.split(" ") { terms.push(red.system.lowercase(word)) }
+    move terms
+}
+
+/// Whether the name or the prompt contains every term, in any case.
+priv fn title_matches(thread: std.json.Value, terms: [str]) -> bool {
+    if terms.is_empty() { return true }
+    let prompt = red.agent.typed_prompt(text_at(thread, "preview") ?? "")
+    let title = "${red.system.lowercase(text_at(thread, "name") ?? "")}\n${red.system.lowercase(prompt)}"
+    terms.all({ term => title.contains(term) })
+}
