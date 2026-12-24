@@ -8,6 +8,17 @@ For a session that starts fresh. Last updated 2026-12-23, late evening. Update i
 - **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It opens, moves, searches, splits and quits. It can't edit yet.
 - **Backup:** `tools/push` after merges. It pushes `main` over HTTPS with GitHub's command-line login, which the user approved. The remote, the Git config and the SSH settings stay as they are.
 
+## The second session
+
+Since 2026-12-23, another session works on phase 5, "Syntax", in `~/code/red-port.syntax` on branch `phase-5`: `red/syntax`, the formatter, language packs and `red plugin install`. It keeps its state in `STATUS-syntax.md`, and its jobs start with `syntax-`.
+
+- **This session owns `main`,** the general documents and the backup. The other one doesn't merge or push. When one of its areas is ready, the user sends the commit. Then this session reviews the merge, runs the full checks, merges and pushes.
+- **Hands off** its worktree, its branch and its `job/syntax-*` branches.
+- **Jobs:** the jail allows 20 at once. This session keeps to 6, because the other one has 6 of its own.
+- **The jail's pins and packages** are shared, so ask the user before changing them.
+- **Changes here that could break its work,** in `red/syntax` or a shared file, get a line below:
+  - None so far.
+
 ## Open
 
 1. The questions in `QUESTIONS.md`.
