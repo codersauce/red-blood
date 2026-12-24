@@ -1,0 +1,433 @@
+// Plays 330 sessions with a language server and compares every message in both directions with Rust red.
+// From tools/recorder/red_lsp/client/sessions.rs, where the steps are described.
+namespace red.lsp
+
+test "sessions 1 to 110 with a server go as recorded" { provide { std.sys.Host } { play_sessions(0, 110)? } }
+test "sessions 111 to 220 with a server go as recorded" { provide { std.sys.Host } { play_sessions(110, 220)? } }
+test "sessions 221 to 330 with a server go as recorded" { provide { std.sys.Host } { play_sessions(220, 330)? } }
+
+/// What the server wrote and red hasn't read yet, and what red wrote.
+priv struct Script {
+    priv events: Vec<ProgramEvent>
+    priv read: u64 = 0
+    priv written: Vec<Vec<u8>> = []
+}
+
+/// A server that only does what the script says.
+priv layer ServerPrograms.Scripted(script: Mutex<Script>): ServerPrograms {
+    fn start(
+        move _spec: red.system.children.Spec,
+        _protocol: red.system.json_rpc.Options
+    ) -> Program fails { red.system.children.Error } {
+        script.with { state => state.events.push(.Other(.Started)) }
+        .Recorded(1)
+    }
+    fn write(_program: Program, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        script.with { state =>
+            state.written.push(bytes.to_vec())
+            state.events.push(.Other(.Written(state.written.len())))
+            state.written.len()
+        }
+    }
+    fn next(_program: Program) -> Option<ProgramEvent> fails { red.system.children.Error } {
+        script.with { state => (try state.events.remove(0)).ok() }
+    }
+    fn stop(_program: Program, _how: red.system.children.Stop) {}
+    fn release(_program: Program) {}
+}
+
+priv struct Session {
+    priv client: RealLspClient
+    priv requests: Requests<u64>
+    priv documents: Documents
+    priv ids: red.text.buffer.BufferIds
+    /// The open files, and files that were only changed, by URI.
+    priv buffers: std.BTreeMap<str, red.text.buffer.Buffer>
+    /// The number of each request that red sent, in the session's order.
+    priv sent: Vec<i64> = []
+    priv now: u64 = 1_000_000_000_000
+}
+
+priv bundle Play = { ServerPrograms, std.sys.Fs, std.r#test.Asserts }
+
+priv fn play_sessions(from: u64, to: u64) needs { std.sys.Fs, std.r#test.Asserts }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound, LspError }
+{
+    let rows = lsp_rows("sessions", 330)?
+    for i in from..to { play_session("session ${i + 1}", rows[i])? }
+}
+
+priv fn play_session(name: str, row: std.json.Value) needs { std.sys.Fs, std.r#test.Asserts }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound, LspError }
+{
+    let server = row.get_view("server").get()?
+    let session = new_session(server)?
+    let script = Mutex.new(Script { events: [] })
+    defer { let _ = Mutex.into_inner(move script) }
+    let steps = row.get_view("steps").get()?
+    play_steps(name, mut session, script, steps)?
+}
+
+priv fn play_steps(name: str, mut session: Session, script: Mutex<Script>, steps: std.json.Value)
+    needs { std.sys.Fs, std.r#test.Asserts }
+    fails { std.json.Bad, std.Malformed, NotFound, LspError }
+{
+    provide { ServerPrograms.Scripted(script) } {
+        for i in 0..steps.len() {
+            let expected = steps.at_view(i).get()?
+            let step = expected.get_view("step").get()?
+            let place = "$name, step ${i + 1} (${text_of(step, "do")?})"
+            let gone = client_status(session.client) == "failed"
+            let result = try act(mut session, script, step)
+            let events = received(mut session)?
+            let failed = if result is .Err(error) { std.json.encode(error.message()) } else { "null" }
+            let wanted = if expected.get_view("failed") is .Some(text) { text.encode() } else { "null" }
+            std.r#test.assert_msg(without_time(failed) == wanted, "$place failed with $failed, expected $wanted")
+            std.r#test.assert_msg(client_status(session.client) == text_of(expected, "status")?, "$place has another status")
+
+            let written = sent_messages(mut session, script)?
+            if gone {
+                // Rust still reads and answers a server that it gave up on. The port has stopped it (improvement 3).
+                std.r#test.assert_msg(events.is_empty() && written.is_empty(), "$place woke a server that's gone")
+                continue
+            }
+            expect_list("$place, sent", given(expected, "sent"), written)
+            let told = told_events(session, move events)?
+            expect_list("$place, events", given(expected, "events"), told)
+        }
+    }
+}
+
+priv fn new_session(server: std.json.Value) -> Session fails { NotFound } {
+    let settings: Option<std.json.Value> = .None
+    if server.get_view("settings") is .Some(given) { settings = .Some(given.to_owned()) }
+    let config = ServerConfig {
+        command: text_of(server, "command")?, args: [], language_id: "rust", documents: [], root_markers: [],
+        env: std.BTreeMap.new(), initialization_options: .None, settings: move settings, workspace_name: .None,
+    }
+    let root = std.path.OsPath.from_str("/work")
+    let launch = ServerLaunch {
+        document: DocumentInfo {
+            path: root.join_str("a.rs"), uri: "file:///work/a.rs", language_id: "rust",
+            workspace_root: root.clone(), server_name: "test",
+        },
+        config: move config, workspace_uri: "file:///work",
+        spec: red.system.children.Spec { argv: [std.bytes.Bytes.from_vec(std.bytes.of_str("server"))], cwd: .None },
+    }
+    Session {
+        client: new_client(LspRequestSource { key: "test:/work", instance: 1 }, move launch),
+        requests: Requests {
+            sequence: red.system.json_rpc.Sequence.new(), table: red.system.json_rpc.Waiting.new(), outcomes: [], head: 0,
+        },
+        documents: Documents {
+            routes: std.BTreeMap.new(), open: std.BTreeMap.new(), discovering: std.BTreeMap.new(), failed: std.BTreeMap.new(),
+        },
+        ids: red.text.buffer.BufferIds.new(), buffers: std.BTreeMap.new(),
+    }
+}
+
+priv fn act(mut session: Session, script: Mutex<Script>, step: std.json.Value) needs { Play } fails { LspError } {
+    let now = session.now
+    match given_text(step, "do") {
+        "start" => {
+            let setup = Initialization { template: std.sys.Fs.read("red/lsp/initialize.json") catch { error => fail .IoError(error) }, process_id: 1 }
+            initialize(mut session.client, mut session.requests, setup, now)?
+        },
+        "open" | "change" | "edit" | "save" | "close" => act_on_file(mut session, step)?,
+        "request" => { ask(mut session, given_text(step, "method"), given(step, "params"), forced(step))? },
+        "complete" => {
+            let trigger: Option<u32> = .None
+            let text = given_text(step, "trigger")
+            if text != "" { trigger = .Some(std.text.scalar_at(text, 0)) }
+            let place = Position { line: 1, character: 2 }
+            ask(mut session, "textDocument/completion", completion_params(uri_of(step)?, place, trigger), false)?
+        },
+        "notify" => {
+            let notification = Notification { method: given_text(step, "method"), params: given(step, "params") }
+            send_notification(mut session.client, move notification, forced(step))?
+        },
+        "diagnose" => {
+            let owner = Owner<u64> { context: .None, purpose: .Diagnostics }
+            let _ = request_diagnostics(mut session.client, mut session.requests, uri_of(step)?, owner, now)?
+        },
+        "cancel" => {
+            let number = given(step, "request").as_u64() ?? 1
+            cancel_request(mut session.client, session.sent[number - 1])?
+        },
+        "edited" => {
+            let request = ServerRequest {
+                id: given(step, "id"), method: "workspace/applyEdit", params: .Null, source: .None,
+            }
+            let applied = step.get_view("applied") is .Some(.Bool(true))
+            let reason: Option<str> = .None
+            if step.get_view("reason") is .Some(.Str(text)) { reason = .Some(text.clone()) }
+            respond_workspace_edit(mut session.client, request, applied, reason)?
+        },
+        "receive" => {
+            let message = given(step, "message")
+            if given(step, "to").as_u64() is .Some(number) {
+                if number > session.sent.len() { return }
+                message = with_field(message, "id", std.json.Value.from_i64(session.sent[number - 1]))
+            }
+            let body = message.encode()
+            script.with { state =>
+                state.events.push(.Message(try red.system.json_rpc.decode(red.system.json_rpc.LSP, body)))
+            }
+        },
+        "breaks" => {
+            let reason = given_text(step, "reason")
+            script.with { state => state.events.push(.Message(.Err(.InvalidEnvelope { detail: reason.clone(), reply: .None }))) }
+        },
+        "wait" => session.now += (given(step, "for").as_u64() ?? 0) * 1_000_000,
+        other => std.r#test.fail_msg("unknown step $other"),
+    }
+}
+
+priv fn act_on_file(mut session: Session, step: std.json.Value) needs { Play } fails { LspError } {
+    let uri = uri_of(step)?
+    let buffer = session.buffers.remove(uri) ?? red.text.buffer.Buffer.new(session.ids, move .Some(uri.clone()), "")
+    let document = session.documents.open.remove(uri) ?? DocumentSync { uri: uri.clone(), servers: Map.new() }
+    let result = try act_on_document(mut session.client, mut document, mut buffer, step, session.now)
+    session.buffers.insert(uri.clone(), move buffer)
+    session.documents.open.insert(uri, move document)
+    result?
+}
+
+priv fn act_on_document(
+    mut client: RealLspClient,
+    mut document: DocumentSync,
+    mut buffer: red.text.buffer.Buffer,
+    step: std.json.Value,
+    now: u64
+) needs { Play } fails { LspError } {
+    match given_text(step, "do") {
+        "open" => {
+            replace_all(mut buffer, given_text(step, "text"))
+            did_open_with_language_id(mut client, mut document, buffer, given_text(step, "language"))?
+        },
+        "change" => {
+            replace_all(mut buffer, given_text(step, "text"))
+            did_change(mut client, mut document, buffer, now)?
+        },
+        "edit" => {
+            if step.get_view("before") is .Some(text) { replace_all(mut buffer, text.as_str() ?? "") }
+            let changes = std.json.decode<Vec<TextDocumentContentChangeEvent>>(given(step, "changes").encode()) catch {
+                error => fail .JsonError(error.format())
+            }
+            let before = buffer.revision()
+            for change in changes {
+                let (start, end) = text_edit_char_range(buffer.contents_snapshot(), change.range ?? fail .ProtocolError("no range"))?
+                replace_chars(mut buffer, start, end, change.text)
+            }
+            let change = DocumentChange { before, after: buffer.revision(), changes: move changes }
+            did_change_edits(mut client, mut document, buffer, change, now)?
+        },
+        "save" => did_save(mut client, document, buffer)?,
+        _ => did_close(mut client, mut document)?,
+    }
+}
+
+priv fn ask(mut session: Session, method: str, move params: std.json.Value, force: bool) fails { LspError } {
+    let owner = Owner<u64> { context: .None, purpose: .Caller, deadline: .After(session.now + REQUEST_TIMEOUT_NS) }
+    let call = Call { method: method.clone(), params: move params, force }
+    let _ = send_request(mut session.client, mut session.requests, move call, owner, session.now)?
+}
+
+priv fn forced(step: std.json.Value) -> bool { step.get_view("force") is .Some(.Bool(true)) }
+
+/// Rust reads a relative path from the current folder, which the recording calls /HERE.
+priv fn uri_of(step: std.json.Value) -> str needs { std.sys.Fs } fails { LspError } {
+    let path = std.path.OsPath.from_str("/HERE").join_str(given_text(step, "file"))
+    file_uri(path.normalize())?
+}
+
+priv fn replace_all(mut buffer: red.text.buffer.Buffer, text: str) {
+    let end = buffer.char_len()
+    replace_chars(mut buffer, 0, end, text)
+}
+
+priv fn replace_chars(mut buffer: red.text.buffer.Buffer, start: u64, end: u64, text: str) {
+    let range = red.text.undo.TextRange { start: buffer.char_idx_to_position(start), end: buffer.char_idx_to_position(end) }
+    buffer.replace_range_raw(range, text)
+}
+
+priv fn given(step: std.json.Value, key: str) -> std.json.Value {
+    if step.get_view(key) is .Some(value) { value.to_owned() } else { .Null }
+}
+
+priv fn given_text(step: std.json.Value, key: str) -> str { given(step, key).as_str() ?? "" }
+
+/// Lets the client work until it has nothing left to do, and takes what it has for the editor.
+priv fn received(mut session: Session) -> Vec<ServerEvent<u64>> needs { Play } fails { LspError } {
+    for _ in 0..100 {
+        let turn = Turn {}
+        recv_response(mut session.client, mut session.requests, session.documents, session.now, mut turn)?
+        if turn.remaining == MAX_TURN_MESSAGES && !turn.again {
+            session.requests.head = 0
+            return std.mem.replace(mut session.requests.outcomes, [])
+        }
+    }
+    std.r#test.fail_msg("the client always has more to do")
+    []
+}
+
+/// The messages that red wrote, with its requests numbered from 1. Red looks through a hash map for files to check,
+/// so requests that belong together are sorted.
+priv fn sent_messages(mut session: Session, script: Mutex<Script>) -> Vec<std.json.Value>
+    fails { std.json.Bad, std.Malformed, NotFound }
+{
+    let all: Vec<std.json.Value> = []
+    for frame in script.with({ state => std.mem.replace(mut state.written, []) }) {
+        let text = std.text.from_utf8(frame)?
+        let parts = std.text.split_once(text, "\r\n\r\n")?
+        assert parts.before == "Content-Length: ${parts.after.len()}"
+        all.push(std.json.Value.parse(parts.after)?)
+    }
+    sort_runs(mut all, { message => method_of(message) == "textDocument/diagnostic" }, { message =>
+        if message.get_view("params") is .Some(params) { params.encode() } else { "" }
+    })
+    for i in 0..all.len() {
+        let method = method_of(all[i])
+        if method != "" && all[i].get_view("id") is .Some(id) {
+            session.sent.push(id.as_i64().get()?)
+            all[i] = with_field(all[i], "id", std.json.Value.from_u64(session.sent.len()))
+        }
+        if method == "initialize" { all[i] = with_field(all[i], "params", .Str("see first_messages.jsonl")) }
+        if method == "$$/cancelRequest" {
+            let id = all[i].get_view("params").get()?.get_view("id").get()?.as_i64().get()?
+            let params = std.json.object()
+            params.push("id", number_of(session, .Some(id)))
+            all[i] = with_field(all[i], "params", params.finish())
+        }
+    }
+    all
+}
+
+priv fn method_of(message: std.json.Value) -> str {
+    if message.get_view("method") is .Some(.Str(method)) { method.clone() } else { "" }
+}
+
+/// Requests that were never sent have no number. Neither has an answer to nothing.
+priv fn number_of(session: Session, id: Option<i64>) -> std.json.Value {
+    for i in 0..session.sent.len() {
+        if id == .Some(session.sent[i]) { return std.json.Value.from_u64(i + 1) }
+    }
+    .Null
+}
+
+/// In the words of `events` in the recorder.
+priv fn told_events(session: Session, move events: Vec<ServerEvent<u64>>) -> Vec<std.json.Value>
+    fails { std.json.Bad, NotFound }
+{
+    let all: Vec<std.json.Value> = []
+    for event in events { all.push(told_server_event(session, event)?) }
+    sort_runs(mut all, { event => event.get_view("failed").is_some() }, { event =>
+        // Requests without a number come first.
+        if event.get_view("failed") is .Some(number) && number.as_u64() is .Some(number) { "${100_000 + number}" } else { "" }
+    })
+    all
+}
+
+priv fn told_server_event(session: Session, event: ServerEvent<u64>) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let method = std.json.Value.Null
+    let params = std.json.Value.Null
+    let told = std.json.Value.Null
+    match event {
+        .Watch { .. } => return .Str("a watch"),
+        .Message { method: of, message, .. } => {
+            if of is .Some(name) { method = .Str(name.clone()) }
+            told = match message {
+                .ClientFailure { error, .. } => one_field("broken", .Str(error.message())),
+                _ => told_event(message)?,
+            }
+        },
+        .Finished { id, request, reason, outcome, .. } => {
+            let number = number_of(session, .Some(id))
+            if request is .Some(asked) {
+                method = .Str(asked.method.clone())
+                params = asked.params.clone()
+            }
+            told = match outcome {
+                .Answer(result) => with_field(one_field("answer", number), "result", result),
+                .Error(.Remote(error)) => {
+                    let fields = with_field(one_field("error", number), "code", std.json.Value.from_i64(error.code))
+                    fields = with_field(fields, "message", .Str(error.message.clone()))
+                    with_field(fields, "data", if error.data is .Some(data) { data.clone() } else { .Null })
+                },
+                other => {
+                    // Rust doesn't say what the request was.
+                    params = .Null
+                    let words = if reason is .Some(error) { error.message() }
+                        else if other is .Error(.Local(error)) { error.message() }
+                        else { "no reason" }
+                    with_field(one_field("failed", number), "message", .Str(words))
+                },
+            }
+        },
+    }
+    if method is .Str(name) && name == "initialize" { params = .Null }
+    if told is .Object { .. } && told.get_view("answer").is_some() { told = with_field(told, "answer", answered(session, told)?) }
+    let whole = with_field(with_field(told, "method_of_request", method), "params_of_request", params)
+    std.json.Value.parse(without_time(whole.encode()))?
+}
+
+/// An answer to a request that red doesn't know carries the server's number.
+priv fn answered(session: Session, told: std.json.Value) -> std.json.Value fails { NotFound } {
+    let id = told.get_view("answer").get()?
+    if number_of(session, id.as_i64()) is .Number(number) { return .Number(number) }
+    id.to_owned()
+}
+
+/// Messages say how long a request took. The recording has TIME there.
+priv fn without_time(text: str) -> str {
+    let parts = text.split(TIMEOUT_PREFIX)
+    let all = parts[0].clone()
+    for part in parts[1..] {
+        let at: u64 = 0
+        while at < part.len() && (std.text.is_ascii_digit(part.byte(at)) || part.byte(at) == '.') { at += 1 }
+        all.push("${TIMEOUT_PREFIX}TIME")
+        all.push(part[at + 1..])
+    }
+    all
+}
+
+priv fn one_field(key: str, value: std.json.Value) -> std.json.Value {
+    let object = std.json.object()
+    object.push(key, value)
+    object.finish()
+}
+
+priv fn with_field(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let result = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { result.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    result.push(key, value)
+    result.finish()
+}
+
+/// Sorts neighbors that belong together, and leaves the rest where it is.
+priv fn sort_runs(
+    mut all: Vec<std.json.Value>,
+    belongs: std.json.Value -> bool,
+    key: std.json.Value -> str
+) {
+    for i in 1..all.len() {
+        let at = i
+        while at > 0 && belongs(all[at]) && belongs(all[at - 1]) && key(all[at]) < key(all[at - 1]) {
+            all.swap(at, at - 1)
+            at -= 1
+        }
+    }
+}
+
+priv fn expect_list(place: str, expected: std.json.Value, actual: Vec<std.json.Value>) needs { std.r#test.Asserts } {
+    let told = ""
+    for value in actual { told.push("\n  ${value.encode()}") }
+    std.r#test.assert_msg(expected.len() == actual.len(), "$place got:$told\nexpected ${expected.encode()}")
+    for i in 0..actual.len() {
+        if expected.at_view(i) is .Some(value) { expect_json("$place[$i]", value, actual[i]) }
+    }
+}
