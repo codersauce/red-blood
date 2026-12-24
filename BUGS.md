@@ -206,6 +206,7 @@ None of them loses work, and the port does the same unless noted.
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
+- Printing a request to a language server with more than 100 bytes of parameters panics if byte 100 is inside a character (`src/lsp/mod.rs:144, 199`). Nothing in red prints one, so it can't happen today. The port leaves the function out. Found by Ada.
 - **Where:** `o!` on the first line of `x\r\ny`. The text becomes `x\n!\r\ny`, so the first line loses its `\r`.
 - **Status:** seen in vimlet while recording, not checked in red. Neovim doesn't have the problem, because it takes the `\r` out of such a file while it's open.
 - **The port** keeps it.
