@@ -16,7 +16,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** `line_hunks("a\n\n", "\n\nb")`, applied to the first text, gives `"\nb\n"`.
 - **Fix:** don't read positions from the result. Go through it, and add up the lengths of the old and the new lines. Tested: all 14 come out right, and the other 3,760 give the same changes as today.
 - **Status:** confirmed in Rust red by applying the changes, not with a live agent.
-- **The port** does the same for now, because its recordings come from Rust red. Fixing it needs your OK. Found by Ada in the review of `red/editing`.
+- **The port** adds up the lengths, as you approved. That changed 6 of 400 recordings. Found by Ada in the review of `red/editing`.
+- **Suspected as well:** `preserves_unsaved_edits` in `src/buffer.rs:664` uses such positions to decide whether an agent's edit touches your unsaved changes. A wrong one could let an edit overwrite them, or refuse a harmless one. It isn't ported yet (phase 10).
 
 ### red 0.17.0: a pattern in a plugin can freeze the editor
 
@@ -46,7 +47,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
   ```
 
 - **Status:** confirmed by calling `load_user_toml`. The second case is read in the code.
-- **The port** ends as well for now, because it does what Rust red does. Reporting the mistake instead needs your OK. Found by Astra in the job `config-actions`.
+- **The port** reports the mistake, as you approved. The valid actions of the group count. Found by Astra in the job `config-actions`.
 
 ## red and vimlet
 
@@ -141,6 +142,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:20957` | The action `MoveLineToViewportBottom` does nothing for a line on the screen. It only acts on a cursor below the window, which never happens. red binds no key to it, but a user can. |
 | `src/editor.rs:29954` | Restoring a session limits the cursor's column by a line's number of code points, but the column counts characters. After a line with accents gets shorter, the cursor can end up past its end. |
 | Locks for shared files on macOS | Two programs that create the same lock at once can fail with "no such file". The port tries once more. |
+| `src/editor/rendering.rs:1767` | After some movements in a wrapped line, only its first row keeps the background of the cursor's line, until the next full paint. |
+| `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
+| `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
 | `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. |
 | `src/editor.rs:17342` | Two backticks don't jump back to the last position, although two apostrophes do. red asks for a letter instead. |
 | `src/editor.rs:19548` | A jump to a mark in a closed file that can't be opened any more puts the mark into the file on the screen. |
