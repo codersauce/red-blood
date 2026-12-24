@@ -42,7 +42,16 @@ pub fn Session.sync(
     mut documents: red.syntax.document.Documents,
     input: SyncInput
 ) needs { langpack.Runtime } {
-    todo.port("src/explore/mod.rs:135 sync")
+    let revision = input.buffer.revision()
+    if !session.enabled || session.is_current(input.key, revision) { return }
+    let analysis = match input.language {
+        .Some(language) => analyze_source(store, mut documents, language.to_owned(), input.buffer),
+        .None => empty_analysis("no language detected for this buffer"),
+    }
+    let source = red.syntax.document.Source.from_buffer(input.buffer)
+    let outline = markdown_outline_for(input.language, source)
+    let hash = if analysis.language.is_some() { hash_text(source) } else { 0 }
+    install_open(mut session, input.key.to_owned(), revision, hash, move analysis, move outline)
 }
 
 pub fn Session.ingest_source(
@@ -53,15 +62,51 @@ pub fn Session.ingest_source(
     buffer: red.text.buffer.Buffer,
     language: str
 ) needs { langpack.Runtime } {
-    todo.port("src/explore/mod.rs:163 ingest_source")
+    let analysis = analyze_source(store, mut documents, language, buffer)
+    if analysis.language.is_none() { return }
+    let hash = hash_text(red.syntax.document.Source.from_buffer(buffer))
+    upsert(mut session.index, key, hash, analysis)
 }
 
 pub fn Session.view_at(session: Session, line: u64, column: u64) -> View {
-    todo.port("src/explore/mod.rs:174 view")
+    let cursor = cursor_at(session, line, column)
+    let file_key = cursor.file.to_owned()
+    let definition = resolve_definition(cursor.analysis, session.index, file_key,
+        cursor.function, cursor.name)
+    let matches = local_references(cursor, line, column)
+    let in_function_count = matches.len()
+    append_references(mut matches, session.index, cursor)
+
+    let lock: Option<view FollowLock> = if session.follow is .Some(value) { .Some(value) } else { .None }
+    let (following, spans) = follow_spans(lock, cursor.analysis, file_key)
+    let outline: Option<Vec<red.syntax.markdown_outline.MarkdownHeading>> =
+        if session.open is .Some(open) { open.outline.clone() } else { .None }
+    let active: Option<u64> = if outline is .Some(headings) {
+        red.syntax.markdown_outline.active_heading(headings, line)
+    } else { .None }
+
+    View {
+        language: view_language(cursor, outline.is_some()),
+        note: if cursor.analysis is .Some(parsed) { parsed.note.clone() } else { "" },
+        in_function: if cursor.function is .Some(scope) { .Some(scope.name.clone()) } else { .None },
+        in_file: file_label(file_key),
+        cursor_name: if cursor.name is .Some(item) { .Some(item.name.clone()) } else { .None },
+        cursor_role: if cursor.name is .Some(item) { role_label(item.role) } else { "" },
+        cursor_syntax: cursor_syntax(cursor, line, column),
+        in_function_count, definition, references: matches, following, follow_spans: spans,
+        trail: session.trail.clone(), trail_at: session.trail_at,
+        skeleton: session.skeleton, pr_mode: session.pr_mode, pr_summary: session.index.pr_summary.clone(),
+        index_summary: index_summary(session.index), index_note: index_note(session.index),
+        badges: badges(cursor.analysis, session.index, file_key),
+        dim: skeleton_zone(session.skeleton, cursor.analysis, cursor.function, session.index, file_key),
+        file_key,
+        line_starts: if cursor.analysis is .Some(parsed) { parsed.line_starts.clone() } else { [0] },
+        outline, outline_active: active
+    }
 }
 
 pub fn Session.is_current(session: Session, key: str, revision: u64) -> bool {
-    todo.port("src/explore/mod.rs:299 is_current")
+    session.open is .Some(open) && open.key == key && open.revision == revision
 }
 
 pub fn Session.invalidate(mut session: Session) {
@@ -73,11 +118,16 @@ pub fn Session.set_hits(mut session: Session, move hits: Vec<Hit>) {
 }
 
 pub fn Session.hit_at(session: Session, x: u64, y: u64) -> Option<view Jump> from { session } {
-    todo.port("src/explore/mod.rs:313 hit_at")
+    for i in 0..session.hits.len() {
+        let hit: view Hit = session.hits[i]
+        if hit.y == y && x >= hit.x0 && x < hit.x1 { return .Some(session.hits[i].jump) }
+    }
+    .None
 }
 
 pub fn Session.clear_pr(mut session: Session) {
-    todo.port("src/explore/mod.rs:320 clear_pr")
+    session.pr_mode = false
+    clear_pr_scope(mut session.index)
 }
 
 pub fn Session.clear_follow(mut session: Session) {
@@ -85,19 +135,56 @@ pub fn Session.clear_follow(mut session: Session) {
 }
 
 pub fn Session.toggle_follow(mut session: Session, line: u64, column: u64) -> str fails { Error } {
-    fail todo.port<Error>("src/explore/mod.rs:329 toggle_follow")
+    let .Some(open) = session.open else {
+        fail Error { message: "explore has not read this buffer yet" }
+    }
+    let .Some(name) = name_at(open.analysis, line, column) else {
+        fail Error { message: "point at a name, then follow it" }
+    }
+    let function = function_at(open.analysis, line, column)
+    let next = FollowLock {
+        name: name.name.clone(),
+        function: if function is .Some(scope) { scope.name.clone() } else { "" },
+        function_start: if function is .Some(scope) { scope.span.start_line } else { 0 },
+        file_wide: function.is_none()
+    }
+    if session.follow is .Some(previous) && previous == next {
+        session.follow = .None
+        return "cleared follow on ${next.name}"
+    }
+    let message = "following ${next.name}"
+    session.follow = .Some(move next)
+    message
 }
 
 pub fn Session.record_jump(mut session: Session, move from_jump: Jump, move to: Jump) {
-    todo.port("src/explore/mod.rs:358 record_jump")
+    session.trail.truncate(session.trail_at + 1)
+    let length = session.trail.len()
+    if length == 0 || !same_jump(session.trail[length - 1], from_jump) {
+        session.trail.push(move from_jump)
+    }
+    session.trail.push(move to)
+    let extra = session.trail.len().saturating_sub(MAX_TRAIL)
+    if extra > 0 {
+        let i: u64 = 0
+        session.trail.retain { _ =>
+            i += 1
+            i > extra
+        }
+    }
+    session.trail_at = session.trail.len() - 1
 }
 
 pub fn Session.back(mut session: Session) -> Option<Jump> {
-    todo.port("src/explore/mod.rs:377 back")
+    if session.trail.is_empty() || session.trail_at == 0 { return .None }
+    session.trail_at -= 1
+    session.trail.get_cloned(session.trail_at)
 }
 
 pub fn Session.forward(mut session: Session) -> Option<Jump> {
-    todo.port("src/explore/mod.rs:385 forward")
+    if session.trail_at + 1 >= session.trail.len() { return .None }
+    session.trail_at += 1
+    session.trail.get_cloned(session.trail_at)
 }
 
 pub fn Session.step_reference(
@@ -106,19 +193,65 @@ pub fn Session.step_reference(
     column: u64,
     forward: bool
 ) -> Jump fails { Error } {
-    fail todo.port<Error>("src/explore/mod.rs:393 step_reference")
+    let result = session.view_at(line, column)
+    if result.references.is_empty() { fail Error { message: "no references for this name" } }
+    let symbol = result.cursor_name ?? ""
+    if !(session.xref_name is .Some(previous) && previous == symbol) {
+        session.xref_name = .Some(move symbol)
+    }
+
+    // The sidebar lists the current function first. Stepping uses file
+    // order so entering another function does not renumber the matches.
+    let order = navigation_order(result.references)
+    let current: Option<u64> = .None
+    for i in 0..order.len() {
+        let item: view ViewRef = result.references[order[i]]
+        if item.file == result.file_key && item.line == line && item.column <= column {
+            current = .Some(i)
+        }
+    }
+    session.xref_at = match current {
+        .Some(i) if forward => (i + 1) % order.len(),
+        .Some(i) => (i + order.len() - 1) % order.len(),
+        .None if forward => 0,
+        .None => order.len() - 1,
+    }
+    let item: view ViewRef = result.references[order[session.xref_at]]
+    Jump { label: item.label.clone(), file: item.file.clone(), line: item.line, column: item.column }
 }
 
 pub fn Session.definition_jump(session: Session, line: u64, column: u64) -> Jump fails { Error } {
-    fail todo.port<Error>("src/explore/mod.rs:437 definition_jump")
+    let result = session.view_at(line, column)
+    let .Some(name) = result.cursor_name else {
+        fail Error { message: "point at a name to jump to its definition" }
+    }
+    let .Some(def) = move result.definition else {
+        fail Error { message: "$name is not in the local index" }
+    }
+    Jump { label: move def.label, file: move def.file, line: def.line, column: def.column }
 }
 
 pub fn Session.type_jump(session: Session, line: u64, column: u64) -> Jump fails { Error } {
-    fail todo.port<Error>("src/explore/mod.rs:453 type_jump")
+    let .Some(open) = session.open else {
+        fail Error { message: "explore has not read this buffer yet" }
+    }
+    let .Some(label) = type_under_cursor(open.analysis, session.index, open.key, line, column) else {
+        fail Error {
+            message: "no explicit type here. Annotations and signatures are visible; inferred types are not."
+        }
+    }
+    let .Some(def) = best_definition(session.index, label, open.key) else {
+        fail Error { message: "$label has no definition in the index" }
+    }
+    Jump { label, file: def.file.clone(), line: def.line, column: def.column }
 }
 
 pub fn Session.install_analysis(mut session: Session, move parsed: ParsedBuffer) {
-    todo.port("src/explore/mod.rs:473 install_analysis")
+    let ParsedBuffer { key, revision, hash, analysis } = move parsed
+    let text: view rope.Rope = analysis.source
+    let source = red.syntax.document.Source.Rope(text.byte_slice(0, text.len_bytes()))
+    let outline = markdown_outline_for(name_view(analysis.language), source)
+    install_open(mut session, move key, revision, hash, move analysis, move outline)
 }
 
 /// Records an outline when the buffer is too large for the tree-sitter parse.
@@ -129,7 +262,7 @@ pub fn Session.install_outline(
     note: str,
     move outline: Option<Vec<red.syntax.markdown_outline.MarkdownHeading>>
 ) {
-    todo.port("src/explore/mod.rs:479 install_outline")
+    install_open(mut session, move key, revision, 0, empty_analysis(note), move outline)
 }
 
 priv fn install_open(
@@ -140,5 +273,6 @@ priv fn install_open(
     move analysis: Analysis,
     move outline: Option<Vec<red.syntax.markdown_outline.MarkdownHeading>>
 ) {
-    todo.port("src/explore/mod.rs:489 install_open")
+    upsert(mut session.index, key, hash, analysis)
+    session.open = .Some(OpenFile { key, revision, analysis, outline })
 }

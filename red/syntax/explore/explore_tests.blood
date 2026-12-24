@@ -1,0 +1,385 @@
+// Analysis, navigation and workspace scans from src/explore/{analyze,mod,index}.rs.
+// The worker's synchronous entry points let the tests own their store and documents.
+namespace red.syntax.explore
+
+@derive(Copy, Eq, Ord)
+priv struct ReferencePosition {
+    priv line: u64
+    priv column: u64
+}
+
+priv const REVIEW_FILE: str = "/repo/review.rs"
+priv const REVIEW_SOURCE: str = r#"
+struct LaunchSpec;
+fn helper() -> LaunchSpec { LaunchSpec }
+fn review(owned: bool) -> bool {
+    let template: LaunchSpec = helper();
+    let worker = template;
+    std::fs::read_to_string("log").ok();
+    if worker.starts_with("a") {
+        helper();
+    }
+    template
+}
+fn other() {
+    let template = 1;
+    template
+}
+"#
+priv const BUCKET_SOURCE: str = r#"
+struct Bucket { tokens: u32 }
+impl Bucket {
+    fn refill(&mut self) {}
+    fn take(&mut self) -> u32 {
+        self.refill();
+        helper();
+        println!("x");
+        self.tokens
+    }
+}
+fn helper() {}
+"#
+priv const TEMPLATE_SOURCE: str = r#"
+struct LaunchSpec;
+fn helper() -> bool { true }
+fn review(owned: bool) -> bool {
+    if owned {
+        return true;
+    }
+    let template: LaunchSpec = LaunchSpec;
+    let worker = template;
+    std::fs::read_to_string("log").ok();
+    helper();
+    worker.starts_with("a");
+    template
+}
+"#
+priv const MARKER_SOURCE: str = r#"
+fn alpha() {
+    let marker = 1;
+    marker
+}
+fn beta() {
+    let marker = 2;
+    marker
+}
+"#
+
+test "called names read as calls and plain fields stay fields" {
+    provide { Indexing } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let analysis = analyze(store, "rust", BUCKET_SOURCE)
+        for name in ["refill", "helper", "println", "tokens"] {
+            let roles = [item.role for item in analysis.names if item.name == name && item.role != .Definition]
+            assert !roles.is_empty()
+            if name == "tokens" {
+                assert roles.contains(.Field)
+            } else {
+                assert roles.len() == 1 && roles[0] == .Call
+            }
+        }
+    }
+}
+
+test "a Rust function knows calls, bindings and the enclosing scope" {
+    provide { Indexing } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let analysis = analyze(store, "rust", TEMPLATE_SOURCE)
+        let review = review_function(analysis)?
+        assert !review_call(review, "helper")?.syscall
+        let read = review_call(review, "read_to_string")?
+        assert read.syscall
+        assert read.path.contains("std::fs")
+        assert review.calls.any { call => call.name == "starts_with" }
+        let template = binding_named(analysis, "template", .Some(review.span)).get()?
+        assert template.type_name == .Some("LaunchSpec")
+        let at = template.span
+        assert function_at(analysis, at.start_line, at.start_col).get()?.name == "review"
+        assert name_at(analysis, at.start_line, at.start_col).get()?.name == "template"
+        assert analysis.definitions.any { item => item.name == "LaunchSpec" }
+        assert analysis.definitions.any { item => item.name == "review" && item.return_type == .Some("bool") }
+    }
+}
+
+test "system call wrappers include process and I/O macros" {
+    assert is_syscall_wrapper("std::process::Command::new", "new", false)
+    assert is_syscall_wrapper("File::open", "open", false)
+    assert is_syscall_wrapper("println", "println", true)
+    assert !is_syscall_wrapper("starts_with", "starts_with", false)
+    assert !is_syscall_wrapper("vec", "vec", true)
+    assert last_type_name("&mut Option<LaunchSpec>") == .Some("LaunchSpec")
+}
+
+test "following a name stays inside the function" {
+    provide { Indexing } {
+        let session = session_with(REVIEW_SOURCE)
+        let at = template_position(open_analysis(session)?)?
+        let _ = session.toggle_follow(at.start_line, at.start_col)?
+        let result = session.view_at(at.start_line, at.start_col)
+        assert result.following == .Some("template")
+        assert result.follow_spans.len() >= 2
+        assert result.follow_spans.len() < 5
+        assert result.in_function == .Some("review")
+        assert result.cursor_syntax.contains("variable") || result.cursor_role == "name"
+            || !result.cursor_syntax.is_empty()
+    }
+}
+
+test "skeleton mode keeps repository calls and system calls" {
+    provide { Indexing } {
+        let session = session_with(REVIEW_SOURCE)
+        session.skeleton = true
+        let review = review_function(open_analysis(session)?)?
+        let result = session.view_at(review.span.start_line + 1, 4)
+        let dim = result.dim.get()?
+        let helper = review_call(review, "helper")?.call
+        let read = review_call(review, "read_to_string")?.call
+        let starts = review_call(review, "starts_with")?.call
+        assert dim.keep.any { span => contains_span(span, helper) }
+        assert dim.keep.any { span => contains_span(span, read) }
+        assert !dim.keep.any { span => contains_span(span, starts) }
+    }
+}
+
+test "a type jump uses the annotation" {
+    provide { Indexing } {
+        let session = session_with(REVIEW_SOURCE)
+        let analysis = open_analysis(session)?
+        let template = binding_named(analysis, "template", .None).get()?
+        let jump = session.type_jump(template.span.start_line, template.span.start_col)?
+        assert jump.label == "LaunchSpec"
+        assert jump.line == definition_line(analysis, "LaunchSpec")?
+    }
+}
+
+test "the jump trail moves back and forward" {
+    provide { Indexing } {
+        let session = session_with(REVIEW_SOURCE)
+        session.record_jump(
+            move Jump { label: "review", file: REVIEW_FILE, line: 3, column: 0 },
+            move Jump { label: "helper", file: REVIEW_FILE, line: 2, column: 3 }
+        )
+        assert session.back().get()?.label == "review"
+        assert session.forward().get()?.label == "helper"
+        assert session.forward().is_none()
+    }
+}
+
+test "reference badges count name matches" {
+    provide { Indexing } {
+        let session = session_with(REVIEW_SOURCE)
+        let result = session.view_at(0, 0)
+        let line = definition_line(open_analysis(session)?, "helper")?
+        let index = result.badges.find_index { badge => badge.0 == line }.get()?
+        assert result.badges[index].1 >= 2
+    }
+}
+
+test "the next match visits every occurrence across functions" {
+    provide { Indexing } {
+        let session = session_with(MARKER_SOURCE)
+        let analysis = open_analysis(session)?
+        let positions: Vec<ReferencePosition> = []
+        for name in analysis.names {
+            if name.name == "marker" {
+                positions.push(ReferencePosition { line: name.span.start_line, column: name.span.start_col })
+            }
+        }
+        positions.sort()
+        positions.dedup()
+        assert positions.len() >= 4
+        let cursor = positions[0]
+        let seen: Vec<ReferencePosition> = []
+        for _ in 0..positions.len() {
+            let jump = session.step_reference(cursor.line, cursor.column, true)?
+            cursor = ReferencePosition { line: jump.line, column: jump.column }
+            seen.push(cursor)
+        }
+        let last = seen[seen.len() - 1]
+        seen.sort()
+        seen.dedup()
+        assert seen == positions
+        assert last == positions[0]
+    }
+}
+
+test "review scope dims helpers outside the changed files" {
+    provide { Indexing } {
+        let session = session_with(REVIEW_SOURCE)
+        session.skeleton = true
+        set_review_file(mut session.index, "/repo/other.rs")
+        let review = review_function(open_analysis(session)?)?
+        let helper = review_call(review, "helper")?.call
+        let read = review_call(review, "read_to_string")?.call
+        let result = session.view_at(review.span.start_line + 1, 4)
+        let dim = result.dim.get()?
+        assert !dim.keep.any { span => contains_span(span, helper) }
+        assert dim.keep.any { span => contains_span(span, read) }
+    }
+}
+
+test "review scope keeps helpers in a changed file" {
+    provide { Indexing } {
+        let session = session_with(REVIEW_SOURCE)
+        session.skeleton = true
+        set_review_file(mut session.index, REVIEW_FILE)
+        let review = review_function(open_analysis(session)?)?
+        let helper = review_call(review, "helper")?.call
+        let _ = review_call(review, "read_to_string")?.call
+        let result = session.view_at(review.span.start_line + 1, 4)
+        let dim = result.dim.get()?
+        assert dim.keep.any { span => contains_span(span, helper) }
+    }
+}
+
+test "upsert replaces one file and keeps the other" {
+    provide { Indexing } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let index = Index.default()
+        let alpha = "fn alpha() {}\nfn kept() { alpha(); }\n"
+        let beta = "fn beta() { alpha(); }\n"
+        upsert(mut index, "a.rs", hash_text(.Text(alpha)), analyze(store, "rust", alpha))
+        upsert(mut index, "b.rs", hash_text(.Text(beta)), analyze(store, "rust", beta))
+        assert best_definition(index, "alpha", "b.rs").is_some()
+        assert reference_count(index, "alpha") >= 1
+        let rewritten = "fn kept() {}\n"
+        upsert(mut index, "a.rs", hash_text(.Text(rewritten)), analyze(store, "rust", rewritten))
+        assert best_definition(index, "alpha", "b.rs").is_none()
+        assert best_definition(index, "beta", "a.rs").is_some()
+        assert best_definition(index, "kept", "b.rs").is_some()
+    }
+}
+
+test "review scope only counts changed files" {
+    provide { Indexing } {
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let index = Index.default()
+        let changed = "fn audit() {}\n"
+        let other = "fn elsewhere() {}\n"
+        upsert(mut index, "/repo/changed.rs", 1, analyze(store, "rust", changed))
+        upsert(mut index, "/repo/other.rs", 2, analyze(store, "rust", other))
+        set_review_file(mut index, "/repo/changed.rs")
+        assert defined_in_scope(index, "audit")
+        assert !defined_in_scope(index, "elsewhere")
+        assert best_definition(index, "elsewhere", "/repo/changed.rs").is_some()
+    }
+}
+
+test "indexing uses document types for extensionless and ambiguous sources" {
+    provide { Indexing, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/syntax/recorded")?, "explore")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.write_text(std.path.join(root, "translate.ts"), "<?xml version=\"1.0\"?>")?
+        std.sys.write_text(std.path.join(root, "script"), "#!/bin/bash\nhello() { echo hello; }\n")?
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let index = Index.default()
+        let stats = scan_workspace_with(mut index, std.path.OsPath.from_str(root), store) { _, _ => () }
+        assert stats.files == 1
+        assert index.files.keys_cloned().any { path => path.ends_with("script") }
+    }
+}
+
+test "a review scan reads only files Git reports as changed" {
+    provide { Indexing, std.os.Libc } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/syntax/recorded")?, "explore")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        project_git(root, move ["init"])?
+        let path = std.path.join(root, "kept.rs")
+        std.sys.write_text(path, "fn kept() {}\n")?
+        project_git(root, move ["add", "kept.rs"])?
+        project_git(root, move ["commit", "-m", "base"])?
+        std.sys.write_text(path, "fn kept() {}\nfn extra() { kept(); }\n")?
+        std.sys.write_text(std.path.join(root, "ignored.txt"), "not code\n")?
+
+        let store = red.syntax.highlighter.LanguageStore.bundled()
+        defer red.syntax.highlighter.LanguageStore.close(move store)
+        let index = Index.default()
+        let folder = std.path.OsPath.from_str(root)
+        let stats = scan_pr_with(mut index, folder, store, .Some("HEAD")) { _, _ => () }?
+        assert stats.files >= 1
+        assert best_definition(index, "extra", "").is_some()
+        let files = index.pr_files.get()?
+        files.for_each { file => assert file.ends_with("kept.rs") }
+        assert !index.pr_summary.is_empty() || index.pr_base == .Some("HEAD")
+    }
+}
+
+priv fn session_with(source: str) -> Session needs { Indexing } {
+    let store = red.syntax.highlighter.LanguageStore.bundled()
+    defer red.syntax.highlighter.LanguageStore.close(move store)
+    let documents = red.syntax.document.Documents.new(0)
+    defer red.syntax.document.Documents.close(move documents)
+    let buffer = red.text.buffer.Buffer.from_session_snapshot(
+        red.text.buffer.BufferIds.new(), move .None, source.clone(), move .None,
+        false, 1, red.text.undo.UndoHistory.default()
+    )
+    let session = Session.default()
+    session.enabled = true
+    session.sync(store, mut documents, SyncInput { key: REVIEW_FILE, language: .Some("rust"), buffer })
+    session
+}
+
+priv fn open_analysis(session: Session) -> view Analysis from { session } fails { NotFound } {
+    let .Some(open) = session.open else { fail NotFound {} }
+    open.analysis
+}
+
+priv fn template_position(analysis: Analysis) -> Span fails { NotFound } {
+    for item in analysis.names {
+        let at = item.span
+        if item.name == "template" && function_at(analysis, at.start_line, at.start_col) is .Some(f)
+            && f.name == "review" {
+            return at
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn review_function(
+    analysis: Analysis
+) -> view FunctionScope from { analysis } fails { NotFound } {
+    let index = analysis.functions.find_index { item => item.name == "review" }.get()?
+    analysis.functions[index]
+}
+
+priv fn review_call(
+    function: FunctionScope,
+    name: str
+) -> view CallSite from { function } fails { NotFound } {
+    let index = function.calls.find_index { call => call.name == name }.get()?
+    function.calls[index]
+}
+
+priv fn definition_line(analysis: Analysis, name: str) -> u64 fails { NotFound } {
+    for item in analysis.definitions {
+        if item.name == name { return item.name_span.start_line }
+    }
+    fail NotFound {}
+}
+
+priv fn set_review_file(mut index: Index, file: str) {
+    let paths: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = paths.insert(file.clone())
+    index.pr_files = .Some(move paths)
+}
+
+priv fn project_git(
+    root: str,
+    move args: Vec<str>
+) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("git")
+    command.args = move args
+    command.cwd = root.clone()
+    command.env = .Some([
+        "GIT_AUTHOR_NAME=Explore", "GIT_AUTHOR_EMAIL=explore@example.com",
+        "GIT_COMMITTER_NAME=Explore", "GIT_COMMITTER_EMAIL=explore@example.com"
+    ])
+    let _ = std.sys.Process.run(command)?
+}

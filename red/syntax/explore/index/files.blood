@@ -1,31 +1,32 @@
-// Provider detection, workspace paths and the git subprocess boundary. From src/explore/index.rs.
+// Provider detection and the workspace walk. From src/explore/index.rs.
 namespace red.syntax.explore
 
 pub bundle Files = { std.sys.SystemFs }
-pub bundle Git = { std.sys.SystemProcess }
 // Name-only probes need no local facts. detect_filetype supplies LocalFiles
 // for complete documents. The worker wires its own callback layer.
 pub bundle Detection = { red.filetype.FileFacts.Unavailable, red.filetype.Callback.Disabled }
 pub bundle Workspace = { Files, std.sys.SystemEnv, Detection }
 pub bundle Indexing = { Workspace, Git, langpack.Runtime }
 
-// Prefer upstream branches to their local counterparts.
-priv const REVIEW_BASES: [str; 4] = ["origin/main", "origin/master", "main", "master"]
+// Read directory entries in batches, reusing the same buffer until EOF.
+priv const DIRECTORY_CHUNK_BYTES: u64 = 32 * 1024
 
 // Match the ignore walker's depth and excluded path components.
 priv const MAX_WALK_DEPTH: u64 = 16
 priv const EXCLUDED_COMPONENTS: [str; 5] = ["target", "node_modules", "vendor", "dist", ".git"]
 
-pub fn normalize_path(path: str) -> str needs { Files } {
-    todo.port("src/explore/index.rs:337 normalize_path")
+priv struct WorkspaceEntry {
+    priv name: std.path.OsPath
+    priv kind: std.sys.FileKind
+    priv hidden: bool
 }
 
-priv fn path_language(
-    registry: red.syntax.highlighter.LanguageRegistry,
-    mut work: red.filetype.Work,
-    path: std.path.OsPath
-) -> Option<view str> from { registry } needs { Detection } {
-    todo.port("src/explore/index.rs:357 path_language")
+pub fn normalize_path(path: str) -> str needs { Files } {
+    if path.starts_with("buffer:") { return path.clone() }
+    let file = std.path.OsPath.from_str(path)
+    if file.is_absolute() { return file.normalize().to_str_lossy() }
+    let cwd = std.sys.Fs.resolve(".") ?? return path.clone()
+    std.path.OsPath.from_str(cwd).join_path(file).normalize().to_str_lossy()
 }
 
 priv fn index_candidate(
@@ -33,48 +34,152 @@ priv fn index_candidate(
     mut work: red.filetype.Work,
     path: std.path.OsPath
 ) -> bool needs { Detection } {
-    todo.port("src/explore/index.rs:364 index_candidate")
-}
-
-priv fn repo_root(
-    start: std.path.OsPath
-) -> Option<std.path.OsPath> needs { Files, Git } {
-    todo.port("src/explore/index.rs:369 repo_root")
+    // An extensionless script needs its shebang before the final decision.
+    if path.extension().is_none() { return true }
+    let name = (try path.to_str()).ok()
+    let found = registry.resolve_filetype(mut work, name_view(name), .String(""), .Name)
+    grammar_provider(registry, found).is_some()
 }
 
 priv fn workspace_files(
     root: std.path.OsPath,
     registry: red.syntax.highlighter.LanguageRegistry,
     mut work: red.filetype.Work
-) -> Vec<std.path.OsPath> needs { Workspace } {
-    todo.port("src/explore/index.rs:378 workspace_files")
+) -> Vec<std.path.OsPath> needs { Workspace, std.os.Libc } {
+    let files: Vec<std.path.OsPath> = []
+    if excluded_path(root.view_of()) { return files }
+    if (try std.sys.Fs.stat_follow_os(root)) is .Ok(stat) && stat.kind == .File {
+        if index_candidate(registry, mut work, root) { files.push(root.clone()) }
+        return files
+    }
+    let rules = workspace_rules(root)
+    visit_directory(root, std.path.OsPath.new(), 0, mut rules, registry, mut work, mut files)
+    files
 }
 
-priv fn scip_present(root: std.path.OsPath) -> bool needs { Files } {
-    todo.port("src/explore/index.rs:406 scip_present")
+priv fn scip_present(root: std.path.OsPath) -> bool needs { Files, std.os.Libc } {
+    let scip = root.join_str("index.scip")
+    if (try std.sys.Fs.stat_follow_os(scip)) is .Ok(stat) && stat.kind == .File { return true }
+    for entry in directory_entries(root) {
+        if scip_extension(entry.name) { return true }
+    }
+    false
 }
 
-priv fn resolve_base(
-    root: std.path.OsPath,
-    requested: Option<view str>
-) -> str needs { Git } {
-    todo.port("src/explore/index.rs:421 resolve_base")
+priv fn name_view(name: Option<str>) -> Option<view str> from { name } {
+    if name is .Some(value) { .Some(value) } else { .None }
 }
 
-priv fn changed_files(
-    root: std.path.OsPath,
-    base: str,
+priv fn grammar_provider(
     registry: red.syntax.highlighter.LanguageRegistry,
-    mut work: red.filetype.Work
-) -> Vec<std.path.OsPath> needs { Git, Detection } fails { Error } {
-    fail todo.port<Error>("src/explore/index.rs:433 changed_files")
+    found: red.filetype.Detection
+) -> Option<view str> from { registry } {
+    let id = registry.provider_for(found.syntax_name()?)?
+    if registry.grammar(id).is_some() { .Some(id) } else { .None }
 }
 
-priv fn diff_summary(root: std.path.OsPath, base: str) -> str needs { Git } {
-    todo.port("src/explore/index.rs:463 diff_summary")
+priv fn scip_extension(path: std.path.OsPath) -> bool {
+    path.extension() is .Some(ext) && ext.eq(b"scip")
 }
 
-/// Only git launch site. Use Blood's Process service and decode captured bytes.
-priv fn git(root: std.path.OsPath, args: [str]) -> Option<str> needs { Git } {
-    todo.port("src/explore/index.rs:488 git")
+// Rust PathBuf::Ord compares components. A sorted depth-first walk puts
+// a/b before a.rs and lets us stop after the first excess candidate.
+priv fn visit_directory(
+    root: std.path.OsPath,
+    relative: std.path.OsPath,
+    depth: u64,
+    mut rules: WorkspaceRules,
+    registry: red.syntax.highlighter.LanguageRegistry,
+    mut work: red.filetype.Work,
+    mut files: Vec<std.path.OsPath>
+) needs { Workspace, std.os.Libc } {
+    if depth >= MAX_WALK_DEPTH { return }
+    let path = root.join_path(relative)
+    let in_repo = rules.in_repo
+    let mark = rules.stack.mark()
+    let repo = rules.stack.peek_repo()
+    defer rules.stack.rewind(mark)
+    defer rules.stack.restore_repo(repo)
+    defer rules.in_repo = in_repo
+    directory_rules(mut rules, path, relative.view_of(), .UnderRoot)
+
+    let entries = directory_entries(path)
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if !(entry.kind is .File | .Dir) { continue }
+        if excluded_component(entry.name.view_of()) { continue }
+        let child = relative.join_path(entry.name)
+        let kind: walk.EntryKind = if entry.kind == .Dir { .Dir } else { .File }
+        let verdict = rules.stack.verdict_bytes(child.view_of(), kind)
+        if verdict is .Some(true) || (entry.hidden && verdict.is_none()) { continue }
+        if entry.kind == .Dir {
+            visit_directory(root, child, depth + 1, mut rules, registry, mut work, mut files)
+        } else {
+            let file = root.join_path(child)
+            if index_candidate(registry, mut work, file) { files.push(move file) }
+        }
+        if files.len() > MAX_SCAN_FILES { return }
+    }
+}
+
+priv fn excluded_path(path: [u8]) -> bool {
+    let start: u64 = 0
+    while start < path.len() {
+        let end = std.bytes.find_byte(path, start, path.len(), '/')
+        if excluded_component(path[start..end]) { return true }
+        start = end + 1
+    }
+    false
+}
+
+priv fn excluded_component(part: [u8]) -> bool {
+    for name in EXCLUDED_COMPONENTS {
+        if part.eq(name) { return true }
+    }
+    false
+}
+
+priv fn directory_entries(
+    path: std.path.OsPath
+) -> Vec<WorkspaceEntry> needs { Files, std.os.Libc } {
+    let entries: Vec<WorkspaceEntry> = []
+    let .Ok(folder) = try path.to_str() else {
+        raw_entries(path, mut entries)
+        return entries
+    }
+    let listing = std.sys.Fs.list_lossless(folder) ?? return entries
+    for entry in listing.entries {
+        entries.push(WorkspaceEntry {
+            name: std.path.OsPath.from_str(entry.name), kind: entry.kind,
+            hidden: entry.hidden || entry.name.starts_with(".")
+        })
+    }
+    for raw in listing.invalid { add_raw_entry(path, raw, mut entries) }
+    entries
+}
+
+// list_lossless preserves raw child names but requires a UTF-8 parent.
+priv fn raw_entries(
+    path: std.path.OsPath,
+    mut entries: Vec<WorkspaceEntry>
+) needs { Files, std.os.Libc } {
+    let dir = std.os.DirFd.open_dir_bytes(path.view_of()) ?? return
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    while (cursor.next(dir, mut buffer, DIRECTORY_CHUNK_BYTES) ?? return) is .Some(entry) {
+        let name = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        add_raw_entry(path, name, mut entries)
+    }
+}
+
+priv fn add_raw_entry(
+    path: std.path.OsPath,
+    raw: [u8],
+    mut entries: Vec<WorkspaceEntry>
+) needs { Files } {
+    let stat = std.sys.Fs.stat_os(path.join(raw)) ?? return
+    entries.push(WorkspaceEntry {
+        name: std.path.OsPath.from_bytes(raw), kind: stat.kind, hidden: raw[0] == '.'
+    })
 }

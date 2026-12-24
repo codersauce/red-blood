@@ -151,6 +151,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/unicode_utils.rs:190,202` | `"\r\n"` counts as two positions but one character. |
 | `src/unicode_utils.rs:413` | The column after the emoji variant of `#` is 1, although `display_width` says that it's 2 wide. |
 | `src/config.rs`, `log_file` | `--check-config` reports a problem, CFG303, if red's config folder doesn't exist yet, because it can't open the default log there. A normal start creates the folder. |
+| `src/main.rs:496` | `red plugin update --all` ends with status 0 even if an update failed. If a package can't be read, the message says `Failed to update registry` and doesn't name the package. |
+| `src/plugin/package.rs`, `set_enabled`, `remove` | Before the first installation, `red plugin disable NAME` says that it can't claim the packages folder, not that NAME isn't installed. |
+| `src/cli.rs:327` | `red plugin install OWNER/REPO --catalog-url URL` ignores the URL without a word, although the option needs `--catalog`. |
 
 ### red 0.17.0: smaller mistakes read in the code
 
@@ -163,6 +166,18 @@ None of them loses work, and the port does the same unless noted.
 | `src/matchit.rs:161` | A pair of two equal characters, such as `["\|", "\|"]`, never gets a partner. |
 | `src/undo.rs:515,675` | If two edits get joined after a jump back to an older branch, the check of a restored session rejects the undo tree. A macro would have to do it, and I found no way to get there. |
 | `src/plugin/package.rs:424` | A plugin's `companion.command` may be a link to a program outside the package. The check follows the link and doesn't look where it leads. Whoever installs a package trusts its program anyway, so little is lost. |
+| `src/grammar.rs:144` | A native grammar is a link to an approved file. Someone points the link to another file, which was never approved. With `trusted = true` in the settings, that counts as a first consent and the new file gets loaded, although red asks again when the content of the same file changes. |
+| `src/grammar.rs:227` | Approvals are kept by path, and bytes that aren't UTF-8 are replaced first. Two grammars whose names differ only in such bytes share one approval, but the content still has to match. |
+| `src/formatter.rs:35,161` | A file given as a bare name, such as `a`, has an empty folder, and the formatter can't start there. I didn't check whether the editor ever passes one. |
+| `src/markdown_fence.rs:33` | The last line of a Markdown file loses a carriage return at its end when red looks for code blocks, even without a line feed after it. The port keeps it. |
+| `src/textobjects.rs:712` | In a query of your own, a capture on the line after its pattern, such as `(block)` and then `@function.outer`, gets lost. Text objects then find nothing. |
+| `src/explore/index.rs:448` | Code exploring overlooks a changed file whose name starts or ends with a space, because it trims the names that `git diff` prints. |
+| `src/explore/mod.rs:786` | A name that you follow while exploring is remembered without its file. In another file with the same function at the same place, the same name counts as followed too. |
+| `src/plugin/package.rs:1960` | A package from the catalog installs even if the end of its archive is missing or damaged, because unpacking stops at the first empty block. The checksum of the whole file is checked before, so it takes a wrong entry in the catalog. |
+| `src/editor.rs:6150` | The last line of a file has no colors if the file doesn't end with a line feed, because red counts only finished lines there. A JSON file with just `0` shows it. |
+| `src/textobjects.rs:290` | Swapping parameters can swap values of two unrelated tuples, as in `(1,);(2,);`, because a tuple doesn't count as a list of its own. |
+| `src/textobjects.rs:698` | In a query of your own, a pattern without parentheses, such as `_ @call.outer`, is ignored without a message. |
+| `src/plugin/package.rs:357` | For a name that a plugin manifest sets twice inside braces, such as `a={b=0,b=1}`, the message points at the first one instead of the second. |
 | `src/clipboard.rs:320` | "text kept in Red's register" appears twice for a detached copy of more than 1 MB. |
 | `src/command.rs:135` | `e` finds the command `edit` as the initials of its one word, so a command that should need its full name doesn't. |
 | `src/editor.rs:16023` | `:p`, `:ps`, `:cd` and `:L` do nothing, and show no message. The command list takes them for the initials of `plugins`, `plugin-status`, `config-diagnostics` and `LspStatus`, but only the full names run. |
@@ -420,3 +435,27 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 - **Shortest test:** `regex.parse_runtime_bytes("foo|bar")?.info().required_literals` has both `foo` and `bar`.
 - **Status:** confirmed. Found by Ada in the job `search-bodies`.
 - **The port** uses the list only when it has a single entry.
+
+### `blood check` accepts a lock inside a lock that a native test refuses
+
+- **Where:** the compiler
+- **What happens:** `blood check` passes, but the native test ends with `malformed`, if the callback of one `with_mutex` calls `with_mutex` of another lock.
+- **Shortest test:** in `red/syntax/language_store_tests.blood`, write the body of `compile_locked_slot` directly into `hold_cold_slot`.
+- **Status:** reported by Ada, not confirmed by a test of its own.
+- **The port** works around it: the inner callback is a function.
+
+### The compiler refuses a borrowed text that a function clones (issue #1610)
+
+- **Where:** the compiler, error `view_escapes`
+- **What happens:** a borrowed `view str`, from a field or a named local, can't be passed to a function that clones it and then returns or stores the clone. The clone doesn't borrow anything, so Blood should accept it. A function that only reads the text is fine.
+- **Shortest test:**
+
+  ```blood
+  pub struct Request { pub language: view str }
+  fn text(language: str) -> str { language.clone() }
+
+  pub fn length(request: Request) -> u64 { text(request.language).len() }
+  ```
+
+- **Status:** confirmed, also in 0.0.21. The issue is open.
+- **The port** works around it: `red/syntax/syntax_indent/indentation.blood` copies `request.language` first.

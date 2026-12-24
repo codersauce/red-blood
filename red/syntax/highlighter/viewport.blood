@@ -1,8 +1,10 @@
-// Window-local parse extent and viewport-relative spans (improvement 14). From src/editor.rs.
+// Window-local parsing and viewport-relative spans from src/editor.rs.
+// Improvement 14 keeps a tree per window in place of Red's per-buffer spans.
 namespace red.syntax.highlighter
 
 // Drop the margins before giving up on an oversized viewport.
 pub const MAX_HIGHLIGHT_SLICE_BYTES: u64 = 512 * 1024
+// After a change leave just enough context for nearby edits.
 priv const EDIT_MARGIN_LINES: u64 = 8
 // Stop the backward fence scan at either limit.
 priv const MAX_MARKDOWN_FENCE_LOOKBACK_LINES: u64 = 256
@@ -47,8 +49,10 @@ pub fn Viewport.reset(mut window: Viewport) needs { langpack.Runtime } {
     Viewport.close(move std.mem.replace(mut window, move Viewport.new()))
 }
 
-/// Return intersecting spans relative to vtop, preserving the original
-/// priority, order and trailing end even when it extends below the window.
+/// Returns highlight spans positioned relative to the viewport text
+/// (buffer lines vtop..vtop + height concatenated, as produced by layout_lines).
+/// A larger slice including the margin is parsed once per window so scrolling
+/// can reuse its tree. Keep the original priority, order and trailing end.
 pub fn viewport_highlight_spans(
     mut window: Viewport,
     mut highlighter: Highlighter,
@@ -58,7 +62,29 @@ pub fn viewport_highlight_spans(
     vtop: u64,
     height: u64
 ) -> Vec<HighlightSpan> needs { Queries } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:6137 viewport_highlight_spans")
+    if vtop >= buffer.len() { return [] }
+    let .Some(extent) = parse_extent(window, store.registry(), buffer, language_id, vtop, height) else {
+        window.reset()
+        return []
+    }
+    update_viewport(mut window, store, buffer, language_id, extent)?
+    let .Some(id) = language_id else { return [] }
+    let .Some(entry) = window.entry else { return [] }
+
+    let rope = buffer.contents_snapshot()
+    let end_line = std.num.min(vtop + height, buffer.len())
+    let visible = red.syntax.document.ByteRange {
+        start: rope.line_to_byte(vtop) - extent.bytes.start,
+        end: rope.line_to_byte(end_line) - extent.bytes.start
+    }
+    let source = red.syntax.document.Source.Rope(rope.byte_slice(extent.bytes.start, extent.bytes.end))
+    let tree: Option<view langpack.Tree> = if entry.tree is .Some(t) { .Some(t) } else { .None }
+    // Rust numbers captures before clipping. Even a refinement on the first
+    // row follows all ordinary captures, including those below the window.
+    let whole = red.syntax.document.ByteRange { start: 0, end: source.input_length() }
+    let colors = highlight_with_depth(mut highlighter, store, id, source, tree, whole, 0)?
+    let spans = ordered_viewport_captures(colors, visible)
+    viewport_spans(spans, visible)
 }
 
 /// Reuse a covering extent only for the same revision, file, ID and language.
@@ -74,7 +100,52 @@ priv fn parse_extent(
     vtop: u64,
     height: u64
 ) -> Option<ParseExtent> {
-    todo.port("src/editor.rs:6155 parse_extent")
+    if vtop >= buffer.len() { return .None }
+    let viewport_end = std.num.min(vtop + height, buffer.len())
+    let margin = height
+    if window.entry is .Some(entry) && entry.buffer_id == buffer.id() {
+        if !same_viewport_document(entry, buffer, language_id) || entry.revision != buffer.revision() {
+            margin = EDIT_MARGIN_LINES
+        } else if entry.extent.start_line <= vtop && entry.extent.end_line >= viewport_end {
+            return .Some(entry.extent)
+        }
+    }
+
+    // Inside a multiline string the closing quote can look like an opening one.
+    let prefix = registry.requires_document_prefix(language_id)
+        || (language_id is .Some("blood" | "fish" | "python")
+            && buffer.line_range_byte_len(0, viewport_end) <= MAX_HIGHLIGHT_SLICE_BYTES)
+    let start = if prefix { 0 } else { vtop.saturating_sub(margin) }
+    if language_id is .Some("markdown") && markdown_fence_start(buffer, vtop) is .Some(fence) {
+        start = std.num.min(start, fence)
+    }
+    let end = std.num.min(vtop + height + margin, buffer.len())
+    if bounded_extent(buffer, start, end) is .Some(padded) { return .Some(padded) }
+    bounded_extent(buffer, if prefix { 0 } else { vtop }, viewport_end)
+}
+
+priv fn bounded_extent(
+    buffer: red.text.buffer.Buffer,
+    start_line: u64,
+    end_line: u64
+) -> Option<ParseExtent> {
+    let rope = buffer.contents_snapshot()
+    let start = rope.line_to_byte(start_line)
+    let end = rope.line_to_byte(end_line)
+    if end - start > MAX_HIGHLIGHT_SLICE_BYTES { return .None }
+    .Some(ParseExtent { start_line, end_line, bytes: red.syntax.document.ByteRange { start, end } })
+}
+
+priv fn same_viewport_document(
+    entry: ViewportHighlightEntry,
+    buffer: red.text.buffer.Buffer,
+    language_id: Option<view str>
+) -> bool {
+    if entry.buffer_id != buffer.id() || entry.file != buffer.file { return false }
+    match language_id {
+        .None => entry.language_id.is_none()
+        .Some(id) => entry.language_id is .Some(old) && old == id
+    }
 }
 
 priv fn update_viewport(
@@ -84,7 +155,87 @@ priv fn update_viewport(
     language_id: Option<view str>,
     extent: ParseExtent
 ) needs { langpack.Runtime } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:6208 update_viewport")
+    if window.entry is .Some(old) {
+        if !same_viewport_document(old, buffer, language_id) {
+            window.reset()
+        } else if old.revision == buffer.revision() && old.extent == extent {
+            return
+        }
+    }
+
+    // Unpublish before editing the tree. A failed parse leaves no entry
+    // whose revision or extent describes only part of the changes.
+    let entry = match move window.entry.take() {
+        .Some(previous) => move previous
+        .None => new_viewport_entry(store, buffer, language_id, extent)?
+    }
+    let next = reparse_viewport(move entry, buffer, extent) catch {
+        langpack.ParseError.Cancelled => return
+        error => {
+            let id = language_id ?? ""
+            fail language_error("Cannot parse $id: $error")
+        }
+    }
+    Viewport.close(std.mem.replace(mut window, move Viewport { entry: .Some(move next) }))
+}
+
+priv fn new_viewport_entry(
+    store: LanguageStore,
+    buffer: red.text.buffer.Buffer,
+    language_id: Option<view str>,
+    extent: ParseExtent
+) -> ViewportHighlightEntry needs { langpack.Runtime } fails { Error } {
+    let parser: Option<langpack.Parser> = if language_id is .Some(id)
+        && store.registry().languages.get_view(id) is .Some(definition)
+        && definition.specialized.is_none() && !definition.highlight_queries.is_empty()
+        && store.language(id)? is .Some(language) {
+        .Some(langpack.Parser.new(language))
+    } else { .None }
+    ViewportHighlightEntry {
+        buffer_id: buffer.id(), file: buffer.file.clone(), revision: buffer.revision(),
+        language_id: language_id.map { move id => id.to_owned() },
+        extent, tree: .None, parser: move parser
+    }
+}
+
+priv fn reparse_viewport(
+    move entry: ViewportHighlightEntry,
+    buffer: red.text.buffer.Buffer,
+    extent: ParseExtent
+) -> ViewportHighlightEntry needs { langpack.Runtime } fails { langpack.ParseError } {
+    let revision = buffer.revision()
+    let edits: Option<Vec<langpack.InputEdit>> = if entry.tree.is_some() {
+        viewport_edits(entry, buffer, extent)
+    } else { .None }
+    let ViewportHighlightEntry { buffer_id, file, language_id, tree, parser, .. } = move entry
+    let .Some(parser) = move parser else {
+        return ViewportHighlightEntry { buffer_id, file, language_id, revision, extent, parser: .None, tree }
+    }
+    errdefer langpack.Parser.close(move parser)
+    let source = red.syntax.document.Source.Rope(
+        buffer.contents_snapshot().byte_slice(extent.bytes.start, extent.bytes.end)
+    )
+    let parsed = parse_viewport_tree(mut parser, source, move tree, edits)?
+    ViewportHighlightEntry {
+        buffer_id, file, language_id, revision, extent,
+        parser: .Some(move parser), tree: .Some(move parsed)
+    }
+}
+
+priv fn parse_viewport_tree(
+    mut parser: langpack.Parser,
+    source: red.syntax.document.Source,
+    move tree: Option<langpack.Tree>,
+    edits: Option<Vec<langpack.InputEdit>>
+) -> langpack.Tree needs { langpack.Runtime } fails { langpack.ParseError } {
+    if move tree is .Some(previous) {
+        defer langpack.Tree.close(move previous)
+        if edits is .Some(local) {
+            for edit in local { previous.edit(edit) }
+            return parser.parse(source, .Some(previous), .None)?
+        }
+    }
+    parser.parse(source, .None, .None)?
 }
 
 priv fn viewport_edits(
@@ -92,18 +243,107 @@ priv fn viewport_edits(
     buffer: red.text.buffer.Buffer,
     extent: ParseExtent
 ) -> Option<Vec<langpack.InputEdit>> {
-    todo.port("src/editor.rs:6208 viewport_edits")
+    if entry.buffer_id != buffer.id() { return .None }
+    let edits = buffer.edits_since(entry.revision)?
+    let revision = entry.revision
+    let mapped = entry.extent
+    let relative: Vec<langpack.InputEdit> = []
+    while edits.next() is .Some(edit) {
+        if edit.revision != revision + 1 { return .None }
+        revision = edit.revision
+
+        // Each edit uses the preceding revision's coordinates. An edit
+        // above the slice moves its origin without touching the local tree.
+        if edit.start.byte < mapped.bytes.start {
+            if edit.old_end.byte > mapped.bytes.start { return .None }
+            if edit.old_end.byte == mapped.bytes.start && edit.new_end.byte_column != 0 { return .None }
+            mapped.bytes.start = mapped.bytes.start - edit.old_end.byte + edit.new_end.byte
+            mapped.start_line = mapped.start_line - edit.old_end.line + edit.new_end.line
+        } else if edit.start.byte >= mapped.bytes.end {
+            continue
+        } else {
+            if edit.old_end.byte > mapped.bytes.end { return .None }
+            if edit.old_end.byte == mapped.bytes.end && edit.new_end.byte_column != 0 { return .None }
+            if edit.new_end.byte - mapped.bytes.start > std.u32.MAX { return .None }
+            relative.push(red.syntax.document.input_edit(edit, mapped.bytes.start, mapped.start_line))
+        }
+        mapped.bytes.end = mapped.bytes.end - edit.old_end.byte + edit.new_end.byte
+        mapped.end_line = mapped.end_line - edit.old_end.line + edit.new_end.line
+        if mapped.bytes.end - mapped.bytes.start > std.u32.MAX { return .None }
+    }
+    if revision != buffer.revision() || mapped != extent { return .None }
+    .Some(move relative)
+}
+
+// A document prefix may hold thousands of captures. Sort only the visible
+// subset and restore the positions they had in the original query result.
+priv fn ordered_viewport_captures(
+    colors: [StyleInfo],
+    visible: red.syntax.document.ByteRange
+) -> Vec<HighlightSpan> {
+    let orders: Vec<u64> = []
+    let selected: Vec<StyleInfo> = []
+    for order in 0..colors.len() {
+        let color = colors[order]
+        if color.end > visible.start && color.start < visible.end {
+            orders.push(order)
+            selected.push(color)
+        }
+    }
+    let spans = style_info_to_highlight_spans(move selected)
+    for span in mut spans { span.order = orders[span.order] }
+    spans
 }
 
 priv fn viewport_spans(
     spans: [HighlightSpan],
     visible: red.syntax.document.ByteRange
 ) -> Vec<HighlightSpan> {
-    todo.port("src/editor.rs:6229 viewport_spans")
+    let result: Vec<HighlightSpan> = []
+    for span in spans {
+        if span.end > visible.start && span.start < visible.end {
+            result.push(HighlightSpan {
+                start: span.start.saturating_sub(visible.start),
+                end: span.end - visible.start,
+                ..span
+            })
+        }
+    }
+    result
 }
 
 priv fn markdown_fence_start(buffer: red.text.buffer.Buffer, viewport_start: u64) -> Option<u64> {
-    todo.port("src/editor.rs:6247 markdown_fence_start")
+    let lines = buffer.preceding_lines(viewport_start)
+    let inspected: u64 = 0
+    for offset in 0..MAX_MARKDOWN_FENCE_LOOKBACK_LINES {
+        let line = lines.next()?
+        inspected += line.len_bytes()
+        if inspected > MAX_MARKDOWN_FENCE_LOOKBACK_BYTES { return .None }
+        let marker = if line.as_str() is .Some(text) {
+            viewport_fence_marker(text)
+        } else { viewport_fence_marker(line.to_str()) }
+        let .Some(opening) = marker else { continue }
+        if !opening { return .None }
+        return .Some(viewport_start - offset - 1)
+    }
+    .None
+}
+
+// The first bare marker stops the search, even if it could open an
+// unlabelled block. A backtick in backtick fence info invalidates the line.
+priv fn viewport_fence_marker(line: str) -> Option<bool> {
+    let start: u64 = 0
+    while start < line.len() && line.byte(start) == ' ' { start += 1 }
+    if start > 3 || start == line.len() { return .None }
+    let marker = line.byte(start)
+    if !(marker is '`' | '~') { return .None }
+    let end = start
+    while end < line.len() && line.byte(end) == marker { end += 1 }
+    if end - start < 3 { return .None }
+
+    let info = line_trim_start(line[end..])
+    if marker == '`' && info.contains("`") { return .None }
+    .Some(!info.is_empty())
 }
 
 priv fn close_viewport_entry(move entry: ViewportHighlightEntry) needs { langpack.Runtime } {

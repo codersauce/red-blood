@@ -758,6 +758,13 @@ From steps 3a and 3b:
 - Colors that get blended can differ by one step of 256 from Rust red on macOS, because Apple's `powf` rounds two values differently. On Linux both agree.
 - In very big files, comparing two versions of a text can run out of its time earlier, and then shows one large change instead of several small ones.
 
+From phase 5:
+
+- After an edit in code with syntax errors, a few colors or indents can differ, because tree-sitter repairs such code differently when it reuses an old tree. Rust red has the same two answers, depending on what was edited before (`STATUS-syntax.md`).
+- The colors of the lines on the screen are kept for each window. Rust red keeps them for each buffer.
+- `red plugin install` doesn't suggest optional language tools afterwards. That comes in phase 6, with the language tools.
+- Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
+
 ## Which Blood files each big Rust file becomes
 
 These are the 99 biggest Rust files. The 229 smaller ones keep their names and are listed at the end.
