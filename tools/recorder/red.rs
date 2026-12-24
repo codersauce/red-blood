@@ -90,6 +90,9 @@ pub enum Input {
     Lookup(Event),
     /// One round of background work.
     Background,
+    /// The clock goes on by this many milliseconds. Then rounds of background work follow until every request of a plugin
+    /// has its answer, because threads look for files and text.
+    Answers(u64),
     /// The plugins start. Always the first input of a recording with plugins.
     Plugins,
     /// A stand-in language server writes a message, and a round of background work follows. `to` is the number of the
@@ -501,7 +504,7 @@ impl Editor {
             Input::Event(event) => self.test_execute_event(event).await,
             Input::Lookup(event) => self.test_handle_event_with_runtime(event, &Runtime::new()).map(|_| ()),
             Input::Background => self.test_service_background().await,
-            Input::Plugins => anyhow::bail!("recorder::plugins plays these"),
+            Input::Plugins | Input::Answers(_) => anyhow::bail!("recorder::plugins plays these"),
             Input::Server { server, to, message } => {
                 scripted::say(server, message, to).await;
                 self.background_after(input).await

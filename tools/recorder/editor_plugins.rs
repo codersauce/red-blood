@@ -38,6 +38,10 @@ pub fn wanted(recording: &Recording) -> bool {
 
 pub async fn play(mut editor: Editor, recording: &Recording, folder: &Path) -> anyhow::Result<()> {
     wait(0);
+    if editor.config.log_file.is_none() {
+        // Red opens its log on the first message, as red.log in the current folder. Here a recording lists that folder.
+        log!("Recording {}", folder.display());
+    }
     // Plugins are told where red was started. The recordings of one process are played one after the other.
     std::env::set_current_dir(folder)?;
     editor.recorder.root = Some(folder.to_path_buf());
@@ -63,6 +67,19 @@ impl DetachedEditorCore {
             Input::Event(event) => editor.process_editor_event(event, screen, runtime, EventRenderMode::Immediate).await?.quit,
             Input::Background => {
                 editor.service_background(screen, runtime).await?;
+                editor.take_deferred_quit()
+            }
+            Input::Answers(milliseconds) => {
+                wait(milliseconds);
+                // Requests have numbers from 1. An open dialog's request has no end, so it can't be open here.
+                let waiting = |runtime: &Runtime| (1..2000).any(|id| runtime.request_plugin(RequestId::from_raw(id)).is_some());
+                let began = Instant::now();
+                editor.service_background(screen, runtime).await?;
+                while waiting(runtime) {
+                    anyhow::ensure!(began.elapsed() < Duration::from_secs(10), "a request got no answer");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    editor.service_background(screen, runtime).await?;
+                }
                 editor.take_deferred_quit()
             }
             Input::Wait(milliseconds) => {
