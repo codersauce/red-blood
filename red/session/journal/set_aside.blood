@@ -45,7 +45,9 @@ pub struct FailedJournal {
 /// no replay. Otherwise publish a no-replace marker with Exact(0600)
 /// and sync the directory. Return SetAside on a framing error too.
 /// Missing or stale bindings cannot authorize replay or removal of a
-/// journal. Preserve the artifacts and report the uncertainty.
+/// journal. Preserve the artifacts and report the uncertainty. A snapshot
+/// without any binding comes from Rust red. SetAside keeps its journal too,
+/// with a marker that has no position.
 /// Use Fs.temp_seed for the archive leaf. Reject unsafe or foreign markers.
 pub fn begin_replay(
     claim: EditorClaim,
@@ -61,8 +63,15 @@ pub fn begin_replay(
         if binding is .Some(saved) && saved.position.sequence != 0 { fail .Journal("missing journal") }
         return .SnapshotOnly
     }
-    let .Some(saved) = binding else { fail .Journal("unbound journal") }
-    let marker = make_marker(directory, snapshot, saved.position)?
+    let .Some(saved) = binding else {
+        // Rust red went on with a session of the port. It leaves the journal alone, and its snapshot is newer.
+        let marker = make_marker(directory, snapshot, .None)?
+        errdefer { let _ = try clear_marker(claim, marker, observe) }
+        publish_marker(claim, marker, false, observe)?
+        verify_lock(directory, SNAPSHOT_LOCK, lock)?
+        return .SetAside(move marker)
+    }
+    let marker = make_marker(directory, snapshot, .Some(saved.position))?
     let file = private_file(directory, JOURNAL_NAME)?
     defer std.sys.Fs.close_quiet(move file)
     let before = session_metadata(file)?
@@ -213,9 +222,9 @@ priv fn read_marker(
     let bytes = std.bytes.Bytes.new()
     read_exact(file, 0, st.len, mut bytes)?
     let marker = std.json.decode_bytes<ReplayMarker>(bytes) ?? fail .Journal("invalid replay marker")
-    let .Some(base) = marker.position else { fail .Journal("unbound replay marker") }
-    if marker.version != JOURNAL_VERSION || base.stream.base_generation == 0 ||
-        marker.generation < base.stream.base_generation || !valid_digest(marker.base_sha256) ||
+    let unbound = marker.position is .Some(base) &&
+        (base.stream.base_generation == 0 || marker.generation < base.stream.base_generation)
+    if marker.version != JOURNAL_VERSION || unbound || !valid_digest(marker.base_sha256) ||
         (marker.archived_journal_sha256 is .Some(digest) && !valid_digest(digest)) {
         fail .Journal("invalid marker binding")
     }
@@ -266,7 +275,7 @@ priv fn valid_digest(digest: str) -> bool {
 priv fn make_marker(
     directory: SnapshotWriteDirectory,
     snapshot: SessionSnapshot,
-    position: JournalPosition
+    position: Option<JournalPosition>
 ) -> ReplayMarker needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let .Some(base) = select(.Recover, directory)? else { fail .Journal("missing snapshot") }
     let name = if base.is_latest { LATEST } else { PREVIOUS }
@@ -276,7 +285,7 @@ priv fn make_marker(
         fail .Journal("snapshot changed before replay")
     }
     ReplayMarker {
-        version: JOURNAL_VERSION, generation: snapshot.generation, position: .Some(position),
+        version: JOURNAL_VERSION, generation: snapshot.generation, position,
         base_sha256: std.enc.hex_str(std.crypto.sha256(bytes)), archive_leaf: journal_temp_name("failed"),
         archived_journal_sha256: .None
     }
@@ -343,8 +352,7 @@ priv fn archive_pair(
     let source = private_file(claim.directory, JOURNAL_NAME)?
     defer std.sys.Fs.close_quiet(move source)
     let st = session_metadata(source)?
-    let .Some(position) = marker.position else { fail .Journal("missing base") }
-    reject_foreign_anchor(source, st.len, position)?
+    if marker.position is .Some(position) { reject_foreign_anchor(source, st.len, position)? }
     if entry_metadata(parent, marker.archive_leaf)?.is_none() {
         stage_archive(root, parent, marker.archive_leaf, base, source, observe)?
     }
