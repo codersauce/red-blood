@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Records the tools for plugin authors in Rust red, into red/plugin/fixtures/author.jsonl.
+
+Needs an unchanged release build in .rust/red-plain, as record-plugins does. Every line is a case with its own home
+folder, which runs its commands in order. After a command that writes files, `tree` lists the folder. Nothing here uses
+the network. `{home}` stands for the folder, and `{sdk}` for what `red plugin sdk print` prints. Long outputs that only
+repeat a bundled file are kept as a digest.
+
+Lua cuts paths in its messages to 60 characters, so the folders have short names that stay the same: HOMES/NUMBER.
+
+    tools/recorder/record-author            writes the recording
+    tools/recorder/record-author --check    records again and compares
+"""
+import concurrent.futures, hashlib, json, os, pathlib, random, re, shutil, stat, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+RED = ROOT / ".rust/red-plain/target/release/red"
+TARGET = ROOT / "red/plugin/fixtures/author.jsonl"
+HOMES = pathlib.Path("/private/tmp/red-author" if sys.platform == "darwin" else "/tmp/red-author")
+TEMPLATES = ["command", "picker", "edit", "debounce", "process", "model", "agent"]
+BUNDLED = sorted(path.stem for path in (ROOT / ".rust/red-plain/plugins").glob("*.lua"))
+
+
+def run(args, home, env=None):
+    keep = {"PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_CONFIG_HOME": str(home / "config"),
+            "TERM": "dumb", "LANG": "en_US.UTF-8", "CI": "1", "TMPDIR": tempfile.gettempdir()}
+    keep |= {name: value.replace("{home}", str(home)) for name, value in (env or {}).items()}
+    args = [arg.replace("{home}", str(home)) for arg in args]
+    result = subprocess.run([str(RED), "plugin", *args], env=keep, cwd=home, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=60)
+    clean = lambda data: re.sub("table: 0x[0-9a-f]+", "table: {address}", data.decode().replace(str(home), "{home}"))
+    return {"stdout": clean(result.stdout), "stderr": clean(result.stderr), "status": result.returncode}
+
+
+def step(*args, write=None, env=None, tree=False, digest=False):
+    return {"args": list(args), "write": write or {}, "env": env or {}, "tree": tree, "digest": digest}
+
+
+def write(home, files):
+    """`-> x` makes a link, a name that ends with a slash an empty folder, and a number repeats a comment."""
+    for name, text in files.items():
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if name.endswith("/"):
+            path.mkdir(exist_ok=True)
+        elif isinstance(text, int):
+            path.write_text("-" * text)
+        elif text.startswith("-> "):
+            path.symlink_to(text[3:].replace("{home}", str(home)))
+        else:
+            path.write_text(text)
+
+
+def tree(home, sdk):
+    seen = {}
+    for path in sorted(home.rglob("*")):
+        name, mode = str(path.relative_to(home)), oct(stat.S_IMODE(path.lstat().st_mode))[2:]
+        if path.is_symlink():
+            seen[name] = ["link", os.readlink(path).replace(str(home), "{home}")]
+        elif path.is_dir():
+            seen[name] = ["folder", mode]
+        else:
+            text = path.read_text()
+            seen[name] = ["file", mode, "{sdk}" if text == sdk else text]
+    return seen
+
+
+def record(number, case, sdk):
+    name, files, steps = case
+    home = HOMES / str(number)
+    home.mkdir()
+    try:
+        write(home, files)
+        recorded = []
+        for one in steps:
+            write(home, one["write"])
+            seen = run(one["args"], home, one["env"])
+            if one["digest"]:
+                data = seen.pop("stdout").encode()
+                seen["digest"] = [len(data), hashlib.sha256(data).hexdigest()]
+            entry = {key: one[key] for key in ("args", "write", "env") if one[key] or key == "args"} | seen
+            if one["tree"]:
+                entry["tree"] = tree(home, sdk)
+            recorded.append(entry)
+        return {"name": name, "files": files, "steps": recorded}
+    finally:
+        shutil.rmtree(home)
+
+
+def catalog_cases(symbols, events):
+    names = [symbol["symbol"] for symbol in symbols] + [symbol["host"] for symbol in symbols if symbol["host"]]
+    dice = random.Random(7)
+    typos = []
+    for name in dice.sample(names, 60):
+        at = dice.randrange(len(name))
+        typos.append(dice.choice([name[:at] + name[at + 1:], name[:at] + "x" + name[at:], name[:at] + name[at:][::-1]]))
+    typos += ["", "red.", "ctx.", "red.ctx.ui.pick", "UI.PICK", "日本", "x" * 200, "buffers.opne"]
+    words = ["open", "buffer", "open buffer", "OPEN Buffer", "red.ui", "ctx.ui.pick", "undo", "commit message", "git",
+             "timer", "a", "e", "", "  ", "nothing-matches", "ÉDIT", "plugin_permissions", "panel tree", "theme picker",
+             "process", "json null", "model", "agent", "two words here and more", "snapshot info", "window bar"]
+    yield "api list", {}, [step("api", "list"), step("api", "list", "--json"), step("api", "--json", "list")]
+    yield "api events", {}, [step("api", "events", *query, *flag) for flag in ([], ["--json"]) for query in
+                             ([], ["panel"], ["PANEL"], [""], ["nothing"], ["<id>"], [":"], ["editor:resize"])]
+    yield "api search", {}, [step("api", "search", word, *flag) for word in words for flag in ([], ["--json"])]
+    for start in range(0, len(names), 40):
+        yield f"api describe {start}", {}, [step("api", "describe", name, *flag) for name in names[start:start + 40]
+                                            for flag in ([], ["--example", "--json"])]
+    yield "api describe events", {}, [step("api", "describe", name, *flag) for name in events
+                                      for flag in ([], ["--json"])]
+    yield "api describe unknown", {}, [step("api", "describe", name) for name in typos] + [
+        step("api", "describe", "buffers.opne", "--json"), step("api", "describe", "red.on"),
+        step("api", "describe", "ctx.on", "--example")]
+
+
+def text_cases():
+    modules = sorted(str(path.relative_to(ROOT / ".rust/red-plain/plugins"))[:-4]
+                     for path in (ROOT / ".rust/red-plain/plugins").glob("*/*.lua"))
+    yield "example", {}, [step("example"), step("example", "--test")] + [
+        step("example", name, *flag) for name in TEMPLATES for flag in ([], ["--test"])]
+    yield "example bundled", {}, [step("example", "@" + name, *flag, digest=True) for name in BUNDLED
+                                  for flag in ([], ["--test"])]
+    yield "example modules", {}, [step("example", "@" + name, digest=True) for name in modules] + [
+        step("example", "@" + modules[0] + ".lua", digest=True), step("example", "@" + modules[0], "--test", digest=True)]
+    yield "example mistakes", {}, [step("example", name) for name in (
+        "nothing", "@nothing", "@", "@/", "@git/", "@git/nothing", "@nothing/x", "@git/../git", "@../git", "@git.lua",
+        "@日本", "Command")]
+    yield "sdk", {"kept/.red-sdk/red.lua": "old", "file": "text"}, [
+        step("sdk", "print"), step("sdk", "path", tree=True), step("sdk", "path"),
+        step("sdk", "export", tree=True), step("sdk", "export", "kept", tree=True),
+        step("sdk", "export", "new/folder", tree=True), step("sdk", "export", "file"), step("sdk", "path",
+             env={"XDG_CONFIG_HOME": ""}, tree=True)]
+    yield "skill show", {}, [step("skill", "show", name) for name in (
+        "author", "port", "use", "red-plugin-author", "red-plugin-red-plugin-use", "nothing", "", "Author")]
+
+
+def skill_cases():
+    life = [step("skill", "status"), step("skill", "setup", tree=True), step("skill", "setup"), step("skill", "status"),
+            step("skill", "remove", tree=True), step("skill", "remove"), step("skill", "status")]
+    where = lambda *names: [step("skill", name, "--dir", "skills", tree=True) for name in names]
+    yield "skill life", {}, life
+    yield "skill with Claude Code", {".claude/": ""}, life
+    yield "skill with its own folder", {"claude/": "", ".claude/": ""}, [
+        one | {"env": {"CLAUDE_CONFIG_DIR": "{home}/claude"}} for one in life]
+    yield "skill without that folder", {".claude/": ""}, [
+        step("skill", "setup", env={"CLAUDE_CONFIG_DIR": "{home}/missing"}, tree=True),
+        step("skill", "setup", env={"CLAUDE_CONFIG_DIR": ""}, tree=True)]
+    yield "skill edited", {"skills/red-plugin-author/SKILL.md": "edited", "skills/red-plugin-use/more.txt": "kept"}, \
+        where("status", "setup", "status", "remove", "status")
+    yield "skill links", {"real/SKILL.md": "x", "skills/red-plugin-author": "-> ../real",
+                          "skills/red-plugin-port/SKILL.md": "-> ../../missing"}, where("status", "setup", "remove")
+    yield "skill folder in the way", {"skills/red-plugin-port/SKILL.md/": ""}, where("status", "setup", "remove")
+    yield "skill file in the way", {"skills": "text"}, where("status", "setup", "remove")
+    yield "skill file for a folder", {"skills/red-plugin-use": "text"}, where("status", "setup", "remove")
+
+
+def new_cases():
+    for name in TEMPLATES:
+        yield f"new {name}", {}, [step("new", f"my-{name}", "--template", name, tree=True), step("check", f"my-{name}")]
+    yield "new names", {"taken/": "", "file": "text", "link": "-> missing"}, [step("new", *args, tree=args[0] == "a") for args in (
+        ["a"], ["plain", "--json"], ["deep/er/two-words", "--json"], ["snake_case_name", "--json"], ["trailing/", "--json"],
+        ["double--dash", "--json"], ["ends-", "--json"], ["1st", "--json"], ["taken"], ["taken", "--json"], ["file"],
+        ["link"], ["Upper"], ["with space"], ["日本"], ["."], [".."], ["/"], [""], ["-x"], ["x" * 64], ["x" * 65],
+        ["file/inside"], ["{home}/absolute", "--json"], ["none", "--template", "nothing"],
+        ["none", "--template", "nothing", "--json"], ["none", "--template", "Command"], ["dot.name"])] + [
+        step("list")]
+
+
+MANIFEST = '[plugin]\nid = "{id}"\nname = "Test"\nversion = "0.1.0"\nred_api = "{api}"\nentry = "{entry}"\n'
+GOOD = "local red = require 'red'\nred.command {name='Go', run=function(ctx) ctx.ui.message('hi') end}\n"
+
+
+def manifest(id="pack", api="^0.23.0", entry="init.lua", more=""):
+    return MANIFEST.format(id=id, api=api, entry=entry) + more
+
+
+def draft(body):
+    return f"local red = require 'red'\nred.command {{name='Go', run=function(ctx)\n  {body}\nend}}\n"
+
+
+def check_cases(symbols):
+    calls = [
+        "ctx.buffers.opne(4)", "ctx.buffers.open()", "ctx.buffers.open(1, 2, 3, 4)", "ctx.buffers.open(true)",
+        "ctx.buffers.open({})", "ctx.buffers.open('a')", "ctx.buffers.open(nil)", "ctx.buffers.open(x)",
+        "ctx.buffers.open(...)", "ctx.buffers.open(f())", "ctx.buffers.open(f(), 1, 2, 3)", "ctx.buffers.open(-1)",
+        "ctx.buffers.open(1.5)", "ctx.buffers.open(--[[ a comment ]] 1)", "ctx.buffers.open 'text'",
+        "ctx.buffers.open {}", "red.nothing()", "ctx.nothing.at.all()", "ctx.state.anything()", "ctx.util.anything()",
+        "ctx.tree.anything()", "ctx.diff.anything()", "ctx.log(1, 2, 3)", "ctx['buffers'].open(4)", "ctx.buffers:open()",
+        "ctx.buffers['open'](4)", "ctx . buffers . open (4)", "local open = ctx.buffers.open; open()", "ctx.ui.message(4)",
+        "ctx.ui.message('雪', 4, 5)", "ctx.ui.message([[long]])", "local s = '雪雪' ctx.ui.message(4)",
+        "ctx.ui.pick('t', {})", "ctx.ui.pick(ctx.nothing())", "ctx.time.debounce('a')", "ctx.documents.apply('x')",
+        "if false then ctx.buffers.opne() end", "return ctx.buffers.opne()", "-- ctx.buffers.opne()",
+        "local s = 'ctx.buffers.opne()'", "other.ctx.buffers.opne()", "self.red.nothing()", "red.command()",
+        "red.configure()", "red.on('x')", "red.on()", "red.on(1, 2)", "ctx()", "red()", "goto done ::done::",
+        "local x <const> = 1", "global y = 1", "local s = \"\\u{48}\"", "x = 1 // 2 & 3 ~ 4 << 5",
+    ]
+    yield "check calls", {f"c{i}.lua": draft(body) for i, body in enumerate(calls)}, [
+        step("check", f"c{i}.lua", "--json") for i in range(len(calls))]
+    # Every call without arguments, then with one of the wrong type and with too many.
+    for kind, args in (("none", ""), ("wrong", "false"), ("many", "nil" + ", nil" * 11)):
+        yield f"check each call with {kind}", {f"s{i}.lua": draft(f"ctx.{s['symbol']}({args})")
+                                               for i, s in enumerate(symbols)}, [
+            step("check", f"s{i}.lua") for i in range(len(symbols))]
+    sources = {
+        "empty": "", "blank": "\n\n", "syntax": "local = 4\n", "open": "red.command {\n", "bytes": "\x1bLua", "shebang": "#!/x\n" + GOOD,
+        "raises": "error('no')\n", "raises table": "error({})\n", "loops": "while true do end\n",
+        "twice": GOOD + GOOD, "no run": "require('red').command {name='Go'}\n", "no name": "require('red').command {run=print}\n",
+        "bad argument": "require('red').command {name='Go', args={a='text'}, run=function() end}\n",
+        "agent": "require('red').command {name='Go', agent=true, run=function() end}\n",
+        "result": "require('red').command {name='Go', agent=true, result='integer', args={a='string?', b='integer'}, "
+                  "description='Counts', run=function() end}\n",
+        "unknown field": "require('red').command {name='Go', colour='red', run=function() end}\n",
+        "events": "local red = require 'red'\nred.on('buffer:changed', function() end)\nred.on('nothing:known', function() end)\n",
+        "configure": "local red = require 'red'\nred.configure(function() end)\n",
+        "lifecycle": "local red = require 'red'\nred.lifecycle('activate', function() end)\nred.lifecycle('x', function() end)\n",
+        "test inside": GOOD + "red.test('works', function(t) end)\n", "unknown module": "require('nothing')\n",
+        "calls at the start": "require('red').ui.message('x')\n", "io": "io.open('/etc/passwd')\n", "os": "os.exit(1)\n",
+        "memory": "local t = {} while true do t[#t+1] = string.rep('x', 1e6) .. #t end\n", "returns": "return 4\n",
+    }
+    yield "check sources", {f"{name.replace(' ', '-')}.lua": text for name, text in sources.items()}, [
+        step("check", name.replace(" ", "-") + ".lua", "--json") for name in sources]
+    yield "check plain", {"good.lua": GOOD, "bad.lua": draft("ctx.buffers.opne(4)")}, [
+        step("check", "good.lua"), step("check", "bad.lua"), step("check", "{home}/good.lua"), step("check", "./good.lua"),
+        step("check", "nothing.lua"), step("check", "nothing"), step("check"), step("check", "")]
+    packs = {
+        "pack/red-plugin.toml": manifest(), "pack/init.lua": GOOD + "require('lib.names')\n",
+        "pack/lib/names.lua": "return {}\n", "pack/tests/b.lua": "require('red').test('b', function(t) end)\n",
+        "pack/tests/a.lua": "require('red').test('a', function(t) end)\n", "pack/tests/notes.txt": "x",
+        "module/red-plugin.toml": manifest("module"), "module/init.lua": GOOD + "require('bad')\n",
+        "module/bad.lua": draft("ctx.buffers.opne(4)"), "other/red-plugin.toml": manifest("other", entry="main.lua"),
+        "other/main.lua": GOOD, "rust/red-plugin.toml": manifest("rust", entry="main.hk"), "rust/main.hk": "",
+        "old/red-plugin.toml": manifest("old", api="^99.0.0"), "old/init.lua": GOOD,
+        "gone/red-plugin.toml": manifest("gone"), "broken/red-plugin.toml": "[plugin\n", "broken/init.lua": GOOD,
+        "asks/red-plugin.toml": manifest("asks", more='[activation]\ncommands = ["Missing"]\n'), "asks/init.lua": GOOD,
+        "loose/init.lua": GOOD, "beside.lua": GOOD, "beside/part.lua": "return 1\n", "nothing/": "",
+        "failing/init.lua": GOOD, "failing/tests/x.lua": "local = 1\n",
+        "wrong/init.lua": GOOD, "wrong/tests/x.lua": "require('red').test('x', function(t) red.nothing() end)\n",
+        "linked/init.lua": GOOD, "linked/tests": "-> ../pack/tests",
+        "links/init.lua": GOOD, "links/tests/x.lua": "-> ../../pack/tests/a.lua",
+        "outside/init.lua": "-> ../beside.lua", "folder/init.lua/": "", "folders/init.lua": GOOD, "folders/tests/x.lua/": "",
+        "limit.lua": 4 * 1024 * 1024, "over.lua": 4 * 1024 * 1024 + 1,
+    }
+    names = ["pack", "pack/", "pack/init.lua", "pack/red-plugin.toml", "pack/lib/names.lua", "pack/lib", "pack/tests",
+             "module", "other", "rust", "old", "gone", "broken", "asks", "loose", "loose/init.lua", "beside",
+             "beside.lua", "beside/part.lua", "nothing", "failing", "wrong", "linked", "links", "outside", "folder",
+             "folders", "limit.lua", "over.lua"]
+    yield "check packages", packs, [step("check", name, "--json") for name in names]
+    many = {f"many/tests/t{i:03}.lua": "" for i in range(129)} | {"many/init.lua": GOOD}
+    yield "check many tests", many, [step("check", "many", "--json")]
+    yield "check bundled", {}, [step("check", "@" + name, *flag) for name in BUNDLED for flag in ([], ["--json"])] + [
+        step("check", name, "--json") for name in ("@nothing", "@", "@git/diff", "@a b")]
+
+
+def run_cases():
+    """`test` and `try` run a real editor without a screen."""
+    for name in TEMPLATES:
+        yield f"run {name}", {}, [step("new", f"my-{name}", "--template", name), step("test", f"my-{name}"),
+                                  step("test", f"my-{name}", "--json"), step("try", f"my-{name}", f"My{name.title()}", "--json")]
+    yield "run a fixture", {}, [step("new", "demo", "--template", "picker"),
+        step("try", "demo", "Demo", "--fixture", "demo/tests/two-buffers.json", "--json"),
+        step("try", "demo", "Demo", "--fixture", "demo/tests/two-buffers.json"),
+        step("try", "demo", "--json"), step("try", "demo", "Nothing", "--json"),
+        step("try", "demo", "Demo", "--fixture", "nothing.json"), step("try", "demo", "Demo", "--fixture", "demo/init.lua")]
+    yield "run arguments", {}, [step("new", "count", "--template", "agent")] + [
+        step("try", "count", "Count", *args, "--json") for args in (
+            ["dirty=true"], ["dirty=false"], ["dyrti=1"], ["dirty=1"], ["dirty"], ["dirty=true", "dirty=true"], [],
+            ["--args", '{"dirty":true}'], ["--args", "{"], ["--args", "[]"], ["--args", "null"])]
+    tests = {
+        "none.lua": GOOD, "fails.lua": GOOD + "red.test('one', function(t) end)\nred.test('two', function(t) error('no') end)\n",
+        "same.lua": GOOD + "red.test('one', function(t) end)\nred.test('one', function(t) end)\n",
+        "loops.lua": GOOD + "red.test('one', function(t) while true do end end)\n",
+        "bad.lua": draft("ctx.buffers.opne(4)") + "red.test('one', function(t) end)\n",
+    }
+    yield "run mistakes", tests, [step("test", name, *flag) for name in tests for flag in ([], ["--json"])]
+    yield "run bundled", {}, [step("test", "@" + name, "--json") for name in BUNDLED]
+
+
+ARGUMENTS = ("arguments", {}, [step(*args) for args in (
+    ["api"], ["api", "nothing"], ["api", "describe"], ["api", "search"], ["api", "list", "x"], ["sdk"], ["sdk", "nothing"],
+    ["skill"], ["skill", "show"], ["skill", "nothing"], ["new"], ["new", "a", "b"], ["new", "a", "--template"],
+    ["check", "a", "b"], ["test", "a", "b"], ["try"], ["try", "a", "b", "c=1", "--args", "{}"], ["example", "a", "b"],
+    ["api", "--help"], ["new", "--help"], ["check", "--help"], ["test", "--help"], ["try", "--help"], ["example", "--help"],
+    ["sdk", "--help"], ["sdk", "export", "--help"], ["skill", "--help"], ["skill", "setup", "--help"],
+    ["api", "describe", "--help"], ["__worker", "x"])])
+
+
+def main():
+    HOMES.mkdir()  # Fails if another recording is running.
+    try:
+        record_all()
+    finally:
+        shutil.rmtree(HOMES)
+
+
+def record_all():
+    home = HOMES / "ask"
+    home.mkdir()
+    try:
+        ask = lambda *args: json.loads(run(["api", *args, "--json"], home)["stdout"])["data"]
+        symbols, events, sdk = ask("list"), ask("events"), run(["sdk", "print"], home)["stdout"]
+    finally:
+        shutil.rmtree(home)
+    cases = [ARGUMENTS, *catalog_cases(symbols, events), *text_cases(), *skill_cases(), *new_cases(),
+             *check_cases(symbols), *run_cases()]
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        lines = [json.dumps(case, ensure_ascii=False) for case in pool.map(record, range(len(cases)), cases,
+                                                                                 [sdk] * len(cases))]
+    text = "\n".join(lines) + "\n"
+    count = sum(len(steps) for _, _, steps in cases)
+    if "--check" not in sys.argv:
+        TARGET.write_text(text)
+        print(f"{len(cases)} cases, {count} commands")
+        return
+    old = TARGET.read_text().splitlines()
+    wrong = [json.loads(line)["name"] for line, before in zip(lines, old) if line != before]
+    print("Different: " + ", ".join(wrong) if wrong or len(old) != len(lines) else f"All {len(cases)} cases are the same.")
+    sys.exit(bool(wrong) or len(old) != len(lines))
+
+
+main()
