@@ -761,6 +761,11 @@ Each phase adds what it finds.
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - Downloads need `curl`.
+- At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).
+- A file type rule with a pattern of more than 4,096 bytes, or with something repeated more than 4,096 times, is refused, and with it all of `[filetypes]` (B18).
+- After `kill -TSTP` from another terminal, the shell also shows "red stopped unexpectedly", though red is only paused. `Ctrl-Z` doesn't (B10). Blood writes the registered text for every signal that stops the program.
+- `:w` of a new file in a folder that you may write to but not list says "Permission denied", because the port syncs the folder too. `:w!` saves it (B20).
+- Where macOS says "Operation not permitted", for example for a locked file, the port says "Permission denied". Blood has one kind of error for both (B21).
 - `require` stops with an error inside a `table.sort` or `string.gsub` function of a plugin. In Rust red it works there.
 - Searching the workspace uses no index. It finds the same.
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
