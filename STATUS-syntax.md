@@ -36,7 +36,14 @@ For the second port session, on branch `phase-5` in `~/code/red-port.syntax`. Th
 3. **At once, because nothing blocks them:** G, and the parts of I that only check text.
 4. **Then** B and D (Ada), C, E, F and H (Astra), I (Ada for what installs, Astra for the rest), with a review after each.
 
+## Recordings
+
+`tools/recorder/record-parts` writes them to `red/syntax/fixtures` in under a minute. The samples are one file per language and eight excerpts of real files. `distinct.json` is a theme with a color of its own for nearly every capture, so that a wrong capture can't hide behind an equal color.
+
+**Rust red has two answers for some broken code.** After an edit it reuses parts of the old syntax tree, and for a file with syntax errors tree-sitter may then repair them in another way than in a fresh parse. That changed the colors in 16 of 4,060 steps with random edits (JavaScript and PowerShell) and the indentation in 23 of 1,160 (PowerShell and Bash). The recordings hold both answers for these steps, and the port may give either. Everywhere else there's one answer.
+
 ## Notes for the first session
 
-- `pkg/langpack` had grammars for four languages. The other ten go into `third_party/grammars`, and `pkg/grammars` links all of them.
+- `pkg/langpack` had grammars for four languages. The other ten are in `third_party/grammars`, and `pkg/grammars` links all of them. The folder has 63 MB of generated C, so a public copy grows by about 50 MB.
+- Several `blood` commands at once in one folder stop each other ("source was superseded by a newer owner"). Tests then count as refused.
 - Improvement 3 (one service for child programs) belongs to phase 4. The formatter, `git` for packages and `curl` need short programs with limits before that. They use Blood's own calls until then, each in one place.
