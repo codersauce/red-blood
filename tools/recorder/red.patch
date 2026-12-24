@@ -493,6 +493,78 @@
          append_text_panel_piece(
              buffer,
              position,
+--- a/src/plugin/registry.rs
++++ b/src/plugin/registry.rs
+@@ -77,6 +77,8 @@
+     last_hot_reload_poll: Instant,
+     rpc_plugins: HashMap<String, ActiveRpcPlugin>,
+     rpc_activations: HashMap<String, PendingRpcPlugin>,
++    recorded_request: std::sync::atomic::AtomicBool,
++    recorded_heard: usize,
+     /// Plugins the configuration disabled, listed only for status views.
+     disabled: Vec<(String, String)>,
+     rpc_retirements: HashMap<String, JoinHandle<()>>,
+@@ -379,6 +381,8 @@
+             last_hot_reload_poll: Instant::now(),
+             rpc_plugins: HashMap::new(),
+             rpc_activations: HashMap::new(),
++            recorded_request: Default::default(),
++            recorded_heard: 0,
+             disabled: Vec::new(),
+             rpc_retirements: HashMap::new(),
+             rpc_text_panels: HashMap::new(),
+@@ -465,7 +469,7 @@
+     }
+ 
+     pub(crate) fn queue_rpc_document_changed(&mut self, document_id: u64, revision: u64) {
+-        let ready_at = Instant::now() + RPC_DOCUMENT_EVENT_INTERVAL;
++        let ready_at = crate::editor::recorder::plugins::clock() + RPC_DOCUMENT_EVENT_INTERVAL;
+         for plugin in self.rpc_plugins.values_mut() {
+             let Some(watch) = plugin.document_watches.get_mut(&document_id) else {
+                 continue;
+@@ -490,7 +494,7 @@
+     }
+ 
+     pub(crate) async fn flush_rpc_document_events(&mut self, runtime: &mut Runtime) {
+-        let now = Instant::now();
++        let now = crate::editor::recorder::plugins::clock();
+         let mut events = Vec::new();
+         for (owner, plugin) in &mut self.rpc_plugins {
+             for document_id in plugin.closed_documents.drain(..) {
+@@ -1677,6 +1681,14 @@
+         pending.notification_bytes = notification_bytes;
+         pending.notifications.push((event.to_string(), payload));
+         Ok(())
++    }
++
++    /// For the recorder: whether a plugin that's a program of its own still starts, runs a command, has just asked for
++    /// something or hasn't answered a notification.
++    pub(crate) fn waits_for_programs(&self) -> bool {
++        let unheard = super::rpc::RECORDED_NOTIFICATIONS.load(std::sync::atomic::Ordering::Relaxed) > self.recorded_heard;
++        let busy = self.rpc_plugins.values().any(|plugin| plugin.command.is_some());
++        self.recorded_request.swap(false, std::sync::atomic::Ordering::Relaxed) || !self.rpc_activations.is_empty() || busy || unheard && !self.rpc_plugins.is_empty()
+     }
+ 
+     pub(crate) async fn poll_rpc_lifecycle(&mut self, runtime: &mut Runtime) {
+@@ -1799,6 +1811,18 @@
+         &mut self,
+         runtime: &mut Runtime,
+     ) -> Option<(String, RpcIncoming)> {
++        let taken = self.take_rpc_host_request_unrecorded(runtime);
++        if let Some((_, incoming)) = &taken {
++            *self.recorded_request.get_mut() = true;
++            self.recorded_heard += usize::from(incoming.answers_a_notification());
++        }
++        taken
++    }
++
++    fn take_rpc_host_request_unrecorded(
++        &mut self,
++        runtime: &mut Runtime,
++    ) -> Option<(String, RpcIncoming)> {
+         for (owner, plugin) in &self.rpc_plugins {
+             let Ok(mut incoming) = plugin.incoming.try_lock() else {
+                 continue;
 --- a/src/plugin/rpc.rs
 +++ b/src/plugin/rpc.rs
 @@ -19,6 +19,7 @@
@@ -503,6 +575,34 @@
  pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
  pub(crate) const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
  pub(crate) const MAX_OUTSTANDING_REQUESTS: usize = 64;
+@@ -155,6 +156,16 @@
+     Notification(RpcNotification),
+ }
+ 
++impl RpcIncoming {
++    /// For the recorder, whose test program names these requests "heard 1" and so on.
++    pub(crate) fn answers_a_notification(&self) -> bool {
++        matches!(self, Self::Request(request) if request.id.as_str().is_some_and(|id| id.starts_with("heard ")))
++    }
++}
++
++/// For the recorder: how many notifications were sent to programs. Its test program answers each with a request.
++pub(crate) static RECORDED_NOTIFICATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
+ /// Result of a graceful connection shutdown.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct RpcShutdown {
+@@ -609,7 +620,9 @@
+         ensure_named_params(&params)?;
+         self.state.ensure_ready().await?;
+         self.writer
+-            .enqueue(json!({"jsonrpc": "2.0", "method": method, "params": params}))
++            .enqueue(json!({"jsonrpc": "2.0", "method": method, "params": params}))?;
++        RECORDED_NOTIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        Ok(())
+     }
+ 
+     /// Negotiates protocol version 1 and emits `initialized` after validation.
 --- a/src/plugin/runtime.rs
 +++ b/src/plugin/runtime.rs
 @@ -28,6 +28,7 @@

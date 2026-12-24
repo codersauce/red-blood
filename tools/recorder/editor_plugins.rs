@@ -75,7 +75,7 @@ impl DetachedEditorCore {
                 let waiting = |runtime: &Runtime| (1..2000).any(|id| runtime.request_plugin(RequestId::from_raw(id)).is_some());
                 let began = Instant::now();
                 editor.service_background(screen, runtime).await?;
-                while waiting(runtime) {
+                while waiting(runtime) || editor.plugin_registry.waits_for_programs() {
                     anyhow::ensure!(began.elapsed() < Duration::from_secs(10), "a request got no answer");
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     editor.service_background(screen, runtime).await?;
