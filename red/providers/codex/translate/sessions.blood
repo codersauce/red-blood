@@ -1,0 +1,153 @@
+// Codex's saved threads as the session picker shows them. From src/codex/translate.rs:86.
+namespace red.providers
+
+priv const MAX_SESSION_METADATA_BYTES: u64 = 64 * 1024
+priv const NANOSECONDS: i64 = 1_000_000_000
+
+/// None for a thread that the picker leaves out.
+priv fn session_summary(
+    query: red.agent.SessionQuery, thread: std.json.Value, snippet: str
+) -> Option<red.agent.SessionSummary> needs { std.sys.Fs, std.sys.Clock } {
+    if flag_at(thread, "ephemeral") == .Some(true) { return .None }
+    let id = text_at(thread, "id")?
+    if query.exclude_session_id is .Some(excluded) && excluded == id { return .None }
+    let cwd = text_at(thread, "cwd") ?? ""
+    let is_red = is_red_thread(thread)
+    if query.r#scope == .Red && !is_red { return .None }
+    let is_here = same_folder(query.cwd, std.path.OsPath.from_str(cwd))
+    if query.r#scope != .All && !is_here { return .None }
+    let source = source_label(thread, is_red)
+    let updated_at = whole_number_at(thread, "updatedAt") ?? 0
+    let age = session_age(updated_at)
+    .Some(red.agent.SessionSummary {
+        id: move id, label: session_label(thread), detail: "${relative_time(age)} · $source · ${folder_name(cwd)}",
+        cwd, snippet: snippet.clone(), source, time_group: session_time_group(age), is_red,
+        resumable: is_red && is_here, updated_at
+    })
+}
+
+/// Words with one space between them, as the picker shows titles and snippets.
+priv fn clean_text(text: str) -> str {
+    let clean = ""
+    let gap = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            gap = !clean.is_empty()
+        } else {
+            if gap { clean.push(" ") }
+            gap = false
+            clean.push_char(c)
+        }
+    }
+    move clean
+}
+
+priv fn session_label(thread: std.json.Value) -> str {
+    if nonempty_at(thread, "name") is .Some(name) { return clean_text(name) }
+    let preview = text_at(thread, "preview") ?? ""
+    let prompt = clean_text(red.agent.typed_prompt(preview))
+    if !prompt.is_empty() { return move prompt }
+    if preview.starts_with(red.agent.RECAP_PREFIX) { "Continued conversation" } else { "Untitled session" }
+}
+
+priv fn is_red_thread(thread: std.json.Value) -> bool needs { std.sys.Fs } {
+    if text_at(thread, "threadSource") is .Some("red") { return true }
+    // Newer threads name who made them, which saves reading a file.
+    if text_at(thread, "originator") is .Some(originator) { return originator == "red" }
+    if !(text_at(thread, "source") is .Some("vscode")) { return false }
+    let .Some(path) = text_at(thread, "path") else { return false }
+    let .Some(line) = first_rollout_line(path) else { return false }
+    let .Ok(metadata) = try std.json.Value.parse_bytes(line) else { return false }
+    text_at(metadata, "type") is .Some("session_meta")
+        && text_at(metadata, "payload/id") == text_at(thread, "id")
+        && text_at(metadata, "payload/originator") is .Some("red")
+}
+
+/// A thread's file starts with a line about the thread. Codex compresses older files in place, and its list still names
+/// the plain one.
+priv fn first_rollout_line(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let plain = try std.sys.Fs.open(path, .Read)
+    if move plain is .Ok(file) {
+        defer std.sys.Fs.close_quiet(move file)
+        return first_line(file) { mut line, chunk =>
+            line.push_bytes(chunk)
+            true
+        }
+    }
+    let packed = std.sys.Fs.open("$path.zst", .Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move packed)
+    let decoder = std.compress.zstd.Decoder.new()
+    first_line(packed) { mut line, chunk => (try decoder.push(chunk, mut line)).is_ok() }
+}
+
+/// The first line without its end, or what fits into the limit. `unpack` says whether the chunk was undamaged.
+priv fn first_line(
+    file: std.os.Fd, unpack: (mut Vec<u8>, [u8]) -> bool
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let line: Vec<u8> = []
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let read = std.sys.Fs.read_some(file, mut chunk) ?? return .None
+        let intact = unpack(mut line, chunk)
+        let end = std.bytes.find_byte_opt(line, '\n')
+        if end is .Some(at) && at < MAX_SESSION_METADATA_BYTES { return .Some(line[..at].to_vec()) }
+        if !intact { return .None }
+        if read == 0 || line.len() >= MAX_SESSION_METADATA_BYTES {
+            return .Some(line[..std.num.min(line.len(), MAX_SESSION_METADATA_BYTES)].to_vec())
+        }
+    }
+}
+
+priv fn source_label(thread: std.json.Value, is_red: bool) -> str {
+    if is_red { return "Red" }
+    let source = text_at(thread, "source") ?? "unknown"
+    match source {
+        "cli" => "Codex CLI",
+        "vscode" => "VS Code",
+        "appServer" => "Codex app",
+        "exec" => "Codex exec",
+        "unknown" => text_at(thread, "source/custom") ?? "Codex",
+        _ => source.clone(),
+    }
+}
+
+/// The same folder on disk, or the same path if one of them doesn't exist.
+priv fn same_folder(left: std.path.OsPath, right: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    if resolved_folder(left) is .Some(first) && resolved_folder(right) is .Some(second) { return first == second }
+    left == right
+}
+
+priv fn resolved_folder(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() { return .None }
+    let text = path.to_str() ?? return .None
+    let resolved = std.sys.Fs.resolve(text) ?? return .None
+    .Some(std.path.OsPath.from_str(resolved))
+}
+
+priv fn folder_name(cwd: str) -> str {
+    let path = std.path.OsPath.from_str(cwd)
+    let .Some(name) = path.file_name() else { return cwd.clone() }
+    let text = std.text.from_utf8_slice(name) ?? ""
+    if text.is_empty() { cwd.clone() } else { move text }
+}
+
+priv fn whole_number_at(value: std.json.Value, path: str) -> Option<i64> { json_at(value, path)?.as_i64() }
+
+/// In seconds, and never negative.
+priv fn session_age(updated_at: i64) -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / NANOSECONDS
+    std.num.max(now.saturating_sub(updated_at), 0)
+}
+
+priv fn session_time_group(seconds: i64) -> str {
+    if seconds < 86_400 { return "Recent" }
+    if seconds < 604_800 { return "This week" }
+    if seconds < 2_592_000 { "This month" } else { "Earlier" }
+}
+
+priv fn relative_time(seconds: i64) -> str {
+    if seconds < 60 { return "just now" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86_400 { return "${seconds / 3600}h ago" }
+    if seconds < 2_592_000 { "${seconds / 86_400}d ago" } else { "${seconds / 2_592_000}mo ago" }
+}

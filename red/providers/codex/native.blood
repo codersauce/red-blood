@@ -1,0 +1,210 @@
+// Codex's own tools: what the agent pane shows of them, and what the user gets asked. red neither runs nor limits them.
+// From src/codex/native.rs.
+namespace red.providers
+
+/// Codex's own commands and patches in one turn.
+pub struct NativeTurn {
+    /// Commands that run, with their output so far.
+    commands: Map<str, red.agent.ToolActivity>
+    /// What each patch would do, as the user gets to read it.
+    patches: Map<str, str>
+    approvals: Approvals<()>
+}
+
+priv const NATIVE_OUTPUT_LIMIT: u64 = 2048
+priv const NATIVE_REVIEW_LIMIT: u64 = 16 * 1024
+priv const MAX_NATIVE_ITEMS: u64 = 32
+priv const MAX_COMMAND_CHARACTERS: u64 = 1024
+priv const MAX_TITLE_CHARACTERS: u64 = 72
+
+/// Further facts that a question may carry. The user sees each of them.
+priv const REVIEWED_FIELDS: [str; 5] = [
+    "environmentId", "grantRoot", "additionalPermissions", "networkApprovalContext", "reason"
+]
+
+pub fn NativeTurn.new() -> NativeTurn {
+    NativeTurn { commands: Map.new(), patches: Map.new(), approvals: Approvals.new() }
+}
+
+/// What a message says about Codex's own tools. None for anything else.
+pub fn NativeTurn.activity(
+    mut turn: NativeTurn, mut permits: Permits, method: str, params: std.json.Value
+) -> Option<red.agent.Activity> {
+    if method == "item/fileChange/patchUpdated" {
+        let item = text_at(params, "itemId")?
+        turn.set_patch(mut permits, item, items_at(params, "changes") ?? [])
+        return .None
+    }
+    if method == "item/commandExecution/outputDelta" { return turn.command_output(params) }
+    let item = params.get_view("item")?
+    let id = text_at(item, "id")?
+    let completed = method == "item/completed"
+    match text_at(item, "type")? {
+        "commandExecution" => turn.command_activity(id, item, completed),
+        "fileChange" => {
+            let changes = items_at(item, "changes") ?? []
+            turn.set_patch(mut permits, id, if completed { changes[..0] } else { changes })
+            if !is_list_at(item, "changes") { return .None }
+            let path = if changes.is_empty() { "files" } else { text_at(changes[0], "path") ?? "files" }
+            let title = "Disk patch · ${red.agent.plain_label(path, 512)} (${changes.len()} files)"
+            let tool = native_tool(id, title, .Edit)
+            if !completed { return .Some(.ToolStarted(move tool)) }
+            tool.status = native_status(item)
+            .Some(.ToolFinished(move tool))
+        },
+        _ => .None,
+    }
+}
+
+priv fn NativeTurn.command_output(mut turn: NativeTurn, params: std.json.Value) -> Option<red.agent.Activity> {
+    let id = text_at(params, "itemId")?
+    let command = turn.commands.get_cloned(id)?
+    if command.detail.len() >= NATIVE_OUTPUT_LIMIT { return .None }
+    let text = text_at(params, "delta")?
+    command.detail.push(red.agent.plain_label(text, NATIVE_OUTPUT_LIMIT - command.detail.len()))
+    turn.commands.insert(move id, command.clone())
+    .Some(.ToolStarted(move command))
+}
+
+priv fn NativeTurn.command_activity(
+    mut turn: NativeTurn, id: str, item: std.json.Value, completed: bool
+) -> Option<red.agent.Activity> {
+    let command = text_at(item, "command")?
+    let tool = native_tool(id, "$ ${red.agent.plain_label(command, MAX_COMMAND_CHARACTERS)}", .Tool)
+    if !completed {
+        if turn.commands.len() < MAX_NATIVE_ITEMS { turn.commands.insert(id.clone(), tool.clone()) }
+        return .Some(.ToolStarted(move tool))
+    }
+    let shown = turn.commands.remove(id)
+    let output = text_at(item, "aggregatedOutput") ?? if move shown is .Some(row) { row.detail.clone() } else { "" }
+    let exit = whole_number_at(item, "exitCode")
+    let status = if exit is .Some(code) { "Exit $code" } else { "Exit unknown" }
+    tool.status = native_status(item)
+    tool.detail = "$status · ${red.agent.plain_label(output, NATIVE_OUTPUT_LIMIT)}"
+    tool.full_title = "$status · ${tool.full_title}"
+    tool.title = red.agent.plain_label(tool.full_title, MAX_TITLE_CHARACTERS)
+    .Some(.ToolFinished(move tool))
+}
+
+priv fn native_tool(id: str, title: str, kind: red.agent.ToolKind) -> red.agent.ToolActivity {
+    red.agent.ToolActivity {
+        tool_call_id: id.clone(), kind, title: red.agent.plain_label(title, MAX_TITLE_CHARACTERS),
+        full_title: title.clone(), status: .InProgress, detail: ""
+    }
+}
+
+priv fn native_status(item: std.json.Value) -> red.agent.ToolStatus {
+    let exit = whole_number_at(item, "exitCode") ?? 0
+    match text_at(item, "status") ?? "" {
+        "declined" | "cancelled" => .Cancelled,
+        "completed" => if exit == 0 { .Completed } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+/// Keeps what a patch does for a later question. A question about its old form can't be approved anymore.
+priv fn NativeTurn.set_patch(
+    mut turn: NativeTurn, mut permits: Permits, item: str, changes: [std.json.Value]
+) {
+    turn.approvals.refuse_subject(mut permits, item)
+    let _ = turn.patches.remove(item)
+    if changes.is_empty() || turn.patches.len() >= MAX_NATIVE_ITEMS { return }
+    let patch = ""
+    for change in changes {
+        let .Some(text) = shown_change(change) else { return }
+        patch.push(text)
+        if patch.len() > NATIVE_REVIEW_LIMIT { return }
+    }
+    turn.patches.insert(item.clone(), move patch)
+}
+
+/// None if the change is too long or not understood, so that nobody approves what they can't see.
+priv fn shown_change(change: std.json.Value) -> Option<str> {
+    let path = text_at(change, "path")?
+    let diff = text_at(change, "diff")?
+    let kind = text_at(change, "kind/type")?
+    if !(kind is "update" | "delete" | "add") || diff.len() > NATIVE_REVIEW_LIMIT { return .None }
+    let shown = "$kind ${red.text.debug_string(path)}"
+    if text_at(change, "kind/move_path") is .Some(target) { shown.push(" → ${red.text.debug_string(target)}") }
+    for line in diff.split("\n") { shown.push("\n│ ${escaped_line(line)}") }
+    shown.push("\n")
+    .Some(move shown)
+}
+
+/// Rust's `escape_debug`, so that tabs and terminal codes stay visible. A combining mark is only escaped at the start.
+priv fn escaped_line(line: str) -> str {
+    let shown = ""
+    for (at, c) in line.char_indices() {
+        match c {
+            '\'' => shown.push("\\'"),
+            _ if at > 0 && is_combining_mark(c) => shown.push_char(c),
+            _ => {
+                let quoted = red.text.debug_string(one_character(c))
+                shown.push(quoted[1..quoted.len() - 1])
+            },
+        }
+    }
+    move shown
+}
+
+priv fn one_character(c: u32) -> str {
+    let text = ""
+    text.push_char(std.text.Char(c))
+    move text
+}
+
+/// Joins the letter before it. The invisible joiners and tags do too, but they always need escaping.
+priv fn is_combining_mark(c: u32) -> bool {
+    let always_escaped = c is 0x200c | 0x200d || (c >= 0xe0020 && c <= 0xe007f)
+    if always_escaped || !red.text.debug_escape(std.text.Char(c)) { return false }
+    std.text.grapheme_count("a${one_character(c)}") == 1
+}
+
+/// The question to the user. None if red can't show everything that it's about.
+pub fn NativeTurn.question(turn: NativeTurn, method: str, params: std.json.Value) -> Option<str> {
+    if !may_accept(params) { return .None }
+    let text = if method == "item/commandExecution/requestApproval" {
+        command_question(params)?
+    } else {
+        let patch = turn.patches.get_cloned(text_at(params, "itemId")?)?
+        "Allow this native patch on disk? Editor undo does not cover it.\n$patch"
+    }
+    for name in REVIEWED_FIELDS {
+        let .Some(value) = params.get_view(name) else { continue }
+        if !value.is_null() { text.push("\n$name ${red.system.sorted_json(value).encode()}") }
+    }
+    if text.len() > NATIVE_REVIEW_LIMIT { return .None }
+    for c in text.chars() { if is_deceptive(c) { return .None } }
+    .Some(move text)
+}
+
+priv fn may_accept(params: std.json.Value) -> bool {
+    let .Some(decisions) = params.get_view("availableDecisions") else { return true }
+    if decisions.is_null() { return true }
+    for decision in items_at(params, "availableDecisions") ?? [] {
+        if decision.as_str() is .Some("accept") { return true }
+    }
+    false
+}
+
+priv fn command_question(params: std.json.Value) -> Option<str> {
+    if !is_command(params) { return .None }
+    let command = text_at(params, "command")?
+    let cwd = text_at(params, "cwd")?
+    if command.is_empty() || cwd.is_empty() { return .None }
+    let warning = "It may run outside the sandbox and change files on disk."
+    let quoted = red.text.debug_string(command)
+    .Some("Allow this native command once? $warning\nCommand $quoted\nDirectory ${red.text.debug_string(cwd)}")
+}
+
+/// Other kinds of approvals would need words of their own.
+priv fn is_command(params: std.json.Value) -> bool {
+    let .Some(kind) = params.get_view("kind") else { return true }
+    kind.is_null() || kind.as_str() == .Some("command")
+}
+
+/// Control characters, and the ones that turn the direction of a text around.
+priv fn is_deceptive(c: u32) -> bool {
+    (c != '\n' && (c < 32 || (c >= 127 && c < 160)))
+        || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}

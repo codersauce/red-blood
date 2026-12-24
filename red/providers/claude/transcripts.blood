@@ -1,0 +1,274 @@
+// Reads the transcripts that Claude Code keeps of its conversations, up to a limit. From src/claude/history.rs.
+//
+// red only opens its own conversations of the same folder. It never rebuilds a prompt from tool results or attachments.
+namespace red.providers
+
+/// Work for `AgentFiles`.
+pub enum TranscriptJob {
+    List(TranscriptSearch)
+    Read(TranscriptPlace)
+}
+
+/// One conversation.
+pub struct TranscriptPlace {
+    /// Claude's settings folder.
+    pub settings: std.path.OsPath
+    /// The workspace, without links.
+    pub root: std.path.OsPath
+    pub session: str
+}
+
+pub struct TranscriptSearch {
+    pub settings: std.path.OsPath
+    pub query: red.agent.SessionQuery
+}
+
+/// `NotFound` if Claude has no such file yet.
+@derive(Eq)
+priv enum TranscriptProblem {
+    Missing
+    Other(str)
+}
+
+priv const MAX_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024
+priv const TRANSCRIPT_CHUNK_BYTES: u64 = 64 * 1024
+/// Claude cuts longer names of project folders, and adds something of its own.
+priv const MAX_PROJECT_KEY: u64 = 200
+
+priv fn run_transcript_job(
+    job: TranscriptJob, cancel: std.tasks.CancelSource
+) -> AgentAnswer needs { AgentFileReader } {
+    match job {
+        .List(search) => match (try list_transcripts(search, cancel)) {
+            .Ok(page) => .Sessions(.Ok(page.clone())),
+            .Err(problem) => .Sessions(.Err(problem.message())),
+        },
+        .Read(place) => match (try read_transcript(place)) {
+            .Ok(history) => .History(.Ok(history.clone())),
+            .Err(problem) => .History(.Err(problem.message())),
+        },
+    }
+}
+
+pub fn TranscriptProblem.message(problem: TranscriptProblem) -> str {
+    match problem {
+        .Missing => red.system.utils.io_message(.NotFound),
+        .Other(message) => message.clone(),
+    }
+}
+
+priv fn unreadable(error: std.sys.IoError) -> TranscriptProblem {
+    if error.kind == .NotFound { .Missing } else { .Other(red.system.utils.io_message(error.kind)) }
+}
+
+/// Only names that red gave a conversation. Anything else could lead to another file.
+priv fn is_conversation_id(id: str) -> bool {
+    (try std.Uuid.parse(id)) is .Ok(uuid) && uuid.text() == id
+}
+
+/// Claude's folder for the conversations of a workspace. Several workspaces can share one, so each line also tells its
+/// own.
+priv fn project_folder(
+    settings: std.path.OsPath, root: std.path.OsPath
+) -> str needs { std.sys.Fs } fails { TranscriptProblem } {
+    let projects = std.path.join(settings.to_str_lossy(), "projects")
+    let key = project_key(root.to_str_lossy())
+    let folder = std.path.join(projects, key)
+    if key.len() > MAX_PROJECT_KEY {
+        let start = key[..MAX_PROJECT_KEY]
+        let found: Option<str> = .None
+        for entry in std.sys.Fs.list(projects) catch { error => fail unreadable(error) } {
+            if !entry.name.starts_with(start) { continue }
+            if found.is_some() { fail .Other("Ambiguous Claude Code project") }
+            found = .Some(std.path.join(projects, entry.name))
+        }
+        folder = found ?? fail .Other("Claude Code project not found")
+    }
+    ensure_folder(projects)?
+    ensure_folder(folder)?
+    folder
+}
+
+priv fn ensure_folder(path: str) needs { std.sys.Fs } fails { TranscriptProblem } {
+    let known = std.sys.Fs.lstat(path) catch { error => fail unreadable(error) }
+    if known.kind != .Dir { fail .Other("Invalid Claude Code project directory") }
+}
+
+/// Claude replaces everything but ASCII letters and digits, and counts as JavaScript does: a character beyond 16 bits
+/// is two.
+priv fn project_key(root: str) -> str {
+    let key = ""
+    for c in root.chars() {
+        let plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if plain { key.push_char(std.text.Char(c)) } else { key.push(if c > 0xffff { "--" } else { "-" }) }
+    }
+    key
+}
+
+/// An open transcript, and the start of its first prompt.
+priv linear struct Transcript { file: std.os.Fd, heading: str }
+
+priv fn close_transcript(move transcript: Transcript) needs { std.sys.Fs } {
+    let Transcript { file, .. } = move transcript
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// Fails unless red had this conversation in this workspace. Listing opens every transcript, so this only reads up to
+/// the first prompt.
+priv fn open_transcript(
+    folder: str, root: std.path.OsPath, id: str
+) -> Transcript needs { std.sys.Fs } fails { TranscriptProblem } {
+    if !is_conversation_id(id) { fail .Other("Invalid Claude session ID") }
+    let path = std.path.OsPath.from_str(std.path.join(folder, "$id.jsonl"))
+    let file = red.system.private_storage.open_regular(path, "Claude transcript") catch {
+        red.system.private_storage.Error.Io(error) => fail unreadable(error),
+        red.system.private_storage.Error.Invalid(message) => fail .Other(message.clone()),
+        _ => fail .Other("Claude transcript can't be read"),
+    }
+    errdefer std.sys.Fs.close_quiet(move file)
+    let heading = first_prompt(file, root, id)?
+    Transcript { file: move file, heading }
+}
+
+priv fn first_prompt(
+    file: std.os.Fd, root: std.path.OsPath, id: str
+) -> str needs { std.sys.Fs } fails { TranscriptProblem } {
+    let bytes = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let at_end = false
+    while !at_end {
+        let room = std.num.min(TRANSCRIPT_CHUNK_BYTES, MAX_TRANSCRIPT_BYTES - bytes.len())
+        let count = std.sys.Fs.read_at(file, bytes.len(), room, mut bytes) catch { error => fail unreadable(error) }
+        at_end = count == 0
+        while next_line_end(bytes, start, at_end) is .Some(end) {
+            let line = bytes.view_of()[start..end]
+            start = end + 1
+            let .Ok(entry) = try std.json.Value.parse_bytes(line) else { continue }
+            if text_at(entry, "type") != .Some("user") || is_aside(entry) { continue }
+            if !belongs_to(entry, root, id) {
+                fail .Other("Claude conversation does not belong to Red in this workspace")
+            }
+            let prompt = message_text(value_or_null(entry, "message/content"))
+            return red.agent.plain_label(red.agent.typed_prompt(prompt), 100)
+        }
+    }
+    fail .Other("Claude transcript has no user turn")
+}
+
+/// The last line may lack a line break.
+priv fn next_line_end(bytes: std.bytes.Bytes, start: u64, at_end: bool) -> Option<u64> {
+    if start >= bytes.len() { return .None }
+    if std.bytes.find_byte_opt(bytes.view_of()[start..], '\n') is .Some(at) { return .Some(start + at) }
+    if at_end { .Some(bytes.len()) } else { .None }
+}
+
+/// Subagents and Claude's own notes aren't part of what the user said and read.
+priv fn is_aside(entry: std.json.Value) -> bool {
+    flag_at(entry, "isSidechain") == .Some(true) || flag_at(entry, "isMeta") == .Some(true)
+}
+
+priv fn belongs_to(entry: std.json.Value, root: std.path.OsPath, id: str) -> bool {
+    text_at(entry, "entrypoint") is .Some("red" | "red-native") && text_at(entry, "sessionId") == .Some(id.clone())
+        && text_at(entry, "cwd") is .Some(cwd) && red.system.utils.same_path(std.path.OsPath.from_str(cwd), root)
+}
+
+/// The text of a message, without what Claude attached to it.
+priv fn message_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(text) { return text }
+    let parts: Vec<str> = []
+    if content is .List(blocks) {
+        for block in blocks.view_of() {
+            if text_at(block, "type") == .Some("text") && text_at(block, "text") is .Some(text) { parts.push(text) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// What the user and Claude said in a conversation. Only the end of a long one.
+priv fn read_transcript(
+    place: TranscriptPlace
+) -> red.agent.RestoredHistory needs { std.sys.Fs } fails { TranscriptProblem } {
+    let folder = project_folder(place.settings, place.root)?
+    let transcript = open_transcript(folder, place.root, place.session)?
+    defer close_transcript(move transcript)
+    read_turns(transcript.file, place.root, place.session)?
+}
+
+priv fn read_turns(
+    file: std.os.Fd, root: std.path.OsPath, id: str
+) -> red.agent.RestoredHistory needs { std.sys.Fs } fails { TranscriptProblem } {
+    let size = (std.sys.Fs.stat_fd(file) catch { error => fail unreadable(error) }).len
+    let history = red.agent.RestoredHistory { truncated: size > MAX_TRANSCRIPT_BYTES }
+    let bytes = read_from(file, size.saturating_sub(MAX_TRANSCRIPT_BYTES))?
+    let start: u64 = 0
+    // The first line of a cut transcript is only a part.
+    if history.truncated { start = (next_line_end(bytes, 0, true) ?? 0) + 1 }
+    while next_line_end(bytes, start, true) is .Some(end) {
+        let line = bytes.view_of()[start..end]
+        start = end + 1
+        if line.is_empty() { continue }
+        match (try std.json.Value.parse_bytes(line)) {
+            .Ok(entry) => add_entry(mut history, entry, root, id)?,
+            .Err(_) => history.truncated = true,
+        }
+    }
+    history
+}
+
+/// Up to the limit from this place.
+priv fn read_from(
+    file: std.os.Fd, start: u64
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { TranscriptProblem } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < MAX_TRANSCRIPT_BYTES {
+        let room = std.num.min(TRANSCRIPT_CHUNK_BYTES, MAX_TRANSCRIPT_BYTES - bytes.len())
+        let count = std.sys.Fs.read_at(file, start + bytes.len(), room, mut bytes) catch {
+            error => fail unreadable(error)
+        }
+        if count == 0 { break }
+    }
+    bytes
+}
+
+priv fn add_entry(
+    mut history: red.agent.RestoredHistory, entry: std.json.Value, root: std.path.OsPath, id: str
+) fails { TranscriptProblem } {
+    let kind = text_at(entry, "type") ?? ""
+    if !(kind is "user" | "assistant") || is_aside(entry) { return }
+    if !belongs_to(entry, root, id) { fail .Other("Claude transcript contains another conversation") }
+    let content = value_or_null(entry, "message/content")
+    let name = text_at(entry, "uuid")
+    let text = message_text(content)
+    if kind == "assistant" {
+        if text.is_empty() || history.turns.is_empty() { return }
+        history.turns[history.turns.len() - 1].items.push(.Agent { id: name, text })
+        return
+    }
+    if has_tool_result(content) || text.starts_with("[Request interrupted by user") { return }
+    let typed = red.agent.typed_prompt(text)
+    history.turns.push(red.agent.RestoredTurn {
+        id: name.clone(), items: [.User { id: name, text: .Some(move typed) }]
+    })
+}
+
+priv fn has_tool_result(content: std.json.Value) -> bool {
+    let .List(blocks) = content else { return false }
+    for block in blocks.view_of() { if text_at(block, "type") == .Some("tool_result") { return true } }
+    false
+}
+
+/// The last turn, for the session picker.
+priv fn transcript_preview(id: str, history: red.agent.RestoredHistory) -> red.agent.SessionPreview {
+    let preview = red.agent.SessionPreview { session_id: id.clone(), prompt: "", response: "" }
+    if history.turns.is_empty() { return preview }
+    for item in history.turns[history.turns.len() - 1].items {
+        match item {
+            .User { text: .Some(text), .. } => {
+                preview.prompt = red.text.unicode_utils.truncate_chars(text, 2048).to_owned()
+            },
+            .Agent { text, .. } => preview.response = red.text.unicode_utils.truncate_chars(text, 4096).to_owned(),
+            _ => {},
+        }
+    }
+    preview
+}

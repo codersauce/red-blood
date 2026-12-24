@@ -1,0 +1,227 @@
+// What the editor sees through the front, with both choices of agent. Rust red recorded the scenes with
+// tools/recorder/red_parts/providers/facade.rs. Codex is a script here, and Claude never starts.
+namespace red.providers
+
+priv struct SceneState {
+    provider: AgentProvider
+    /// Requests of red that nobody answered: method and id.
+    open: Vec<(str, std.json.Value)> = []
+}
+
+test "both choices of agent look the same as in Rust red" {
+    provide { std.sys.Host, std.os.Libc } { with_front(.Scenes)? }
+}
+
+test "a call waits until the editor has read that the agent refused a stop" {
+    provide { std.sys.Host, std.os.Libc } { with_front(.RefusedStop)? }
+}
+
+test "a loss of Claude's helper fails every inline request, and red can ask again" {
+    provide { std.sys.Host, std.os.Libc } { with_front(.HelperLost)? }
+}
+
+/// Closures can't use services, so the tests only name what happens.
+@derive(Copy)
+priv enum FrontPlay { Scenes, RefusedStop, HelperLost }
+
+priv bundle FrontNeeds = { ProviderNeeds, std.sys.Stdio, std.r#test.Asserts }
+
+priv fn with_front(play: FrontPlay) needs { std.sys.Host, std.os.Libc, std.r#test.Asserts } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, red.agent.AgentError
+} {
+    let folder = std.r#test.TempDir.with_prefix("red-front")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let work = std.sys.Fs.resolve(folder.path())?
+    make_work_folders(work)?
+    let script = Mutex.new(ScriptedPrograms {})
+    defer { let _ = Mutex.into_inner(move script) }
+    play_front(script, work, play)?
+}
+
+priv fn play_front(
+    script: Mutex<ScriptedPrograms>, work: str, play: FrontPlay
+) needs { std.sys.Host, std.os.Libc, std.r#test.Asserts } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed, red.agent.AgentError
+} {
+    provide { ProgramScript(script), FilesNever } {
+        match play {
+            .Scenes => replay_scenes(script, work)?,
+            .RefusedStop => a_refused_stop(script, work)?,
+            .HelperLost => the_helper_ends(script, work)?,
+        }
+    }
+}
+
+priv fn scene_provider(kind: red.agent.BackendKind, codex: str, work: str) -> AgentProvider needs { std.sys.Env } {
+    let config = red.config.AgentConfig {
+        backend: kind, command: .Some(codex.clone()), claude_command: .Some("/nowhere/claude")
+    }
+    AgentProvider.from_config(config, "0", std.path.OsPath.from_str(work).join_str("locks"))
+}
+
+priv fn replay_scenes(script: Mutex<ScriptedPrograms>, work: str) needs { FrontNeeds } fails {
+    NotFound, std.sys.IoError, std.json.Bad, std.Malformed
+} {
+    let different: u64 = 0
+    for row in provider_rows("provider_scenes", 16, work)? {
+        let kind: red.agent.BackendKind = if text_at(row, "backend") == .Some("claude") { .Claude } else { .Codex }
+        let codex = if flag_at(row, "codex") == .Some(true) { "/bin/sh" } else { "/nowhere/codex" }
+        let state = SceneState { provider: scene_provider(kind, codex, work) }
+        for step in items_at(row, "steps")? {
+            let problems = replay_step(script, mut state, step)?
+            if problems.is_empty() { continue }
+            different += 1
+            let name = "${text_at(row, "name") ?? ""}, ${kind.name()}, ${field(step, "do")?.encode()}"
+            std.sys.Stdio.eprintln("$name\n${std.text.join(problems, "\n")}\n")
+            break
+        }
+        state.provider.shutdown()
+    }
+    assert different == 0
+}
+
+/// What's different from the recording.
+priv fn replay_step(
+    script: Mutex<ScriptedPrograms>, mut state: SceneState, step: std.json.Value
+) -> Vec<str> needs { FrontNeeds } fails { NotFound, std.json.Bad, std.Malformed } {
+    let act = field(step, "do")?
+    let before = script.with { state => state.started.len() }
+    let refused: std.json.Value = .Null
+    match item_text(act, 0)? {
+        "command" => if (try state.provider.run(recorded_command(act)?, 0)) is .Err(error) {
+            refused = json_text(error.message())
+        },
+        "reply" => {
+            let result: std.json.Value = item(act, 2)?.to_owned()
+            let id = state.take_open(item_text(act, 1)?)?
+            says_value(script, json_object([("id", move id), ("result", move result)]))
+        },
+        "message" => says_value(script, item(act, 1)?.to_owned()),
+        _ => {
+            does(script, .Closed { stream: .Stdout, error: .None, leader: .None })
+            ends(script, .Some(.Code(item(act, 1)?.as_u64().get()?.to_u8())))
+        },
+    }
+    if script.with({ state => state.started.len() }) > before { does(script, .Started) }
+    let events: Vec<std.json.Value> = []
+    let frames: Vec<std.json.Value> = []
+    for _ in 0..4 {
+        while state.provider.advance(0) {}
+        while state.provider.next_event() is .Some(event) { events.push(told_event(event)) }
+    }
+    for frame in script.with({ state => std.mem.take(mut state.written) }) {
+        let .Some(method) = text_at(frame, "method") else { continue }
+        frames.push(json_text(method))
+        if frame.get_view("id") is .Some(id) { state.open.push((move method, id.to_owned())) }
+    }
+    let problems: Vec<str> = []
+    same_part(mut problems, "refused", field(step, "refused")?, refused)
+    same_part(mut problems, "events", field(step, "events")?, json_list(move events))
+    same_part(mut problems, "frames", field(step, "frames")?, json_list(move frames))
+    same_part(mut problems, "running", field(step, "running")?, .Bool(state.provider.is_running()))
+    same_part(mut problems, "ended", field(step, "ended")?, .Bool(state.provider.has_ended()))
+    problems
+}
+
+priv fn SceneState.take_open(mut state: SceneState, method: str) -> std.json.Value fails { NotFound } {
+    let index = state.open.find_index { known => known.0 == method }.get()?
+    let (_, id) = state.open.try_remove(index).get()?
+    move id
+}
+
+priv fn says_value(script: Mutex<ScriptedPrograms>, move value: std.json.Value) {
+    said(script, .Message(.Ok(.Some(.Answer { id: .Null, envelope: move value }))))
+}
+
+/// A conversation of Codex with a running turn, for the user's agent.
+priv fn working_codex(
+    script: Mutex<ScriptedPrograms>, work: str
+) -> AgentProvider needs { FrontNeeds } fails { red.agent.AgentError } {
+    let provider = scene_provider(.Codex, "/bin/sh", work)
+    provider.run(.NewSession { cwd: std.path.OsPath.from_str(work), model: .None }, 0)?
+    greets(script)
+    while provider.advance(0) {}
+    says(script, "{'id':'red-1','result':{'config':{'mcp_servers':{}}}}")
+    says(script, "{'id':'red-2','result':{'requirements':null}}")
+    says(script, "{'id':'red-3','result':{'thread':{'id':'t'}}}")
+    while provider.advance(0) {}
+    provider.run(.Prompt {
+        session: session_id("t"), turn: red.agent.TurnId { uuid: std.Uuid.nil() },
+        prompt: red.agent.Prompt { text: "edit", context: .None, recap: .None }
+    }, 0)?
+    while provider.advance(0) {}
+    says(script, "{'id':'red-4','result':{'turn':{'id':'u'}}}")
+    while provider.advance(0) {}
+    while provider.next_event().is_some() {}
+    provider
+}
+
+priv fn greets(script: Mutex<ScriptedPrograms>) {
+    does(script, .Started)
+    says(script, "{'id':'red-initialize','result':{}}")
+    says(script, "{'id':'red-account','result':{'account':{}}}")
+}
+
+priv fn asks_to_write(script: Mutex<ScriptedPrograms>, id: str) {
+    let arguments = "{'path':'a','expected_revision':1,'content':'x'}"
+    let params = "{'threadId':'t','turnId':'u','callId':'$id','tool':'write_file','arguments':$arguments}"
+    says(script, "{'id':'$id','method':'item/tool/call','params':$params}")
+}
+
+priv fn a_refused_stop(script: Mutex<ScriptedPrograms>, work: str) needs { FrontNeeds } fails {
+    red.agent.AgentError
+} {
+    let provider = working_codex(script, work)?
+    asks_to_write(script, "c1")
+    while provider.advance(0) {}
+    let .Some((first, edit)) = provider.next_tool() else { fail .Gone("no call") }
+    assert provider.is_tool_live(first, edit)
+    let inline = red.agent.EditorToolRequest { session: session_id("t"), turn: .None, call: edit.call.clone() }
+    assert !provider.is_tool_live(first, inline)
+    // The user stops it, which ends this call at once and for good.
+    provider.run(.Stop { session: session_id("t"), turn: red.agent.TurnId { uuid: std.Uuid.nil() } }, 0)?
+    assert !provider.is_tool_live(first, edit)
+    while provider.advance(0) {}
+    says(script, "{'id':'red-5','error':{'message':'no'}}")
+    asks_to_write(script, "c2")
+    while provider.advance(0) {}
+    assert provider.has_events() && provider.next_tool().is_none()
+    let refused = false
+    while provider.next_event() is .Some(event) {
+        if event is .Turn(red.agent.TurnEvent { kind: .StopFailed(_), .. }) { refused = true }
+    }
+    assert refused && !provider.is_tool_live(first, edit)
+    provider.answer_tool(first, .Err("the user said no"))
+    while provider.advance(0) {}
+    let .Some((second, again)) = provider.next_tool() else { fail .Gone("no second call") }
+    assert second != first && provider.is_tool_live(second, again)
+    provider.shutdown()
+    assert !provider.is_tool_live(second, again)
+}
+
+priv fn the_helper_ends(script: Mutex<ScriptedPrograms>, work: str) needs { FrontNeeds } fails {
+    red.agent.AgentError
+} {
+    let provider = scene_provider(.Claude, "/bin/sh", work)
+    provider.run(.Ensure { root: std.path.OsPath.from_str(work) }, 0)?
+    for name in ["a", "b"] { provider.run(helper_request(name, work), 0)? }
+    greets(script)
+    while provider.advance(0) {}
+    ends(script, .Some(.Code(0)))
+    while provider.advance(0) {}
+    // A new request finds out that Codex is gone, and starts another one.
+    provider.run(helper_request("c", work), 0)?
+    assert script.with({ state => state.started.len() }) == 2
+    let message = "Codex app-server failed: Codex app-server stopped"
+    for name in ["a", "b"] {
+        assert provider.next_event() == .Some(.Inline(.Failed {
+            request: .Some(name.clone()), session: .None, message: message.clone()
+        }))
+    }
+    assert provider.next_event().is_none() && provider.is_running() && !provider.has_ended()
+    provider.shutdown()
+}
+
+priv fn helper_request(name: str, work: str) -> red.agent.Command {
+    .InlineStart { request: name.clone(), cwd: std.path.OsPath.from_str(work), prompt: "p", context: "c" }
+}
