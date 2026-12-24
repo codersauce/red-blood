@@ -17,6 +17,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** give both functions the terminal's real width, as all the others get it.
 - **The port** will do that. Found by the recorder for panels.
 
+### red 0.17.0: a flag split by markup in a Markdown table crashes the editor
+
+- **Where:** `merge_cell_graphemes` in `src/editor/markdown_tables.rs:764`. It joins the pieces of a cell that markup has split. Flags consist of two letters each, so with one letter before a code span and two inside it, the letters pair up differently once joined. The loop then reads past the last piece: `index out of bounds`.
+- **What happens:** red ends as soon as it opens a file with such a table, or when you paste one. The file can't be opened with red until something else changes it, or `markdown_tables` is off. What you changed since the last snapshot of the session is lost.
+- **Shortest test:** a Markdown file with the lines ``🇦`🇧🇨`|`` and `-|`.
+- **How likely:** rare, because it takes single flag letters next to markup.
+- **Status:** confirmed with the release build, by opening and by pasting.
+- **Fix:** once the pieces are used up, take the last one again.
+- **The port** does that. Found by the worker for the tables.
+
 ### red 0.17.0: `o`, an arrow key and Escape crash the editor
 
 - **Where:** `cleanup_generated_indent` in `src/editor.rs:18177`, called when Insert mode ends. It removes the indentation of a line that stayed empty. An arrow key has already ended the undo step by then, and `replace_observing` in `src/buffer/history.rs:41` panics if text changes outside one. It's an `assert!`, so release builds have it too.
