@@ -1,7 +1,15 @@
 // Configuration, style and workspace-scoped storage from src/editor.rs.
+// Runtime asset inventory follows src/assets.rs, using the editor's bundled cache.
 namespace red.editor
 
 priv bundle PluginStorage = { std.sys.Fs }
+
+// file_workspace is only available on explicit reads.
+priv const PLUGIN_CONFIG_KEYS: [str; 14] = [
+    "theme", "plugins", "plugin_config", "log_file", "mouse_scroll_lines", "scrolloff",
+    "relative_line_numbers", "diagnostics", "show_diagnostics", "startup_file_count",
+    "startup_session_resumed", "cwd", "executable", "keys"
+]
 
 /// Improvement 20. Translate config, theme style, asset and storage requests.
 /// Unknown config keys yield null. Include file_workspace only on an explicit read.
@@ -10,13 +18,42 @@ priv fn plugin_settings_request(
     owner: str,
     move call: red.plugin.HostCall,
     services: Services
-) -> Option<std.json.Value> needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:10836 plugin_settings_request")
+) -> Option<std.json.Value> needs { ActionServices, red.system.executable.Native } fails { Error } {
+    match move call {
+        .GetConfig(key) => {
+            let value = if key is .Some(name) { plugin_config_value(editor, name)? } else {
+                let object = std.json.object()
+                for name in PLUGIN_CONFIG_KEYS { object.push(name, plugin_config_value(editor, name)?) }
+                object.finish()
+            }
+            .Some(workspace_object([("value", move value)]))
+        },
+        .GetStorage(key) => {
+            let value = plugin_storage_value(editor, owner, key) ?? .Null
+            .Some(workspace_object([("value", move value)]))
+        },
+        .SetStorage { key, value } => {
+            set_plugin_storage(mut editor, owner, key, move value)?
+            .None
+        },
+        .ResolveThemeStyle(spec) => .Some(plugin_buffer_json(editor.theme().resolve_style(spec))),
+        .ListRuntimeAssets(kind) => .Some(plugin_asset_list(mut editor.themes, kind)),
+        _ => { assert false },
+    }
 }
 
 /// Scope session_restore.latest to the working directory and provider keys to the backend.
 priv fn scoped_plugin_storage_key(editor: Editor, owner: str, key: str) -> str {
-    todo.port("src/editor.rs:1394 scoped_plugin_storage_key")
+    let workspace: view std.path.OsPath = editor.git.working_directory
+    if owner == "agent" && key is "transcript" | "prompt_history" {
+        let prefix = if editor.settings.config.agent.backend == .Claude { "claude." } else { "" }
+        return "$prefix$key:${workspace.to_str_lossy()}"
+    }
+    if (owner == "agent" && key is "claude.transcript" | "claude.prompt_history")
+        || (owner == "session_restore" && key == "latest") {
+        return "$key:${workspace.to_str_lossy()}"
+    }
+    key.clone()
 }
 
 /// Check the project-search filter slot and constrained legacy workspace fallback.
@@ -25,7 +62,15 @@ priv fn plugin_storage_value(
     owner: str,
     key: str
 ) -> Option<std.json.Value> needs { PluginStorage } {
-    todo.port("src/editor.rs:1399 plugin_storage_value")
+    let preferences: view Preferences = editor.prompt.preferences
+    if project_search_filter_slot(preferences, editor.git.working_directory, owner, key) is .Some(slot) {
+        let .Some(value) = (try slot.load(preferences.store)).ok()? else { return .None }
+        return if value.is_object() { .Some(move value) } else { .None }
+    }
+    let scoped = scoped_plugin_storage_key(editor, owner, key)
+    if preferences.store.plugin_storage(owner, scoped) is .Some(value) { return .Some(value.to_owned()) }
+    if owner != "session_restore" || key != "latest" { return .None }
+    .Some(preferences.store.plugin_storage(owner, key)?.to_owned())
 }
 
 /// Write the filter slot or scoped preference and preserve persistence errors.
@@ -35,16 +80,48 @@ priv fn set_plugin_storage(
     key: str,
     move value: std.json.Value
 ) needs { PluginStorage } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:10904 set_plugin_storage")
+    if project_search_filter_slot(
+        editor.prompt.preferences, editor.git.working_directory, owner, key
+    ) is .Some(slot) {
+        if slot.save(mut editor.prompt.preferences.store, move value) is .Some(job) {
+            editor.prompt.preferences.ready.push_back(PreferencesJob { history: .Search, job: move job })
+        }
+        return
+    }
+    let scoped = scoped_plugin_storage_key(editor, owner, key)
+    editor.prompt.preferences.store.set_plugin_storage(owner, scoped, move value) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: red.assets.read_error_message(kind) },
+    }
 }
 
 /// Drain shutdown writes in order and flush one batch. Skip session_restore.latest
 /// when another session owns the workspace. Log every discarded request by name.
 priv fn flush_plugin_storage(
     mut editor: Editor,
-    mut runtime: red.plugin.Runtime
+    mut runtime: red.plugin.Runtime,
+    services: Services
 ) needs { PluginStorage } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:9648 flush_plugin_storage")
+    let secondary = if services.session is .Some(host) {
+        host.files.with { files => files.workspace is .Some(session) && !session.owns_workspace() }
+    } else { false }
+    let updates: Vec<(str, str, std.json.Value)> = []
+    while runtime.try_recv_request() is .Some(request) {
+        let label = match move request {
+            .Call { owner, call: .SetStorage { key, value }, .. } => {
+                if secondary && owner == "session_restore" && key == "latest" { continue }
+                let scoped = scoped_plugin_storage_key(editor, owner, key)
+                updates.push((move owner, move scoped, move value))
+                continue
+            },
+            .Call { call: .GetStorage(_), .. } => "GetPluginStorage",
+            .Call { call, .. } => call.label(),
+            other => other.label(),
+        }
+        log_session_error(editor.settings, services.now, "Dropping plugin request during shutdown", label)
+    }
+    editor.prompt.preferences.store.flush_plugin_storage(move updates) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: red.assets.read_error_message(kind) },
+    }
 }
 
 /// Keep a null scoped tombstone when removing session_restore.latest would
@@ -54,5 +131,170 @@ priv fn delete_plugin_storage_value(
     owner: str,
     key: str
 ) needs { PluginStorage } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:1404 delete_plugin_storage_value")
+    if owner == "session_restore" && key == "latest"
+        && editor.prompt.preferences.store.plugin_storage(owner, key).is_some() {
+        set_plugin_storage(mut editor, owner, key, .Null)?
+        return
+    }
+    let scoped = scoped_plugin_storage_key(editor, owner, key)
+    let _ = editor.prompt.preferences.store.remove_plugin_storage(owner, scoped) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: red.assets.read_error_message(kind) },
+    }
+}
+
+priv fn plugin_config_value(
+    editor: Editor,
+    key: str
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, red.system.executable.Native } fails { Error } {
+    let config: view red.config.Config = editor.settings.config
+    match key {
+        "theme" => .Str(config.theme.clone()),
+        "plugins" => {
+            let object = std.json.object()
+            config.plugins.for_each { name, path => object.push(name, .Str(path.clone())) }
+            object.finish()
+        },
+        "plugin_config" => {
+            let object = std.json.object()
+            config.plugin_config.for_each { name, value => object.push(name, value.clone()) }
+            object.finish()
+        },
+        "log_file" => plugin_buffer_json(config.log_file),
+        "mouse_scroll_lines" => plugin_buffer_json(config.mouse_scroll_lines),
+        "scrolloff" => plugin_buffer_json(config.scrolloff),
+        "relative_line_numbers" => plugin_buffer_json(config.relative_line_numbers),
+        "diagnostics" => plugin_buffer_json(config.diagnostics),
+        "show_diagnostics" => .Bool(config.show_diagnostics),
+        "startup_file_count" => std.json.Value.from_u64(config.startup_file_count),
+        "startup_session_resumed" => .Bool(config.startup_session_resumed),
+        "cwd" => plugin_buffer_json((try std.sys.Fs.resolve(".")).ok()),
+        "file_workspace" => plugin_file_workspace(editor) ?? .Null,
+        "executable" => {
+            if (try red.system.executable.path()) is .Ok(path) { .Str(path.to_str_lossy()) } else { .Null }
+        },
+        "keys" => plugin_config_keys(config.keys) catch {
+            red.config.ActionError { message } => fail Error { message },
+        },
+        _ => .Null,
+    }
+}
+
+priv fn plugin_file_workspace(editor: Editor) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env } {
+    let name = current_buffer(editor.documents).path()?
+    if name.is_empty() { return .None }
+    let file = (try red.system.utils.normalized_file_path(name)).ok()?
+    let directory = if file.parent() is .Some(path) { std.path.OsPath.from_bytes(path) } else { file.clone() }
+    let root = red.system.utils.file_workspace_root(directory) {
+        editor.servers.manager.workspace_root(.File(name.to_owned()))
+    }
+    .Some(workspace_object([
+        ("file", .Str(file.to_str_lossy())), ("root", .Str(root.to_str_lossy())),
+        ("cwd", .Str(std.sys.Fs.resolve(".") ?? ""))
+    ]))
+}
+
+priv fn plugin_config_keys(keys: red.config.Keys) -> std.json.Value fails { red.config.ActionError } {
+    workspace_object([
+        ("normal", plugin_key_map(keys.normal)?), ("insert", plugin_key_map(keys.insert)?),
+        ("command", plugin_key_map(keys.command)?), ("visual", plugin_key_map(keys.visual)?),
+        ("visual_line", plugin_key_map(keys.visual_line)?), ("visual_block", plugin_key_map(keys.visual_block)?)
+    ])
+}
+
+priv fn plugin_key_map(
+    mappings: std.BTreeMap<str, red.config.KeyAction>
+) -> std.json.Value fails { red.config.ActionError } {
+    let object = std.json.object()
+    mappings.for_each { key, action => object.push(key, action.to_json()?) }
+    object.finish()
+}
+
+priv fn plugin_asset_list(
+    mut themes: Themes,
+    kind: red.assets.RuntimeAssetKind
+) -> std.json.Value needs { std.sys.Fs, red.assets.Data } {
+    let entries = plugin_asset_entries(mut themes, kind) catch {
+        std.sys.IoError { kind: problem, .. } => return workspace_object([
+            ("kind", .Str(kind.dir_name())), ("entries", .List(std.buf.new<std.json.Value>())),
+            ("error", .Str(red.assets.read_error_message(problem)))
+        ]),
+    }
+    workspace_object([("kind", .Str(kind.dir_name())), ("entries", .List(move entries.items)), ("error", .Null)])
+}
+
+// Insert layers in precedence order. A migrated .hk shares the .lua slot,
+// but resolution can still return the user's original .hk spelling.
+priv fn plugin_asset_entries(
+    mut themes: Themes,
+    kind: red.assets.RuntimeAssetKind
+) -> Vec<std.json.Value> needs { std.sys.Fs, red.assets.Data } fails { std.sys.IoError } {
+    let files: Map<str, Vec<red.assets.RuntimeAssetSource>> = []
+    plugin_asset_directory(mut files, themes.bundled, themes.roots.config_dir, kind, .User)?
+    if themes.roots.runtime_dir is .Some(runtime) {
+        plugin_asset_directory(mut files, themes.bundled, runtime, kind, .Runtime)?
+    }
+    if kind == .Theme {
+        for (file, _) in move red.assets.bundled_theme_files(mut themes.bundled) {
+            files.push_entry(move file, .Embedded)
+        }
+    } else {
+        for (path, _) in move red.assets.lua_sources(mut themes.bundled) {
+            let file = path.to_str_lossy()
+            if !file.contains("/") { files.push_entry(move file, .Embedded) }
+        }
+    }
+
+    let names = files.keys()
+    names.sort()
+    let entries: Vec<std.json.Value> = []
+    for name in move names {
+        let assert .Some(sources) = files.get_view(name)
+        let asset = red.assets.resolve_runtime_asset(mut themes.bundled, kind, name, themes.roots)
+        let title: Option<str> = if kind == .Theme { plugin_asset_title(asset) } else { .None }
+        let file = if kind == .Plugin && asset is .Some(found) { found.file.clone() } else { move name }
+        let shadows = [source.to_str() for source in sources[1..]]
+        entries.push(workspace_object([
+            ("file", .Str(move file)), ("name", plugin_buffer_json(title)),
+            ("source", .Str(sources[0].to_str())), ("shadows", plugin_buffer_json(shadows))
+        ]))
+    }
+    move entries
+}
+
+priv fn plugin_asset_directory(
+    mut files: Map<str, Vec<red.assets.RuntimeAssetSource>>,
+    bundled: red.assets.Bundled,
+    root: std.path.OsPath,
+    kind: red.assets.RuntimeAssetKind,
+    source: red.assets.RuntimeAssetSource
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = root.join_str(kind.dir_name())
+    if (try std.sys.Fs.stat_follow_os(dir)).is_err() { return }
+    for entry in std.sys.Fs.list(dir.to_str_lossy())? {
+        let path = dir.join_str(entry.name)
+        let .Some(extension) = path.extension() else { continue }
+        if kind == .Theme && !extension.eq("json") { continue }
+        if kind == .Plugin && !extension.eq("lua") && !extension.eq("hk") { continue }
+        let .Ok(stat) = try std.sys.Fs.stat_follow_os(path) else { continue }
+        if stat.kind != .File { continue }
+
+        let name = entry.name.clone()
+        if extension.eq("hk") {
+            let successor = "${name[..name.len() - 3]}.lua"
+            if red.assets.bundled_plugin_specifier(bundled, successor).is_some() { name = move successor }
+        }
+        if files.get_view(name) is .Some(layers) && layers.contains(source) { continue }
+        files.push_entry(move name, source)
+    }
+}
+
+priv fn plugin_asset_title(
+    asset: Option<red.assets.ResolvedRuntimeAsset>
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(found) = asset else { return .None }
+    let contents = (try found.read_to_string()).ok()?
+    let stripped = (try jsonc.strip_comments(contents)).ok()?
+    let metadata = (try std.json.Value.parse(stripped)).ok()?
+    let title = ex_trim(metadata.get_view("name")?.as_str_view()?)
+    if title.is_empty() { .None } else { .Some(title.to_owned()) }
 }

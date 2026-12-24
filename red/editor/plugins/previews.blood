@@ -20,36 +20,132 @@ priv struct PreviewOpened {
 
 priv const PREVIEW_HINT: str = "read-only preview · :q returns to the diff"
 
-/// Improvements 7 and 20. Open a location, managed scratch or read-only split.
-/// Report split refusal in the reply. CloseScratchBuffer force-deletes only the
-/// active index, even if unmanaged. Note Everything for scratch, preview and
-/// actual closes. OpenLocation keeps the action’s own damage.
+/// Improvements 7 and 20. Only the active managed scratch buffer can be
+/// force-closed. A stale index may now name somebody's unsaved file.
 priv fn plugin_buffer_request(
     mut editor: Editor,
+    mut plugins: Plugins,
     move call: red.plugin.HostCall,
     services: Services
 ) -> Option<std.json.Value> needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:10699 plugin_buffer_request")
+    match move call {
+        .OpenLocation { location, target } => {
+            let _ = editor.execute(.Files(.OpenLocation(move location, target)), services)?
+            .None
+        },
+        .OpenScratchBuffer { name, text, syntax, submit_command, cancel_command } => {
+            let commands = ScratchBufferCommands { submit: move submit_command, cancel: move cancel_command }
+            let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some(move name), move text)
+            if syntax is .Some(hint) && editor.syntax.registry.language_id_for_name(hint) is .Some(id) {
+                buffer.set_syntax_selection(.Language(id.to_owned()))
+            }
+            plugins.scratch_buffers.insert(buffer.id(), move commands)
+            let index = buffer_count(editor.documents)
+            push_buffer(mut editor.documents, move buffer)
+            let step = begin_action(editor, .Files(.NewBuffer), false)
+            set_current_buffer(mut editor, index, mut step)
+            note_change(mut editor.changes, .Everything)
+            .Some(workspace_object([("buffer_index", std.json.Value.from_u64(index))]))
+        },
+        .OpenReadonlySplit { key, name, text, line, syntax, side } => {
+            let preview = SplitPreview { key, name, text, line, syntax, side }
+            note_change(mut editor.changes, .Everything)
+            let reply = open_readonly_split(mut editor, mut plugins, move preview, services) catch {
+                Error { message } => return .Some(workspace_object([("error", .Str(move message))])),
+            }
+            .Some(plugin_buffer_json(reply))
+        },
+        .CloseScratchBuffer(index) => {
+            close_plugin_scratch(mut editor, mut plugins, index, services)?
+            .None
+        },
+        _ => { assert false },
+    }
 }
 
-/// Reuse by qualified key. The name is a label. Opening suspends a modal workspace
-/// and closing the last preview resumes it. Respect the configured split focus.
+/// Reuse by qualified key. The name is a label. Respect the configured split focus.
 priv fn open_readonly_split(
     mut editor: Editor,
+    mut plugins: Plugins,
     move preview: SplitPreview,
     services: Services
 ) -> PreviewOpened needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("src/editor/readonly_preview.rs:36 open_readonly_split")
+    let _ = reconcile_readonly_previews(mut editor, mut plugins)
+    let source = editor.screen.window_manager.active_stable_window_id()
+    let existing = plugins.readonly_previews.find_index { pane => pane.key == preview.key }
+    let buffer_index = if existing is .Some(index) {
+        let pane: view PreviewPane = plugins.readonly_previews[index]
+        let assert .Some(target) = editor.screen.window_manager.window_index(pane.window)
+        let _ = set_active_window(mut editor.documents, mut editor.screen, target)
+        let syntax = preview_syntax(mut editor.syntax, preview.syntax, preview.text)
+        let active = active_index(editor.documents)
+        editor.documents.buffers[active].replace_generated_text(preview.text)
+        if !preview.name.is_empty() { editor.documents.buffers[active].set_display_name(move preview.name) }
+        editor.documents.buffers[active].set_syntax_selection(move syntax)
+        active
+    } else {
+        let syntax = preview_syntax(mut editor.syntax, preview.syntax, preview.text)
+        let buffer = red.text.buffer.Buffer.readonly_text(services.buffer_ids, move preview.name, move preview.text)
+        buffer.set_syntax_selection(move syntax)
+        let id = buffer.id()
+        let index = buffer_count(editor.documents)
+        push_buffer(mut editor.documents, move buffer)
+        let destination = create_preview_split(mut editor, services.window_ids, id)?
+        plugins.readonly_previews.push(PreviewPane { key: move preview.key, source, window: destination, buffer_id: id })
+        index
+    }
+
+    reveal_preview_line(editor.documents, mut editor.screen, preview.line)
+    if editor.settings.config.markdown_link_split_focus == .Source && source is .Some(id)
+        && editor.screen.window_manager.window_index(id) is .Some(index) {
+        let _ = set_active_window(mut editor.documents, mut editor.screen, index)
+    }
+    // Suspending a modal workspace joins with workspaces.
+    set_legacy_message(mut editor.notifications, .Some(PREVIEW_HINT), services.now.monotonic)
+    PreviewOpened { buffer_index, reused: existing.is_some(), side: move preview.side }
 }
 
 /// A suspended workspace owns the preview even when focus stays in the source.
-priv fn focus_preview_for_quit(mut editor: Editor) -> bool {
-    todo.port("src/editor/readonly_preview.rs:168 focus_preview_for_quit")
+priv fn focus_preview_for_quit(mut editor: Editor, plugins: Plugins, suspended: bool) -> bool {
+    if current_buffer(editor.documents).is_read_only() { return true }
+    if !suspended { return false }
+    let source = editor.screen.window_manager.active_stable_window_id()
+    let count = plugins.readonly_previews.len()
+    while count > 0 {
+        count -= 1
+        let pane: view PreviewPane = plugins.readonly_previews[count]
+        if pane.source == source {
+            let .Some(index) = editor.screen.window_manager.window_index(pane.window) else { return false }
+            return set_active_window(mut editor.documents, mut editor.screen, index)
+        }
+    }
+    false
 }
 
-/// Remove orphan previews, remap indices and report whether the workspace resumed.
-priv fn reconcile_readonly_previews(mut editor: Editor) -> bool {
-    todo.port("src/editor/readonly_preview.rs:188 reconcile_readonly_previews")
+/// Drop generated buffers once their last window closes or changes buffer.
+/// Windows hold stable buffer IDs, so removing a buffer needs no index edits.
+priv fn reconcile_readonly_previews(mut editor: Editor, mut plugins: Plugins) -> bool {
+    let count = plugins.readonly_previews.len()
+    while count > 0 {
+        count -= 1
+        let id = plugins.readonly_previews[count].buffer_id
+        let manager: view red.editing.window.WindowManager = editor.screen.window_manager
+        if manager.window(plugins.readonly_previews[count].window) is .Some(pane)
+            && pane.buffer_id == id { continue }
+        if buffer_index(editor.documents, id) is .Some(index) {
+            if preview_window(editor.screen, id) is .Some(other) {
+                plugins.readonly_previews[count].window = other
+                continue
+            }
+            // RPC document-close notices join here with document watches.
+            forget_jumps_for_buffer(mut editor.screen, id)
+            let _ = remove_buffer(mut editor.documents, mut editor.syntax, index)
+            editor.layout.layout_cache.clear()
+        }
+        let _ = plugins.readonly_previews.try_remove(count)
+    }
+    // Resuming the workspace when its last preview closes joins with workspaces.
+    false
 }
 
 /// Explain rejected edits in directory and preview buffers.
@@ -58,10 +154,85 @@ priv fn note_readonly_text_edit(
     mut notifications: Notifications,
     now: u64
 ) -> bool {
-    todo.port("src/editor/readonly_preview.rs:272 note_readonly_text_edit")
+    let buffer = current_buffer(documents)
+    let message = if buffer.directory.is_some() {
+        "Directory buffers are read-only"
+    } else if buffer.is_read_only() {
+        "Preview is read-only"
+    } else { return false }
+    set_legacy_message(mut notifications, .Some(move message), now)
+    true
 }
 
 /// Improvement 7. Remove local scratch commands when the stable document closes.
 priv fn forget_plugin_buffer(mut plugins: Plugins, id: red.text.buffer.BufferId) {
-    todo.port<()>("src/editor.rs:24032 forget_plugin_buffer")
+    let _ = plugins.scratch_buffers.remove(id)
+}
+
+priv fn close_plugin_scratch(
+    mut editor: Editor,
+    mut plugins: Plugins,
+    index: u64,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    if index != active_index(editor.documents) { return }
+    let id = current_buffer(editor.documents).id()
+    if scratch_commands(plugins, id).is_none() { return }
+    let step = begin_action(editor, .Files(.DeleteBuffer(true)), false)
+    forget_plugin_buffer(mut plugins, id)
+    delete_current_buffer(mut editor, true, services, mut step)?
+    want_diagnostics(editor.documents, mut editor.changes.publication)
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn create_preview_split(
+    mut editor: Editor,
+    ids: red.editing.window.WindowIds,
+    id: red.text.buffer.BufferId
+) -> red.editing.window.WindowId needs { std.sys.Fs, LanguageLookup } fails { Error } {
+    if split_document(
+        mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, ids, id, true
+    ) && editor.screen.window_manager.active_stable_window_id() is .Some(destination) {
+        return destination
+    }
+    let _ = pop_buffer(mut editor.documents, mut editor.syntax)
+    fail Error { message: "Cannot create a read-only preview split" }
+}
+
+priv fn preview_syntax(
+    mut syntax: Syntax,
+    hint: Option<str>,
+    text: str
+) -> red.text.buffer.SyntaxSelection needs { std.sys.Fs, LanguageLookup } {
+    let .Some(name) = hint else { return .Auto }
+    if syntax.registry.language_id_for_name(name) is .Some(id) { return .Language(id.to_owned()) }
+    provide { red.filetype.FileFacts.LocalFiles } {
+        if syntax.registry.language_id_for_source(mut syntax.work, .Some(name), text) is .Some(id) {
+            return .Language(id.to_owned())
+        }
+    }
+    .Auto
+}
+
+priv fn reveal_preview_line(documents: Documents, mut screen: Screen, line: u64) {
+    let top = std.num.min(line, current_buffer(documents).last_navigable_line())
+    window_mut(mut screen) { mut active =>
+        active.skipcol = 0
+        active.vleft = 0
+        active.vtop = top
+        active.cy = 0
+        active.cx = 0
+    }
+}
+
+priv fn preview_window(screen: Screen, id: red.text.buffer.BufferId) -> Option<red.editing.window.WindowId> {
+    for pane in screen.window_manager.windows() {
+        if pane.buffer_id == id { return .Some(pane.id) }
+    }
+    .None
+}
+
+priv fn plugin_buffer_json<T: std.Json>(value: T) -> std.json.Value {
+    let assert .Ok(encoded) = try std.json.Value.parse(std.json.encode(value))
+    move encoded
 }
