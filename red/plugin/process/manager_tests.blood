@@ -1,0 +1,153 @@
+// Admission, cancellation and ownership tests from src/plugin/process.rs.
+// Recorded launches stay pending until the test supplies a service event.
+namespace red.plugin
+
+test "Denies commands without an exact permission" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["printf"])
+        defer ProcessManager.shutdown(move manager)
+        let options = ProcessSpawnOptions { command: "/usr/bin/printf" }
+        let error = (try manager.spawn("test", move options)).err().get()?
+        assert error.message.contains("is not allowed to run")
+        assert script.with_mutex({ state => state.calls.is_empty() })
+    }
+}
+
+test "Rejects oversized process stdin before spawn" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["git"])
+        defer ProcessManager.shutdown(move manager)
+        let options = ProcessSpawnOptions {
+            command: "git", stdin: .Some("x".repeat(MAX_PROCESS_STDIN_BYTES + 1))
+        }
+        let error = (try manager.spawn("test", move options)).err().get()?
+        assert error.message.contains("process stdin exceeds")
+        assert script.with_mutex({ state => state.calls.is_empty() })
+    }
+}
+
+test "Rejects unrestricted environment variables" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["git"])
+        defer ProcessManager.shutdown(move manager)
+        let options = ProcessSpawnOptions { command: "git" }
+        options.env.insert("PATH", "/tmp")
+        let error = (try manager.spawn("test", move options)).err().get()?
+        assert error.message.contains("environment variable `PATH` is not allowed")
+        assert script.with_mutex({ state => state.calls.is_empty() })
+    }
+}
+
+test "Rejects invalid inherited environment variable names" {
+    provide { std.sys.Env.Empty } {
+        for key in ["", "NAME=value", "NAME\0value"] {
+            assert (try inherited_environment([key.clone()])).is_err()
+        }
+    }
+}
+
+test "Enforces the per-plugin process limit and kill is idempotent" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["/bin/sleep"])
+        defer ProcessManager.shutdown(move manager)
+        let ids: Vec<str> = []
+        for _ in 0..MAX_PROCESSES_PER_PLUGIN {
+            ids.push(manager.spawn("test", long_running_options())?)
+        }
+        let error = (try manager.spawn("test", long_running_options())).err().get()?
+        assert error.message.contains("maximum of $MAX_PROCESSES_PER_PLUGIN active processes")
+
+        for id in ids {
+            manager.kill("test", id)?
+            manager.kill("test", id)?
+        }
+        manager.kill("test", "already-finished")?
+        for i in 0..MAX_PROCESSES_PER_PLUGIN {
+            assert script.with_mutex({ state => state.calls.contains(.Stop(i)) })
+        }
+    }
+}
+
+test "Shutdown releases only the target plugin's processes" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = two_process_owners()
+        defer ProcessManager.shutdown(move manager)
+        let _ = manager.spawn("target", long_running_options())?
+        let _ = manager.spawn("target", long_running_options())?
+        let _ = manager.spawn("other", long_running_options())?
+        assert manager.active_process_count("target") == 2
+        assert manager.active_process_count("other") == 1
+
+        manager.shutdown_plugin("target")
+        assert manager.active_process_count("target") == 0
+        assert manager.active_process_count("other") == 1
+        assert script.with_mutex({ state => state.calls.contains(.Release(0)) })
+        assert script.with_mutex({ state => state.calls.contains(.Release(1)) })
+        assert !script.with_mutex({ state => state.calls.contains(.Release(2)) })
+    }
+}
+
+test "A launch that fails late gives Error and then Exit" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = manager_with_commands(["missing"])
+        defer ProcessManager.shutdown(move manager)
+        let id = manager.spawn("test", ProcessSpawnOptions { command: "missing" })?
+        launch_failed(script, 0)
+        let events = manager.poll_events()
+        assert events.len() == 2
+        let assert .Error { plugin_name, process_id, message } = events[0]
+        assert plugin_name == "test" && process_id == id
+        assert !message.is_empty()
+        assert events[1] == .Exit { plugin_name: "test", process_id: id, code: .None }
+        assert manager.active_process_count("test") == 0
+        assert manager.poll_events().is_empty()
+    }
+}
+
+test "Shutdown drops queued events before the same plugin name is loaded again" {
+    let script = Shared.new_mutex(ProgramScript {})
+    defer Shared.release_mutex(move script)
+    provide { RecordedPrograms(script.share()), std.sys.Env.Empty, std.sys.Random.Live } {
+        let manager = two_process_owners()
+        defer ProcessManager.shutdown(move manager)
+        let _ = manager.spawn("target", long_running_options())?
+        program_event(script, 0, .Started)
+        program_line(script, 0, "old")
+        // Spawn refreshes the manager queue without delivering it to the plugin.
+        let other = manager.spawn("other", long_running_options())?
+        assert script.with_mutex({ state => state.programs[0].events.is_empty() })
+        program_event(script, 1, .Started)
+        program_line(script, 1, "keep")
+        let _ = manager.spawn("target", long_running_options())?
+        manager.shutdown_plugin("target")
+
+        let fresh = manager.spawn("target", long_running_options())?
+        program_event(script, 3, .Started)
+        program_line(script, 3, "new")
+        let events = manager.poll_events()
+        assert events.len() == 2
+        assert events[0] == .Stdout { plugin_name: "other", process_id: other, line: "keep" }
+        assert events[1] == .Stdout { plugin_name: "target", process_id: fresh, line: "new" }
+        assert manager.poll_events().is_empty()
+    }
+}
+
+priv fn two_process_owners() -> ProcessManager {
+    let permissions: std.BTreeMap<str, red.config.PluginPermissions> = std.BTreeMap.new()
+    for owner in ["target", "other"] {
+        permissions.insert(owner.clone(), red.config.PluginPermissions { process: ["/bin/sleep"] })
+    }
+    ProcessManager.new(move permissions)
+}
