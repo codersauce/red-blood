@@ -1,0 +1,106 @@
+// Per-plugin ownership from src/plugin/registry.rs, runtime.rs and lua/mod.rs.
+// A reload stages just the affected record. Shared indexes never own callbacks.
+namespace red.plugin
+
+@derive(Copy, Eq)
+pub enum PluginKind { Lua, JsonRpc }
+
+/// Timers that become ready in the same poll run in scheduling order.
+priv struct PendingTimeout {
+    priv id: str
+    priv expires_at: u64
+    priv order: u64
+}
+
+priv struct RedCommand {
+    priv callback: Handler
+    priv metadata: CommandMetadata
+}
+
+/// State export can stage changes to these registrations without copying
+/// another plugin or its interpreter. Handler copies share their Lua roots.
+priv struct Registrations {
+    priv commands: std.BTreeMap<str, RedCommand> = std.BTreeMap.new()
+    priv listeners: Vec<Listener> = []
+    priv pending_requests: Map<RequestId, PendingRequest> = Map.new()
+    priv pickers: Map<red.config.PickerHandle, PickerHandlers> = Map.new()
+    priv composers: Map<red.config.ComposerHandle, ComposerHandlers> = Map.new()
+    priv timers: Vec<PendingTimeout> = []
+    priv resources: std.BTreeMap<ResourceKey, lua.Data> = std.BTreeMap.new()
+}
+
+/// The manifest distinguishes Lua and JSON-RPC even before activation.
+/// Lua registrations take precedence over a JSON-RPC command of the same name.
+pub linear struct PluginRecord {
+    priv name: str
+    priv path: str
+    priv kind: PluginKind
+    priv generation: u64 = 0
+    priv status: PluginStatus = .Pending
+    priv metadata: Option<PluginMetadata> = .None
+    priv manifest: Option<PluginPackageManifest> = .None
+    priv permissions: red.config.PluginPermissions = red.config.PluginPermissions {}
+    priv inputs: PluginInputs = PluginInputs {}
+    priv registrations: Registrations = Registrations {}
+    /// Preserve keymap scope so quarantined global commands still explain their failure.
+    priv quarantined_commands: std.BTreeMap<str, CommandScope> = std.BTreeMap.new()
+    /// Finish releasing displaced roots after the interpreter is back in this slot.
+    priv retired_roots: Vec<lua.Handle> = []
+    priv process_events: Vec<ProcessEvent> = []
+    priv processes: std.BTreeMap<str, Program> = std.BTreeMap.new()
+    priv plugin: Option<LuaPlugin> = .None
+}
+
+/// An empty slot lets a running record borrow the rest of the registry
+/// for conflict and limit checks without aliasing itself.
+pub linear struct PluginRegistry {
+    /// Disabled records participate only in the status view.
+    priv records: Vec<Option<PluginRecord>>
+    priv initialized: bool = false
+    priv pending_plugins: u64 = 0
+    priv last_hot_reload_poll: u64 = 0
+}
+
+/// The runtime assigns a fresh generation and the configured permissions
+/// before invoking any hooks or registering callbacks.
+pub fn PluginRecord.prepared(
+    move name: str,
+    move path: str,
+    move inputs: PluginInputs,
+    move plugin: LuaPlugin
+) -> PluginRecord {
+    PluginRecord {
+        name: move name, path: move path, kind: .Lua, inputs: move inputs, plugin: .Some(move plugin)
+    }
+}
+
+pub fn PluginRegistry.new() -> PluginRegistry {
+    PluginRegistry { records: Vec.new_linear() }
+}
+
+/// The caller must dispose the displaced record or restore it on failure.
+priv fn exchange_record(
+    mut registry: PluginRegistry,
+    slot: u64,
+    move record: Option<PluginRecord>
+) -> Option<PluginRecord> {
+    std.mem.replace(mut registry.records[slot], move record)
+}
+
+/// Use after disposing registrations and stopping programs, or on failed preparation.
+priv fn close_record(move slot: Option<PluginRecord>) needs { lua.Vm } {
+    let .Some(record) = move slot else { return }
+    let PluginRecord { plugin, .. } = move record
+    if move plugin is .Some(vm) { LuaPlugin.close(move vm) }
+}
+
+priv fn close_registry(move registry: PluginRegistry) needs { lua.Vm, PluginPrograms } {
+    let PluginRegistry { records, .. } = move registry
+    Vec.drain_with(move records) { move slot => close_retired_record(move slot) }
+}
+
+priv fn close_retired_record(move slot: Option<PluginRecord>) needs { lua.Vm, PluginPrograms } {
+    let .Some(record) = move slot else { return }
+    shutdown_plugin(mut record)
+    close_record(.Some(move record))
+}
