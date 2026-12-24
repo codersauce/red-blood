@@ -26,6 +26,18 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Red reads its environment for these, so they come after everything else.
+pub fn tools(root: &Path) -> anyhow::Result<()> {
+    use crate::language_tools::profiles::selection::recorder;
+    let folder = root.join("red/language/fixtures");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(folder.join("tool_recipes.jsonl"), lines(recorder::recipes()?))?;
+    std::fs::write(folder.join("tool_versions.jsonl"), lines(recorder::versions()))?;
+    std::fs::write(folder.join("tool_hashes.json"), format!("{}\n", recorder::hashes()?))?;
+    std::fs::write(folder.join("tool_sessions.jsonl"), lines(recorder::sessions()?))?;
+    Ok(())
+}
+
 /// Bytes that a program writes: texts, or bytes that aren't UTF-8, each repeated `times`.
 #[derive(Clone)]
 pub struct Stream(Vec<(Vec<u8>, usize)>);

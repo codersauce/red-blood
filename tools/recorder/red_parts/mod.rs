@@ -15,7 +15,7 @@ mod walks;
 
 use std::path::Path;
 
-/// Writes the fixtures below the port's root. RED_ONLY=lsp only asks about language servers.
+/// Writes the fixtures below the port's root. RED_ONLY=lsp only asks about language servers, and RED_ONLY=tools about installing them.
 pub fn run(root: &Path) -> anyhow::Result<()> {
     // Some questions end red, which is an answer too.
     if std::env::var_os("RED_SHOW_PANICS").is_none() {
@@ -29,7 +29,11 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
 /// The languages take longest, so they get asked at the same time as the rest.
 fn parts(root: &Path) -> anyhow::Result<()> {
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "lsp") {
-        return lsp::run(root);
+        lsp::run(root)?;
+        return lsp::tools(root);
+    }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "tools") {
+        return lsp::tools(root);
     }
     std::thread::scope(|scope| {
         let languages = scope.spawn(|| languages(&root.join("red/syntax/fixtures")));
@@ -41,7 +45,8 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         config::run(&root.join("red/config/fixtures"))?;
         lsp::run(root)?;
         languages.join().unwrap_or_else(|_| anyhow::bail!("the recorder of the languages ended early"))
-    })
+    })?;
+    lsp::tools(root)
 }
 
 fn languages(folder: &Path) -> anyhow::Result<()> {
