@@ -1,0 +1,104 @@
+// Input whose action may ask the attached terminal for its clipboard. From src/headless/mod.rs.
+namespace red.detach
+
+// The action waits as long, see ClientClipboard.
+priv const CLIPBOARD_RESPONSE_TIMEOUT: u64 = 3_000_000_000
+priv const CLIPBOARD_MESSAGE_BYTES: u64 = 4096
+// Split at UTF-8 boundaries so escaping every byte still fits a frame.
+priv const CLIPBOARD_CHUNK_BYTES: u64 = 128 * 1024
+
+/// The editor works on this thread and waits for its clipboard. Another one asks the client meanwhile, and it
+/// alone uses the stream until the action is done. Rust red drops the action if the client fails. Here
+/// the action ends with an error from the clipboard, and then the connection closes.
+priv fn input_with_client_clipboard(
+    mut core: red.editor.DetachedEditorCore,
+    move event: red.session.ipc.InputEvent,
+    capabilities: Option<red.system.clipboard.ClipboardCapabilities>,
+    mut peer: ClientLink,
+    mut services: red.editor.Services
+) -> red.session.ipc.RenderDelta needs { OwnerLoop } fails { Error } {
+    let requests = std.sync.Channel.unbounded<red.system.clipboard.ClipboardRequest>()
+    defer release_requests(move requests)
+    let reader = Mutex.new(std.mem.replace(mut peer.reader, move red.session.ipc.FrameReader.new()))
+    defer peer.reader = Mutex.into_inner(move reader)
+    let stream: view std.os.Fd = peer.stream
+    scope {
+        let worker = fork { try service_clipboard_requests(requests, reader, stream) }
+        let result = try core.input_with_clipboard_reader(move event, requests.sink(), capabilities, mut services)
+        requests.close()
+        std.tasks.Task.join_ok(move worker)?
+        match move result {
+            .Ok(delta) => move delta,
+            .Err(error) => fail editor_error(error),
+        }
+    }
+}
+
+priv fn release_requests(move requests: std.sync.Channel<red.system.clipboard.ClipboardRequest>) {
+    std.sync.Channel.close_drain(move requests, { move request =>
+        let _ = red.system.clipboard.ClipboardRequest.respond(move request, move .Err("clipboard client is gone"))
+    })
+}
+
+/// End with the action, or with the first failure of the client. Later requests of the action then fail at once.
+priv fn service_clipboard_requests(
+    requests: std.sync.Channel<red.system.clipboard.ClipboardRequest>,
+    reader: Mutex<red.session.ipc.FrameReader>,
+    stream: std.os.Fd
+) needs { red.session.ipc.Transport } fails { Error } {
+    while (try requests.recv()) is .Ok(request) {
+        let result = reader.with { input => try ask_client(request.operation, mut input, stream) }
+        match move result {
+            .Ok(reply) => {
+                let _ = red.system.clipboard.ClipboardRequest.respond(move request, move reply)
+            },
+            .Err(error) => {
+                requests.close()
+                let _ = red.system.clipboard.ClipboardRequest.respond(move request, move .Err(error.message.clone()))
+                fail move error
+            },
+        }
+    }
+}
+
+priv fn ask_client(
+    operation: red.system.clipboard.ClipboardOperation,
+    mut reader: red.session.ipc.FrameReader,
+    stream: std.os.Fd
+) -> Result<Option<str>, str> needs { red.session.ipc.Transport } fails { Error } {
+    let message: red.session.ipc.ServerMessage = match operation {
+        .ReadSystem => .ClipboardRead,
+        .ReadPrimary => .PrimaryRead,
+        .Write(target, text) => .RegisterWrite { target, base64: std.enc.base64_str(std.bytes.of_str(text), .Standard) },
+    }
+    let line = try {
+        red.session.ipc.write_frame(stream, red.session.ipc.encode_server(message)?)?
+        red.session.ipc.read_frame_with_timeout(
+            mut reader, stream, CLIPBOARD_RESPONSE_TIMEOUT, "clipboard client response timed out"
+        )?
+    } catch { e => fail client_error(e) }
+    let answer: Option<red.session.ipc.ClientMessage> = decode_message(move .Ok(move line))?
+    let .Some(.ClipboardReadResult { result }) = move answer else {
+        fail Error { message: "expected clipboard response" }
+    }
+    if result is .Ok(.Some(text)) && text.len() > red.system.clipboard.MAX_CLIPBOARD_BYTES {
+        fail Error { message: "clipboard read exceeds 1 MiB" }
+    }
+    if result is .Err(message) && message.len() > CLIPBOARD_MESSAGE_BYTES {
+        fail Error { message: "clipboard read error too large" }
+    }
+    move result
+}
+
+/// Send one complete copy in bounded IPC frames. The client reassembles it before delivery.
+priv fn queue_clipboard_effect(mut peer: ClientLink, text: str) fails { Error } {
+    let start: u64 = 0
+    loop {
+        let end = text.floor_char_boundary(std.num.min(start + CLIPBOARD_CHUNK_BYTES, text.len()))
+        let final_chunk = end == text.len()
+        let part: view str = text[start..end]
+        ClientLink.send(mut peer, .ClipboardWrite { text: part.to_owned(), final_chunk })?
+        if final_chunk { return }
+        start = end
+    }
+}

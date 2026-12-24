@@ -329,7 +329,7 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 | A server that describes certain features with an object instead of `true` is never used, although the protocol allows it. | It works. | 17 |
 | If red can't write its settings file, for example on a full disk, a plugin that saves something ends the editor. | It shows an error. | 4 |
 | Two open windows overwrite each other's search history and plugin data. | Each saves only its own changes. | 4 |
-| `markdown_images = "off"` still downloads the images in every Markdown file you open. | Nothing gets downloaded. | 19 |
+| `markdown_images = "off"` still reads and downloads the images in every Markdown file you open. | Nothing gets read or downloaded, so the text for a picture doesn't say "not found" either. | 19 |
 | Every start leaves a folder with copies of the open files, and none is ever deleted. | Old ones get deleted, but never one that's in use or has unsaved work. | 28 |
 | A crash or a full disk while red saves its settings can leave the file empty. The next start then uses the defaults. | The old file stays until the new one is complete. | 4 |
 | A plugin's helper program that hangs can hold up quitting for 10 minutes. It also keeps running when its plugin gets unloaded. | It gets stopped with its plugin. | 3 |

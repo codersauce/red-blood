@@ -19,6 +19,31 @@
 #define SYMBOL(i) "red_embed_file_" #i
 #endif
 
+#ifdef __has_embed
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wc23-extensions"
+#endif
+static const unsigned char red_embed_file_0[] = {
+#embed "files/empty" suffix(,)
+0};
+static const unsigned char red_embed_file_1[] = {
+#embed "files/nested-more/binary" suffix(,)
+0};
+static const unsigned char red_embed_file_2[] = {
+#embed "files/nested/item" suffix(,)
+0};
+static const unsigned char red_embed_file_3[] = {
+#embed "files/zeros" suffix(,)
+0};
+static const unsigned char red_embed_file_4[] = {
+#embed "files/世界.txt" suffix(,)
+0};
+static const unsigned char red_embed_file_5[] = {
+#embed "other/copy" suffix(,)
+0};
+#define CHECK(i, path, size, hash) _Static_assert(sizeof(red_embed_file_##i) == size + 1, "rerun make-embed");
+FILES(CHECK)
+#else
 // The first .org refuses a file that is longer than its row says, and the second a shorter one.
 // A separate byte keeps even empty files at distinct addresses on Mach-O.
 #define INCLUDE(i, path, size, hash) \
@@ -28,6 +53,7 @@
             ".org 0b /* rerun make-embed */\n" \
             ".byte 0\n.text\n");
 FILES(INCLUDE)
+#endif
 
 static const struct {
     const char *path;

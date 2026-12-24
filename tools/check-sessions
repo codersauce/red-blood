@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Leaves the editor running without a terminal, comes back to it, and checks that nothing got lost.
+
+    tools/check-sessions CLIENT [OWNER] [--only NAME ...]
+
+CLIENT attaches and stops, OWNER keeps the editor. Both are the finished port or the finished Rust red, in any pairing, and
+OWNER is CLIENT if it's left out. Each check has an empty home, in a temporary folder with a short name, because the path
+of a socket can only have about a hundred bytes.
+"""
+import argparse
+import contextlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import importlib.machinery
+import importlib.util
+
+loader = importlib.machinery.SourceFileLoader("crash_red", str(Path(__file__).resolve().parent / "crash-red"))
+crash_red = importlib.util.module_from_spec(importlib.util.spec_from_loader("crash_red", loader))
+loader.exec_module(crash_red)
+
+LEAVE = "\x1c"  # Ctrl-\
+MAIN_SCREEN = b"\x1b[?1049l"
+
+
+class Session:
+    def __init__(self, name, client, owner):
+        self.home = Path(tempfile.mkdtemp(prefix="red-")).resolve()
+        self.client, self.owner = client, owner
+        self.config, self.file = crash_red.empty_home(self.home)
+        self.run = self.config / "run"
+        self.windows = []
+
+    def window(self, *args, binary=None):
+        window = crash_red.Window(str(binary or self.client), self.home, *args)
+        window.ended = False
+        self.windows.append(window)
+        return window
+
+    def start(self, *args):
+        """The owner's own program starts it and shows it first."""
+        window = self.window(*args, "--detach=work", str(self.file), binary=self.owner)
+        assert window.wait_for(rb"NORMAL"), f"never drew its first screen: {window.seen[-300:]!r}"
+        window.read(0.3)
+        return window
+
+    def attach(self):
+        window = self.window("--attach", "work")
+        assert window.wait_for(rb"NORMAL|INSERT"), f"never drew the session: {window.seen[-300:]!r}"
+        window.read(0.2)
+        return window
+
+    def pid(self):
+        return int((self.run / "work.pid").read_text())
+
+    def alive(self):
+        try:
+            os.kill(self.pid(), 0)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def command(self, *args, binary=None):
+        env = os.environ | {"HOME": str(self.home), "XDG_CONFIG_HOME": f"{self.home}/.config", "TERM": "xterm-256color"}
+        return subprocess.run([str(binary or self.client), *args], capture_output=True, text=True, timeout=20, env=env,
+                              cwd=self.home, stdin=subprocess.DEVNULL)
+
+    def close(self):
+        for window in self.windows:
+            if not window.ended:
+                window.end()
+        # Also an owner that never wrote its PID, or has another name. The folder's name is only used here.
+        found = subprocess.run(["pgrep", "-f", f"core-session.*{self.home.name}/"], capture_output=True, text=True)
+        for pid in found.stdout.split():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), signal.SIGKILL)
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+def shows(window, text, seconds=5):
+    """Colors and the cursor can split a word."""
+    end = time.time() + seconds
+    while text.encode() not in re.sub(rb"\x1b(\[[0-9;?<>= ]*[A-Za-z]|\\\\)", b"", window.seen):
+        if time.time() > end or not window.read(0.05):
+            return False
+    return True
+
+
+def ends(window, sign=None):
+    window.ended = True
+    return window.end(sign)
+
+
+def leave(window):
+    window.type(LEAVE)
+    status = ends(window)
+    assert status == 0, f"leaving ended with status {status}: {window.seen[-300:]!r}"
+    assert MAIN_SCREEN in window.seen, "leaving didn't restore the terminal"
+
+
+def insert(window, text):
+    window.type("o")
+    window.read(0.1)
+    window.type(text)
+    assert shows(window, text, 10), f"{text} never appeared"
+    window.type(crash_red.SENT["Escape"])
+    window.read(0.3)
+
+
+def until(condition, what, seconds=10):
+    end = time.time() + seconds
+    while not condition():
+        assert time.time() < end, f"{what}, not after {seconds} seconds"
+        time.sleep(0.02)
+
+
+def write(session, window, text):
+    window.type(":w\r")
+    end = time.time() + 10
+    while text not in session.file.read_text():
+        assert time.time() < end and window.read(0.05), f"the file never got {text}"
+
+
+def leave_and_return(session):
+    window = session.start()
+    insert(window, "FIRST")
+    leave(window)
+    assert session.alive(), "the owner ended with its client"
+    window = session.attach()
+    assert shows(window, "FIRST", 5), "the text is gone after coming back"
+    insert(window, "SECOND")
+    leave(window)
+    window = session.attach()
+    write(session, window, "SECOND")
+    assert "FIRST" in session.file.read_text()
+    leave(window)
+
+
+def client_killed(session):
+    window = session.start()
+    leave(window)
+    window = session.attach()
+    insert(window, "KEPT")
+    ends(window, signal.SIGKILL)
+    window = session.attach()
+    assert shows(window, "KEPT", 5), "the text is gone after its client was killed"
+    # In the middle of a paste that takes several messages.
+    window.type("o\x1b[200~" + "paste " * 60_000)
+    ends(window, signal.SIGKILL)
+    window = session.attach()
+    window.type(crash_red.SENT["Escape"])
+    window.read(0.3)
+    write(session, window, "KEPT")
+    leave(window)
+
+
+def large_paste(session):
+    leave(session.start())
+    window = session.attach()
+    window.type("o")
+    window.read(0.2)
+    text = "".join(f"line {n} é世\r" for n in range(20_000))
+    window.type("\x1b[200~")
+    for start in range(0, len(text), 4096):
+        window.type(text[start:start + 4096])
+        window.read(0.001)
+    window.type("\x1b[201~\x1b")
+    window.read(1)
+    write(session, window, "line 19999 é世")
+    assert text.replace("\r", "\n") in session.file.read_text(), "the pasted text differs"
+    leave(window)
+
+
+def second_client(session):
+    leave(session.start())
+    first = session.attach()
+    second = session.window("--attach", "work")
+    status = ends(second)
+    assert status, f"a second client ended with status {status}"
+    assert b"already has an attached client" in second.seen, f"never says why: {second.seen[-300:]!r}"
+    assert b"\x1b[?1049h" not in second.seen, "a refused client changed the terminal"
+    insert(first, "STILL")
+    leave(first)
+
+
+def stop(session):
+    window = session.start()
+    insert(window, "UNSAVED")
+    pid = session.pid()
+    done = session.command("--stop", "work")
+    assert done.returncode == 0, f"--stop failed: {done.stderr}"
+    status = ends(window)
+    assert status is not None, "the attached client hangs after a stop"
+    assert MAIN_SCREEN in window.seen, "a stopped session leaves the terminal as it was"
+    until(lambda: not running(pid), "the owner ends")
+    left = sorted(path.name for path in session.run.iterdir() if path.suffix != ".lock")
+    assert not left, f"files of the session are left: {left}"
+    window = session.window("--resume", binary=session.owner)
+    assert shows(window, "UNSAVED", 10), "--resume doesn't show the unsaved text of a stopped session"
+
+
+def running(pid):
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+def owner_killed(session):
+    window = session.start()
+    insert(window, "RESCUED")
+    window.read(6)  # Rust red writes its snapshot after about four seconds.
+    os.kill(session.pid(), signal.SIGKILL)
+    status = ends(window)
+    assert status, f"a client without its owner ended with status {status}"
+    assert MAIN_SCREEN in window.seen, "a lost owner leaves the terminal as it was"
+    window = session.window("--resume", binary=session.owner)
+    assert shows(window, "RESCUED", 10), "--resume doesn't show the text of a killed owner"
+
+
+def names_and_errors(session):
+    missing = session.command("--attach", "nobody")
+    assert missing.returncode == 1 and missing.stderr, f"--attach without a session: {missing}"
+    assert session.command("--stop", "nobody").returncode == 1
+    assert session.command("--stop", "../work").returncode == 1
+    leave(session.start())
+    again = session.command("--detach=work")
+    assert again.returncode == 1 and "is already running; use `red --attach work`" in again.stderr, f"a second owner: {again}"
+    assert session.alive()
+
+
+def quit_ends_the_session(session):
+    window = session.start()
+    pid = session.pid()
+    window.type(":qa!\r")
+    status = ends(window)
+    if session.owner == session.client:
+        assert status == 0, f"quitting ended with status {status}: {window.seen[-300:]!r}"
+    until(lambda: not running(pid), "the owner ends")
+
+
+def rests(session):
+    """Improvement 7. Rust red's owner has a timer of 10 ms."""
+    leave(session.start())
+    time.sleep(1)
+    before, started = processor_time(session.pid()), time.time()
+    time.sleep(5)
+    used = processor_time(session.pid()) - before
+    print(f"        the owner used {used * 1000 / (time.time() - started):.1f} ms of processor time a second")
+
+
+def processor_time(pid):
+    text = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return sum(float(part) * 60**i for i, part in enumerate(reversed(text.split(":"))))
+
+
+CHECKS = [leave_and_return, client_killed, large_paste, second_client, stop, owner_killed, names_and_errors,
+          quit_ends_the_session, rests]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("client", type=Path)
+    parser.add_argument("owner", type=Path, nargs="?")
+    parser.add_argument("--only", nargs="+", default=[])
+    options = parser.parse_args()
+    client = options.client.resolve()
+    owner = (options.owner or options.client).resolve()
+    failed = 0
+    for check in [each for each in CHECKS if not options.only or each.__name__ in options.only]:
+        session = Session(check.__name__, client, owner)
+        try:
+            check(session)
+            print(f"ok      {check.__name__.replace('_', ' ')}", flush=True)
+        except (AssertionError, OSError, subprocess.TimeoutExpired) as error:
+            failed += 1
+            print(f"failed  {check.__name__.replace('_', ' ')}: {error}", flush=True)
+            if not isinstance(error, AssertionError):
+                traceback.print_exc()
+        finally:
+            session.close()
+    return failed > 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

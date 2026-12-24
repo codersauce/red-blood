@@ -14,6 +14,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** press `gd` in a file without a language server, such as a text file, or while the server refuses to answer. From then on, `Ctrl-O` and `Ctrl-I` do nothing in any file until red restarts, because red keeps them for after the answer. A later `gd` that works doesn't help. No text is lost.
 - **Fix:** `tools/recorder/red-jumps.patch`: wait only for requests with a number, and count an error as an answer. Confirmed with the recordings `a_definition_without_a_server` and `a_definition_that_fails`. The port doesn't have the problem.
 
+### red 0.17.0: starting a detached session again after a crash deletes its unsaved text
+
+- **Where:** `src/startup.rs:91`. The owner of `--detach=NAME` always keeps its recovery data in `sessions/detached-NAME`. A normal editor gets a new folder each time.
+- **What happens:** the owner of a session dies with unsaved text, by a crash, a kill or a restart of the Mac. Then you type `red --detach=NAME` again, which is what you'd naturally do. red says nothing about the old text and starts over in the same folder. Your first edit moves the old snapshot to `previous.json`, the second one deletes it.
+- **Shortest test:** `red --detach=work a.txt`, type something, wait two seconds, `kill -9` the process in `~/.config/red/run/work.pid`, start it again, and make two edits a few seconds apart. Nothing in `~/.config/red/sessions` has the first text any more.
+- **Status:** confirmed with the release build in an empty home.
+- **Until it's fixed:** after a crash, run `red --resume` before you start the same session again. A plain `red --detach` always uses the name `default`, so it's affected too.
+- **Fix:** if the folder has unsaved work, start in a new one, or always use a new one, as normal editors do.
+- **The port** always uses a new one, so `red --resume` finds the old text.
+
 ### red 0.17.0: showing the agent's conversation again crashes the editor when it's docked at the bottom or top
 
 - **Where:** `focus_panel` and `restore_panel_focus` in `src/plugin/panel.rs:4055` and `:4071`. They lay out the pane for a terminal of `usize::MAX` columns. Panes on the left and right have a width of their own, but one at the top or bottom gets the full width, and the frame around a message of yours is `"▄".repeat(width)`: `capacity overflow`.
@@ -170,6 +180,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
+
+### red 0.17.0: quitting the editor inside an attached session ends with an error
+
+- **Where:** `src/headless/mod.rs:205`. After the last frame the owner only closes the connection. `attach_session` in `src/main.rs` then sends its next heartbeat and gets `Broken pipe`.
+- **What happens:** `:qa!` in a session that you attached to ends with `Error: Broken pipe (os error 32)` and status 1, though everything went well.
+- **Shortest test:** `red --detach=work a.txt`, then `:qa!`.
+- **Status:** confirmed with the release build, every time.
+- **The port's** owner says that it stopped, and its client ends normally. With an owner of Rust red it shows the same error.
+
+### red 0.17.0: a file given to `--detach` can be taken for an option or a command
+
+- **Where:** `start_detached_owner` in `src/main.rs:797` passes the files on without `--` before them.
+- **What happens:** with `red --detach=work -- plugin`, the owner gets `plugin` as a command, not as a file. The session never starts, and red says so after five seconds.
+- **Status:** suspected, from reading the code.
+- **The port** puts `--` before the files.
 
 ### red 0.17.0: a FIFO in place of a session's PID file hangs red
 
