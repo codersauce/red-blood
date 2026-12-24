@@ -7,6 +7,7 @@ It keeps the texts of open files from the changes it gets, and answers from them
 
     hover              the word at the position
     documentSymbol     the whole text, as the name of one symbol
+    completion         always "standing"
     references         as many places as the line number says
     foldingRange       ends the program with status 3, without an answer
     diagnostics        one for each line with "bad", after each open and change
@@ -80,7 +81,7 @@ def answer(method, params, texts):
     if method == "initialize":
         return {"capabilities": {
             "textDocumentSync": 2, "hoverProvider": True, "documentSymbolProvider": True, "referencesProvider": True,
-            "foldingRangeProvider": True}}
+            "foldingRangeProvider": True, "completionProvider": {}}}
     if method == "shutdown":
         return None
     uri = params["textDocument"]["uri"]
@@ -92,6 +93,8 @@ def answer(method, params, texts):
     if method == "textDocument/documentSymbol":
         lines = text.count("\n") + 1
         return [{"name": text, "kind": 1, "range": place(lines, 0, 0), "selectionRange": place(lines, 0, 0)}]
+    if method == "textDocument/completion":
+        return [{"label": "standing"}]
     if method == "textDocument/references":
         return [{"uri": uri, "range": place(line, 0, 1)} for line in range(params["position"]["line"])]
     if method == "textDocument/foldingRange":
