@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at 2 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at 3 in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -18,9 +18,16 @@ Current at every start of an area. The other sessions read this first, and I rea
 - `red/assets/bundled/release/` (new) with its lines in `bundled.blood` and `files.c`, one field in `red/system/download.blood`
 - `tools/recorder/`: `whats_new.rs` and `red_parts/onboarding.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`
 
+**For everybody: the port moves to Blood 0.0.22.** The branch `blood-0.0.22` is ready and waits until the jail has that version. Once it's on `main`:
+
+- **On the branch now:** single lines in `red/editor/{session,edit,actions,plugins,rendering,detached}`, `red/editor/{file_vim,service_background}.blood`, `red/session/journal`, `red/system/children`, `red/syntax/live.blood`, `red/text/{buffer,undo}`, `red/ui/confirmation` and `red/plugin/{overlay,registry}`.
+- **Merge `main` at your next good point.** Codex workers that still run on 0.0.20 finish first. Your first build takes longer, because Blood's caches start over.
+- **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
+- **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
+
 **For everybody: `red/assets/files.c` looks different now,** because `make-embed` changed (5e8a0531). If it conflicts in a merge, take either side and run `pkg/embed/make-embed -o red/assets/files.c bundled` again.
 
-**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. What's missing: the comparison of speed on a quiet Mac, a test that closes the terminal at random points, and the rest of Rust's tests of the owner.
+**Phase 9, "Detach".** `--detach`, `--attach` and `--stop` work, in every mix of the port and Rust red. While nobody types, the port's owner uses 4 ms of processor time a second, Rust red's 20. It's reviewed and on `main` (5f8eaf7d). What's missing: the comparison of speed on a quiet Mac. The test that closes the terminal at random points comes with `phase-11`.
 
 - `red/detach/`, `red/session/session_ipc.blood` and `red/session/session_ipc/`, `red/editor/detached/`
 - **The editor without a terminal shares the main loop,** so parts of `red/editor/run_loop.blood` move into functions of their own
