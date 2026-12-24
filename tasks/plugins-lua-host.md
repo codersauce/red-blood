@@ -5,11 +5,14 @@ write: red/plugin/lua/
 write: red/plugin/runtime/host.blood
 write: red/plugin/runtime/reload.blood
 write: red/plugin/runtime/callbacks.blood
-check: blood check && blood lint red/plugin && blood test red/plugin/lua red/plugin/runtime/reload_tests.blood red/plugin/runtime/dialogs_tests.blood red/plugin/runtime/results_tests.blood
+write: red/plugin/runtime/commands.blood
+write: red/plugin/runtime/timers.blood
+write: red/plugin/runtime/process.blood
+check: blood check && blood lint red/plugin && blood test red/plugin/lua red/plugin/runtime --timeout 120
 
 # Run red's Lua plugins
 
-Write every body in `red/plugin/lua/` (except `filetype.blood` and `helpers.blood`, if another job already wrote them), `runtime/host.blood`, `runtime/reload.blood` and `runtime/callbacks.blood`. The Rust is `rust/red/src/plugin/lua/mod.rs`, `lua/resources.rs`, `lua/command.rs`, `lua/value.rs`, and in `plugin/runtime.rs` the lines that the `todo.port` calls name. Read `pkg/lua/README.md` first: it has the state, turns, handles and limits.
+Write every body in `red/plugin/lua/` and `red/plugin/runtime/` that still calls `todo.port`. Commands, timers, snapshots and the native helpers are already there, written before a plugin could run. No test has reached commands, timers and process events yet, so correct them if a test shows a mistake. The Rust is `rust/red/src/plugin/lua/mod.rs`, `lua/resources.rs`, `lua/command.rs`, `lua/value.rs`, and in `plugin/runtime.rs` the lines that the `todo.port` calls name. Read `pkg/lua/README.md` first: it has the state, turns, handles and limits.
 
 **Improvements 20 and 21** in `IMPROVEMENTS.md` are included: each call is described once, and everything red knows about a plugin is in one record. Rust keeps it in shared maps that get copied for each reload. Here a new version is built on the side, and the other plugins' records are never touched. The doc comments in the files say what has to hold.
 
