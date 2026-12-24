@@ -493,3 +493,106 @@ test "diagnostic pulls coalesce while cancellation returns the original owner" {
         assert script.with({ state => state.programs[0].sent[1].clone() }).get("params")?.get("id")?.as_i64() == .Some(id)
     }
 }
+
+@derive(Copy)
+priv enum LookupEnds { Found, FoundNothing, Failed, Closed, Reloaded }
+
+priv fn finished_events(events: [ServerEvent<str>]) -> Vec<(i64, str)> {
+    let found: Vec<(i64, str)> = []
+    for event in events {
+        let .Finished { id, owner, outcome, .. } = event else { continue }
+        if !(owner.purpose is .Caller) { continue }
+        let context: str = if owner.context is .Some(text) { text.clone() } else { "forgotten" }
+        let ending: str = match outcome {
+            .Answer(value) => value.encode(),
+            .Error(failure) => failure.message(),
+            .LostServer => "lost",
+            .Timeout => "timeout",
+            .Cancelled => "cancelled",
+        }
+        found.push((id, "$context: $ending"))
+    }
+    move found
+}
+
+// Rust red looks for servers before it sends a request. Here a worker does, and the request waits for it.
+test "a request for a file whose servers are still being looked up ends exactly once" {
+    provide { ManagerTest } {
+        for ending in [LookupEnds.Found, .FoundNothing, .Failed, .Closed, .Reloaded] {
+            let config = discovery_config([("typescript", workspace_server("typescript", ["ts"]))])
+            let manager = test_manager(config)?
+            let script = Mutex.new(Mailboxes {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let file = "manager-close-pending.ts"
+            let job = manager.discover(file).get()?
+            let call = document_call("file:///manager-close-pending.ts", .Hover(Position { line: 0, character: 0 }))?
+            let id = manager.send_request(.File(file.clone()), move call, caller("hover"))?.get()?
+            assert manager.pending(id).get()? == "hover"
+            assert finished_events(settle(mut manager, script)).is_empty()
+
+            match ending {
+                .Found => {
+                    assert manager.attach(file, job.ticket, .Ok(move resolve_for_test(job.config, job.file)?))
+                    assert finished_events(settle(mut manager, script)).is_empty()
+                    server_ready(script, 0, "{\"hoverProvider\":true}")?
+                    let _ = settle(mut manager, script)
+                    assert server_methods(script, 0).contains("textDocument/hover")
+                    server_says(script, 0, "{\"id\":$id,\"result\":7}")
+                },
+                .FoundNothing => { assert !manager.attach(file, job.ticket, .Ok(move [])) },
+                .Failed => { assert !manager.attach(file, job.ticket, .Err(LspError.ProtocolError("no folder"))) },
+                .Closed => manager.did_close(file)?,
+                .Reloaded => { let _ = manager.reconfigure(config.clone()) },
+            }
+            let expected: str = match ending {
+                .Found => "hover: 7",
+                .FoundNothing => "hover: no language server is available for this file",
+                .Failed => "hover: LSP protocol error: no folder",
+                .Closed => "hover: LSP protocol error: document closed before the language-server request was dispatched",
+                .Reloaded => "hover: lost",
+            }
+            assert finished_events(settle(mut manager, script)) == [(id, expected)]
+            assert manager.requests.table.len() == 0 && manager.pending.is_empty()
+        }
+    }
+}
+
+test "a waiting request ends even if its only server cannot start" {
+    provide { ManagerTest } {
+        let missing = workspace_server("test", ["test"])
+        missing.command = "/missing/red-test-lsp"
+        let manager = test_manager(discovery_config([("custom", move missing)]))?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        attach_test_file(mut manager, "first.test")?
+        let _ = settle(mut manager, script)
+
+        let job = manager.discover("second.test").get()?
+        let call = document_call("file:///second.test", .Hover(Position { line: 0, character: 0 }))?
+        let id = manager.send_request(.File("second.test"), move call, caller("hover"))?.get()?
+        assert manager.attach("second.test", job.ticket, .Ok(move resolve_for_test(job.config, job.file)?))
+        let ended = finished_events(settle(mut manager, script))
+        assert ended.len() == 1 && ended[0].0 == id
+        assert manager.pending.is_empty()
+    }
+}
+
+test "a forgotten request keeps its place but loses its context" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([("typescript", workspace_server("typescript", ["ts"]))]))?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let file = "manager-close-pending.ts"
+        begin_test_servers(mut manager, script, file, ["{\"hoverProvider\":true}"])?
+        let forgotten = hover_request(mut manager, file)?
+        manager.forget({ context => context == "hover" })
+        let kept = hover_request(mut manager, file)?
+        assert manager.pending(forgotten).is_none() && manager.pending(kept).is_some()
+        let _ = settle(mut manager, script)
+        server_says(script, 0, "{\"id\":$forgotten,\"result\":1}")
+        server_says(script, 0, "{\"id\":$kept,\"result\":2}")
+        assert finished_events(settle(mut manager, script)) == [(forgotten, "forgotten: 1"), (kept, "hover: 2")]
+        // Nothing told the server to stop.
+        assert !server_methods(script, 0).contains("$/cancelRequest")
+    }
+}

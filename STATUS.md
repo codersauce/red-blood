@@ -8,7 +8,6 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
 - **In `red/editor`, several jobs at the same time.** Each owns its files and connects them with a few lines in shared ones, mostly in `events/`, `rendering/`, `input/`, `actions/dispatch.blood` and `service_background.blood`:
-  - `red/program.blood`, `red/program_hosts.blood`, `run_loop.blood`: starting the child programs, pickers and the workspace search. Reviewed, about to be merged.
   - `theme_browser.blood`
   - merged: pickers, the command palette and the status line's layout, message history and problems in the settings, shell commands, folder listings, Git counts and opening links, diagnostics from Port syntax, macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
 
@@ -31,13 +30,10 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 They also wait in `QUESTIONS.md`.
 
-1. **May I list seven recordings in `later.tsv`?** Of the 23 I first asked about, 20 pass by now, plus the one that waited for phase 4. The first three below are left of those. The other four came with the diagnostics:
+1. **May I list four recordings in `later.tsv`?** The other 23 that I first asked about pass by now.
    - two tests of `editor.markdown_tables` in `lib.jsonl`, for phase 8
    - `comment_templates_follow_the_active_language-6`, as "never": it opens a Husk file, and the port leaves Husk out
-   - `a_missing_program`, `it_never_gets_ready` and `random_18` in `servers.jsonl`, for phase 6: they need formatting or removing spaces before a save, which Port syntax is working on
-   - `damaged_reports` in `servers.jsonl`, as "never": Rust red says that a server stopped but keeps reading it, and the port stops it
-
-   Port syntax had listed these four already. I took them out again when I merged, because that list is yours to decide. **Until then one test fails on purpose:** "phase 6 replays servers.jsonl, first third".
+   - `damaged_reports` in `servers.jsonl`, as "never": Rust red says that a server stopped but keeps reading it, and the port stops it. **Until you decide, one test fails on purpose:** "phase 6 replays servers.jsonl, first third".
 2. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 
 ## In short
@@ -54,13 +50,13 @@ The first two rows and the recordings of 3c are from phase 4, at the commit name
 
 | Check | Result |
 |---|---|
-| Tests on macOS (15a1aa7) | red 2,879 of 2,883, vimlet 19, tty 20, langpack 5, grammars 1, 1 skipped. Four plugin tests fail on purpose until `red plugin test` and `try` work. |
+| Tests on macOS | `red` with formatting and the program's workers: 3,067 of 3,072. One waits for question 1, four plugin tests fail on purpose until `red plugin test` and `try` work. Everything at 15a1aa7: red 2,879 of 2,883, vimlet 19, tty 20, langpack 5, grammars 1, 1 skipped. Four plugin tests fail on purpose until `red plugin test` and `try` work. |
 | Linux arm64 (5f53cab) | All packages passed, now with `red/editor` and `red/ui` |
 | Recordings of 3a and 3b | 285 of 285 |
 | Recordings of 3c (d91dae1) | 961 of 963, with the new ones of dialogs and the prompt. The other two draw Markdown tables, which comes in phase 8. |
-| Killing the editor while someone types (phase 4, with the child programs) | 200 of 200 runs brought everything back, 83 of them after a trap, and 8 from the last snapshot because the first `--resume` was killed too |
+| Killing the editor while someone types (phase 4, with the child programs) | 400 of 400 runs brought everything back, 166 of them after a trap, and 12 from the last snapshot because the first `--resume` was killed too |
 | The other crash tests in `PLAN.md` | All passed: a record that crashes the replay, one of an unknown kind, one that doesn't fit the text, and old sessions that have to stay. Two of them also with a settings folder that is a link. |
-| The finished editor in a terminal, `tools/check-editor` | All 6 passed: `:!`, a filter, Ctrl-C, quitting with a program still running, the file picker, and an idle editor that needs no processor time |
+| The finished editor in a terminal, `tools/check-editor` | All 8 passed: `:!`, a filter, Ctrl-C, quitting with a program still running, the file picker, an idle editor that needs no processor time, too few file handles, and a start that fails halfway |
 | Session files next to Rust red's | 200 of 200 agree. Rust red runs without plugins there, because with them it scrolls one row further in two runs. |
 | Random editing keys next to Rust red | 600 runs with 88,604 keys: no difference in text, registers or undo. 24 runs stop at something else, listed below. |
 

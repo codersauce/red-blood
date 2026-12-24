@@ -1,0 +1,462 @@
+// Formatting by language servers: before a save, on request and after a paste. From src/editor/save.rs.
+// A save that waits for its formatter lives in the request itself, so it ends with it.
+namespace red.editor
+
+/// What a paste wants formatted once the servers know the new text.
+@derive(Copy)
+priv struct PasteFormat {
+    priv buffer: red.text.buffer.BufferId
+    priv revision: u64
+    priv range: red.lsp.Range
+    priv style: FormatStyle
+}
+
+@derive(Copy)
+priv struct FormatStyle {
+    priv tab_size: u64
+    priv insert_spaces: bool
+}
+
+priv enum FormatOnSave {
+    Pending
+    Save { warning: Option<str> }
+    Cancelled
+}
+
+priv const PENDING_FORMAT: str = "format-on-save is already pending for this buffer"
+priv const NO_FORMATTER: str = "no language server is available for this file"
+priv const SAME_FILE: str = "this file is open in another buffer, too"
+priv const LOST_FORMAT: str = "formatted buffer is no longer open; save cancelled"
+
+priv fn format_fallback(error: str) -> str { "format-on-save unavailable; saved unformatted: $error" }
+
+priv fn format_style(
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax,
+    index: u64
+) -> FormatStyle needs { red.filetype.Callback } {
+    let indent = indentation_for_buffer_index(documents, settings, mut syntax, index)
+    FormatStyle { tab_size: indent.shift_width, insert_spaces: indent.expand_tab }
+}
+
+/// None if no server of the file can format it.
+priv fn send_format_request(
+    mut editor: Editor,
+    index: u64,
+    move edit: PendingLspEdit
+) -> Option<i64> needs { red.filetype.Callback, std.sys.Clock } fails { red.lsp.LspError } {
+    let file = server_file(edit.uri)
+    let style = format_style(editor.documents, editor.settings, mut editor.syntax, index)
+    let call = red.lsp.document_call(edit.uri, .FormatDocument {
+        tab_size: style.tab_size, insert_spaces: style.insert_spaces
+    })?
+    editor.servers.manager.send_request(.File(move file), move call, task_owner(.Format(move edit)))?
+}
+
+/// A server is ready, but none of them has the feature.
+priv fn servers_lack(servers: LanguageServers, file: str, method: str) -> bool {
+    servers.manager.capabilities(.File(file.clone()), .None).is_some()
+        && servers.manager.capabilities(.File(file.clone()), .Some(method.clone())).is_none()
+}
+
+/// A file of its own name keeps it. Under another name, the servers have to open it there first.
+priv fn request_format_on_save(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    target: Option<view str>,
+    services: Services
+) -> FormatOnSave needs { ActionServices } fails { Error } {
+    if has_pending_format_save(editor, id) {
+        set_legacy_message(mut editor.notifications, .Some(PENDING_FORMAT), services.now.monotonic)
+        return .Pending
+    }
+    let index = held_buffer_index(editor.documents, id)
+    let previous_file = editor.documents.buffers[index].file.clone()
+    if target is .Some(path) {
+        let previous_uri = save_uri(previous_file)?
+        let expanded = red.system.utils.expand_user_path(path) catch {
+            red.system.utils.PathError { message } => fail Error { message: move message }
+        }
+        editor.documents.buffers[index].file = .Some(expanded.to_str_lossy())
+        let named = try save_uri(editor.documents.buffers[index].file)
+        if named is .Err(error) {
+            editor.documents.buffers[index].file = move previous_file
+            fail Error { message: error.message.clone() }
+        }
+        // Rust red gives up on some of these errors. The text matters more than its format, so the port saves it.
+        if (try sync_server_identity(mut editor, previous_uri, index)) is .Err(error) {
+            return .Save { warning: .Some(format_fallback(error.message)) }
+        }
+    } else {
+        sync_server_document(mut editor, index, services)?
+    }
+
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let .Some(uri) = learn_uri(mut editor.servers, buffer)? else { return .Save { warning: .None } }
+    if servers_lack(editor.servers, server_file(uri), "textDocument/formatting") { return .Save { warning: .None } }
+    let save = PendingLspFormatSave {
+        save_as: owned_text(target), previous_file: move previous_file, retry_invalid_edits: true
+    }
+    let edit = PendingLspEdit { save: .Some(move save), buffer_id: id, revision: buffer.revision(), uri: move uri }
+    match (try send_format_request(mut editor, index, move edit)) {
+        .Ok(.Some(_)) => .Pending,
+        .Ok(.None) => .Save { warning: .None },
+        .Err(error) => .Save { warning: .Some(format_fallback(error.message())) },
+    }
+}
+
+priv fn borrowed<T>(value: Option<T>) -> Option<view T> from { value } {
+    match value { .Some(held) => .Some(held), .None => .None }
+}
+
+priv fn owned_text(text: Option<view str>) -> Option<str> {
+    if text is .Some(words) { .Some(words.to_owned()) } else { .None }
+}
+
+/// The formatter has answered. Returns what's left to do.
+priv fn formatting_action(
+    mut editor: Editor,
+    move pending: PendingLspEdit,
+    source: red.lsp.LspRequestSource,
+    answer: std.json.Value,
+    now: u64
+) -> Option<red.config.Action> needs { std.sys.Env, std.sys.Fs } {
+    let renaming = is_save_as(pending)
+    if !server_edit_is_current(mut editor, pending) {
+        let warning = if renaming { "format response is stale; Save As cancelled" }
+            else { "format response is stale; buffer changed" }
+        return stop_format_save(mut editor, move pending, move warning, now)
+    }
+    let edits: Vec<red.lsp.TextEdit> = []
+    if !answer.is_null() {
+        match (try red.lsp.text_edits(answer)) {
+            .Ok(decoded) => edits = move decoded,
+            .Err(error) => {
+                let detail = if error is .JsonError(text) { text.clone() } else { error.message() }
+                let warning = if renaming { "invalid LSP formatting response; Save As cancelled: $detail" }
+                    else { "invalid LSP formatting response: $detail" }
+                return stop_format_save(mut editor, move pending, move warning, now)
+            },
+        }
+    }
+    if edits.is_empty() { return complete_format_save(move pending, .None) }
+    // An edit finds its document by its name. Two buffers can have the same one after a Save As that was cancelled,
+    // and Rust red then formats, or even writes, the other buffer.
+    if document_with_uri(editor.documents, mut editor.servers, pending.uri) != .Some(pending.buffer_id) {
+        let warning = if pending.save.is_some() { format_fallback(SAME_FILE) } else { SAME_FILE }
+        set_legacy_message(mut editor.notifications, .Some(warning.clone()), now)
+        return complete_format_save(move pending, .Some(move warning))
+    }
+
+    if pending.save is .Some(save) {
+        let index = held_buffer_index(editor.documents, pending.buffer_id)
+        let text = editor.documents.buffers[index].contents_snapshot()
+        if (try red.lsp.apply_text_edits(text, edits)) is .Err(error) {
+            if !renaming && save.retry_invalid_edits {
+                return .Some(.Language(.RetryLspFormatSave {
+                    buffer_id: pending.buffer_id, uri: pending.uri.clone(),
+                    save_as: save.save_as.clone(), previous_file: save.previous_file.clone()
+                }))
+            }
+            if renaming {
+                let warning = "invalid LSP formatting edits; Save As cancelled: ${error.message()}"
+                return stop_format_save(mut editor, move pending, move warning, now)
+            }
+            let warning = format_fallback("invalid LSP formatting edits: ${error.message()}")
+            set_legacy_message(mut editor.notifications, .Some(warning.clone()), now)
+            return complete_format_save(move pending, .Some(move warning))
+        }
+    }
+    .Some(format_edit_action(move pending, "format document", source, move edits))
+}
+
+/// The action that applies a formatter's edits, and then goes on with the save that waited for them.
+priv fn format_edit_action(
+    move pending: PendingLspEdit,
+    move label: str,
+    source: red.lsp.LspRequestSource,
+    move edits: Vec<red.lsp.TextEdit>
+) -> red.config.Action {
+    let PendingLspEdit { save, uri, revision, .. } = move pending
+    let expected: Vec<(str, u64)> = [(uri.clone(), revision)]
+    let edit = red.lsp.DocumentEdit { uri: uri.clone(), version: .None, edits: move edits }
+    match move save {
+        .None => .Language(.ApplyLspWorkspaceEdit {
+            documents: [move edit], expected_revisions: move expected, command: .None,
+            label: move label, source: .Some(source.clone())
+        }),
+        .Some(waiting) => .Language(.ApplyLspWorkspaceEditOperations {
+            operations: [.Document { edit: move edit }], expected_revisions: move expected, command: .None,
+            label: move label, response: .None, save_after_uri: .Some(move uri),
+            save_as: waiting.save_as.clone(), save_previous_file: waiting.previous_file.clone(),
+            source: .Some(source.clone())
+        }),
+    }
+}
+
+/// Says why nothing gets written. A file that was about to get another name goes back to its own.
+priv fn stop_format_save(
+    mut editor: Editor,
+    move pending: PendingLspEdit,
+    move warning: str,
+    now: u64
+) -> Option<red.config.Action> {
+    set_legacy_message(mut editor.notifications, .Some(warning.clone()), now)
+    rollback_format_save(move pending, move warning)
+}
+
+/// The formatter failed. A save goes on without it, unless the text has changed since.
+priv fn failed_format_request(
+    mut editor: Editor,
+    move pending: PendingLspEdit,
+    error: str,
+    now: u64
+) -> Option<red.config.Action> needs { std.sys.Env, std.sys.Fs } {
+    if pending.save.is_none() { return .None }
+    if server_edit_is_current(mut editor, pending) {
+        return complete_format_save(move pending, .Some(format_fallback(error)))
+    }
+    if !is_save_as(pending) { return .None }
+    let warning = "format response is stale; Save As cancelled: $error"
+    stop_format_save(mut editor, move pending, move warning, now)
+}
+
+/// Red had to look for the file's servers first, and there are none. Without them, a save writes the text right away.
+/// So what the user has typed since goes along, instead of cancelling the save.
+priv fn format_without_server(
+    mut editor: Editor,
+    move pending: PendingLspEdit,
+    now: u64
+) -> Option<red.config.Action> {
+    if pending.save.is_none() {
+        set_legacy_message(mut editor.notifications, .Some(NO_FORMATTER), now)
+        return .None
+    }
+    complete_format_save(move pending, .None)
+}
+
+priv fn is_save_as(edit: PendingLspEdit) -> bool {
+    edit.save is .Some(save) && save.save_as.is_some()
+}
+
+priv fn complete_format_save(
+    move edit: PendingLspEdit,
+    move warning: Option<str>
+) -> Option<red.config.Action> {
+    let PendingLspEdit { save, buffer_id, uri, .. } = move edit
+    let .Some(waiting) = move save else { return .None }
+    .Some(.Language(.CompleteLspFormatSave {
+        buffer_id, uri: move uri, save_as: waiting.save_as.clone(),
+        previous_file: waiting.previous_file.clone(), warning: move warning
+    }))
+}
+
+priv fn rollback_format_save(move edit: PendingLspEdit, move warning: str) -> Option<red.config.Action> {
+    let PendingLspEdit { save, buffer_id, uri, .. } = move edit
+    let .Some(waiting) = move save else { return .None }
+    if waiting.save_as.is_none() { return .None }
+    .Some(.Language(.RestoreLspFormatSave {
+        buffer_id, uri: move uri, previous_file: waiting.previous_file.clone(), warning: move warning
+    }))
+}
+
+/// Writes the document of a save that has waited long enough.
+priv fn complete_lsp_format_save(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    uri: str,
+    save: PendingLspFormatSave,
+    move warning: Option<str>,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let .Some(index) = server_document_index(editor.documents, mut editor.servers, id, uri) else {
+        return cancel_missing_format_save(mut editor, id, services.now)
+    }
+    let result = try editor.documents.buffers[index].write(borrowed(save.save_as), false)
+    if result is .Ok(_) { journal_document_event(mut editor.documents, index, .Save) }
+    let original = SaveIdentity { uri_to_sync: .Some(uri.clone()), rollback_file: save.previous_file.clone() }
+    let plan = SavePlan { warning: move warning, using_lsp: save.save_as.is_some() }
+    finish_save(mut editor, id, move result, .Some(move original), move plan, services, mut step)?
+}
+
+priv fn cancel_missing_format_save(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    now: red.config.NotificationTime
+) {
+    finish_deferred_quit(editor.documents, mut editor.saves, mut editor.notifications, id, false, now)
+    set_legacy_message(mut editor.notifications, .Some(LOST_FORMAT), now.monotonic)
+}
+
+/// The formatter's edits didn't fit the text. Ask once more, and then save without it.
+priv fn retry_lsp_format_save(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    uri: str,
+    move save: PendingLspFormatSave,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let .Some(index) = server_document_index(editor.documents, mut editor.servers, id, uri) else {
+        return cancel_missing_format_save(mut editor, id, services.now)
+    }
+    let again = PendingLspFormatSave {
+        save_as: save.save_as.clone(), previous_file: save.previous_file.clone(), retry_invalid_edits: false
+    }
+    let revision = editor.documents.buffers[index].revision()
+    let edit = PendingLspEdit { save: .Some(move again), buffer_id: id, revision, uri: uri.clone() }
+    let warning = match (try send_format_request(mut editor, index, move edit)) {
+        .Ok(.Some(_)) => return,
+        .Ok(.None) => "format-on-save unavailable; saved unformatted after a stale formatting response",
+        .Err(error) => format_fallback(error.message()),
+    }
+    complete_lsp_format_save(mut editor, id, uri, save, .Some(move warning), services, mut step)?
+}
+
+/// Gives the document its old name back, also at the servers. The caller has already said why.
+priv fn restore_lsp_format_save_identity(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    uri: str,
+    previous_file: Option<str>
+) needs { ServerDocuments } {
+    let .Some(index) = server_document_index(editor.documents, mut editor.servers, id, uri) else { return }
+    editor.documents.buffers[index].file = previous_file.clone()
+    // The caller's message is the one to keep.
+    let _ = (try sync_server_identity(mut editor, .Some(uri.clone()), index)).ok()
+}
+
+/// The formatter's edits couldn't be applied, so the save that waited for them goes on without them.
+priv fn complete_failed_format_save(
+    mut editor: Editor,
+    uri: str,
+    save: PendingLspFormatSave,
+    reason: str,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let .Some(id) = document_with_uri(editor.documents, mut editor.servers, uri) else { return }
+    let warning = format_fallback(reason)
+    complete_lsp_format_save(mut editor, id, uri, save, .Some(move warning), services, mut step)?
+}
+
+priv fn document_with_uri(
+    documents: Documents,
+    mut servers: LanguageServers,
+    uri: str
+) -> Option<red.text.buffer.BufferId> needs { std.sys.Env, std.sys.Fs } {
+    for buffer in documents.buffers {
+        if (try learn_uri(mut servers, buffer)) is .Ok(.Some(known)) && known == uri { return .Some(buffer.id()) }
+    }
+    .None
+}
+
+/// The FormatDocument action. True if it has changed the text already.
+priv fn format_document_action(
+    mut editor: Editor,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let index = active_index(editor.documents)
+    let .Some(name) = editor.documents.buffers[index].file else { return }
+    let file = name.clone()
+    let now = services.now.monotonic
+    let provider = editor.settings.config.formatting.provider
+    if provider != .Lsp {
+        let id = editor.documents.buffers[index].id()
+        match (try format_with_external(mut editor, id, file, services, mut step)) {
+            .Ok(.Applied(name)) => {
+                set_quiet_message(mut editor.notifications, .Some("formatted with $name"), now)
+                return
+            },
+            .Ok(.Unchanged(name)) => {
+                set_quiet_message(mut editor.notifications, .Some("already formatted with $name"), now)
+                return
+            },
+            .Ok(.Unavailable(name)) => if provider == .External {
+                let message = "formatter $name is not installed or not executable"
+                set_legacy_message(mut editor.notifications, .Some(move message), now)
+                return
+            },
+            .Ok(.NotConfigured) => if provider == .External {
+                let message = "no external formatter is configured for this language"
+                set_legacy_message(mut editor.notifications, .Some(move message), now)
+                return
+            },
+            .Err(error) => {
+                set_legacy_message(mut editor.notifications, .Some(error.message.clone()), now)
+                return
+            },
+        }
+    }
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let .Some(uri) = learn_uri(mut editor.servers, buffer)? else { return }
+    let edit = PendingLspEdit { buffer_id: buffer.id(), revision: buffer.revision(), uri: move uri }
+    sync_server_document(mut editor, index, services)?
+    let sent = send_format_request(mut editor, index, move edit) catch { error => fail server_error(error) }
+    if sent.is_none() { set_legacy_message(mut editor.notifications, .Some(NO_FORMATTER), now) }
+}
+
+/// Improvement 1. The paste holds its edits, so their range is known without the old text.
+priv fn wanted_paste_format(
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax,
+    index: u64,
+    edits: [red.text.buffer.Change]
+) -> Option<PasteFormat> needs { red.filetype.Callback } {
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    if !settings.config.formatting.on_paste || !settings.config.lsp.enabled
+        || settings.config.formatting.provider is .External || buffer.file.is_none() { return .None }
+    let range = paste_format_range(buffer, edits)?
+    .Some(PasteFormat {
+        buffer: buffer.id(), revision: buffer.revision(),
+        range: red.lsp.Range {
+            start: red.lsp.position_to_lsp(buffer, range.start), end: red.lsp.position_to_lsp(buffer, range.end)
+        },
+        style: format_style(documents, settings, mut syntax, index)
+    })
+}
+
+/// Asks a server for the format. The answer comes back to paste_format_action.
+priv fn request_paste_format(
+    mut editor: Editor,
+    wanted: PasteFormat
+) needs { ServerDocuments } {
+    let .Some(index) = buffer_index(editor.documents, wanted.buffer) else { return }
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let .Ok(.Some(uri)) = try learn_uri(mut editor.servers, buffer) else { return }
+    if buffer.revision() != wanted.revision
+        || servers_lack(editor.servers, server_file(uri), "textDocument/rangeFormatting") { return }
+    let edit = PendingLspEdit { buffer_id: wanted.buffer, revision: wanted.revision, uri: uri.clone() }
+    // Nobody asked for this, so a failure stays silent, as in Rust red.
+    let _ = (try send_paste_request(mut editor.servers, wanted, move edit)).ok()
+}
+
+priv fn send_paste_request(
+    mut servers: LanguageServers,
+    wanted: PasteFormat,
+    move edit: PendingLspEdit
+) needs { std.sys.Clock } fails { red.lsp.LspError } {
+    let call = red.lsp.document_call(edit.uri, .FormatRange {
+        range: wanted.range, tab_size: wanted.style.tab_size, insert_spaces: wanted.style.insert_spaces
+    })?
+    let _ = servers.manager.send_request(.File(server_file(edit.uri)), move call, task_owner(.FormatPaste(move edit)))?
+}
+
+priv fn paste_format_action(
+    mut editor: Editor,
+    pending: PendingLspEdit,
+    source: red.lsp.LspRequestSource,
+    answer: std.json.Value
+) -> Option<red.config.Action> needs { std.sys.Env, std.sys.Fs } {
+    if answer.is_null() || !server_edit_is_current(mut editor, pending) { return .None }
+    let .Ok(edits) = try red.lsp.text_edits(answer) else { return .None }
+    if edits.is_empty() { return .None }
+    let edit = PendingLspEdit {
+        buffer_id: pending.buffer_id, revision: pending.revision, uri: pending.uri.clone()
+    }
+    .Some(format_edit_action(move edit, "format pasted text", source, move edits))
+}
