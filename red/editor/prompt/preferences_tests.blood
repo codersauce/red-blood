@@ -1,0 +1,230 @@
+// History persistence from src/editor.rs, src/preferences.rs, tests/editing.rs
+// and tests/search_history.rs. Drain real saver jobs at the host boundary.
+namespace red.editor
+
+priv bundle HistoryHost = { SaveTestHost, std.tasks.PoolTasks }
+
+test "command history persists submitted commands across a restart" {
+    provide { HistoryHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let services = save_test_services()
+        let editor = preferences_editor(services, path)?
+        let _ = editor.execute(.App(.Command("persist-me")), services)?
+        save_history_jobs(mut editor)?
+
+        let reopened = preferences_editor(services, path)?
+        assert reopened.prompt.preferences.store.command_history().eq(["persist-me"])
+    }
+}
+
+test "search history keeps misses and invalid patterns but skips cancelled and empty drafts" {
+    provide { HistoryHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let services = save_test_services()
+        let editor = preferences_editor(services, path)?
+        submit_history_search(mut editor, services, .Forward, "alpha")?
+        submit_history_search(mut editor, services, .Backward, "alpha")?
+        submit_history_search(mut editor, services, .Forward, "missing")?
+        submit_history_search(mut editor, services, .Backward, "[")?
+        let _ = editor.execute(.Search(.EnterSearch(.Forward)), services)?
+        let _ = editor.process_editor_event(.Paste("cancelled"), services)?
+        let _ = editor.execute(.Search(.CancelSearch), services)?
+        submit_history_search(mut editor, services, .Backward, "")?
+        submit_history_search(mut editor, services, .Forward, "   ")?
+        save_history_jobs(mut editor)?
+
+        let reopened = preferences_editor(services, path)?
+        assert reopened.prompt.preferences.store.search_history().eq(["alpha", "missing", "[", "   "])
+        assert reopened.prompt.preferences.store.command_history().is_empty()
+        let _ = reopened.execute(.Search(.EnterSearch(.Backward)), services)?
+        for expected in ["   ", "[", "missing", "alpha"] {
+            navigate_search_history(mut reopened, .Previous, services.now.monotonic)
+            assert reopened.search.active_search is .Some(session) && session.draft.text() == expected
+        }
+    }
+}
+
+test "accepted quit keeps history in memory until shutdown" {
+    // src/editor.rs, accepted_quit_defers_history_until_shutdown
+    provide { HistoryHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let services = save_test_services()
+        let editor = preferences_editor(services, path)?
+
+        assert editor.execute(.App(.Command("q")), services)?
+        assert editor.prompt.preferences.store.command_history().eq(["q"])
+        assert editor.take_preferences_job().is_none()
+        assert !std.sys.Fs.exists_os(path)?
+
+        flush_command_history(mut editor.prompt.preferences)
+        save_history_jobs(mut editor)?
+        assert history_store(path).command_history().eq(["q"])
+    }
+}
+
+test "history flushes a rejected q before returning and defers q! until shutdown" {
+    // src/editor.rs, rejected_quit_flushes_history_before_returning_to_editor
+    provide { HistoryHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let services = save_test_services()
+        let editor = preferences_editor(services, path)?
+        current_buffer_mut(mut editor.documents) { buffer => buffer.insert_str(0, 0, "changed") }
+
+        assert !editor.execute(.App(.Command("q")), services)?
+        save_history_jobs(mut editor)?
+        assert history_store(path).command_history().eq(["q"])
+
+        assert editor.execute(.App(.Command("q!")), services)?
+        assert editor.take_preferences_job().is_none()
+        assert history_store(path).command_history().eq(["q"])
+        flush_command_history(mut editor.prompt.preferences)
+        save_history_jobs(mut editor)?
+        assert history_store(path).command_history().eq(["q", "q!"])
+    }
+}
+
+test "history from two editors survives alternating saves to one file" {
+    // Split saved_command_history_reloads_in_order and search_history_reloads_in_order
+    // between two windows which both loaded the empty file (improvement 4).
+    provide { HistoryHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let services = save_test_services()
+        let first = preferences_editor(services, path)?
+        let second = preferences_editor(services, path)?
+        record_command_history(mut first.prompt.preferences, "write")
+        record_search_history(mut second.prompt.preferences, "alpha")
+        save_history_jobs(mut first)?
+        save_history_jobs(mut second)?
+        record_search_history(mut first.prompt.preferences, " beta ")
+        record_command_history(mut second.prompt.preferences, "quit")
+        save_history_jobs(mut first)?
+        save_history_jobs(mut second)?
+
+        let reopened = history_store(path)
+        assert reopened.command_history().eq(["write", "quit"])
+        assert reopened.search_history().eq(["alpha", " beta "])
+    }
+}
+
+test "command and search history each keep the newest 100 entries after restart" {
+    provide { HistoryHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let services = save_test_services()
+        let editor = preferences_editor(services, path)?
+        // Both limit tests in src/preferences.rs append exactly five past the cap.
+        for index in 0..105u64 {
+            record_command_history(mut editor.prompt.preferences, "cmd-$index")
+            record_search_history(mut editor.prompt.preferences, "pattern-$index")
+        }
+        save_history_jobs(mut editor)?
+
+        let reopened = history_store(path)
+        assert reopened.command_history().len() == 100
+        assert reopened.command_history()[0] == "cmd-5"
+        assert reopened.search_history().len() == 100
+        assert reopened.search_history()[0] == "pattern-5"
+        assert reopened.search_history()[99] == "pattern-104"
+    }
+}
+
+test "history starts empty on malformed preferences" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        std.sys.write_text(path.to_str()?, "not json")?
+        let editor = preferences_editor(save_test_services(), path)?
+        assert editor.prompt.preferences.store.load_error().is_some()
+        assert editor.prompt.preferences.store.command_history().is_empty()
+    }
+}
+
+test "loading history removes group and world access to existing preferences" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        std.sys.write_text(path.to_str()?, r#"{"command_history":["write"]}"#)?
+        red.system.file_io.set_test_mode(path.to_str()?, 0o666)?
+        let editor = preferences_editor(save_test_services(), path)?
+        assert editor.prompt.preferences.store.command_history().eq(["write"])
+        assert std.sys.Fs.stat_os(path)?.mode & 0o777 == 0o600
+    }
+}
+
+test "recordings keep history in memory without submitting saves" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let _ = editor.execute(.App(.Command("persist-me")), services)?
+        for pattern in ["", "alpha", "alpha", "   ", "   ", "alpha"] {
+            submit_history_search(mut editor, services, .Forward, pattern)?
+        }
+        flush_command_history(mut editor.prompt.preferences)
+        assert editor.prompt.preferences.store.command_history().eq(["persist-me"])
+        assert editor.prompt.preferences.store.search_history().eq(["alpha", "   ", "alpha"])
+        assert editor.take_preferences_job().is_none()
+    }
+}
+
+priv fn history_store(
+    path: std.path.OsPath
+) -> red.onboarding.preferences.PreferencesStore needs { std.sys.Fs, std.os.Libc } {
+    provide { red.onboarding.preferences.Fs.PrivateRecords } {
+        red.onboarding.preferences.PreferencesStore.load(path)
+    }
+}
+
+priv fn preferences_editor(
+    services: Services,
+    path: std.path.OsPath
+) -> Editor needs { ActionServices } fails { Error } {
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "alpha beta")
+    Editor.test_with_size_and_preferences(
+        services, 80, 24, move red.config.Config.default(), move red.theme.Theme.default(),
+        [move buffer], move history_store(path)
+    )?
+}
+
+priv fn submit_history_search(
+    mut editor: Editor,
+    services: Services,
+    direction: red.config.SearchDirection,
+    pattern: str
+) needs { ActionServices } fails { Error } {
+    let _ = editor.execute(.Search(.EnterSearch(direction)), services)?
+    let _ = editor.process_editor_event(.Paste(pattern.clone()), services)?
+    let _ = editor.execute(.Search(.CommitSearch), services)?
+}
+
+priv fn save_history_jobs(
+    mut editor: Editor
+) needs { SessionStorage, std.tasks.Tasks, std.r#test.Asserts } fails { std.sync.ChannelClosed } {
+    let (saver, worker) = red.system.save.Saver.new<red.onboarding.preferences.Change>()
+    defer red.system.save.Worker.close(move worker)
+    scope {
+        let task = fork {
+            provide { red.onboarding.preferences.Fs.PrivateRecords } { worker.run() }
+        }
+        defer std.tasks.Task.join_ok(move task)
+        defer {
+            let failures = red.system.save.Saver.finish(move saver)?
+            assert failures.is_empty()
+        }
+        while editor.take_preferences_job() is .Some(request) {
+            let _ = saver.submit(move request.job)?
+        }
+    }
+}
