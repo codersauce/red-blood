@@ -31,7 +31,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **I build the Markdown view (`red/ui/markdown`),** which the plan has in phase 6, because panels need it first. Agreed with the second session.
 
 - **`red.color.is_light("#€€")` won't end the port.** Rust red cuts such a text in the middle of a character and ends. The port answers as for any text that isn't a color.
-- **Clicks in a conversation will hit what's drawn.** Improvement 24 asks for that. Rust red counts differently when a row of shortcuts, the session picker or a preview is on the screen. Where a recording shows the old place, I'll fix the recorder's copy of red, as the patch for the scroll margins does, and list it here.
+- **Clicks in a conversation will hit what's drawn.** Improvement 24 asks for that. Rust red counts differently when a row of shortcuts, the session picker or a preview is on the screen. A click on a margin, a divider or the row of hints still focuses the pane, as in red. Where a recording shows the old place, I'll fix the recorder's copy of red, as the patch for the scroll margins does, and list it here.
 - **Code keeps its colors when a picker closes.** Rust red forgets them for the conversation behind the picker, because it swaps the text but not the colors. Improvement 24 asks for one view that's swapped as a whole, which fixes it.
 
 ## Questions for you
@@ -45,15 +45,15 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | A. Host calls | 17,630 calls | done | done | done, all calls pass |
 | B. The Lua host | with D | done | done | done, 67 of 68 tests pass and the last needs D |
 | C. Sources, metadata | Rust's tests | done | done | done |
-| D. Registry | 120 walks | done | done | running |
+| D. Registry | 120 walks | done | done | all walks pass, 7 of 43 tests in question |
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
 | G. Programs | Rust's tests | done | done | done |
-| I. Panels | 96 walks | done | 118 from Rust done, the walks later | four of seven parts done, the others running |
+| I. Panels | 96 walks | done | 125 from Rust done, the walks running | done, all 125 tests pass |
 | Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | done, all renderings pass |
 | J. Workspaces | 48 walks | done | done | done, all walks pass |
-| H. JSON-RPC plugins | 2,235 requests | done | done | next |
-| K. Tools for authors | 2,017 commands | running | - | - |
+| H. JSON-RPC plugins | 2,235 requests | done | done | running |
+| K. Tools for authors | 2,017 commands | done | running | - |
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.
 - Full checks on b00ddc1: 2,210 of 2,369 tests in `red` pass, and the other 159 stop at `todo.port` in `red/plugin`. All other packages pass. `tools/play-recordings` couldn't build, because test helpers were in files that a normal build includes. Fixed since. The same checks run again on 0edf1ad, this time with Linux.

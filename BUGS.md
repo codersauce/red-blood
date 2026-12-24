@@ -326,6 +326,11 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/panel.rs:2318` | While an answer streams in, a real `▌` at its end can't be selected or copied. The port does the same. |
 | `src/plugin/panel.rs:1946` | In a picker, an empty message from an agent with the ID `session-browser:group:` leaves a search range past the end. Nothing in red makes one. The port does the same. |
 | `src/plugin/panel.rs:6345,6423,7681` | In panels one column wide or one row high, a search prefix, the line under the title or the text of the prompt is drawn into the neighboring window. The port only does the first. |
+| `src/plugin/panel.rs:2853,4800` | In a conversation, `tb` and then `;` on `abb` doesn't move, because the search finds the `b` that it stands in front of. Vim goes on to the next one. The port does the same as red. |
+| `src/plugin/panel.rs:2913` | In a conversation, `w` on `a` with `b c` on the next line skips the `b`, because line ends don't separate words there. The port does the same. |
+| `src/plugin/panel.rs:5547` | The search in a panel with rows can have its own prefix. With one that's wider than a cell, such as `>>`, the cursor stands too far left. The port does the same. |
+| `src/plugin/panel.rs:5713` | A click into the session picker's search counts cells as characters. After a wide character such as `界` the cursor lands too far right. The port does the same. |
+| `src/editor.rs:9837`, `src/plugin/registry.rs:1716`, `src/plugin/rpc_commands.rs:86` | A JSON-RPC plugin starts a command in file A, and you switch to file B, which has the same revision number. If the plugin's edit without a target and the command's result arrive together, B can get the edit. Read in the code, not tried. The port keeps the order. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 

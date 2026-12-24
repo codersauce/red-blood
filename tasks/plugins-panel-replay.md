@@ -14,7 +14,7 @@ check: blood check && blood lint red/plugin && blood build red -o /tmp/plugins-p
 - Split the walks over eight `test` blocks, so that they run at the same time. Each checks how many steps it played. A failure names the walk, the step and the first difference, and prints the steps since the panels were last created or restored, short enough to read.
 - All files are tests or helpers for tests, so their names end in `_tests.blood`.
 
-Improvement 24 in `IMPROVEMENTS.md` is included, and no other one. Clicks, drags and links ask for what's drawn, so some of Rust's recorded answers will differ on purpose, such as clicks into a row of shortcuts, a picker's header or a margin. **Don't leave these out and don't accept them in the test.** Let them fail.
+Improvement 24 in `IMPROVEMENTS.md` is included, and no other one. Clicks, drags and links ask for what's drawn, so some of Rust's recorded answers will differ on purpose, such as clicks into a row of shortcuts or a picker's header. A click on a margin, a divider or the row of hints focuses the pane as in Rust, but it hits no button and no tab. **Don't leave these out and don't accept them in the test.** Let them fail.
 
 **Your reply matters as much as the code.** Group all differences by cause. For each cause, give the walk, the step, the smallest version, both results, the Rust line and the Blood line, and say which of these it is:
 
