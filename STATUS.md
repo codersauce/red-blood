@@ -8,7 +8,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
 - **In `red/editor`, several jobs at the same time.** Each owns its files and connects them with a few lines in shared ones, mostly in `events/`, `rendering/`, `input/`, `actions/dispatch.blood` and `service_background.blood`:
-  - `red/program.blood`, `red/program_hosts.blood` (new), `run_loop.blood`: starting the child programs, pickers and the workspace search. With Ada for review.
+  - `red/program.blood`, `red/program_hosts.blood`, `run_loop.blood`: starting the child programs, pickers and the workspace search. Reviewed, about to be merged.
   - `theme_browser.blood`
   - merged: pickers, the command palette and the status line's layout, message history and problems in the settings, shell commands, folder listings, Git counts and opening links, diagnostics from Port syntax, macros, comments, the mouse, multiple cursors, `:s`, resizing panes, child programs (`Services.children`), keyboard shortcuts and key hints, completion in the prompt, workspace search
 

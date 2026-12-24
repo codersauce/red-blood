@@ -776,6 +776,7 @@ From steps 3c and 3d:
 - After Insert mode, an arrow key and Escape on an indented line that's still empty, the indentation stays. Rust red crashes there (`BUGS.md`, top).
 - After changing a selected word with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the character behind it. At the end of a line that's the line break, and `d` then joins two lines (`BUGS.md`).
 - After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
+- A settings folder that is a link to a name that isn't UTF-8 (only possible on Linux) can't hold sessions, because Blood's `Fs` can't resolve such a link. Rust red can.
 - A few view and cursor differences after random editing keys are listed in `STATUS.md`. They get fixed at the start of phase 4.
 - Completion needs `pkg/skim` to ignore case even if the query has capitals. `pkg/skim` can't do that yet, so phase 6 adds it.
 
