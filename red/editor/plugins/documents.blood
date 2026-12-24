@@ -71,13 +71,46 @@ pub struct PluginDocumentError {
     pub message: str
 }
 
+priv struct PluginMutationState {
+    priv saved: Option<ActiveBufferView>
+    priv resume: bool
+}
+
+// The input index preserves the order of insertions at the same position.
+@derive(Copy, Eq, Ord)
+priv struct PreparedPluginEdit {
+    priv start: u64
+    priv end: u64
+    priv index: u64
+}
+
 /// Improvement 22. Resolve the target and optional selection, then check the byte
 /// limit before copying text. Adapters decide which fields and revision encoding to return.
 pub fn plugin_document_snapshot(
     editor: Editor,
     request: PluginDocumentRead
 ) -> PluginDocumentView fails { PluginDocumentError } {
-    fail todo.port<PluginDocumentError>("src/editor.rs:24259 plugin_document_snapshot")
+    let index = resolve_plugin_document(editor, request.target)?
+    let .Some(buffer) = editor.documents.buffers.get_view(index) else {
+        fail PluginDocumentError { problem: .Internal, message: "document buffer disappeared" }
+    }
+    let range: Option<red.text.undo.TextRange> = if request.include_selection { plugin_selection_range(editor, index)? } else { .None }
+    if request.max_bytes is .Some(limit) && buffer.byte_len() >= limit {
+        fail PluginDocumentError {
+            problem: .TooLarge,
+            message: "red/DocumentSnapshot response exceeds the $limit-byte RPC frame limit"
+        }
+    }
+    let selection: Option<PluginDocumentSelection> = if range is .Some(selected) {
+        .Some(PluginDocumentSelection { range: selected, text: buffer.text_in_range(selected) })
+    } else { .None }
+    PluginDocumentView {
+        document_id: buffer.id(),
+        document: red.plugin.DocumentSnapshot {
+            buffer_index: index, path: buffer.file.clone(), revision: buffer.revision(), text: buffer.contents()
+        },
+        selection: move selection
+    }
 }
 
 /// Improvement 22. Reject empty Lua edits before switching. Check revision, exact
@@ -90,7 +123,32 @@ pub fn apply_plugin_document_transaction(
     move transaction: PluginDocumentTransaction,
     services: Services
 ) -> PluginDocumentCommit needs { ActionServices } fails { PluginDocumentError } {
-    fail todo.port<PluginDocumentError>("src/editor.rs:25384 apply_plugin_document_transaction")
+    if transaction.focus is .Select && transaction.edits.is_empty() {
+        fail rejected_plugin_edit("document transaction contains no edits")
+    }
+    let state = begin_plugin_mutation(mut editor, transaction.target, transaction.focus,
+        .Some(transaction.expected_revision))?
+    defer finish_plugin_mutation(mut editor, state)
+    let index = active_index(editor.documents)
+    let id = current_buffer(editor.documents).id()
+    let commit = with_document_edit(mut editor, id, .Siblings) { mut target =>
+        if transaction.focus is .Preserve(_) {
+            let _ = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+        }
+        let buffer = current_buffer(target.documents)
+        let prepared = prepare_plugin_edits(buffer, transaction.edits)?
+        if buffer.is_read_only() || buffer.directory.is_some() {
+            let _ = note_readonly_text_edit(target.documents, mut target.notifications, services.now.monotonic)
+            fail rejected_plugin_edit("document transaction made no changes")
+        }
+        // A nested begin would keep the user's attribution and commit their pending input.
+        if transaction.focus is .Select {
+            let _ = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+        }
+        commit_plugin_edits(mut target, index, transaction, prepared)?
+    }?
+    publish_plugin_edit(mut editor, services)?
+    move commit
 }
 
 /// Improvement 22. Require the latest ID and matching plugin origin. Replay under
@@ -100,7 +158,25 @@ pub fn undo_plugin_document_transaction(
     request: PluginDocumentUndo,
     services: Services
 ) -> u64 needs { ActionServices } fails { PluginDocumentError } {
-    fail todo.port<PluginDocumentError>("src/editor.rs:25458 undo_plugin_document_transaction")
+    let state = begin_plugin_mutation(mut editor, request.target, request.focus, .None)?
+    defer finish_plugin_mutation(mut editor, state)
+    let id = current_buffer(editor.documents).id()
+    let index = active_index(editor.documents)
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        if request.focus is .Preserve(_) {
+            let _ = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+        }
+        check_plugin_undo(current_buffer(target.documents), request)?
+        if request.focus is .Select {
+            let _ = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+        }
+        replay_transaction(mut target.documents, target.settings, mut target.syntax, mut target.layout,
+            mut target.screen, mut target.marks, mut target.input, target.selection,
+            mut target.notifications, .Undo, services.now)
+    }?
+    publish_plugin_edit(mut editor, services)?
+    let _ = settle_editor_view(mut editor)
+    current_buffer(editor.documents).revision()
 }
 
 /// Improvement 22. Match a literal or absolutized open path and verify any stable ID.
@@ -109,5 +185,215 @@ priv fn plugin_document_index(
     target: PluginDocumentTarget,
     cwd: Option<view str>
 ) -> u64 fails { PluginDocumentError } {
-    fail todo.port<PluginDocumentError>("src/editor.rs:24212 plugin_document_index")
+    let index = active_index(documents)
+    if target.document_id is .Some(id) {
+        let .Some(found) = buffer_index(documents, id) else {
+            fail PluginDocumentError { problem: .Unavailable, message: "document_id is no longer open" }
+        }
+        index = found
+    }
+    let .Some(path) = target.path else { return index }
+    let requested = plugin_absolute_path(path, cwd) ?? path.clone()
+    for slot in 0..buffer_count(documents) {
+        let .Some(candidate) = documents.buffers[slot].file else { continue }
+        if candidate != path {
+            let .Some(absolute) = plugin_absolute_path(candidate, cwd) else { continue }
+            if absolute != requested { continue }
+        }
+        if target.document_id.is_some() && slot != index {
+            fail PluginDocumentError {
+                problem: .InvalidTarget, message: "path and document_id refer to different documents"
+            }
+        }
+        return slot
+    }
+    fail PluginDocumentError { problem: .Unavailable, message: "document is not open in Red: $path" }
+}
+
+priv fn plugin_absolute_path(path: str, cwd: Option<view str>) -> Option<str> {
+    if path.starts_with("/") { return .Some(std.path.normalize(path)) }
+    if cwd is .Some(directory) { return .Some(std.path.normalize(std.path.join(directory.to_owned(), path))) }
+    .None
+}
+
+priv fn resolve_plugin_document(editor: Editor, target: PluginDocumentTarget) -> u64 fails { PluginDocumentError } {
+    if target.path.is_none() { return plugin_document_index(editor.documents, target, .None)? }
+    let cwd = editor.git.working_directory.to_str_lossy()
+    plugin_document_index(editor.documents, target, plugin_request_cwd(cwd))?
+}
+
+priv fn plugin_request_cwd(cwd: str) -> Option<view str> from { cwd } {
+    if cwd.starts_with("/") { .Some(cwd) } else { .None }
+}
+
+priv fn plugin_selection_range(
+    editor: Editor,
+    index: u64
+) -> Option<red.text.undo.TextRange> fails { PluginDocumentError } {
+    if index != active_index(editor.documents) { return .None }
+    if has_multi_cursor_selections(editor.documents, editor.screen, editor.multi_cursor) {
+        fail rejected_plugin_edit("red/DocumentSnapshot does not support multiple selections")
+    }
+    let .Some((mode, rect)) = plugin_visual_selection(editor) else { return .None }
+    if mode is .VisualBlock {
+        fail rejected_plugin_edit("red/DocumentSnapshot does not support block selections")
+    }
+    if mode is .VisualLine {
+        let end = if rect.y1 < current_buffer(editor.documents).len() {
+            red.text.undo.TextPosition.new(rect.y1 + 1, 0)
+        } else {
+            red.text.undo.TextPosition.new(rect.y1, line_character_len(editor.documents, rect.y1))
+        }
+        return .Some(red.text.undo.TextRange.new(red.text.undo.TextPosition.new(rect.y0, 0), end))
+    }
+    assert mode is .Visual
+    let start = grapheme_to_char_on_line(editor.documents, rect.x0, rect.y0)
+    let end = visual_selection_end_position(editor.documents, rect.x1, rect.y1)
+    .Some(red.text.undo.TextRange.new(red.text.undo.TextPosition.new(rect.y0, start), end))
+}
+
+priv fn plugin_visual_selection(editor: Editor) -> Option<(red.editing.Mode, Rect)> {
+    if editor.selection.selection is .Some(rect) && is_visual(editor.input.mode) {
+        return .Some((editor.input.mode, rect))
+    }
+    let buffer = current_buffer(editor.documents)
+    let id = buffer.id()
+    let saved = editor.marks.last_visual_selections.lookup(id)?
+    let left = named_mark(editor.marks, id, std.text.Char('<'))?
+    let right = named_mark(editor.marks, id, std.text.Char('>'))?
+    let start = point_for_text_position(editor.documents, buffer.char_idx_to_position(left.char_index))
+    let end = point_for_text_position(editor.documents, buffer.char_idx_to_position(right.char_index))
+    .Some((saved.mode, selection_rect(start.x, start.y, end.x, end.y)))
+}
+
+priv fn begin_plugin_mutation(
+    mut editor: Editor,
+    target: PluginDocumentTarget,
+    focus: PluginDocumentFocus,
+    expected_revision: Option<u64>
+) -> PluginMutationState needs { ActionServices } fails { PluginDocumentError } {
+    let index = resolve_plugin_document(editor, target)?
+    let inactive = index != active_index(editor.documents)
+    if inactive && focus is .Select {
+        let id = editor.documents.buffers[index].id().as_u64()
+        let step = begin_action(editor, .Files(.OpenBufferById(id)), false)
+        set_current_buffer(mut editor, index, mut step)
+        note_change(mut editor.changes, step.damage)
+        let _ = settle_editor_view(mut editor)
+    }
+    if focus is .Preserve(false) && inactive && target.document_id.is_some() {
+        fail rejected_plugin_edit("document_id is not the current document")
+    }
+    let revision = editor.documents.buffers[index].revision()
+    if expected_revision is .Some(expected) && expected != revision {
+        fail PluginDocumentError {
+            problem: .RevisionChanged, message: "document revision changed: expected $expected, found $revision"
+        }
+    }
+    let resume = transaction_active(current_buffer(editor.documents))
+    if focus is .Select { return PluginMutationState { saved: .None, resume } }
+
+    let saved = active_buffer_view(editor.documents, editor.screen)
+    if inactive {
+        select_buffer_without_history(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, index)
+    }
+    PluginMutationState { saved: .Some(saved), resume }
+}
+
+priv fn finish_plugin_mutation(mut editor: Editor, state: PluginMutationState) needs { ActionServices } {
+    if state.saved is .Some(saved) {
+        restore_active_view(mut editor.documents, editor.settings, editor.input.mode, mut editor.syntax,
+            mut editor.layout, editor.selection, mut editor.screen, saved)
+    }
+    if state.resume && is_insert(editor.input.mode) && !transaction_active(current_buffer(editor.documents)) {
+        let index = active_index(editor.documents)
+        let id = current_buffer(editor.documents).id()
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            resume_insert_transaction(mut target.documents.buffers[index], target.screen, target.input.mode, true)
+        }
+    }
+    if state.saved.is_some() {
+        let _ = settle_editor_view(mut editor)
+        note_change(mut editor.changes, .Everything)
+    }
+}
+
+priv fn prepare_plugin_edits(
+    buffer: red.text.buffer.Buffer,
+    edits: [red.plugin.DocumentEdit]
+) -> Vec<PreparedPluginEdit> fails { PluginDocumentError } {
+    if edits.is_empty() { fail rejected_plugin_edit("document transaction contains no edits") }
+    let prepared: Vec<PreparedPluginEdit> = Vec.with_capacity(edits.len())
+    for index in 0..edits.len() {
+        let edit: view red.plugin.DocumentEdit = edits[index]
+        let start = buffer.position_to_char_idx(edit.range.start)
+        let end = buffer.position_to_char_idx(edit.range.end)
+        // Position conversion clamps. Both endpoints must round-trip exactly.
+        if buffer.char_idx_to_position(start) != edit.range.start || buffer.char_idx_to_position(end) != edit.range.end {
+            fail rejected_plugin_edit("document edit range is out of bounds")
+        }
+        if start > end { fail rejected_plugin_edit("document edit range is reversed") }
+        if edit.expected_text is .Some(expected) {
+            let assert .Some(original) = buffer.contents_snapshot().get_slice(start, end)
+            if !original.eq_str(expected) { fail rejected_plugin_edit("document edit preimage no longer matches") }
+        }
+        prepared.push(PreparedPluginEdit { start, end, index })
+    }
+    prepared.sort()
+    for i in 1..prepared.len() {
+        if prepared[i - 1].end > prepared[i].start {
+            fail rejected_plugin_edit("document transaction contains overlapping edits")
+        }
+    }
+    move prepared
+}
+
+priv fn commit_plugin_edits(
+    mut editor: Editor,
+    index: u64,
+    transaction: PluginDocumentTransaction,
+    prepared: [PreparedPluginEdit]
+) -> PluginDocumentCommit needs { TransactionServices } fails { PluginDocumentError } {
+    begin_transaction_with_origin(mut editor.documents.buffers[index], editor.screen,
+        transaction.label.clone(), .Plugin(transaction.owner.clone()))
+    let remaining = prepared.len()
+    while remaining > 0 {
+        remaining -= 1
+        let edit = prepared[remaining]
+        let _ = replace_scalars(mut editor.documents.buffers[index], mut editor.marks, mut editor.screen,
+            edit.start, edit.end, transaction.edits[edit.index].text)
+    }
+    if !commit_transaction(mut editor.documents.buffers[index], cursor_snapshot(editor.screen)) {
+        fail rejected_plugin_edit("document transaction made no changes")
+    }
+    let buffer = current_buffer(editor.documents)
+    let .Some(latest) = buffer.undo_history().latest_transaction() else {
+        fail PluginDocumentError { problem: .Internal, message: "document transaction was not recorded" }
+    }
+    PluginDocumentCommit { transaction_id: latest.id.clone(), revision: buffer.revision() }
+}
+
+priv fn check_plugin_undo(
+    buffer: red.text.buffer.Buffer,
+    request: PluginDocumentUndo
+) fails { PluginDocumentError } {
+    let .Some(latest) = buffer.undo_history().latest_transaction() else {
+        fail rejected_plugin_edit("document has no transaction to undo")
+    }
+    let pending = buffer.undo_history().active_transaction() is .Some(step) && !step.is_empty()
+    if latest.id != request.transaction_id || pending {
+        fail rejected_plugin_edit("plugin transaction is no longer the document's latest change")
+    }
+    if latest.origin is .Plugin(name) && name == request.owner { return }
+    fail rejected_plugin_edit("plugin cannot undo a transaction owned by another actor")
+}
+
+priv fn publish_plugin_edit(mut editor: Editor, services: Services) needs { ActionServices } fails { PluginDocumentError } {
+    flush_change_notification(mut editor, services) catch {
+        Error { message } => fail PluginDocumentError { problem: .Internal, message: move message }
+    }
+}
+
+priv fn rejected_plugin_edit(move message: str) -> PluginDocumentError {
+    PluginDocumentError { problem: .Rejected, message: move message }
 }
