@@ -24,12 +24,33 @@ pub fn apply_file_operation(
     operation: std.json.Value,
     documents: [str]
 ) -> FileOperationOutcome needs { Operations } {
-    todo.port("src/plugin/filesystem.rs:27 apply_file_operation")
+    apply_file_operation_inner(root, operation, documents) catch { error => failed(error) }
+}
+
+priv fn apply_file_operation_inner(
+    workspace: std.path.OsPath,
+    operation: std.json.Value,
+    documents: [str]
+) -> FileOperationOutcome needs { Operations } fails { Error } {
+    let root = canonical(workspace) catch { Error { .. } => fail Error { message: "workspace root is unavailable" } }
+    let kind = required_string(operation, "kind")?
+    match kind {
+        "create" | "create_file" | "create_directory" => create(root, kind, operation)?,
+        "rename" | "move" => transfer(root, operation, false, open_entries(workspace, documents))?,
+        "copy" => transfer(root, operation, true, [])?,
+        "trash" | "delete" => remove(root, operation, kind == "trash", open_entries(workspace, documents))?,
+        "restore" | "undo_trash" => restore_paths(root, operation)?,
+        "stat" => stat_path(root, operation)?,
+        _ => fail Error { message: "unsupported file operation `$kind`" },
+    }
 }
 
 /// Error payload with empty change lists. No rollback.
 priv fn failed(error: Error) -> FileOperationOutcome {
-    todo.port("src/plugin/filesystem.rs:34 failed")
+    let payload = std.json.object()
+    payload.push("ok", .Bool(false))
+    payload.push("error", .Str(error.message.clone()))
+    FileOperationOutcome { payload: payload.finish() }
 }
 
 /// Expand first. For each spelling resolve, refuse root, reject duplicates
@@ -40,7 +61,41 @@ priv fn create(
     kind: str,
     operation: std.json.Value
 ) -> FileOperationOutcome needs { Paths } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:60 create")
+    let expanded = expand_braces(required_string(operation, "path")?)?
+    if expanded.is_empty() { fail Error { message: "file name is empty" } }
+
+    let destinations: Vec<(std.path.OsPath, bool)> = []
+    let names: Set<std.path.OsPath> = []
+    for path in expanded {
+        let end = path.len()
+        while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+        let entry = workspace_entry(root, path[..end])?
+        refuse_root(root, entry.path)?
+        if !names.insert(move entry.resolved) {
+            fail Error { message: "${display_relative(root, entry.path)} appears more than once in the expanded path" }
+        }
+        require_unused(entry.path)?
+        let directory = kind == "create_directory" || (kind == "create" && end < path.len())
+        destinations.push((move entry.path, directory))
+    }
+
+    let created: Vec<str> = []
+    for (destination, directory) in destinations {
+        if directory {
+            create_directories(destination)?
+        } else {
+            let .Some(parent) = destination.parent() else { fail Error { message: "file destination has no parent" } }
+            create_directories(std.path.OsPath.from_bytes(parent))?
+            let fd = std.sys.Fs.open_mode_os(destination, .CreateNew, 0o666) catch {
+                std.sys.IoError { .. } => fail Error { message: "could not create ${destination.to_str_lossy()}" }
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        created.push(display_relative(root, destination))
+    }
+    let payload = success()
+    payload.push("created", path_list(move created))
+    FileOperationOutcome { payload: payload.finish() }
 }
 
 /// Resolve both, refuse roots, check source and vacancy, reject containment
@@ -53,11 +108,154 @@ priv fn transfer(
     copy: bool,
     open: [Entry]
 ) -> FileOperationOutcome needs { Transfers } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:158 transfer")
+    let source = workspace_entry(root, required_string(operation, "source")?)?
+    let destination = workspace_entry(root, required_string(operation, "destination")?)?
+    refuse_root(root, source.path)?
+    refuse_root(root, destination.path)?
+    require_existing(source.resolved)?
+    require_unused(destination.resolved)?
+    if within(destination, source).is_some() { fail Error { message: INTO_SELF } }
+
+    let .Some(bytes) = destination.resolved.parent() else { fail Error { message: "destination has no parent" } }
+    let parent = std.path.OsPath.from_bytes(bytes)
+    let metadata = std.sys.Fs.stat_os(source.resolved) catch { e => fail file_error(e.kind) }
+    if metadata.kind == .Dir { check_ancestors(source.resolved, parent)? }
+    create_directories(parent)?
+
+    let from = display_relative(root, source.path)
+    let to = display_relative(root, destination.path)
+    let renames: Vec<(std.path.OsPath, std.path.OsPath)> = []
+    if copy {
+        let staging = staging_directory(parent)?
+        defer discard_staging(staging)
+        let staged = staging.join_str("entry")
+        copy_path(source.resolved, staged) catch {
+            Error { .. } => fail Error { message: "could not copy $from to $to" }
+        }
+        red.system.file_io.rename_new(staged, destination.resolved) catch {
+            std.sys.IoError { .. } => fail Error { message: "could not copy $from to $to" }
+        }
+    } else {
+        red.system.file_io.rename_new(source.resolved, destination.resolved) catch {
+            std.sys.IoError { .. } => fail Error { message: "could not move $from to $to" }
+        }
+        renames = moved_entries(source, destination, open)
+    }
+    let payload = success()
+    payload.push("source", .Str(move from))
+    payload.push("destination", .Str(move to))
+    FileOperationOutcome { payload: payload.finish(), renames: move renames }
 }
 
 /// Copy links as links and set permissions after contents. A partial tree
 /// belongs to transfer's staging directory until cleanup.
 priv fn copy_path(source: std.path.OsPath, destination: std.path.OsPath) needs { Inspection } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:513 copy_path")
+    let metadata = std.sys.Fs.stat_os(source) catch { e => fail file_error(e.kind) }
+    if metadata.kind == .Symlink {
+        EntryFiles.copy_link(source, destination)?
+        return
+    }
+    if metadata.kind == .File {
+        if destination.parent() is .Some(parent) { create_directories(std.path.OsPath.from_bytes(parent))? }
+        copy_file(source, destination) catch { e => fail file_error(e.kind) }
+    } else {
+        create_directories(destination)?
+        for name in EntryFiles.children(source)? {
+            copy_path(source.join_path(name), destination.join_path(name))?
+        }
+    }
+    EntryFiles.set_permissions(destination, metadata.mode)?
+}
+
+priv const INTO_SELF: str = "cannot copy or move an item into itself"
+
+priv fn check_ancestors(source: std.path.OsPath, parent: std.path.OsPath) needs { Paths } fails { Error } {
+    let ancestor = parent.clone()
+    loop {
+        if red.system.utils.same_file_path(source, ancestor) { fail Error { message: INTO_SELF } }
+        let .Some(next) = ancestor.parent() else { break }
+        ancestor = std.path.OsPath.from_bytes(next)
+    }
+}
+
+priv fn moved_entries(
+    source: Entry,
+    destination: Entry,
+    open: [Entry]
+) -> Vec<(std.path.OsPath, std.path.OsPath)> {
+    let renames = [(source.path.clone(), destination.path.clone())]
+    for doc in open {
+        if path_under(doc.path, source.path) { continue }
+        if within(doc, source) is .Some(suffix) {
+            let target = if suffix.is_empty() { destination.path.clone() } else { destination.path.join_path(suffix) }
+            renames.push((doc.path.clone(), move target))
+        }
+    }
+    renames
+}
+
+priv fn create_directories(path: std.path.OsPath) needs { Paths } fails { Error } {
+    make_directories(path) catch {
+        std.sys.IoError { .. } => fail Error { message: "could not create ${path.to_str_lossy()}" }
+    }
+}
+
+priv fn make_directories(path: std.path.OsPath) needs { Paths } fails { std.sys.IoError } {
+    if (try std.sys.Fs.stat_follow_os(path)) is .Ok(st) && st.kind == .Dir { return }
+    if path.parent() is .Some(parent) { make_directories(std.path.OsPath.from_bytes(parent))? }
+    std.sys.Fs.create_dir_os(path) catch {
+        e => {
+            if e.kind != .Exists || !is_directory(path) { fail e }
+        },
+    }
+}
+
+// Exclusive mkdir owns the staging name. Retry collisions without touching the existing entry.
+priv fn staging_directory(parent: std.path.OsPath) -> std.path.OsPath needs { Paths } fails { Error } {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    loop {
+        let (_, seed) = std.sys.Fs.temp_seed("entry")
+        let nonce = seed
+        let name = ".tmp"
+        for _ in 0..6 {
+            let i = nonce % alphabet.len()
+            name.push(alphabet[i..i + 1])
+            nonce /= alphabet.len()
+        }
+        let path = parent.join_str(name)
+        match (try std.sys.Fs.create_dir_mode_os(path, 0o700)) {
+            .Ok(_) => return path,
+            .Err(e) => {
+                if e.kind != .Exists {
+                    fail Error { message: "${file_error(e.kind).message} at path ${std.json.encode(path.to_str_lossy())}" }
+                }
+            },
+        }
+    }
+}
+
+// TempDir's destructor ignores cleanup errors, including read-only subtrees.
+priv fn discard_staging(path: std.path.OsPath) needs { Paths } {
+    remove_path(path) catch { Error { .. } => return }
+}
+
+priv fn copy_file(
+    source: std.path.OsPath,
+    destination: std.path.OsPath
+) needs { Paths } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open_os(source, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open_mode_os(destination, .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move output)
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(input, mut bytes)? > 0 {
+        std.sys.Fs.write_all(output, bytes)?
+        bytes.clear()
+    }
+}
+
+priv fn path_list(move paths: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for path in move paths { values.push(.Str(move path)) }
+    .List(move values.items)
 }

@@ -19,6 +19,8 @@ priv struct Entry {
 pub shareable service EntryFiles {
     /// Read the final link itself. Failure changes nothing.
     fn metadata(path: std.path.OsPath) -> (std.sys.Stat, Option<std.time.Timestamp>) fails { Error }
+    /// Preserve raw names even inside a directory whose own name is not UTF-8.
+    fn children(path: std.path.OsPath) -> Vec<std.path.OsPath> fails { Error }
     /// Copy a link without following it. Failure leaves the source intact.
     fn copy_link(source: std.path.OsPath, destination: std.path.OsPath) fails { Error }
     /// Failure leaves the staged entry with its previous permissions.
@@ -27,19 +29,36 @@ pub shareable service EntryFiles {
 
 pub layer EntryFiles.Live: EntryFiles needs { std.sys.Fs, std.os.Libc } {
     fn metadata(path: std.path.OsPath) -> (std.sys.Stat, Option<std.time.Timestamp>) fails { Error } {
-        fail todo.port<Error>("src/plugin/filesystem.rs:364 stat_path")
+        let st = std.os.lstat_bytes(path.view_of()) catch { e => fail native_error(e) }
+        (std.sys.stat_meta(st), birth_time(path, st))
+    }
+
+    fn children(path: std.path.OsPath) -> Vec<std.path.OsPath> fails { Error } {
+        let dir = std.os.DirFd.open_dir_nofollow_bytes(path.view_of()) catch { e => fail native_error(e) }
+        defer std.os.DirFd.close_quiet(move dir)
+        let cursor = std.os.DirCursor.new()
+        let bytes = std.bytes.Bytes.new()
+        let names: Vec<std.path.OsPath> = []
+        loop {
+            let next = cursor.next(dir, mut bytes, 32768) catch { e => fail native_error(e) }
+            let .Some(item) = next else { break }
+            names.push(std.path.OsPath.from_bytes(bytes.view_range(item.name_off, item.name_off + item.name_len)))
+        }
+        names
     }
 
     fn copy_link(source: std.path.OsPath, destination: std.path.OsPath) fails { Error } {
-        fail todo.port<Error>("src/plugin/filesystem.rs:543 create_symlink")
+        copy_raw_link(source, destination) catch { e => fail native_error(e) }
     }
 
     fn set_permissions(path: std.path.OsPath, mode: u16) fails { Error } {
-        fail todo.port<Error>("src/plugin/filesystem.rs:513 copy_path")
+        let fd = std.sys.Fs.open_os(path, .ReadNonBlockNoFollow) catch { e => fail file_error(e.kind) }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, (mode & 0o7777).to_u32()) catch { e => fail file_error(e.kind) }
     }
 }
 
-pub bundle Paths = { std.sys.Fs }
+pub bundle Paths = { std.sys.Fs, trash.Unix }
 pub bundle Inspection = { Paths, EntryFiles }
 
 /// Read-only. Preserve the logical spelling in the payload.
@@ -47,31 +66,74 @@ priv fn stat_path(
     root: std.path.OsPath,
     operation: std.json.Value
 ) -> FileOperationOutcome needs { Inspection } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:364 stat_path")
+    let entry = workspace_entry(root, required_string(operation, "path")?)?
+    let path = display_relative(root, entry.path)
+    let (metadata, created) = EntryFiles.metadata(entry.path) catch {
+        Error { .. } => fail Error { message: "could not inspect $path" }
+    }
+    let kind = match metadata.kind {
+        .Symlink => "symlink",
+        .Dir => "directory",
+        .File | .Other => "file",
+    }
+    let payload = success()
+    payload.push("path", .Str(move path))
+    payload.push("kind", .Str(move kind))
+    payload.push("size", std.json.Value.from_u64(metadata.len))
+    payload.push("readonly", .Bool(metadata.mode & 0o222 == 0))
+    payload.push("modified_ms", milliseconds(.Some(metadata.modified)))
+    payload.push("created_ms", milliseconds(created))
+    FileOperationOutcome { payload: payload.finish() }
 }
 
 /// Resolve the nearest existing parent, then canonicalize an existing non-link leaf.
 priv fn new_entry(move path: std.path.OsPath) -> Entry needs { Paths } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:123 new")
+    let .Some(first) = path.parent() else { fail Error { message: "entry has no parent" } }
+    let parent = std.path.OsPath.from_bytes(first)
+    while absent(parent) {
+        let .Some(next) = parent.parent() else { fail Error { message: "path has no existing ancestor" } }
+        parent = std.path.OsPath.from_bytes(next)
+    }
+    let real = canonical(parent) catch {
+        Error { .. } => fail Error { message: "could not resolve ${parent.to_str_lossy()}" }
+    }
+    if !is_directory(real) { fail Error { message: "${parent.to_str_lossy()} is not a directory" } }
+    let .Some(suffix) = strip_path(path, parent) else { fail Error { message: "prefix not found" } }
+    let resolved = real.join_path(suffix)
+    if (try std.sys.Fs.stat_os(resolved)) is .Ok(st) && st.kind != .Symlink {
+        resolved = canonical(resolved)?
+    }
+    Entry { path: move path, resolved: move resolved }
 }
 
 /// Prefer the logical suffix over the resolved suffix.
 priv fn within(entry: Entry, parent: Entry) -> Option<std.path.OsPath> {
-    todo.port("src/plugin/filesystem.rs:139 within")
+    if strip_path(entry.path, parent.path) is .Some(suffix) { return .Some(move suffix) }
+    strip_path(entry.resolved, parent.resolved)
 }
 
 /// Only NotFound counts as absent.
 priv fn absent(path: std.path.OsPath) -> bool needs { Paths } {
-    todo.port("src/plugin/filesystem.rs:147 absent")
+    (try std.sys.Fs.stat_os(path)) is .Err(e) && e.kind == .NotFound
 }
 
 /// Absolutize relative document names against the supplied root. Skip failed probes.
 priv fn open_entries(root: std.path.OsPath, documents: [str]) -> Vec<Entry> needs { Paths } {
-    todo.port("src/plugin/filesystem.rs:151 open_entries")
+    let open: Vec<Entry> = []
+    for document in documents {
+        let path = root.join_str(document).normalize()
+        if (try new_entry(move path)) is .Ok(entry) { open.push(move entry) }
+    }
+    open
 }
 
 priv fn required_string(value: std.json.Value, key: str) -> view str from { value } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:401 required_string")
+    if value.get_view(key) is .Some(item) && item.as_str_view() is .Some(text) {
+        for c in text.chars() {
+            if !std.text.is_whitespace(c) { return text }
+        }
+    }
+    fail Error { message: "file operation requires `$key`" }
 }
 
 /// Collapse logical descendants first, then resolved aliases, then sort by logical path.
@@ -79,29 +141,200 @@ priv fn resolve_targets(
     root: std.path.OsPath,
     operation: std.json.Value
 ) -> Vec<Entry> needs { Paths } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:409 resolve_targets")
+    let .Some(.List(raw)) = operation.get_view("paths") else {
+        fail Error { message: "file operation requires `paths`" }
+    }
+    if raw.len() == 0 { fail Error { message: "file operation requires at least one path" } }
+    let paths: Vec<Entry> = []
+    for i in 0..raw.len() {
+        let .Some(path) = raw.get(i).as_str_view() else {
+            fail Error { message: "file operation paths must be strings" }
+        }
+        paths.push(workspace_entry(root, path)?)
+    }
+    paths.sort_by { a, b => path_order(a.path, b.path) }
+    let logical = collapse(move paths, false)
+    logical.sort_by { a, b => path_order(a.resolved, b.resolved) }
+    let targets = collapse(move logical, true)
+    targets.sort_by { a, b => path_order(a.path, b.path) }
+    targets
 }
 
 priv fn workspace_entry(root: std.path.OsPath, raw: str) -> Entry needs { Paths } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:440 workspace_entry")
+    if raw.starts_with("/") { fail Error { message: "absolute paths are not allowed" } }
+    let relative = std.path.OsPath.new()
+    for part in raw.split("/") {
+        if part == ".." { fail Error { message: "path escapes the workspace" } }
+        if part != "." && !part.is_empty() { relative.push_str(part) }
+    }
+    if relative.is_empty() { return Entry { path: root.clone(), resolved: root.clone() } }
+    let entry = new_entry(root.join_path(relative))?
+    if !path_under(entry.resolved, root) { fail Error { message: "path resolves outside the workspace" } }
+    if is_directory(entry.resolved) && red.system.utils.same_file_path(root, entry.resolved) {
+        fail Error { message: "the workspace root cannot be modified" }
+    }
+    refuse_root(root, entry.resolved)?
+    entry
 }
 
 priv fn refuse_root(root: std.path.OsPath, path: std.path.OsPath) fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:477 refuse_root")
+    if path == root { fail Error { message: "the workspace root cannot be modified" } }
 }
 
 priv fn require_existing(path: std.path.OsPath) needs { Paths } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:484 require_existing")
+    if (try std.sys.Fs.stat_os(path)).is_err() {
+        fail Error { message: "${path.to_str_lossy()} does not exist" }
+    }
 }
 
 priv fn require_unused(path: std.path.OsPath) needs { Paths } fails { Error } {
-    fail todo.port<Error>("src/plugin/filesystem.rs:490 require_unused")
+    match (try std.sys.Fs.stat_os(path)) {
+        .Ok(_) => fail Error { message: "${path.to_str_lossy()} already exists" },
+        .Err(e) => {
+            if e.kind != .NotFound { fail file_error(e.kind) }
+        },
+    }
 }
 
 priv fn display_relative(root: std.path.OsPath, path: std.path.OsPath) -> str {
-    todo.port("src/plugin/filesystem.rs:558 display_relative")
+    let relative = strip_path(path, root) ?? path.clone()
+    relative.to_str_lossy().replace("\\", "/")
 }
 
 priv fn relative_paths(root: std.path.OsPath, paths: [std.path.OsPath]) -> Vec<str> {
     [display_relative(root, path) for path in paths]
+}
+
+priv fn success() -> std.json.ObjectBuilder {
+    let payload = std.json.object()
+    payload.push("ok", .Bool(true))
+    payload.push("error", .Null)
+    payload
+}
+
+priv fn milliseconds(time: Option<std.time.Timestamp>) -> std.json.Value {
+    if time is .Some(t) && t.ns >= 0 { return std.json.Value.from_i64(t.ns / 1_000_000) }
+    .Null
+}
+
+priv fn birth_time(path: std.path.OsPath, st: std.sys.CStat) -> Option<std.time.Timestamp> needs { std.os.Libc } {
+    if std.os.target() is .Linux {
+        let .Ok(fd) = try std.os.DirFd.open_dir_bytes(".") else { return .None }
+        defer std.os.DirFd.close_quiet(move fd)
+        let record = std.os.zero_statx()
+        let birth: u32 = 0x800
+        let .Ok(bytes) = try path.to_cstr() else { return .None }
+        let result = try fd.statx_in(bytes, 0, path.len(), std.os.AT_SYMLINK_NOFOLLOW, birth, mut record)
+        if result.is_err() || record.mask & birth == 0 { return .None }
+        return timestamp(record.btime_sec, record.btime_nsec.to_i64())
+    }
+    let time = std.sys.stat_birth(st)?
+    timestamp(time.sec, time.nsec)
+}
+
+priv fn timestamp(seconds: i64, nanos: i64) -> Option<std.time.Timestamp> {
+    let whole = (try seconds.checked_mul(1_000_000_000)).ok()?
+    .Some(std.time.Timestamp { ns: (try whole.checked_add(nanos)).ok()? })
+}
+
+// Fs.resolve would keep the caller's case where the file system ignores it.
+priv fn canonical(path: std.path.OsPath) -> std.path.OsPath needs { Paths } fails { Error } {
+    trash.real_path(path) catch { e => fail native_error(e) }
+}
+
+priv fn path_text(path: std.path.OsPath) -> str fails { Error } {
+    path.to_str() catch { std.Malformed { .. } => fail Error { message: "non-UTF-8 path" } }
+}
+
+priv fn is_directory(path: std.path.OsPath) -> bool needs { Paths } {
+    (try std.sys.Fs.stat_os(path)) is .Ok(st) && st.kind == .Dir
+}
+
+priv fn path_under(path: std.path.OsPath, parent: std.path.OsPath) -> bool {
+    path.starts_with_bytes(parent.view_of()) &&
+        (path.len() == parent.len() || parent.ends_with_bytes("/") || path.view_of()[parent.len()] == '/')
+}
+
+priv fn strip_path(path: std.path.OsPath, parent: std.path.OsPath) -> Option<std.path.OsPath> {
+    if !path_under(path, parent) { return .None }
+    let start = parent.len()
+    if start < path.len() && path.view_of()[start] == '/' { start += 1 }
+    .Some(std.path.OsPath.from_bytes(path.view_of()[start..]))
+}
+
+// Rust compares components. A separator ends a component before any other byte.
+priv fn path_order(a: std.path.OsPath, b: std.path.OsPath) -> Ordering {
+    let left = a.view_of()
+    let right = b.view_of()
+    for i in 0..std.num.min(left.len(), right.len()) {
+        if left[i] == right[i] { continue }
+        if left[i] == '/' { return .Less }
+        if right[i] == '/' { return .Greater }
+        return left[i].cmp(right[i])
+    }
+    left.len().cmp(right.len())
+}
+
+priv fn collapse(move paths: Vec<Entry>, resolved: bool) -> Vec<Entry> {
+    let kept: Vec<Entry> = []
+    for entry in move paths {
+        if !kept.is_empty() {
+            let previous: view Entry = kept[kept.len() - 1]
+            if resolved && path_under(entry.resolved, previous.resolved) { continue }
+            if !resolved && path_under(entry.path, previous.path) { continue }
+        }
+        kept.push(move entry)
+    }
+    kept
+}
+
+priv fn native_error(e: std.os.Errno) -> Error {
+    Error { message: "${e.message()} (os error ${e.code})" }
+}
+
+priv fn file_error(kind: std.sys.IoKind) -> Error {
+    let code = match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .Other(code) => code
+        .UnexpectedEof => return Error { message: kind.message() }
+    }
+    Error { message: "${kind.message()} (os error $code)" }
+}
+
+// symlinkat takes UTF-8 in Blood. For an unrepresentable target or name,
+// linkat with flags zero links the symlink inode itself, never its referent.
+priv fn copy_raw_link(
+    source: std.path.OsPath,
+    destination: std.path.OsPath
+) needs { std.os.Libc } fails { std.os.Errno } {
+    if source.is_valid_utf8() && destination.is_valid_utf8() {
+        let dir = std.os.DirFd.open_dir_bytes(".")?
+        defer std.os.DirFd.close_quiet(move dir)
+        let size: u64 = 256
+        loop {
+            let bytes = provide { std.mem.Arena } {
+                let buffer = std.slice.new<u8>(size, 0)
+                let n = std.os.readlinkat(dir, source.to_str_lossy(), mut buffer)?
+                buffer[..n].to_vec()
+            }
+            if bytes.len() < size {
+                if (try std.text.from_utf8(bytes)) is .Ok(target) {
+                    std.os.symlink(target, destination.to_str_lossy())?
+                    return
+                }
+                break
+            }
+            size *= 2
+        }
+    }
+    std.os.link_bytes(source.view_of(), destination.view_of())?
 }
