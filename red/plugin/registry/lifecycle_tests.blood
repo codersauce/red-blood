@@ -1,0 +1,205 @@
+// Activation, discovery and command precedence from src/plugin/registry.rs.
+// The short Husk scripts use equivalent Lua declarations.
+namespace red.plugin
+
+test "Release validation activates lazy plugins without a trigger event" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        registry_example(mut runtime, dir)?
+        runtime.initialize()?
+        assert registry_status(runtime, "example-plugin")? == .Pending
+        runtime.initialize_all()?
+        assert registry_status(runtime, "example-plugin")? == .Active
+    }
+}
+
+test "Pending plugin count tracks activation, quarantine and lazy events" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = registry_plugin(mut runtime, dir, "invalid", "", "invalid metadata")?
+        assert runtime.registry().pending_plugins == 0
+        let _ = registry_plugin(mut runtime, dir, "eager", "", "")?
+        registry_example(mut runtime, dir)?
+        assert runtime.registry().pending_plugins == 2
+
+        runtime.initialize()?
+        assert runtime.registry().pending_plugins == 1
+        assert registry_status(runtime, "example-plugin")? == .Pending
+        runtime.notify("cursor:moved", std.json.object().finish())?
+        assert runtime.registry().pending_plugins == 1
+        runtime.notify("editor:ready", std.json.object().finish())?
+        assert runtime.registry().pending_plugins == 0
+        assert registry_status(runtime, "example-plugin")? == .Active
+    }
+}
+
+test "Reports missing plugin path" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let missing = dir.join("red-missing-plugin.lua")?
+        let assert .Err(error) = try std.sys.Fs.read(missing)
+        let expected = red.assets.read_error_message(error.kind)
+        runtime.add("missing", missing)
+        runtime.initialize()?
+        assert registry_diagnostic(runtime, "missing", "source")?.contains(expected)
+    }
+}
+
+test "Example package metadata and Lua entrypoint activate together" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        registry_example(mut runtime, dir)?
+        let assert .Some(metadata) = runtime.registry().get_metadata("example-plugin")
+        assert metadata.main == "index.lua"
+        assert metadata.capabilities.commands
+        assert metadata.capabilities.events
+
+        runtime.initialize()?
+        assert registry_status(runtime, "example-plugin")? == .Pending
+        runtime.execute("ExampleCommand")?
+        assert registry_status(runtime, "example-plugin")? == .Active
+        expect_registry_print(mut runtime, "Hello from the example Lua plugin!")
+    }
+}
+
+test "Bad plugin is quarantined while an unrelated plugin starts" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = registry_plugin(mut runtime, dir, "bad", BROKEN_LUA, "")?
+        let _ = registry_plugin(mut runtime, dir, "good", registry_command("StillWorks", "isolated"), "")?
+        runtime.initialize()?
+        let _ = registry_diagnostic(runtime, "bad", "compile")?
+        assert registry_status(runtime, "good")? == .Active
+        expect_quarantine_notice(mut runtime, "bad")
+        runtime.execute("StillWorks")?
+        expect_registry_print(mut runtime, "isolated")
+    }
+}
+
+test "Parallel startup preserves activation order and quarantines compile failures" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        for name in ["zeta", "alpha", "broken", "middle", "omega"] {
+            let source = if name == "broken" { BROKEN_LUA } else {
+                """
+                local red = require("red")
+                red.lifecycle("activate", function() red.ui.message("$name") end)
+                """
+            }
+            let path = dir.join("$name.lua")?
+            std.sys.write_text(path, source)?
+            runtime.add(name, path)
+        }
+        runtime.initialize()?
+
+        for expected in ["alpha", "middle", "omega", "zeta"] {
+            if expected == "middle" { expect_quarantine_notice(mut runtime, "broken") }
+            expect_registry_print(mut runtime, expected)
+            assert registry_status(runtime, expected)? == .Active
+        }
+        let _ = registry_diagnostic(runtime, "broken", "compile")?
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "Duplicate commands have deterministic plugin name precedence" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = registry_plugin(mut runtime, dir, "z-plugin", registry_command("Shared", "second"), "")?
+        let _ = registry_plugin(mut runtime, dir, "a-plugin", registry_command("Shared", "first"), "")?
+        runtime.initialize()?
+        assert registry_status(runtime, "a-plugin")? == .Active
+        let assert .Quarantined { stage, diagnostic, .. } = registry_status(runtime, "z-plugin")?
+        assert stage is "compile" | "activation"
+        assert diagnostic.contains("already registered")
+        expect_quarantine_notice(mut runtime, "z-plugin")
+        runtime.execute("Shared")?
+        expect_registry_print(mut runtime, "first")
+    }
+}
+
+test "Incompatible API version is quarantined before activation" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let metadata = r#"{"name":"future","red_api_version":">=1.0.0"}"#
+        let _ = registry_plugin(mut runtime, dir, "future", "", metadata)?
+        runtime.initialize()?
+        assert registry_diagnostic(runtime, "future", "version")?.contains("docs/PLUGIN_API.md")
+    }
+}
+
+test "Pre-one minor host API requirements do not cross minor versions during activation" {
+    provide { RegistryTestHost } {
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let metadata = PluginMetadata.minimal(move "composer-plugin")
+        for requirement in [
+            "^0.4.0", "^0.6.0", "^0.16.0", "^0.17.0", "^0.18.0", "^0.19.0",
+            "^0.20.0", "^0.21.0", "^0.22.0", "^0.23.0", "^0.24.0"
+        ] {
+            metadata.red_api_version = .Some(requirement.clone())
+            assert activation_error(runtime.registry(), metadata).is_none()
+        }
+        metadata.red_api_version = .Some("^0.25.0")
+        assert activation_error(runtime.registry(), metadata).is_some()
+        metadata.red_api_version = .Some("^0.5.0")
+        let assert .Some((_, error)) = activation_error(runtime.registry(), metadata)
+        assert error.contains("^0.5.0")
+        assert error.contains(red.assets.plugin_contract.RED_HOST_API_VERSION)
+        assert error.contains("docs/PLUGIN_API.md")
+    }
+}
+
+test "Malformed metadata is quarantined before activation" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let _ = registry_plugin(mut runtime, dir, "broken", "", "pub fn activate() {}")?
+        runtime.initialize()?
+        let diagnostic = registry_diagnostic(runtime, "broken", "metadata")?
+        assert diagnostic.contains("failed to load plugin metadata")
+    }
+}
+
+test "Invalid dependency requirement is quarantined" {
+    provide { RegistryTestHost } {
+        let dir = package_test_root()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runtime = registry_runtime()?
+        defer Runtime.close(move runtime)
+        let dependency = r#"{"name":"dependency","version":"1.2.3"}"#
+        let dependent = r#"{"name":"dependent","dependencies":{"dependency":"definitely-not-semver"}}"#
+        let _ = registry_plugin(mut runtime, dir, "dependency", "", dependency)?
+        let _ = registry_plugin(mut runtime, dir, "dependent", "", dependent)?
+        runtime.initialize()?
+        assert registry_status(runtime, "dependency")? == .Active
+        let diagnostic = registry_diagnostic(runtime, "dependent", "dependency")?
+        assert diagnostic.contains("invalid version requirement")
+    }
+}
