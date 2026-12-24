@@ -6,7 +6,9 @@ On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS
 
 **Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
 
-**Now:** panels, workspaces, pickers, inputs and confirmations of plugins work in the editor. Of 187 recorded sessions, 147 match in every step. 39 match until the completion list opens (phase 6), and one waits for question 1. `red plugin test` and `try` work, and all recorded commands of plugin authors match. Next are the requests for directories, Git, searches and watching files.
+**Now:** plugins also list, search, watch and change files and ask for Git's status, in the replays and in the real program. Of 197 recorded sessions, 196 match in every step. The last one, `paths`, waits for ead55ffe on `phase-10`. I also compared the file tree by hand with Rust red 0.17.0: list, Git's marks, changes from outside, create and rename. The full check of 1b1e15a6 runs.
+
+**Next:** programs of plugins (companions), the rest of JSON-RPC plugins in the editor, segments of the status line, and colors after languages reload.
 
 ## Files I'm changing
 
@@ -28,9 +30,16 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - **For the dialogs of plugins:** `plugins/dialogs.blood` (new), `state/pickers.blood`, and `red/ui/file_picker/replayed.blood` (new, only for replays)
 - `red/syntax/live.blood`: a new call `share_languages`, so that panels color code with the languages that are loaded
 - `prompt/ex_commands.blood` for `:panel-layout-reset`, `state/sessions.blood` and `session/` for the panels in a saved session
-- Not yet: `directory/`, `workspace_search.blood`, Git requests, calls to language servers
+- **For files, searches and Git:** `state/{children,services,documents}.blood`, `run_loop.blood`, `interactive_turns.blood` (one line less), `documents/open.blood`, `save/write.blood`, `directory/{git_status,listing,watchers}.blood`, `workspace_search.blood` and its tests, `search/pattern.blood`. Outside of the editor `red/search/{pattern,refusals}.blood`, `red/text/buffer/{buffer,directory}.blood`, `red/system/workspace_paths/{cache,discover}.blood`, one service in `red/program.blood`, `tools/recorder/record-crates`
+- Not yet: calls to language servers
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
+
+## For the other sessions
+
+- **First:** a detached session doesn't start the workers for plugins' files, so such calls get no answer there. `Editor.run_with_children` shows the lines to copy into `own_session` in `red/program_sessions.blood`: `PluginWork.new()`, a fork of `run_plugin_workers`, `lent.plugin_work`, the join and `PluginWork.close`.
+- **Second:** `Later.WorkspaceIndex` in `red/config/later.blood` has no use any more.
+- **Fourth:** once ead55ffe is on `main`, `HIDES_IGNORED` in `plugin_recordings/recordings_tests.blood` can go, and the test counts 10 sessions with 304 steps. I'll do it.
 
 ## For the morning
 
@@ -65,7 +74,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`red plugin check` and failing plugins show Lua's own traceback.** I first added the line that Rust red has at its top as fixed text. That was wrong for some errors, because Lua names it after what failed. A plugin's entry now runs under an error handler, as in Rust red. 125 more recorded commands show it, in two added lines. No recorded line changed. Commits f3f8470 and 9c1cca6.
 
 - **The history of edits in the recording `edits` has the fixed date now.** The user agreed. Only three texts changed, from "356d ago" to "just now". Commit 0382e4a.
-- **The spinner in the recording `conversation` has the recorder's clock now.** The user agreed. Rust red read the real clock there, so after 200 ms the recording still showed the first picture. One row in one step changed, step 23. All other sessions are the same to the byte. The commit is named after it.
+- **The spinner in the recording `conversation` has the recorder's clock now.** The user agreed. Rust red read the real clock there, so after 200 ms the recording still showed the first picture. One row in one step changed, step 23. All other sessions are the same to the byte. Commit b1ab4ed4.
 
 ## Questions for you
 

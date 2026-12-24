@@ -759,6 +759,13 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 - **Status:** confirmed. Found by Ada in the job `search-bodies`.
 - **The port** uses the list only when it has a single entry.
 
+### `regex` refuses `[[:foo:]]`, which Rust accepts
+
+- **Where:** package `regex`, named classes inside of brackets
+- **What happens:** a name that doesn't exist, as in `[[:foo:]]`, is an error. Rust's `regex` reads it as a class of the letters `:`, `f` and `o` in a class.
+- **Status:** confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
+- **The port** shows an error for such a pattern in the search, where Rust red searches.
+
 ### `blood check` accepts a lock inside a lock that a native test refuses
 
 - **Where:** the compiler
