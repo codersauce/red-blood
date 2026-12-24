@@ -8,6 +8,7 @@ local events = {
     "file:external_change", "file:opened", "file:reloaded", "file:saved", "mode:changed", "search:cleared", "search:highlighted",
     "theme:changed", "timeout:callback", "viewport:changed", "window:buffer_changed", "window:closed", "window:focus_changed",
     "window:focused", "window:layout_changed", "window_bar:action:bar", "window_bar:action:other",
+    "workspace_search:first_match", "filesystem:changed:1", "filesystem:changed:2",
 }
 
 local function store(name, values)
@@ -36,8 +37,11 @@ local function shorten(value)
         return value
     end
     local short = #value > 0 and red.array() or {}
+    -- The size of a folder depends on the file system.
+    local hidden = { theme = true, modified = true, modified_ms = true, created_ms = true,
+        length = value.directory == true, size = value.kind == "directory" }
     for key, each in pairs(value) do
-        short[key] = key == "theme" and "…" or shorten(each)
+        short[key] = hidden[key] and "…" or shorten(each)
     end
     return short
 end

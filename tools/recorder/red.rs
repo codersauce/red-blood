@@ -92,6 +92,9 @@ pub enum Input {
     Lookup(Event),
     /// One round of background work.
     Background,
+    /// The clock goes on by this many milliseconds. Then rounds of background work follow until every request of a plugin
+    /// has its answer, because threads look for files and text.
+    Answers(u64),
     /// The plugins start. Always the first input of a recording with plugins.
     Plugins,
     /// A stand-in language server writes a message, and a round of background work follows. `to` is the number of the
@@ -214,7 +217,7 @@ impl Editor {
 
     /// Notices what the test itself changed since the last input, and records that as an input of its own.
     fn record_direct_change(&mut self) {
-        let changed = changed_parts(&self.recorder.state, &self.recorded_state());
+        let changed = changed_state(&self.recorder.state, &self.recorded_state());
         let names: Vec<&str> = changed.as_object().into_iter().flatten().map(|(name, _)| name.as_str()).collect();
         let Some(recording) = &mut self.recorder.recording else {
             return;
@@ -261,12 +264,18 @@ impl Editor {
         let screen = self.recorded_rows();
         let graphics = graphics::sent(self);
         let state = self.recorded_state();
-        let files = self.recorded_files();
+        let mut files = self.recorded_files();
+        if !matches!(self.recorder.recording.as_ref().and_then(|r| r.steps.last()), Some(Step { input: Input::Answers(_), .. })) {
+            // Packages are installed in the background, and only `Input::Answers` waits for that.
+            let installs = |name: &String| name.starts_with("config/");
+            files.retain(|name, _| !installs(name));
+            files.extend(self.recorder.files.iter().filter(|(name, _)| installs(name)).map(|(name, text)| (name.clone(), text.clone())));
+        }
         let too_long = self.buffer_manager.iter().any(|b| b.contents().len() > MOST_TEXT);
         if too_long || files.len() > MOST_FILES {
             return self.recorder.give_up();
         }
-        let changed_state = changed_parts(&self.recorder.state, &state);
+        let changed_state = changed_state(&self.recorder.state, &state);
         let changed_files = changed_files(&self.recorder.files, &files);
         self.recorder.state = state;
         self.recorder.files = files;
@@ -505,7 +514,7 @@ impl Editor {
             Input::Event(event) => self.test_execute_event(event).await,
             Input::Lookup(event) => self.test_handle_event_with_runtime(event, &Runtime::new()).map(|_| ()),
             Input::Background => self.test_service_background().await,
-            Input::Plugins => anyhow::bail!("recorder::plugins plays these"),
+            Input::Plugins | Input::Answers(_) => anyhow::bail!("recorder::plugins plays these"),
             Input::Server { server, to, message } => {
                 let to = to.map(|to| if to == 0 { scripted::asked(server) } else { to });
                 let input = Input::Server { server, to, message: message.clone() };
@@ -538,6 +547,18 @@ impl Editor {
         self.recorder.asked = Some(input);
         self.test_service_background().await
     }
+}
+
+/// What differs in `now`, with the names of the values that plugins removed from their storage.
+fn changed_state(before: &Value, now: &Value) -> Value {
+    let mut changed = changed_parts(before, now);
+    let stored = |state: &Value| state["storage"].as_object().cloned().unwrap_or_default();
+    let left = stored(now);
+    let removed: Vec<String> = stored(before).into_iter().map(|(name, _)| name).filter(|name| !left.contains_key(name)).collect();
+    if !removed.is_empty() {
+        changed["storage_removed"] = json!(removed);
+    }
+    changed
 }
 
 /// The parts of `now` that differ from `before`. Lists only name the items that changed.

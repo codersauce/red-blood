@@ -2,7 +2,7 @@
 namespace red.editor
 
 /// Only the outer driver combines these authorities.
-priv bundle PluginRequests = { ActionServices, red.syntax.highlighter.Queries }
+priv bundle PluginRequests = { ActionServices }
 pub bundle PluginTurn = { PluginRequests, red.plugin.PluginHost }
 /// What the main loop adds to its own services for plugins. The rest it provides itself.
 pub bundle PluginSupport = { red.syntax.highlighter.Queries, red.system.executable.Native, lua.Vm }
@@ -63,7 +63,9 @@ pub fn initialize_plugins(
     if started is .Err(error) { fail Error { message: error.message.clone() } }
     queue_plugin_callback(mut editor.plugins, .Ready)
     deliver_plugin_notes(mut editor, mut runtime, services)?
-    // Agent state and pane restore intents follow editor:ready.
+    // Agent state comes in between.
+    notify_pane_restore_intents(editor.screen, mut editor.plugins)
+    deliver_plugin_notes(mut editor, mut runtime, services)?
 }
 
 /// Run before_exit with a fresh state, even on failed startup or input. Drain only
@@ -115,27 +117,52 @@ pub fn deliver_plugin_notes(
 
 /// Improvement 7. Own key resolution, lazy panel preflight and subaction checkpoints.
 /// Deliver before the next key, including resize and early returns, without painting.
+/// Only a resize runs its background turn here. The main loop runs the other ones.
 pub fn process_plugin_input(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
     event: tty.Event,
     services: Services
 ) -> ProcessedEvent needs { PluginTurn } fails { Error } {
-    let processed = try editor.process_editor_event(event, services)
-    let settled = try settle_plugin_input(mut editor, mut runtime, services)
+    let processed = try {
+        let first = editor.process_editor_event(event, services)?
+        resume_held_input(mut editor, mut runtime, services)? ?? first
+    }
+    let settled = if editor.plugins.resized { try settle_plugin_input(mut editor, mut runtime, services) }
+        else { try deliver_plugin_notes(mut editor, mut runtime, services) }
     let result = (move processed)?
     (move settled)?
+    if resume_refused_commands(mut editor, mut runtime, services)? { result.quit = true }
     result
 }
 
-/// What an input caused reaches the plugins, also after an error. A resize and
-/// a command of a plugin run one background turn before the next input.
+/// Load the plugins behind an input that a panel held back, and run what it means now.
+priv fn resume_held_input(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) -> Option<ProcessedEvent> needs { PluginTurn } fails { Error } {
+    let .Some(held) = editor.plugins.held_input.take() else { return .None }
+    let HeldInput { start, action } = move held
+    provide { std.tasks.Tasks.Deterministic } {
+        let resolved = resolve_pending_panel_commands(
+            mut editor, mut runtime, start.event, move action, start.from_waiting, services
+        )?
+        let processed = try run_resolved_event(mut editor, start, move resolved, services)
+        if editor.documents.journal.is_some() { finish_journal_action(mut editor, services) }
+        .Some((move processed)?)
+    }
+}
+
+/// What an input caused reaches the plugins, also after an error. After a resize, a picker's
+/// callback and a prompt of Neotree, one background turn runs before the next input.
 priv fn settle_plugin_input(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
     services: Services
 ) needs { PluginTurn } fails { Error } {
     deliver_plugin_notes(mut editor, mut runtime, services)?
+    if resume_refused_commands(mut editor, mut runtime, services)? { editor.saves.deferred_quit = .Ready }
     if !editor.plugins.background_before_next_input { return }
     let held = editor.plugins.defer_events
     if std.mem.replace(mut editor.plugins.resized, false) { editor.plugins.defer_events = true }
@@ -220,7 +247,12 @@ priv fn deliver_plugin_note(
             let .Some(facts) = editor.plugins.facts else { return }
             deliver_plugin_event(mut runtime, move event, facts)?
         },
-        .Command { invocation, document } =>
-            deliver_plugin_command(mut editor, mut runtime, invocation, document, services)?,
+        .Command { invocation, document, number } => {
+            let token = deliver_plugin_command(mut editor, mut runtime, invocation, document, services)?
+            if number is .Some(asked) { note_program_start(mut editor.plugins, asked, move token) }
+        },
+        .Document { id, revision: .Some(revision) } =>
+            runtime.queue_rpc_document_changed(id.as_u64(), revision, services.now.monotonic),
+        .Document { id, revision: .None } => runtime.queue_rpc_document_closed(id.as_u64()),
     }
 }

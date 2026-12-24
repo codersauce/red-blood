@@ -1,0 +1,181 @@
+// Requests of plugins about folders, paths, text in files, Git and changes to files, from src/editor.rs.
+// The answers come from the workers in work.blood and workspace_search.blood.
+namespace red.editor
+
+/// Only a watch answers here, by not failing. Everything else gets its answer in a later turn.
+priv fn plugin_file_request(
+    mut editor: Editor,
+    move call: red.plugin.HostCall,
+    reply: red.plugin.Reply,
+    services: Services
+) needs { ActionServices } {
+    match move call {
+        .WatchDirectory { path, watch_id, recursive, interval_ms } => {
+            watch_directory(mut editor.directory_watchers, watch_id, move path, recursive, interval_ms)
+        },
+        .UnwatchDirectory(watch_id) => {
+            // A list of paths can get old while nobody watches the folder.
+            editor.documents.tree_changes.invalid = true
+            unwatch_directory(mut editor.directory_watchers, watch_id)
+        },
+        .InvalidateWorkspacePaths(path) =>
+            invalidate_workspace_paths(mut editor.documents, std.path.OsPath.from_str(path)),
+        .SearchWorkspaceContent(options) => {
+            let .Some(search) = services.workspace_search else { return }
+            let assert .Result(id) = reply
+            let red.plugin.WorkspaceSearchOptions { query, generation, preview } = move options
+            search.start(id.get(), plugin_current_folder(), WorkspaceSearchOptions {
+                query: move query, generation, preview
+            })
+        },
+        .CancelWorkspaceSearch(id) => {
+            if services.workspace_search is .Some(search) { let _ = search.remove(id.get()) }
+        },
+        .CancelGitStatus(id) => {
+            if services.plugin_work is .Some(work) { remove_git_status(work, id.get()) }
+        },
+        request => {
+            let .Some(work) = services.plugin_work else { return }
+            let assert .Result(id) = reply
+            submit_plugin_work(mut editor.documents, work, move request, id.get())
+        },
+    }
+}
+
+priv fn submit_plugin_work(
+    mut documents: Documents,
+    work: PluginWork,
+    move call: red.plugin.HostCall,
+    id: i64
+) needs { std.sys.Fs } {
+    match move call {
+        .ListDirectory(path) => {
+            let scan_path = plugin_full_path(path)
+            let _ = work.files.send(.List { id, path: move path, scan_path })
+        },
+        .SearchWorkspacePaths { path, query, directories_only } => {
+            let _ = work.paths.send(PluginPathJob {
+                id, root: plugin_full_path(path), query: move query, directories_only,
+                changes: std.mem.replace(mut documents.tree_changes, TreeChanges {})
+            })
+        },
+        .GetGitStatus(path) => {
+            let cancelled = std.tasks.CancelSource.new()
+            register_git_status(work, id, cancelled)
+            let path = plugin_full_path(path).to_str_lossy()
+            if move work.statuses.send(PluginStatusJob { id, path, cancelled: move cancelled })
+                is .Err(.Closed(job) | .Full(job)) { close_status_job(move job) }
+        },
+        .FileOperation(operation) => {
+            let open: Vec<str> = []
+            for buffer in documents.buffers {
+                if buffer.file is .Some(file) { open.push(file.clone()) }
+            }
+            let _ = work.files.send(.Change {
+                id, root: plugin_full_path("."), operation: move operation, documents: move open
+            })
+        },
+        other => { assert false },
+    }
+}
+
+/// Take every answer that has arrived. There are never more than requests that wait.
+priv fn receive_plugin_work(
+    mut editor: Editor,
+    runtime: red.plugin.Runtime,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    if services.workspace_search is .Some(search) {
+        while search.poll() is .Some(reply) {
+            let callback = workspace_search_callback(search, move reply) { id =>
+                runtime.request_plugin(red.plugin.RequestId.from_raw(id))
+            }
+            if move callback is .Some(event) { queue_plugin_callback(mut editor.plugins, move event) }
+        }
+    }
+    let .Some(work) = services.plugin_work else { return }
+    while work.replies.try_recv() is .Ok(reply) {
+        match move reply {
+            .Answer { id, payload } => {
+                remove_git_status(work, id)
+                queue_plugin_callback(mut editor.plugins, .Resolve(red.plugin.RequestId.from_raw(id), move payload))
+            },
+            .Changed { id, changes_paths, outcome } => {
+                if changes_paths {
+                    invalidate_workspace_paths(mut editor.documents, std.path.OsPath.from_str("."))
+                }
+                reconcile_plugin_file_operation(mut editor, outcome, services)?
+                queue_plugin_callback(
+                    mut editor.plugins, .Resolve(red.plugin.RequestId.from_raw(id), outcome.payload.clone())
+                )
+                note_change(mut editor.changes, .Everything)
+            },
+        }
+    }
+}
+
+/// Open files follow a rename. Those that are gone stay open without a name, so no text gets lost.
+priv fn reconcile_plugin_file_operation(
+    mut editor: Editor,
+    outcome: red.plugin.filesystem.FileOperationOutcome,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let changed: Vec<(u64, Option<str>)> = []
+    for index in 0..editor.documents.buffers.len() {
+        let .Some(file) = editor.documents.buffers[index].file.clone() else { continue }
+        let path = plugin_full_path(file).normalize()
+        let previous = save_uri(.Some(file))?
+        if renamed_plugin_path(outcome.renames, path) is .Some(destination) {
+            editor.documents.buffers[index].rename_backing_file(destination)
+            editor.documents.buffers[index].file = .Some(destination.to_str_lossy())
+            changed.push((index, move previous))
+            continue
+        }
+        if !outcome.removals.any({ removed => path_below(path, removed).is_some() }) { continue }
+        editor.documents.buffers[index].detach_backing_file()
+        editor.documents.buffers[index].file = .None
+        changed.push((index, move previous))
+        set_legacy_message(
+            mut editor.notifications, .Some("Removed file kept open as an unsaved scratch buffer"),
+            services.now.monotonic
+        )
+    }
+    for (index, previous) in changed {
+        sync_server_identity(mut editor, previous, index)?
+    }
+}
+
+priv fn renamed_plugin_path(
+    renames: Vec<(std.path.OsPath, std.path.OsPath)>,
+    path: std.path.OsPath
+) -> Option<std.path.OsPath> {
+    for (source, destination) in renames {
+        let .Some(rest) = path_below(path, source) else { continue }
+        return .Some(if rest.is_empty() { destination.clone() } else { destination.join_path(rest) })
+    }
+    .None
+}
+
+/// The part of a path inside a folder. It's empty for the folder itself.
+priv fn path_below(path: std.path.OsPath, folder: std.path.OsPath) -> Option<std.path.OsPath> {
+    if !path.starts_with_bytes(folder.view_of()) { return .None }
+    let start = folder.len()
+    if path.len() == start { return .Some(std.path.OsPath.new()) }
+    if !folder.view_of().ends_with(b"/") {
+        if path.view_of()[start] != '/' { return .None }
+        start += 1
+    }
+    .Some(std.path.OsPath.from_bytes(path.view_of()[start..]))
+}
+
+/// Joined to the current folder without following links, as Rust's std::path::absolute does.
+priv fn plugin_full_path(path: str) -> std.path.OsPath needs { std.sys.Fs } {
+    red.system.workspace_paths.absolute(std.path.OsPath.from_str(path))
+}
+
+priv fn plugin_current_folder() -> Result<std.path.OsPath, Error> needs { std.sys.Fs } {
+    let folder = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => return .Err(Error { message: document_io_message(kind) })
+    }
+    .Ok(std.path.OsPath.from_str(folder))
+}
