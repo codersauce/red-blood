@@ -1,0 +1,485 @@
+// Real-file save, quit and reload cases from src/editor.rs, src/buffer.rs,
+// tests/editing.rs and tests/lsp_save.rs. The disk assertions need no server.
+namespace red.editor
+
+priv bundle SaveTestHost = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live,
+    red.assets.Data, red.filetype.Callback.Disabled, Clipboard.Memory, std.os.Libc, RenameHost
+}
+
+priv fn save_test_directory() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/editor/save")?, "write")?
+}
+
+priv fn save_test_services() -> Services {
+    Services {
+        buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
+        now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+}
+
+priv fn save_test_editor(
+    services: Services,
+    move buffers: Vec<red.text.buffer.Buffer>
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    Editor.test_with_size(
+        services, 80, 24, move red.config.Config.default(), move red.theme.Theme.default(), move buffers
+    )?
+}
+
+// Set up dirty documents before passing them to the editor, as in src/editor.rs:47499.
+priv fn save_test_file(
+    services: Services,
+    path: str,
+    original: str,
+    prefix: str
+) -> red.text.buffer.Buffer needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, red.text.buffer.Error } {
+    std.sys.write_text(path, original)?
+    let buffer = red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(path))?
+    if !prefix.is_empty() { buffer.insert_str(0, 0, prefix) }
+    move buffer
+}
+
+test "wq stays open when a synchronous write fails" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let source = dir.join("source")?
+        let existing = dir.join("existing")?
+        let missing = dir.join("missing/file")?
+        let buffer = save_test_file(services, source, "clean\n", "")?
+        std.sys.write_text(existing, "another file\n")?
+        let editor = save_test_editor(services, [move buffer])?
+        editor.settings.config.formatting.on_save = false
+        for command in ["wq $existing", "wq! $missing"] {
+            assert !editor.execute(.App(.Command(command.clone())), services)?
+            assert editor.notifications.last_error.is_some()
+            assert editor.current_file_name() == .Some(source.clone())
+        }
+        assert std.sys.Fs.read_text(existing)? == "another file\n"
+    }
+}
+
+test "forced write explicitly resolves an external file conflict" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let path = dir.join("document.txt")?
+        let buffer = save_test_file(services, path, "original\n", "!")?
+        let editor = save_test_editor(services, [move buffer])?
+        std.sys.write_text(path, "external\n")?
+
+        let _ = editor.execute(.App(.Command("w")), services)?
+        assert std.sys.Fs.read_text(path)? == "external\n"
+        assert current_buffer(editor.documents).has_external_file_conflict()
+
+        let _ = editor.execute(.App(.Command("w!")), services)?
+        assert std.sys.Fs.read_text(path)? == "!original\n"
+        assert !current_buffer(editor.documents).is_dirty()
+        assert !current_buffer(editor.documents).has_external_file_conflict()
+    }
+}
+
+test "forced write with a filename overwrites only the requested destination" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let source = dir.join("source.txt")?
+        let destination = dir.join("destination.txt")?
+        let buffer = save_test_file(services, source, "original\n", "!")?
+        std.sys.write_text(destination, "destination\n")?
+        let editor = save_test_editor(services, [move buffer])?
+
+        let _ = editor.execute(.App(.Command("w $destination")), services)?
+        assert std.sys.Fs.read_text(destination)? == "destination\n"
+        let _ = editor.execute(.App(.Command("w! $destination")), services)?
+        assert std.sys.Fs.read_text(source)? == "original\n"
+        assert std.sys.Fs.read_text(destination)? == "!original\n"
+        assert !current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "saveas writes the current buffer to its new file" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let path = dir.join("saved notes.txt")?
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "draft contents\n")
+        let editor = save_test_editor(services, [move buffer])?
+        let _ = editor.execute(.App(.Command("saveas $path")), services)?
+        assert std.sys.Fs.read_text(path)? == "draft contents\n"
+        assert editor.current_file_name() == .Some(path)
+        assert !current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "wall saves modified file buffers and preserves the active buffer" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let first = dir.join("first.txt")?
+        let second = dir.join("second.txt")?
+        let clean = dir.join("clean.txt")?
+        let a = save_test_file(services, first, "first old\n", "1")?
+        let b = save_test_file(services, second, "second old\n", "2")?
+        let c = red.text.buffer.Buffer.new(services.buffer_ids, .Some(clean.clone()), "clean\n")
+        let id = a.id()
+        let editor = save_test_editor(services, [move a, move b, move c])?
+        let _ = editor.execute(.App(.Command("wa")), services)?
+
+        assert current_buffer(editor.documents).id() == id
+        assert std.sys.Fs.read_text(first)? == "1first old\n"
+        assert std.sys.Fs.read_text(second)? == "2second old\n"
+        assert !std.sys.Fs.exists(clean)?
+        assert !editor.buffers()[0].is_dirty()
+        assert editor.notifications.last_error == .Some(":wa — wrote 2 buffers")
+        assert !editor.buffers()[1].is_dirty()
+    }
+}
+
+test "wall preserves external changes while saving other modified buffers" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let first = dir.join("first.txt")?
+        let second = dir.join("second.txt")?
+        let a = save_test_file(services, first, "first old\n", "1")?
+        let b = save_test_file(services, second, "second old\n", "2")?
+        let editor = save_test_editor(services, [move a, move b])?
+        std.sys.write_text(first, "external\n")?
+
+        let _ = editor.execute(.App(.Command("wall")), services)?
+        assert std.sys.Fs.read_text(first)? == "external\n"
+        assert std.sys.Fs.read_text(second)? == "2second old\n"
+        assert current_buffer(editor.documents).contents() == "1first old\n"
+        assert current_buffer(editor.documents).is_dirty()
+        assert editor.notifications.last_error is .Some(error) && error.contains("changed on disk")
+    }
+}
+
+test "wall saves named buffers before reporting a dirty unnamed buffer" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let first = dir.join("first.txt")?
+        let second = dir.join("second.txt")?
+        let a = save_test_file(services, first, "first old\n", "1")?
+        let unnamed = red.text.buffer.Buffer.new(services.buffer_ids, .None, "unnamed\n")
+        unnamed.insert_str(0, 0, "u")
+        let b = save_test_file(services, second, "second old\n", "2")?
+        let id = a.id()
+        let missing = unnamed.id().as_u64()
+        let editor = save_test_editor(services, [move a, move unnamed, move b])?
+
+        let _ = editor.execute(.App(.Command("wall")), services)?
+        assert current_buffer(editor.documents).id() == id
+        assert std.sys.Fs.read_text(first)? == "1first old\n"
+        assert std.sys.Fs.read_text(second)? == "2second old\n"
+        let expected = ":wa — wrote 2 of 3 buffers; No file name for buffer $missing"
+        assert editor.notifications.last_error == .Some(expected)
+        assert editor.buffers()[1].is_dirty()
+    }
+}
+
+test "wall rejects file arguments without writing" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let path = dir.join("notes.txt")?
+        let buffer = save_test_file(services, path, "old\n", "x")?
+        let editor = save_test_editor(services, [move buffer])?
+        let _ = editor.execute(.App(.Command("wall elsewhere")), services)?
+        assert std.sys.Fs.read_text(path)? == "old\n"
+        assert current_buffer(editor.documents).is_dirty()
+        assert editor.notifications.last_error == .Some("usage: wall")
+    }
+}
+
+test "forced write all overwrites files changed on disk" {
+    provide { SaveTestHost } {
+        for command in ["wqa", "wqa!", "xa!"] {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let services = save_test_services()
+            let path = dir.join("changed.txt")?
+            let buffer = save_test_file(services, path, "original\n", "mine ")?
+            let editor = save_test_editor(services, [move buffer])?
+            std.sys.write_text(path, "external\n")?
+            let _ = editor.execute(.App(.Command(command.clone())), services)?
+            if command == "wqa" {
+                assert std.sys.Fs.read_text(path)? == "external\n"
+                assert current_buffer(editor.documents).is_dirty()
+            } else {
+                assert std.sys.Fs.read_text(path)? == "mine original\n"
+                assert !current_buffer(editor.documents).is_dirty()
+            }
+        }
+    }
+}
+
+test "deferred quit is cancelled when another buffer becomes dirty" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let first = red.text.buffer.Buffer.new(services.buffer_ids, .None, "hello")
+        let editor = save_test_editor(services, [move first])?
+        let other = red.text.buffer.Buffer.new(services.buffer_ids, .None, "")
+        other.insert_str(0, 0, "changed")
+        push_buffer(mut editor.documents, move other)
+        editor.saves.deferred_quit = .Ready
+
+        assert !take_deferred_quit(mut editor)
+        assert editor.saves.deferred_quit == .None
+    }
+}
+
+test "save refuses a file deleted outside red" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let path = dir.join("deleted.txt")?
+        let buffer = save_test_file(services, path, "original\n", "")?
+        buffer.set(0, "local\n")
+        let editor = save_test_editor(services, [move buffer])?
+        std.sys.Fs.remove(path)?
+        let _ = editor.execute(.Files(.Save), services)?
+        assert editor.notifications.last_error is .Some(error) && error.contains("changed on disk")
+        assert !std.sys.Fs.exists(path)?
+        assert current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "save writes through a symlinked directory" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let real = dir.join("real")?
+        let link = dir.join("link")?
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.Fs.symlink(real, link)?
+        let file = std.path.join(link, "config.toml")
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some(file), "theme = \"zen\"\n")
+        let editor = save_test_editor(services, [move buffer])?
+        let _ = editor.execute(.Files(.Save), services)?
+        assert std.sys.Fs.read_text(std.path.join(real, "config.toml"))? == "theme = \"zen\"\n"
+    }
+}
+
+test "externally modified file is preserved when saving local edits elsewhere" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let source = dir.join("source.rs")?
+        let recovered = dir.join("recovered.rs")?
+        let buffer = save_test_file(services, source, "base\n", "local ")?
+        let editor = save_test_editor(services, [move buffer])?
+        std.sys.write_text(source, "disk\n")?
+        let _ = editor.execute(.Files(.Save), services)?
+        assert std.sys.Fs.read_text(source)? == "disk\n"
+        assert current_buffer(editor.documents).contents() == "local base\n"
+        assert current_buffer(editor.documents).is_dirty()
+        assert editor.notifications.last_error is .Some(error) && error.contains("changed on disk")
+
+        let _ = editor.execute(.Files(.SaveAs(recovered.clone())), services)?
+        assert std.sys.Fs.read_text(source)? == "disk\n"
+        assert std.sys.Fs.read_text(recovered)? == "local base\n"
+        assert !current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "save as refuses an already open destination before pausing insert" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let source = dir.join("source.rs")?
+        let target = dir.join("target.py")?
+        std.sys.write_text(source, "disk source\n")?
+        std.sys.write_text(target, "disk target\n")?
+        let a = red.text.buffer.Buffer.new(services.buffer_ids, .Some(target.clone()), "open target\n")
+        let b = red.text.buffer.Buffer.new(services.buffer_ids, .Some(source.clone()), "unsaved source\n")
+        let editor = save_test_editor(services, [move a, move b])?
+        select_buffer(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, 1)
+        editor.input.mode = .Insert
+        begin_transaction(mut editor.documents.buffers[1], editor.screen, "insert")
+
+        let _ = editor.execute(.Files(.SaveAs(target.clone())), services)?
+        assert transaction_active(current_buffer(editor.documents))
+        assert editor.current_file_name() == .Some(source.clone())
+        assert current_buffer(editor.documents).contents() == "unsaved source\n"
+        assert editor.buffers()[0].contents() == "open target\n"
+        assert std.sys.Fs.read_text(source)? == "disk source\n"
+        assert std.sys.Fs.read_text(target)? == "disk target\n"
+        assert editor.saves.pending_lsp_edit_requests.is_empty()
+        assert editor.notifications.last_error is .Some(error) && error.contains("destination is already open")
+    }
+}
+
+test "the tutorial practice buffer cannot be saved" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let path = dir.join("tutorial-should-not-exist.rs")?
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "")
+        let editor = save_test_editor(services, [move buffer])?
+        editor.saves.practice_buffer_id = .Some(current_buffer(editor.documents).id())
+        let _ = editor.execute(.Files(.SaveAs(path.clone())), services)?
+        assert !std.sys.Fs.exists(path)?
+        assert editor.notifications.last_error is .Some(error) && error.contains("cannot be saved")
+    }
+}
+
+test "quit all and exit commands follow vim" {
+    provide { SaveTestHost } {
+        let services = save_test_services()
+        let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "hello")
+        let editor = save_test_editor(services, [move buffer])?
+        for command in ["qa", "qal", "qall", "quita", "quitall"] {
+            assert handle_command(mut editor, command, services) == [.App(.Quit(false))]
+        }
+        for command in ["qa!", "qall!", "quitall!"] {
+            assert handle_command(mut editor, command, services) == [.App(.Quit(true))]
+        }
+        for command in ["wqa", "wqall", "xa", "xall"] {
+            assert handle_command(mut editor, command, services) == [.Files(.SaveAll), .App(.Quit(false))]
+        }
+        for command in ["wqa!", "wqall!", "xa!", "xall!"] {
+            assert handle_command(mut editor, command, services) == [.Files(.ForceSaveAll), .App(.Quit(false))]
+        }
+        assert handle_command(mut editor, "e", services) == [.Files(.ReloadFile(false))]
+        for command in ["x", "xit", "exi", "exit"] {
+            assert handle_command(mut editor, command, services) == [.App(.Quit(false))]
+        }
+
+        editor.documents.buffers[0].insert_str(0, 0, "changed")
+        assert current_buffer(editor.documents).is_dirty()
+        assert handle_command(mut editor, "x", services) == [.Files(.Save), .App(.Quit(false))]
+        assert handle_command(mut editor, "x!", services) == [.Files(.ForceSave), .App(.Quit(false))]
+        assert handle_command(mut editor, "x copy.txt", services) == [
+            .Files(.SaveAs("copy.txt")), .App(.Quit(false))
+        ]
+        assert handle_command(mut editor, "exit! copy.txt", services) == [
+            .Files(.ForceSaveAs("copy.txt")), .App(.Quit(false))
+        ]
+    }
+}
+
+test "directory buffer protects generated rows against save and save as" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let nested = dir.join("nested")?
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.write_text(std.path.join(nested, "two\nlines.txt"), "file content\n")?
+        let buffer = red.text.buffer.Buffer.load_path(services.buffer_ids, dir.path())?
+        let id = buffer.id()
+        let editor = save_test_editor(services, [move buffer])?
+        let copy = dir.join("copy")?
+        let forced = dir.join("forced")?
+        let actions: Vec<red.config.Files> = [
+            .Save, .ForceSave, .SaveAs(copy.clone()), .ForceSaveAs(forced.clone())
+        ]
+        for action in move actions {
+            let _ = editor.execute(.Files(move action), services)?
+            assert current_buffer(editor.documents).contents() == "./\n../\nnested/\n"
+            assert !current_buffer(editor.documents).is_dirty()
+        }
+        assert !std.sys.Fs.exists(copy)?
+        assert !std.sys.Fs.exists(forced)?
+        assert current_buffer(editor.documents).id() == id
+    }
+}
+
+test "a newer forced write supersedes the pending save as" {
+    // src/editor.rs:48038. Exercise the foreground write before the late LSP reply.
+    provide { SaveTestHost } {
+        for same_path in [true, false] {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let services = save_test_services()
+            let source = dir.join("source.rs")?
+            let target = dir.join("target.py")?
+            std.sys.write_text(source, "disk source\n")?
+            let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some(target.clone()), "unsaved source\n")
+            let id = buffer.id()
+            let revision = buffer.revision()
+            let editor = save_test_editor(services, [move buffer])?
+            let pending = PendingLspFormatSave {
+                save_as: .Some(target.clone()), previous_file: .Some(source.clone()), retry_invalid_edits: true
+            }
+            editor.saves.pending_lsp_edit_requests.insert(72, PendingLspEdit {
+                buffer_id: id, revision, uri: document_uri(target), save: .Some(move pending)
+            })
+            let saved = if same_path { move target } else { dir.join("latest.rs")? }
+            let _ = editor.execute(.Files(.ForceSaveAs(saved.clone())), services)?
+            assert editor.current_file_name() == .Some(saved.clone())
+            assert std.sys.Fs.read_text(saved)? == "unsaved source\n"
+            assert std.sys.Fs.read_text(source)? == "disk source\n"
+        }
+    }
+}
+
+// src/editor.rs:47530,47557. Start at the quit action with the requests already
+// pending. Supply each formatted text at the write boundary without running LSP.
+test "quit waits for both saves and is cancelled if the second fails" {
+    provide { SaveTestHost } {
+        for changed in [false, true] {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let services = save_test_services()
+            let first = dir.join("first.rs")?
+            let second = dir.join("second.rs")?
+            let a = save_test_file(services, first, "value   \n", "x")?
+            let b = save_test_file(services, second, "value   \n", "x")?
+            let editor = save_test_editor(services, [move a, move b])?
+            for i in 0..editor.documents.buffers.len() {
+                let buffer: view red.text.buffer.Buffer = editor.documents.buffers[i]
+                let assert .Some(path) = buffer.file
+                let pending = PendingLspFormatSave {
+                    save_as: .None, previous_file: .None, retry_invalid_edits: true
+                }
+                editor.saves.pending_lsp_edit_requests.insert(i.to_i64(), PendingLspEdit {
+                    buffer_id: buffer.id(), revision: buffer.revision(), uri: document_uri(path),
+                    save: .Some(move pending)
+                })
+            }
+            let _ = editor.execute(.App(.Quit(false)), services)?
+            assert !take_deferred_quit(mut editor)
+            if changed { std.sys.write_text(second, "external\n")? }
+            complete_test_writes(mut editor, services)?
+            assert std.sys.Fs.read_text(first)? == "value\n"
+            assert editor.saves.pending_lsp_edit_requests.is_empty()
+            if changed {
+                assert std.sys.Fs.read_text(second)? == "external\n"
+                assert !take_deferred_quit(mut editor)
+                assert editor.buffers().any { buffer => buffer.is_dirty() }
+                assert editor.notifications.last_error is .Some(error) && error.contains("quit cancelled")
+            } else {
+                assert std.sys.Fs.read_text(second)? == "value\n"
+                assert take_deferred_quit(mut editor)
+                assert editor.buffers().all { buffer => !buffer.is_dirty() }
+            }
+        }
+    }
+}
+
+priv fn complete_test_writes(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    for i in 0..editor.documents.buffers.len() {
+        let assert .Some(request) = editor.saves.pending_lsp_edit_requests.remove(i.to_i64())
+        editor.documents.buffers[i].set(0, "value\n")
+        let step = begin_action(editor, .Files(.Save), false)
+        let _ = save_action(mut editor, request.buffer_id, .None, false, services, mut step)?
+    }
+}

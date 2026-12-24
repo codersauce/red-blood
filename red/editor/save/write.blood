@@ -10,6 +10,8 @@ namespace red.editor
 priv struct Saves {
     priv pending_lsp_edit_requests: Map<i64, PendingLspEdit> = Map.new()
     priv deferred_quit: DeferredQuit = .None
+    // The tutorial controller supplies this ID when it creates its practice document.
+    priv practice_buffer_id: Option<red.text.buffer.BufferId> = .None
 }
 
 @derive(Show)
@@ -38,6 +40,8 @@ priv struct SaveIdentity {
     priv uri_to_sync: Option<str>
 }
 
+priv const PRACTICE_SAVE_ERROR: str = "the Red tutorial practice buffer cannot be saved"
+
 /// Improvements 2, 4 and 7. Handle scratch submission and check Save As
 /// before pausing the target's transaction. Refuse tutorial practice
 /// writes, including forced ones. Resume on every exit. Call
@@ -51,8 +55,88 @@ priv fn save_action(
     services: Services,
     mut step: ActionStep
 ) -> bool needs { ActionServices } fails { Error } {
-    todo.port<()>("src/editor/save.rs:856 save_action_impl")
-    save_action(mut editor, id, target, force, services, mut step)?
+    if editor.saves.practice_buffer_id == .Some(id) {
+        editor.notifications.last_error = .Some(PRACTICE_SAVE_ERROR)
+        return false
+    }
+    if save_scratch_buffer(mut editor, id, target, services)? { return false }
+
+    let original: Option<SaveIdentity> = if target is .Some(path) {
+        if !check_save_destination(
+            editor.documents, mut editor.notifications, id, path, services.now.monotonic
+        )? { return false }
+        let index = held_buffer_index(editor.documents, id)
+        let file = editor.documents.buffers[index].file.clone()
+        .Some(SaveIdentity { uri_to_sync: save_uri(file)?, rollback_file: move file })
+    } else { .None }
+
+    let index = held_buffer_index(editor.documents, id)
+    let written = if transaction_active(editor.documents.buffers[index]) {
+        // Pausing and resuming record history even if no text changes.
+        with_document_edit(mut editor, id, .Siblings) { mut source =>
+            write_document(mut source, id, target, force, services, mut step)?
+        }?
+    } else {
+        write_document(mut editor, id, target, force, services, mut step)?
+    }
+    let .Some((result, plan)) = move written else { return false }
+    finish_save(
+        mut editor.documents, mut editor.saves, mut editor.notifications, id,
+        move result, move original, move plan, services.now, mut step
+    )?
+    true
+}
+
+priv fn save_scratch_buffer(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    target: Option<view str>,
+    services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    if !is_scratch_document(editor.documents, id) { return false }
+    if target.is_some() {
+        let message = "Scratch buffers cannot be written to disk; use :w to submit"
+        set_legacy_message(mut editor.notifications, move .Some(message), services.now.monotonic)
+        return true
+    }
+    if current_buffer(editor.documents).id() != id {
+        return todo.port("src/editor/save.rs:870 submit hidden plugin scratch buffer")
+    }
+    let .Some(action) = scratch_buffer_command(editor, .Submit) else { return false }
+    let _ = editor.execute(action, services)?
+    true
+}
+
+priv fn is_scratch_document(documents: Documents, id: red.text.buffer.BufferId) -> bool {
+    if red.config.disabled(.Plugins) { return false }
+    todo.port("src/editor/save.rs:864 scratch_buffers")
+}
+
+// Save As needs the previous URI even when the destination language differs.
+priv fn save_uri(file: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(name) = file else { return .None }
+    let path = red.system.utils.normalized_file_path(name) catch {
+        red.system.utils.PathError { message } => fail Error { message: move message },
+        std.sys.IoError { kind, .. } => fail Error { message: "IO error: ${document_io_message(kind)}" },
+    }
+    .Some(document_uri(path.to_str_lossy()))
+}
+
+priv fn write_document(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    target: Option<view str>,
+    force: bool,
+    services: Services,
+    mut step: ActionStep
+) -> Option<(Result<str, red.text.buffer.Error>, SavePlan)> needs { ActionServices } fails { Error } {
+    let index = held_buffer_index(editor.documents, id)
+    let resume = transaction_active(editor.documents.buffers[index])
+        && pause_edit_transaction(mut editor.documents.buffers[index], editor.screen)
+    defer resume_insert_transaction(mut editor.documents.buffers[index], editor.screen, editor.input.mode, resume)
+    let .Some(plan) = prepare_save(mut editor, id, target, force, services, mut step)? else { return .None }
+    let result = try editor.documents.buffers[index].write(target, force)
+    .Some((move result, move plan))
 }
 
 /// Exclude the target ID and scratch buffers. Use normalized_file_path and
@@ -64,8 +148,17 @@ priv fn check_save_destination(
     new_file_name: str,
     now: u64
 ) -> bool needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    todo.port<()>("src/editor/save.rs:321 check_save_destination")
-    check_save_destination(documents, mut notifications, id, new_file_name, now)?
+    let destination = document_path(new_file_name)?
+    for buffer in documents.buffers {
+        if buffer.id() == id || is_scratch_document(documents, buffer.id()) { continue }
+        let .Some(path) = buffer.file else { continue }
+        if red.system.utils.same_file_path(std.path.OsPath.from_str(path), destination) {
+            let message = "Save As cancelled; destination is already open in another buffer: $path"
+            set_legacy_message(mut notifications, move .Some(message), now)
+            return false
+        }
+    }
+    true
 }
 
 /// Force, disabled formatting or a build before phase 6 uses the default
@@ -78,6 +171,9 @@ priv fn prepare_save(
     services: Services,
     mut step: ActionStep
 ) -> Option<SavePlan> needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { Error } {
+    if force || !editor.settings.config.formatting.on_save || red.config.disabled(.LanguageServers) {
+        return .Some(SavePlan.default())
+    }
     todo.port<()>("src/editor/save.rs:906 prepare_save")
     prepare_save(mut editor, id, target, force, services, mut step)?
 }
@@ -96,10 +192,31 @@ priv fn finish_save(
     now: red.config.NotificationTime,
     mut step: ActionStep
 ) needs { std.sys.Env, std.sys.Fs } fails { Error } {
-    todo.port<()>("src/editor/save.rs:949 finish_save")
-    finish_save(
-        mut documents, mut saves, mut notifications, id, move result, move original, move plan, now, mut step
-    )?
+    let index = held_buffer_index(documents, id)
+    let message = match move result {
+        .Ok(message) => move message,
+        .Err(error) => {
+            if plan.using_lsp && original is .Some(identity)
+                && save_uri(documents.buffers[index].file)?.is_some() {
+                documents.buffers[index].file = identity.rollback_file.clone()
+                todo.port<()>("src/editor/save.rs:266 restore_lsp_format_save_identity")
+            }
+            report_save_failure(mut notifications, documents.buffers[index], move error.message, now)
+            finish_deferred_quit(documents, mut saves, mut notifications, id, false, now)
+            return
+        },
+    }
+
+    committed_write(mut documents, mut saves, mut notifications, id, now)
+    let severity: red.config.Severity = if plan.warning.is_some() { .Warning } else { .Success }
+    let feedback = plan.warning.take() ?? move message
+    set_notification_message(mut notifications, severity, .Some(move feedback), now.monotonic)
+    step.damage = .Everything
+    if !red.config.disabled(.LanguageServers) {
+        if original.is_some() { todo.port<()>("src/editor/save.rs:978 sync_lsp_document_identity") }
+        todo.port<()>("src/editor/save.rs:799 notify_lsp_saved")
+    }
+    if !red.config.disabled(.Plugins) { todo.port<()>("src/editor/save.rs:827 notify_plugin_saved") }
 }
 
 /// Retire just this document's pending saves, resolve both kinds of
@@ -111,7 +228,20 @@ priv fn committed_write(
     id: red.text.buffer.BufferId,
     now: red.config.NotificationTime
 ) {
-    todo.port("src/editor/save.rs:813 committed_write")
+    let index = held_buffer_index(documents, id)
+    if documents.buffers[index].file.is_some() && !red.config.disabled(.WorkspaceIndex) {
+        todo.port<()>("src/editor/save.rs:817 file_saved")
+    }
+    saves.pending_lsp_edit_requests.retain { _, edit => edit.buffer_id != id || edit.save.is_none() }
+    resolve_saved_issues(mut notifications, id)
+    finish_deferred_quit(documents, mut saves, mut notifications, id, true, now)
+}
+
+priv fn resolve_saved_issues(mut notifications: Notifications, id: red.text.buffer.BufferId) {
+    let _ = resolve_external_file_notification(
+        mut notifications.external_file_notifications, mut notifications.notifications, id
+    )
+    resolve_buffer_issues(mut notifications, id)
 }
 
 /// Use the destination language, falling back to the target document.
