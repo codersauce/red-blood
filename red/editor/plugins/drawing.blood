@@ -1,0 +1,329 @@
+// Plugin drawing and input geometry from src/editor.rs and src/editor/{rendering,mouse}.rs.
+// Requests borrow the editor groups separately. Paint uses the prepared active tab stops.
+namespace red.editor
+
+/// Improvement 7. Note damage only on change. A motion repaint covers the
+/// entire active window, even if focus changes again before the next paint.
+priv fn plugin_drawing_request(
+    mut documents: Documents,
+    screen: Screen,
+    mut plugins: Plugins,
+    mut changes: Changes,
+    move call: red.plugin.HostCall,
+    now_ms: u64
+) {
+    let damage = apply_plugin_drawing(mut documents, screen, mut plugins, move call, now_ms)
+    if damage is .None { return }
+    if damage is .Cursor {
+        let assert .Some(id) = screen.window_manager.active_stable_window_id()
+        plugins.damaged_windows.insert(id)
+    }
+    note_change(mut changes, damage)
+}
+
+/// Inspect old and new targets before replacing defaults. Motion requires
+/// only the active buffer, visible once. Clears and signs count windows.
+priv fn plugin_decoration_damage(
+    documents: Documents,
+    screen: Screen,
+    plugins: Plugins,
+    name: str,
+    decorations: [red.plugin.Decoration]
+) -> Damage {
+    let active = active_index(documents)
+    let previous = plugins.decorations.buffers_for_namespace(name)
+    for index in previous.items_view() {
+        if index != active { return .Layout }
+    }
+    for decoration in decorations {
+        if decoration.buffer_index is .Some(index) && index != active { return .Layout }
+    }
+    if active_buffer_visible_once(documents, screen) { .Cursor } else { .Layout }
+}
+
+/// Clip to the wrapped segment. The line is the whole source line without
+/// its ending. Rust uses the active buffer's tab stops even for other splits.
+priv fn render_plugin_decorations(
+    editor: Editor,
+    plugins: Plugins,
+    mut buffer: red.ui.RenderBuffer,
+    window: red.editing.window.Window,
+    segment: LineSegment,
+    line: str,
+    tabs: red.text.tab_stops.TabStops,
+    content_start: u64,
+    content_width: u64,
+    y: u64
+) {
+    let index = pane_buffer_index(editor.documents, window)
+    let decorations = plugins.decorations.decorations_for_line(index, segment.line)
+    if decorations.is_empty() { return }
+
+    let leading = leading_whitespace_display_width(line, tabs)
+    let blank = insert_blank(line)
+    let width = editor.settings.config.editing_model.source_width(line) { col => tabs.advance(col) }
+    let x = window_to_terminal_x(window, content_start)
+    // The manager orders by ascending priority so later marks win over earlier ones.
+    for decoration in decorations {
+        let .Some(local_x) = plugin_decoration_local_x(
+            decoration, segment, width, blank, content_width
+        ) else { continue }
+        draw_plugin_decoration(
+            mut buffer, decoration, segment, leading, blank, x, y, local_x, content_width
+        )
+    }
+}
+
+/// Decorate one painted row. Most rows have nothing, and then the line isn't read.
+priv fn decorate_plugin_row(
+    editor: Editor,
+    mut buffer: red.ui.RenderBuffer,
+    window: red.editing.window.Window,
+    segment: LineSegment,
+    tabs: red.text.tab_stops.TabStops,
+    width: u64,
+    y: u64
+) {
+    let index = pane_buffer_index(editor.documents, window)
+    if editor.plugins.decorations.decorations_for_line(index, segment.line).is_empty() { return }
+    let .Some(line) = editor.documents.buffers[index].line_text(segment.line) else { return }
+    let start = gutter_width_for_window(editor.documents, window) + 1
+    render_plugin_decorations(
+        editor, editor.plugins, mut buffer, window, segment, line.as_str(), tabs, start, width, y
+    )
+}
+
+/// The sign with the higher priority wins, then the name that comes first. Problems have the name "diagnostics".
+priv fn plugin_sign_outranks_problem(plugins: Plugins, buffer_index: u64, line: u64, priority: u64) -> bool {
+    let .Some((name, sign)) = plugins.gutter_signs.visible_owned_sign(buffer_index, line) else { return false }
+    let own = sign.priority.to_i64()
+    let problem = priority.to_i64()
+    own > problem || (own == problem && name < "diagnostics")
+}
+
+/// Paint the winning sign on the first segment of a numbered row.
+priv fn render_plugin_sign(
+    editor: Editor,
+    plugins: Plugins,
+    mut buffer: red.ui.RenderBuffer,
+    window: red.editing.window.Window,
+    line: u64,
+    y: u64
+) {
+    let index = pane_buffer_index(editor.documents, window)
+    let .Some(sign) = plugins.gutter_signs.visible_sign(index, line) else { return }
+    let theme = editor.theme()
+    let gutter = theme.gutter_style.fallback_bg(theme.style)
+    buffer.set_text(window.position.x, y, sign.text, sign.style.fallback_bg(gutter))
+}
+
+/// Directory chrome takes precedence over a plugin bar.
+priv fn render_plugin_window_bar(
+    editor: Editor,
+    mut buffer: red.ui.RenderBuffer,
+    window: red.editing.window.Window,
+    rows: PaintRows
+) {
+    let y = window.position.y
+    let width = window.inner_width()
+    if width == 0 || !paints_row(rows, y) { return }
+    let index = pane_buffer_index(editor.documents, window)
+    if editor.documents.buffers[index].directory.is_some() { return }
+    let .Some(bar) = editor.documents.window_bars.render(window.id, width) else { return }
+
+    let theme = editor.theme()
+    let base = plugin_bar_style(bar.style, theme, theme.style)
+    let x = window.position.x
+    let end = x + width
+    buffer.fill_ascii_spaces(x, y, width, base)
+    for segment in bar.segments {
+        if x >= end { break }
+        let style = plugin_bar_style(segment.style, theme, base)
+        buffer.set_text(x, y, segment.text, style)
+        x += red.text.unicode_utils.display_width(segment.text)
+    }
+}
+
+/// Position visible overlays against the final cursor. Drawing doesn't change them.
+priv fn place_plugin_overlays(mut plugins: Plugins, size: (u16, u16), cursor: Option<(u64, u64)>) {
+    if !plugins.overlays.has_visible_content() { return }
+    let point: Option<red.ui.Point> = if cursor is .Some((x, y)) {
+        .Some(red.ui.Point.new(x, y))
+    } else { .None }
+    plugins.overlays.update_positions(size.0.to_u64(), size.1.to_u64(), point)
+}
+
+/// The mouse handler excludes directory headers before testing the terminal column.
+/// Use the clipped hit regions and the stable numeric window ID.
+priv fn plugin_bar_action(
+    documents: Documents,
+    window: red.editing.window.Window,
+    column: u64
+) -> Option<red.config.Action> {
+    let local_x = column.saturating_sub(window.position.x)
+    let bar = documents.window_bars.render(window.id, window.inner_width())?
+    for hit in bar.hit_regions {
+        if local_x < hit.start_column || local_x >= hit.end_column { continue }
+        let data = std.json.object()
+        data.push("window_id", std.json.Value.from_u64(window.id.value))
+        data.push("segment_id", if hit.segment_id is .Some(id) { .Str(id.clone()) } else { .Null })
+        data.push("action", .Str(hit.action.clone()))
+        return .Some(.Plugins(.NotifyPlugins("window_bar:action:${bar.bar_id}", data.finish())))
+    }
+    .None
+}
+
+/// Improvement 7. Include each damaged window and its bar before sorting rows.
+/// Visible overlays and missing windows require a full paint. Only commit
+/// clears damaged_windows, so a failed flush can retry the same rows.
+priv fn plan_plugin_rows(plugins: Plugins, screen: Screen, mut rows: Vec<u64>) -> bool {
+    if plugins.overlays.has_visible_content() { return false }
+    for id in plugins.damaged_windows.items_view() {
+        let .Some(pane) = screen.window_manager.window(id) else { return false }
+        if !screen.window_manager.is_presented(id) { continue }
+        let top = pane.position.y
+        for y in top..top + pane.inner_height() { rows.push(y) }
+    }
+    true
+}
+
+/// Reserve the winning bar's height after window_content_top checks directory chrome.
+priv fn plugin_bar_height(documents: Documents, window: red.editing.window.Window) -> u64 {
+    documents.window_bars.reserved_top_height(window.id)
+}
+
+priv fn apply_plugin_drawing(
+    mut documents: Documents,
+    screen: Screen,
+    mut plugins: Plugins,
+    move call: red.plugin.HostCall,
+    now_ms: u64
+) -> Damage {
+    let changed = match move call {
+        .SetDecorations { r#namespace, decorations } => {
+            let damage = plugin_decoration_damage(documents, screen, plugins, r#namespace, decorations)
+            let items = move decorations
+            for item in mut items {
+                if item.buffer_index.is_none() { item.buffer_index = .Some(active_index(documents)) }
+            }
+            if !plugins.decorations.set(move r#namespace, move items) { return .None }
+            return damage
+        },
+        .ClearDecorations(name) => plugins.decorations.clear(name),
+        .SetGutterSigns { r#namespace, signs } => plugins.gutter_signs.set(move r#namespace, move signs),
+        .ClearGutterSigns(name) => plugins.gutter_signs.clear(name),
+        .UpdateWindowBar { id, window_id, segments } => {
+            let target = red.editing.window.WindowId { value: window_id }
+            if !documents.window_bars.update(id, target, move segments) { return .None }
+            if screen.window_manager.active_stable_window_id() == .Some(target) { return .Cursor }
+            return .Everything
+        },
+        other => return plugin_surface_request(mut documents, mut plugins, move other, now_ms),
+    }
+    if !changed { return .None }
+    if screen.window_manager.window_count() == 1 { .Cursor } else { .Layout }
+}
+
+// Bar creation and closure can change every window.
+priv fn plugin_surface_request(
+    mut documents: Documents,
+    mut plugins: Plugins,
+    move call: red.plugin.HostCall,
+    now_ms: u64
+) -> Damage {
+    let changed = match move call {
+        .CreateOverlay { id, config } => {
+            // The new one is still empty, but the text of an old one has to go.
+            let replaced = plugins.overlays.get_overlay_mut(id) { _ => true } ?? false
+            plugins.overlays.create_overlay(move id, move config)
+            replaced
+        },
+        .UpdateOverlay { id, lines } => {
+            let content = move lines
+            plugins.overlays.get_overlay_mut(id) { overlay =>
+                overlay.update_content(std.mem.take(mut content))
+            } ?? false
+        },
+        .UpdateOverlayBusy { id, busy } => {
+            plugins.overlays.get_overlay_mut(id) { overlay =>
+                overlay.set_busy(busy, now_ms)
+            } ?? false
+        },
+        .RemoveOverlay(id) => plugins.overlays.remove_overlay(id).is_some(),
+        .CreateWindowBar { id, config } => documents.window_bars.create(move id, move config),
+        .CloseWindowBar { id, window_id } => match window_id {
+            .Some(value) => documents.window_bars.clear_window(id, .{ value }),
+            .None => documents.window_bars.close(id),
+        },
+        _ => { assert false },
+    }
+    if changed { .Everything } else { .None }
+}
+
+priv fn plugin_decoration_local_x(
+    decoration: red.plugin.Decoration,
+    segment: LineSegment,
+    line_width: u64,
+    line_is_blank: bool,
+    content_width: u64
+) -> Option<u64> {
+    match decoration.anchor {
+        .Column => {
+            if !segment.first_segment {
+                return if decoration.repeat_linebreak { .Some(decoration.column) } else { .None }
+            }
+            if decoration.only_whitespace && line_is_blank {
+                if decoration.column < segment.start_col { return .None }
+                return .Some(decoration.column - segment.start_col)
+            }
+            if !segment.contains_display_col(decoration.column) { return .None }
+            .Some(segment.visual_offset + segment.visible_columns_before(decoration.column))
+        },
+        .Eol => {
+            if segment.end_col < line_width { return .None }
+            .Some(segment.visual_offset + segment.visible_columns_before(line_width))
+        },
+        .RightAlign => {
+            if segment.end_col < line_width { return .None }
+            .Some(content_width.saturating_sub(red.text.unicode_utils.display_width(decoration.text)))
+        },
+    }
+}
+
+priv fn draw_plugin_decoration(
+    mut buffer: red.ui.RenderBuffer,
+    decoration: red.plugin.Decoration,
+    segment: LineSegment,
+    leading: u64,
+    blank: bool,
+    x: u64,
+    y: u64,
+    start: u64,
+    width: u64
+) {
+    let local_x = start
+    let at: u64 = 0
+    while at < decoration.text.len() && local_x < width {
+        let end = decoration.text.next_grapheme(at)
+        let grapheme: view str = decoration.text[at..end]
+        // Virtual break-indent is whitespace. Wrapped source text keeps
+        // its original column, so guides cannot cover the continuation.
+        if !decoration.only_whitespace || blank || local_x < segment.visual_offset
+            || segment.display_col_for_screen_col(local_x) < leading {
+            buffer.set_text(x + local_x, y, grapheme, decoration.style)
+        }
+        local_x += std.num.max(1, red.text.unicode_utils.display_width(grapheme))
+        at = end
+    }
+}
+
+priv fn plugin_bar_style(
+    style: red.plugin.WindowBarStyle,
+    theme: red.theme.Theme,
+    fallback: red.theme.Style
+) -> red.theme.Style {
+    let resolved = style.resolve(theme)
+    if resolved.fg.is_none() { resolved.fg = fallback.fg }
+    if resolved.bg.is_none() { resolved.bg = fallback.bg }
+    resolved
+}

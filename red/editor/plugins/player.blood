@@ -1,0 +1,152 @@
+// Plays the recordings of tools/recorder/editor_plugins.rs, with the plugin host beside the editor.
+// Reading, comparing and drawing are shared with recordings/.
+namespace red.editor
+
+/// The clock stands still, except when a recording says that time goes by.
+priv bundle PluginTestTime = { std.sys.Clock.TestControl, std.sys.Clock }
+priv bundle PluginReplay = { ReplayServices, red.plugin.PluginHost, PluginTestTime, red.system.executable.Native }
+
+/// What `time.now` answers. It counts from the start of the recording, not from the first question.
+priv layer RecordedPluginClock: red.plugin.PluginClock needs { std.sys.Clock } {
+    fn elapsed_ms() -> i64 { (std.sys.Clock.now() / 1_000_000).to_i64() }
+}
+
+/// An undo step gets the time of the recording, plus what went by for the timers.
+priv layer RecordedWallClock: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: REPLAY_TIME + std.sys.Clock.now().to_i64() } }
+    ..
+}
+
+/// The recorded editor had no terminal that takes the clipboard, so red kept the text and said so.
+priv layer DetachedClipboard: Clipboard {
+    fn read_text() -> Option<str> { .None }
+    fn copy_text(
+        _text: str,
+        mut _output: std.bytes.Bytes
+    ) -> red.system.clipboard.CopyOutcome fails { clipboard.Error } {
+        fail clipboard.Error { message: "clipboard delivery requires an attached client" }
+    }
+}
+
+/// Other recordings have plugins in their config too, but never started them.
+priv fn wants_plugin_replay(recording: Recording) -> bool {
+    recording.steps[0].input is .Plugins
+}
+
+priv fn report_plugin_recording(
+    disk: PlayedDisk,
+    recording: Recording,
+    shared: std.json.Value
+) needs { ReplayHost, PluginTestTime, red.plugin.ModuleFiles, lua.Vm, red.system.executable.Native } {
+    std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 0 })
+    let outcome = provide {
+        DiskInFolder(disk), ModulesInFolder(disk), RecordedPluginClock, NoPluginPrograms, DetachedClipboard
+    } { try play_plugin_recording(recording, shared) }
+    match outcome {
+        .Ok(_) => std.sys.Stdio.eprintln("passed ${recording.steps.len()}"),
+        .Err(error) => std.sys.Stdio.eprintln("failed ${one_line(error.message)}"),
+    }
+}
+
+priv fn play_plugin_recording(
+    recording: Recording,
+    shared: std.json.Value
+) needs { ReplayHost, red.plugin.PluginHost, PluginTestTime, red.system.executable.Native } fails { Error } {
+    let expected = initial_expected(recording)?
+    let services = Services {
+        buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(), now: replayed_now()
+    }
+    // The recorder made the buffers before it went to this folder, so red thinks that their files are new.
+    let editor = build_replay_editor(recording, shared, services)?
+    install_recorded_files(recorded_folder(recording), recording.files)?
+    editor.git.working_directory = std.path.OsPath.from_str("/red")
+    if recording.config is .Some(key) && shared.get_view(key) is .Some(config)
+        && config.get_view("log_file") is .Some(log) { editor.settings.config.log_file = log.as_str() }
+    replay_set(mut editor, recording.state)?
+    let trees = editor.open_trees(false)?
+    provide { red.syntax.Trees.Live(move trees), RecordedWallClock } {
+        play_plugin_steps(mut editor, recording, move expected, mut services)?
+    }
+}
+
+priv fn play_plugin_steps(
+    mut editor: Editor,
+    recording: Recording,
+    move expected: Expected,
+    mut services: Services
+) needs { PluginReplay } fails { Error } {
+    let folder = recorded_folder(recording)
+    let drawing = ReplayDrawing {
+        frame: Frame.new(services.now),
+        painter: Painter.new(recording.size.0.to_u64(), recording.size.1.to_u64())
+    }
+    check_replay_frame(mut editor, mut drawing, expected, .None, recording.styles, folder, services)?
+    editor.plugins.program = .Some("/red")
+    let runtime = create_plugin_runtime(editor)?
+    defer red.plugin.Runtime.close(move runtime)
+    defer deactivate_plugins(mut editor, mut runtime)
+    for i in 0..recording.steps.len() {
+        // The parent needs the current input even if the next call traps.
+        std.sys.Stdio.eprintln("step ${i + 1}")
+        let step: view ReplayStep = recording.steps[i]
+        let result = play_plugin_input(mut editor, mut runtime, step.input, mut services)?
+        // Plugins can ask for the log's name, but the recorded editor never opened it.
+        try {
+            if std.sys.Fs.exists("$folder/red.log")? { std.sys.Fs.remove("$folder/red.log")? }
+        } catch {
+            std.sys.IoError { path, kind } => fail Error { message: "$path ${kind.message()}" }
+        }
+        advance_expected(mut expected, step, recording.styles.len())?
+        check_replay_frame(mut editor, mut drawing, expected, result, recording.styles, folder, services)?
+    }
+}
+
+priv fn play_plugin_input(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    input: ReplayInput,
+    mut services: Services
+) -> Option<str> needs { PluginReplay } fails { Error } {
+    let dispatched = match input {
+        .Plugins => try {
+            initialize_plugins(mut editor, mut runtime, services)?
+            // The detached editor of Rust red draws once before it takes input.
+            if settle_editor_view(mut editor) { note_change(mut editor.changes, .Layout) }
+            false
+        },
+        .Action(action) => try execute_plugin_input(mut editor, mut runtime, action, services),
+        .Event(event) => try { process_plugin_input(mut editor, mut runtime, event, services)?.quit },
+        .Background => try {
+            service_plugin_background(mut editor, mut runtime, services)?
+            take_deferred_quit(mut editor)
+        },
+        .Wait(milliseconds) => try {
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: (milliseconds * 1_000_000).to_i64() })
+            services.now = replayed_now()
+            service_plugin_background(mut editor, mut runtime, services)?
+            take_deferred_quit(mut editor)
+        },
+        .Lookup(_) | .Set(_) | .Server(_) | .ServerFails(_) => {
+            fail Error { message: "this input doesn't work with plugins" }
+        },
+    }
+    match dispatched {
+        .Err(error) => .Some("error: ${error.message}"),
+        .Ok(true) => .Some("quit"),
+        .Ok(false) => .None,
+    }
+}
+
+priv fn replayed_now() -> red.config.NotificationTime needs { std.sys.Clock } {
+    let passed = std.sys.Clock.now()
+    red.config.NotificationTime {
+        monotonic: passed, wall: std.time.Timestamp { ns: REPLAY_TIME + passed.to_i64() }
+    }
+}
+
+priv fn observe_plugin_storage(editor: Editor) -> Map<str, str> {
+    let stored: Map<str, str> = []
+    let values = editor.prompt.preferences.store.plugin_storage_snapshot()
+    values.for_each { key, value => stored.insert(key.clone(), sorted_json(value)) }
+    move stored
+}

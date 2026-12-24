@@ -1,0 +1,176 @@
+// Host boundaries from src/plugin/{registry,runtime}.rs, editor/plugin_status.rs
+// and the many_calls and wrong_3_ui_publish_issue editor recordings.
+namespace red.editor
+
+priv bundle EditorPluginTests = {
+    InputTestHost, red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live, lua.Vm, NoPluginPrograms,
+    red.syntax.highlighter.Queries, red.system.executable.Native
+}
+
+test "plugin command delivery stops only its owner before the next action" {
+    provide { EditorPluginTests } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let runtime = create_plugin_runtime(editor)?
+        defer red.plugin.Runtime.close(move runtime)
+        runtime.load_lua_at("probe", "probe.lua", """
+            local red = require("red")
+            red.command { name = "Call", arguments = true, run = function()
+                red.ui.publish_issue("key", "message", "")
+            end }
+            """)?
+        runtime.load_lua_at("observer", "observer.lua", """
+            local red = require("red")
+            red.command { name = "Observer", run = function() red.ui.message("observer active") end }
+            """)?
+        sync_plugin_facts(mut editor.plugins, runtime)
+        assert plugin_command_owner(editor.plugins, "Call again") is .Some(owner) && owner == "probe"
+        assert plugin_commands(editor.plugins)[0].name == "Call"
+        let action = red.config.Plugins.PluginCommand("Call")
+        let step = begin_action(editor, .Plugins(action.clone()), true)
+        let _ = execute_plugins(mut editor, action, services, mut step)
+        deliver_plugin_notes(mut editor, mut runtime, services)?
+        execute_plugin_command(mut editor, "Call again", 0)
+        assert editor.notifications.last_error == .Some("`Call` is unavailable because plugin `probe` was stopped: PublishIssue requires an actionable remedy of 1..1024 bytes")
+        assert runtime.try_recv_request() is .Some(.PluginQuarantined { .. })
+        execute_plugin_command(mut editor, "Observer", 0)
+        deliver_plugin_notes(mut editor, mut runtime, services)?
+        let assert .Some(.Action(.Messages(.Print(text)))) = runtime.try_recv_request()
+        assert text == "observer active"
+    }
+}
+
+test "many_calls leaves the rest of the queue for the next turn" {
+    provide { EditorPluginTests } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let runtime = create_plugin_runtime(editor)?
+        defer red.plugin.Runtime.close(move runtime)
+        // The recording has 70 pairs, one message and one storage write per pair.
+        // Use another message as the second effect until storage is connected.
+        for i in 0u64..70 {
+            runtime.send_request(.Action(.Messages(.Print("$i"))))
+            runtime.send_request(.Action(.Messages(.Print("$i"))))
+        }
+        for expected in ["31", "63", "69"] {
+            service_plugin_background(mut editor, mut runtime, services)?
+            assert editor.notifications.last_error == .Some(expected.clone())
+        }
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "a quarantined owner cannot receive an old answer" {
+    provide { EditorPluginTests } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let runtime = create_plugin_runtime(editor)?
+        defer red.plugin.Runtime.close(move runtime)
+        runtime.load_lua_at("owner", "owner.lua", """
+            local red = require("red")
+            red.command { name = "OwnerAsk", run = function()
+                red.config.read("cwd", function() error("integer division by zero") end)
+            end }
+            """)?
+        runtime.execute("OwnerAsk")?
+        let assert .Some(.Call { reply: .Result(id), .. }) = runtime.try_recv_request()
+        runtime.execute("OwnerAsk")?
+        let assert .Some(.Call { reply: .Result(other), .. }) = runtime.try_recv_request()
+        let answer = PluginAnswer { owner: "owner", id, payload: .Null }
+        answer_plugin_request(mut runtime, PluginAnswer { owner: "owner", id: other, payload: .Null })?
+        assert runtime.try_recv_request() is .Some(.PluginQuarantined { .. })
+        answer_plugin_request(mut runtime, move answer)?
+        assert runtime.request_plugin(id).is_none()
+        assert runtime.try_recv_request().is_none()
+    }
+}
+
+test "shutdown continues after a failing before_exit and deactivate" {
+    provide { EditorPluginTests } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let runtime = create_plugin_runtime(editor)?
+        defer red.plugin.Runtime.close(move runtime)
+        runtime.initialize()?
+        runtime.load_lua_at("a", "a.lua", """
+            local red = require("red")
+            red.lifecycle("before_exit", function() error("exit failed") end)
+            red.lifecycle("deactivate", function() error("deactivate failed") end)
+            """)?
+        runtime.load_lua_at("b", "b.lua", """
+            local red = require("red")
+            red.lifecycle("deactivate", function() red.ui.message("shutdown") end)
+            """)?
+        let layout = red.editing.window.WindowManagerSnapshot {
+            active_window_id: 0, root: .Window { buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0 }
+        }
+        let snapshot = red.plugin.EditorStateSnapshot {
+            version: 1, cwd: "saving", saved_at: 0, buffers: [], current_buffer_index: 0, window_layout: layout
+        }
+        assert (try runtime.before_exit(snapshot)).is_err()
+        deactivate_plugins(mut editor, mut runtime)
+        let assert .Some(.Action(.Messages(.Print(text)))) = runtime.try_recv_request()
+        assert text == "shutdown"
+    }
+}
+
+test "quarantined plugin status shows the stage and full reason" {
+    let item = plugin_status_item(red.plugin.PluginStatusRow {
+        name: "reader", path: "/plugins/reader.hk", state: .Quarantined,
+        status: .Quarantined {
+            stage: "activation", path: "/plugins/reader.hk",
+            diagnostic: "RPC request `initialize` timed out after 5000 ms\nmore detail"
+        }
+    })
+    assert item.kind == .Some("Error")
+    assert item.annotation == .Some("quarantined")
+    assert item.detail == .Some("activation: RPC request `initialize` timed out after 5000 ms")
+    let assert .Some(.Text { text, .. }) = item.preview
+    assert text.contains("Stage: activation")
+    assert text.contains("more detail")
+    assert text.contains("Restart Red to load")
+    for line in text.lines_views() { assert line.len() <= PREVIEW_WRAP_WIDTH }
+}
+
+test "status previews preserve indentation when a path wraps" {
+    let wrapped = wrap_plugin_preview("  --> a/very/long/path/to/a/plugin.hk:1:18\nshort", 20)
+    let lines = wrapped.lines_views()
+    for line in lines { assert line.len() <= 20 }
+    assert lines[0].starts_with("  ") && lines[1].starts_with("  ")
+    assert lines[lines.len() - 1] == "short"
+}
+
+// src/editor.rs:32581 and 32601. The request owner tests dialog dismissal separately.
+test "dropped results are transient while quarantine retains the full diagnostic" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        publish_plugin_result_dropped(mut editor.notifications, "reader", "GetBufferText",
+            70 * 1024 * 1024, 60 * 1024 * 1024, services.now.monotonic)
+        assert editor.notifications.notifications.records().is_empty()
+        let assert .Some(message) = editor.notifications.transient_message
+        assert message.severity is .Warning
+        assert message.text.contains("reader: dropped a GetBufferText result")
+
+        let request = red.plugin.PluginRequest.PluginQuarantined {
+            plugin: "lsp_symbols", stage: "runtime", path: "plugins/lsp_symbols.hk",
+            diagnostic: "error[HUSK-R0001]: Husk heap byte limit exceeded\n  --> plugins/lsp_symbols.hk:413:9",
+            pickers: [], composers: []
+        }
+        publish_plugin_quarantine(mut editor.notifications, request, services.now)
+        publish_plugin_quarantine(mut editor.notifications, request, services.now)
+        let records = editor.notifications.notifications.records()
+        assert records.len() == 1
+        let notice = records[0]
+        assert notice.severity is .Error
+        assert notice.source.label() == "lsp_symbols"
+        assert notice.occurrences == 2
+        assert notice.content.summary == "stopped for this session: error[HUSK-R0001]: Husk heap byte limit exceeded"
+        let assert .Some(details) = notice.content.details
+        assert details.contains("Stage: runtime")
+        assert details.contains("Source: plugins/lsp_symbols.hk")
+        assert details.contains("--> plugins/lsp_symbols.hk:413:9")
+        assert details.contains("Restart Red")
+        assert notice.needs_attention(services.now.monotonic)
+    }
+}

@@ -1,0 +1,225 @@
+// Runtime ownership from src/editor.rs and src/editor/plugin_fixture.rs.
+namespace red.editor
+
+/// Only the outer driver combines these authorities.
+priv bundle PluginRequests = { ActionServices, red.syntax.highlighter.Queries }
+pub bundle PluginTurn = { PluginRequests, red.plugin.PluginHost }
+/// What the main loop adds to its own services for plugins. The rest it provides itself.
+pub bundle PluginSupport = { red.syntax.highlighter.Queries, red.system.executable.Native, lua.Vm }
+
+/// Without a program service, such as in tests of the main loop, plugins can't start a program.
+priv layer NoPluginPrograms: red.plugin.PluginPrograms {
+    fn start(move spec: red.system.children.Spec) -> red.plugin.PluginProgram fails { red.system.children.Error } {
+        let _ = move spec
+        fail .Invalid
+    }
+    fn write(_program: red.plugin.PluginProgram, _bytes: [u8]) -> u64 { 0 }
+    fn close_input(_program: red.plugin.PluginProgram) {}
+    fn next(_program: red.plugin.PluginProgram) -> Option<red.system.children.Event> { .None }
+    fn stop(_program: red.plugin.PluginProgram) {}
+    fn release(_program: red.plugin.PluginProgram) {}
+}
+
+/// Use configured permissions, typecheck policy and bundled assets.
+/// The caller defers Runtime.close immediately, before initialization can fail.
+pub fn create_plugin_runtime(editor: Editor) -> red.plugin.Runtime needs { red.assets.Data } fails { Error } {
+    // prepare_startup applies the typecheck switch only to Husk. Lua always
+    // loads through its interpreter, and RPC starts a separate process.
+    // Open a fresh lazy cache instead of copying the editor's loaded assets.
+    let bundled = red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail Error { message: "invalid bundled asset index" }
+    }
+    red.plugin.Runtime.new(editor.settings.config.plugin_permissions.clone(), move bundled)
+}
+
+/// Attach and store all snapshots before loading enabled and disabled paths.
+/// Initialize, sync, send editor:ready, then restore agent and pane intents when available.
+pub fn initialize_plugins(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn, red.system.executable.Native } fails { Error } {
+    sync_plugin_facts(mut editor.plugins, runtime)
+    editor.plugins.cwd = (try std.sys.Fs.resolve(".")).ok()
+    if red.system.utils.home_dir() is .Some(home) {
+        editor.plugins.home = .Some(home.to_str_lossy())
+    }
+    // A replay names a program of its own before this.
+    if editor.plugins.program.is_none() && (try red.system.executable.path()) is .Ok(program) {
+        editor.plugins.program = .Some(program.to_str_lossy())
+    }
+    refresh_plugin_snapshots(mut editor, ALL_PLUGIN_SNAPSHOTS)
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+    for (name, path) in editor.settings.config.plugins.entries_cloned() {
+        let resolved = red.config.Config.resolve_plugin_path(mut editor.themes.bundled, editor.themes.roots, path)
+        runtime.add(name, resolved)
+    }
+    for (name, path) in editor.settings.config.disabled_plugin_paths.entries_cloned() {
+        let resolved = red.config.Config.resolve_plugin_path(mut editor.themes.bundled, editor.themes.roots, path)
+        runtime.add_disabled(name, resolved)
+    }
+    let started = try runtime.initialize()
+    sync_plugin_facts(mut editor.plugins, runtime)
+    if started is .Err(error) { fail Error { message: error.message.clone() } }
+    queue_plugin_callback(mut editor.plugins, .Ready)
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+    // Agent state and pane restore intents follow editor:ready.
+}
+
+/// Run before_exit with a fresh state, even on failed startup or input. Drain only
+/// storage, log other requests, honor session ownership and flush once. Log failures.
+pub fn before_plugin_exit(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } {
+    let snapshot = editor_state_snapshot(mut editor, services)
+    if (try runtime.before_exit(snapshot)) is .Err(error) {
+        runtime.log("Plugin beforeExit failed: ${error.message}")
+    }
+    if (try flush_plugin_storage(mut editor, mut runtime, services)) is .Err(error) {
+        runtime.log("Plugin storage flush failed: ${error.message}")
+    }
+}
+
+/// After session persistence, run every deactivation, log failures and detach.
+/// The interactive, fixture and replay owners each defer Runtime.close at creation.
+pub fn deactivate_plugins(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime
+) needs { red.plugin.PluginHost } {
+    if (try runtime.deactivate_all()) is .Err(error) {
+        runtime.log("Plugin deactivate failed: ${error.message}")
+    }
+    editor.plugins = Plugins.default()
+}
+
+/// Improvement 7. Drain in order, including effects noted before an action failed.
+/// Sync facts after each callback and at the boundary. Do not drain requests here.
+pub fn deliver_plugin_notes(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { red.plugin.PluginHost } fails { Error } {
+    let notes = take_plugin_notes(mut editor.plugins)
+    sync_plugin_facts(mut editor.plugins, runtime)
+    let first: Option<Error> = .None
+    for note in move notes {
+        let result = try deliver_plugin_note(mut editor, mut runtime, move note, services)
+        sync_plugin_facts(mut editor.plugins, runtime)
+        if move result is .Err(error) && first.is_none() { first = .Some(move error) }
+    }
+    if move first is .Some(error) { fail error }
+}
+
+/// Improvement 7. Own key resolution, lazy panel preflight and subaction checkpoints.
+/// Deliver before the next key, including resize and early returns, without painting.
+pub fn process_plugin_input(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    event: tty.Event,
+    services: Services
+) -> ProcessedEvent needs { PluginTurn } fails { Error } {
+    let processed = try editor.process_editor_event(event, services)
+    let settled = try settle_plugin_input(mut editor, mut runtime, services)
+    let result = (move processed)?
+    (move settled)?
+    result
+}
+
+/// What an input caused reaches the plugins, also after an error. A resize and
+/// a command of a plugin run one background turn before the next input.
+priv fn settle_plugin_input(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+    if !editor.plugins.background_before_next_input { return }
+    let held = editor.plugins.defer_events
+    editor.plugins.defer_events = true
+    let serviced = try service_plugin_background(mut editor, mut runtime, services)
+    editor.plugins.defer_events = held
+    (move serviced)?
+}
+
+/// Improvement 7. Run one editor action and deliver its notes even on error.
+/// Use between compound actions before another command lookup or replay yield.
+pub fn execute_plugin_input(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    action: red.config.Action,
+    services: Services
+) -> bool needs { PluginTurn } fails { Error } {
+    let result = try editor.execute(action, services)
+    let delivered = try deliver_plugin_notes(mut editor, mut runtime, services)
+    let quit = (move result)?
+    (move delivered)?
+    quit
+}
+
+/// Improvement 7. Several motions are one event. The main loop runs its
+/// background turn before it paints the frame after them.
+priv fn finish_plugin_navigation(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    flush_deferred_plugin_event(mut editor, .CheckForChanges)
+    deliver_plugin_notes(mut editor, mut runtime, services)?
+}
+
+/// Improvement 7. Drive compound and repeated keys outside Editor. Keep recipe
+/// and cancellation boundaries. Sync between actions without forcing deferred
+/// navigation events or running background requests early.
+priv fn dispatch_plugin_keys(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    event: tty.Event,
+    action: red.config.KeyAction,
+    services: Services
+) -> bool needs { PluginTurn } fails { Error } {
+    // The macro owner retains counted edits, suspend tails and replay cancellation.
+    let result = try dispatch_macro_binding(mut editor, event, action, services)
+    let delivered = try deliver_plugin_notes(mut editor, mut runtime, services)
+    let quit = (move result)?
+    (move delivered)?
+    quit
+}
+
+/// Improvement 7. After batch publication deliver notes at the replay yield.
+/// Run background only in normal mode outside a transaction, key sequence,
+/// block replay or cancellation. Resume the suspended batch afterwards.
+priv fn publish_plugin_replay_slice(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    if editor.changes.block_replay_depth != 0 { return }
+    let published = try publish_replayed_edits(mut editor, services)
+    let delivered = try deliver_plugin_notes(mut editor, mut runtime, services)
+    (move published)?
+    (move delivered)?
+    if !allows_replay_background(editor) { return }
+    let parent = editor.changes.replay
+    editor.changes.replay = .Suspended
+    defer { editor.changes.replay = parent }
+    service_plugin_background(mut editor, mut runtime, services)?
+}
+
+priv fn deliver_plugin_note(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    move note: PluginNote,
+    services: Services
+) needs { red.plugin.PluginHost } fails { Error } {
+    match move note {
+        .Snapshot(publication) => store_plugin_snapshot(mut runtime, move publication),
+        .Event(event) => {
+            let .Some(facts) = editor.plugins.facts else { return }
+            deliver_plugin_event(mut runtime, move event, facts)?
+        },
+        .Command { invocation, document } =>
+            deliver_plugin_command(mut editor, mut runtime, invocation, document, services)?,
+    }
+}

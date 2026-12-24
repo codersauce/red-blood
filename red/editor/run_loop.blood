@@ -15,12 +15,17 @@ pub service PreferencesWriter {
 /// Reconcile missed SIGWINCH and check for hangup at least this often.
 priv const TERMINAL_SIZE_RECONCILE_INTERVAL: u64 = 100_000_000
 
+pub bundle InteractiveLoop = {
+    ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.FilterWorkers
+}
+priv bundle PluginLoop = { InteractiveLoop, PluginTurn, red.system.executable.Native }
+
 /// Starts the main editor loop. Handle input, service replies and update
 /// the display. Always finish the interactive session, including on setup failure.
 pub fn Editor.run(
     mut editor: Editor,
     mut services: Services
-) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.PickerWorker } fails { Error } {
+) needs { PickerLoop } fails { Error } {
     editor.run_logged(mut services, move red.system.logger.Logger.disabled())?
 }
 
@@ -29,7 +34,7 @@ pub fn Editor.run_logged(
     mut editor: Editor,
     mut services: Services,
     move logger: red.system.logger.Logger
-) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.PickerWorker } fails { Error } {
+) needs { PickerLoop } fails { Error } {
     let trace = new_trace(move logger)
     defer close_trace(move trace)
     let session = red.system.perf.PerfSession.start(trace.perf)
@@ -45,12 +50,44 @@ priv fn run_and_finish(
     mut editor: Editor,
     mut services: Services,
     mut trace: Trace
-) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.FilterWorkers } fails { Error } {
-    let result = try run_interactive(mut editor, mut services, mut trace)
+) needs { InteractiveLoop, PluginSupport } fails { Error } {
+    let children: Option<view ChildHost> = services.children
+    if children is .Some(host) {
+        run_with_programs(mut editor, host.service(), mut services, mut trace)?
+    } else {
+        provide { red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live, NoPluginPrograms } {
+            run_with_plugins(mut editor, mut services, mut trace)?
+        }
+    }
+}
+
+priv fn run_with_programs(
+    mut editor: Editor,
+    programs: view red.system.children.Service,
+    mut services: Services,
+    mut trace: Trace
+) needs { InteractiveLoop, PluginSupport } fails { Error } {
+    provide {
+        red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live, red.plugin.PluginPrograms.Live(programs)
+    } { run_with_plugins(mut editor, mut services, mut trace)? }
+}
+
+/// The plugin host stays outside the editor, and closes after everything else ended.
+priv fn run_with_plugins(
+    mut editor: Editor,
+    mut services: Services,
+    mut trace: Trace
+) needs { PluginLoop } fails { Error } {
+    let runtime = create_plugin_runtime(editor) catch { error => {
+        finish_interactive(mut editor, services, trace)?
+        fail error
+    } }
+    defer red.plugin.Runtime.close(move runtime)
+    let result = try run_interactive(mut editor, mut runtime, mut services, mut trace)
     let startup = trace.startup.take()
     finish_span(trace, move startup)
     finish_events(mut trace)
-    finish_interactive(mut editor, services, trace)?
+    finish_with_plugins(mut editor, mut runtime, services, trace)?
     (move result)?
 }
 
@@ -62,11 +99,16 @@ priv fn run_and_finish(
 /// over physical input until the stack drains or Ctrl-C interrupts it.
 priv fn run_interactive(
     mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
     mut services: Services,
     mut trace: Trace
-) needs { ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.ui.FilterWorkers } fails { Error } {
+) needs { PluginLoop } fails { Error } {
     reenter_terminal(mut editor.screen, mut editor.themes, mut editor.dialogs, mut editor.changes)?
     services.now = InputSource.now()
+    let loading = start_span(trace, "startup:plugins")
+    let loaded = try initialize_plugins(mut editor, mut runtime, services)
+    finish_span(trace, move loading)
+    (move loaded)?
     let (width, height) = Terminal.size()?
     editor.cancel_mouse_capture()
     resize_terminal_surface(
@@ -92,13 +134,17 @@ priv fn run_interactive(
     loop {
         if editor.screen.output.suspend_requested {
             let rest = std.mem.take(mut editor.screen.output.after_suspend)
-            suspend_interactive(mut editor, mut services, mut trace)?
+            suspend_interactive(mut editor, mut runtime, mut services, mut trace)?
             last_size_check = services.now.monotonic
-            if execute_key_actions(mut editor, rest, services)? { return }
+            let quit = try execute_key_actions(mut editor, rest, services)
+            settle_plugin_input(mut editor, mut runtime, services)?
+            if (move quit)? { return }
             continue
         }
         if editor.input.macro_playback.is_some() {
-            if replay_macro_turn(mut editor, mut pending, mut services, mut frame, mut painter, mut trace)? {
+            if replay_macro_turn(
+                mut editor, mut runtime, mut pending, mut services, mut frame, mut painter, mut trace
+            )? {
                 return
             }
             continue
@@ -109,9 +155,9 @@ priv fn run_interactive(
         services.now = InputSource.now()
         if services.now.monotonic.saturating_sub(last_size_check) >= TERMINAL_SIZE_RECONCILE_INTERVAL {
             last_size_check = services.now.monotonic
-            let _ = reconcile_observed_terminal_size(mut editor, Terminal.size()?, services, mut trace)?
+            let _ = reconcile_observed_terminal_size(mut editor, mut runtime, Terminal.size()?, services, mut trace)?
         }
-        present_turn(mut editor, services, mut frame, mut painter, mut trace)?
+        present_turn(mut editor, mut runtime, services, mut frame, mut painter, mut trace)?
         if take_deferred_quit(mut editor) && persist_workspace_on_quit(mut editor, services) { return }
         submit_filetypes(editor.documents, mut editor.syntax)?
         if editor.take_file_watch_request() is .Some(request) {
@@ -120,25 +166,28 @@ priv fn run_interactive(
         submit_preferences(mut editor)
 
         if !more && pending.is_empty() {
-            let deadline = next_deadline(editor, services.now, last_size_check)
+            let deadline = std.num.min(
+                next_deadline(editor, services.now, last_size_check), plugin_deadline(runtime, services.now.monotonic)
+            )
             let wait = deadline.saturating_sub(InputSource.now().monotonic)
             let .Some(event) = InputSource.read(wait)? else { continue }
             pending.push_back(move event)
         }
-        if drain_input(mut editor, mut pending, mut services, mut trace)? { return }
+        if drain_input(mut editor, mut runtime, mut pending, mut services, mut trace)? { return }
         continue
     }
 }
 
 priv fn present_turn(
     mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
     services: Services,
     mut frame: Frame,
     mut painter: Painter,
     mut trace: Trace
-) needs { ActionServices, Terminal, InputSource } fails { Error } {
+) needs { PluginTurn, Terminal, InputSource } fails { Error } {
     let background = start_span(trace, "editor:background")
-    let serviced = try editor.service_background(services)
+    let serviced = try service_plugin_background(mut editor, mut runtime, services)
     finish_span(trace, move background)
     (move serviced)?
     if editor.sessions.is_some() {
@@ -161,11 +210,14 @@ priv fn present_turn(
 /// afterwards so an uninterrupted stream of repeats cannot starve replies.
 priv fn drain_input(
     mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
     mut pending: std.VecDeque<tty.Event>,
     mut services: Services,
     mut trace: Trace
-) -> bool needs { ActionServices, InputSource, red.ui.FilterWorkers } fails { Error } {
+) -> bool needs { PluginTurn, InputSource, red.ui.FilterWorkers } fails { Error } {
     let started = InputSource.now().monotonic
+    editor.plugins.batches_motions = true
+    defer { editor.plugins.batches_motions = false }
     for _ in 0..KEY_EVENTS_PER_BATCH {
         let .Some(event) = read_ready_event(mut pending)? else { break }
         services.now = InputSource.now()
@@ -177,11 +229,16 @@ priv fn drain_input(
             let quit = dispatch_scroll_batch(mut editor, batch, mut services) { state, next =>
                 trace_dispatch(mut trace, state, next, "DeferredMotion")
             }?
+            finish_plugin_navigation(mut editor, mut runtime, services)?
             publish(mut trace, "navigation:publish")
             return quit
         }
-        let processed = dispatch_scheduled_event(mut editor, event, services, mut trace, "CoalescedNavigation")?
+        let result = try dispatch_scheduled_event(mut editor, event, services, mut trace, "CoalescedNavigation")
+        let serviced = editor.plugins.background_before_next_input
+        settle_plugin_input(mut editor, mut runtime, services)?
+        let processed = (move result)?
         if processed.quit { return true }
+        if serviced { break }
         if editor.input.macro_playback.is_some() || editor.screen.output.suspend_requested { break }
         if processed.navigation {
             if processed.repeat_signature is .Some(signature) {
@@ -190,9 +247,11 @@ priv fn drain_input(
                     mut editor, signature, mut pending, mut services, INPUT_BATCH_BUDGET
                 ) { state, next => trace_dispatch(mut trace, state, next, "DeferredMotion") }?
                 red.system.perf.increment(trace.perf, "repeated_motion_events", count)
+                finish_plugin_navigation(mut editor, mut runtime, services)?
                 publish(mut trace, "navigation:publish")
                 return quit
             }
+            finish_plugin_navigation(mut editor, mut runtime, services)?
             publish(mut trace, "navigation:publish")
             break
         }
@@ -256,34 +315,61 @@ priv fn finish_interactive(
     (move restored)?
 }
 
+/// The terminal comes first here too. Plugins save what they keep before the session does,
+/// and stop after it, so one that hangs can't lose any text.
+priv fn finish_with_plugins(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services,
+    trace: Trace
+) needs { PluginLoop } fails { Error } {
+    let restore = start_span(trace, "shutdown:restore_terminal")
+    let restored = try editor.cleanup()
+    finish_span(trace, move restore)
+    let shutdown = start_span(trace, "shutdown:services")
+    before_plugin_exit(mut editor, mut runtime, services)
+    save_on_shutdown(mut editor, services)
+    deactivate_plugins(mut editor, mut runtime)
+    stop_services(mut editor, services)
+    finish_span(trace, move shutdown)
+    (move restored)?
+}
+
 /// Also used when stopping a detached editor (editor.rs:2562). The owner
 /// joins workers and closes their hosts after the final recovery write.
 pub fn Editor.shutdown(
     mut editor: Editor,
     services: Services
 ) needs { Workers, PreferencesWriter, SessionStorage } {
+    save_on_shutdown(mut editor, services)
+    stop_services(mut editor, services)
+}
+
+priv fn save_on_shutdown(
+    mut editor: Editor,
+    services: Services
+) needs { PreferencesWriter, SessionStorage } {
     if services.picker_colors is .Some(colors) { colors.requests.close() }
     if services.pickers is .Some(host) { editor.shutdown_pickers(host) }
     flush_command_history(mut editor.prompt.preferences)
     submit_preferences(mut editor)
     if editor.sessions.is_some() { finish_session_writes(mut editor, services) }
+}
+
+/// Cancel outstanding work. Close queues and join workers before closing the reader.
+priv fn stop_services(mut editor: Editor, services: Services) needs { Workers } {
     if services.workspace_search is .Some(search) { search.shutdown() }
     if services.children is .Some(host) {
         host.shutdown()
         if !editor.shell_commands.jobs.is_empty() { cancel_all(mut editor.shell_commands, host) }
     }
-    shutdown_services(mut editor)
-}
-
-/// Cancel outstanding work. Close queues and join workers before closing the reader.
-priv fn shutdown_services(mut editor: Editor) needs { Workers } {
     editor.syntax.pending.clear()
     editor.syntax.filetypes.clear()
     Workers.shutdown()
 }
 
 /// Invalidate even on a same-size resize event. Publish settled geometry and
-/// service changes without painting. Plugin notifications join here in phase 7.
+/// service changes without painting.
 priv fn publish_resize(
     mut editor: Editor,
     services: Services
@@ -299,19 +385,25 @@ priv fn publish_resize(
         editor.selection, mut editor.screen
     )
     let _ = settle_editor_view(mut editor)
-    editor.service_background(services)?
+    if plugins_attached(editor.plugins) {
+        note_plugin_resize(mut editor)
+    } else {
+        editor.service_background(services)?
+    }
 }
 
 /// Unlike an explicit resize event, skip an unchanged size sample.
 priv fn reconcile_observed_terminal_size(
     mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
     observed_size: (u16, u16),
     services: Services,
     mut trace: Trace
-) -> bool needs { ActionServices } fails { Error } {
+) -> bool needs { PluginTurn } fails { Error } {
     if observed_size == editor.screen.size { return false }
     let resize = tty.Event.Resize(observed_size.0, observed_size.1)
     let _ = dispatch_event(mut editor, resize, services, mut trace, "Immediate")?
+    settle_plugin_input(mut editor, mut runtime, services)?
     true
 }
 
@@ -319,17 +411,19 @@ priv fn reconcile_observed_terminal_size(
 /// refresh the clocks and size, and invalidate even if the grid is unchanged.
 priv fn suspend_interactive(
     mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
     mut services: Services,
     mut trace: Trace
-) needs { ActionServices, Terminal, InputSource, JobControl } fails { Error } {
+) needs { PluginTurn, Terminal, InputSource, JobControl } fails { Error } {
     editor.screen.output.suspend_requested = false
     editor.notifications.notification_exposure = .None
     editor.cleanup()?
     JobControl.suspend()?
     reenter_terminal(mut editor.screen, mut editor.themes, mut editor.dialogs, mut editor.changes)?
     services.now = InputSource.now()
-    if !reconcile_observed_terminal_size(mut editor, Terminal.size()?, services, mut trace)? {
+    if !reconcile_observed_terminal_size(mut editor, mut runtime, Terminal.size()?, services, mut trace)? {
         publish_resize(mut editor, services)?
+        settle_plugin_input(mut editor, mut runtime, services)?
     }
 }
 
@@ -337,20 +431,21 @@ priv fn suspend_interactive(
 /// Keep the scope across progress frames and unwind it even on a failed write.
 priv fn replay_macro_turn(
     mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
     mut pending: std.VecDeque<tty.Event>,
     mut services: Services,
     mut frame: Frame,
     mut painter: Painter,
     mut trace: Trace
-) -> bool needs { ActionServices, InputSource, Terminal } fails { Error } {
+) -> bool needs { PluginTurn, InputSource, Terminal } fails { Error } {
     if editor.changes.replay is .Idle {
         editor.changes.replay = .Active(ReplaySlice { started: services.now.monotonic })
     }
     let result = try {
-        let more = run_macro_slice(mut editor, mut pending, mut services)?
+        let more = run_macro_slice(mut editor, mut runtime, mut pending, mut services)?
         if more {
             red.system.perf.increment(trace.perf, "edit:replay_slices", 1)
-            publish_macro_slice(mut editor, services)?
+            publish_plugin_replay_slice(mut editor, mut runtime, services)?
             present_frame(mut editor, mut frame, mut painter, services.now, mut trace)?
         }
         more
@@ -360,10 +455,14 @@ priv fn replay_macro_turn(
     let cleanup = try close_macro(mut editor, result.is_err(), services)
     let rest = editor.input.after_macro.take()
     settle_batch(mut editor)
-    let _ = finish_replay_scope(mut editor, .Idle, move result, services)?
+    let finished = try finish_replay_scope(mut editor, .Idle, move result, services)
+    settle_plugin_input(mut editor, mut runtime, services)?
+    let _ = (move finished)?
     (move cleanup)?
     if !cancelled && move rest is .Some(mapping) {
-        if resume_macro_mapping(mut editor, move mapping, services)? { return true }
+        let quit = try resume_macro_mapping(mut editor, move mapping, services)
+        settle_plugin_input(mut editor, mut runtime, services)?
+        if (move quit)? { return true }
     }
     if editor.input.macro_playback.is_none() {
         finish_semantic_change_event(editor.documents, mut editor.input, editor.marks)
@@ -373,9 +472,10 @@ priv fn replay_macro_turn(
 
 priv fn run_macro_slice(
     mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
     mut pending: std.VecDeque<tty.Event>,
     mut services: Services
-) -> bool needs { ActionServices, InputSource } fails { Error } {
+) -> bool needs { PluginTurn, InputSource } fails { Error } {
     // Report command failures at the terminal and keep retained input.
     // Reader and paint failures still unwind the interactive session.
     while true {
@@ -386,6 +486,7 @@ priv fn run_macro_slice(
             },
         }
         if !played { break }
+        deliver_plugin_notes(mut editor, mut runtime, services)?
         services.now = InputSource.now()
         match macro_checkpoint(mut editor.changes, services.now.monotonic) {
             .Continue => {},
