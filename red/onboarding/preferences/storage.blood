@@ -1,0 +1,154 @@
+// Plugin values from src/preferences.rs. Only the map goes on disk. Keep
+// changed keys until publication succeeds, including removals and nulls.
+namespace red.onboarding.preferences
+
+@derive(Default)
+pub struct PluginValues {
+    priv values: Map<str, std.json.Value>
+    priv changed: Set<str>
+}
+
+impl std.Json for PluginValues {
+    fn to_json(storage: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(storage.values, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        PluginValues { values: std.Json.from_json_at(bytes, mut at, depth)?, changed: [] }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } { PluginValues.default() }
+}
+
+/// Reads a plugin-owned preference value.
+pub fn PreferencesStore.plugin_storage(
+    store: PreferencesStore,
+    plugin: str,
+    key: str
+) -> Option<view std.json.Value> from { store } {
+    store.preferences.plugin_storage.values.get_view("$plugin:$key")
+}
+
+/// Sets and immediately persists a plugin-owned preference value.
+pub fn PreferencesStore.set_plugin_storage(
+    mut store: PreferencesStore,
+    plugin: str,
+    key: str,
+    move value: std.json.Value
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if store.preferences.plugin_storage.changed.is_empty()
+        && store.plugin_storage(plugin, key) is .Some(old) && old == value { return }
+    store.preferences.plugin_storage.insert("$plugin:$key", move value)
+    save_plugin_storage(mut store)?
+}
+
+/// Deletes and immediately persists a plugin-owned preference value.
+pub fn PreferencesStore.remove_plugin_storage(
+    mut store: PreferencesStore,
+    plugin: str,
+    key: str
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = "$plugin:$key"
+    let removed = store.preferences.plugin_storage.values.remove(name).is_some()
+    if !removed && store.preferences.plugin_storage.changed.is_empty() { return false }
+    let _ = store.preferences.plugin_storage.changed.insert(move name)
+    save_plugin_storage(mut store)?
+    removed
+}
+
+/// Flushes deferred preferences and ordered exit-hook values in one write.
+pub fn PreferencesStore.flush_plugin_storage(
+    mut store: PreferencesStore,
+    move updates: Vec<(str, str, std.json.Value)>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (plugin, key, value) in move updates {
+        store.preferences.plugin_storage.insert("$plugin:$key", move value)
+    }
+    save_plugin_storage(mut store)?
+}
+
+/// Returns an opaque copy suitable for co-snapshotting with editor recovery.
+pub fn PreferencesStore.plugin_storage_snapshot(store: PreferencesStore) -> Map<str, std.json.Value> {
+    store.preferences.plugin_storage.values.clone()
+}
+
+/// Restores opaque plugin values without deleting keys written after the snapshot.
+pub fn PreferencesStore.merge_plugin_storage_snapshot(
+    mut store: PreferencesStore,
+    snapshot: Map<str, std.json.Value>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    snapshot.for_each { key, value =>
+        if !store.preferences.plugin_storage.values.contains(key) {
+            store.preferences.plugin_storage.insert(key.clone(), value.clone())
+        }
+    }
+    save_plugin_storage(mut store)?
+}
+
+pub fn PluginValues.insert(mut storage: PluginValues, move key: str, move value: std.json.Value) {
+    let _ = storage.changed.insert(key.clone())
+    storage.values.insert(move key, move value)
+}
+
+pub fn PluginValues.get(storage: PluginValues, key: str) -> std.json.Value fails { NotFound } {
+    storage.values.get(key)?
+}
+
+// The host call must observe persistence errors before it returns. Merge with
+// the latest private record so unrelated preferences survive another window.
+priv fn save_plugin_storage(mut store: PreferencesStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if store.path is .Some(path) {
+        let lock = plugin_storage_lock(path)?
+        defer std.sys.Fs.close_quiet(move lock)
+        let prefs = read_private<Preferences>(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => Preferences.default(),
+            std.json.Bad { .. } => Preferences.default(),
+            _ => ?,
+        }
+        for edit in store.pending { let _ = apply_edit(mut prefs, edit) }
+        for key in store.preferences.plugin_storage.changed.items_view() {
+            if store.preferences.plugin_storage.values.get_view(key) is .Some(value) {
+                prefs.plugin_storage.values.insert(key.clone(), value.to_owned())
+            } else {
+                let _ = prefs.plugin_storage.values.remove(key)
+            }
+        }
+        let staged = std.sys.AtomicFile.create_os(path, 0o600)?
+        if (try staged.write_all(std.json.encode_pretty(prefs))) is .Err(error) {
+            std.sys.AtomicFile.abort(move staged)
+            fail error
+        }
+        std.sys.AtomicFile.commit(move staged)?
+        store.pending.clear()
+    }
+    store.preferences.plugin_storage.changed.clear()
+}
+
+// Share the preferences saver's sibling lock through the read and rename.
+// A busy writer leaves the changes pending for the next call.
+priv fn plugin_storage_lock(
+    path: std.path.OsPath
+) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(leaf) = path.file_name() else { fail std.sys.io(.Invalid, path.to_str_lossy()) }
+    let parent = if path.parent() is .Some(bytes) && !bytes.is_empty() {
+        std.path.OsPath.from_bytes(bytes)
+    } else { std.path.OsPath.from_str(".") }
+    if (try std.sys.Fs.stat_follow_os(parent)).is_err() {
+        let .Ok(name) = try parent.to_str() else { fail std.sys.io(.Invalid, parent.to_str_lossy()) }
+        std.sys.Fs.make_dir_all(name)?
+    }
+    let name = std.bytes.Bytes.new()
+    name.push_byte('.')
+    name.push_bytes(leaf)
+    name.push_str(".red-lock")
+    let sibling = parent.join(name)
+    let file = std.sys.Fs.open_mode_os(sibling, .ReadWriteCreateNoFollow, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    if std.sys.Fs.stat_fd(file)?.kind != .File { fail std.sys.io(.Invalid, sibling.to_str_lossy()) }
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking)?
+    move file
+}

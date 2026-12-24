@@ -1,0 +1,280 @@
+// Plugin request examples from src/editor.rs, src/editor/readonly_preview.rs
+// and the buffers, locations, previews, scratch_buffers, restored, stored,
+// config and styles recordings in red/fixtures/plugins/requests.jsonl.
+namespace red.editor
+
+priv bundle PluginRestoreHost = { SaveTestHost, red.syntax.highlighter.Queries }
+
+priv bundle PluginBufferHost = {
+    InputTestHost, red.syntax.highlighter.Queries, red.system.executable.Native
+}
+
+test "a stale close_scratch index leaves a dirty ordinary file intact" {
+    // BUGS.md, CloseScratchBuffer. Use the dirty file from the Rust restore test.
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let plugins = Plugins.default()
+        let file = red.text.buffer.Buffer.new(services.buffer_ids, .Some("/dirty.rs"), "disk\n")
+        let id = file.id()
+        file.insert_str(0, 0, "dirty ")
+        let editor = save_test_editor(services, [move file])?
+        let _ = plugin_buffer_request(mut editor, mut plugins, .CloseScratchBuffer(0), services)?
+        assert current_buffer(editor.documents).id() == id
+        assert current_buffer(editor.documents).contents() == "dirty disk\n"
+        assert current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "scratch commands belong to a stable buffer and a managed close returns to the source" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let plugins = Plugins.default()
+        let file = red.text.buffer.Buffer.new(services.buffer_ids, .Some("notes.txt"), "source\n")
+        let editor = save_test_editor(services, [move file])?
+        let reply = plugin_buffer_request(mut editor, mut plugins, .OpenScratchBuffer {
+            name: "notes", text: "some text\nmore\n", syntax: .None,
+            submit_command: .Some("SubmitScratch"), cancel_command: .Some("CancelScratch")
+        }, services)?
+        assert reply == .Some(std.json.Value.parse(r#"{"buffer_index":1}"#)?)
+        let id = current_buffer(editor.documents).id()
+        let assert .Some(commands) = scratch_commands(plugins, id)
+        assert commands.submit is .Some("SubmitScratch")
+        assert commands.cancel is .Some("CancelScratch")
+        let _ = plugin_buffer_request(mut editor, mut plugins, .CloseScratchBuffer(1), services)?
+        assert editor.current_file_name() == .Some("notes.txt")
+        assert scratch_commands(plugins, id).is_none()
+    }
+}
+
+test "a preview key reuses its pane and document with source focus" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let plugins = Plugins.default()
+        let file = red.text.buffer.Buffer.new(services.buffer_ids, .Some("source.txt"), "source\n")
+        let editor = save_test_editor(services, [move file])?
+        editor.settings.config.markdown_link_split_focus = .Source
+        let source = editor.windows().active_stable_window_id()
+        let first = plugin_buffer_request(mut editor, mut plugins, .OpenReadonlySplit {
+            key: "before:src/main.rs", name: "[Git before] src/main.rs@HEAD",
+            text: "one\ntwo\nthree\n", line: 1, syntax: .Some("src/main.rs"), side: .Some("before")
+        }, services)?
+        assert first == .Some(std.json.Value.parse(r#"{"buffer_index":1,"reused":false,"side":"before"}"#)?)
+        assert editor.windows().window_count() == 2
+        assert editor.windows().active_stable_window_id() == source
+        let pane = plugins.readonly_previews[0].window
+        let id = plugins.readonly_previews[0].buffer_id
+        assert editor.windows().window(pane).get()?.vtop == 1
+        assert editor.buffers()[1].is_read_only()
+        assert editor.buffers()[1].path().is_none()
+        assert editor.buffers()[1].name() == "[Git before] src/main.rs@HEAD"
+        assert editor.buffers()[1].syntax_selection() == .Language("rust")
+        assert current_buffer(editor.documents).contents() == "source\n"
+
+        let second = plugin_buffer_request(mut editor, mut plugins, .OpenReadonlySplit {
+            key: "before:src/main.rs", name: "Preview", text: "after\n", line: 0, syntax: .None, side: .None
+        }, services)?
+        assert second == .Some(std.json.Value.parse(r#"{"buffer_index":1,"reused":true,"side":null}"#)?)
+        assert editor.windows().window_count() == 2
+        assert plugins.readonly_previews[0].window == pane
+        assert plugins.readonly_previews[0].buffer_id == id
+        assert editor.buffers()[1].contents() == "after\n"
+    }
+}
+
+test "a preview owned by a suspended workspace closes from source focus" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let plugins = Plugins.default()
+        let file = red.text.buffer.Buffer.new(services.buffer_ids, .Some("source.txt"), "source\n")
+        let editor = save_test_editor(services, [move file])?
+        let count = editor.buffers().len()
+        let _ = plugin_buffer_request(mut editor, mut plugins, .OpenReadonlySplit {
+            key: "before:src/main.rs", name: "[Git before] src/main.rs@HEAD",
+            text: "old\n", line: 0, syntax: .None, side: .Some("before")
+        }, services)?
+        assert focus_preview_for_quit(mut editor, plugins, true)
+        assert note_readonly_text_edit(editor.documents, mut editor.notifications, services.now.monotonic)
+        assert editor.notifications.last_error == .Some("Preview is read-only")
+        let _ = editor.execute(.Windows(.CloseWindow), services)?
+        let _ = reconcile_readonly_previews(mut editor, mut plugins)
+        assert editor.windows().window_count() == 1
+        assert plugins.readonly_previews.is_empty()
+        assert editor.buffers().len() == count
+        assert current_buffer(editor.documents).contents() == "source\n"
+    }
+}
+
+test "plugin open location executes MoveTo on the requested file" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let plugins = Plugins.default()
+        let first = red.text.buffer.Buffer.new(services.buffer_ids, .Some("/notes.txt"), "local first = 1\n")
+        let second = red.text.buffer.Buffer.new(
+            services.buffer_ids, .Some("/other.txt"), "some other file\nsecond line\nthird 日本 line\n"
+        )
+        let editor = save_test_editor(services, [move first, move second])?
+        let _ = plugin_buffer_request(mut editor, mut plugins, .OpenLocation {
+            location: red.config.PluginLocation { path: "/other.txt", line: 2, column: 4 }, target: .Current
+        }, services)?
+        assert active_index(editor.documents) == 1
+        assert window(editor.screen).cx == 4
+        assert buffer_line(editor.screen) == 2
+    }
+}
+
+test "plugin restore preserves the live dirty buffer" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let panels = red.plugin.PanelManager.default()
+        let file = save_test_file(services, "/dirty.rs", "disk\n", "dirty ")?
+        let id = file.id()
+        let editor = save_test_editor(services, [move file])?
+        let snapshot = editor_state_snapshot(mut editor, mut panels, services)
+        let result = restore_editor_state(mut editor, mut panels, move snapshot, services)?
+        assert result.restored
+        assert current_buffer(editor.documents).id() == id
+        assert current_buffer(editor.documents).contents() == "dirty disk\n"
+        assert current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "plugin restore cannot recreate a closed dirty buffer from disk" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let panels = red.plugin.PanelManager.default()
+        let saved = save_test_file(services, "/saved.rs", "disk\n", "dirty ")?
+        let source = save_test_editor(services, [move saved])?
+        let snapshot = editor_state_snapshot(mut source, mut panels, services)
+        let current = save_test_file(services, "/current.rs", "current\n", "")?
+        let id = current.id()
+        let editor = save_test_editor(services, [move current])?
+        let result = restore_editor_state(mut editor, mut panels, move snapshot, services)?
+        assert !result.restored
+        assert result.skipped_files.len() == 1
+        assert result.skipped_files[0].reason.contains("dirty buffer is no longer open")
+        assert current_buffer(editor.documents).id() == id
+        assert current_buffer(editor.documents).contents() == "current\n"
+    }
+}
+
+test "session restore reads the legacy value until the workspace value exists" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        editor.git.working_directory = std.path.OsPath.from_str("/workspace/one")
+        assert scoped_plugin_storage_key(editor, "session_restore", "latest") == "latest:/workspace/one"
+        editor.git.working_directory = std.path.OsPath.from_str("/workspace/two")
+        assert scoped_plugin_storage_key(editor, "session_restore", "latest") == "latest:/workspace/two"
+
+        editor.git.working_directory = std.path.OsPath.from_str("/workspace")
+        let legacy = std.json.Value.parse(r#"{"cwd":"/legacy"}"#)?
+        editor.prompt.preferences.store.set_plugin_storage("session_restore", "latest", legacy.clone())?
+        assert plugin_storage_value(editor, "session_restore", "latest") == .Some(move legacy)
+        let scoped = std.json.Value.parse(r#"{"cwd":"/workspace"}"#)?
+        set_plugin_storage(mut editor, "session_restore", "latest", scoped.clone())?
+        assert plugin_storage_value(editor, "session_restore", "latest") == .Some(move scoped)
+        // RPC deletion in src/editor.rs:38018 must mask the legacy key.
+        delete_plugin_storage_value(mut editor, "session_restore", "latest")?
+        assert plugin_storage_value(editor, "session_restore", "latest") == .Some(.Null)
+    }
+}
+
+test "stored plugin values and missing reads have a value wrapper" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let value = std.json.Value.parse(r#"{"a":[1,2]}"#)?
+        let _ = plugin_settings_request(mut editor, "probe", .SetStorage { key: "key", value }, services)?
+        let read = plugin_settings_request(mut editor, "probe", .GetStorage("key"), services)?
+        assert read == .Some(std.json.Value.parse(r#"{"value":{"a":[1,2]}}"#)?)
+        let missing = plugin_settings_request(mut editor, "probe", .GetStorage("nothing"), services)?
+        assert missing == .Some(std.json.Value.parse(r#"{"value":null}"#)?)
+    }
+}
+
+test "plugin config and style requests preserve their distinct reply formats" {
+    provide { PluginBufferHost } {
+        let services = input_services()
+        let editor = input_editor(services)?
+        let diagnostics = plugin_settings_request(mut editor, "probe", .GetConfig(.Some("diagnostics")), services)?
+        assert diagnostics == .Some(std.json.Value.parse(
+            r#"{"value":{"gutter_signs":true,"icon_style":"nerd_font"}}"#
+        )?)
+        let style = red.theme.ThemeStyleSpec.default()
+        let reply = plugin_settings_request(mut editor, "probe", .ResolveThemeStyle(move style), services)?
+        assert reply == .Some(std.json.Value.parse(r#"{"fg":null,"bg":null,"bold":false,"italic":false}"#)?)
+    }
+}
+
+test "plugin restore folds saved file aliases onto one buffer" {
+    // src/editor.rs, session_restore_repairs_persisted_file_aliases.
+    provide { PluginRestoreHost } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/editor/plugins")?, "restore")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let panels = red.plugin.PanelManager.default()
+        let absolute = dir.join("main.c")?
+        std.sys.write_text(absolute, "int game = 1;\n")?
+        let relative = std.path.relative(std.sys.Fs.resolve(".")?, absolute)
+        let first = red.text.buffer.Buffer.new(services.buffer_ids, .Some(absolute.clone()), "int game = 1;\n")
+        let second = red.text.buffer.Buffer.new(services.buffer_ids, .Some(move relative), "unsaved duplicate\n")
+        let source = save_test_editor(services, [move first, move second])?
+        let snapshot = editor_state_snapshot(mut source, mut panels, services)
+        let empty = red.text.buffer.Buffer.new(services.buffer_ids, .None, "")
+        let editor = save_test_editor(services, [move empty])?
+        let result = restore_editor_state(mut editor, mut panels, move snapshot, services)?
+        assert result.restored
+        assert editor.buffers().len() == 1
+        assert editor.current_file_name() == .Some(absolute)
+        assert (result.warnings.any { warning => warning.contains("Collapsed duplicate saved buffer") })
+    }
+}
+
+test "restored recording saves the active pane position and rebuilds both views" {
+    provide { PluginRestoreHost } {
+        let record = plugin_restore_recording()?
+        let start = record.get("start")?.get("buffers")?
+        let expected = record.get("steps")?.at(13)?.get("state")?.get("storage")?.get("probe:0009 editor.state")?.at(0)?
+        let services = save_test_services()
+        services.now.wall.ns = 1_767_268_800_000_000_000
+        let buffers: Vec<red.text.buffer.Buffer> = []
+        for index in 0..start.len() {
+            let pair = start.at(index)?
+            buffers.push(red.text.buffer.Buffer.new(
+                services.buffer_ids, pair.at(0)?.as_str(), pair.at(1)?.as_str().get()?
+            ))
+        }
+        let editor = save_test_editor(services, move buffers)?
+        editor.git.working_directory = std.path.OsPath.from_str("/private/tmp/red/plugins")
+        let panels = red.plugin.PanelManager.default()
+        let plugins = Plugins.default()
+        let _ = settle_editor_view(mut editor)
+        let _ = editor.execute(.Windows(.SplitVertical), services)?
+        let _ = editor.execute(.Motions(.MoveToBottom), services)?
+        let _ = editor.execute(.Edits(.DeleteCharAtCursorPos), services)?
+        let snapshot = editor_state_snapshot(mut editor, mut panels, services)
+        assert sorted_json(plugin_snapshot_value(snapshot)) == sorted_json(expected)
+
+        let _ = editor.execute(.Windows(.OnlyWindow), services)?
+        let reply = plugin_state_request(
+            mut editor, mut plugins, mut panels, .RestoreEditorState(move snapshot), services
+        )
+        let answer = record.get("steps")?.at(27)?.get("state")?.get("storage")?.get("probe:0023 editor.restore")?.at(0)?
+        assert sorted_json(reply) == sorted_json(answer)
+        assert editor.windows().window_count() == 2
+        assert window(editor.screen).cy == 21
+        assert window(editor.screen).vtop == 18
+    }
+}
+
+priv fn plugin_restore_recording() -> std.json.Value needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, NotFound
+} {
+    let fixtures = std.sys.Fs.read_text("red/fixtures/plugins/requests.jsonl")?
+    for line in fixtures.lines() {
+        if !line.contains(r#""name": "restored""#) { continue }
+        let row = std.json.Value.parse(line)?
+        if row.get("name")? == .Str("restored") { return row }
+    }
+    fail NotFound {}
+}
