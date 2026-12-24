@@ -115,6 +115,16 @@ In turns on the same Mac, Rust red measured before and after the port. Rust red 
 | Processor time for 200 scroll keys | 500 to 850 ms | 270 ms |
 | Output for 200 scroll keys | 2,135 to 2,156 KB | 1,379 KB |
 
+**Phase 4 isn't settled yet.** On 2026-12-24 I timed both editors twice in turns, but this Mac was too busy (load 43 to 65). The slowest 5% of the same editor varied up to tenfold, so they say nothing. Only the typical times are worth a look, and they need a repeat on a quiet Mac:
+
+| Typical time per key, two runs | Rust red | Port |
+|---|---|---|
+| Typing | 1.9 and 1.6 ms | 2.0 and 2.5 ms |
+| Search | 3.6 and 1.9 ms | 1.4 and 2.3 ms |
+| Pickers | 0.8 and 0.8 ms | 1.1 and 1.3 ms |
+
+Pickers were slower in both runs. That's the one to check first.
+
 **One thing was slow and is fixed:** in very big files, the snapshot every five seconds stopped the editor for up to 437 ms.
 
 ### Known view and cursor differences
