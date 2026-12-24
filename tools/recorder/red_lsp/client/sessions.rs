@@ -47,7 +47,22 @@ async fn play(script: &Value) -> anyhow::Result<Value> {
         steps.push(told);
         session.texts.remove("");
     }
-    Ok(json!({"server": script["server"], "steps": steps}))
+    let told = json!({"server": script["server"], "steps": steps}).to_string();
+    // A relative file is looked for in the current folder, which has a random name.
+    let here = std::env::current_dir()?.display().to_string();
+    Ok(serde_json::from_str(&without_times(&told).replace(&here, "/HERE"))?)
+}
+
+/// Messages say how long a request took, which differs a bit each time.
+fn without_times(text: &str) -> String {
+    const BEFORE: &str = "timed out after ";
+    let mut parts = text.split(BEFORE);
+    let mut all = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let rest = part.trim_start_matches(|character: char| character.is_ascii_digit() || character == '.');
+        all.extend([BEFORE, "TIME", rest.strip_prefix('s').expect("a time in seconds")]);
+    }
+    all
 }
 
 impl Session {
@@ -178,9 +193,6 @@ impl Session {
                     }
                     event["method_of_request"] = json!(method);
                     event["params_of_request"] = json!(request.filter(|_| method.as_deref() != Some("initialize")));
-                    if event["message"].as_str().is_some_and(|text| text.starts_with("LSP request timed out after")) {
-                        event["message"] = json!("LSP request timed out after TIME");
-                    }
                     all.push(event);
                 }
                 Err(error) => {

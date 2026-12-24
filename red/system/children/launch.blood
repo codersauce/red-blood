@@ -22,11 +22,67 @@ pub shareable extern service Native {
     fn pidfd(number: i64, ...pid: i64, flags: i64) -> i64 = "syscall"
 }
 
+// POSIX ENOEXEC and Darwin's opt-in default for closing inherited descriptors.
+priv const ENOEXEC: i32 = 8
+priv const SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000
+
 /// Own all setup resources until spawn succeeds, then return the leader
 /// and parent ends even if a stop raced the launch. Close child ends and
 /// destroy initialized actions and attributes on every path, including EMFILE.
 priv fn launch(service: Service, spec: Spec) -> Pipes needs { Host } fails { Error } {
-    fail todo.port<Error>("src/lsp/client.rs:221 spawn_lsp_process")
+    let environment = launch_environment(spec.env, service.environment)?
+    check_launch_size(spec, environment)?
+
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    check_spawn(std.sys.ProcSys.actions_init(mut actions))?
+    defer { assert std.sys.ProcSys.actions_destroy(mut actions) == 0 }
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    check_spawn(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { assert std.sys.ProcSys.attrs_destroy(mut attrs) == 0 }
+    configure_spawn(mut attrs, spec.group)?
+
+    let Ends { parent: input, child: reader } = redirect_stream(service, mut actions, 0, spec.stdin != .Null)?
+    defer close_descriptor(service, move reader)
+    errdefer close_descriptor(service, move input)
+    let Ends { parent: output, child: writer } = redirect_stream(service, mut actions, 1, spec.stdout != .Null)?
+    defer close_descriptor(service, move writer)
+    errdefer close_descriptor(service, move output)
+    let Ends { parent: errors, child: diagnostic } = redirect_stream(service, mut actions, 2, spec.stderr != .Null)?
+    defer close_descriptor(service, move diagnostic)
+    errdefer close_descriptor(service, move errors)
+
+    let leader = search_program(spec, environment, mut actions, attrs)?
+    Pipes { leader: move leader, input: move input, output: move output, errors: move errors }
+}
+
+priv fn check_spawn(code: i32) fails { Error } {
+    if code != 0 { fail .Spawn(code) }
+}
+
+// Include both the owned entries and the separator and terminator in KEY=VALUE.
+priv fn check_environment_size(entries: [std.sys.EnvEntryBytes]) fails { Error } {
+    let bytes: u64 = 0
+    for entry in entries {
+        bytes += std.mem.size_of<std.sys.EnvEntryBytes>() + entry.key.cap() + entry.value.cap() + 2
+        if bytes > MAX_LAUNCH_BYTES { fail .Invalid }
+        if entry.key.is_empty() || std.bytes.find_byte_opt(entry.key, '=').is_some() { fail .Invalid }
+    }
+}
+
+// The kernel sees argv and the effective environment together, including
+// one pointer per word and a null pointer at the end of each array.
+priv fn check_launch_size(spec: Spec, environment: [std.bytes.Bytes]) fails { Error } {
+    if spec.argv.is_empty() || spec.argv[0].is_empty() { fail .Invalid }
+    let bytes = 2 * std.mem.size_of<u64>()
+    if spec.cwd is .Some(folder) { bytes += folder.len() + 1 }
+    for word in spec.argv {
+        bytes += std.mem.size_of<std.bytes.Bytes>() + word.cap() + 1 + std.mem.size_of<u64>()
+        if bytes > MAX_LAUNCH_BYTES { fail .Invalid }
+    }
+    for word in environment {
+        bytes += std.mem.size_of<std.bytes.Bytes>() + word.len() + 1 + std.mem.size_of<u64>()
+        if bytes > MAX_LAUNCH_BYTES { fail .Invalid }
+    }
 }
 
 /// Build raw KEY=VALUE words from the open-time snapshot and last-wins
@@ -35,7 +91,54 @@ priv fn launch_environment(
     environment: Environment,
     inherited: [std.sys.EnvEntryBytes]
 ) -> Vec<std.bytes.Bytes> fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:197 command.env_clear")
+    match environment {
+        .Replace(entries) => {
+            check_environment_size(entries)?
+            [environment_word(entry) for entry in entries]
+        },
+        .Inherit(changes) => {
+            check_environment_size(changes)?
+            inherited_environment(inherited, changes)?
+        },
+    }
+}
+
+// Index the last occurrence of each raw key without copying its value.
+// Sorting the surviving positions preserves the order of unrelated entries.
+priv fn inherited_environment(
+    inherited: [std.sys.EnvEntryBytes],
+    changes: [std.sys.EnvEntryBytes]
+) -> Vec<std.bytes.Bytes> fails { Error } {
+    let last: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new()
+    for i in 0..inherited.len() { last.insert(inherited[i].key.view_of().to_vec(), i) }
+    for i in 0..changes.len() { last.insert(changes[i].key.view_of().to_vec(), inherited.len() + i) }
+
+    let positions: Vec<u64> = Vec.with_capacity(last.len())
+    last.for_each { _, index => positions.push(index) }
+    positions.sort()
+    let bytes: u64 = 0
+    for i in positions {
+        let entry = environment_entry(inherited, changes, i)
+        bytes += std.mem.size_of<std.sys.EnvEntryBytes>() + entry.key.len() + entry.value.len() + 2
+        if bytes > MAX_LAUNCH_BYTES { fail .Invalid }
+    }
+    [environment_word(environment_entry(inherited, changes, i)) for i in positions]
+}
+
+priv fn environment_entry(
+    inherited: [std.sys.EnvEntryBytes],
+    changes: [std.sys.EnvEntryBytes],
+    index: u64
+) -> view std.sys.EnvEntryBytes from { inherited, changes } {
+    if index < inherited.len() { inherited[index] } else { changes[index - inherited.len()] }
+}
+
+priv fn environment_word(entry: std.sys.EnvEntryBytes) -> std.bytes.Bytes {
+    let word = std.bytes.Bytes.with_capacity(entry.key.len() + 1 + entry.value.len())
+    word.push_bytes(entry.key)
+    word.push_byte('=')
+    word.push_bytes(entry.value)
+    move word
 }
 
 /// Add a dup2 action for a pipe or open /dev/null in the child.
@@ -47,14 +150,37 @@ priv fn redirect_stream(
     target: i32,
     piped: bool
 ) -> Ends needs { Host } fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:197 configure stdio")
+    if !piped {
+        let flags = if target == 0 { std.os.O_RDONLY } else { std.os.O_WRONLY }
+        check_spawn(std.sys.ProcSys.actions_open(mut actions, target, "/dev/null", flags, 0))?
+        return Ends { parent: .None, child: .None }
+    }
+    let ends = open_pipe(service, target != 0)?
+    errdefer close_ends(service, move ends)
+    let .Some(child) = ends.child else { fail .Invalid }
+    check_spawn(std.sys.ProcSys.actions_dup(mut actions, child.raw, target))?
+    move ends
 }
 
 /// Snapshot watched signal defaults under WatchedSpawn, release it before
 /// exec, reset SIGPIPE and clear the mask. Use CLOEXEC_DEFAULT on Darwin.
 /// Set pgroup=0 only for Own and preserve the session in both modes.
 priv fn configure_spawn(mut attrs: std.sys.SpawnAttrs, group: Group) needs { Host } fails { Error } {
-    fail todo.port<Error>("src/editor/shell_command.rs:334 process group")
+    let mask = std.sys.SigSet { words: [0u64; 16] }
+    let defaults = mask
+    let held = std.sys.WatchedSpawn.hold()
+    defaults.words[0] = held.sigdef | (1u64 << (std.sys.SIGPIPE - 1).to_u64())
+    std.sys.WatchedSpawn.release(move held)
+
+    check_spawn(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
+    check_spawn(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+    let flags = std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    if std.os.target() is .MacOs { flags |= SPAWN_CLOEXEC_DEFAULT }
+    if group == .Own {
+        check_spawn(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+        flags |= std.sys.SPAWN_SETPGROUP
+    }
+    check_spawn(std.sys.ProcSys.attrs_flags(mut attrs, flags))?
 }
 
 /// Add the raw cwd action before searching the effective child's PATH there.
@@ -66,7 +192,54 @@ priv fn search_program(
     mut actions: std.sys.SpawnActions,
     attrs: std.sys.SpawnAttrs
 ) -> Leader needs { Host } fails { Error } {
-    fail todo.port<Error>("src/lsp/client.rs:221 Command::spawn")
+    if spec.cwd is .Some(folder) {
+        provide { std.mem.Arena } {
+            let path = spawn_string(folder.view_of())?
+            check_spawn(Native.directory(mut actions, path))?
+        }
+    }
+    let program = spec.argv[0].view_of()
+    if std.bytes.find_byte_opt(program, '/').is_some() {
+        return spawn_words(program, spec.argv, environment, actions, attrs) catch {
+            Error.Spawn(ENOEXEC) => spawn_script(program, spec.argv, environment, actions, attrs)?,
+            _ => ?
+        }
+    }
+
+    let path = child_path(environment)
+    let start: u64 = 0
+    let missing = std.os.ENOENT
+    loop {
+        let end = std.bytes.find_byte(path, start, path.len(), ':')
+        let candidate = std.bytes.Bytes.new()
+        if start == end { candidate.push_byte('.') } else { candidate.push_bytes(path[start..end]) }
+        candidate.push_byte('/')
+        candidate.push_bytes(program)
+        try {
+            return spawn_words(candidate, spec.argv, environment, actions, attrs)?
+        } catch {
+            Error.Spawn(ENOEXEC) => return spawn_script(candidate, spec.argv, environment, actions, attrs)?,
+            Error.Spawn(code) => {
+                if code == std.os.EACCES {
+                    missing = code
+                } else if code != std.os.ENOENT && code != std.os.ENOTDIR {
+                    fail .Spawn(code)
+                }
+            },
+            _ => ?
+        }
+        if end == path.len() { fail .Spawn(missing) }
+        start = end + 1
+    }
+}
+
+priv fn child_path(environment: [std.bytes.Bytes]) -> [u8] from { environment } {
+    for i in 0..environment.len() {
+        let word = environment[i].view_of()
+        if word.starts_with(b"PATH=") { return word[5..] }
+    }
+    // _PATH_DEFPATH on Darwin and glibc's _CS_PATH on Linux.
+    if std.os.linux() { b"/bin:/usr/bin" } else { b"/usr/bin:/bin" }
 }
 
 /// On ENOEXEC retry once with /bin/sh, the candidate and argv[1..],
@@ -79,7 +252,12 @@ priv fn spawn_script(
     actions: std.sys.SpawnActions,
     attrs: std.sys.SpawnAttrs
 ) -> Leader needs { Host } fails { Error } {
-    fail todo.port<Error>("src/formatter.rs:140 Command::spawn script fallback")
+    let words: Vec<std.bytes.Bytes> = [
+        std.bytes.Bytes.from_vec(b"/bin/sh".to_vec()),
+        std.bytes.Bytes.from_vec(path.to_vec())
+    ]
+    for word in argv[1..] { words.push(word.clone()) }
+    spawn_words(b"/bin/sh", words, environment, actions, attrs)?
 }
 
 /// Keep CStr backing and null-terminated pointer arrays live through Native.spawn.
@@ -92,5 +270,25 @@ priv fn spawn_words(
     actions: std.sys.SpawnActions,
     attrs: std.sys.SpawnAttrs
 ) -> Leader needs { Host } fails { Error } {
-    fail todo.port<Error>("src/explore/index.rs:489 Command::output")
+    let pid = std.sys.SpawnPid { value: 0 }
+    provide { std.mem.Arena } {
+        let executable = spawn_string(path)?
+        let arguments = spawn_pointers(argv)?
+        let variables = spawn_pointers(environment)?
+        check_spawn(Native.spawn(mut pid, executable, actions, attrs, arguments, variables))?
+    }
+    Leader { pid: pid.value }
+}
+
+priv fn spawn_string(bytes: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_bytes(bytes) catch { std.Malformed { .. } => fail .Invalid }
+}
+
+priv fn spawn_pointers(
+    words: [std.bytes.Bytes]
+) -> Vec<u64> needs { std.mem.Arena } fails { Error } {
+    let pointers: Vec<u64> = Vec.with_capacity(words.len() + 1)
+    for word in words { pointers.push(spawn_string(word)?.as_ptr()) }
+    pointers.push(0)
+    move pointers
 }

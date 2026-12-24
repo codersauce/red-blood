@@ -1,12 +1,15 @@
 // Incremental byte framing from src/framing.rs, src/lsp/client.rs:481,
-// src/plugin/process.rs:413 and src/codex/mod.rs:2714. No JSON or text conversion.
+// src/plugin/process.rs:413, src/codex/mod.rs:2714 and src/claude/launch.rs.
+// The poll worker supplies one piece at a time. Only LSP headers need text.
 namespace red.system.children
 
 /// One read/write quantum per ready stream per turn, as for shell output.
 priv const CHUNK_BYTES: u64 = 4096
 /// JSON-RPC plugins use Tail with this bound (src/plugin/rpc.rs:25).
 pub const MAX_DIAGNOSTIC_BYTES: u64 = 16 * 1024
+/// Each LSP header line and the entire header, including the separator.
 priv const HEADER_BYTES: u64 = 16 * 1024
+/// LSP body size, checked before reserving space for Content-Length.
 priv const FRAME_BYTES: u64 = 16 * 1024 * 1024
 
 @derive(Copy, Eq, Show)
@@ -70,6 +73,8 @@ priv struct Decoder {
     priv header_size: u64 = 0
     priv length: Option<u64> = .None
     priv body: bool = false
+    // While draining, count the line (including any retained prefix).
+    // Raw needs only the presence of a value to suppress repeated limits.
     priv discarded: Option<u64> = .None
     priv tail_start: u64 = 0
     priv closed: bool = false
@@ -95,5 +100,276 @@ priv struct Decoded {
 /// before diagnosing a missing separator. Short bodies are UnexpectedEof.
 /// No resynchronization after a bad header.
 priv fn decode(mut decoder: Decoder, bytes: [u8], eof: bool) -> Decoded {
-    todo.port("src/framing.rs:22 read_line and src/lsp/client.rs:481 read_lsp_frame")
+    if decoder.closed { return no_message(0) }
+    let turn = match decoder.output {
+        .Null => no_message(bytes.len())
+        .Chunks => decode_chunk(bytes)
+        .Lines { limit, overflow } => decode_lines(mut decoder, bytes, eof, limit, overflow)
+        .Lsp => decode_lsp(mut decoder, bytes, eof)
+        .Raw(limit) => decode_raw(mut decoder, bytes, eof, limit)
+        .Tail(limit) => decode_tail(mut decoder, bytes, eof, limit)
+    }
+    if turn.error.is_some() || (eof && turn.consumed == bytes.len()) {
+        decoder.closed = true
+    }
+    move turn
+}
+
+priv fn no_message(consumed: u64) -> Decoded {
+    Decoded { consumed, message: .None, error: .None }
+}
+
+priv fn take_message(mut decoder: Decoder, consumed: u64, boundary: Boundary) -> Decoded {
+    let message = Message { bytes: std.mem.take(mut decoder.pending), boundary }
+    Decoded { consumed, message: .Some(move message), error: .None }
+}
+
+priv fn decode_chunk(bytes: [u8]) -> Decoded {
+    if bytes.is_empty() { return no_message(0) }
+    let consumed = std.num.min(bytes.len(), CHUNK_BYTES)
+    let message = Message { bytes: bytes[..consumed].to_vec(), boundary: .Complete }
+    Decoded { consumed, message: .Some(move message), error: .None }
+}
+
+priv fn decode_raw(mut decoder: Decoder, bytes: [u8], eof: bool, limit: u64) -> Decoded {
+    if decoder.discarded.is_some() { return no_message(bytes.len()) }
+    if bytes.len() > limit - decoder.pending.len() {
+        // Once the capture is lost, report just once and drain the pipe.
+        decoder.pending = []
+        decoder.discarded = .Some(0)
+        return take_message(mut decoder, bytes.len(), .Limit)
+    }
+    decoder.pending.push_bytes(bytes)
+    if !eof || decoder.pending.is_empty() { return no_message(bytes.len()) }
+    take_message(mut decoder, bytes.len(), .Complete)
+}
+
+priv fn decode_tail(mut decoder: Decoder, bytes: [u8], eof: bool, limit: u64) -> Decoded {
+    if bytes.len() >= limit {
+        decoder.pending.clear()
+        decoder.pending.push_bytes(bytes[bytes.len() - limit..])
+        decoder.tail_start = 0
+    } else {
+        let fill = std.num.min(limit - decoder.pending.len(), bytes.len())
+        decoder.pending.push_bytes(bytes[..fill])
+        if fill < bytes.len() { overwrite_tail(mut decoder, bytes[fill..]) }
+    }
+    if !eof || decoder.pending.is_empty() { return no_message(bytes.len()) }
+
+    // Unwrap the circular buffer only once, when the caller needs the suffix.
+    if decoder.tail_start != 0 {
+        let ring = std.mem.take(mut decoder.pending)
+        decoder.pending = Vec.with_capacity(limit)
+        decoder.pending.push_bytes(ring[decoder.tail_start..])
+        decoder.pending.push_bytes(ring[..decoder.tail_start])
+    }
+    take_message(mut decoder, bytes.len(), .Complete)
+}
+
+// A full ring always starts at the next byte to evict.
+priv fn overwrite_tail(mut decoder: Decoder, bytes: [u8]) {
+    let start = decoder.tail_start
+    let length = decoder.pending.len()
+    let first = std.num.min(length - start, bytes.len())
+    decoder.pending.copy_from_slice(start, bytes, 0, first)
+    decoder.pending.copy_from_slice(0, bytes, first, bytes.len() - first)
+    decoder.tail_start = (start + bytes.len()) % length
+}
+
+priv fn decode_lines(
+    mut decoder: Decoder,
+    bytes: [u8],
+    eof: bool,
+    limit: u64,
+    overflow: LongLine
+) -> Decoded {
+    if decoder.discarded.is_some() {
+        return discard_line(mut decoder, bytes, eof, overflow)
+    }
+
+    let remaining = limit - decoder.pending.len()
+    let (used, end) = scan_line(bytes, remaining, eof, overflow == .CloseAtLimit)
+    decoder.pending.push_bytes(bytes[..used])
+    match end {
+        .None => no_message(used)
+        .Some(.Newline) => take_message(mut decoder, used, .Complete)
+        .Some(.Eof) => {
+            if decoder.pending.is_empty() { return no_message(used) }
+            take_message(mut decoder, used, .Partial)
+        }
+        .Some(.Limit) => {
+            match overflow {
+                .Close | .CloseAtLimit => decoder.closed = true
+                .Skip => decoder.discarded = .Some(limit)
+                .Count => {
+                    decoder.discarded = .Some(limit)
+                    let turn = discard_line(mut decoder, bytes[used..], eof, overflow)
+                    turn.consumed += used
+                    return move turn
+                }
+            }
+            take_message(mut decoder, used, .Limit)
+        }
+    }
+}
+
+// Only search new bytes. A full prefix without LF needs a peek, which can
+// arrive in a later turn. None means the line is still open.
+priv fn scan_line(
+    bytes: [u8],
+    remaining: u64,
+    eof: bool,
+    close_at_limit: bool
+) -> (u64, Option<red.system.framing.LineEnd>) {
+    let count = std.num.min(remaining, bytes.len())
+    if std.bytes.find_byte_opt(bytes[..count], '\n') is .Some(at) {
+        return (at + 1, .Some(.Newline))
+    }
+    if count == remaining && (close_at_limit || count < bytes.len()) {
+        return (count, .Some(.Limit))
+    }
+    if eof { return (count, .Some(.Eof)) }
+    (count, .None)
+}
+
+priv fn discard_line(
+    mut decoder: Decoder,
+    bytes: [u8],
+    eof: bool,
+    overflow: LongLine
+) -> Decoded {
+    let count = decoder.discarded ?? 0
+    if std.bytes.find_byte_opt(bytes, '\n') is .Some(at) {
+        decoder.discarded = .None
+        if overflow == .Skip { return no_message(at + 1) }
+        return take_message(mut decoder, at + 1, .Oversized { bytes: count.saturating_add(at) })
+    }
+    if eof && overflow == .Count {
+        return take_message(mut decoder, bytes.len(), .Partial)
+    }
+    decoder.discarded = .Some(count.saturating_add(bytes.len()))
+    no_message(bytes.len())
+}
+
+priv fn decode_lsp(mut decoder: Decoder, bytes: [u8], eof: bool) -> Decoded {
+    let consumed: u64 = 0
+    if !decoder.body {
+        let separated = read_lsp_headers(mut decoder, bytes, eof, mut consumed) catch {
+            error => return Decoded { consumed, message: .None, error: .Some(move error) }
+        }
+        if !separated {
+            if !eof || decoder.pending.is_empty() { return no_message(consumed) }
+            let turn = take_message(mut decoder, consumed, .Partial)
+            turn.error = .Some(.Header("LSP frame ended before its header separator"))
+            return move turn
+        }
+    }
+
+    let .Some(length) = decoder.length else {
+        let error = ReadError.Header("LSP frame is missing Content-Length")
+        return Decoded { consumed, message: .None, error: .Some(move error) }
+    }
+    if !decoder.body {
+        decoder.body = true
+        decoder.header_size = 0
+        decoder.pending = Vec.with_capacity(length)
+    }
+    let turn = read_lsp_body(mut decoder, bytes[consumed..], eof, length)
+    turn.consumed += consumed
+    move turn
+}
+
+// Keep the whole unfinished header for Partial. header_size is the start of
+// the current line. Beyond the total bound we only count that line, since
+// the individual line limit must be diagnosed before the header limit.
+priv fn read_lsp_headers(
+    mut decoder: Decoder,
+    bytes: [u8],
+    eof: bool,
+    mut consumed: u64
+) -> bool fails { ReadError } {
+    loop {
+        let start = decoder.header_size
+        let have = decoder.discarded ?? (decoder.pending.len() - start)
+        let (used, end) = scan_line(bytes[consumed..], HEADER_BYTES - have, eof, false)
+        let from = consumed
+        consumed += used
+        if end is .Some(.Limit) { fail .Header("LSP line exceeds $HEADER_BYTES bytes") }
+
+        let size = start.checked_add(have + used) catch {
+            std.Overflow {} => fail .Header("LSP frame header size overflowed")
+        }
+        if size > HEADER_BYTES {
+            if end.is_some() { fail .Header("LSP frame header exceeds $HEADER_BYTES bytes") }
+            decoder.discarded = .Some(have + used)
+            return false
+        }
+        decoder.pending.push_bytes(bytes[from..consumed])
+        if end.is_none() || size == start { return false }
+
+        if read_lsp_header(mut decoder.length, decoder.pending[start..size])? { return true }
+        decoder.header_size = size
+        if end is .Some(.Eof) { return false }
+    }
+}
+
+// Only an empty line after removing trailing CR and LF starts the body.
+priv fn read_lsp_header(mut length: Option<u64>, bytes: [u8]) -> bool fails { ReadError } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail .Header("LSP frame header is not valid ASCII/UTF-8")
+    }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) is '\r' | '\n' { end -= 1 }
+    if end == 0 { return true }
+
+    let line: view str = text[..end]
+    let colon = line.find(":") catch {
+        NotFound {} => fail .Header("LSP frame contains an invalid header")
+    }
+    if !std.text.eq_ignore_ascii_case(line[..colon], "Content-Length") { return false }
+    if length.is_some() { fail .Header("LSP frame contains duplicate Content-Length headers") }
+    let value = lsp_trim_value(line[colon + 1..])
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    let .Some(size) = parsed else {
+        fail .Header("LSP frame has an invalid Content-Length")
+    }
+    if size > FRAME_BYTES { fail .Header("LSP frame exceeds $FRAME_BYTES bytes") }
+    length = .Some(size)
+    false
+}
+
+// Rust's str::trim includes Unicode whitespace. Blood's trim_view is ASCII-only.
+priv fn lsp_trim_value(value: str) -> view str from { value } {
+    let start: u64 = 0
+    let end = value.len()
+    while start < end {
+        let next = value.decode_char(start)
+        if !std.text.is_whitespace(next.c) { break }
+        start += next.len
+    }
+    while end > start {
+        let previous = value.char_start_before(end)
+        if !std.text.is_whitespace(value.decode_char(previous).c) { break }
+        end = previous
+    }
+    value[start..end]
+}
+
+priv fn read_lsp_body(
+    mut decoder: Decoder,
+    bytes: [u8],
+    eof: bool,
+    length: u64
+) -> Decoded {
+    let used = std.num.min(length - decoder.pending.len(), bytes.len())
+    decoder.pending.push_bytes(bytes[..used])
+    if decoder.pending.len() == length {
+        decoder.body = false
+        decoder.length = .None
+        return take_message(mut decoder, used, .Complete)
+    }
+    if !eof { return no_message(used) }
+    let turn = take_message(mut decoder, used, .Partial)
+    turn.error = .Some(.UnexpectedEof)
+    move turn
 }

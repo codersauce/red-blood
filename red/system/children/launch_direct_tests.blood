@@ -1,0 +1,261 @@
+// Direct launch checks for src/plugin/process.rs and src/lsp/client.rs.
+// Use the same programs and results as launch_tests and run_tests before serve is available.
+namespace red.system.children
+
+priv struct DirectResult {
+    priv output: Vec<u8>
+    priv errors: Vec<u8>
+    priv status: std.sys.Exit
+}
+
+test "a direct launch exchanges input and both outputs and returns the child's status" {
+    provide { Live } {
+        let dir = red.system.file_io.test_directory("direct")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let room = Room { pids: dir.join("pids")? }
+        let service = Service.open()?
+        defer Service.close(move service)?
+        let spec = stand_in(room, ["echo", "error=oops", "exit=3"])
+        spec.stdin = .Pipe { messages: 2, bytes: 65536 }
+        let ran = run_direct(service, spec, b"input")?
+        assert ran.status == .Code(3)
+        assert ran.output.view_of().eq(b"input")
+        assert ran.errors.view_of().eq(b"oops")
+        assert service.counts().descriptors == 0
+    }
+}
+
+test "failed direct launches report errno and release all six pipe ends" {
+    provide { Live } {
+        let before = open_files()?
+        {
+            let service = Service.open()?
+            defer Service.close(move service)?
+            for (name, code) in [
+                ("no-such-program-anywhere", std.os.ENOENT),
+                ("/no/such/program", std.os.ENOENT),
+                ("red/system/package.blood", std.os.EACCES),
+                ("/dev/null/x", std.os.ENOTDIR)
+            ] {
+                assert_launch_failure(service, program([name.clone()]), code)?
+            }
+            let spec = program(["true"])
+            spec.cwd = .Some(std.path.OsPath.from_str("/no/such/folder"))
+            assert_launch_failure(service, move spec, std.os.ENOENT)?
+            let denied = program(["package.blood"])
+            denied.env = .Replace([variable("PATH", "red/system:/no/such/folder")])
+            assert_launch_failure(service, move denied, std.os.EACCES)?
+        }
+        assert open_files()? == before
+    }
+}
+
+test "direct PATH search starts in the child's folder and falls back to the shell" {
+    provide { Live } {
+        let dir = red.system.file_io.test_directory("search")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.create_dir(dir.join("bin")?)?
+        std.sys.write_text(dir.join("bin/tool")?, "#!/bin/sh\npwd -P\n")?
+        red.system.file_io.set_test_mode(dir.join("bin/tool")?, 0o700)?
+        std.sys.write_text(dir.join("tool")?, "not executable")?
+        std.sys.write_text(dir.join("plain")?, "echo plain \"$1\"\n")?
+        red.system.file_io.set_test_mode(dir.join("plain")?, 0o700)?
+        let here = "${std.sys.Fs.resolve(dir.path())?}\n"
+        let service = Service.open()?
+        defer Service.close(move service)?
+
+        for (name, path, expected) in [
+            ("tool", ".:bin", here.clone()),
+            ("bin/tool", "/no/such/folder", here.clone()),
+            ("plain", ":/usr/bin:/bin", "plain a b\n"),
+            ("plain", "bin:", "plain a b\n"),
+            ("./plain", "/no/such/folder", "plain a b\n")
+        ] {
+            let spec = program([name.clone(), "a b"])
+            spec.cwd = .Some(std.path.OsPath.from_str(dir.path()))
+            spec.env = .Replace([variable("PATH", path)])
+            let ran = run_direct(service, spec, b"")?
+            assert ran.status == .Code(0)
+            assert ran.output.view_of().eq(expected)
+        }
+    }
+}
+
+test "direct launch preserves non-text arguments and variables" {
+    provide { Live } {
+        let service = Service.open()?
+        defer Service.close(move service)?
+        let spec = program(["/bin/sh", "-c", r#"printf %s "$1$V" | od -An -tx1 | tr -d ' \n'"#, "sh"])
+        spec.argv.push(std.bytes.Bytes.from_vec([0x61, 0xff, 0x62]))
+        spec.env = .Inherit([std.sys.EnvEntryBytes {
+            key: std.bytes.Bytes.from_vec(std.bytes.of_str("V")),
+            value: std.bytes.Bytes.from_vec([0xfe])
+        }])
+        let ran = run_direct(service, spec, b"")?
+        assert ran.output.view_of().eq(b"61ff62fe")
+    }
+}
+
+test "direct launch preserves a non-text working directory" {
+    provide { Live } {
+        let dir = red.system.file_io.test_directory("raw")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?).join(b"a\xffb")
+        let service = Service.open()?
+        defer Service.close(move service)?
+
+        // A lossy conversion would succeed here and run in the wrong folder.
+        std.sys.Fs.create_dir(dir.join("a�b")?)?
+        let missing = program(["/bin/sh", "-c", "pwd -P"])
+        missing.cwd = .Some(folder.clone())
+        assert_launch_failure(service, move missing, std.os.ENOENT)?
+
+        // Linux also permits creating the actual byte name, unlike APFS.
+        if std.os.target() is .Linux {
+            std.sys.Fs.create_dir_os(folder)?
+            defer std.sys.Fs.remove_os(folder)?
+            let spec = program(["/bin/sh", "-c", "pwd -P"])
+            spec.cwd = .Some(folder.clone())
+            let ran = run_direct(service, spec, b"")?
+            let expected = folder.view_of().to_vec()
+            expected.push('\n')
+            assert ran.status == .Code(0)
+            assert ran.output == expected
+        }
+    }
+}
+
+test "direct launch uses the last override or exactly the replacement list" {
+    provide { Live } {
+        let service = Service.open()?
+        defer Service.close(move service)?
+        let changed = program(["/bin/sh", "-c", r#"printf '%s|%s' "${HOME:+home}" "$A""#])
+        changed.env = .Inherit([variable("A", "1"), variable("A", "2")])
+        let inherited = run_direct(service, changed, b"")?
+        assert inherited.output.view_of().eq(b"home|2")
+
+        let exact = program(["env"])
+        exact.env = .Replace([variable("A", "1"), variable("B", "x=y")])
+        let replaced = run_direct(service, exact, b"")?
+        assert replaced.output.view_of().eq(b"A=1\nB=x=y\n")
+    }
+}
+
+test "a direct child gets only stdio, default signals and the requested process group" {
+    provide { Live } {
+        let dir = red.system.file_io.test_directory("inheritance")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let room = Room { pids: dir.join("pids")? }
+        let service = Service.open()?
+        defer Service.close(move service)?
+        let first = open_pipe(service, true)?
+        defer close_ends(service, move first)
+        let second = open_pipe(service, true)?
+        defer close_ends(service, move second)
+        let third = open_pipe(service, false)?
+        defer close_ends(service, move third)
+
+        // A watcher ignores this signal on Darwin and blocks it on Linux.
+        let watcher = std.sys.Signals.open([.Usr1])?
+        defer std.sys.SignalWatcher.close(move watcher)?
+        let guard = std.sys.ignore_sigpipe_scoped()?
+        defer std.sys.SigpipeGuard.restore(move guard)
+        let spec = stand_in(room, ["print-signals", "print-files", "text= ", "print-group"])
+        let own = run_direct(service, spec, b"")?
+        assert own.output.view_of().eq(b"blocked [] ignored []\n0 1 2 own")
+        let shared = stand_in(room, ["print-group"])
+        shared.group = .Shared
+        let other = run_direct(service, shared, b"")?
+        assert other.output.view_of().eq(b"shared")
+
+        // Python ignores SIGPIPE itself, so use the shell for that signal.
+        let pipe = program(["/bin/sh", "-c", "(sleep 0.1; echo x; echo alive >&2) | true"])
+        let result = run_direct(service, pipe, b"")?
+        assert result.errors.is_empty()
+    }
+}
+
+priv fn assert_launch_failure(
+    service: Service,
+    move spec: Spec,
+    code: i32
+) needs { Real } fails { std.sys.IoError, Error, std.os.Errno } {
+    let before = open_files()?
+    let counts = service.counts()
+    spec.stdin = .Pipe { messages: 1, bytes: 10 }
+    let failure = try {
+        let _ = run_direct(service, spec, b"")?
+        Option<Error>.None
+    } catch {
+        Error.Spawn(actual) => .Some(Error.Spawn(actual)),
+        _ => ?
+    }
+    assert failure == .Some(.Spawn(code))
+    assert service.counts() == counts
+    assert open_files()? == before
+}
+
+// All direct fixtures fit in one pipe buffer. Send EOF and wait before
+// reading so that a leaked writer shows up as EAGAIN instead of EOF.
+priv fn run_direct(
+    service: Service,
+    spec: Spec,
+    data: [u8]
+) -> DirectResult needs { Real } fails { Error, std.os.Errno } {
+    let Pipes { leader, input, output, errors } = launch(service, spec)?
+    defer close_descriptor(service, move output)
+    defer close_descriptor(service, move errors)
+    let sent = try send_direct(service, move input, data)
+    let status = wait_direct(move leader)?
+    if sent is .Err(error) { fail error }
+    DirectResult { output: read_direct(output)?, errors: read_direct(errors)?, status }
+}
+
+priv fn send_direct(
+    service: Service,
+    move input: Option<Descriptor>,
+    data: [u8]
+) needs { Real } fails { std.os.Errno } {
+    defer close_descriptor(service, move input)
+    if input is .Some(pipe) {
+        if !data.is_empty() {
+            let written = std.os.Libc.write(pipe.raw, data)?
+            assert written == data.len().to_i64()
+        }
+    } else {
+        assert data.is_empty()
+    }
+}
+
+priv fn wait_direct(move leader: Leader) -> std.sys.Exit needs { Real } fails { std.os.Errno } {
+    let Leader { pid } = move leader
+    let status = std.sys.SpawnStatus { value: 0 }
+    let deadline = std.sys.Clock.now() + PATIENCE
+    loop {
+        let result = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch {
+            std.os.Errno { code } if code == std.os.EINTR => continue,
+            _ => ?
+        }
+        if result == pid { return std.sys.wait_exit(status.value) }
+        if std.sys.Clock.now() >= deadline {
+            let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+            std.sys.ProcSys.wait(pid, mut status, 0)?
+            std.r#test.fail_msg("child $pid timed out")
+            return .Unknown
+        }
+        pause(1)
+    }
+}
+
+priv fn read_direct(
+    end: Option<Descriptor>
+) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes: Vec<u8> = []
+    let .Some(pipe) = end else { return bytes }
+    let buffer = [0u8; 4096]
+    loop {
+        let count = std.os.Libc.read(pipe.raw, mut buffer)?
+        if count == 0 { return bytes }
+        bytes.push_bytes(buffer[..count.to_u64()])
+    }
+}

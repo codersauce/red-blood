@@ -21,17 +21,72 @@ priv struct Ends {
     priv child: Option<Descriptor>
 }
 
+// fcntl commands from each platform's fcntl.h.
+priv const DARWIN_DUPFD_CLOEXEC: i32 = 67
+priv const LINUX_DUPFD_CLOEXEC: i32 = 1030
+
 /// Use pipe2(O_CLOEXEC) on Linux. On Darwin hold std.sys.WatchedSpawn
 /// across pipe, both FD_CLOEXEC changes and any failure cleanup, so a
 /// concurrent std.sys or clipboard spawn cannot inherit either end.
 priv fn open_pipe(service: Service, reading: bool) -> Ends needs { Host } fails { Error } {
-    fail todo.port<Error>("src/plugin/process.rs:197 Stdio::piped")
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.target() is .Linux {
+        std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC) catch { error => fail .Spawn(error.code) }
+        return own_pipe(service, pair, reading)?
+    }
+
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    std.sys.ProcSys.pipe(mut pair) catch { error => fail .Spawn(error.code) }
+    own_pipe(service, pair, reading)?
+}
+
+priv fn own_pipe(
+    service: Service,
+    pair: std.sys.PipePair,
+    reading: bool
+) -> Ends needs { Host } fails { Error } {
+    let ends = Ends {
+        parent: .Some(Descriptor { raw: if reading { pair.read } else { pair.write } }),
+        child: .Some(Descriptor { raw: if reading { pair.write } else { pair.read } })
+    }
+    service.state.with { state => state.counts.descriptors += 2 }
+    errdefer close_ends(service, move ends)
+    if std.os.target() is .MacOs {
+        std.sys.close_on_exec(pair.read) catch { error => fail .Spawn(error.code) }
+        std.sys.close_on_exec(pair.write) catch { error => fail .Spawn(error.code) }
+    }
+    prepare_pipe(service, mut ends)?
+    move ends
 }
 
 /// Move low descriptors above 2 with F_DUPFD_CLOEXEC before any dup2.
 /// Set O_NONBLOCK only on the parent's end and count every live descriptor.
 priv fn prepare_pipe(service: Service, mut ends: Ends) needs { Host } fails { Error } {
-    fail todo.port<Error>("src/lsp/client.rs:221 piped standard streams")
+    move_above_stdio(service, mut ends.parent)?
+    move_above_stdio(service, mut ends.child)?
+    if ends.parent is .Some(parent) {
+        std.os.fcntl_nonblocking(parent.raw, true) catch { error => fail .Spawn(error.code) }
+    }
+}
+
+priv fn move_above_stdio(
+    service: Service,
+    mut end: Option<Descriptor>
+) needs { std.os.Libc } fails { Error } {
+    let .Some(handle) = end else { return }
+    if handle.raw > 2 { return }
+    let command = if std.os.linux() { LINUX_DUPFD_CLOEXEC } else { DARWIN_DUPFD_CLOEXEC }
+    let raw = std.os.Libc.fcntl(handle.raw, command, 3) catch { error => fail .Spawn(error.code) }
+    let previous = std.mem.replace(mut end, move .Some(Descriptor { raw }))
+    service.state.with { state => state.counts.descriptors += 1 }
+    close_descriptor(service, move previous)
+}
+
+priv fn close_ends(service: Service, move ends: Ends) needs { std.os.Libc } {
+    let Ends { parent, child } = move ends
+    close_descriptor(service, move child)
+    close_descriptor(service, move parent)
 }
 
 /// Take and close an unregistered end exactly once, including during unwind.
@@ -39,6 +94,7 @@ priv fn prepare_pipe(service: Service, mut ends: Ends) needs { Host } fails { Er
 priv fn close_descriptor(service: Service, move fd: Option<Descriptor>) needs { std.os.Libc } {
     if move fd is .Some(handle) {
         let Descriptor { raw } = move handle
-        todo.port("src/language_tools/store.rs:313 drop(input)")
+        std.sys.close_raw(raw)
+        service.state.with { state => state.counts.descriptors -= 1 }
     }
 }
