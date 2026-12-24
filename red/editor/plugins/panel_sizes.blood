@@ -1,14 +1,11 @@
 // Panel sizes, captured dividers and layout preferences from src/editor.rs.
-// The preferences store stages edits. Wait for the saver before reporting a reset.
+// Like Rust, write a changed size at once, so that a reset can tell whether it got saved.
 namespace red.editor
 
 /// Resolve the current workspace. Replacing a zoomed panel also reflows the other panes.
 priv bundle PanelPreferences = { std.sys.Fs, red.syntax.highlighter.Queries }
 
-// Writes need the private-record saver and reflow can move a scrollback cursor.
-priv bundle PanelLayoutChanges = {
-    PanelPreferences, SessionStorage, std.tasks.Tasks, std.Log
-}
+priv bundle PanelLayoutChanges = { PanelPreferences, std.sys.Clock }
 
 // Minimum docked extents before accounting for a smaller available space.
 // Vertical composer panes use the manager's stricter readability limits.
@@ -17,8 +14,10 @@ priv const MIN_DOCKED_PANEL_HEIGHT: u64 = 4
 
 /// None lets the window tree handle the move. A refused panel move consumes it.
 priv fn move_focused_panel_to_edge(
+    settings: Settings,
     mut screen: Screen,
     mut preferences: Preferences,
+    now: red.config.NotificationTime,
     direction: red.editing.window.Direction
 ) -> Option<bool> needs { PanelLayoutChanges } {
     let id = screen.panels.focused_panel_id()?.to_owned()
@@ -35,14 +34,16 @@ priv fn move_focused_panel_to_edge(
         let rows = screen.size.1.to_u64().saturating_sub(PANE_FOOTER_ROWS)
         std.num.max(rows / 3, MIN_DOCKED_PANEL_HEIGHT)
     }
-    .Some(set_panel_size(mut screen, mut preferences, id, side, size))
+    .Some(set_panel_size(settings, mut screen, mut preferences, now, id, side, size))
 }
 
 /// Subtract other panes, the editor minimum and one divider. Reject zero
 /// capacity, otherwise clamp. Persist only a changed size, then reflow.
 priv fn set_panel_size(
+    settings: Settings,
     mut screen: Screen,
     mut preferences: Preferences,
+    now: red.config.NotificationTime,
     id: str,
     side: red.onboarding.preferences.PanelSide,
     requested_size: u64
@@ -72,8 +73,8 @@ priv fn set_panel_size(
     let size = std.num.clamp(requested_size, std.num.min(minimum_panel, maximum), maximum)
     if !screen.panels.update_panel_layout(id, side, size) { return false }
 
-    persist_panel_layout(screen, mut preferences, id)
-    apply_plugin_panel_layout(mut screen)
+    persist_panel_layout(settings, screen, mut preferences, now, id)
+    apply_panel_layout(mut screen)
     true
 }
 
@@ -98,8 +99,10 @@ priv fn restore_panel_layout(
 
 /// Save by workspace and resource ID. Left/right and top/bottom share sizes.
 priv fn persist_panel_layout(
+    settings: Settings,
     screen: Screen,
     mut preferences: Preferences,
+    now: red.config.NotificationTime,
     id: str
 ) needs { PanelLayoutChanges } {
     let .Some((side, _)) = screen.panels.panel_layout(id) else { return }
@@ -109,21 +112,24 @@ priv fn persist_panel_layout(
         horizontal_size: screen.panels.panel_preferred_size(id, .Top)
     }
     preferences.store.set_panel_layout(red.system.utils.get_workspace_path(), id, layout)
-    publish_panel_layout(mut preferences) catch {
-        Error { message } => std.Log.error("failed to save panel layout for ${red.text.debug_string(id)}: $message"),
+    write_panel_layouts(mut preferences) catch {
+        Error { message } => {
+            log_session_error(settings, now, "failed to save panel layout for ${red.text.debug_string(id)}", message)
+        },
     }
 }
 
 /// Reset live defaults even on save failure. Report unknown IDs and resolve
 /// or report the panel-layout issue separately from the live change.
 priv fn reset_panel_layout_preferences(
+    settings: Settings,
     mut screen: Screen,
     mut preferences: Preferences,
     mut notifications: Notifications,
     panel_id: Option<view str>,
     now: red.config.NotificationTime
 ) -> bool needs { PanelLayoutChanges } {
-    let preference_changed = reset_saved_panel_layout(mut preferences, mut notifications, panel_id, now)
+    let preference_changed = reset_saved_panel_layout(settings, mut preferences, mut notifications, panel_id, now)
     let ids: Vec<str> = if panel_id is .Some(id) { [id.to_owned()] } else { screen.panels.panel_ids() }
     let live_found = false
     let live_changed = false
@@ -136,7 +142,7 @@ priv fn reset_panel_layout_preferences(
         let message = "unknown panel ${red.text.debug_string(id)}"
         set_legacy_message(mut notifications, .Some(move message), now.monotonic)
     }
-    if live_changed { apply_plugin_panel_layout(mut screen) }
+    if live_changed { apply_panel_layout(mut screen) }
     live_changed || preference_changed
 }
 
@@ -163,8 +169,10 @@ priv fn focused_panel_resize_targets(screen: Screen) -> Option<PaneResizeMode> {
 
 /// Invert pointer displacement on the right and bottom.
 priv fn move_panel_divider_by(
+    settings: Settings,
     mut screen: Screen,
     mut preferences: Preferences,
+    now: red.config.NotificationTime,
     id: str,
     side: red.onboarding.preferences.PanelSide,
     delta: i64
@@ -177,13 +185,15 @@ priv fn move_panel_divider_by(
     } else {
         current_size.saturating_add(size_delta.to_u64())
     }
-    set_panel_size(mut screen, mut preferences, id, side, size)
+    set_panel_size(settings, mut screen, mut preferences, now, id, side, size)
 }
 
 /// Right/down grow either edge on the corresponding axis.
 priv fn resize_focused_panel(
+    settings: Settings,
     mut screen: Screen,
     mut preferences: Preferences,
+    now: red.config.NotificationTime,
     direction: red.editing.window.Direction,
     amount: u64
 ) -> bool needs { PanelLayoutChanges } {
@@ -196,22 +206,25 @@ priv fn resize_focused_panel(
     } else {
         current_size.saturating_sub(amount)
     }
-    set_panel_size(mut screen, mut preferences, id, side, size)
+    set_panel_size(settings, mut screen, mut preferences, now, id, side, size)
 }
 
 /// Use the default for the current axis. Never balance the windows on failure.
 priv fn balance_focused_panel(
+    settings: Settings,
     mut screen: Screen,
-    mut preferences: Preferences
+    mut preferences: Preferences,
+    now: red.config.NotificationTime
 ) -> bool needs { PanelLayoutChanges } {
     let .Some(focused) = screen.panels.focused_panel_id() else { return false }
     let id = focused.to_owned()
     let .Some((side, _)) = screen.panels.panel_layout(id) else { return false }
     let .Some(size) = screen.panels.panel_default_size(id, side) else { return false }
-    set_panel_size(mut screen, mut preferences, id, side, size)
+    set_panel_size(settings, mut screen, mut preferences, now, id, side, size)
 }
 
 priv fn reset_saved_panel_layout(
+    settings: Settings,
     mut preferences: Preferences,
     mut notifications: Notifications,
     panel_id: Option<view str>,
@@ -224,9 +237,9 @@ priv fn reset_saved_panel_layout(
         preferences.store.clear_panel_layouts(workspace)
     }
     if changed {
-        publish_panel_layout(mut preferences) catch {
+        write_panel_layouts(mut preferences) catch {
             Error { message } => {
-                std.Log.error("failed to reset panel layout preferences: $message")
+                log_session_error(settings, now, "failed to reset panel layout preferences", message)
                 let issue = "Unable to save panel layout reset: $message. Repair preference-file permissions and retry :panel-layout-reset."
                 report_issue(mut notifications, "panel-layout", issue, now)
                 return false
@@ -237,24 +250,8 @@ priv fn reset_saved_panel_layout(
     changed
 }
 
-// A history submission has no acknowledgment here. Use the same locked merge
-// with a scoped saver so a reset can report failure before the action finishes.
-priv fn publish_panel_layout(
-    mut preferences: Preferences
-) needs { SessionStorage, std.tasks.Tasks } fails { Error } {
-    let .Some(job) = preferences.store.take_job() else { return }
-    let (saver, worker) = red.system.save.Saver.new<red.onboarding.preferences.Change>()
-    defer red.system.save.Worker.close(move worker)
-    let result = scope {
-        let task = fork {
-            provide { red.onboarding.preferences.Fs.PrivateRecords } { worker.run() }
-        }
-        let submitted = try saver.submit(move job)
-        let finished = try red.system.save.Saver.finish(move saver)
-        std.tasks.Task.join_ok(move task)
-        if submitted.is_err() { fail Error { message: "preferences worker stopped" } }
-        move finished
+priv fn write_panel_layouts(mut preferences: Preferences) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    preferences.store.save_pending() catch {
+        std.sys.IoError { kind, .. } => fail Error { message: red.assets.read_error_message(kind) },
     }
-    let .Ok(failures) = result else { fail Error { message: "preferences worker stopped" } }
-    for failure in move failures { fail session_error(.Write(move failure.error)) }
 }
