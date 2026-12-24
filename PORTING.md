@@ -88,6 +88,9 @@ These compile, but behave differently from the Rust they resemble.
 - **`.clone()` copies everything**, also for a whole text. A Ropey clone is nearly free. Borrow, or pass a view.
 - **`Vec` methods that clone:** `get`, `slice`, `find` and `filter`. Prefer `get_view`, `view_of()[a..b]`, `find_index` and `retain`.
 - **Only a line feed ends a line**, and a `\r` right before it belongs to the ending. Any other `\r` is text (improvement 32). Rust red also breaks lines at VT, FF and other characters, and many places check for `\n` or `\r` themselves. Don't copy those checks: ask `rope` for lines, `at_line_end` in vimlet, or one helper per area.
+- **`trim` only knows ASCII** in Blood, and `trim_view`, `trim_start` and `trim_end` too. Rust's take away all Unicode whitespace. Use `trim_text`, `trim_text_start` and `trim_text_end` from `red.text.unicode_utils`.
+- **`lines()` drops a `\r` at the very end of the text.** Rust keeps it, because no line feed follows. Use `text_lines` from `red.text.unicode_utils`.
+- **The environment of a program:** `.Replace` of `red.system.children` passes on every entry, and a program reads the first of a name. Take the old one out before you add yours. Rust's `.env()` replaces it.
 - **Text positions are bytes.** Slicing `text[a..b]` inside a character ends the program, as in Rust. Rust's `chars()` gives characters, Blood's gives `u32`.
 - **Arguments can change each other:** in `f(p, g(mut p))`, `f` may get `p` after `g` changed it (Blood issue #917). Copy `p` first.
 - **`Map` keeps insertion order** until something is removed, and Rust's `HashMap` has none. Sort where the Rust sorts. Use `std.SecureMap` for keys that come from outside.
@@ -124,3 +127,8 @@ These compile, but behave differently from the Rust they resemble.
 - **One build per folder.** A second `blood build` or `blood test` there, or an edit to a `.blood` file, cancels the first one ("superseded").
 - **A method for another file is `pub fn Type.name`.** With `priv` the type seems to have no such method, also in the same package. For the element of a `for x in mut list`, use a plain function instead: `advance(mut x)`.
 - **A `fork` only reads what it captures.** Pass state that both sides change in a `Mutex`, and hand over a linear value in a `Mutex<Option<T>>`.
+- **A method on a type is only visible in other files if both are `pub`.** `priv fn Type.name` and `priv layer Type.Name` stay in their file. Free functions, plain layer names and fields can be `priv` and are still visible in the whole package.
+- **A failed `assert` inside a `scope` with live workers hangs the test.** Collect what you found, leave the scope, and compare then.
+- **`std.sys.Fs.resolve` accepts a path whose end doesn't exist.** Rust's `canonicalize` fails there. Ask `stat_follow_os` first.
+- **`.clone()` on what a function returns as a `view` gives a view again.** Use `.to_owned()` to keep it.
+- **Tests with a clock never start everything at 0.** Let time pass before the step that starts a time limit. Otherwise a limit that starts from an old time looks right.

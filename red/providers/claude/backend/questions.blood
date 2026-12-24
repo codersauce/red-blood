@@ -1,0 +1,164 @@
+// Questions that need no conversation: about models, and about earlier conversations. From src/claude/mod.rs:166.
+namespace red.providers
+
+/// The editor asks two questions about models at once. One short run of Claude answers both, and its answer stays good
+/// until red ends.
+pub struct ClaudeModels {
+    known: Option<ClaudeCatalog> = .None
+    start: Option<ClaudeStart> = .None
+    /// The first one started Claude. If that fails, only its own answer is the failure, and the next one tries again.
+    waiting: Vec<ModelQuestion> = []
+}
+
+@derive(Copy)
+pub struct ModelQuestion { id: red.agent.QueryId, kind: red.agent.QueryKind, deadline: u64 }
+
+/// red lists or reads transcripts.
+pub struct TranscriptLookup { id: red.agent.QueryId, session: Option<str>, job: AgentJobId, deadline: u64 }
+
+priv const CLAUDE_QUESTION_TIMEOUT: str = "Claude Code query timed out"
+
+pub fn ClaudeBackend.look_up(
+    mut backend: ClaudeBackend, id: red.agent.QueryId, query: red.agent.Query, now: u64
+) needs { ClaudeNeeds } fails { red.agent.AgentError } {
+    match query {
+        .DefaultModel { cwd } => {
+            backend.ensure(cwd)?
+            backend.ask_models(id, .DefaultModel, now)?
+        },
+        .ListModels => backend.ask_models(id, .ListModels, now)?,
+        .ListSessions(wanted) => {
+            backend.ensure(wanted.cwd)?
+            let (settings, root) = backend.transcript_folder()?
+            let real = red.agent.SessionQuery { cwd: root, ..wanted.clone() }
+            backend.look_in_transcripts(id, .None, .List(TranscriptSearch { settings, query: real }), now)
+        },
+        .PreviewSession { cwd, session } => {
+            backend.ensure(cwd)?
+            let (settings, root) = backend.transcript_folder()?
+            let place = TranscriptPlace { settings, root, session: session.raw.clone() }
+            backend.look_in_transcripts(id, .Some(session.raw.clone()), .Read(place), now)
+        },
+        .SetModel { .. } | .CommitMessage { .. } => fail .Unavailable("Claude Code cannot answer this"),
+    }
+}
+
+pub fn ClaudeBackend.ask_models(
+    mut backend: ClaudeBackend, id: red.agent.QueryId, kind: red.agent.QueryKind, now: u64
+) fails { red.agent.AgentError } {
+    if backend.root.is_none() { fail .Unavailable("No Claude workspace is active") }
+    backend.models.waiting.push(ModelQuestion { id, kind, deadline: now + CLAUDE_TIMEOUT_NS })
+}
+
+pub fn ClaudeBackend.transcript_folder(
+    backend: ClaudeBackend
+) -> (std.path.OsPath, std.path.OsPath) fails { red.agent.AgentError } {
+    let settings = backend.launch.settings.clone() ?? fail .Unavailable(NO_CLAUDE_SETTINGS.clone())
+    let root = backend.root.clone() ?? fail .Unavailable("No Claude workspace is active")
+    (settings, root)
+}
+
+pub fn ClaudeBackend.look_in_transcripts(
+    mut backend: ClaudeBackend, id: red.agent.QueryId, session: Option<str>, move job: TranscriptJob, now: u64
+) needs { AgentFiles } {
+    let started = AgentFiles.start(.Transcripts(move job))
+    backend.lookups.push(TranscriptLookup {
+        id, session: session.clone(), job: started, deadline: now + CLAUDE_TIMEOUT_NS
+    })
+}
+
+pub fn ClaudeBackend.finish_lookups(mut backend: ClaudeBackend, now: u64) needs { AgentFiles } {
+    let open: Vec<TranscriptLookup> = []
+    for lookup in std.mem.take(mut backend.lookups) {
+        let kind: red.agent.QueryKind = if lookup.session.is_some() { .PreviewSession } else { .ListSessions }
+        let result: Result<red.agent.ReplyBody, str> = match AgentFiles.take(lookup.job) {
+            .Some(.Sessions(.Ok(page))) => .Ok(.Sessions(page.clone())),
+            .Some(.History(.Ok(history))) => .Ok(.Preview(transcript_preview(lookup.session ?? "", history))),
+            .Some(.Sessions(.Err(message))) | .Some(.History(.Err(message))) => .Err(message.clone()),
+            .None if now < lookup.deadline => {
+                open.push(lookup.clone())
+                continue
+            },
+            _ => {
+                AgentFiles.cancel(lookup.job)
+                .Err(CLAUDE_QUESTION_TIMEOUT.clone())
+            },
+        }
+        backend.pending.push_back(.Reply { id: lookup.id, kind, result: move result })
+    }
+    backend.lookups = move open
+}
+
+/// True if there's more to do right away.
+pub fn ClaudeBackend.advance_models(mut backend: ClaudeBackend, now: u64) -> bool needs { ClaudeNeeds } {
+    if backend.models.waiting.is_empty() { return false }
+    if backend.models.known.is_some() {
+        for question in std.mem.take(mut backend.models.waiting) { backend.answer_question(question, .None) }
+        return false
+    }
+    let first = backend.models.waiting[0]
+    if now >= first.deadline { backend.fail_first(CLAUDE_QUESTION_TIMEOUT); return true }
+    let readiness = backend.ask_claude(now) catch { ClaudeFault { message } => .Failed(message) }
+    match readiness {
+        .Waiting => false,
+        .Ready(catalog) => {
+            backend.stop_asking()
+            backend.models.known = .Some(catalog)
+            true
+        },
+        .Failed(message) => {
+            backend.fail_first(message)
+            true
+        },
+    }
+}
+
+pub fn ClaudeBackend.ask_claude(
+    mut backend: ClaudeBackend, now: u64
+) -> ClaudeReadiness needs { ClaudeNeeds } fails { ClaudeFault } {
+    let start = if backend.models.start.take() is .Some(running) { move running } else {
+        ClaudeStart.new(backend.launch, backend.root.clone() ?? std.path.OsPath.from_str("."), .Catalog)?
+    }
+    let readiness = start.advance(now)
+    backend.models.start = .Some(move start)
+    readiness
+}
+
+/// The next question starts Claude again.
+pub fn ClaudeBackend.fail_first(mut backend: ClaudeBackend, message: str) needs { ClaudeNeeds } {
+    backend.stop_asking()
+    let .Some(question) = backend.models.waiting.try_remove(0) else { return }
+    backend.answer_question(question, .Some(message.clone()))
+}
+
+pub fn ClaudeBackend.stop_asking(mut backend: ClaudeBackend) needs { ClaudeNeeds } {
+    if backend.models.start.take() is .Some(start) { start.release() }
+}
+
+pub fn ClaudeBackend.answer_question(mut backend: ClaudeBackend, question: ModelQuestion, problem: Option<str>) {
+    let result: Result<red.agent.ReplyBody, str> = .Err(problem.clone() ?? "")
+    if problem.is_none() && backend.models.known is .Some(catalog) {
+        result = .Ok(.Model(if question.kind is .DefaultModel {
+            .Default(catalog.info.clone())
+        } else {
+            .Catalog(catalog.models.clone())
+        }))
+    }
+    backend.pending.push_back(.Reply { id: question.id, kind: question.kind, result: move result })
+}
+
+pub fn ClaudeModels.deadline(models: ClaudeModels) -> Option<u64> {
+    if models.waiting.is_empty() { return .None }
+    let end = models.waiting[0].deadline
+    // Nothing runs for a new question yet.
+    if models.known.is_some() { return .Some(0) }
+    let .Some(start) = models.start else { return .Some(0) }
+    .Some(std.num.min(start.pipe.deadline() ?? end, end))
+}
+
+pub fn ClaudeBackend.forget_questions(mut backend: ClaudeBackend) needs { ClaudeNeeds } {
+    for lookup in backend.lookups { AgentFiles.cancel(lookup.job) }
+    backend.lookups.clear()
+    backend.stop_asking()
+    backend.models = ClaudeModels {}
+}

@@ -1,0 +1,122 @@
+// Talks with a program in JSON messages, one mailbox per program. The agents use it. `red.lsp.ServerPrograms` is the
+// same for language servers, and can become this one.
+namespace red.system.json_rpc
+
+/// Production IDs come from the program service. A recording needs no OS resources.
+@derive(Copy, Eq)
+pub enum Program {
+    Live(red.system.children.Id)
+    Recorded(u64)
+}
+
+/// Messages arrive decoded, because one of a few megabytes takes longer to read than a frame may last.
+pub enum ProgramEvent {
+    /// None for a shape that the protocol ignores.
+    Message(Result<Option<Message>, Error>)
+    /// Everything but a whole message on stdout.
+    Other(red.system.children.Event)
+}
+
+/// Nothing here waits.
+pub service MessagePrograms {
+    fn start(move spec: red.system.children.Spec, protocol: Options) -> Program fails { red.system.children.Error }
+    /// All of it or nothing. After `Full`, try again once `Written` arrived.
+    fn write(program: Program, bytes: [u8]) -> u64 fails { red.system.children.Error }
+    /// None while nothing is there, or while a large message is still being decoded. The order never changes.
+    fn next(program: Program) -> Option<ProgramEvent> fails { red.system.children.Error }
+    fn stop(program: Program, how: red.system.children.Stop)
+    /// Kills a program that still runs, and forgets what it said.
+    fn release(program: Program)
+}
+
+@derive(Copy)
+priv struct MessageReader {
+    priv protocol: Options
+    /// False for a program that just prints something, such as its version.
+    priv has_messages: bool = true
+    priv pending: Option<Ticket> = .None
+}
+
+/// At 14 ms per MB, 64 bodies of this size take about 1 ms of a 16 ms frame.
+priv const DECODED_HERE_BYTES: u64 = 1024
+
+/// Keep one layer for the lifetime of the programs.
+pub layer MessagePrograms.Live(
+    children: red.system.children.Service, decoder: Decoder
+): MessagePrograms needs { std.sys.Clock } {
+    let readers: Mutex<Map<red.system.children.Id, MessageReader>> = Mutex.new(Map.new())
+    defer release_message_readers(children, decoder, move readers)
+
+    fn start(move spec: red.system.children.Spec, protocol: Options) -> Program fails { red.system.children.Error } {
+        let has_messages = spec.stdout is .Lines { .. } | .Lsp
+        let id = children.start(move spec, .None)?
+        readers.with { table => table.insert(id, MessageReader { protocol, has_messages }) }
+        .Live(id)
+    }
+
+    fn write(program: Program, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        if !readers.with({ table => table.contains(id) }) { fail .Gone }
+        children.write(id, bytes)?
+    }
+
+    fn next(program: Program) -> Option<ProgramEvent> fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        let .Some(previous) = readers.with({ table => table.lookup(id) }) else { fail .Gone }
+        let reader = previous
+        let event = next_message(mut reader, decoder, { => children.next(id)? })?
+        if reader.pending != previous.pending { readers.with { table => table.insert(id, reader) } }
+        move event
+    }
+
+    fn stop(program: Program, how: red.system.children.Stop) {
+        if program is .Live(id) && readers.with({ table => table.contains(id) }) { children.stop(id, .Some(how)) }
+    }
+
+    fn release(program: Program) {
+        if program is .Live(id) && readers.with({ table => table.remove(id) }) is .Some(reader) {
+            release_message_reader(children, decoder, id, reader)
+        }
+    }
+}
+
+priv fn next_message(
+    mut reader: MessageReader, decoder: Decoder, fetch: () -> Option<red.system.children.Event> fails E
+) -> Option<ProgramEvent> fails { E, red.system.children.Error } {
+    if reader.pending is .Some(ticket) {
+        let ready = decoder.take(ticket) catch { NotFound {} => fail .Gone }
+        let .Some(answer) = move ready else { return .None }
+        reader.pending = .None
+        return .Some(.Message(move answer))
+    }
+
+    let .Some(event) = fetch()? else { return .None }
+    if !reader.has_messages || !(event is .Output { stream: .Stdout, message } && message.boundary == .Complete) {
+        return .Some(.Other(move event))
+    }
+    let .Output { message, .. } = move event else { fail .Invalid }
+    let bytes = move message.bytes
+    if reader.protocol.framing is .Lines && !reader.protocol.count_incoming_lf { let _ = try bytes.pop() }
+    // `decode` refuses a body over the limit before it reads it.
+    if bytes.len() <= DECODED_HERE_BYTES || bytes.len() > reader.protocol.max_incoming {
+        return .Some(.Message(try decode(reader.protocol, bytes)))
+    }
+    let .Some(ticket) = decoder.submit(reader.protocol, move bytes) else { fail .Gone }
+    reader.pending = .Some(ticket)
+    .None
+}
+
+priv fn release_message_reader(
+    children: red.system.children.Service, decoder: Decoder, id: red.system.children.Id, reader: MessageReader
+) {
+    if reader.pending is .Some(ticket) { decoder.cancel(ticket) }
+    children.release(id)
+}
+
+priv fn release_message_readers(
+    children: red.system.children.Service, decoder: Decoder,
+    move readers: Mutex<Map<red.system.children.Id, MessageReader>>
+) {
+    let table = Mutex.into_inner(move readers)
+    table.for_each { id, reader => release_message_reader(children, decoder, id, reader) }
+}

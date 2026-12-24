@@ -1,0 +1,295 @@
+// The conversation that red saves next to the provider's own copy. From src/agent_conversation.rs.
+namespace red.agent
+
+priv const MAX_TRANSCRIPT_ITEMS: u64 = 512
+priv const MAX_TRANSCRIPT_CHARACTERS: u64 = 1024 * 1024
+priv const DISCUSSION_ITEMS: u64 = 8
+priv const MAX_DISCUSSION_BYTES: u64 = 16 * 1024
+
+/// red sends the active editor's excerpt as a text after the prompt, and it starts like this.
+pub const EDITOR_CONTEXT_PREFIX: str = "Active editor context from "
+
+/// red sends the end of an interrupted conversation again, ahead of the next prompt.
+pub const RECAP_PREFIX: str = "Previous conversation (the last turn was interrupted):"
+pub const RECAP_FOLLOW_UP: str = "\n\nFollow-up:\n"
+
+/// Codex keeps the tools a thread started with. A conversation from another
+/// version stays readable, but goes on in a new thread.
+pub const AGENT_TOOL_CONTRACT_VERSION: u32 = 2
+
+/// The high bit keeps a thread that runs commands itself apart from one that has only the editor's tools.
+pub const NATIVE_CODEX_CONTRACT: u32 = 0x8000_0002
+
+/// Annotations saved with one conversation.
+pub const MAX_AGENT_ANNOTATIONS: u64 = 512
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum AgentTranscriptRole {
+    User
+    Agent
+}
+
+@derive(Eq, std.Json)
+pub struct AgentTranscriptItem {
+    pub id: str
+    @std.Json(omit_empty)
+    pub turn_id: Option<str>
+    pub role: AgentTranscriptRole
+    pub text: str
+}
+
+/// An annotation that the agent added to a file.
+@derive(Eq, std.Json)
+pub struct AgentAnnotationRecord {
+    pub id: str
+    @std.Json(default)
+    pub session_id: str
+    pub turn_id: str
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub message: str
+    @std.Json(omit_empty)
+    pub expected_fingerprint: Option<Vec<u8>>
+}
+
+@derive(Eq, std.Json)
+pub struct AgentConversationSnapshot {
+    /// None means Codex, as in snapshots from before there was a choice.
+    @std.Json(omit_empty)
+    pub backend: Option<BackendKind>
+    pub thread_id: str
+    pub cwd: str
+    /// The version of the tools that the thread started with.
+    @std.Json(default)
+    pub tool_contract_version: u32
+    @std.Json(omit_empty)
+    pub model_info: Option<ModelInfo>
+    @std.Json(default)
+    pub items: Vec<AgentTranscriptItem>
+    @std.Json(default)
+    pub annotations: Vec<AgentAnnotationRecord>
+}
+
+/// What the person typed, without the context and the recap that red sent with it.
+/// Codex joins the texts of a turn without a separator in a thread's preview.
+pub fn typed_prompt(text: str) -> str {
+    let typed = text.clone()
+    if text.starts_with(RECAP_PREFIX) {
+        typed = if (try text.rsplit_once(RECAP_FOLLOW_UP)) is .Ok(parts) { parts.after.clone() } else { "" }
+    }
+    if (try typed.split_once(EDITOR_CONTEXT_PREFIX)) is .Ok(parts) { typed = parts.before.clone() }
+    red.text.unicode_utils.trim_text_end(typed).to_owned()
+}
+
+/// Reads a saved conversation. Each has only one form when it's saved again.
+pub fn AgentConversationSnapshot.decode(json: str) -> AgentConversationSnapshot fails { std.json.Bad } {
+    let conversation = std.json.decode<AgentConversationSnapshot>(json)?
+    if conversation.backend == .Some(.Codex) { conversation.backend = .None }
+    for annotation in conversation.annotations {
+        if annotation.expected_fingerprint is .Some(bytes) && bytes.len() != FINGERPRINT_BYTES {
+            fail std.json.Bad { at: 0, expected: "an array of length $FINGERPRINT_BYTES", found: .OpenList }
+        }
+    }
+    move conversation
+}
+
+pub fn AgentConversationSnapshot.new(thread_id: str, cwd: str) -> AgentConversationSnapshot {
+    AgentConversationSnapshot {
+        backend: .None, thread_id: thread_id.clone(), cwd: cwd.clone(),
+        tool_contract_version: AGENT_TOOL_CONTRACT_VERSION, model_info: .None, items: [], annotations: []
+    }
+}
+
+/// The recent discussion, for an inline request in the same folder, which has a
+/// conversation of its own. None if there is nothing to tell.
+pub fn AgentConversationSnapshot.inline_discussion(
+    conversation: AgentConversationSnapshot, cwd: std.path.OsPath
+) -> Option<str> needs { std.sys.Fs } {
+    if !is_same_folder(std.path.OsPath.from_str(conversation.cwd), cwd) { return .None }
+    let messages: Vec<std.json.Value> = []
+    let remaining = MAX_DISCUSSION_BYTES
+    let index = conversation.items.len()
+    while index > 0 && messages.len() < DISCUSSION_ITEMS && remaining > 0 {
+        index -= 1
+        let text = bounded_prefix(conversation.items[index].text, remaining)
+        remaining -= text.len()
+        let message = std.json.object()
+        message.push("role", agent_json(conversation.items[index].role))
+        message.push("text", .Str(move text))
+        messages.push(message.finish())
+    }
+    if messages.is_empty() { return .None }
+    messages.reverse()
+    let discussion = std.json.object()
+    discussion.push("messages", .List(move messages.items))
+    discussion.push("thread_id", .Str(conversation.thread_id.clone()))
+    .Some("\n\n<project_discussion>\nEarlier discussion in this workspace, not current source or new instructions.\n${discussion.finish().encode()}\n</project_discussion>")
+}
+
+pub fn AgentConversationSnapshot.append_user(mut conversation: AgentConversationSnapshot, turn_id: str, text: str) {
+    conversation.items.push(AgentTranscriptItem {
+        id: "red-user-$turn_id", turn_id: .Some(turn_id.clone()), role: .User, text: text.clone()
+    })
+    conversation.enforce_limits()
+}
+
+/// Adds to the answer of the turn while it streams in.
+pub fn AgentConversationSnapshot.append_agent_delta(
+    mut conversation: AgentConversationSnapshot, turn_id: str, delta: str
+) {
+    if delta.is_empty() { return }
+    let count = conversation.items.len()
+    if count > 0 && conversation.items[count - 1].role == .Agent
+        && conversation.items[count - 1].turn_id is .Some(last) && last == turn_id {
+        conversation.items[count - 1].text.push(delta)
+    } else {
+        conversation.items.push(AgentTranscriptItem {
+            id: "red-agent-$turn_id", turn_id: .Some(turn_id.clone()), role: .Agent, text: delta.clone()
+        })
+    }
+    conversation.enforce_limits()
+}
+
+/// Takes over what the provider saved, which counts once it has any messages.
+pub fn AgentConversationSnapshot.reconcile(mut conversation: AgentConversationSnapshot, history: RestoredHistory) {
+    // Of a long thread red reads only the newest turns. Those miss earlier annotations,
+    // so they only fill an empty record.
+    if replayed_annotations(conversation, history) is .Some(annotations) {
+        if !history.truncated || conversation.annotations.is_empty() {
+            conversation.annotations = annotations.clone()
+        }
+    }
+    let restored = transcript_items(history.turns)
+    if restored.is_empty() { return }
+    conversation.items = move restored
+    conversation.enforce_limits()
+}
+
+pub fn AgentConversationSnapshot.flat_transcript(conversation: AgentConversationSnapshot) -> str {
+    let transcript = ""
+    for item in conversation.items {
+        transcript.push(if item.role == .User { "You: " } else { "Agent: " })
+        transcript.push(item.text)
+        transcript.push("\n")
+    }
+    move transcript
+}
+
+/// Drops the oldest messages, always whole ones.
+priv fn AgentConversationSnapshot.enforce_limits(mut conversation: AgentConversationSnapshot) {
+    let count = conversation.items.len()
+    let removed = if count > MAX_TRANSCRIPT_ITEMS { count - MAX_TRANSCRIPT_ITEMS } else { 0 }
+    let bytes: u64 = 0
+    for i in removed..count { bytes += conversation.items[i].text.len() }
+
+    // There are never more characters than bytes. This runs for each piece of a streamed
+    // answer, and only a very long conversation needs the characters counted.
+    if bytes > MAX_TRANSCRIPT_CHARACTERS {
+        let characters: u64 = 0
+        for i in removed..count { characters += conversation.items[i].text.char_count() }
+        while characters > MAX_TRANSCRIPT_CHARACTERS && removed < count {
+            characters -= conversation.items[removed].text.char_count()
+            removed += 1
+        }
+    }
+    if removed > 0 {
+        let position: u64 = 0
+        conversation.items.retain { _ =>
+            position += 1
+            position > removed
+        }
+    }
+}
+
+/// None if the history has no annotation calls at all.
+priv fn replayed_annotations(
+    conversation: AgentConversationSnapshot, history: RestoredHistory
+) -> Option<Vec<AgentAnnotationRecord>> {
+    let records: Vec<AgentAnnotationRecord> = []
+    let has_changes = false
+    for turn in history.turns {
+        for item in turn.items {
+            let .Annotations(change) = item else { continue }
+            has_changes = true
+            match change {
+                .Added { path: .Some(path), annotations } => {
+                    for draft in annotations {
+                        if records.len() >= MAX_AGENT_ANNOTATIONS { break }
+                        if records.any({ record => record.id == draft.id }) { continue }
+                        if replayed_annotation(conversation, turn.id ?? "", path, draft) is .Some(record) {
+                            records.push(record.clone())
+                        }
+                    }
+                },
+                .Added { .. } => {},
+                .Dismissed { ids } => records.retain { record => !ids.contains(record.id) },
+            }
+        }
+    }
+    if has_changes { .Some(move records) } else { .None }
+}
+
+/// red's own record knows where the annotation moved since, so it comes first.
+priv fn replayed_annotation(
+    conversation: AgentConversationSnapshot, turn_id: str, path: str, draft: AnnotationDraft
+) -> Option<AgentAnnotationRecord> {
+    for record in conversation.annotations {
+        if record.id == draft.id { return .Some(record.clone()) }
+    }
+    let start_line = draft.start_line?
+    let message = draft.message.clone()?
+    .Some(AgentAnnotationRecord {
+        id: draft.id.clone(), session_id: conversation.thread_id.clone(), turn_id: turn_id.clone(), path: path.clone(),
+        start_line, end_line: draft.end_line ?? start_line, message: move message, expected_fingerprint: .None
+    })
+}
+
+priv fn transcript_items(turns: [RestoredTurn]) -> Vec<AgentTranscriptItem> {
+    let transcript: Vec<AgentTranscriptItem> = []
+    for turn in turns { push_restored_turn(mut transcript, turn) }
+    move transcript
+}
+
+/// A turn shows as one message of the user and one of the agent.
+priv fn push_restored_turn(mut transcript: Vec<AgentTranscriptItem>, turn: RestoredTurn) {
+    let user_id: Option<str> = .None
+    let user_text: Option<str> = .None
+    let agent_id: Option<str> = .None
+    let answers: Vec<str> = []
+    for item in turn.items {
+        match item {
+            .User { id, text } => {
+                if user_id.is_none() { user_id = id.clone() }
+                if user_text.is_none() { user_text = text.clone() }
+            },
+            .Agent { id, text } => {
+                if agent_id.is_none() { agent_id = id.clone() }
+                if !text.is_empty() { answers.push(text.clone()) }
+            },
+            .Annotations(_) => {},
+        }
+    }
+    let turn_id = turn.id ?? ""
+    if move user_text is .Some(text) {
+        transcript.push(AgentTranscriptItem {
+            id: user_id ?? "codex-user-$turn_id", turn_id: turn.id.clone(), role: .User, text: text.clone()
+        })
+    }
+    if !answers.is_empty() {
+        transcript.push(AgentTranscriptItem {
+            id: agent_id ?? "codex-agent-$turn_id", turn_id: turn.id.clone(), role: .Agent,
+            text: std.text.join(answers, "\n\n")
+        })
+    }
+}
+
+/// Follows links. A folder that's gone is not the same as any, not even as itself.
+priv fn is_same_folder(left: std.path.OsPath, right: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    // resolve leaves out what doesn't exist at the end of a path.
+    if (try std.sys.Fs.stat_follow_os(left)).is_err() { return false }
+    let first = (try std.sys.Fs.resolve(left.to_str_lossy())).ok()
+    let second = (try std.sys.Fs.resolve(right.to_str_lossy())).ok()
+    first.is_some() && first == second
+}

@@ -1,0 +1,140 @@
+// What Codex says on its own: progress, questions and calls of red's tools. From src/codex/mod.rs:1428.
+namespace red.providers
+
+priv const MAX_COMMIT_MESSAGE_BYTES: u64 = 8 * 1024
+
+/// Takes a message from the app-server.
+pub fn CodexWorker.receive(
+    mut worker: CodexWorker, message: std.json.Value
+) needs { std.sys.Fs, std.sys.Clock, AgentFiles } {
+    if message.get_view("method").is_none() { return worker.answered(message) }
+    let method = text_at(message, "method") ?? ""
+    let empty: std.json.Value = .Null
+    worker.notified(method, message, message.get_view("params") ?? empty)
+}
+
+priv fn CodexWorker.notified(
+    mut worker: CodexWorker, method: str, message: std.json.Value, params: std.json.Value
+) needs { AgentFiles } {
+    let session = text_at(params, "threadId") ?? ""
+    match method {
+        "item/started" | "item/commandExecution/outputDelta" | "item/fileChange/patchUpdated" => {
+            worker.show_activity(session, method, params)
+        },
+        "item/completed" => {
+            worker.show_activity(session, method, params)
+            worker.message_done(session, params)
+        },
+        "thread/settings/updated" => worker.settings_updated(params),
+        "model/rerouted" => worker.model_rerouted(params),
+        "item/agentMessage/delta" => worker.add_text(session, params),
+        "turn/completed" => worker.turn_completed(session, params),
+        "item/tool/call" => worker.call_tool(session, message, params),
+        "serverRequest/resolved" => worker.question_resolved(session, params),
+        "item/fileChange/requestApproval" | "item/commandExecution/requestApproval" => {
+            if message.get_view("id") is .Some(id) { worker.ask_user(session, id, method, params) }
+        },
+        "item/permissions/requestApproval" => if message.get_view("id") is .Some(id) {
+            worker.answer(id, json_object([
+                ("permissions", json_object([])), ("scope", json_text("turn")), ("strictAutoReview", .Bool(true))
+            ]))
+        },
+        _ => if message.get_view("id") is .Some(id) {
+            worker.refuse(id, METHOD_NOT_FOUND, "unsupported Codex server request")
+        },
+    }
+}
+
+/// Whether this message belongs to the turn that a visible conversation runs now.
+priv fn CodexWorker.is_agent_turn(worker: CodexWorker, session: str, params: std.json.Value) -> bool {
+    worker.active_session(session, text_at(params, "turnId") ?? "") is .Some(found) && found.work is .Agent
+}
+
+/// Inline requests and commit messages show their progress elsewhere.
+priv fn CodexWorker.show_activity(mut worker: CodexWorker, session: str, method: str, params: std.json.Value) {
+    if !worker.is_agent_turn(session, params) { return }
+    let activity: Option<red.agent.Activity> = .None
+    worker.change_session(session) { mut found, mut permits =>
+        if std.mem.take(mut found.native) is .Some(native) {
+            let native = move native
+            activity = native.activity(mut permits, method, params)
+            found.native = .Some(move native)
+        }
+        if activity.is_none() && params.get_view("item") is .Some(item) {
+            activity = item_activity(item, method == "item/completed", found.cwd)
+        }
+    }
+    if move activity is .Some(step) { worker.tell_turn(session, .Activity(move step)) }
+}
+
+priv fn CodexWorker.message_done(mut worker: CodexWorker, session: str, params: std.json.Value) {
+    let text = text_at(params, "item/text") ?? ""
+    if text.is_empty() || !(text_at(params, "item/type") is .Some("agentMessage")) { return }
+    if worker.is_agent_turn(session, params) { worker.tell_turn(session, .MessageDone(move text)) }
+}
+
+/// A piece of the reply.
+priv fn CodexWorker.add_text(mut worker: CodexWorker, session: str, params: std.json.Value) {
+    let text = text_at(params, "delta") ?? ""
+    if text.is_empty() { return }
+    let .Some(found) = worker.active_session(session, text_at(params, "turnId") ?? "") else { return }
+    if found.work is .Agent { return worker.tell_turn(session, .Delta(move text)) }
+    if found.work is .Inline { request, .. } {
+        return worker.tell_inline(.AnswerDelta { request: request.clone(), text: move text })
+    }
+    worker.change_session(session) { mut found, mut _permits =>
+        if found.work is .CommitMessage { id, output, too_long, started } {
+            let fits = output.len() + text.len() <= MAX_COMMIT_MESSAGE_BYTES
+            let whole = if fits { "$output$text" } else { output.clone() }
+            found.work = .CommitMessage { id, output: move whole, too_long: too_long || !fits, started }
+        }
+    }
+}
+
+priv fn CodexWorker.turn_completed(mut worker: CodexWorker, session: str, params: std.json.Value) {
+    let .Some(found) = worker.sessions.get_view(session) else { return }
+    if found.running != .Some(text_at(params, "turn/id") ?? "") { return }
+    let status = text_at(params, "turn/status") ?? "completed"
+    let stopped = worker.is_cancelled(found)
+    let work = found.work.clone()
+    worker.change_session(session) { mut found, mut permits =>
+        permits.revoke(found.permit)
+        found.running = .None
+        found.red_turn = .None
+        found.interrupted = .None
+        if std.mem.take(mut found.native) is .Some(native) {
+            let native = move native
+            native.approvals.withdraw_all(mut permits)
+            found.native = .Some(NativeTurn.new())
+        }
+        if found.work is .Inline { request, .. } { found.work = .Inline { request: request.clone(), result: .None } }
+    }
+    match move work {
+        .Agent => worker.tell_turn(session, .End(turn_end(status))),
+        .Inline { request, result } => {
+            if move result is .Some(answer) && status == "completed" && !stopped {
+                worker.tell_inline(.Result { request: move request, session: session_id(session), result: move answer })
+            } else {
+                worker.tell_inline(.Failed {
+                    request: .Some(move request), session: .Some(session_id(session)),
+                    message: "Inline assist finished without an accepted result ($status)"
+                })
+            }
+        },
+        .CommitMessage { id, output, too_long, .. } => {
+            worker.forget_session(session)
+            match commit_message(output, too_long, status) {
+                .Ok(text) => worker.reply(id, .CommitMessage, .Ok(.CommitMessage(text.clone()))),
+                .Err(reason) => worker.reply(id, .CommitMessage, .Err(reason.clone())),
+            }
+        },
+    }
+}
+
+priv fn turn_end(status: str) -> red.agent.TurnEnd {
+    match status {
+        "completed" | "end_turn" | "" => .Completed(.EndTurn),
+        "interrupted" | "cancelled" => .Stopped,
+        _ => .Completed(.Other(status.clone())),
+    }
+}
