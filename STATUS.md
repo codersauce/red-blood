@@ -7,12 +7,14 @@ For a session that starts fresh. Last updated 2026-12-24, in the night. Update i
 Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
 
 - `red/editor/geometry`, `scroll`, `motions`, `actions/scrolling.blood`, `selection.blood`, `marks.blood`, `events/finish.blood`, `run_loop.blood`: the view and cursor differences below
+- `red/ui`, `red/editing`, `red/assets/plugin_contract`, `red/system/workspace_paths` (new), `red/search/walk.blood`: the first jobs of phase 4
 
 ## Decided overnight
 
 On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
 
-- Nothing yet.
+- **After `O` or Enter below a partly scrolled line, the port shows the first line from its start.** Rust red keeps the old offset and starts the first line in its middle (`BUGS.md`). Following it would copy a drawing bug. Text and cursor are the same. The port has done this since 3b, so there is no commit of its own.
+- **`tools/crash-red` asks Rust red about `:w` too.** One run of 200 seemed to come back with another text. Rust red gives the same text once it gets the same keys: `2gp`, Escape leaves a count waiting, and `:w` uses it up. The check is stricter now, not looser. Commit 3764e04.
 
 ## Questions for you
 
@@ -33,13 +35,13 @@ They also wait in `QUESTIONS.md`.
 
 | Check | Result |
 |---|---|
-| Tests on macOS | red 1,493, vimlet 19, tty 20, langpack 5, grammars 1, all passed |
-| Linux arm64 | LINUX |
+| Tests on macOS | red 1,814, vimlet 19, tty 20, langpack 5, grammars 1, all passed, 1 skipped |
+| Linux arm64 | All packages passed except two tests on a busy Mac: one archive test ran past its 30 seconds and is split now, and in one a missing language server was reported as "Broken pipe". Port syntax looks into that one. `red/editor` doesn't run there yet, because it still has unported parts. |
 | Recordings of 3a and 3b | 283 of 283 |
 | Recordings of 3c | 727 of 751. The other 24 need later areas, except one, see below. |
 | Killing the editor while someone types | 200 of 200 runs brought everything back, 80 of them after a trap |
 | The other crash tests in `PLAN.md` | RECOVERY |
-| Session files next to Rust red's | 200 runs: the text, registers and undo tree agree. Two runs scroll by one row less, see below. |
+| Session files next to Rust red's | SESSIONS |
 | Random editing keys next to Rust red | KEYS |
 
 ### The changed recordings
@@ -112,8 +114,8 @@ From `IDEAS.md`, none of them built:
 
 ## The other sessions
 
-- **Port syntax** works in `~/code/red-port.syntax` on phases 5 and 6, and keeps its state in `STATUS-syntax.md`. The program service (`ca215f8`) and downloads (`863c3e0`) are merged. Next it takes what's left of both phases in `red/editor`, one area at a time.
-- **A session on plugins** (phase 7) may start now, in a worktree of its own.
+- **Port syntax** works in `~/code/red-port.syntax` on phases 5 and 6, and keeps its state in `STATUS-syntax.md`. The program service (`ca215f8`), downloads (`863c3e0`), language servers with Copilot, and installing language servers (`ce7941e`) are merged. Next it takes what's left of both phases in `red/editor`, one area at a time.
+- **Port plugins** works in `~/code/red-port.plugins` on phase 7, and keeps its state in `STATUS-plugins.md`. Its text panels wait for the signatures of `PromptBuffer`, which phase 4 merges first.
 - **This session owns `main`:** it reviews, checks and merges what the others finish, and pushes. It never changes their worktrees or branches.
 - **Jobs:** the jail allows 20 at once. This session keeps to 6. Its pins and packages only change with the user's OK.
 - **The Mac is full.** One full test suite at a time, and no higher time limits.

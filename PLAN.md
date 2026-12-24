@@ -631,6 +631,7 @@ The client, completion, snippets, diagnostics, hover, signature help, rename, co
 The Lua host, panels, trees and workspaces, JSON-RPC plugins, `red plugin test`, and the package manager's screens. Host API 0.24.0 has 149 calls, 50 events and 59 helpers. This phase covers everything except the 25 calls and 22 events that belong to agents.
 
 - **Done when** 12 of the 13 bundled plugins run unchanged, all but the agent plugin. Every call and event of this phase has a test that passes in both versions. A plugin that loops or uses too much memory is stopped the same way.
+- **Don't forget:** `tools/compare-sessions` starts Rust red without plugins, because the port has none. Once it does, run it with plugins on in both. With them, Rust red scrolls one row further after `30Ox` or `12O` and Enter.
 - **Speed:** Lua callbacks, startup with all 12 plugins, and `git_workspace_bench.py`.
 - **Then** we catch up with red for the first time.
 - **If we stop here,** it covers most of red's daily use.
@@ -771,6 +772,7 @@ From steps 3c and 3d:
 - A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
 - After Insert mode, an arrow key and Escape on an indented line that's still empty, the indentation stays. Rust red crashes there (`BUGS.md`, top).
 - After changing a selected word at the end of a line with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the line break, and `d` then joins two lines (`BUGS.md`).
+- After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
 - A few view and cursor differences after random editing keys are listed in `STATUS.md`. They get fixed at the start of phase 4.
 
 From phase 5:
