@@ -58,12 +58,7 @@ All of them are at the top of `BUGS.md`. The third session lists more in `STATUS
 
 They also wait in `QUESTIONS.md`.
 
-1. **May I list four recordings in `later.tsv`?** The other 23 that I first asked about pass by now.
-   - two tests of `editor.markdown_tables` in `lib.jsonl`, for phase 8
-   - `comment_templates_follow_the_active_language-6`, as "never": it opens a Husk file, and the port leaves Husk out
-   - `damaged_reports` in `servers.jsonl`, as "never": Rust red says that a server stopped but keeps reading it, and the port stops it. **Until you decide, one test fails on purpose:** "phase 6 replays servers.jsonl, first third".
-2. **May I record the 51 sessions with `photo.jpg` and `gray.png` again,** with a JPEG decoder that rounds correctly in the recorder's copy of red, and `gray.png` as an 8-bit picture? Then all sessions with pictures can pass.
-3. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
+1. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 
 ## In short
 
