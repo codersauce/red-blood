@@ -1,0 +1,490 @@
+// Version 1 journal frames from PLAN.md, Crash safety. There is no Rust
+// journal. Check the wire description independently and compare replay with live edits.
+namespace red.session
+
+priv fn frame_position(sequence: u64) -> JournalPosition {
+    let stream = JournalStream { high: 1, low: 2, base_generation: 3 }
+    JournalPosition { stream, sequence }
+}
+
+// Hand-written little-endian frames. CRCs calculated separately with the
+// reflected Castagnoli polynomial, starting and finishing with all bits inverted.
+test "version 1 dirty anchor at zero" {
+    let expected: Vec<u8> = [
+        82, 69, 68, 74, 1, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0x56, 0xb1, 0x45, 0x61,
+        0, 0, 0, 0,
+    ]
+    let bytes = std.bytes.Bytes.new()
+    encode_anchor(mut bytes, frame_position(0), true)
+    assert bytes.view_of().eq(expected)
+}
+
+priv fn small_frame() -> Vec<u8> {
+    [
+        82, 69, 68, 74, 1, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        39, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x64, 0x53, 0x22, 0x90,
+        4, 0, 0, 0, 0, 0, 0, 0, 5, 1, 2, 0, 0, 0, 0, 0, 0, 0,
+        0xc3, 0xa9, 9, 0, 0, 0, 0, 0, 0, 0,
+        7, 0, 0, 0, 0, 0, 0, 0, 1, 6, 0, 0x80, 0x4f, 0, 0xc4,
+    ]
+}
+
+test "version 1 clean action saves a UTF-8 path then selects the previous branch" {
+    let action = PendingAction.default()
+    action.record(JournalRecord { buffer_id: 4, event: .Save { path: .Some("é"), revision: 9 } })?
+    action.record(JournalRecord { buffer_id: 7, event: .Change(.SelectBranch(false)) })?
+    let bytes = std.bytes.Bytes.new()
+    encode_frame(mut bytes, frame_position(1), false, action)?
+    let expected = small_frame()
+    assert bytes.view_of().eq(expected)
+    let records = read_test_frame(expected)?
+    assert records.len() == 2
+    assert records[0].buffer_id == 4
+    assert records[0].event is .Save { path: .Some("é"), revision: 9 }
+    assert records[1].buffer_id == 7
+    assert records[1].event is .Change(.SelectBranch(false))
+}
+
+// Verify a single complete action in memory, independently of the file reader.
+priv fn read_test_frame(bytes: [u8]) -> Vec<JournalRecord> fails { Error } {
+    let start = FRAME_HEADER_BYTES
+    if bytes.len() < start + FRAME_TRAILER_BYTES { fail .Journal("short frame") }
+    let end = bytes.len() - FRAME_TRAILER_BYTES
+    if !bytes[..4].eq(b"REDJ") || bytes.load_u32_le(4) != 1 ||
+        bytes.load_u32_le(52) != std.hash.crc32c(bytes[..52]) ||
+        bytes.load_u32_le(48) > 1 || bytes.load_u64_le(40) != end - start ||
+        bytes.load_u32_le(end) != std.hash.crc32c(bytes[start..end]) {
+        fail .Journal("bad frame")
+    }
+    decode_records(bytes[start..end], { _ => () })?
+}
+
+test "every cut and every single byte substitution fails frame verification" {
+    let bytes = small_frame()
+    assert read_test_frame(bytes)?.len() == 2
+    for i in 0..bytes.len() {
+        assert (try read_test_frame(bytes[..i])).is_err()
+        let original = bytes[i]
+        for replacement in 0u64..256 {
+            if replacement == original { continue }
+            bytes[i] = replacement.to_u8()
+            assert (try read_test_frame(bytes)).is_err()
+        }
+        bytes[i] = original
+    }
+}
+
+test "reject malformed payloads even behind a valid checksum" {
+    let frame = small_frame()
+    let bytes = frame.slice(56, 95)
+    // The first complete record is itself a valid payload.
+    for end in 0..bytes.len() {
+        if end == 28 {
+            assert decode_records(bytes[..end], { _ => () })?.len() == 1
+        } else {
+            assert (try decode_records(bytes[..end], { _ => () })).is_err()
+        }
+    }
+    for i in [9u64, 18, 38] {
+        let damaged = bytes.clone()
+        damaged[i] = 255
+        assert (try decode_records(damaged, { _ => () })).is_err()
+    }
+    for i in [8u64, 37] {
+        let damaged = bytes.clone()
+        damaged[i] = 255
+        let seen = false
+        let result = try decode_records(damaged, { step => seen = step is .UnknownRecord(255) })
+        assert result.is_err() && seen
+    }
+    for i in 10u64..18 { bytes[i] = 255 }
+    assert (try decode_records(bytes, { _ => () })).is_err()
+}
+
+priv fn frame_snapshot(buffer: red.text.buffer.Buffer) -> SessionBufferSnapshot {
+    SessionBufferSnapshot {
+        index: 0, path: .Some("é"), contents: buffer.contents(), dirty: buffer.is_dirty(),
+        revision: buffer.revision(), cursor_x: 7, cursor_y: 4, viewport_top: 2,
+        undo_history: buffer.undo_history().to_owned(), saved_contents: .Some(""),
+        disk_contents: .Some("磁盤")
+    }
+}
+
+test "an open insertion survives both a committed Rust snapshot and a full checkpoint" {
+    provide { std.sys.Host } {
+        let ids = red.text.buffer.BufferIds.new()
+        let buffer = red.text.buffer.Buffer.embedded(ids, "a")
+        buffer.begin_transaction(move "insert", red.text.undo.CursorSnapshot.default())
+        let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 1))
+        let _ = buffer.apply_transactional_replacement(range, "😀")
+        let saved = JournalBuffer.capture(8, 0, buffer.undo_history())
+        let snapshot = frame_snapshot(buffer)
+        let image = DocumentCheckpoint.capture(snapshot.clone())
+        let json = std.json.encode(image)
+        let decoded = std.json.decode<DocumentCheckpoint>(json)?
+        decoded.restore_history()?
+        assert std.json.encode(decoded) == json
+        assert decoded.buffer.undo_history.active_insert_end == saved.active_insert_end
+
+        let cursor = red.text.undo.CursorSnapshot.new(snapshot.cursor_x, snapshot.cursor_y, snapshot.viewport_top)
+        assert snapshot.undo_history.commit_transaction(cursor)
+        let wrong = saved.clone()
+        wrong.active_insert_end = .None
+        assert (try wrong.restore_history(mut snapshot)).is_err()
+        snapshot.cursor_x += 1
+        assert (try saved.restore_history(mut snapshot)).is_err()
+        snapshot.cursor_x -= 1
+        saved.restore_history(mut snapshot)?
+        assert std.json.encode(snapshot.undo_history) == std.json.encode(buffer.undo_history())
+        assert snapshot.undo_history.active_insert_end == buffer.undo_history().active_insert_end
+    }
+}
+
+test "each action replays the entire branching history including an unfinished insertion" {
+    provide { std.sys.Host } {
+        let ids = red.text.buffer.BufferIds.new()
+        let original = "a👋\r\nbeta\n"
+        let live = red.text.buffer.Buffer.embedded(ids, original)
+        let restored = red.text.buffer.Buffer.embedded(ids, original)
+        let rng = std.rand.seeded(913)
+        let action = PendingAction.default()
+        let bytes = std.bytes.Bytes.new()
+
+        // Force two siblings, both branch directions, a join and a cancellation
+        // before the random walk. Only short literals are inserted, for 300 steps.
+        let first: Vec<u64> = [0, 0, 2, 3, 0, 2, 3, 5, 6, 5, 4, 0, 7, 8, 9]
+        for i in 0u64..300 {
+            let since = live.change_position()
+            let choice = first.get_cloned(i) ?? rng.below(12)
+            random_edit(mut live, choice, mut rng)
+            action.clear()
+            let supplied = false
+            action.changes(17, live, since) {
+                supplied = true
+                DocumentCheckpoint.capture(frame_snapshot(live))
+            }?
+            assert !supplied
+            assert action.is_empty() == (since == live.change_position())
+            if !action.is_empty() {
+                encode_frame(mut bytes, frame_position(i + 1), live.is_dirty(), action)?
+                for record in move read_test_frame(bytes)? {
+                    assert record.buffer_id == 17
+                    let .Change(change) = move record.event else { assert false; return }
+                    replay_change(mut restored, move change)?
+                }
+            }
+            assert_same_document(live, restored)
+        }
+    }
+}
+
+priv fn random_edit(
+    mut buffer: red.text.buffer.Buffer,
+    choice: u64,
+    mut rng: std.rand.Rng
+) needs { std.sys.Clock, std.sys.Random } {
+    let cursor = red.text.undo.CursorSnapshot.new(rng.below(40), rng.below(10), rng.below(5))
+    let active = buffer.undo_history().is_transaction_active()
+    if !active {
+        match choice {
+            3 => { let _ = buffer.undo() },
+            4 => { let _ = buffer.redo() },
+            5 => { let _ = buffer.select_previous_branch() },
+            6 => { let _ = buffer.select_next_branch() },
+            8 => buffer.begin_transaction(move "empty", cursor),
+            _ => buffer.begin_transaction_with_origin(move "typing", cursor, .User),
+        }
+        if !buffer.undo_history().is_transaction_active() || choice == 8 { return }
+    } else if choice == 9 {
+        buffer.cancel_transaction_if_empty()
+        return
+    } else if choice is 2 | 3 | 4 | 7 {
+        let previous: Option<str> = if choice == 7 && buffer.undo_history().latest_transaction() is .Some(tx) {
+            .Some(tx.id.clone())
+        } else { .None }
+        let id = frame_previous_id(previous)
+        let _ = buffer.commit_with_previous_user_edit(cursor, id)
+        return
+    }
+
+    let values = ["a", "é", "👋", "\n", "字", "ab"]
+    let length = buffer.char_len()
+    let start = if choice == 0 { length } else { rng.below(length + 1) }
+    let end = if choice == 1 { std.num.min(start + 2, length) } else { start }
+    let range = red.text.undo.TextRange.new(buffer.char_idx_to_position(start), buffer.char_idx_to_position(end))
+    let text = if choice == 1 { "" } else { values[rng.below(values.len())] }
+    let _ = buffer.apply_transactional_replacement(range, text)
+}
+
+priv fn frame_previous_id(previous: Option<str>) -> Option<view str> from { previous } {
+    if previous is .Some(value) { .Some(value) } else { .None }
+}
+
+// Follow red/text/buffer/journal_tests.blood, checking history-only steps too.
+priv fn replay_change(
+    mut buffer: red.text.buffer.Buffer,
+    move change: red.text.buffer.Change
+) needs { std.r#test.Asserts } fails { red.text.buffer.Error, red.text.undo.Error, NotFound } {
+    match move change {
+        .Begin(tx) => buffer.begin_recorded_transaction(move tx)?,
+        .Commit { after_cursor, previous_id } => {
+            let id = frame_previous_id(previous_id)
+            assert buffer.commit_with_previous_user_edit(after_cursor, id)
+        },
+        .Cancel => buffer.cancel_transaction_if_empty(),
+        .Replace(edit) => buffer.apply_recorded_edit(edit)?,
+        .Replay { direction, transaction_id } => {
+            let step = buffer.replay(direction).get()?
+            assert step.transaction_id == transaction_id
+        },
+        .SelectBranch(forward) => {
+            let branch = if forward { buffer.select_next_branch() } else { buffer.select_previous_branch() }
+            assert branch.is_some()
+        },
+    }
+}
+
+priv fn assert_same_document(
+    live: red.text.buffer.Buffer,
+    restored: red.text.buffer.Buffer
+) needs { std.r#test.Asserts } {
+    assert restored.contents() == live.contents()
+    assert restored.revision() == live.revision()
+    assert restored.is_dirty() == live.is_dirty()
+    assert std.json.encode(restored.undo_history()) == std.json.encode(live.undo_history())
+    assert restored.undo_history().active_insert_end == live.undo_history().active_insert_end
+}
+
+test "empty and multibyte lifecycle records and raw replacements round trip" {
+    check_record_text("")?
+    check_record_text("文字👋\r\n\0")?
+}
+
+test "five MiB of UTF-8 survive records and a gap in the change log" {
+    let text = "😀".repeat(5 * 1024 * 1024 / 4)
+    check_record_text(text)?
+    let ids = red.text.buffer.BufferIds.new()
+    let live = red.text.buffer.Buffer.embedded(ids, "x")
+    let since = live.change_position()
+    live.insert_str(0, 0, text)
+    live.insert_str(0, 0, "y")
+    let action = PendingAction.default()
+    let supplied: u64 = 0
+    action.changes(5, live, since) {
+        supplied += 1
+        DocumentCheckpoint.capture(frame_snapshot(live))
+    }?
+    assert supplied == 1
+    let records = decode_records(action.payload, { _ => () })?
+    assert records.len() == 1 && records[0].buffer_id == 5
+    let .Checkpoint(image) = records[0].event else { assert false; return }
+    assert std.json.encode(image.buffer) == std.json.encode(frame_snapshot(live))
+}
+
+priv fn check_record_text(text: str) needs { std.r#test.Asserts } fails { Error, NotFound } {
+    let ids = red.text.buffer.BufferIds.new()
+    let live = red.text.buffer.Buffer.embedded(ids, "x")
+    let since = live.change_position()
+    let hold = live.hold_changes()
+    defer live.release_changes(move hold)
+    live.insert_str(0, 0, text)
+    let .Replace(original) = live.changes_since(since).get()?[0] else { assert false; return }
+    let image = DocumentCheckpoint.capture(frame_snapshot(live))
+    let action = PendingAction.default()
+    action.changes(5, live, since) { DocumentCheckpoint.capture(frame_snapshot(live)) }?
+    action.record(JournalRecord { buffer_id: 5, event: .Open(image.clone()) })?
+    action.record(JournalRecord { buffer_id: 5, event: .Reload(image.clone()) })?
+    action.record(JournalRecord { buffer_id: 5, event: .Checkpoint(image.clone()) })?
+    action.record(JournalRecord {
+        buffer_id: 5, event: .Rename { path: .None, disk_contents: .Some(text.clone()) }
+    })?
+    action.record(JournalRecord { buffer_id: 5, event: .Save { path: .Some(text.clone()), revision: 2 } })?
+    action.record(JournalRecord { buffer_id: 5, event: .Close })?
+    let records = decode_records(action.payload, { _ => () })?
+    assert records.len() == 7
+    for record in records { assert record.buffer_id == 5 }
+    assert records[0].event is .Change(.Replace(edit)) && edit == original
+    let json = std.json.encode(image)
+    assert records[1].event is .Open(opened) && std.json.encode(opened) == json
+    assert records[2].event is .Reload(reloaded) && std.json.encode(reloaded) == json
+    assert records[3].event is .Checkpoint(saved) && std.json.encode(saved) == json
+    assert records[4].event is .Rename { path: .None, disk_contents: .Some(disk) } && disk == text
+    assert records[5].event is .Save { path: .Some(path), revision: 2 } && path == text
+    assert records[6].event is .Close
+}
+
+test "encoding another typed letter reuses the payload and the whole frame" {
+    provide { std.sys.Host } {
+        let ids = red.text.buffer.BufferIds.new()
+        let live = red.text.buffer.Buffer.embedded(ids, "x")
+        live.begin_transaction(move "insert", red.text.undo.CursorSnapshot.default())
+        let since = live.change_position()
+        let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 1))
+        let _ = live.apply_transactional_replacement(range, "a")
+        let action = PendingAction.default()
+        let bytes = std.bytes.Bytes.new()
+        encode_letter(mut bytes, mut action, live, since)?
+        let before = std.perf.heap_allocs()
+        for _ in 0u64..100 { encode_letter(mut bytes, mut action, live, since)? }
+        assert std.perf.heap_allocs() == before
+        assert read_test_frame(bytes)?.len() == 1
+    }
+}
+
+priv fn encode_letter(
+    mut bytes: std.bytes.Bytes,
+    mut action: PendingAction,
+    buffer: red.text.buffer.Buffer,
+    since: u64
+) fails { Error } {
+    action.clear()
+    action.changes(1, buffer, since) { DocumentCheckpoint.capture(frame_snapshot(buffer)) }?
+    encode_frame(mut bytes, frame_position(1), true, action)?
+}
+
+test "generated edits are omitted and an unrecordable source rolls back the whole record" {
+    let ids = red.text.buffer.BufferIds.new()
+    let buffer = red.text.buffer.Buffer.readonly_text(ids, move "preview", move "a")
+    let since = buffer.change_position()
+    buffer.replace_generated_text("b")
+    let action = PendingAction.default()
+    action.changes(2, buffer, since) { DocumentCheckpoint.capture(frame_snapshot(buffer)) }?
+    assert action.is_empty()
+    action.record(JournalRecord { buffer_id: 1, event: .Close })?
+    let before = action.payload.clone()
+    let change = buffer.changes_since(since).get()?[0].clone()
+    assert (try action.record(JournalRecord { buffer_id: 2, event: .Change(move change) })).is_err()
+    assert action.payload.view_of().eq(before)
+}
+
+priv fn frame_session() -> SessionSnapshot {
+    let ids = red.text.buffer.BufferIds.new()
+    let live = red.text.buffer.Buffer.embedded(ids, "x")
+    let first = frame_snapshot(live)
+    first.path = .None
+    let second = frame_snapshot(live)
+    second.index = 1
+    let layout = red.editing.window.WindowManagerSnapshot {
+        active_window_id: 0,
+        root: .Window { buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0 }
+    }
+    SessionSnapshot {
+        version: SESSION_SCHEMA_VERSION, generation: 4, cwd: ".", saved_at_ms: 0,
+        buffers: [move first, move second], current_buffer_index: 0, window_layout: move layout,
+        registers: std.BTreeMap.new(), legacy_extensions: std.BTreeMap.new()
+    }
+}
+
+priv fn frame_binding() -> JournalCheckpoint {
+    let history = red.text.undo.UndoHistory.default()
+    let first = JournalBuffer.capture(7, 0, history)
+    let second = JournalBuffer.capture(2, 1, history)
+    JournalCheckpoint {
+        version: JOURNAL_VERSION, generation: 4, position: frame_position(12),
+        next_buffer_id: 8, buffers: [move second, move first]
+    }
+}
+
+test "checkpoint ranking leaves active histories opaque but refuses a foreign binding" {
+    let snapshot = frame_session()
+    assert checked_checkpoint(snapshot)?.is_none()
+    let binding = frame_binding()
+    binding.buffers[0].active_history = .Some("unreadable")
+    snapshot.journal = .Some(binding.clone())
+    assert checked_checkpoint(snapshot)?.get()? == binding
+    snapshot.legacy_extensions.insert(JOURNAL_FIELD.clone(), move .Null)
+    assert (try checked_checkpoint(snapshot)).is_err()
+    snapshot.journal = .None
+    assert (try checked_checkpoint(snapshot)).is_err()
+}
+
+test "checkpoint checks generations, uniqueness, index bounds and exact document coverage" {
+    let snapshot = frame_session()
+    for case in 0u64..9 {
+        let binding = frame_binding()
+        match case {
+            0 => binding.version += 1,
+            1 => binding.generation += 1,
+            2 => binding.position.stream.base_generation = 0,
+            3 => binding.position.stream.base_generation = 5,
+            4 => binding.next_buffer_id = 7,
+            5 => binding.buffers[0].id = 7,
+            6 => binding.buffers[0].index = 0,
+            7 => binding.buffers[0].index = std.u64.MAX,
+            _ => binding.buffers.truncate(1),
+        }
+        snapshot.journal = .Some(move binding)
+        assert (try checked_checkpoint(snapshot)).is_err()
+    }
+    snapshot.buffers[0].directory = .Some(".")
+    assert checked_checkpoint(snapshot)?.is_some()
+    snapshot.journal = .Some(frame_binding())
+    assert (try checked_checkpoint(snapshot)).is_err()
+    snapshot.buffers[0].directory = .None
+    snapshot.buffers[0].index = 1
+    assert (try checked_checkpoint(snapshot)).is_err()
+}
+
+test "checkpoint decoder refuses a broken tree, bogus cursor, bad JSON and impossible lengths" {
+    let ids = red.text.buffer.BufferIds.new()
+    let buffer = red.text.buffer.Buffer.embedded(ids, "x")
+    let image = DocumentCheckpoint.capture(frame_snapshot(buffer))
+    let json = std.json.encode(image)
+    let invalid = json.replace("\"next_revision\":1", "\"next_revision\":0")
+    assert invalid != json
+    let wrong = image.clone()
+    wrong.active_insert_end = .Some(1)
+    for text in [invalid, std.json.encode(wrong), "${json}x"] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(1)
+        bytes.push_byte(EVENT_OPEN)
+        bytes.push_u64_le(text.len())
+        bytes.push_str(text)
+        assert (try decode_records(bytes, { _ => () })).is_err()
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(1)
+    bytes.push_byte(EVENT_RELOAD)
+    bytes.push_u64_le(std.u64.MAX)
+    assert (try decode_records(bytes, { _ => () })).is_err()
+}
+
+test "an unknown edit source is reported before rejection" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(1)
+    bytes.push_byte(EVENT_CHANGE)
+    bytes.push_byte(CHANGE_REPLACE)
+    bytes.push_u64_le(2)
+    bytes.push_byte(255)
+    let seen = false
+    let result = try decode_records(bytes, { step => seen = step is .UnknownRecord(255) })
+    assert result.is_err() && seen
+}
+
+test "history metadata preserves UTF-8, full timestamps, empty strings and large values" {
+    provide { std.sys.Host } {
+        for text in ["", "語😀", "é".repeat(5 * 1024 * 1024 / 2)] {
+            let cursor = red.text.undo.CursorSnapshot.new(7, 9, 3)
+            let tx = red.text.undo.EditTransaction.new(text.clone(), cursor, 3, move .Plugin("語"))
+            tx.timestamp_ms = red.text.undo.Timestamp { high: std.u64.MAX, low: std.u64.MAX }
+            let action = PendingAction.default()
+            action.record(JournalRecord { buffer_id: 1, event: .Change(.Begin(tx.clone())) })?
+            let commit = red.text.buffer.Change.Commit { after_cursor: cursor, previous_id: .Some(text.clone()) }
+            action.record(JournalRecord { buffer_id: 1, event: .Change(move commit) })?
+            let replay = red.text.buffer.Change.Replay { direction: .Redo, transaction_id: text.clone() }
+            action.record(JournalRecord { buffer_id: 1, event: .Change(move replay) })?
+            let records = decode_records(action.payload, { _ => () })?
+            assert records.len() == 3
+            assert records[0].event is .Change(.Begin(decoded)) && decoded == tx
+            assert records[1].event is .Change(.Commit { after_cursor, previous_id: .Some(id) }) &&
+                after_cursor == cursor && id == text
+            assert records[2].event is .Change(.Replay { direction: .Redo, transaction_id }) &&
+                transaction_id == text
+        }
+    }
+}

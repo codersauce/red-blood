@@ -2,6 +2,13 @@
 // Vimlet owns all register puts, including visual replacement and rectangular planning.
 namespace red.editor
 
+@derive(Copy)
+priv struct PastePiece {
+    priv removed_by: Option<u64>
+    priv start: u64
+    priv length: u64
+}
+
 /// InsertText supplies its own content and grapheme position. Insert before it
 /// without overwriting the unnamed register. Commit only a newly opened step.
 priv fn insert_content_as_transaction(
@@ -16,7 +23,35 @@ priv fn insert_content_as_transaction(
     y: u64,
     content: red.editing.Content
 ) needs { TextEditServices } {
-    todo.port("src/editor.rs:23848 insert_content_as_transaction")
+    let started = current_buffer_mut(mut documents) { mut buffer =>
+        begin_insert(mut buffer, screen, "insert text")
+    }
+    let cursor: Option<red.text.undo.TextPosition> = match content.kind {
+        .Charwise => {
+            let character = grapheme_to_char_on_line(documents, x, y)
+            let start = red.text.undo.TextPosition.new(y, character)
+            insert_before(mut documents, mut marks, mut screen, start, content.text)
+            let end = current_buffer(documents).range_for_text(start, content.text).end
+            .Some(if content.text.contains("\n") { start }
+                else { previous_text_position(documents, end, start) ?? start })
+        },
+        .Linewise => {
+            let start = red.text.undo.TextPosition.new(y, 0)
+            insert_before(mut documents, mut marks, mut screen, start, linewise_text(content.text))
+            .Some(start)
+        },
+        .Blockwise => {
+            current_buffer_mut(mut documents) { mut buffer =>
+                insert_blockwise(mut buffer, mut marks, mut screen, x, y, content.text)
+            }
+            .None
+        },
+    }
+    if cursor is .Some(position) {
+        move_after_edit(documents, settings, mut syntax, mut layout, mut screen, mode, position, false)
+        if content.kind is .Linewise { move_to_first_non_blank_on_current_line(documents, mut screen) }
+    }
+    commit_insert(mut documents, screen, started)
 }
 
 /// Bracketed paste uses literal text. Hold before the first replacement only when
@@ -32,7 +67,30 @@ priv fn insert_pasted_text(
     text: str,
     mut step: ActionStep
 ) needs { TextEditServices } {
-    todo.port("src/editor.rs:22084 insert_pasted_text")
+    let start = cursor_text_position(documents, screen)
+    let end = current_buffer(documents).range_for_text(start, text).end
+    let index = active_index(documents)
+    let started = begin_insert(mut documents.buffers[index], screen, "paste")
+    let hold: Option<red.text.buffer.ChangeHold> = if settings.config.formatting.on_paste {
+        .Some(documents.buffers[index].hold_changes())
+    } else { .None }
+    defer release_paste_changes(mut documents.buffers[index], move hold)
+
+    let revision = current_buffer(documents).revision()
+    insert_before(mut documents, mut marks, mut screen, start, text)
+    move_after_edit(documents, settings, mut syntax, mut layout, mut screen, input.mode, end, true)
+    if hold.is_some() && text.contains("\n") {
+        let indent = indentation(documents, settings, mut syntax)
+        let line = inserted_line_since(current_buffer(documents), revision, false) ?? start.line
+        reindent_pasted_lines(mut documents.buffers[index], mut marks, mut screen,
+            settings, mut syntax, indent, line, text)
+    }
+    commit_insert(mut documents, screen, started)
+    if hold is .Some(reader) {
+        let buffer = current_buffer(documents)
+        request_format_on_paste(buffer, settings.config, buffer.held_changes(reader))
+    }
+    step.damage = .Everything
 }
 
 /// Improvement 1. Compose the held suffix in final coordinates, including reindent.
@@ -41,5 +99,207 @@ priv fn paste_format_range(
     buffer: red.text.buffer.Buffer,
     edits: [red.text.buffer.Change]
 ) -> Option<red.text.undo.TextRange> {
-    todo.port("IMPROVEMENTS.md:11 paste_format_range")
+    let document = buffer.contents_snapshot()
+    let pieces = paste_original_pieces(document.len_chars(), edits)
+    let original_len: u64 = 0
+    for piece in pieces { original_len += piece.length }
+
+    // The common prefix can extend past the edit (inserting "a" before "aa").
+    let shorter = std.num.min(original_len, document.len_chars())
+    let start = paste_equal_edge(document, pieces, edits, shorter, false)
+    if start == original_len && start == document.len_chars() { return .None }
+    let suffix = paste_equal_edge(document, pieces, edits, shorter - start, true)
+    .Some(red.text.undo.TextRange.new(
+        buffer.char_idx_to_position(start),
+        buffer.char_idx_to_position(document.len_chars() - suffix)
+    ))
+}
+
+// Undo the replacements in reverse order on scalar ranges alone. Each piece
+// points into the final rope or the removed text already held by one edit.
+priv fn paste_original_pieces(length: u64, edits: [red.text.buffer.Change]) -> Vec<PastePiece> {
+    let pieces: Vec<PastePiece> = [PastePiece { removed_by: .None, start: 0, length }]
+    let previous: Vec<PastePiece> = []
+    let index = edits.len()
+    while index > 0 {
+        index -= 1
+        let .Replace(edit) = edits[index] else { continue }
+        let start = edit.start.char_index
+        let end = edit.new_end.char_index
+        previous.clear()
+        paste_piece_slice(mut previous, pieces, 0, start)
+        if edit.old_end.char_index > start {
+            previous.push(PastePiece {
+                removed_by: .Some(index), start: 0, length: edit.old_end.char_index - start
+            })
+        }
+        paste_piece_slice(mut previous, pieces, end, std.u64.MAX)
+        std.mem.swap(mut previous, mut pieces)
+    }
+    pieces
+}
+
+priv fn paste_piece_slice(
+    mut result: Vec<PastePiece>,
+    pieces: [PastePiece],
+    start: u64,
+    end: u64
+) {
+    let offset: u64 = 0
+    for piece in pieces {
+        if offset >= end { break }
+        let left = std.num.max(start, offset)
+        let right = std.num.min(end, offset + piece.length)
+        if left < right {
+            result.push(PastePiece {
+                removed_by: piece.removed_by, start: piece.start + (left - offset), length: right - left
+            })
+        }
+        offset += piece.length
+    }
+}
+
+// Skip rope spans already at the same position on both sides. Only compare
+// displaced spans and removed text, stopping before the two edges overlap.
+priv fn paste_equal_edge(
+    document: rope.Rope,
+    pieces: [PastePiece],
+    edits: [red.text.buffer.Change],
+    limit: u64,
+    backward: bool
+) -> u64 {
+    let matched: u64 = 0
+    for i in 0..pieces.len() {
+        if matched == limit { break }
+        let piece = pieces[if backward { pieces.len() - i - 1 } else { i }]
+        let count = std.num.min(limit - matched, piece.length)
+        let at = if backward { document.len_chars() - matched } else { matched }
+        let from = if backward { piece.start + piece.length } else { piece.start }
+        if piece.removed_by.is_none() && from == at {
+            matched += count
+            continue
+        }
+
+        let current = document.chars_at(at)
+        if backward { current.reverse() }
+        let equal = if piece.removed_by is .Some(index) {
+            let assert .Replace(edit) = edits[index]
+            paste_equal_removed(mut current, edit.removed, from, count, backward)
+        } else {
+            let original = document.chars_at(from)
+            if backward { original.reverse() }
+            let same: u64 = 0
+            while same < count {
+                let assert .Some(a) = original.next()
+                let assert .Some(b) = current.next()
+                if a != b { break }
+                same += 1
+            }
+            same
+        }
+        matched += equal
+        if equal != count { break }
+    }
+    matched
+}
+
+priv fn paste_equal_removed(
+    mut current: rope.Chars,
+    removed: str,
+    from: u64,
+    count: u64,
+    backward: bool
+) -> u64 {
+    let byte = red.text.unicode_utils.char_to_byte(removed, from)
+    for i in 0..count {
+        if backward { byte = removed.char_start_before(byte) }
+        let scalar = removed.decode_char(byte)
+        let assert .Some(c) = current.next()
+        if c != scalar.c { return i }
+        if !backward { byte += scalar.len }
+    }
+    count
+}
+
+priv fn insert_before(
+    mut documents: Documents,
+    mut marks: Marks,
+    mut screen: Screen,
+    position: red.text.undo.TextPosition,
+    text: str
+) {
+    current_buffer_mut(mut documents) { mut buffer =>
+        let _ = replace_range(mut buffer, mut marks, mut screen, red.text.undo.TextRange.insertion(position), text)
+    }
+}
+
+// Rust str::lines keeps a final bare CR. Blood's str.lines strips it.
+priv fn next_insert_line(text: str, mut byte: u64) -> view str from { text } {
+    let start = byte
+    let lf = text.find_byte_in(start, text.len(), '\n')
+    byte = if lf == text.len() { lf } else { lf + 1 }
+    let line: view str = text[start..byte]
+    red.text.unicode_utils.trim_line_ending(line)
+}
+
+priv fn linewise_text(text: str) -> str {
+    if text.is_empty() { return "\n" }
+    let result = ""
+    let byte: u64 = 0
+    while byte < text.len() {
+        result.push(next_insert_line(text, mut byte))
+        result.push("\n")
+    }
+    result
+}
+
+priv fn insert_blockwise(
+    mut buffer: red.text.buffer.Buffer,
+    mut marks: Marks,
+    mut screen: Screen,
+    x: u64,
+    y: u64,
+    text: str
+) {
+    let byte: u64 = 0
+    let row = y
+    while byte < text.len() {
+        let line = next_insert_line(text, mut byte)
+        let start = red.text.undo.TextPosition.new(row, 0)
+        while buffer.len() <= row {
+            if !replace_range(mut buffer, mut marks, mut screen, red.text.undo.TextRange.insertion(start), "\n") {
+                return
+            }
+        }
+        let assert .Some(current) = buffer.line_text(row)
+        let source = current.as_str()
+        let range = line_scalar_range(row, 0, source.char_count())
+        let at = red.text.unicode_utils.grapheme_to_byte(source, x)
+        let padding = x.saturating_sub(red.text.unicode_utils.grapheme_len(source))
+        let updated = ""
+        updated.push(source[..at])
+        updated.push(" ".repeat(padding))
+        updated.push(line)
+        updated.push(source[at..])
+        let _ = replace_range(mut buffer, mut marks, mut screen, range, updated)
+        row += 1
+    }
+}
+
+priv fn release_paste_changes(
+    mut buffer: red.text.buffer.Buffer,
+    move hold: Option<red.text.buffer.ChangeHold>
+) {
+    if move hold is .Some(reader) { buffer.release_changes(move reader) }
+}
+
+priv fn request_format_on_paste(
+    buffer: red.text.buffer.Buffer,
+    config: red.config.Config,
+    edits: [red.text.buffer.Change]
+) {
+    if !config.formatting.on_paste || !config.lsp.enabled || config.formatting.provider is .External
+        || buffer.file.is_none() || red.config.disabled(.LanguageServers) { return }
+    let .Some(range) = paste_format_range(buffer, edits) else { return }
+    todo.port("src/editor/save.rs:368 request_format_on_paste LSP")
 }

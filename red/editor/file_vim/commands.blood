@@ -79,8 +79,11 @@ priv fn additional_line_command(action: red.config.Lines, prefix: u16) -> Option
         .DeleteLinewiseRange(range) => return .Some(.Range { operator: .Delete, range, shape: .Line }),
         .ChangeLinewiseRange(range) => return .Some(.Range { operator: .Change, range, shape: .Line }),
         .YankLinewiseRange(range) => return .Some(.Range { operator: .Yank, range, shape: .Line }),
-        .JoinLinesInRange { start_line, end_line, keep_spaces } =>
-            return .Some(.JoinRange { first: start_line, last: end_line, keep_spaces }),
+        .JoinLinesInRange { start_line, end_line, keep_spaces } => {
+            // A single Ex address joins that line with its successor.
+            let last = std.num.max(end_line, start_line.saturating_add(1))
+            return .Some(.JoinRange { first: start_line, last, keep_spaces })
+        },
         _ => return .None,
     }
     let command = vimlet.Action.Operate { operator: counted.0, target: .Lines }
@@ -102,7 +105,22 @@ priv fn run_edit_command(
     services: Services,
     mut step: ActionStep
 ) -> ActionOutcome needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("IMPROVEMENTS.md:65 run_edit_command")
+    if current_buffer(editor.documents).directory.is_some() {
+        set_legacy_message(mut editor.notifications, .Some("Directory buffers are read-only"), services.now.monotonic)
+        return .Return(false)
+    }
+    sync_file_mode(mut editor.input)
+    let before = file_version(editor.documents)
+    let join = command is .JoinRange { .. } || (command is .Command(c) && c.action is .Join(_))
+    let id = current_buffer(editor.documents).id()
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        dispatch_edit_command(mut target, command, services, mut step)?
+    }?
+    if join && file_version(editor.documents) != before {
+        editor.selection.selection = .None
+        editor.selection.selection_start = .None
+    }
+    .Return(false)
 }
 
 /// Improvement 9. Convert the explicit half-open range to byte boundaries
@@ -112,5 +130,90 @@ priv fn file_action_range_target(
     range: red.text.undo.TextRange,
     shape: vimlet.Shape
 ) -> vimlet.HostOutcome {
-    todo.port("IMPROVEMENTS.md:65 file_action_range_target")
+    let start = buffer.position_to_byte_idx(range.start)
+    let end = buffer.position_to_byte_idx(range.end)
+    if start > end { return .Rejected }
+    .Target(vimlet.ResolvedRange { ranges: [vimlet.TextRange.new(start, end)], shape })
+}
+
+priv fn dispatch_edit_command(
+    mut editor: Editor,
+    command: FileEditCommand,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    match command {
+        .Command(mapped) => run_file_vim_command(mut editor, std.text.Char('\0'), mapped, services, mut step)?,
+        .Prefix { operator, count, prefix } =>
+            start_file_operator(editor.documents, mut editor.input, operator, count, prefix),
+        .Number { delta, progressive } => adjust_number(mut editor, delta, progressive, services, mut step)?,
+        .Repeat(count) => {
+            if editor.input.file_vim.action_range.is_some() && editor.input.file_vim.session.has_last_change() {
+                let repeat = vimlet.Command.new(.Repeat, count.to_u64())
+                drive_range_command(mut editor, repeat, .None, services, mut step)?
+            } else {
+                repeat_file_vim(mut editor, count, services, mut step)?
+            }
+        },
+        .Range { operator, range, shape } => {
+            let before = file_version(editor.documents)
+            let previous = editor.input.file_vim.action_range
+            editor.input.file_vim.action_range = .Some((range, shape))
+            let action = vimlet.Action.Operate { operator, target: .Host(.Geometry(FILE_ACTION_RANGE)) }
+            let result = try drive_range_command(mut editor, vimlet.Command.new(action, 1), .None, services, mut step)
+            if result.is_err() || before == file_version(editor.documents) {
+                editor.input.file_vim.action_range = previous
+            }
+            (move result)?
+        },
+        .JoinRange { first, last, keep_spaces } => {
+            let end = std.num.min(last, last_navigable_line(editor.documents))
+            if end <= first { return }
+            let rope = current_buffer(editor.documents).contents_snapshot()
+            let selection = vimlet.Selection {
+                anchor: vimlet.ByteOffset { value: rope.line_to_byte(first) },
+                cursor: vimlet.ByteOffset { value: rope.line_to_byte(end) }, shape: .Line
+            }
+            let join = vimlet.Command.new(.Join(!keep_spaces), end - first + 1)
+            drive_range_command(mut editor, join, .Some(selection), services, mut step)?
+        },
+    }
+}
+
+// Only the planning view sees the synthetic selection. Resume always sees
+// the real window, including the cursor from before an explicit join.
+priv fn drive_range_command(
+    mut editor: Editor,
+    move command: vimlet.Command,
+    selection: Option<vimlet.Selection>,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let vim = std.mem.take(mut editor.input.file_vim)
+    defer { editor.input.file_vim = move vim }
+    errdefer vim.session.lifecycle(mut vim.state, .LeaveMode)
+
+    let input = vimlet.Input.key(.Char(std.text.Char('\0')))
+    input.origin = .Injected
+    input.binding = .Command(command)
+    let next = {
+        let indent = file_indent(editor.documents, editor.settings, mut editor.syntax)
+        let geometry = FileGeometry { tabs: indent.tab_width }
+        let text = FileText { rope: current_buffer(editor.documents).contents_snapshot() }
+        let document = file_view(editor.documents, editor.screen, editor.input.mode, editor.selection, text, geometry)
+        if selection.is_some() { document.selection = selection }
+        vim.session.handle(mut vim.state, move input, document)
+    }
+    if next is .HostOperation(op) && op.kind is .Resolve { request: .Geometry(id), .. }
+        && id == FILE_ACTION_RANGE {
+        let outcome: vimlet.HostOutcome = if op.is_current(file_version(editor.documents))
+            && vim.action_range is .Some(target) {
+            file_action_range_target(current_buffer(editor.documents), target.0, target.1)
+        } else { .Rejected }
+        let rejected = outcome is .Rejected
+        next = resume_file_operation(editor.documents, editor.settings, mut editor.syntax, editor.screen,
+            editor.input.mode, editor.selection, mut vim, op, move outcome)
+        if rejected { vim.session.lifecycle(mut vim.state, .LeaveMode) }
+    }
+    finish_file_steps(mut editor, mut vim, move next, .None, services, mut step)?
 }

@@ -2,14 +2,21 @@
 // Improvement 2 keeps the focused view on its own document during a reload.
 namespace red.editor
 
-// Clip characters after rendering the unified diff, independently of its time limit.
-priv const MAX_CONFLICT_DIFF_CHARS: u64 = 16_384
-
 /// Only the retained notice ID follows the buffer. The buffer itself owns
 /// the conflict kind and the last disk image.
 @derive(Default)
 priv struct ExternalFileNotifications {
+    priv failure: Option<red.config.NotificationError> = .None
     priv ids: Map<red.text.buffer.BufferId, red.config.NotificationId>
+}
+
+// Explicit recording turns have no host Random service. Each undo
+// transaction, including resumed insert, needs its own UUID.
+priv layer ReloadRandom(seed: u64): std.sys.Random {
+    let sequence: Atomic<u64> = Atomic.new(seed)
+    fn bytes(n: u64) -> Vec<u8> {
+        std.rand.stream_bytes(sequence.fetch_add(1, .Relaxed), n)
+    }
 }
 
 /// Reloads clean external edits and leaves dirty or deleted files explicitly conflicted.
@@ -20,8 +27,40 @@ pub fn Editor.service_open_file_changes(
     mut editor: Editor,
     services: Services
 ) needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_watch.rs:418 service_open_file_changes")
-    editor.service_open_file_changes(services)?
+    for reply in editor.open_file_watcher.replies {
+        match reply {
+            .Error(message) | .Unavailable(message) => log_file_watch_error(editor.settings, services.now, message),
+            .Changed(_) => {},
+        }
+    }
+    let changed = poll_open_files(mut editor.open_file_watcher, editor.documents, services.now.monotonic)
+    // Undoing the last local edit can make a conflict reloadable without
+    // another filesystem event. Keep these after the polled IDs.
+    for buffer in editor.documents.buffers {
+        if buffer.has_external_file_conflict() && !buffer.is_dirty()
+            && buffer.external_file_change() != .Some(.Deleted) && !changed.contains(buffer.id()) {
+            changed.push(buffer.id())
+        }
+    }
+
+    let needs_render = false
+    for id in changed {
+        if inspect_open_file(mut editor, id, services)? { needs_render = true }
+    }
+    if needs_render {
+        let _ = settle_editor_view(mut editor)
+        note_change(mut editor.changes, .Everything)
+    }
+}
+
+// The interactive host supplies entropy once. Direct headless calls use
+// a reproducible sequence because Services contains only the clocks and IDs.
+priv fn seed_reload_ids(mut watcher: OpenFileWatcher) needs { std.sys.Random } fails { Error } {
+    if watcher.reload_seed.is_some() { return }
+    let seed = std.rand.below(std.rand.Bound(std.u64.MAX)) catch {
+        std.os.Errno { code } => fail Error { message: "could not seed reload transaction IDs: $code" },
+    }
+    watcher.reload_seed = .Some(seed)
 }
 
 /// Improvement 2. Resolve the live ID and use detect_external_file_change.
@@ -32,8 +71,35 @@ priv fn inspect_open_file(
     id: red.text.buffer.BufferId,
     services: Services
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_watch.rs:446 service_open_file_changes")
-    inspect_open_file(mut editor, id, services)?
+    let .Some(index) = buffer_index(editor.documents, id) else { return false }
+    let change = editor.documents.buffers[index].detect_external_file_change() catch {
+        error => {
+            let name = file_watch_debug_path(editor.documents.buffers[index])
+            log_file_watch_error(editor.settings, services.now,
+                "failed to inspect $name after a filesystem event: ${error.message}")
+            return false
+        },
+    }
+    let .Some(kind) = change else {
+        let cleared = editor.documents.buffers[index].set_external_file_change(.None)
+        let resolved = resolve_file_warning(mut editor.notifications, id)
+        return cleared || resolved
+    }
+    if editor.documents.buffers[index].is_dirty() || kind == .Deleted {
+        if !editor.documents.buffers[index].set_external_file_change(change) { return false }
+        let path = editor.documents.buffers[index].name()
+        publish_external_file_notification(mut editor.notifications, id, path, kind, services.now)
+        if editor.notifications.external_file_notifications.failure.take() is .Some(error) {
+            log_file_watch_error(editor.settings, services.now,
+                "could not retain external file notification: ${error.message()}")
+        }
+        publish_file_event(editor.documents, id, "file:external_change")?
+        return true
+    }
+
+    if !reload_changed_file(mut editor, id, services)? { return false }
+    let _ = resolve_file_warning(mut editor.notifications, id)
+    true
 }
 
 /// Read and recheck dirty state before pausing the target's transaction.
@@ -44,20 +110,84 @@ priv fn reload_changed_file(
     id: red.text.buffer.BufferId,
     services: Services
 ) -> bool needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { Error } {
-    todo.port<()>("src/editor/file_watch.rs:508 reload_changed_file")
-    reload_changed_file(mut editor, id, services)?
+    let .Some(index) = buffer_index(editor.documents, id) else { return false }
+    let (path, contents) = editor.documents.buffers[index].read_backing_file() catch {
+        error => {
+            let name = file_watch_debug_path(editor.documents.buffers[index])
+            log_file_watch_error(editor.settings, services.now,
+                "failed to reload $name after an external edit: ${error.message}")
+            return false
+        },
+    }
+    if editor.documents.buffers[index].is_dirty() { return false }
+
+    let original = active_buffer_view(editor.documents, editor.screen)
+    // Reserve one UUID for the reload and one for a resumed insert.
+    let seed = editor.open_file_watcher.reload_seed ?? 0
+    editor.open_file_watcher.reload_seed = .Some(seed.wrapping_add(2))
+    provide { std.sys.Clock.Test, ReloadRandom(seed) } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: services.now.wall.ns })
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            replace_changed_file(mut target, index, move std.mem.take(mut path), contents)?
+        }?
+    }
+    restore_active_view(
+        mut editor.documents, editor.settings, editor.input.mode, mut editor.syntax,
+        mut editor.layout, editor.selection, mut editor.screen, original
+    )
+    let _ = flush_edit_batch_changes(
+        editor.documents, editor.settings, editor.screen, mut editor.notifications,
+        mut editor.changes.publication, services
+    )?
+    publish_file_event(editor.documents, id, "file:reloaded")?
+    true
 }
 
-/// Compare disk against local text, using red.editing.line_diff's 250 ms
-/// limit and the deleted-file placeholder. An empty diff clears the conflict
-/// without marking saved. Otherwise offer destructive ForceSave or Keep edits.
-priv fn open_disk_conflict_dialog(
+priv fn replace_changed_file(
     mut editor: Editor,
-    services: Services,
-    mut step: ActionStep
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    todo.port<()>("src/editor/file_watch.rs:357 open_disk_conflict_dialog")
-    open_disk_conflict_dialog(mut editor, services, mut step)
+    index: u64,
+    move path: str,
+    contents: str
+) needs { TransactionServices } fails { Error } {
+    let id = editor.documents.buffers[index].id()
+    let resume = pause_edit_transaction(mut editor.documents.buffers[index], editor.screen)
+    begin_transaction(mut editor.documents.buffers[index], editor.screen, "reload externally changed file")
+    replace_reloaded_contents(mut editor, id, contents)?
+    editor.documents.buffers[index].file = .Some(move path)
+    let after = document_cursor_snapshot(editor.documents.buffers[index], editor.screen)
+    let _ = commit_transaction(mut editor.documents.buffers[index], after)
+    editor.documents.buffers[index].mark_saved()
+    resume_insert_transaction(mut editor.documents.buffers[index], editor.screen, editor.input.mode, resume)
+}
+
+// Phase 7 supplies the plugin registry. Resolve the live index for the
+// event payload only after publishing the document's edits.
+priv fn publish_file_event(
+    documents: Documents,
+    id: red.text.buffer.BufferId,
+    event: str
+) fails { Error } {
+    if red.config.disabled(.Plugins) { return }
+    let .Some(index) = buffer_index(documents, id) else { return }
+    fail Error { message: "Plugin delivery of $event for ${documents.buffers[index].name()} is not ported yet" }
+}
+
+priv fn file_watch_debug_path(buffer: red.text.buffer.Buffer) -> str {
+    if buffer.file is .Some(path) { "Some(${quoted_buffer_name(path)})" } else { "None" }
+}
+
+priv fn log_file_watch_error(
+    settings: Settings,
+    now: red.config.NotificationTime,
+    message: str
+) needs { std.sys.Fs } {
+    let .Some(path) = settings.config.log_file else { return }
+    let logger = red.system.logger.Logger.try_new(std.path.OsPath.from_str(path)) ?? return
+    defer logger.close()
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: now.wall.ns })
+        logger.log("[editor] $message")
+    }
 }
 
 /// Retain a keyed warning and its full details. If publication fails, clip
@@ -69,7 +199,33 @@ priv fn publish_external_file_notification(
     change: red.text.buffer.ExternalFileChange,
     now: red.config.NotificationTime
 ) {
-    todo.port("src/editor/file_watch.rs:316 publish_external_file_notification")
+    let verb = match change {
+        .Modified => "changed",
+        .Created => "was created",
+        .Deleted => "was deleted",
+    }
+    let message = "$path $verb on disk; :diffdisk compares, :e! reloads, :w <file> saves elsewhere, :w! overwrites"
+    let notice = red.config.Notice.new(move .Editor, .Warning, message.clone())
+        .with_key(.Text("external-file:${id.as_u64()}"))
+        .with_details(message.clone())
+    match (try notifications.notifications.publish(move notice, now)) {
+        .Ok(notification_id) => {
+            notifications.external_file_notifications.ids.insert(id, notification_id)
+            notifications.notification_fallback = .None
+        },
+        .Err(error) => {
+            notifications.external_file_notifications.failure = .Some(error)
+            let clipped = red.text.unicode_utils.truncate_chars(message, TRANSIENT_MESSAGE_CHARACTERS)
+            notifications.notification_fallback = .Some(red.config.single_line(clipped))
+        },
+    }
+    notifications.last_error = .Some(move message)
+}
+
+priv fn resolve_file_warning(mut notifications: Notifications, id: red.text.buffer.BufferId) -> bool {
+    resolve_external_file_notification(
+        mut notifications.external_file_notifications, mut notifications.notifications, id
+    )
 }
 
 /// Remove the ID even if the notification center can no longer resolve it.

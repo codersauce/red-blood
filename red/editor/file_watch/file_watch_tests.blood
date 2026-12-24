@@ -1,0 +1,385 @@
+// Open-file polling, asynchronous registration and disk conflicts from
+// src/editor/file_watch.rs. The test host advances time without a terminal.
+namespace red.editor
+
+priv bundle WatchTestHost = {
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Live,
+    std.os.Libc, RenameHost, red.assets.Data, red.filetype.Callback.Disabled, Clipboard.Memory
+}
+
+// Rust allows two seconds for each worker rendezvous.
+priv const WATCH_TEST_TIMEOUT: u64 = 2_000_000_000
+
+test "blocked registration keeps input polling and shutdown responsive" {
+    provide { WatchTestHost, std.tasks.PoolTasks } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("watched.rs")?
+        let requests = std.sync.Channel.unbounded<FileWatchRequest>()
+        let entered = std.sync.Channel.unbounded<Vec<str>>()
+        let release = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move entered)
+        defer std.sync.Channel.release(move release)
+        scope {
+            let task = fork { blocked_registration(requests, entered, release) }
+            defer std.tasks.Task.join_ok(move task)
+            defer release.close()
+            defer requests.close()
+            // The editor goes out of scope before registration is released.
+            let services = watch_test_services()
+            let editor = watched_editor(services, path)?
+            poll_editor(mut editor, mut services)?
+            let request = editor.take_file_watch_request().get()?
+            assert requests.try_send(move request).is_ok()
+            assert entered.recv_timeout(WATCH_TEST_TIMEOUT).is_ok()
+            let _ = editor.execute(.Motions(.MoveRight), services)?
+            assert window(editor.screen).cx == 1
+            std.sys.write_text(path, "outside\n")?
+            poll_editor(mut editor, mut services)?
+            assert current_buffer(editor.documents).contents() == "outside\n"
+        }
+    }
+}
+
+test "worker coalesces pending directory sets" {
+    provide { std.tasks.PoolTasks } {
+        let requests = std.sync.Channel.unbounded<FileWatchRequest>()
+        let seen = std.sync.Channel.unbounded<Vec<str>>()
+        let release = std.sync.Channel.unbounded<bool>()
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move seen)
+        defer std.sync.Channel.release(move release)
+        scope {
+            let task = fork { blocked_registration(requests, seen, release) }
+            defer std.tasks.Task.join_ok(move task)
+            defer release.close()
+            defer requests.close()
+            assert requests.try_send(FileWatchRequest { paths: ["first"] }).is_ok()
+            assert seen.recv_timeout(WATCH_TEST_TIMEOUT).ok().get()? == ["first"]
+            assert requests.try_send(FileWatchRequest { paths: ["obsolete"] }).is_ok()
+            assert requests.try_send(FileWatchRequest { paths: ["latest"] }).is_ok()
+            assert release.try_send(true).is_ok()
+            assert seen.recv_timeout(WATCH_TEST_TIMEOUT).ok().get()? == ["latest"]
+            assert requests.try_send(FileWatchRequest { paths: [] }).is_ok()
+            assert seen.recv_timeout(WATCH_TEST_TIMEOUT).ok().get()?.is_empty()
+        }
+    }
+}
+
+// Model the blocking native call after the real worker's mailbox drain.
+priv fn blocked_registration(
+    requests: std.sync.Channel<FileWatchRequest>,
+    seen: std.sync.Channel<Vec<str>>,
+    release: std.sync.Channel<bool>
+) {
+    for turn in 0..3 {
+        let .Ok(request) = requests.recv_timeout(WATCH_TEST_TIMEOUT) else { return }
+        let latest = latest_watch_request(requests, move request)
+        if seen.send(move latest.paths).is_err() { return }
+        if turn == 0 && (try release.recv()).is_err() { return }
+    }
+}
+
+test "polling detects rewrites deletions and recreation" {
+    provide { std.sys.SystemFs } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("watched.rs")?
+        let documents = watched_documents(path)?
+        let id = current_buffer(documents).id()
+        let watcher = new_open_file_watcher(0)
+
+        assert poll_open_files(mut watcher, documents, 0).is_empty()
+        std.sys.write_text(path, "changed\n")?
+        assert poll_open_files(mut watcher, documents, OPEN_FILE_POLL_INTERVAL) == [id]
+        std.sys.Fs.remove(path)?
+        assert poll_open_files(mut watcher, documents, 2 * OPEN_FILE_POLL_INTERVAL) == [id]
+        std.sys.write_text(path, "restored\n")?
+        assert poll_open_files(mut watcher, documents, 3 * OPEN_FILE_POLL_INTERVAL) == [id]
+    }
+}
+
+test "closing a buffer stops reporting its file" {
+    provide { std.sys.SystemFs } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("watched.rs")?
+        let documents = watched_documents(path)?
+        let watcher = new_open_file_watcher(0)
+
+        assert poll_open_files(mut watcher, documents, 0).is_empty()
+        std.sys.write_text(path, "changed\n")?
+        assert poll_open_files(mut watcher, with_buffers([]), OPEN_FILE_POLL_INTERVAL).is_empty()
+    }
+}
+
+priv fn watch_test_dir() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "file-watch")?
+}
+
+priv fn watched_documents(path: str) -> Documents needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "before\n")?
+    let buffer = red.text.buffer.Buffer.new(red.text.buffer.BufferIds.new(), .Some(path.clone()), "before\n")
+    with_buffers([move buffer])
+}
+
+priv fn watch_test_services() -> Services {
+    Services {
+        buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
+        now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+}
+
+priv fn watched_editor(
+    services: Services,
+    path: str
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error, std.sys.IoError } {
+    std.sys.write_text(path, "before\n")?
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some(path.clone()), "before\n")
+    watch_editor_with_buffers(services, [move buffer])?
+}
+
+priv fn watch_editor_with_buffers(
+    services: Services,
+    move buffers: Vec<red.text.buffer.Buffer>
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    Editor.test_with_size(
+        services, 80, 24, move red.config.Config.default(), move red.theme.Theme.default(), move buffers
+    )?
+}
+
+priv fn poll_editor(
+    mut editor: Editor,
+    mut services: Services
+) needs { std.sys.Env, std.sys.Fs, red.filetype.Callback } fails { Error } {
+    services.now.monotonic += OPEN_FILE_POLL_INTERVAL
+    editor.service_open_file_changes(services)?
+}
+
+test "native worker reports a change a new file and a deletion then stops" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc, tty.WakeSys, std.tasks.PoolTasks } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Link tty.WakeSys as Reader.open does, without requiring /dev/tty.
+        let (_, status) = std.os.term_wake_open()
+        if status < 0 { fail std.sys.io_of(-status, "open wake pipe") }
+        defer { let _ = std.os.term_wake_close() }
+        let changed = dir.join("watched.rs")?
+        let created = dir.join("created.rs")?
+        let deleted = dir.join("second.rs")?
+        std.sys.write_text(changed, "before\n")?
+        std.sys.write_text(deleted, "second\n")?
+        let requests = std.sync.Channel.new<FileWatchRequest>(1)
+        let replies = std.sync.Channel.unbounded<FileWatchReply>()
+        let sender = replies.sink()
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move replies)
+        defer std.sync.Sink.release(move sender)
+        scope {
+            let task = fork { headless_watch_worker(requests, sender) }
+            defer std.tasks.Task.join_ok(move task)
+            defer requests.close()
+            let paths: Vec<str> = [changed.clone(), created.clone(), deleted.clone()]
+            assert requests.try_send(FileWatchRequest { paths: move paths }).is_ok()
+            assert watch_first_change(replies, changed)? == .Ok(.Changed([changed.clone()]))
+            std.sys.write_text(created, "created outside\n")?
+            assert replies.recv_timeout(WATCH_TEST_TIMEOUT) == .Ok(.Changed([created.clone()]))
+            std.sys.Fs.remove(deleted)?
+            assert replies.recv_timeout(WATCH_TEST_TIMEOUT) == .Ok(.Changed([deleted.clone()]))
+            requests.close()
+            assert replies.recv_timeout(WATCH_TEST_TIMEOUT) is .Err(.Closed)
+        }
+    }
+}
+
+priv fn headless_watch_worker(
+    requests: std.sync.Channel<FileWatchRequest>,
+    replies: std.sync.Sink<FileWatchReply>
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } {
+    file_watch_loop(FileWatchWorker { requests, replies, waker: .None })
+}
+
+// Registration is asynchronous. Repeat only the first write until the
+// stream observes it, within the same two-second rendezvous budget.
+priv fn watch_first_change(
+    replies: std.sync.Channel<FileWatchReply>,
+    path: str
+) -> Result<FileWatchReply, std.sync.RecvTimeoutError> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let attempts: u64 = 10
+    for _ in 0..attempts {
+        std.sys.write_text(path, "changed\n")?
+        let result = replies.recv_timeout(WATCH_TEST_TIMEOUT / attempts)
+        if result is .Err(.Timeout) { continue }
+        return move result
+    }
+    .Err(.Timeout)
+}
+
+test "external edits reload clean buffers through undoable transactions" {
+    provide { WatchTestHost } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("watched.rs")?
+        let services = watch_test_services()
+        let editor = watched_editor(services, path)?
+        poll_editor(mut editor, mut services)?
+
+        std.sys.write_text(path, "outside\n")?
+        poll_editor(mut editor, mut services)?
+        assert current_buffer(editor.documents).contents() == "outside\n"
+        assert !current_buffer(editor.documents).is_dirty()
+        assert !current_buffer(editor.documents).has_external_file_conflict()
+
+        let _ = editor.execute(.Edits(.Undo), services)?
+        assert current_buffer(editor.documents).contents() == "before\n"
+        assert current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "external edits mark dirty buffers without touching either version" {
+    provide { WatchTestHost } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("watched.rs")?
+        let services = watch_test_services()
+        let editor = watched_editor(services, path)?
+        poll_editor(mut editor, mut services)?
+
+        add_local_edit(mut editor)
+        std.sys.write_text(path, "outside\n")?
+        poll_editor(mut editor, mut services)?
+        assert current_buffer(editor.documents).contents() == "local before\n"
+        assert std.sys.Fs.read_text(path)? == "outside\n"
+        assert current_buffer(editor.documents).external_file_change() == .Some(.Modified)
+        assert watch_statusline_row(mut editor, services.now).contains("[CONFLICT]")
+    }
+}
+
+test "deleted clean files remain open with a distinct conflict marker" {
+    provide { WatchTestHost } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("watched.rs")?
+        let services = watch_test_services()
+        let editor = watched_editor(services, path)?
+        poll_editor(mut editor, mut services)?
+
+        std.sys.Fs.remove(path)?
+        poll_editor(mut editor, mut services)?
+        assert current_buffer(editor.documents).contents() == "before\n"
+        assert !current_buffer(editor.documents).is_dirty()
+        assert current_buffer(editor.documents).external_file_change() == .Some(.Deleted)
+        assert watch_statusline_row(mut editor, services.now).contains("[DELETED]")
+    }
+}
+
+test "recreating an unchanged file resolves its deletion notification" {
+    provide { WatchTestHost } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("watched.rs")?
+        let services = watch_test_services()
+        let editor = watched_editor(services, path)?
+        poll_editor(mut editor, mut services)?
+
+        let id = current_buffer(editor.documents).id()
+        std.sys.Fs.remove(path)?
+        poll_editor(mut editor, mut services)?
+        let notification_id = editor.notifications.external_file_notifications.ids.get(id)?
+        assert editor.notifications().get(notification_id).get()?.is_active(services.now.monotonic)
+
+        std.sys.write_text(path, "before\n")?
+        poll_editor(mut editor, mut services)?
+        assert current_buffer(editor.documents).contents() == "before\n"
+        assert !current_buffer(editor.documents).has_external_file_conflict()
+        assert !editor.notifications.external_file_notifications.ids.contains(id)
+        assert !editor.notifications().get(notification_id).get()?.is_active(services.now.monotonic)
+        assert editor.notifications().counts(services.now.monotonic).needs_acknowledgment == 0
+    }
+}
+
+test "restoring the original disk contents clears a conflict" {
+    provide { WatchTestHost } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("watched.rs")?
+        let services = watch_test_services()
+        let editor = watched_editor(services, path)?
+        poll_editor(mut editor, mut services)?
+
+        add_local_edit(mut editor)
+        std.sys.write_text(path, "outside\n")?
+        poll_editor(mut editor, mut services)?
+        assert current_buffer(editor.documents).has_external_file_conflict()
+
+        std.sys.write_text(path, "before\n")?
+        poll_editor(mut editor, mut services)?
+        assert current_buffer(editor.documents).contents() == "local before\n"
+        assert !current_buffer(editor.documents).has_external_file_conflict()
+    }
+}
+
+test "newly created files reload pristine missing file buffers" {
+    provide { WatchTestHost } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("created.rs")?
+        let services = watch_test_services()
+        let source = red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(path))?
+        let editor = watch_editor_with_buffers(services, [move source])?
+        poll_editor(mut editor, mut services)?
+
+        std.sys.write_text(path, "created outside\n")?
+        poll_editor(mut editor, mut services)?
+        assert current_buffer(editor.documents).contents() == "created outside\n"
+        assert !current_buffer(editor.documents).is_dirty()
+        assert !current_buffer(editor.documents).has_external_file_conflict()
+    }
+}
+
+test "background buffer reloads do not change focus or active cursor" {
+    provide { WatchTestHost } {
+        let dir = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("first.rs")?
+        let second = dir.join("second.rs")?
+        std.sys.write_text(first, "first\n")?
+        std.sys.write_text(second, "second\n")?
+        let services = watch_test_services()
+        let buffers: Vec<red.text.buffer.Buffer> = [
+            red.text.buffer.Buffer.new(services.buffer_ids, .Some(move first), "first\n"),
+            red.text.buffer.Buffer.new(services.buffer_ids, .Some(second.clone()), "second\n")
+        ]
+        let editor = watch_editor_with_buffers(services, move buffers)?
+        let active_id = current_buffer(editor.documents).id()
+        window_mut(mut editor.screen) { mut active => active.cx = 2 }
+        poll_editor(mut editor, mut services)?
+
+        std.sys.write_text(second, "outside\n")?
+        poll_editor(mut editor, mut services)?
+        assert current_buffer(editor.documents).id() == active_id
+        assert window(editor.screen).cx == 2
+        assert editor.documents.buffers[1].contents() == "outside\n"
+        assert !editor.documents.buffers[1].is_dirty()
+    }
+}
+
+priv fn add_local_edit(mut editor: Editor) {
+    let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 0))
+    editor.documents.buffers[0].replace_range_raw(range, "local ")
+}
+
+priv fn watch_statusline_row(
+    mut editor: Editor,
+    now: red.config.NotificationTime
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, red.filetype.Callback } {
+    let frame = Frame.new(now)
+    prepare_statusline(mut editor, mut frame.statusline, now)
+    let buffer = red.ui.RenderBuffer.new(80, 24, red.theme.Style.default())
+    editor.draw_statusline(frame, mut buffer)
+    let row = ""
+    let y = buffer.height - 2
+    for cell in buffer.cells[y * buffer.width..(y + 1) * buffer.width] { row.push(cell.text) }
+    move row
+}

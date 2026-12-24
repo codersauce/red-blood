@@ -58,6 +58,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed by calling `load_user_toml`. The second case is read in the code.
 - **The port** reports the mistake, as you approved. The valid actions of the group count. Found by Astra in the job `config-actions`.
 
+### red 0.17.0: a full disk can cut off the file you save
+
+- **Where:** `write_contents` in `src/buffer.rs:912`. It overwrites the file in place, and only then sets its new length.
+- **What happens:** if the file has grown and the disk runs out of space, the start of the new text is already in the file, and its end is missing. red shows "No space left on device" and keeps the text open and modified, so saving again after making room repairs it. If you quit without saving, or the editor ends first, the end of the old file is gone.
+- **Shortest test:** on a small HFS+ volume with 300 KB free, open a file of 70,000 lines, copy 60,000 of them above the first line, and save. 10,000 of the old lines are missing from the file.
+- **Status:** confirmed with the release build on HFS+. On APFS, the usual file system of a Mac, the same test left the file unchanged. Linux file systems that overwrite in place, such as ext4, should behave like HFS+, but that wasn't tested.
+- **Fix:** reserve the space for the longer file before writing, or keep a copy until the save is complete, as Vim does.
+- **The port** does the same for now. Found by Ada in the job `signatures-editor-save`.
+
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
@@ -164,6 +173,12 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:15469` | A digit of another script, such as `٣`, starts a count and then adds nothing to it. |
 | `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
 | `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
+| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. |
+| `src/editor.rs:27206` | `:q` closes a file that was deleted on disk without asking, if it has no changes. The text on the screen was the last copy. |
+| `src/editor/save.rs:969` | The binding `["ForceSave", { Quit = true }]` on a new buffer without a name quits, although the save failed. Same cause as the binding with `Save` above. |
+| `src/editor.rs:23803` | Pasting a block of one row into an empty buffer adds a line. |
+| `src/editor.rs:9345` | If a plugin's or language server's notification fails while red reverts a change in another file, that file stays on the screen. |
+| `src/editor.rs:27922` | A crash session with fields that red doesn't know, for example from an older plugin, may lose them the next time it's saved. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 

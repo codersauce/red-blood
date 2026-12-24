@@ -1,0 +1,477 @@
+// Edit, history and view regressions from src/editor.rs, without keys or external tools.
+// The bounded model below uses the affinity rules in src/undo.rs.
+namespace red.editor
+
+priv fn core_editor(
+    services: Services,
+    text: str
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, move .Some("document.rs"), move text.clone())
+    Editor.test_with_size(
+        services, 80, 24, move red.config.Config.default(), move red.theme.Theme.default(), [move buffer]
+    )?
+}
+
+priv fn core_replay(
+    mut editor: Editor,
+    direction: red.text.undo.HistoryDirection,
+    services: Services
+) needs { red.filetype.Callback, std.sys.Clock } {
+    let id = current_buffer(editor.documents).id()
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        replay_transaction(mut target.documents, target.settings, mut target.syntax, mut target.layout,
+            mut target.screen, mut target.marks, mut target.input, target.selection, mut target.notifications,
+            direction, services.now)
+    }
+    check_core_holds(editor)
+}
+
+priv fn check_core_holds(editor: Editor) {
+    assert editor.changes.publication.tracking.is_empty()
+    for buffer in editor.documents.buffers { assert buffer.change_holders == 0 }
+}
+
+test "edit core workspace import follows the cursor through undo and redo" {
+    // src/editor.rs:45939
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "\n".repeat(213)
+        text.push("    Style::default();\n")
+        let editor = core_editor(services, text)?
+        let id = current_buffer(editor.documents).id()
+        place_cursor_snapshot(mut editor.screen, red.text.undo.CursorSnapshot.new(4, 213, 213))
+        let _ = settle_editor_view(mut editor)
+        let before = cursor_snapshot(editor.screen)
+        assert before.x == 4 && before.y == 213
+        let after = red.text.undo.CursorSnapshot.new(4, 214, before.vtop + 1)
+        let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 0))
+        assert editor.edit(id, range, "use ratatui::style::Style;\n", move "import Style", .Lsp(""), services)?
+        check_core_holds(editor)
+        assert cursor_snapshot(editor.screen) == after
+        core_replay(mut editor, .Undo, services)
+        assert cursor_snapshot(editor.screen) == before
+        core_replay(mut editor, .Redo, services)
+        assert cursor_snapshot(editor.screen) == after
+    }
+}
+
+test "edit core Unicode workspace changes keep focus and follow graphemes" {
+    // src/editor.rs:45982. Coordinates here are scalars, after UTF-16 conversion.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = core_editor(services, "👋 value\r\n")?
+        let first = current_buffer(editor.documents).id()
+        let start = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 0))
+        assert editor.edit(first, start, "dirty ", move "prefix", .User, services)?
+        let other = red.text.buffer.Buffer.new(services.buffer_ids, move .Some("second.rs"), move "second value")
+        let second = other.id()
+        push_buffer(mut editor.documents, move other)
+        select_buffer(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, 1)
+        place_cursor_snapshot(mut editor.screen, red.text.undo.CursorSnapshot.new(2, 0, 0))
+
+        let range = red.text.undo.TextRange.new(.{ line: 0, character: 8 }, .{ line: 0, character: 13 })
+        assert editor.edit(first, range, "first", move "apply quick fix", .Lsp("language server"), services)?
+        with_document_edit(mut editor, second, .All(false)) { mut target =>
+            begin_transaction_with_origin(
+                mut target.documents.buffers[1], target.screen, "apply quick fix", .Lsp("language server")
+            )
+            assert replace_scalars(mut target.documents.buffers[1], mut target.marks, mut target.screen,
+                7, 12, "updated")
+            assert target.edit(second, start, "👋é", move "nested", .User, services)?
+        }?
+        commit_followed_edit(mut editor, 1)
+        assert editor.buffers()[0].contents() == "dirty 👋 first\r\n"
+        assert editor.buffers()[1].contents() == "👋ésecond updated"
+        assert active_index(editor.documents) == 1
+        assert window(editor.screen).cx == 4
+        for buffer in editor.buffers() {
+            assert buffer.is_dirty()
+            let assert .Some(transaction) = buffer.undo_history().latest_transaction()
+            assert transaction.origin is .Lsp(_)
+        }
+        check_core_holds(editor)
+    }
+}
+
+test "edit core line hunks keep the cursor on its text" {
+    // src/editor.rs:33126
+    provide { InputTestHost } {
+        let services = input_services()
+        let original = ""
+        for line in 0u64..40 { original.push("line $line text\n") }
+        let editor = core_editor(services, original)?
+        let id = current_buffer(editor.documents).id()
+        place_cursor_snapshot(mut editor.screen, red.text.undo.CursorSnapshot.new(8, 25, 15))
+        let after = original.replace("line 2 text", "/// doc\n/// more\nline 2 text")
+            .replace("line 30 text", "line thirty text")
+        let hunks = red.editing.line_hunks(original, after)
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            begin_transaction(mut target.documents.buffers[0], target.screen, "rewrite")
+            replace_with_line_hunks(mut target.documents.buffers[0], mut target.marks, mut target.screen, hunks)
+            assert commit_transaction_id(mut target.documents.buffers[0], target.screen).is_some()
+        }
+        assert window(editor.screen).cx == 8 && buffer_line(editor.screen) == 27
+        let buffer = current_buffer(editor.documents)
+        assert buffer.get(buffer_line(editor.screen)) == .Some("line 25 text\n")
+        let assert .Some(transaction) = buffer.undo_history().latest_transaction()
+        assert transaction.edits.len() == 2
+        for edit in transaction.edits {
+            let .Replace { old_text, new_text, .. } = edit
+            assert old_text.len() < 40 && new_text.len() < 40
+        }
+        core_replay(mut editor, .Undo, services)
+        assert current_buffer(editor.documents).contents() == original
+        assert window(editor.screen).cx == 8 && buffer_line(editor.screen) == 25
+    }
+}
+
+test "edit core adjacent replacements temporarily form a CRLF" {
+    // src/editor.rs:46335
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = core_editor(services, "a\rb")?
+        let id = current_buffer(editor.documents).id()
+        with_document_edit(mut editor, id, .All(false)) { mut target =>
+            begin_transaction(mut target.documents.buffers[0], target.screen, "format")
+            assert replace_scalars(mut target.documents.buffers[0], mut target.marks, mut target.screen, 2, 2, "\n")
+            assert replace_scalars(mut target.documents.buffers[0], mut target.marks, mut target.screen, 0, 2, "X")
+            assert commit_transaction_id(mut target.documents.buffers[0], target.screen).is_some()
+        }
+        assert current_buffer(editor.documents).contents() == "X\nb"
+        core_replay(mut editor, .Undo, services)
+        assert current_buffer(editor.documents).contents() == "a\rb"
+        core_replay(mut editor, .Redo, services)
+        assert current_buffer(editor.documents).contents() == "X\nb"
+    }
+}
+
+test "edit core revert in another document leaves focus alone" {
+    // src/editor.rs:33691. Use the prepared inverse directly at the text boundary.
+    provide { InputTestHost } {
+        let services = input_services()
+        let original = ""
+        for line in 1u64..=20 { original.push("line $line\n") }
+        let editor = core_editor(services, "other\n")?
+        let active = current_buffer(editor.documents).id()
+        let hidden = red.text.buffer.Buffer.new(services.buffer_ids, move .Some("other.rs"), move original.clone())
+        let id = hidden.id()
+        push_buffer(mut editor.documents, move hidden)
+        let range = red.text.undo.TextRange.new(.{ line: 9, character: 0 }, .{ line: 9, character: 7 })
+        let origin = red.text.undo.EditOrigin.Agent { session_id: "session-1", turn_id: "turn-1" }
+        assert editor.edit(id, range, "line ten", move "rename", move origin, services)?
+        assert editor.buffers()[1].contents() == original.replace("line 10\n", "line ten\n")
+        let assert .Some(transaction) = editor.buffers()[1].undo_history().latest_transaction()
+        let inverse = editor.buffers()[1].prepare_revert(transaction.id)?
+        with_document_edit(mut editor, id, .All(false)) { mut target =>
+            begin_transaction(mut target.documents.buffers[1], target.screen, "revert agent edit")
+            for edit in inverse {
+                assert replace_scalars(mut target.documents.buffers[1], mut target.marks, mut target.screen,
+                    edit.start_char, edit.end_char, edit.replacement)
+            }
+            assert commit_transaction_id(mut target.documents.buffers[1], target.screen).is_some()
+        }
+        assert current_buffer(editor.documents).id() == active
+        assert editor.buffers()[1].contents() == original
+        check_core_holds(editor)
+    }
+}
+
+test "edit core a preview rejection releases the enclosing edit scope" {
+    // src/editor/readonly_preview.rs:392. Propagate the refusal across a live tracker.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = core_editor(services, "source\n")?
+        let active = current_buffer(editor.documents).id()
+        let preview = red.text.buffer.Buffer.readonly_text(services.buffer_ids, move "preview", move "after\n")
+        let id = preview.id()
+        let position = preview.change_position()
+        push_buffer(mut editor.documents, move preview)
+        let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 0))
+        let result = try with_document_edit(mut editor, active, .All(false)) { mut target =>
+            target.edit(id, range, "x", move "insert", .User, services)?
+        }
+        let assert .Err(error) = result
+        assert error.message == "Preview is read-only"
+        assert editor.buffers()[1].contents() == "after\n"
+        assert editor.buffers()[1].change_position() == position
+        check_core_holds(editor)
+    }
+}
+
+test "edit core repeated publication delivers a revision once" {
+    // src/editor.rs:39778
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = core_editor(services, "hello")?
+        let id = current_buffer(editor.documents).id()
+        let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 0))
+        assert editor.edit(id, range, "x", move "test edit", .User, services)?
+        let revision = current_buffer(editor.documents).revision()
+        flush_change_notification(editor.documents, editor.settings, editor.screen,
+            mut editor.notifications, mut editor.changes, services)?
+        notify_change(editor.documents, mut editor.changes)
+        let second = flush_edit_batch_changes(editor.documents, editor.settings, editor.screen,
+            mut editor.notifications, mut editor.changes.publication, services)?
+        assert second == .CheckForChanges
+        assert editor.changes.publication.notified.lookup(id) == .Some(revision)
+        assert editor.changes.publication.changed.is_empty()
+    }
+}
+
+test "edit core previous context and jumps follow an inserted line" {
+    // tests/movement.rs:1558 and movement.jsonl. MoveTo takes one-based rows.
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = core_editor(services, "one\ntwo\nthree\nfour\nfive")?
+        let id = current_buffer(editor.documents).id()
+        let destinations: Vec<u64> = [3, 5, 1]
+        for line in destinations {
+            let from = current_jump_entry(editor.documents, editor.screen)
+            place_cursor_snapshot(mut editor.screen, red.text.undo.CursorSnapshot.new(0, line - 1, 0))
+            save_to_history(editor.documents, mut editor.screen, from)
+        }
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            begin_transaction(mut target.documents.buffers[0], target.screen, "insert")
+            assert replace_scalars(mut target.documents.buffers[0], mut target.marks, mut target.screen, 0, 0, "\n")
+            assert commit_transaction_id(mut target.documents.buffers[0], target.screen).is_some()
+        }
+        let assert .Some(previous) = active_jump_list(editor.screen).previous_context
+        assert previous.fallback == red.text.undo.TextPosition.new(5, 0)
+        let expected: Vec<u64> = [5, 3, 1]
+        for line in expected {
+            let assert .Some(entry) = jump_back_entry(editor.documents, mut editor.screen)
+            assert entry.fallback == red.text.undo.TextPosition.new(line, 0)
+            assert current_buffer(editor.documents).char_idx_to_position(entry.char_index) == entry.fallback
+            place_cursor_snapshot(mut editor.screen, red.text.undo.CursorSnapshot.new(0, line, 0))
+        }
+        check_core_holds(editor)
+    }
+}
+
+test "edit core workspace edit resumes insert as a single undo group" {
+    // src/editor.rs:46374
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = core_editor(services, "abc")?
+        let id = current_buffer(editor.documents).id()
+        editor.input.mode = .Insert
+        let paused = with_document_edit(mut editor, id, .Siblings) { mut target =>
+            begin_transaction(mut target.documents.buffers[0], target.screen, "insert")
+            pause_edit_transaction(mut target.documents.buffers[0], target.screen)
+        }
+        let range = red.text.undo.TextRange.new(.{ line: 0, character: 2 }, .{ line: 0, character: 3 })
+        assert editor.edit(id, range, "C", move "format", .Lsp(""), services)?
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            resume_insert_transaction(mut target.documents.buffers[0], target.screen, target.input.mode, paused)
+        }
+        for text in ["x", "y"] {
+            let at = red.text.undo.TextRange.insertion(cursor_text_position(editor.documents, editor.screen))
+            assert editor.edit(id, at, text, move "insert", .User, services)?
+            check_core_holds(editor)
+        }
+        assert current_buffer(editor.documents).contents() == "xyabC"
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            assert commit_transaction_id(mut target.documents.buffers[0], target.screen).is_some()
+        }
+        editor.input.mode = .Normal
+        for expected in ["abC", "abc"] {
+            core_replay(mut editor, .Undo, services)
+            assert current_buffer(editor.documents).contents() == expected
+        }
+    }
+}
+
+// Bound both the history and the generated text. Each step adds at most four scalars.
+priv const CORE_RANDOM_EDITS: u64 = 192
+
+priv struct CoreModel {
+    priv text: str
+    priv left: u64
+    priv right: u64
+    priv last: Option<u64> = .None
+}
+
+priv struct CoreReplacement {
+    priv document: u64
+    priv start: u64
+    priv end: u64
+    priv text: str
+}
+
+test "edit core random edits and undo follow both splits and a hidden document" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let original: Vec<str> = ["first\ncafé 👋\nlast", "hidden\nβeta\n"]
+        let editor = core_editor(services, original[0])?
+        let active = current_buffer(editor.documents).id()
+        assert split_document(mut editor.documents, editor.settings, mut editor.syntax,
+            mut editor.screen, services.window_ids, active, true)
+        let hidden = red.text.buffer.Buffer.new(services.buffer_ids, move .Some("hidden"), move original[1].clone())
+        hidden.pos = (2, 0)
+        hidden.vtop = 1
+        push_buffer(mut editor.documents, move hidden)
+        let models: Vec<CoreModel> = []
+        for index in 0..original.len() {
+            let model = CoreModel { text: original[index].clone(), left: 3, right: 8 }
+            seed_core_marks(mut editor, index, model)
+            models.push(move model)
+        }
+
+        let random = std.rand.seeded(0x5eed)
+        let inverses: Vec<CoreReplacement> = []
+        for _ in 0..CORE_RANDOM_EDITS {
+            editor.screen.window_manager.set_active(random.below(2))
+            let index = random.below(models.len())
+            let edit = random_core_edit(mut random, index, models[index].text)
+            let inverse = apply_core_model(mut models[index], edit)
+            apply_random_core_edit(mut editor, edit, inverse.is_some(), services)?
+            if move inverse is .Some(step) { inverses.push(move step) }
+            check_core_model(editor, models)
+        }
+        for _ in 0..inverses.len() {
+            let inverse = inverses.pop()?
+            assert apply_core_model(mut models[inverse.document], inverse).is_some()
+            undo_random_core_edit(mut editor, inverse.document, services)
+            check_core_model(editor, models)
+        }
+        core_replay(mut editor, .Undo, services)
+        check_core_model(editor, models)
+        for index in 0..original.len() { assert editor.buffers()[index].contents() == original[index] }
+    }
+}
+
+priv fn random_core_edit(mut random: std.rand.Rng, document: u64, text: str) -> CoreReplacement {
+    let length = text.char_count()
+    let start = random.below(length + 1)
+    let end = start + random.below(std.num.min(4, length - start) + 1)
+    let choices: Vec<str> = ["", "a", "é", "界\n", "\n", "👋é", "\nxy\n"]
+    let choice = random.below(choices.len())
+    CoreReplacement { document, start, end, text: choices[choice].clone() }
+}
+
+priv fn apply_core_model(mut model: CoreModel, edit: CoreReplacement) -> Option<CoreReplacement> {
+    let first = red.text.unicode_utils.char_to_byte(model.text, edit.start)
+    let last = red.text.unicode_utils.char_to_byte(model.text, edit.end)
+    let segment: view str = model.text[first..last]
+    let removed = segment.to_owned()
+    if removed == edit.text { return .None }
+
+    let text = ""
+    text.push(model.text[..first])
+    text.push(edit.text)
+    text.push(model.text[last..])
+    model.text = move text
+    let new_end = edit.start + edit.text.char_count()
+    model.left = core_mark_after(model.left, edit, new_end, false)
+    model.right = core_mark_after(model.right, edit, new_end, true)
+    model.last = .Some(edit.start)
+    .Some(CoreReplacement { document: edit.document, start: edit.start, end: new_end, text: move removed })
+}
+
+// src/undo.rs:147. The suffix starts at the old end, except at a pure insertion.
+priv fn core_mark_after(at: u64, edit: CoreReplacement, new_end: u64, right: bool) -> u64 {
+    if at < edit.start { return at }
+    if at == edit.start || at < edit.end { return if right { new_end } else { edit.start } }
+    new_end + (at - edit.end)
+}
+
+priv fn seed_core_marks(mut editor: Editor, index: u64, model: CoreModel) {
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let anchor = anchor_at_char(buffer, model.right, .Right)
+    let jump = red.editing.window.JumpEntry {
+        buffer_id: anchor.buffer_id, char_index: anchor.char_index, fallback: anchor.fallback
+    }
+    set_special_mark_at_char(buffer, mut editor.marks, std.text.Char('<'), model.left, .Left)
+    insert_buffer_mark(mut editor.marks.local_marks, std.text.Char('a'), anchor.clone())
+    editor.marks.global_marks.insert('A' + index.to_u32(), move anchor)
+    editor.screen.window_manager.windows_mut { panes =>
+        for pane in mut panes {
+            pane.jump_list_mut { list =>
+                list.entries.push(jump)
+                list.previous_context = .Some(jump)
+            }
+        }
+    }
+}
+
+priv fn apply_random_core_edit(
+    mut editor: Editor,
+    edit: CoreReplacement,
+    changed: bool,
+    services: Services
+) needs { TextEditServices } fails { Error } {
+    let id = editor.buffers()[edit.document].id()
+    let range = red.text.undo.TextRange.new(
+        editor.buffers()[edit.document].char_idx_to_position(edit.start),
+        editor.buffers()[edit.document].char_idx_to_position(edit.end)
+    )
+    let focus = editor.windows().active_window_id()
+    let views = core_window_views(editor)
+    let saved = core_saved_position(editor.buffers()[edit.document])
+    assert editor.edit(id, range, edit.text, move "random", .User, services)? == changed
+    assert editor.windows().active_window_id() == focus
+    assert active_index(editor.documents) == 0
+    assert core_saved_position(editor.buffers()[edit.document]) == saved
+    if edit.document != 0 {
+        for i in 0..views.len() { assert editor.windows().windows()[i].r#view() == views[i] }
+    }
+}
+
+priv fn core_window_views(editor: Editor) -> Vec<red.editing.window.WindowView> {
+    [pane.r#view() for pane in editor.windows().windows()]
+}
+
+priv fn core_saved_position(buffer: red.text.buffer.Buffer) -> (u64, u64, u64) {
+    (buffer.pos.0, buffer.pos.1, buffer.vtop)
+}
+
+priv fn undo_random_core_edit(
+    mut editor: Editor,
+    index: u64,
+    services: Services
+) needs { red.filetype.Callback, std.sys.Clock } {
+    if index == 0 {
+        core_replay(mut editor, .Undo, services)
+        return
+    }
+    let id = editor.buffers()[index].id()
+    with_document_edit(mut editor, id, .All(false)) { mut target =>
+        assert replay_replacements(
+            mut target.documents.buffers[index], mut target.marks, mut target.screen, .Undo
+        ).is_some()
+    }
+}
+
+priv fn check_core_model(editor: Editor, models: [CoreModel]) {
+    check_core_holds(editor)
+    for index in 0..models.len() {
+        let model: view CoreModel = models[index]
+        let buffer: view red.text.buffer.Buffer = editor.buffers()[index]
+        assert buffer.contents() == model.text
+        let id = buffer.id()
+        check_core_mark(editor.marks, id, 'a', model, model.right)
+        check_core_mark(editor.marks, id, 'A' + index.to_u32(), model, model.right)
+        check_core_mark(editor.marks, id, '<', model, model.left)
+        if model.last is .Some(at) { check_core_mark(editor.marks, id, '.', model, at) }
+
+        for pane in editor.windows().windows() {
+            let list = pane.jump_list()
+            let entry = list.entries[index]
+            assert entry.buffer_id == id && entry.char_index == model.right
+            assert entry.fallback == text_position_for_char_index(model.text, model.right)
+            if index == models.len() - 1 { assert list.previous_context == .Some(entry) }
+        }
+    }
+}
+
+priv fn check_core_mark(
+    marks: Marks,
+    id: red.text.buffer.BufferId,
+    name: u32,
+    model: CoreModel,
+    at: u64
+) {
+    let assert .Some(mark) = named_mark(marks, id, std.text.Char(name))
+    assert mark.buffer_id == id && mark.char_index == at
+    assert mark.fallback == text_position_for_char_index(model.text, at)
+}

@@ -1,0 +1,498 @@
+// Schema 2 and migration defaults from src/session.rs. The outer codec
+// flattens extensions and uses Unicode scalar strings for marks and register keys.
+namespace red.session
+
+/// Schema written into every persisted SessionSnapshot. Readers reject newer
+/// or otherwise unsupported versions instead of attempting partial recovery.
+pub const SESSION_SCHEMA_VERSION: u32 = 2
+/// Bound both recovery and publication, including all flattened fields.
+priv const MAX_SESSION_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024
+/// Rust flattens legacy_extensions (session.rs:141) and tests unknown keys
+/// at :2175. Only a plugin naming this exact migration key would read it.
+pub const JOURNAL_FIELD: str = "red-blood.journal"
+
+/// Complete editor-owned state needed to recover a crashed session.
+///
+/// New optional state needs Serde defaults so earlier snapshots remain readable.
+pub struct SessionSnapshot {
+    /// On-disk schema version.
+    pub version: u32
+    /// Monotonically increasing write generation within this store.
+    pub generation: u64 = 0
+    /// Working directory in effect when the snapshot was captured.
+    pub cwd: str
+    /// Wall-clock capture time, in Unix epoch milliseconds.
+    pub saved_at_ms: u64
+    /// Buffers in editor index order.
+    pub buffers: Vec<SessionBufferSnapshot>
+    /// Index of the buffer that was active at capture time.
+    pub current_buffer_index: u64
+    /// Split tree, focused window, and per-window view state.
+    pub window_layout: red.editing.window.WindowManagerSnapshot
+    /// Plugin pane shells and editor-owned interaction state, keyed by stable IDs.
+    pub panels: Option<std.json.Value> = .None
+    /// Named editor registers.
+    pub registers: std.BTreeMap<u32, red.editing.Content>
+    // Preserve the iteration order of Rust's HashMap when rewriting a loaded snapshot.
+    priv register_order: Vec<u32> = []
+    /// Jump-list entries in traversal order.
+    pub jumps: Vec<SessionJump> = []
+    /// Current position in `jumps`.
+    pub jump_index: u64 = 0
+    /// Per-window jumplists in split-tree order.
+    pub window_jumps: Vec<SessionWindowJumps> = []
+    /// Buffer-local marks.
+    pub local_marks: Vec<SessionMark> = []
+    /// Cross-buffer marks.
+    pub global_marks: Vec<SessionMark> = []
+    /// Editor-managed special marks.
+    pub special_marks: Vec<SessionMark> = []
+    /// Buffer-local metadata needed to reconstruct the last Visual selection.
+    pub last_visual_selections: Vec<SessionVisualSelection> = []
+    /// Human-readable agent transcript retained across recovery.
+    pub agent_transcript: Option<str> = .None
+    /// Persisted Codex thread binding and Red's clean model-visible projection.
+    pub agent_conversation: Option<std.json.Value> = .None
+    /// Source-linked inline questions and results, independent of provider threads.
+    pub inline_history: Option<std.json.Value> = .None
+    /// Legacy proposal payload retained as agent_workspace even though Rust drops it on write.
+    pub legacy_agent_workspace: Option<std.json.Value> = .None
+    /// Legacy compatibility flag. New snapshots derive resumability from the
+    /// presence of `agent_conversation`.
+    pub agent_session_resumable: bool = false
+    /// Opaque plugin-owned values co-snapshotted with buffers and undo history.
+    ///
+    /// Red preserves unknown keys so uninstalling or temporarily disabling a plugin
+    /// never destroys its recovery payload.
+    pub plugin_extensions: Option<std.json.Value> = .None
+    /// Unknown top-level fields retained for manifest-declared plugin migrations.
+    pub legacy_extensions: std.BTreeMap<str, std.json.Value>
+    /// Position and buffer identities frozen with this generation.
+    pub journal: Option<JournalCheckpoint> = .None
+}
+
+/// Recoverable state for one editor buffer.
+///
+/// Cursor coordinates use Red's character-column convention. `disk_contents`
+/// records the trusted disk base used for recovery divergence detection. It is
+/// intentionally distinct from the possibly dirty in-memory `contents`.
+@derive(Show, std.Json)
+pub struct SessionBufferSnapshot {
+    /// Stable buffer index referenced by windows and marks.
+    pub index: u64
+    /// Canonical file path, or `None` for an unnamed buffer.
+    pub path: Option<str>
+    /// Directory buffers are re-enumerated on restore, never compared to disk as text.
+    @std.Json(omit_empty)
+    pub directory: Option<str> = .None
+    /// Full in-memory text at capture time.
+    pub contents: str
+    /// Last loaded or successfully saved text, independent of later disk changes.
+    /// Older dirty snapshots may not have a trustworthy saved baseline.
+    @std.Json(omit_empty)
+    pub saved_contents: Option<str> = .None
+    /// Whether the in-memory text differed from its saved state.
+    pub dirty: bool
+    /// Buffer revision used to correlate derived state.
+    pub revision: u64
+    /// Cursor character column.
+    pub cursor_x: u64
+    /// Zero-based cursor line.
+    pub cursor_y: u64
+    /// First buffer line visible in the viewport.
+    pub viewport_top: u64
+    /// Branching undo history associated with this text.
+    pub undo_history: red.text.undo.UndoHistory
+    /// Disk text observed when the snapshot was captured.
+    pub disk_contents: Option<str> = .None
+}
+
+/// One jump-list destination persisted in a session snapshot.
+@derive(Eq, Show, std.Json)
+pub struct SessionJump {
+    /// Destination path, or `None` for an unnamed buffer.
+    pub file: Option<str>
+    /// Character column.
+    pub x: u64
+    /// Zero-based line.
+    pub y: u64
+    /// Saved buffer index, which distinguishes unnamed buffers.
+    pub buffer_index: Option<u64> = .None
+    /// Absolute Unicode scalar position used by edit-tracked jump entries.
+    pub char_index: Option<u64> = .None
+}
+
+/// One window's durable jumplist state.
+@derive(Eq, Show, std.Json)
+pub struct SessionWindowJumps {
+    /// Window position in split-tree traversal order.
+    pub window_index: u64
+    /// Jump destinations in traversal order.
+    pub jumps: Vec<SessionJump>
+    /// Current position in `jumps`.
+    pub jump_index: u64
+    /// Destination used by the previous-context mark in this window.
+    pub previous_context: Option<SessionJump> = .None
+}
+
+/// Determines which side of an insertion a restored mark follows.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SessionAnchorAffinity {
+    /// Keep the mark before text inserted exactly at its anchor.
+    Left
+    /// Move the mark after text inserted exactly at its anchor.
+    Right
+}
+
+/// Durable representation of an editor mark.
+@derive(Eq, Show)
+pub struct SessionMark {
+    /// Register-like mark name.
+    pub name: std.text.Char
+    /// Buffer index used when the mark was captured.
+    pub buffer_index: u64
+    /// File fallback for resolving the mark if buffer indices change.
+    pub file: Option<str>
+    /// Character offset used by edit-aware anchor restoration.
+    pub char_index: u64
+    /// Line-and-column fallback for older or degraded recovery paths.
+    pub fallback: red.text.undo.TextPosition
+    /// Insertion-side behavior at the exact anchor.
+    pub affinity: SessionAnchorAffinity
+}
+
+/// Visual selection shape retained across session recovery.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SessionVisualMode {
+    /// Characterwise selection.
+    Character
+    /// Linewise selection.
+    Line
+    /// Rectangular selection.
+    Block
+}
+
+/// Durable metadata paired with the `<` and `>` special marks.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SessionVisualSelection {
+    /// Buffer index used when the selection was captured.
+    pub buffer_index: u64
+    /// Shape of the previous Visual selection.
+    pub mode: SessionVisualMode
+    /// Whether the selection anchor is the earlier `<` endpoint.
+    pub anchor_at_start: bool
+}
+
+/// Difference between a snapshot's disk base and the file now on disk.
+@derive(Eq, Show)
+pub struct RecoveryDivergence {
+    /// File whose current contents no longer match the captured base.
+    pub path: str
+    /// Unified diff from the captured disk base to the current file.
+    pub diff: str
+}
+
+@derive(std.Json)
+priv struct SavedMark {
+    priv name: str
+    priv buffer_index: u64
+    priv file: Option<str>
+    priv char_index: u64
+    priv fallback: red.text.undo.TextPosition
+    priv affinity: SessionAnchorAffinity
+}
+
+priv const SNAPSHOT_TAIL: [SnapshotPart; 10] = [
+    .Layout, .Panels, .Registers, .Jumps, .Marks, .VisualSelections,
+    .Agent, .InlineHistory, .Plugins, .LegacyExtensions
+]
+
+/// Construct the editor view with an externally sampled capture time.
+pub fn SessionSnapshot.editor_view(
+    move cwd: str,
+    saved_at_ms: u64,
+    move buffers: Vec<SessionBufferSnapshot>,
+    current_buffer_index: u64,
+    move window_layout: red.editing.window.WindowManagerSnapshot,
+    move panels: Option<std.json.Value>
+) -> SessionSnapshot {
+    SessionSnapshot {
+        version: SESSION_SCHEMA_VERSION, cwd: move cwd, saved_at_ms, buffers: move buffers,
+        current_buffer_index, window_layout: move window_layout, panels: move panels,
+        registers: std.BTreeMap.new(), legacy_extensions: std.BTreeMap.new()
+    }
+}
+
+/// Emit version, generation and cwd first. Omit absent opaque fields so Serde
+/// supplies its own defaults. Preserve explicit JSON null and number lexemes.
+/// Flatten legacy_extensions and encode journal under JOURNAL_FIELD.
+/// Reject collisions with schema members or an existing opaque JOURNAL_FIELD.
+pub fn encode_snapshot(snapshot: SessionSnapshot) -> Vec<u8> fails { Error } {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field("version", snapshot.version)
+    out.field("generation", snapshot.generation)
+    write_snapshot_fields(mut out, snapshot, .Workspace)?
+    out.field("saved_at_ms", snapshot.saved_at_ms)
+    out.field("buffers", snapshot.buffers)
+    for part in SNAPSHOT_TAIL {
+        write_snapshot_fields(mut out, snapshot, part)?
+        if part == .InlineHistory { out.field("agent_session_resumable", snapshot.agent_session_resumable) }
+    }
+    if snapshot.journal is .Some(checkpoint) { out.field(JOURNAL_FIELD, checkpoint) }
+    out.end_object()
+    snapshot_bytes(move out.finish_bytes())?
+}
+
+/// Apply Serde defaults only to absent fields. Reject duplicate known keys and
+/// invalid scalar strings. Preserve unrecognized JOURNAL_FIELD values in
+/// legacy_extensions. A foreign or stale binding blocks replay and rotation
+/// without making the schema-2 view unreadable. Never decode active_history
+/// until the replay marker is durable.
+pub fn decode_snapshot(bytes: [u8]) -> SessionSnapshot fails { Error } {
+    if bytes.len() > MAX_SESSION_SNAPSHOT_BYTES { fail snapshot_too_large() }
+    let snapshot = read_snapshot(bytes) catch {
+        std.json.Bad { at, expected, .. } => fail .Invalid("session snapshot at byte $at expected $expected")
+    }
+    validate_snapshot(move snapshot)?
+}
+
+priv fn read_snapshot_field(
+    mut snapshot: SessionSnapshot,
+    name: str,
+    mut input: std.json.Pull
+) fails { std.json.Bad } {
+    match name {
+        "version" | "cwd" | "saved_at_ms" | "buffers" | "current_buffer_index" | "window_layout" =>
+            input.skip_value()?,
+        "generation" => snapshot.generation = input.read_u64()?,
+        "panels" => snapshot.panels = .Some(input.decode<std.json.Value>()?),
+        "registers" => read_registers(mut snapshot, mut input)?,
+        "jumps" => snapshot.jumps = input.decode<Vec<SessionJump>>()?,
+        "jump_index" => snapshot.jump_index = input.read_u64()?,
+        "window_jumps" => snapshot.window_jumps = input.decode<Vec<SessionWindowJumps>>()?,
+        "local_marks" => snapshot.local_marks = read_marks(mut input)?,
+        "global_marks" => snapshot.global_marks = read_marks(mut input)?,
+        "special_marks" => snapshot.special_marks = read_marks(mut input)?,
+        "last_visual_selections" => snapshot.last_visual_selections = input.decode<Vec<SessionVisualSelection>>()?,
+        "agent_transcript" => snapshot.agent_transcript = input.decode<Option<str>>()?,
+        "agent_conversation" => snapshot.agent_conversation = .Some(input.decode<std.json.Value>()?),
+        "inline_history" => snapshot.inline_history = .Some(input.decode<std.json.Value>()?),
+        "agent_workspace" => snapshot.legacy_agent_workspace = .Some(input.decode<std.json.Value>()?),
+        "agent_session_resumable" => snapshot.agent_session_resumable = input.read_bool()?,
+        "plugin_extensions" => snapshot.plugin_extensions = .Some(input.decode<std.json.Value>()?),
+        _ => {
+            let bytes = input.read_raw()?
+            if name == JOURNAL_FIELD && (try std.json.decode_bytes<JournalCheckpoint>(bytes)) is .Ok(entry)
+                && entry.version == JOURNAL_VERSION && known_journal_fields(bytes)? {
+                snapshot.journal = .Some(move entry)
+            } else {
+                snapshot.legacy_extensions.insert(name.clone(), std.json.Value.parse_bytes(bytes)?)
+            }
+        },
+    }
+}
+
+priv fn snapshot_character(text: str) -> std.text.Char fails { std.json.Bad } {
+    if text.is_empty() || text.decode_char(0).len != text.len() {
+        fail std.json.Bad { at: 0, expected: "one Unicode scalar", found: .Str }
+    }
+    text.decode_char(0).c
+}
+
+priv fn read_registers(mut snapshot: SessionSnapshot, mut input: std.json.Pull) fails { std.json.Bad } {
+    input.enter_object()?
+    while input.next_field_key()? is .Some(key) {
+        let name = snapshot_character(std.json.key_str(key)?)?.to_u64().to_u32()
+        if !snapshot.registers.contains(name) { snapshot.register_order.push(name) }
+        snapshot.registers.insert(name, input.decode<red.editing.Content>()?)
+    }
+}
+
+priv fn read_marks(mut input: std.json.Pull) -> Vec<SessionMark> fails { std.json.Bad } {
+    let marks: Vec<SessionMark> = []
+    for mark in move input.decode<Vec<SavedMark>>()? {
+        marks.push(SessionMark {
+            name: snapshot_character(mark.name)?, buffer_index: mark.buffer_index, file: move mark.file,
+            char_index: mark.char_index, fallback: mark.fallback, affinity: mark.affinity
+        })
+    }
+    move marks
+}
+
+/// Encode only the named portion of a frozen view. Exclude the volatile
+/// header, including the extension's containing generation.
+priv fn encode_snapshot_part(snapshot: SessionSnapshot, part: SnapshotPart) -> Vec<u8> fails { Error } {
+    let out = std.json.Writer.new()
+    if part is .Buffer(id) {
+        let index = id
+        if snapshot.journal is .Some(entry) {
+            for saved in entry.buffers { if saved.id == id { index = saved.index } }
+        }
+        let slot = snapshot.buffers.find_index { buffer => buffer.index == index }
+        let .Some(i) = slot else { fail .Invalid("missing snapshot buffer $id") }
+        out.value(snapshot.buffers[i])
+    } else {
+        out.begin_object()
+        write_snapshot_fields(mut out, snapshot, part)?
+        out.end_object()
+    }
+    snapshot_bytes(move out.finish_bytes())?
+}
+
+priv fn write_snapshot_fields(
+    mut out: std.json.Writer,
+    snapshot: SessionSnapshot,
+    part: SnapshotPart
+) fails { Error } {
+    match part {
+        .Workspace => out.field("cwd", snapshot.cwd),
+        .Buffer(_) => fail .Invalid("buffer outside snapshot array"),
+        .Layout => {
+            out.field("current_buffer_index", snapshot.current_buffer_index)
+            out.field("window_layout", snapshot.window_layout)
+        },
+        .Panels => out.field_opt("panels", snapshot.panels),
+        .Registers => write_registers(mut out, snapshot)?,
+        .Jumps => {
+            out.field("jumps", snapshot.jumps)
+            out.field("jump_index", snapshot.jump_index)
+            out.field("window_jumps", snapshot.window_jumps)
+        },
+        .Marks => {
+            write_marks(mut out, "local_marks", snapshot.local_marks)
+            write_marks(mut out, "global_marks", snapshot.global_marks)
+            write_marks(mut out, "special_marks", snapshot.special_marks)
+        },
+        .VisualSelections => out.field("last_visual_selections", snapshot.last_visual_selections),
+        .Agent => {
+            out.field("agent_transcript", snapshot.agent_transcript)
+            out.field_opt("agent_conversation", snapshot.agent_conversation)
+            out.field_opt("agent_workspace", snapshot.legacy_agent_workspace)
+        },
+        .InlineHistory => out.field_opt("inline_history", snapshot.inline_history),
+        .Plugins => out.field_opt("plugin_extensions", snapshot.plugin_extensions),
+        .LegacyExtensions => write_legacy(mut out, snapshot)?,
+        .Journal => if snapshot.journal is .Some(entry) {
+            out.field("position", entry.position)
+            out.field("next_buffer_id", entry.next_buffer_id)
+            out.field("buffers", entry.buffers)
+        },
+    }
+}
+
+priv fn write_registers(mut out: std.json.Writer, snapshot: SessionSnapshot) fails { Error } {
+    out.field_object("registers") { fields =>
+        let written = std.BTreeSet.new<u32>()
+        for name in snapshot.register_order {
+            if snapshot.registers.get_view(name) is .Some(value) {
+                let _ = written.insert(name)
+                fields.field(std.text.from_scalar(name), value)
+            }
+        }
+        snapshot.registers.for_each { name, value =>
+            if std.text.Char.check(name).is_none() { fail Error.Invalid("invalid register name") }
+            if !written.contains(name) { fields.field(std.text.from_scalar(name), value) }
+        }
+    }
+}
+
+priv fn write_marks(mut out: std.json.Writer, name: str, marks: [SessionMark]) {
+    out.field_array(name) { array =>
+        for mark in marks {
+            array.object { fields =>
+                fields.field("name", std.text.from_scalar(mark.name))
+                fields.field("buffer_index", mark.buffer_index)
+                fields.field("file", mark.file)
+                fields.field("char_index", mark.char_index)
+                fields.field("fallback", mark.fallback)
+                fields.field("affinity", mark.affinity)
+            }
+        }
+    }
+}
+
+priv fn write_legacy(mut out: std.json.Writer, snapshot: SessionSnapshot) fails { Error } {
+    snapshot.legacy_extensions.for_each { name, value =>
+        if name is "version" | "generation" | "cwd" | "saved_at_ms" | "buffers" | "current_buffer_index"
+            | "window_layout" | "panels" | "registers" | "jumps" | "jump_index" | "window_jumps"
+            | "local_marks" | "global_marks" | "special_marks" | "last_visual_selections"
+            | "agent_transcript" | "agent_conversation" | "inline_history" | "agent_workspace"
+            | "agent_session_resumable" | "plugin_extensions"
+            || (name == JOURNAL_FIELD && snapshot.journal.is_some()) {
+            fail Error.Invalid("duplicate session snapshot field $name")
+        }
+        out.field(name, value)
+    }
+}
+
+priv fn buffer_identity(snapshot: SessionSnapshot, index: u64) -> u64 {
+    if snapshot.journal is .Some(entry) {
+        for buffer in entry.buffers { if buffer.index == index { return buffer.id } }
+    }
+    index
+}
+
+priv fn snapshot_bytes(move bytes: std.bytes.Bytes) -> Vec<u8> fails { Error } {
+    if bytes.len() > MAX_SESSION_SNAPSHOT_BYTES { fail snapshot_too_large() }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn snapshot_too_large() -> Error {
+    .Invalid("session snapshot exceeds the $MAX_SESSION_SNAPSHOT_BYTES-byte recovery limit")
+}
+
+/// Join cached and refreshed parts in current buffer order with a fresh
+/// header. Require complete coverage and enforce the same schema and limit
+/// as encode_snapshot. Never publish a delta as latest.json.
+priv fn assemble_snapshot(
+    snapshot: SessionSnapshot,
+    encoded: std.BTreeMap<SnapshotPart, Vec<u8>>
+) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":${snapshot.version},\"generation\":${snapshot.generation}")
+    append_fields(mut out, encoded, .Workspace)?
+    out.push_str(",\"saved_at_ms\":${snapshot.saved_at_ms},\"buffers\":[")
+    let used = std.BTreeSet.new<SnapshotPart>()
+    for i in 0..snapshot.buffers.len() {
+        let key = SnapshotPart.Buffer(buffer_identity(snapshot, snapshot.buffers[i].index))
+        if !used.insert(key) { fail .Invalid("duplicate $key") }
+        let .Some(bytes) = encoded.get_view(key) else { fail .Invalid("missing $key") }
+        if i > 0 { out.push_byte(',') }
+        if bytes.is_empty() { fail .Invalid("empty $key") }
+        if out.len() + bytes.len() > MAX_SESSION_SNAPSHOT_BYTES { fail snapshot_too_large() }
+        out.push_bytes(bytes.view_of())
+    }
+    out.push_byte(']')
+    for part in SNAPSHOT_TAIL {
+        append_fields(mut out, encoded, part)?
+        if part == .InlineHistory {
+            out.push_str(",\"agent_session_resumable\":${snapshot.agent_session_resumable}")
+        }
+    }
+    if snapshot.journal is .Some(entry) {
+        if snapshot.legacy_extensions.contains(JOURNAL_FIELD) { fail .Invalid("duplicate $JOURNAL_FIELD") }
+        out.push_str(",\"$JOURNAL_FIELD\":{\"version\":${entry.version},\"generation\":${entry.generation}")
+        append_fields(mut out, encoded, .Journal)?
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    snapshot_bytes(move out)?
+}
+
+// Each cached group is an object. Omit the enclosing braces and empty groups.
+priv fn append_fields(
+    mut out: std.bytes.Bytes,
+    encoded: std.BTreeMap<SnapshotPart, Vec<u8>>,
+    part: SnapshotPart
+) fails { Error } {
+    let .Some(bytes) = encoded.get_view(part) else { fail .Invalid("missing $part") }
+    if bytes.len() < 2 { fail .Invalid("incomplete $part") }
+    if bytes.len() > 2 {
+        if out.len() + bytes.len() - 1 > MAX_SESSION_SNAPSHOT_BYTES { fail snapshot_too_large() }
+        out.push_byte(',')
+        out.push_bytes(bytes[1..bytes.len() - 1])
+    }
+}

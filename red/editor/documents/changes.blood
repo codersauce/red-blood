@@ -17,6 +17,7 @@ priv struct EditPublication {
     priv tracking: Vec<red.text.buffer.BufferId>
     /// Unique IDs in first-change order. Failed deliveries remain queued.
     priv changed: Vec<red.text.buffer.BufferId>
+    priv notified: Map<red.text.buffer.BufferId, u64> = Map.new()
 }
 
 /// Improvements 1, 2 and 7. Bracket an edit to a validated, open document.
@@ -94,7 +95,12 @@ priv fn finish_document_edit(
     defer documents.buffers[index].release_changes(move hold)
     adjust_views(mut documents.buffers[index], mut screen, move views)
     let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    let prior = changes.pending
     finish_held_changes(buffer, mut syntax, mut layout, mut search, mut changes, buffer.held_changes(hold))
+    // Hidden text has no rows on screen. Keep earlier damage and refresh the status.
+    if changes.pending != prior && !document_has_window(screen, id) {
+        changes.pending = merge_damage(prior, .Cursor)
+    }
 }
 
 /// Improvements 1 and 7. Remove the tracking ID even for an empty suffix.
@@ -110,7 +116,26 @@ priv fn finish_held_changes(
     mut changes: Changes,
     edits: [red.text.buffer.Change]
 ) {
-    todo.port("IMPROVEMENTS.md:53 finish_held_changes")
+    let id = buffer.id()
+    changes.publication.tracking.retain { tracked => tracked != id }
+    let damage: Damage = .None
+    for change in edits {
+        if change is .Replace(edit) {
+            damage = merge_damage(damage, replacement_damage(buffer, edit))
+        }
+    }
+    if damage is .None { return }
+
+    // A bounds check within the scope may already have rebased some revisions.
+    // All pages for this document share a version. Catch up only from there.
+    let page = layout.line_rows.pages.find_index { page => page.key.version.id == id.as_u64() }
+    if page is .Some(index) {
+        let revision = layout.line_rows.pages[index].key.version.revision
+        refresh_line_rows(mut layout.line_rows, buffer, revision)
+    }
+    invalidate_edit_caches(mut syntax, mut layout, mut search, id)
+    note_change(mut changes, damage)
+    notify_change_at(mut changes, id)
 }
 
 /// Publish one buffer without changing the active window or cursor.
@@ -123,7 +148,20 @@ priv fn notify_buffer_change(
     id: red.text.buffer.BufferId,
     services: Services
 ) fails { Error } {
-    fail todo.port<Error>("src/editor.rs:23909 notify_buffer_change")
+    let .Some(index) = buffer_index(documents, id) else { return }
+    if !red.config.disabled(.InlineHistory) {
+        fail Error { message: "Inline change summaries are not ported yet" }
+    }
+    if index == active_index(documents) && !red.config.disabled(.Completion) {
+        fail Error { message: "Inline completion scheduling is not ported yet" }
+    }
+    if settings.config.lsp.enabled && documents.buffers[index].file.is_some()
+        && !red.config.disabled(.LanguageServers) {
+        fail Error { message: "Language server change delivery is not ported yet" }
+    }
+    if !red.config.disabled(.Plugins) {
+        fail Error { message: "Plugin buffer:changed delivery is not ported yet" }
+    }
 }
 
 /// Keep failed deliveries queued. Publish before adjacent cursor events,
@@ -136,7 +174,25 @@ priv fn flush_edit_batch_changes(
     mut publication: EditPublication,
     services: Services
 ) -> PluginSnapshots fails { Error } {
-    fail todo.port<Error>("src/editor/edit_batch.rs:187 flush_edit_batch_changes")
+    let snapshots: PluginSnapshots = .CheckForChanges
+    let delivered: u64 = 0
+    defer publication.changed.drop_front(delivered)
+    for id in publication.changed {
+        if buffer_index(documents, id) is .Some(index) {
+            let revision = documents.buffers[index].revision()
+            if publication.notified.lookup(id) != .Some(revision) {
+                notify_buffer_change(documents, settings, screen, mut notifications, id, services)?
+                publication.notified.insert(id, revision)
+                snapshots = .AlreadyPublished
+            }
+        }
+        delivered += 1
+    }
+    // Closed IDs must not accumulate as files are opened and closed.
+    if publication.notified.len() > documents.buffers.len() {
+        publication.notified.retain { id, _ => buffer_index(documents, id).is_some() }
+    }
+    snapshots
 }
 
 /// Explicit barrier. Flush queued edits and any active document notification.
@@ -148,7 +204,54 @@ priv fn flush_change_notification(
     mut changes: Changes,
     services: Services
 ) fails { Error } {
-    fail todo.port<Error>("src/editor.rs:23977 flush_change_notification")
+    notify_change(documents, mut changes)
+    let _ = flush_edit_batch_changes(
+        documents, settings, screen, mut notifications, mut changes.publication, services
+    )?
+}
+
+// Shifting lines may change every following screen row and the gutter.
+// Filling or emptying the synthetic line after a final LF can do the same.
+priv fn replacement_damage(
+    buffer: red.text.buffer.Buffer,
+    edit: red.text.buffer.RecentEdit
+) -> Damage {
+    if edit.old_end.line != edit.new_end.line { return .Layout }
+    if edit.new_end.line > 0 && edit.new_end.line == buffer.len()
+        && (edit.old_end.char_column == 0) != (edit.new_end.char_column == 0)
+        && (edit.revision != buffer.revision() || edit.new_end.char_index == buffer.char_len()) {
+        return .Layout
+    }
+    let whole_lines = edit.new_end.line > edit.start.line
+        && edit.old_end.char_column == 0 && edit.new_end.char_column == 0
+    let end = if whole_lines { edit.new_end.line } else { edit.new_end.line + 1 }
+    .Lines { buffer: buffer.id(), start: edit.start.line, end }
+}
+
+priv fn document_has_window(screen: Screen, id: red.text.buffer.BufferId) -> bool {
+    for pane in screen.window_manager.windows() {
+        if pane.buffer_id == id { return true }
+    }
+    false
+}
+
+priv fn invalidate_edit_caches(
+    mut syntax: Syntax,
+    mut layout: Layout,
+    mut search: Search,
+    id: red.text.buffer.BufferId
+) {
+    if syntax.bracket_match_cache is .Some(cache) && cache.buffer_id == id {
+        syntax.bracket_match_cache = .None
+    }
+    layout.layout_cache.retain { key, _ => key.buffer_id != id }
+    if search.search_match_cache is .Some(cache) && cache.buffer_id == id {
+        search.search_match_cache = .None
+    }
+    search.search_match_history.retain { cache => cache.buffer_id != id }
+    if search.visible_matches is .Some(matches) && matches.buffer_id == id {
+        search.visible_matches = .None
+    }
 }
 
 priv fn held_buffer_index(documents: Documents, id: red.text.buffer.BufferId) -> u64 {

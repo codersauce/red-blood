@@ -11,7 +11,30 @@ priv fn execute_lines(
     services: Services,
     mut step: ActionStep
 ) -> ActionOutcome needs { ActionServices } fails { Error } {
-    fail todo.port<Error>("IMPROVEMENTS.md:65 execute_lines")
+    if action is .InsertLineAt(_, .None) { return .Continue }
+    // With no Visual selection Rust still performs the closing mode transition.
+    if action is .IndentSelection(_) | .UnindentSelection(_) {
+        let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
+        return .Continue
+    }
+    if !(action is .InsertLineAt(_, _) | .ReplaceLineAt(_, _) | .DeleteLineAt(_)) {
+        return unported_action(mut editor.notifications, mut step, .Lines(action.clone()))
+    }
+    let id = current_buffer(editor.documents).id()
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        let index = active_index(target.documents)
+        match action {
+            .InsertLineAt(line, contents) => insert_line_at(
+                mut target.documents.buffers[index], mut target.marks, mut target.screen, line, contents),
+            .ReplaceLineAt(line, contents) => replace_line_at(
+                mut target.documents.buffers[index], mut target.marks, mut target.screen, line, contents),
+            .DeleteLineAt(line) => delete_line_at(
+                mut target.documents.buffers[index], mut target.marks, mut target.screen, line),
+            _ => assert false,
+        }
+    }
+    step.damage = .Everything
+    .Continue
 }
 
 /// Host policy for o and O. Retain the open transaction and record the entry
@@ -27,7 +50,33 @@ priv fn open_insert_line(
     below: bool,
     mut step: ActionStep
 ) needs { TextEditServices } {
-    todo.port("src/editor.rs:19706 open_insert_line")
+    let line = buffer_line(screen)
+    let source = if !below && (current_line_contents(documents, screen) ?? "").is_empty() {
+        line.saturating_sub(1)
+    } else { line }
+    let indent = indentation(documents, settings, mut syntax)
+    let prefix = autoindent_prefix(current_buffer(documents), indent, source)
+    current_buffer_mut(mut documents) { mut buffer =>
+        let label = if below { "insert line below" } else { "insert line above" }
+        let _ = begin_insert(mut buffer, screen, move label)
+        let start = open_line_position(buffer, line, below)
+        // At unterminated EOF the separator goes before the new indent.
+        let after_break = below && start.line == line
+        let revision = buffer.revision()
+        let text = if after_break { "\n$prefix" } else { "$prefix\n" }
+        let _ = replace_range(mut buffer, mut marks, mut screen, red.text.undo.TextRange.insertion(start), text)
+        window_mut(mut screen) { active =>
+            if below { active.cy += 1 }
+            active.cx = red.text.unicode_utils.grapheme_len(prefix)
+        }
+        input.mode = .Insert
+        input.insert_entry_cursor = .Some(cursor_snapshot(screen))
+        indent_inserted_line(mut buffer, settings, mut syntax, mut screen, mut marks,
+            mut input, indent, revision, after_break)
+    }
+    refresh_cursor_goal(documents, mut screen, indent.tab_stops)
+    if below { scroll_inserted_line(documents, mut screen) }
+    step.damage = .Everything
 }
 
 /// No supplied contents means no insertion.
@@ -38,7 +87,11 @@ priv fn insert_line_at(
     line: u64,
     contents: Option<str>
 ) needs { TransactionServices } {
-    todo.port("src/editor.rs:19682 insert_line_at")
+    let .Some(text) = contents else { return }
+    begin_transaction(mut buffer, screen, "insert line")
+    let start = red.text.undo.TextPosition.new(line, 0)
+    let _ = replace_range(mut buffer, mut marks, mut screen, red.text.undo.TextRange.insertion(start), "$text\n")
+    let _ = commit_transaction(mut buffer, cursor_snapshot(screen))
 }
 
 priv fn replace_line_at(
@@ -48,7 +101,11 @@ priv fn replace_line_at(
     line: u64,
     contents: str
 ) needs { TransactionServices } {
-    todo.port("src/editor.rs:19287 replace_line_at")
+    // Rust passes length_for_line (graphemes) as a scalar column here.
+    let length = coordinate_line_length(buffer, line)
+    begin_transaction(mut buffer, screen, "replace line")
+    let _ = replace_range(mut buffer, mut marks, mut screen, line_scalar_range(line, 0, length), contents)
+    let _ = commit_transaction(mut buffer, cursor_snapshot(screen))
 }
 
 /// Coordinate deletion never writes a register.
@@ -58,5 +115,49 @@ priv fn delete_line_at(
     mut screen: Screen,
     line: u64
 ) needs { TransactionServices } {
-    todo.port("src/editor.rs:19815 delete_line_at")
+    let end = if line < buffer.len() { red.text.undo.TextPosition.new(line + 1, 0) }
+        else { red.text.undo.TextPosition.new(line, coordinate_line_length(buffer, line)) }
+    let range = red.text.undo.TextRange.new(red.text.undo.TextPosition.new(line, 0), end)
+    delete_at_coordinates(mut buffer, mut marks, mut screen, range, "delete line")
+}
+
+priv fn coordinate_line_length(buffer: red.text.buffer.Buffer, line: u64) -> u64 {
+    let .Some(contents) = buffer.line_without_ending(line) else { return 0 }
+    graphemes_in(contents, std.u64.MAX)
+}
+
+priv fn open_line_position(
+    buffer: red.text.buffer.Buffer,
+    line: u64,
+    below: bool
+) -> red.text.undo.TextPosition {
+    if !below { return red.text.undo.TextPosition.new(line, 0) }
+    let next = red.text.undo.TextPosition.new(line + 1, 0)
+    buffer.char_idx_to_position(buffer.position_to_char_idx(next))
+}
+
+priv fn indent_inserted_line(
+    mut buffer: red.text.buffer.Buffer,
+    settings: Settings,
+    mut syntax: Syntax,
+    mut screen: Screen,
+    mut marks: Marks,
+    mut input: Input,
+    indent: Indentation,
+    revision: u64,
+    after_break: bool
+) needs { red.filetype.Callback } {
+    let line = inserted_line_since(buffer, revision, after_break) ?? buffer_line(screen)
+    let decision = indentation_decision_for_line(buffer, settings, mut syntax, indent, line)
+    let columns = apply_indentation_to_line(mut buffer, mut marks, mut screen, indent, line, decision, true)
+    mark_generated_indent(mut input, buffer.id(), line, columns)
+}
+
+priv fn scroll_inserted_line(documents: Documents, mut screen: Screen) {
+    if window(screen).cy >= active_height(documents, screen) {
+        window_mut(mut screen) { active =>
+            active.vtop += 1
+            active.cy -= 1
+        }
+    }
 }
