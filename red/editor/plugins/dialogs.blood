@@ -1,0 +1,194 @@
+// Pickers, inputs and confirmations of plugins, from process_plugin_request in src/editor.rs.
+namespace red.editor
+
+/// The owner can be unloaded while its request waits. Then nobody would hear the
+/// answer, so release the callbacks and say what was ignored.
+priv fn plugin_dialog_orphaned(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    request: red.plugin.PluginRequest,
+    now: u64
+) -> bool needs { lua.Vm } {
+    let .Call { owner, call, reply } = request else { return false }
+    let kind = match call {
+        .OpenPicker { .. } => "a picker",
+        .OpenConfirm { .. } => "a confirmation",
+        .OpenInput { .. } => "an input",
+        _ => return false,
+    }
+    match reply {
+        .Picker(handle) => {
+            if runtime.picker_plugin(handle) == .Some(owner.clone()) { return false }
+            let _ = runtime.release_picker(handle)
+        },
+        .Composer(handle) => {
+            if runtime.composer_plugin(handle) == .Some(owner.clone()) { return false }
+            let _ = runtime.release_composer(handle)
+        },
+        _ => return false,
+    }
+    set_legacy_message(mut editor.notifications, .Some("ignored $kind whose callback owner no longer exists"), now)
+    note_change(mut editor.changes, .Everything)
+    true
+}
+
+/// Open, update or close the one dialog. Updates for another picker change nothing.
+priv fn plugin_dialog_request(
+    mut editor: Editor,
+    owner: str,
+    move call: red.plugin.HostCall,
+    reply: red.plugin.Reply,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    if !(call is .ClosePicker(_)) { note_change(mut editor.changes, .Everything) }
+    match move call {
+        .ClosePicker(id) => close_plugin_picker(mut editor, id, services),
+        .UpdatePickerItems { id, items } => update_plugin_picker(mut editor, id, .Items(move items), services),
+        .UpdatePickerQuery { id, query } => update_plugin_picker(mut editor, id, .Query(move query), services),
+        .UpdatePickerSelection { id, selection } =>
+            update_plugin_picker(mut editor, id, .Selection(move selection), services),
+        .UpdatePickerStatus { id, status } => update_plugin_picker(mut editor, id, .Status(move status), services),
+        .UpdatePickerBusy { id, busy } => update_plugin_picker(mut editor, id, .Busy(busy), services),
+        .UpdatePickerBadges { id, badges } => update_plugin_picker(mut editor, id, .Badges(move badges), services),
+        opening => {
+            release_current_dialog_callbacks(mut editor, services)
+            let dialog = plugin_dialog(editor, owner, move opening, reply, services)?
+            editor.dialogs.current_dialog = .Some(move dialog)
+        },
+    }
+}
+
+priv fn plugin_dialog(
+    editor: Editor,
+    owner: str,
+    move call: red.plugin.HostCall,
+    reply: red.plugin.Reply,
+    services: Services
+) -> red.ui.Dialog needs { std.sys.Random } fails { Error } {
+    let host = editor_picker_view(editor, services)
+    match move call {
+        .OpenDynamicPicker { title, id, items, options } => {
+            let history = plugin_picker_history(editor, title, .Some(id))
+            let picker = red.ui.Picker.new_dynamic(move title, host, move items, id, plugin_picker_options(move options))
+            if move history is .Some((key, queries)) { picker.set_history(move key, move queries) }
+            .Picker(move picker)
+        },
+        .OpenPicker { title, items, options } => {
+            let assert .Picker(handle) = reply
+            // Only the project search resets its filters with this key.
+            let resets = owner == "project_search" && options.actions.any({ action =>
+                action.action == red.ui.RESET_FILTERS_ACTION && action.key == red.ui.RESET_FILTERS_KEY
+            })
+            let texts = plugin_preview_texts(editor.documents, items)?
+            let name: Option<str> = .Some(move title)
+            let history = plugin_picker_history(editor, name, .None)
+            let picker = red.ui.Picker.new_callback(move name, host, move items, handle, plugin_picker_options(move options))
+            if resets { picker.enable_filter_reset() }
+            picker.set_location_preview_contents(move texts)
+            if move history is .Some((key, queries)) { picker.set_history(move key, move queries) }
+            .Picker(move picker)
+        },
+        .OpenConfirm { title, message, options } => {
+            let assert .Picker(handle) = reply
+            .Confirmation(red.ui.Confirmation.new_callback_with_options(
+                host.surface, move title, move message, handle, move options
+            ))
+        },
+        opening => {
+            let assert .OpenInput { title, initial } = move opening
+            let assert .Composer(handle) = reply
+            .InputPrompt(red.ui.InputPrompt.new_callback(host.surface, move title, initial, handle))
+        },
+    }
+}
+
+// The host has its own type, because its calls are printed for recordings and that can't handle a generic one.
+priv fn plugin_picker_options(
+    move options: red.plugin.PickerOptions
+) -> red.assets.plugin_contract.PickerOptions<red.config.PickerPreview, red.config.PickerPresentation> {
+    let red.plugin.PickerOptions {
+        external_filter, placeholder, initial_query, initial_selection, status, badges, busy, actions,
+        preview, item_layout, presentation
+    } = move options
+    let keys: Vec<red.assets.plugin_contract.PickerKeyAction> = []
+    for red.plugin.PickerKeyAction { key, action, label } in move actions { keys.push(.{ key, action, label }) }
+    .{
+        external_filter, placeholder, initial_query, initial_selection, status, badges, busy, actions: move keys,
+        preview, presentation, item_layout: if item_layout == .LabelFirst { .LabelFirst } else { .Default }
+    }
+}
+
+priv fn plugin_picker_history(editor: Editor, title: Option<str>, id: Option<i32>) -> Option<(str, Vec<str>)> {
+    let key = picker_history_key(title, id)?
+    let queries = [query.clone() for query in picker_history(editor.prompt.preferences, key)]
+    .Some((move key, move queries))
+}
+
+/// Previews of open files show their unsaved text.
+priv fn plugin_preview_texts(
+    documents: Documents,
+    items: [red.config.PickerItem]
+) -> std.SecureMap<str, rope.Rope> needs { std.sys.Random } fails { Error } {
+    let paths: Set<str> = Set.new()
+    for item in items {
+        if item.preview is .Some(.Location { path, .. }) { let _ = paths.insert(path.clone()) }
+        else if item.data.get_view("path") is .Some(.Str(path)) { let _ = paths.insert(path.clone()) }
+    }
+    let texts: std.SecureMap<str, rope.Rope> = std.SecureMap.new() catch {
+        std.sys.IoError { kind, .. } => fail Error { message: kind.message() },
+    }
+    for buffer in documents.buffers {
+        if buffer.file is .Some(path) && paths.contains(path) {
+            let _ = texts.insert(path.clone(), buffer.contents_snapshot().to_owned())
+        }
+    }
+    move texts
+}
+
+priv fn update_plugin_picker(
+    mut editor: Editor,
+    id: i32,
+    move update: red.assets.plugin_contract.PickerUpdate<red.config.PickerItem, red.config.PickerPreview>,
+    services: Services
+) {
+    if !(editor.dialogs.current_dialog is .Some(.Picker(_))) { return }
+    let assert .Some(.Picker(picker)) = editor.dialogs.current_dialog.take()
+    let _ = picker.apply_update(id, move update, services.now.monotonic)
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+/// Closing the theme browser also takes back its preview.
+priv fn close_plugin_picker(mut editor: Editor, id: i32, services: Services) needs { ActionServices } {
+    if plugin_picker_id(editor.dialogs) != .Some(id) { return }
+    if editor.themes.theme_preview_base.is_some() {
+        handle_theme_browser_action(mut editor, .Cancel(false), services)
+    } else {
+        release_current_dialog_callbacks(mut editor, services)
+        editor.dialogs.current_dialog = .None
+        note_change(mut editor.changes, .Everything)
+    }
+}
+
+priv fn close_plugin_composer(
+    mut editor: Editor,
+    handle: red.config.ComposerHandle,
+    services: Services
+) needs { ActionServices } {
+    if dialog_composer_handle(editor.dialogs) != .Some(handle) { return }
+    release_current_dialog_callbacks(mut editor, services)
+    editor.dialogs.current_dialog = .None
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn plugin_picker_id(dialogs: Dialogs) -> Option<i32> {
+    match dialogs.current_dialog {
+        .Some(.Picker(picker)) => picker.picker_id(),
+        .Some(.ThemeBrowser(browser)) => browser.picker_id(),
+        .Some(.ThemeSettings(settings)) => settings.picker_id(),
+        _ => .None,
+    }
+}
+
+priv fn dialog_composer_handle(dialogs: Dialogs) -> Option<red.config.ComposerHandle> {
+    if dialogs.current_dialog is .Some(.InputPrompt(prompt)) { prompt.composer_handle() } else { .None }
+}

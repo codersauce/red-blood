@@ -1,12 +1,12 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, in the night.
+On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, at noon.
 
-**Ready to merge: dc778f0** (with `main` at c35573e in it). It repairs what Ada's review found in loading plugins. The full check ran on exactly this commit on macOS. **On Linux, `red/editor` was cut off without a result,** by the limit for time or memory, and in my check before that too. Everything else ran there. What fails is known: the four plugin tests that wait for `red plugin test`, `edits` (question 1), `damaged_reports` (the second session's question), and Markdown and pictures (phase 8).
+**Ready to merge:** nothing right now. The next one brings panels, workspaces and the dialogs of plugins.
 
-**Merged into `main`:** 7f54101. The program loads plugins, still without the repairs in dc778f0.
+**Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
 
-**Now:** plugins run in the program: they load at the start, get events and keys, change text, draw over it, keep their data, and get their time to finish at the end. Of 124 recorded sessions without panels, 88 match in every step. 35 match until the completion list opens (phase 6), and one waits for question 1. Panels and workspaces are written, and I'm connecting them to focus, sizes, keys, mouse and drawing. 63 recorded sessions wait to be played with them. A Codex job writes the editor without a screen for `red plugin test` and `try`.
+**Now:** panels, workspaces, pickers, inputs and confirmations of plugins work in the editor. Of 187 recorded sessions, 147 match in every step. 39 match until the completion list opens (phase 6), and one waits for question 1. Next is the editor without a screen for `red plugin test` and `try`, which a Codex job has written.
 
 ## Files I'm changing
 
@@ -25,7 +25,10 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 - **Loading plugins in the program,** agreed with the first session: `run_loop.blood`, `events/batches.blood`, `state/{picker_driver,children}.blood`, their tests, and a check in `tools/check-editor`
 - For the theme browser: `theme_browser.blood` and its tests, `events/appearance.blood`, `state/pickers.blood`, the few lines that tell plugins about it
 - **Connecting panels and workspaces:** `panes/`, `geometry/window_layout.blood`, `windows.blood`, `state/{screen,later,services}.blood`, `actions/{windows,dispatch,app,pickers}.blood`, `events/{runtime,process,finish}.blood`, `mouse/gestures.blood`, `rendering/{frame,cursor,motion}.blood`, `themes.blood`, `session/{restore,snapshot,workspace_session}.blood`, `keyboard_shortcuts.blood`, `run_loop.blood`, `recordings/play.blood`. In many other files only the services at the head of a function change, because another layout can wrap a panel's text again. Also `red/onboarding/preferences/storage.blood`
-- Not yet: pickers of plugins (they wait for `actions/pickers.blood`), `directory/`, `workspace_search.blood`, calls to language servers
+- **For the dialogs of plugins:** `plugins/dialogs.blood` (new), `state/pickers.blood`, and `red/ui/file_picker/replayed.blood` (new, only for replays)
+- `red/syntax/live.blood`: a new call `share_languages`, so that panels color code with the languages that are loaded
+- `prompt/ex_commands.blood` for `:panel-layout-reset`, `state/sessions.blood` and `session/` for the panels in a saved session
+- Not yet: `directory/`, `workspace_search.blood`, Git requests, calls to language servers
 
 ## For the morning
 
@@ -59,9 +62,11 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - **`red plugin check` and failing plugins show Lua's own traceback.** I first added the line that Rust red has at its top as fixed text. That was wrong for some errors, because Lua names it after what failed. A plugin's entry now runs under an error handler, as in Rust red. 125 more recorded commands show it, in two added lines. No recorded line changed. Commits f3f8470 and 9c1cca6.
 
+- **The history of edits in the recording `edits` has the fixed date now.** The user agreed. Only three texts changed, from "356d ago" to "just now". Commit 0382e4a.
+
 ## Questions for you
 
-1. **May I correct one recording?** `edits` in `red/fixtures/plugins/requests.jsonl` asks for the history of edits, and red answers "356d ago". Everything else in a recording has a fixed date, but here red used the real one. So the text changes with the day: recorded again a day later, it says "357d ago", and nothing else is different. The port says "just now". I'd give red the fixed date there too and record this session again. Three texts would change. The rules you gave me for tonight don't cover it, so I left it. Until you decide, the test "plugin edits replay with the recorded ages in their history" fails.
+1. **May I correct one more recording?** It's the same kind as `edits`. In `conversation` in `red/fixtures/plugins/surfaces.jsonl`, 200 ms go by and the spinner of a busy conversation should have moved on. Rust red reads the real clock there, which the recorder doesn't control, so the recording shows the first picture. I'd give it the recorder's clock and record this session again. Only the spinner should change, in the steps that wait. Until you decide, the test "a busy conversation replays with its spinner" fails.
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
 
 ## Where it stands
