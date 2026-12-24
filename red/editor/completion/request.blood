@@ -1,0 +1,272 @@
+// Asks for suggestions, from open buffers and from language servers, and shows them.
+// From src/editor.rs:28608, 13156 and 14048. Improvement 16: what waits for a server lives in its manager's table.
+namespace red.editor
+
+/// Words from other buffers end after so many characters.
+priv const MAX_BUFFER_COMPLETION_SCAN_CHARS: u64 = 1_000_000
+
+/// A server has been asked for the word at `snapshot`.
+priv struct PendingCompletion {
+    /// Words from the open buffers, which join what the server offers.
+    priv buffer_items: Vec<red.lsp.CompletionResponseItem>
+    priv snapshot: CompletionSnapshot
+    /// The words are on the screen already.
+    priv displayed_immediately: bool
+}
+
+priv fn schedule_automatic_completion(mut editor: Editor, now: u64) {
+    editor.completion.scheduled = .None
+    let config = editor.settings.config.completion
+    if !config.enabled || !config.auto_trigger { return }
+    let .Some((prefix, _)) = completion_prefix(editor.documents, editor.screen) else { return }
+    if prefix.char_count() < config.min_prefix_length { return }
+    let buffer = current_buffer(editor.documents)
+    editor.completion.scheduled = .Some(ScheduledCompletion {
+        deadline: now.saturating_add(config.debounce_ms.saturating_mul(1_000_000)),
+        buffer_id: buffer.id(), revision: buffer.revision(),
+        cursor: cursor_text_position(editor.documents, editor.screen)
+    })
+}
+
+/// A typed character narrows the open list down. Without a list, a word asks for one.
+priv fn complete_after_insert(
+    mut editor: Editor,
+    character: std.text.Char,
+    list_was_open: bool,
+    now: u64
+) needs { std.sys.Env, std.sys.Fs } {
+    if list_was_open {
+        editor.completion.scheduled = .None
+        refresh_completion_snapshot(mut editor)
+    } else if red.text.unicode_utils.is_keyword_char(character) {
+        schedule_automatic_completion(mut editor, now)
+    } else { editor.completion.scheduled = .None }
+}
+
+/// Typing has paused, unless something else happened since.
+priv fn service_scheduled_completion(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    let .Some(scheduled) = editor.completion.scheduled else { return }
+    if services.now.monotonic < scheduled.deadline { return }
+    editor.completion.scheduled = .None
+    let buffer = current_buffer(editor.documents)
+    if !is_insert(editor.input.mode) || editor.dialogs.current_dialog.is_some()
+        || buffer.id() != scheduled.buffer_id || buffer.revision() != scheduled.revision
+        || cursor_text_position(editor.documents, editor.screen) != scheduled.cursor { return }
+    if request_completion(mut editor, .None, services)? { note_change(mut editor.changes, .Everything) }
+}
+
+/// Whether a server of the file wants to be asked after this character.
+priv fn is_completion_trigger_char(editor: Editor, character: std.text.Char) -> bool {
+    if !editor.settings.config.completion.enabled { return false }
+    let .Some(uri) = known_uri(editor.servers, current_buffer(editor.documents)) else { return false }
+    let target = red.lsp.Target.File(server_file(uri.to_owned()))
+    let .Some(server) = editor.servers.manager.capabilities(target, .Some("textDocument/completion"))
+        else { return false }
+    let .Some(provider) = server.get_view("completionProvider") else { return false }
+    let .Some(characters) = provider.get_view("triggerCharacters") else { return false }
+    let wanted = std.text.from_scalar(character)
+    for at in 0..characters.len() {
+        if characters.at_view(at) is .Some(.Str(text)) && text == wanted { return true }
+    }
+    false
+}
+
+priv fn completion_trigger_actions(dialogs: Dialogs, character: std.text.Char) -> red.config.KeyAction {
+    let actions: Vec<red.config.Action> = []
+    if dialogs.current_dialog.is_some() && dialog_accepts_passthrough(dialogs) { actions.push(.App(.CloseDialog)) }
+    actions.push(.Edits(.InsertCharAtCursorPos(character)))
+    actions.push(.Completion(.RequestCompletionWithTrigger(character)))
+    .Multiple(move actions)
+}
+
+/// Shows words from the open buffers at once and asks a server for more. True if the screen changes.
+priv fn request_completion(
+    mut editor: Editor,
+    trigger: Option<std.text.Char>,
+    services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    if !editor.settings.config.completion.enabled || !is_insert(editor.input.mode) { return false }
+    editor.completion.scheduled = .None
+    let buffer_items = buffer_completion_items(editor)
+    let snapshot = completion_snapshot(mut editor)
+    let displayed_immediately = !buffer_items.is_empty()
+        && show_completion_items(mut editor, buffer_items.clone(), snapshot.clone(), services)
+    let .Some(uri) = snapshot.uri.clone() else { return displayed_immediately }
+    forget_completion_requests(mut editor.servers, snapshot)
+    let pending = PendingCompletion { buffer_items: move buffer_items, snapshot: move snapshot, displayed_immediately }
+    // Nobody asked by hand, so a failure only leaves the words.
+    let _ = (try send_completion_request(mut editor, uri, trigger, move pending)).ok()
+    displayed_immediately
+}
+
+priv fn send_completion_request(
+    mut editor: Editor,
+    uri: str,
+    trigger: Option<std.text.Char>,
+    move pending: PendingCompletion
+) needs { std.sys.Clock } fails { red.lsp.LspError } {
+    let buffer = current_buffer(editor.documents)
+    let file = server_file(uri)
+    open_server_document(mut editor.servers, buffer, uri)?
+    editor.servers.manager.did_change(file, buffer)?
+    let position = red.lsp.position_to_lsp(buffer, pending.snapshot.cursor)
+    let typed: Option<u32> = if trigger is .Some(character) { .Some(character) } else { .None }
+    let call = red.lsp.document_call(uri, .Completion { position, trigger: typed })?
+    let _ = editor.servers.manager.send_request(.File(move file), move call, task_owner(.Completion(move pending)))?
+}
+
+/// A newer request replaces those that wait for the same document.
+priv fn forget_completion_requests(mut servers: LanguageServers, snapshot: CompletionSnapshot) {
+    servers.manager.forget { task =>
+        task is .Completion(pending) && pending.snapshot.buffer_id == snapshot.buffer_id
+            && pending.snapshot.uri == snapshot.uri
+    }
+}
+
+priv fn buffer_completion_items(editor: Editor) -> Vec<red.lsp.CompletionResponseItem> {
+    let config = editor.settings.config.completion
+    if !config.buffer_words || config.max_buffer_words == 0 { return [] }
+    let .Some((prefix, range)) = completion_prefix(editor.documents, editor.screen) else { return [] }
+    let search = WordSearch.new(prefix, config.max_buffer_words, MAX_BUFFER_COMPLETION_SCAN_CHARS)
+    let active = current_buffer(editor.documents)
+    search.read(active.contents_snapshot())
+    for buffer in editor.documents.buffers {
+        if search.is_full() { break }
+        if buffer.id() != active.id() { search.read(buffer.contents_snapshot()) }
+    }
+    [red.lsp.CompletionResponseItem {
+        label: word.clone(),
+        label_details: .Some(red.lsp.CompletionItemLabelDetails { detail: .None, description: .Some("buffer") }),
+        kind: .Some(.Text), detail: .Some("Buffer word"), sort_text: .Some("~buffer:$word"),
+        filter_text: .Some(word.clone()), text_edit: .Some(red.lsp.TextEdit { range, new_text: word.clone() }),
+        ..red.lsp.CompletionResponseItem.default()
+    } for word in (move search).into_words()]
+}
+
+/// Opens the list, or changes the open one. False if nothing fits the cursor any more.
+priv fn show_completion_items(
+    mut editor: Editor,
+    move items: Vec<red.lsp.CompletionResponseItem>,
+    move snapshot: CompletionSnapshot,
+    services: Services
+) -> bool needs { ActionServices } {
+    if !editor.settings.config.completion.enabled || items.is_empty() || !is_insert(editor.input.mode)
+        || !completion_snapshot_is_current(mut editor, snapshot) { return false }
+    let filter: str = if completion_prefix(editor.documents, editor.screen) is .Some((word, _)) { word } else { "" }
+    editor.completion.snapshot = .Some(move snapshot)
+    if editor.dialogs.current_dialog is .Some(.Completion(_)) {
+        let assert .Some(.Completion(popup)) = editor.dialogs.current_dialog.take()
+        popup.update_items(move items, filter)
+        editor.dialogs.current_dialog = .Some(.Completion(move popup))
+        return true
+    }
+    let anchor = live_cursor_position(mut editor) ?? (window(editor.screen).cx, window(editor.screen).cy)
+    let surface = red.ui.SurfaceView {
+        width: editor.screen.size.0.to_u64(), height: editor.screen.size.1.to_u64()
+    }
+    release_current_dialog_callbacks(mut editor, services)
+    editor.dialogs.current_dialog = .Some(.Completion(
+        red.ui.CompletionPopup.new(move items, filter, anchor, .Some(surface))
+    ))
+    true
+}
+
+/// Where the cursor will be on the screen, before the next frame.
+priv fn live_cursor_position(mut editor: Editor) -> Option<(u64, u64)> needs { red.filetype.Callback } {
+    let active = window(editor.screen)
+    let mode = editor.input.mode
+    let _ = layout_for_window(
+        editor.documents, editor.settings, mode, mut editor.syntax, mut editor.layout, active
+    )
+    let key = prepared_viewport_key(editor.layout, editor.documents, active, mode)
+    let layout = editor.layout.layout_cache.get_view(key)?
+    painted_cursor_position(editor.documents, mode, active, layout, key)
+}
+
+priv fn finish_completion_request(
+    mut editor: Editor,
+    move pending: PendingCompletion,
+    source: red.lsp.LspRequestSource,
+    request: Option<view red.lsp.Request>,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    reason: Option<view red.lsp.LspError>,
+    services: Services
+) -> Option<red.config.Action> needs { ActionServices } {
+    if outcome is .Answer(value) { return completion_answer_action(mut editor, move pending, source, value, services) }
+    if !pending.displayed_immediately
+        && snapshot_for_completion_answer(mut editor, pending) is .Some(snapshot)
+        && show_completion_items(mut editor, move pending.buffer_items, move snapshot, services) {
+        return .Some(.App(.ShowDialog))
+    }
+    // Only now it's clear that nobody completes this file. Rust red never asks then.
+    if outcome is .Error(.NoServer) || source.key.is_empty() { return .None }
+    report_request_failure(mut editor, request, outcome, failure_message(outcome, reason), services.now)
+    .None
+}
+
+priv fn completion_answer_action(
+    mut editor: Editor,
+    move pending: PendingCompletion,
+    source: red.lsp.LspRequestSource,
+    answer: std.json.Value,
+    services: Services
+) -> Option<red.config.Action> needs { ActionServices } {
+    // Whoever closed the words doesn't want the rest either.
+    if pending.displayed_immediately && editor.completion.snapshot.is_none() { return .None }
+    let now = services.now.monotonic
+    if !cursor_has_passed(editor.documents, editor.screen, pending.snapshot.original_range.end) {
+        let message = "completion response is stale; cursor moved before the request position"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return .None
+    }
+    let .Some(snapshot) = snapshot_for_completion_answer(mut editor, pending) else {
+        let message = "completion response is stale; active buffer changed"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return .None
+    }
+    let items: Vec<red.lsp.CompletionResponseItem> = if answer.is_null() { move pending.buffer_items } else {
+        let .Ok(response) = try std.json.decode<red.lsp.CompletionResponse>(answer.encode()) else { return .None }
+        let offered = (move response).items()
+        for at in 0..offered.len() { offered[at].source = .Some(source.clone()) }
+        merge_completion_items(move offered, move pending.buffer_items)
+    }
+    if show_completion_items(mut editor, move items, move snapshot, services) { .Some(.App(.ShowDialog)) }
+        else { .None }
+}
+
+/// A list that opened with this request may have changed since. Otherwise nothing may have.
+priv fn snapshot_for_completion_answer(
+    mut editor: Editor,
+    pending: PendingCompletion
+) -> Option<CompletionSnapshot> needs { std.sys.Env, std.sys.Fs } {
+    if !editor.settings.config.completion.enabled { return .None }
+    let snapshot = if pending.displayed_immediately { editor.completion.snapshot.clone()? }
+        else { pending.snapshot.clone() }
+    let same = snapshot.buffer_id == pending.snapshot.buffer_id
+        && snapshot.initial_revision == pending.snapshot.initial_revision && snapshot.uri == pending.snapshot.uri
+    if same && completion_snapshot_is_current(mut editor, snapshot) { .Some(move snapshot) } else { .None }
+}
+
+/// Typing goes on after a request, but the cursor must not move back before its place.
+priv fn cursor_has_passed(documents: Documents, screen: Screen, place: red.lsp.Position) -> bool {
+    let cursor = cursor_text_position(documents, screen)
+    if cursor.line != place.line { return false }
+    let .Some(text) = current_buffer(documents).line_text(cursor.line) else { return false }
+    let line = red.text.unicode_utils.trim_line_ending(text.as_str())
+    let .Ok(asked) = try red.text.text_position.utf16_boundary(line, place.character) else { return false }
+    red.text.unicode_utils.char_prefix(line, cursor.character).len() >= asked
+}
+
+/// The server knows more about a name than the text does.
+priv fn merge_completion_items(
+    move offered: Vec<red.lsp.CompletionResponseItem>,
+    move words: Vec<red.lsp.CompletionResponseItem>
+) -> Vec<red.lsp.CompletionResponseItem> {
+    let items = move offered
+    let labels: Set<str> = []
+    for item in items { let _ = labels.insert(red.system.lowercase(item.label)) }
+    for word in move words {
+        if labels.insert(red.system.lowercase(word.label)) { items.push(move word) }
+    }
+    move items
+}

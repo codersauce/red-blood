@@ -1,0 +1,187 @@
+// Details that a server leaves out of its list, such as imports. Red asks for them once the user picks an item.
+// From src/editor/completion_resolve.rs.
+namespace red.editor
+
+/// The user picked this item, and its edits wait for a server.
+priv struct PendingCompletionResolution {
+    priv item: red.lsp.CompletionResponseItem
+    /// The character that picked it, which follows the inserted text.
+    priv commit_character: Option<red.config.CommitCharacter>
+    priv snapshot: CompletionSnapshot
+}
+
+/// Finish typed punctuation before the next key can make its edit stale. The details are lost then.
+priv fn finish_pending_commit(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    let .Some(pending) = take_pending_commit(mut editor.servers) else { return }
+    if apply_resolved_completion_action(mut editor, move pending, .None, services.now.monotonic) is .Some(action) {
+        let _ = editor.execute(action, services)?
+    }
+}
+
+priv fn take_pending_commit(mut servers: LanguageServers) -> Option<PendingCompletionResolution> {
+    let refresh: Option<PendingCompletionResolution> = .None
+    let resolution: Option<PendingCompletionResolution> = .None
+    let _ = servers.manager.matching { _, task =>
+        if task is .RefreshCompletion(pending) && pending.commit_character.is_some() { refresh = .Some(pending.clone()) }
+        if task is .ResolveCompletion(pending) && pending.commit_character.is_some() { resolution = .Some(pending.clone()) }
+        false
+    }
+    if refresh.is_some() {
+        servers.manager.forget { task => task is .RefreshCompletion(pending) && pending.commit_character.is_some() }
+        return move refresh
+    }
+    if resolution.is_some() {
+        servers.manager.forget { task => task is .ResolveCompletion(pending) && pending.commit_character.is_some() }
+    }
+    move resolution
+}
+
+/// True if a server has been asked, and the item waits for its answer.
+priv fn resolve_completion_item(
+    mut editor: Editor,
+    item: red.lsp.CompletionResponseItem,
+    commit_character: Option<red.config.CommitCharacter>,
+    services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    if !has_deferred_details(editor.servers, item) { return false }
+    let snapshot = editor.completion.snapshot.clone() ?? completion_snapshot(mut editor)
+    if !completion_snapshot_is_current(mut editor, snapshot) { return false }
+    let typed_since = snapshot.initial_revision != snapshot.revision
+    let pending = PendingCompletionResolution { item: item.clone(), commit_character, snapshot: move snapshot }
+    if typed_since && pending.snapshot.uri is .Some(uri) {
+        // The server's data is for the older text, so it has to offer the item again.
+        let position = red.lsp.position_to_lsp(
+            current_buffer(editor.documents), cursor_text_position(editor.documents, editor.screen)
+        )
+        match (try ask_again(mut editor.servers, uri, position, pending.clone())) {
+            .Ok(.Some(_)) => return true,
+            .Ok(.None) => {},
+            .Err(error) => {
+                let message = "completion refresh failed; resolving the earlier item: ${error.message()}"
+                set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+            },
+        }
+    }
+    let sent = ask_for_details(mut editor.servers, move pending) catch {
+        error => {
+            let message = "completion resolve failed; inserting without deferred edits: ${error.message()}"
+            set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+            .None
+        }
+    }
+    sent.is_some()
+}
+
+/// Some rust-analyzer versions say that they have no details, and still offer imports that only come with them.
+priv fn has_deferred_details(servers: LanguageServers, item: red.lsp.CompletionResponseItem) -> bool {
+    let .Some(data) = item.data else { return false }
+    if item.additional_text_edits is .Some(edits) && !edits.is_empty() { return false }
+    let .Some(source) = item.source else { return false }
+    if !servers.manager.request_source_is_current(source) { return false }
+    if data.get_view("imports") is .Some(imports) && imports.is_array() && imports.len() > 0 { return true }
+    let .Some(server) = servers.manager.capabilities(.Source(source.clone()), .None) else { return false }
+    let .Some(provider) = server.get_view("completionProvider") else { return false }
+    provider.get_view("resolveProvider") is .Some(.Bool(true))
+}
+
+priv fn ask_again(
+    mut servers: LanguageServers,
+    uri: str,
+    position: red.lsp.Position,
+    move pending: PendingCompletionResolution
+) -> Option<i64> needs { std.sys.Clock } fails { red.lsp.LspError } {
+    let call = red.lsp.document_call(uri, .Completion { position, trigger: .None })?
+    let assert .Some(source) = pending.item.source.clone()
+    servers.manager.send_request(.Source(move source), move call, task_owner(.RefreshCompletion(move pending)))?
+}
+
+priv fn ask_for_details(
+    mut servers: LanguageServers,
+    move pending: PendingCompletionResolution
+) -> Option<i64> needs { std.sys.Clock } fails { red.lsp.LspError } {
+    let params = std.json.Value.parse(std.json.encode(pending.item)) catch { error => fail .JsonError(error.format()) }
+    let assert .Some(source) = pending.item.source.clone()
+    let call = red.lsp.Call { method: "completionItem/resolve", params: move params }
+    servers.manager.send_request(.Source(move source), move call, task_owner(.ResolveCompletion(move pending)))?
+}
+
+/// Without an answer, or with one that makes no sense, the item goes in without its details.
+priv fn resolved_completion_action(
+    mut editor: Editor,
+    move pending: PendingCompletionResolution,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    now: u64
+) -> Option<red.config.Action> needs { std.sys.Env, std.sys.Fs } {
+    let item: Option<red.lsp.CompletionResponseItem> = if outcome is .Answer(value) {
+        (try std.json.decode<red.lsp.CompletionResponseItem>(value.encode())).ok()
+    } else { .None }
+    apply_resolved_completion_action(mut editor, move pending, move item, now)
+}
+
+priv fn apply_resolved_completion_action(
+    mut editor: Editor,
+    move pending: PendingCompletionResolution,
+    move resolved: Option<red.lsp.CompletionResponseItem>,
+    now: u64
+) -> Option<red.config.Action> needs { std.sys.Env, std.sys.Fs } {
+    if !resolution_is_current(mut editor, pending) {
+        let message = "completion resolve response is stale; buffer or cursor changed"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return .None
+    }
+    let PendingCompletionResolution { item, commit_character, snapshot } = move pending
+    let source = item.source.clone()
+    let applied = move resolved ?? move item
+    applied.source = move source
+    editor.completion.snapshot = .Some(move snapshot)
+    .Some(.Completion(.ApplyResolvedCompletion { item: Box.new(move applied), commit_character }))
+}
+
+priv fn resolution_is_current(
+    mut editor: Editor,
+    pending: PendingCompletionResolution
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    is_insert(editor.input.mode) && completion_snapshot_is_current(mut editor, pending.snapshot)
+}
+
+/// The server has offered its list for the present text. Goes on with the same item from it, or without details.
+priv fn refreshed_completion_action(
+    mut editor: Editor,
+    move pending: PendingCompletionResolution,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    now: u64
+) -> Option<red.config.Action> needs { std.sys.Env, std.sys.Fs } {
+    let answered = outcome is .Answer(_)
+    if answered && !resolution_is_current(mut editor, pending) {
+        let message = "completion refresh response is stale; buffer or cursor changed"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return .None
+    }
+    let PendingCompletionResolution { item, commit_character, snapshot } = move pending
+    let refreshed: Option<red.lsp.CompletionResponseItem> = if outcome is .Answer(value) {
+        refreshed_completion_item(item, value)
+    } else { .None }
+    let action: red.config.Completion = if move refreshed is .Some(found) {
+        found.source = item.source.clone()
+        snapshot.initial_revision = snapshot.revision
+        snapshot.original_range = snapshot.current_range
+        .ApplyCompletion { item: Box.new(move found), commit_character }
+    } else {
+        .ApplyResolvedCompletion { item: Box.new(move item), commit_character }
+    }
+    editor.completion.snapshot = .Some(move snapshot)
+    .Some(.Completion(move action))
+}
+
+/// The one item that looks the same. Of several, only the one with the same data.
+priv fn refreshed_completion_item(
+    selected: red.lsp.CompletionResponseItem,
+    answer: std.json.Value
+) -> Option<red.lsp.CompletionResponseItem> {
+    let response = (try std.json.decode<red.lsp.CompletionResponse>(answer.encode())).ok()?
+    let candidates = [item.clone() for item in (move response).items() if item.label == selected.label
+        && item.kind == selected.kind && item.label_details == selected.label_details && item.detail == selected.detail]
+    if candidates.len() == 1 { return .Some(candidates[0].clone()) }
+    let exact = candidates.find_index { item => item.data == selected.data }?
+    .Some(candidates[exact].clone())
+}

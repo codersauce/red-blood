@@ -1,0 +1,155 @@
+// The places of an inserted snippet, which Tab visits one by one. From src/editor/snippet.rs:299.
+namespace red.editor
+
+/// Offsets count characters from the start of the text and follow every edit.
+priv struct SnippetSession {
+    priv buffer_id: red.text.buffer.BufferId
+    /// In the order of Tab. A repeated number only counts at its first place.
+    priv stops: Vec<SnippetStop>
+    priv final_cursor: u64
+    priv active: u64
+    /// Typing replaces the active place.
+    priv selected: bool = true
+    priv region_start: u64
+    priv region_end: u64
+}
+
+@derive(Copy)
+priv struct SnippetStop {
+    priv start: u64
+    priv end: u64
+}
+
+priv fn start_snippet(
+    mut marks: Marks,
+    buffer: red.text.buffer.Buffer,
+    start: red.text.undo.TextPosition,
+    parsed: ParsedSnippet
+) {
+    marks.snippet = .None
+    if parsed.placeholders.is_empty() { return }
+    let base = buffer.position_to_char_idx(start)
+    let stops: Vec<SnippetStop> = []
+    let places: view Vec<ParsedPlaceholder> = parsed.placeholders
+    for at in 0..places.len() {
+        if at > 0 && places[at].index == places[at - 1].index { continue }
+        stops.push(SnippetStop { start: base + places[at].start, end: base + places[at].end })
+    }
+    let length = parsed.text.char_count()
+    marks.snippet = .Some(SnippetSession {
+        buffer_id: buffer.id(), stops: move stops, final_cursor: base + (parsed.final_cursor ?? length),
+        active: 0, region_start: base, region_end: base + length
+    })
+}
+
+/// Text that is typed at a place belongs to it.
+priv fn follow_snippet(mut marks: Marks, id: red.text.buffer.BufferId, edit: red.text.undo.AppliedTextEdit) {
+    let .Some(snippet) = marks.snippet.take() else { return }
+    if snippet.buffer_id == id {
+        for at in 0..snippet.stops.len() {
+            let stop = snippet.stops[at]
+            snippet.stops[at] = SnippetStop {
+                start: edit.transform(stop.start, .Left), end: edit.transform(stop.end, .Right)
+            }
+        }
+        snippet.final_cursor = edit.transform(snippet.final_cursor, .Right)
+        snippet.region_start = edit.transform(snippet.region_start, .Left)
+        snippet.region_end = edit.transform(snippet.region_end, .Right)
+    }
+    marks.snippet = .Some(move snippet)
+}
+
+/// What the next typed character replaces. Empty places count too.
+priv fn selected_snippet_range(
+    documents: Documents,
+    mode: red.editing.Mode,
+    marks: Marks
+) -> Option<red.text.undo.TextRange> {
+    let .Some(snippet) = marks.snippet else { return .None }
+    let buffer = current_buffer(documents)
+    if !is_insert(mode) || !snippet.selected || snippet.buffer_id != buffer.id() { return .None }
+    let stop = snippet.stops[snippet.active]
+    .Some(red.text.undo.TextRange.new(buffer.char_idx_to_position(stop.start), buffer.char_idx_to_position(stop.end)))
+}
+
+priv fn take_selected_snippet_range(mut editor: Editor) -> Option<red.text.undo.TextRange> {
+    let range = selected_snippet_range(editor.documents, editor.input.mode, editor.marks)?
+    let snippet = editor.marks.snippet.take()?
+    snippet.selected = false
+    editor.marks.snippet = .Some(move snippet)
+    .Some(range)
+}
+
+priv fn handle_snippet_event(editor: Editor, event: tty.Event) -> Option<red.config.KeyAction> {
+    let .Key(key) = event else { return .None }
+    let .Some(snippet) = editor.marks.snippet else { return .None }
+    if !is_insert(editor.input.mode) || has_focused_panel(editor)
+        || snippet.buffer_id != current_buffer(editor.documents).id() { return .None }
+    let action: red.config.Completion = match key.code {
+        .Tab if key.modifiers.is_empty() => .NextSnippetPlaceholder,
+        .BackTab => .PreviousSnippetPlaceholder,
+        .Backspace if selected_snippet_range(editor.documents, editor.input.mode, editor.marks) is .Some(range)
+            && range.start != range.end => .DeleteSnippetPlaceholder,
+        _ => return .None,
+    }
+    if editor.dialogs.current_dialog is .Some(dialog) {
+        // A list without a match isn't on the screen and must not take Tab. All others keep their keys.
+        if !(dialog is .Completion(popup) && popup.is_empty()) || action is .DeleteSnippetPlaceholder { return .None }
+        return .Some(.Multiple([.App(.CloseDialog), .Completion(action)]))
+    }
+    .Some(.Single(.Completion(action)))
+}
+
+/// Behind the last place, Tab goes to the end of the snippet, and that's it.
+priv fn navigate_snippet_placeholder(mut editor: Editor, backwards: bool) needs { red.filetype.Callback } {
+    let .Some(snippet) = editor.marks.snippet.take() else { return }
+    let next = if backwards { snippet.active.saturating_sub(1) } else { snippet.active + 1 }
+    let done = next == snippet.stops.len()
+    let target = if done { snippet.final_cursor } else { snippet.stops[next].start }
+    let position = current_buffer(editor.documents).char_idx_to_position(target)
+    if !done {
+        snippet.active = next
+        snippet.selected = true
+        editor.marks.snippet = .Some(move snippet)
+    }
+    move_insert_cursor(mut editor, position)
+}
+
+priv fn delete_snippet_placeholder(
+    mut editor: Editor,
+    range: red.text.undo.TextRange
+) needs { ActionServices } {
+    let id = current_buffer(editor.documents).id()
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        let index = active_index(target.documents)
+        let started = begin_insert(
+            mut target.documents.buffers[index], target.screen, "delete snippet placeholder"
+        )
+        let _ = replace_range(
+            mut target.documents.buffers[index], mut target.marks, mut target.screen, range, ""
+        )
+        move_insert_cursor(mut target, range.start)
+        commit_insert(mut target.documents, target.screen, started)
+    }
+}
+
+/// Leaving the snippet ends it. A motion inside keeps the text of the active place.
+priv fn finish_snippet_after_action(
+    documents: Documents,
+    screen: Screen,
+    mode: red.editing.Mode,
+    mut marks: Marks,
+    mut changes: Changes,
+    action: red.config.Action,
+    pure_motion: bool
+) {
+    let .Some(snippet) = marks.snippet.take() else { return }
+    let buffer = current_buffer(documents)
+    let cursor = buffer.position_to_char_idx(cursor_text_position(documents, screen))
+    let selected = snippet.selected
+    if pure_motion || action is .Motions(.SetCursor(_, _) | .MoveTo(_, _)) { snippet.selected = false }
+    let inside = is_insert(mode) && snippet.buffer_id == buffer.id() && cursor >= snippet.region_start
+        && cursor <= snippet.region_end
+    if selected && !(inside && snippet.selected) { note_change(mut changes, .Layout) }
+    if inside { marks.snippet = .Some(move snippet) }
+}

@@ -1,0 +1,187 @@
+// Inserts a picked item as one undo step of its own, inside what is being typed. From src/editor.rs:28969 and 29715.
+namespace red.editor
+
+priv struct CompletionEdit {
+    priv range: red.text.undo.TextRange
+    priv text: str
+    priv snippet: Option<ParsedSnippet>
+    priv is_main: bool
+}
+
+priv fn apply_completion(
+    mut editor: Editor,
+    item: red.lsp.CompletionResponseItem,
+    commit_character: Option<red.config.CommitCharacter>,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    close_completion_popup(mut editor.dialogs)
+    // Taken before the checks below, or a late answer would open the list again.
+    let snapshot = editor.completion.snapshot.take()
+    if !editor.settings.config.completion.enabled { return }
+    if item.source is .Some(source) && !editor.servers.manager.request_source_is_current(source) {
+        let message = "completion is stale because its language server restarted"
+        return set_legacy_message(mut editor.notifications, .Some(message), now)
+    }
+    if snapshot is .Some(typed) && !completion_snapshot_is_current(mut editor, typed) {
+        return set_legacy_message(mut editor.notifications, .Some("completion item is stale; buffer changed"), now)
+    }
+    let .Some(main) = completion_main_edit(editor, item, snapshot) else {
+        let message = "completion edit could not be rebased after typing"
+        return set_legacy_message(mut editor.notifications, .Some(message), now)
+    }
+    let edits: Vec<red.lsp.TextEdit> = [move main]
+    if item.additional_text_edits is .Some(others) {
+        for other in others {
+            let .Some(edit) = rebase_completion_edit(other, snapshot, false) else {
+                let message = "additional completion edit could not be rebased after typing"
+                return set_legacy_message(mut editor.notifications, .Some(message), now)
+            }
+            edits.push(move edit)
+        }
+    }
+    let prepared = prepare_completion_edits(current_buffer(editor.documents), edits, item.insert_text_format) catch {
+        error => {
+            let message = "invalid LSP completion edit: ${error.message()}"
+            return set_legacy_message(mut editor.notifications, .Some(message), now)
+        }
+    }
+    apply_completion_edits(mut editor, prepared, commit_character)
+
+    if item.command is .Some(command) {
+        // The server has to know the new text before it runs its command.
+        let _ = flush_edit_batch_changes(mut editor, services)?
+        execute_server_command(mut editor, command, item.source) catch { error => fail server_error(error) }
+    }
+    if commit_character is .Some(typed) && is_completion_trigger_char(editor, typed.value) {
+        let _ = request_completion(mut editor, .Some(typed.value), services)?
+    }
+}
+
+priv fn completion_main_edit(
+    editor: Editor,
+    item: red.lsp.CompletionResponseItem,
+    snapshot: Option<CompletionSnapshot>
+) -> Option<red.lsp.TextEdit> {
+    if item.text_edit is .Some(edit) { return rebase_completion_edit(edit, snapshot, true) }
+    let range = if snapshot is .Some(typed) { typed.current_range }
+        else { completion_range(editor.documents, editor.screen) }
+    let text = if item.insert_text is .Some(inserted) { inserted.clone() } else { item.label.clone() }
+    .Some(red.lsp.TextEdit { range, new_text: move text })
+}
+
+/// The first edit is the item itself. Checks that all of them fit, and sorts them from the end of the text.
+priv fn prepare_completion_edits(
+    buffer: red.text.buffer.Buffer,
+    edits: [red.lsp.TextEdit],
+    format: Option<red.lsp.InsertTextFormat>
+) -> Vec<CompletionEdit> fails { red.lsp.LspError } {
+    let contents = buffer.contents_snapshot()
+    let _ = red.lsp.apply_text_edits(contents, edits)?
+    let prepared: Vec<CompletionEdit> = Vec.with_capacity(edits.len())
+    for at in 0..edits.len() {
+        let (start, end) = red.lsp.text_edit_char_range(contents, edits[at].range)?
+        let range = red.text.undo.TextRange.new(buffer.char_idx_to_position(start), buffer.char_idx_to_position(end))
+        let snippet: Option<ParsedSnippet> = if at == 0 && format == .Some(.Snippet) {
+            .Some(parse_snippet(edits[at].new_text))
+        } else { .None }
+        let text = if snippet is .Some(parsed) { parsed.text.clone() } else { edits[at].new_text.clone() }
+        prepared.push(CompletionEdit { range, text: move text, snippet: move snippet, is_main: at == 0 })
+    }
+    prepared.sort_by { a, b => compare_text_positions(b.range.start, a.range.start) }
+    move prepared
+}
+
+priv fn apply_completion_edits(
+    mut editor: Editor,
+    edits: [CompletionEdit],
+    commit_character: Option<red.config.CommitCharacter>
+) needs { ActionServices } {
+    let id = current_buffer(editor.documents).id()
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        let index = active_index(target.documents)
+        let resume = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+        begin_transaction(mut target.documents.buffers[index], target.screen, "apply completion")
+        let cursor = replace_completion(mut target, index, edits)
+        move_insert_cursor(mut target, cursor)
+        if commit_character is .Some(typed) { insert_commit_character(mut target, index, typed.value) }
+        commit_insert(mut target.documents, target.screen, true)
+        resume_insert_transaction(mut target.documents.buffers[index], target.screen, target.input.mode, resume)
+    }
+}
+
+/// Returns where typing goes on: at the first place of a snippet, at its end, or behind the text.
+priv fn replace_completion(
+    mut editor: Editor,
+    index: u64,
+    edits: [CompletionEdit]
+) -> red.text.undo.TextPosition {
+    let cursor: Option<red.text.undo.TextPosition> = .None
+    for edit in edits {
+        let _ = replace_range(
+            mut editor.documents.buffers[index], mut editor.marks, mut editor.screen, edit.range, edit.text
+        )
+        if edit.is_main {
+            let offset = edit.text.char_count()
+            if edit.snippet is .Some(snippet) {
+                start_snippet(mut editor.marks, editor.documents.buffers[index], edit.range.start, snippet)
+                if !snippet.placeholders.is_empty() { offset = snippet.placeholders[0].start }
+                else if snippet.final_cursor is .Some(end) { offset = end }
+            }
+            cursor = .Some(offset_text_position(edit.range.start, edit.text, offset))
+        } else if cursor is .Some(position) {
+            cursor = .Some(transform_text_position_after_edit(position, edit.range, edit.text))
+        }
+    }
+    let assert .Some(position) = cursor
+    position
+}
+
+/// Behind the whole snippet. The first place stays selected.
+priv fn insert_commit_character(
+    mut editor: Editor,
+    index: u64,
+    character: std.text.Char
+) needs { red.filetype.Callback } {
+    let selected = selected_snippet_range(editor.documents, editor.input.mode, editor.marks).is_some()
+    if selected && editor.marks.snippet is .Some(snippet) {
+        let end = editor.documents.buffers[index].char_idx_to_position(snippet.final_cursor)
+        move_insert_cursor(mut editor, end)
+    }
+    let place = cursor_text_position(editor.documents, editor.screen)
+    let _ = replace_range(
+        mut editor.documents.buffers[index], mut editor.marks, mut editor.screen,
+        red.text.undo.TextRange.insertion(place), std.text.from_scalar(character)
+    )
+    move_insert_cursor(mut editor, red.text.undo.TextPosition.new(place.line, place.character + 1))
+    if selected_snippet_range(editor.documents, editor.input.mode, editor.marks) is .Some(range) {
+        move_insert_cursor(mut editor, range.start)
+    }
+}
+
+priv fn move_insert_cursor(
+    mut editor: Editor,
+    position: red.text.undo.TextPosition
+) needs { red.filetype.Callback } {
+    move_after_edit(
+        editor.documents, editor.settings, mut editor.syntax, mut editor.layout, mut editor.screen,
+        editor.input.mode, position, true
+    )
+}
+
+/// The server does the rest, usually with an edit of its own.
+priv fn execute_server_command(
+    mut editor: Editor,
+    command: red.lsp.Command,
+    source: Option<red.lsp.LspRequestSource>
+) needs { std.sys.Clock } fails { red.lsp.LspError } {
+    let params = std.json.object()
+    params.push("command", .Str(command.command.clone()))
+    let arguments: Vec<std.json.Value> = command.arguments.clone() ?? []
+    params.push("arguments", .List(move arguments.items))
+    let target: red.lsp.Target = if source is .Some(server) { .Source(server.clone()) }
+        else if known_uri(editor.servers, current_buffer(editor.documents)) is .Some(uri) { .File(server_file(uri.to_owned())) }
+        else { .First }
+    let call = red.lsp.Call { method: "workspace/executeCommand", params: params.finish() }
+    let _ = editor.servers.manager.send_request(target, move call, task_owner(.RunCommand))?
+}
