@@ -1,0 +1,219 @@
+// What the agent hears about the place where the user works. From src/editor.rs.
+namespace red.editor
+
+/// Lines around the cursor, on each side, if nothing is selected.
+priv const CONTEXT_LINES: u64 = 40
+priv const MAX_CONTEXT_CHARACTERS: u64 = 40_000
+priv const MAX_CONTEXT_PROBLEMS: u64 = 20
+priv const NO_FILE_URI: str = "red-buffer://active"
+
+/// The first and last line that the context has.
+@derive(Copy)
+priv struct ContextLines {
+    priv start: u64
+    priv end: u64
+    priv kind: view str
+}
+
+/// The text around the cursor or in the selection, with its problems. It leaves out files that an agent mustn't see.
+priv fn agent_context_payload(editor: Editor) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let buffer = current_buffer(editor.documents)
+    let root = if editor.agents.root is .Some(root) { root.clone() } else {
+        red.system.utils.get_workspace_path()
+    }
+    let path: Option<std.path.OsPath> = .None
+    if buffer.file is .Some(file) {
+        path = try red.system.utils.absolutize_file_path(std.path.OsPath.from_str(file))
+    }
+    let file = "[No Name]"
+    if path is .Some(full) {
+        let name = full.to_str_lossy()
+        file = statusline_strip_prefix(name, root) ?? name
+        if omitted_reason(full, root) is .Some(reason) {
+            let text = "Editor context omitted: the active file is $reason."
+            return omitted_context(editor, file, move text, "context omitted ($reason)")
+        }
+    }
+    let lines = context_lines(editor)
+    let source = selected_text(editor.documents, editor.input.mode, editor.selection)
+        ?? buffer.line_range_contents(lines.start, lines.end + 1)
+    if source.contains("\0") {
+        let text = "Editor context omitted: the active buffer contains binary data."
+        return omitted_context(editor, file, move text, "context omitted (binary data)")
+    }
+    let shown = red.text.unicode_utils.truncate_chars(source, MAX_CONTEXT_CHARACTERS)
+    let truncated = shown.len() < source.len()
+    let uri = (buffer_uri(editor.documents) catch { Error { .. } => .None }) ?? NO_FILE_URI
+    let problems = context_problems(editor.servers.reports, uri, lines)
+    plugin_object([
+        ("cursor", context_cursor(editor)),
+        ("diagnostics", plugin_list([problem_payload(problem) for problem in problems])),
+        ("dirty", .Bool(buffer.is_dirty())),
+        ("file", .Str(file.clone())),
+        ("included", .Bool(true)),
+        ("range", plugin_object([
+            ("end_line", plugin_number(lines.end + 1)), ("start_line", plugin_number(lines.start + 1)),
+        ])),
+        ("summary", .Str("$file:${lines.start + 1}-${lines.end + 1} (${lines.kind})")),
+        ("text", .Str(context_text(editor, file, lines, problems, shown, truncated))),
+        ("truncated", .Bool(truncated)),
+        ("uri", .Str(move uri)),
+    ])
+}
+
+/// The answer to a tool call that asks for the editor's state, or changes only that.
+priv fn agent_editor_state(editor: Editor) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    let context = agent_context_payload(editor)
+    let included = json_is_true(context, "included")
+    let buffer = current_buffer(editor.documents)
+    let line = buffer_line(editor.screen)
+    let character = plugin_lsp_character(buffer, line, window(editor.screen).cx, true)
+    let file: std.json.Value = .Null
+    if included && context.get_view("file") is .Some(name) { file = name.to_owned() }
+    plugin_object([
+        // No annotations before red/editor/inline is there.
+        ("annotations", plugin_object([("current", .Null), ("visible_count", plugin_number(0))])),
+        ("context", move context),
+        ("cursor", plugin_object([("character", plugin_number(character)), ("line", plugin_number(line))])),
+        ("dirty", .Bool(buffer.is_dirty())),
+        ("file", move file),
+        ("mode", .Str(agent_mode_name(editor.input.mode))),
+        ("ok", .Bool(true)),
+        ("revision", plugin_number(buffer.revision())),
+        ("selection", selection_payload(editor, included)),
+        ("windows", agent_windows(editor)),
+    ])
+}
+
+/// Why an agent mustn't see this file, if so.
+priv fn omitted_reason(path: std.path.OsPath, root: std.path.OsPath) -> Option<view str> needs { std.sys.Fs } {
+    let escapes = if real_directory(path) is .Some(real) && real_directory(root) is .Some(real_root) {
+        statusline_strip_prefix(real, std.path.OsPath.from_str(real_root)).is_none()
+    } else {
+        false
+    }
+    if escapes || statusline_strip_prefix(path.to_str_lossy(), root).is_none() { return .Some("outside the workspace") }
+    if red.system.workspace_access.agent_context_path_is_sensitive(path) { return .Some("a sensitive file") }
+    if red.system.workspace_access.agent_context_path_is_ignored(path, root, false) { return .Some("an ignored file") }
+    .None
+}
+
+priv fn omitted_context(editor: Editor, file: str, move text: str, summary: str) -> std.json.Value {
+    plugin_object([
+        ("cursor", context_cursor(editor)), ("file", .Str(file.clone())), ("included", .Bool(false)),
+        ("summary", .Str(summary.clone())), ("text", .Str(move text)), ("uri", .Str("red-buffer://omitted")),
+    ])
+}
+
+priv fn context_cursor(editor: Editor) -> std.json.Value {
+    plugin_object([
+        ("column", plugin_number(window(editor.screen).cx + 1)),
+        ("line", plugin_number(buffer_line(editor.screen) + 1)),
+    ])
+}
+
+priv fn context_lines(editor: Editor) -> ContextLines {
+    if editor.selection.selection is .Some(rect) {
+        return ContextLines {
+            start: std.num.min(rect.y0, rect.y1), end: std.num.max(rect.y0, rect.y1), kind: "selection"
+        }
+    }
+    let line = buffer_line(editor.screen)
+    let end = std.num.min(line + CONTEXT_LINES, current_buffer(editor.documents).len())
+    ContextLines { start: line.saturating_sub(CONTEXT_LINES), end, kind: "excerpt" }
+}
+
+priv fn context_problems(reports: DiagnosticReports, uri: str, lines: ContextLines) -> Vec<red.lsp.Diagnostic> {
+    let .Some(document) = document_reports(reports, .Some(uri)) else { return [] }
+    let found: Vec<red.lsp.Diagnostic> = []
+    for problem in document.merged {
+        if found.len() == MAX_CONTEXT_PROBLEMS { break }
+        if problem.range.start.line <= lines.end && problem.range.end.line >= lines.start { found.push(problem.clone()) }
+    }
+    found
+}
+
+priv fn problem_payload(problem: red.lsp.Diagnostic) -> std.json.Value {
+    plugin_object([
+        ("line", plugin_number(problem.range.start.line + 1)),
+        ("message", .Str(problem.message.clone())),
+        ("severity", if problem.severity is .Some(severity) { .Str(severity_name(severity)) } else { .Null }),
+    ])
+}
+
+/// The context as the model reads it.
+priv fn context_text(
+    editor: Editor, file: str, lines: ContextLines, problems: [red.lsp.Diagnostic], source: str, truncated: bool
+) -> str {
+    let (line, column) = (buffer_line(editor.screen) + 1, window(editor.screen).cx + 1)
+    let unsaved = if current_buffer(editor.documents).is_dirty() { " (unsaved)" } else { "" }
+    let text = "Active file: $file\nCursor: line $line, column $column\nContext: ${lines.kind} lines ${lines.start + 1}-${lines.end + 1}$unsaved\n"
+    if !problems.is_empty() { text.push("Diagnostics:\n") }
+    for problem in problems {
+        let severity = if problem.severity is .Some(known) { severity_name(known) } else { "Diagnostic" }
+        text.push("- line ${problem.range.start.line + 1} $severity: ${problem.message}\n")
+    }
+    text.push("\n--- editor context ---\n")
+    text.push(source)
+    if truncated { text.push("\n--- context truncated ---") }
+    text
+}
+
+priv fn selection_payload(editor: Editor, included: bool) -> std.json.Value {
+    let .Some(rect) = editor.selection.selection else { return .Null }
+    let buffer = current_buffer(editor.documents)
+    let position = position_payload(buffer, rect.y0, rect.x0)
+    let kind = match editor.input.mode {
+        .VisualLine => "line",
+        .VisualBlock => "block",
+        _ => "character",
+    }
+    let text: Option<str> = .None
+    if included { text = selected_text(editor.documents, editor.input.mode, editor.selection) }
+    plugin_object([
+        ("end", position_payload(buffer, rect.y1, rect.x1.saturating_add(1))),
+        ("kind", .Str(kind)),
+        ("start", move position),
+        ("text", if text is .Some(selected) { .Str(selected.clone()) } else { .Null }),
+    ])
+}
+
+priv fn position_payload(buffer: red.text.buffer.Buffer, line: u64, column: u64) -> std.json.Value {
+    plugin_object([
+        ("character", plugin_number(plugin_lsp_character(buffer, line, column, true))), ("line", plugin_number(line)),
+    ])
+}
+
+/// The windows with files that the agent may see.
+priv fn agent_windows(editor: Editor) -> std.json.Value needs { std.sys.Fs } {
+    let shown: Vec<std.json.Value> = []
+    for pane in plugin_windows(editor) {
+        if editor.agents.root is .Some(root) {
+            let .Some(file) = pane.file else { continue }
+            if (try red.system.workspace_access.resolve_agent_tool_path(root, file)).is_err() { continue }
+        }
+        shown.push(plugin_window_payload(pane))
+    }
+    plugin_list(move shown)
+}
+
+priv fn agent_mode_name(mode: red.editing.Mode) -> str {
+    match mode {
+        .Normal => "normal",
+        .Insert => "insert",
+        .Command => "command",
+        .Search => "search",
+        .Visual => "visual",
+        .VisualLine => "visualline",
+        .VisualBlock => "visualblock",
+    }
+}
+
+priv fn severity_name(severity: red.lsp.DiagnosticSeverity) -> str {
+    match severity {
+        .Error => "Error",
+        .Warning => "Warning",
+        .Information => "Information",
+        .Hint => "Hint",
+    }
+}

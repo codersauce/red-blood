@@ -14,6 +14,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** press `gd` in a file without a language server, such as a text file, or while the server refuses to answer. From then on, `Ctrl-O` and `Ctrl-I` do nothing in any file until red restarts, because red keeps them for after the answer. A later `gd` that works doesn't help. No text is lost.
 - **Fix:** `tools/recorder/red-jumps.patch`: wait only for requests with a number, and count an error as an answer. Confirmed with the recordings `a_definition_without_a_server` and `a_definition_that_fails`. The port doesn't have the problem.
 
+### red 0.17.0: `:w ~name/file` and a deleted starting folder end the editor
+
+- **Where:** `src/editor/save.rs:879` for `:w` and `:saveas`. The error of a path that can't be resolved goes all the way up and ends red.
+- **What happens:** you type `:w ~bob/x`, with the home folder of somebody else. red ends with `Error: unsupported home path "~bob/x"`, also with unsaved text. `:w new.txt` and `Ctrl-P` do the same after the folder that red was started in has been deleted.
+- **Status:** confirmed with the installed red in an empty home. `red --resume` brought the text back.
+- **The port** shows the message and stays open.
+
 ### red 0.17.0: starting a detached session again after a crash deletes its unsaved text
 
 - **Where:** `src/startup.rs:91`. The owner of `--detach=NAME` always keeps its recovery data in `sessions/detached-NAME`. A normal editor gets a new folder each time.
