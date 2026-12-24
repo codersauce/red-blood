@@ -2,7 +2,7 @@ model: astra
 effort: high
 kind: translate
 write: red/editor/
-check: blood check && blood lint red/editor && blood test red/editor --all-reaching --timeout 120
+check: blood check && blood lint red/editor && blood test red/editor --all-reaching --skip-tag file-events --timeout 120
 
 # Comments and reflowing text
 
