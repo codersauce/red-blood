@@ -1,0 +1,210 @@
+// Several conversations with Claude at once, and what red refuses. The plays belong to scripted_tests.blood.
+namespace red.providers
+
+test "only one window goes on with a conversation" { provide { std.sys.Host, std.os.Libc } { with_claude(.Lock)? } }
+
+priv fn two_windows(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    // red still reads what was said before.
+    let first = scripted_claude(work)
+    first.run(saved_claude(work), 0)?
+    assert refused_claude(mut first, saved_claude(work)) == "Claude conversation is already open"
+    let second = scripted_claude(work)
+    second.run(saved_claude(work), 0)?
+    assert second.next_event() == .Some(.Session(.RestoreFailed {
+        requested: session_id(SAVED_CONVERSATION), message: "Claude conversation is open in another Red window"
+    }))
+    first.shutdown()
+    second.run(saved_claude(work), 0)?
+    assert second.next_event().is_none()
+    second.shutdown()
+    assert script.with({ state => state.started.is_empty() })
+}
+
+test "closing a conversation ends its turn, its questions and its program" {
+    provide { std.sys.Host, std.os.Libc } { with_claude(.Close)? }
+}
+
+priv fn closing_ends_everything(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    let session = opened_claude(script, mut backend, work)?
+    let edit = asks_claude_edit(script, mut backend, session)?
+    backend.run(wants_model(session, 7), 0)?
+    backend.run(.Close { session: session.clone() }, 0)?
+    assert !backend.is_tool_live(edit) && !backend.is_connected(session)
+    assert script.with({ state => state.released.contains(2) })
+    assert backend.next_event() == .Some(.Reply {
+        id: red.agent.QueryId { number: 7 }, kind: .SetModel, result: .Err("Claude conversation closed")
+    })
+    let .Some(.Turn(last)) = backend.next_event() else { fail .Gone("no end") }
+    assert last.session == session && last.kind == .StopRequested
+    assert backend.next_event().is_none()
+    // It's fine to close it twice, and a late answer goes nowhere.
+    backend.run(.Close { session }, 0)?
+    backend.answer_tool(edit, .Ok(.Bool(true)))
+    assert !backend.has_events()
+}
+
+test "one lost conversation leaves the others alone" { provide { std.sys.Host, std.os.Libc } { with_claude(.Alone)? } }
+
+priv fn a_loss_stays_alone(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    let first = opened_claude(script, mut backend, work)?
+    let second = opened_claude(script, mut backend, work)?
+    let edit = asks_claude_edit(script, mut backend, second)?
+    // The programs count from 1, and each conversation needs two.
+    script.with { state => state.speaker = 2 }
+    does(script, .Closed { stream: .Stdout, error: .None, leader: .None })
+    let _ = backend.advance(0)
+    assert backend.has_events()
+    let ended = red.agent.Command.Prompt {
+        session: first.clone(), turn: red.agent.TurnId { uuid: std.Uuid.nil() },
+        prompt: red.agent.Prompt { text: "x", context: .None, recap: .None }
+    }
+    assert refused_claude(mut backend, move ended) == "Claude Code exited before receiving the prompt"
+    assert backend.next_event() == .Some(lost_claude(first, CLAUDE_GONE))
+    assert backend.next_event().is_none()
+
+    assert backend.is_connected(second) && backend.is_tool_live(edit)
+    backend.answer_tool(edit, .Ok(.Bool(true)))
+    let _ = backend.advance(0)
+    assert written_kinds(script) == ["control_response"]
+    assert backend.next_event() is .Some(.Turn(red.agent.TurnEvent { kind: .Activity(.ToolFinished(_)), .. }))
+}
+
+test "what red refuses before it starts Claude" { provide { std.sys.Host, std.os.Libc } { with_claude(.Refusals)? } }
+
+priv fn claude_refuses(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    let other = std.path.OsPath.from_str(std.path.join(work, "other"))
+    let untrusted = "Claude Code has not trusted this workspace. No prompt was sent."
+    assert refused_claude(mut backend, .NewSession { cwd: other, model: .None }) == untrusted
+    assert !backend.is_running()
+    let models = red.agent.Command.Ask { id: red.agent.QueryId { number: 1 }, query: .ListModels }
+    assert refused_claude(mut backend, move models) == "No Claude workspace is active"
+    // A folder in a trusted one is trusted, but it's another workspace.
+    let inner = std.path.OsPath.from_str(std.path.join(work, "w/src"))
+    backend.run(.Ensure { root: workspace(work) }, 0)?
+    let differs = "Claude session root differs from the active workspace"
+    assert refused_claude(mut backend, .NewSession { cwd: inner, model: .None }) == differs
+    let missing = std.path.OsPath.from_str(std.path.join(work, "missing"))
+    assert refused_claude(mut backend, .Ensure { root: missing }) == "No such file or directory (os error 2)"
+
+    let foreign = red.agent.SavedSession {
+        backend: .Codex, session: session_id(SAVED_CONVERSATION), contract: .None, model: .None
+    }
+    let older = red.agent.SavedSession {
+        backend: .Claude, contract: .Some(red.agent.ContractStamp { value: 1 }), ..foreign.clone()
+    }
+    let odd = red.agent.SavedSession { backend: .Claude, session: session_id("../x"), ..foreign.clone() }
+    for saved in [foreign, older, odd] {
+        let restore = red.agent.Command.Restore { cwd: workspace(work), saved: saved.clone() }
+        assert refused_claude(mut backend, move restore) == "Claude Code cannot resume this conversation"
+    }
+    assert script.with({ state => state.started.is_empty() })
+
+    backend.run(another_claude(work), 0)?
+    assert refused_claude(mut backend, stop_of(session_id("x"))) == NOT_CONNECTED
+    backend.shutdown()
+    let session = opened_claude(script, mut backend, work)?
+    let _ = asks_claude_edit(script, mut backend, session)?
+    let again = red.agent.Command.Prompt {
+        session, turn: red.agent.TurnId { uuid: std.Uuid.nil() },
+        prompt: red.agent.Prompt { text: "x", context: .None, recap: .None }
+    }
+    assert refused_claude(mut backend, move again) == "Claude Code is still finishing the previous turn"
+}
+
+test "questions about models share one start of Claude" {
+    provide { std.sys.Host, std.os.Libc } { with_claude(.Models)? }
+}
+
+priv fn questions_share_a_start(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    backend.run(model_question(1, .DefaultModel { cwd: workspace(work) }), 0)?
+    backend.run(model_question(2, .ListModels), 0)?
+    let _ = backend.advance(0)
+    ends(script, .Some(.Code(1)))
+    // Only the first question hears of the failure. The second one starts Claude again.
+    let _ = backend.advance(0)
+    assert backend.next_event() == .Some(.Reply {
+        id: red.agent.QueryId { number: 1 }, kind: .DefaultModel, result: .Err(CLAUDE_TOO_OLD.clone())
+    })
+    assert backend.next_event().is_none()
+    let _ = backend.advance(0)
+    tells_version(script)
+    let _ = backend.advance(0)
+    does(script, .Started)
+    tells_settings(script)
+    while backend.advance(0) {}
+    assert backend.next_event() is .Some(.Reply { kind: .ListModels, result: .Ok(.Model(.Catalog(_))), .. })
+    let last = script.with { state => state.started[state.started.len() - 1].clone() }
+    assert last.contains("--no-session-persistence") && last.contains("--restricted")
+    assert script.with({ state => state.started.len() }) == 3 && script.with({ state => state.released.len() }) == 3
+    // The answer stays good.
+    backend.run(model_question(3, .DefaultModel { cwd: workspace(work) }), 0)?
+    let _ = backend.advance(0)
+    assert backend.next_event() is .Some(.Reply { kind: .DefaultModel, result: .Ok(.Model(.Default(_))), .. })
+    assert script.with({ state => state.started.len() }) == 3
+
+    backend.shutdown()
+    backend.run(model_question(4, .DefaultModel { cwd: workspace(work) }), 0)?
+    let _ = backend.advance(0)
+    assert backend.deadline() == .Some(30 * SECOND)
+    let _ = backend.advance(30 * SECOND)
+    assert backend.next_event() == .Some(.Reply {
+        id: red.agent.QueryId { number: 4 }, kind: .DefaultModel, result: .Err("Claude Code query timed out")
+    })
+}
+
+priv fn model_question(number: i64, move query: red.agent.Query) -> red.agent.Command {
+    .Ask { id: red.agent.QueryId { number }, query: move query }
+}
+
+test "a list of conversations may take 30 seconds" { provide { std.sys.Host, std.os.Libc } { with_claude(.Lookup)? } }
+
+priv fn lookup_takes_too_long(work: str) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    backend.run(model_question(1, .ListSessions(red.agent.SessionQuery {
+        cwd: workspace(work), r#scope: .Red, query: "", exclude_session_id: .None, search_contents: true
+    })), 0)?
+    let _ = backend.advance(30 * SECOND - 1)
+    assert backend.next_event().is_none() && backend.deadline() == .Some(30 * SECOND)
+    let _ = backend.advance(30 * SECOND)
+    assert backend.next_event() == .Some(.Reply {
+        id: red.agent.QueryId { number: 1 }, kind: .ListSessions, result: .Err("Claude Code query timed out")
+    })
+}
+
+test "a prompt waits for room in the pipe" { provide { std.sys.Host, std.os.Libc } { with_claude(.Full)? } }
+
+priv fn claude_reads_slowly(
+    script: Mutex<ScriptedPrograms>, work: str
+) needs { ClaudePlayNeeds } fails { red.agent.AgentError } {
+    let backend = scripted_claude(work)
+    let session = opened_claude(script, mut backend, work)?
+    script.with { state => state.full = true }
+    backend.run(.Prompt {
+        session: session.clone(), turn: red.agent.TurnId { uuid: std.Uuid.nil() },
+        prompt: red.agent.Prompt { text: "x", context: .None, recap: .None }
+    }, 0)?
+    let _ = backend.advance(0)
+    // Room in the pipe wakes the editor, so nothing has to be tried again and again.
+    assert written_kinds(script).is_empty() && backend.deadline().is_none()
+    script.with { state => state.full = false }
+    does(script, .Written(3))
+    let _ = backend.advance(0)
+    assert written_kinds(script) == ["user"]
+    does(script, .InputFailed(.TimedOut))
+    let _ = backend.advance(0)
+    assert backend.next_event() == .Some(lost_claude(session, "Claude input timed out"))
+}

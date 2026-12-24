@@ -1,0 +1,129 @@
+// How much a conversation with Claude may hold, which takes too much to record. From src/claude/session.rs:480,
+// src/claude/native.rs:95 and src/claude/history.rs:14.
+namespace red.providers
+
+priv const ABOUT: str = "'session_id':'s'"
+
+/// A conversation in the middle of a turn. Claude may use Bash and red's tools.
+priv fn answering_claude() -> ClaudeSession needs { AgentFiles, std.r#test.Asserts } {
+    let info = red.agent.ModelInfo { model: "m", provider: .None, effort: .None }
+    let session = ClaudeSession.new("s", std.path.OsPath.from_str("/w"), false, info, 1, 0)
+    let turn = red.agent.TurnId { uuid: std.Uuid.nil() }
+    session.run(.Prompt {
+        session: session_id("s"), turn, prompt: red.agent.Prompt { text: "x", context: .None, recap: .None }
+    })
+    let needed = "'capabilities':['interrupt_receipt_v1','interrupt_cancel_queued_v1']"
+    let server = "'mcp_servers':[{'name':'red','source':'sdk','status':'connected'}]"
+    let tools = "'tools':['Bash','mcp__red__read_file']"
+    assert hears(mut session, "{'type':'system','subtype':'init',$ABOUT,$needed,$server,$tools}").is_none()
+    assert hears(mut session, "{'type':'user','isReplay':true,'uuid':'${turn.text()}',$ABOUT}").is_none()
+    session
+}
+
+/// Why the conversation can't go on after this message.
+priv fn hears(mut session: ClaudeSession, message: str) -> Option<str> needs { AgentFiles } {
+    session.receive(parsed(message)) catch { ClaudeFault { message: reason } => return .Some(reason) }
+    .None
+}
+
+priv fn says_text(mut session: ClaudeSession, text: str) -> Option<str> needs { AgentFiles } {
+    hears(mut session, "{'type':'assistant',$ABOUT,'message':{'content':[{'type':'text','text':'$text'}]}}")
+}
+
+priv fn offers(mut session: ClaudeSession, id: str, input: str) -> Option<str> needs { AgentFiles } {
+    let block = "{'type':'tool_use','id':'$id','name':'Bash','input':$input}"
+    hears(mut session, "{'type':'assistant',$ABOUT,'message':{'content':[$block]}}")
+}
+
+/// The tool is over, so its id only counts as used.
+priv fn finishes(mut session: ClaudeSession, id: str) -> Option<str> needs { AgentFiles } {
+    let block = "{'type':'tool_result','tool_use_id':'$id','content':'ok'}"
+    hears(mut session, "{'type':'user',$ABOUT,'message':{'content':[$block]}}")
+}
+
+test "an answer may have 4 MiB" {
+    provide { FilesNever } {
+        let session = answering_claude()
+        // Two line breaks stand between two parts.
+        assert says_text(mut session, "x".repeat(MAX_ANSWER_BYTES - 3)).is_none()
+        assert says_text(mut session, "x").is_none()
+        assert says_text(mut session, "") == .Some("Claude answer exceeds the text limit")
+    }
+}
+
+test "a turn may use 4096 tools, and 32 of them at once" {
+    provide { FilesNever } {
+        let session = answering_claude()
+        for i in 0..4096 {
+            assert offers(mut session, "t$i", "{'command':'ls'}").is_none()
+            assert finishes(mut session, "t$i").is_none()
+        }
+        assert offers(mut session, "one more", "{'command':'ls'}") == .Some("Too many Claude tool calls")
+
+        let busy = answering_claude()
+        for i in 0..32 { assert offers(mut busy, "t$i", "{'command':'ls'}").is_none() }
+        assert offers(mut busy, "one more", "{'command':'ls'}") == .Some("Too many Claude tool calls")
+
+        let odd = answering_claude()
+        assert offers(mut odd, "t".repeat(256), "{}").is_none()
+        assert offers(mut odd, "t".repeat(257), "{}") == .Some("Too many Claude tool calls")
+    }
+}
+
+/// Whether the question reaches the user.
+priv fn asks_user(mut session: ClaudeSession, id: str, input: str) -> bool needs { AgentFiles, std.r#test.Asserts } {
+    assert offers(mut session, id, input).is_none()
+    let request = "{'subtype':'can_use_tool','tool_name':'Bash','tool_use_id':'$id','input':$input}"
+    assert hears(mut session, "{'type':'control_request','request_id':'$id',$ABOUT,'request':$request}").is_none()
+    session.tools.next_request().is_some()
+}
+
+test "a question has at most 16 KiB, so that the user can read all of it" {
+    provide { FilesNever } {
+        let session = answering_claude()
+        let around = "Allow Claude Code to use Bash once?\n{\"command\":\"\"}\nWorkspace \"/w\"".len()
+        assert asks_user(mut session, "t1", "{'command':'${"x".repeat(MAX_QUESTION_BYTES - around)}'}")
+        assert !asks_user(mut session, "t2", "{'command':'${"x".repeat(MAX_QUESTION_BYTES - around + 1)}'}")
+    }
+}
+
+test "red reads the last 4 MiB of a transcript" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("red-long-transcript")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let work = std.sys.Fs.resolve(folder.path())?
+        make_work_folders(work)?
+        write_claude_settings(work)?
+        let project = std.path.join(work, "claude/projects/${project_key(std.path.join(work, "w"))}")
+        let path = std.path.join(project, "$SAVED_CONVERSATION.jsonl")
+        let short = std.sys.Fs.read_text(path)?
+        let line = short.lines()[0].replace("\"u1\"", "\"long\"").replace("Question", "x".repeat(1024 * 1024))
+        std.sys.write_text(path, "${"$line\n".repeat(5)}$short")?
+        let place = TranscriptPlace {
+            settings: std.path.OsPath.from_str(std.path.join(work, "claude")), root: workspace(work),
+            session: SAVED_CONVERSATION
+        }
+        let assert .Ok(history) = try read_transcript(place)
+        assert history.truncated && history.turns.len() == 4
+        assert history.turns[3].id == .Some("u1") && history.turns[3].items.len() == 2
+    }
+}
+
+test "a long workspace path is found by the start of its project's name" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("red-long-path")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let settings = std.path.OsPath.from_str(folder.path())
+        let root = std.path.OsPath.from_str("/${"é😀".repeat(80)}")
+        let key = project_key(root.to_str_lossy())
+        // A character beyond 16 bits counts twice, as in JavaScript.
+        assert key == "-".repeat(241)
+        let projects = std.path.join(folder.path(), "projects")
+        std.sys.Fs.make_dir_all(projects)?
+        assert (try project_folder(settings, root)) == .Err(.Other("Claude Code project not found"))
+        std.sys.Fs.make_dir_all(std.path.join(projects, "${key[..200]}-hash"))?
+        assert (try project_folder(settings, root)) == .Ok(std.path.join(projects, "${key[..200]}-hash"))
+        std.sys.Fs.make_dir_all(std.path.join(projects, "${key[..200]}-other"))?
+        assert (try project_folder(settings, root)) == .Err(.Other("Ambiguous Claude Code project"))
+    }
+}
