@@ -1,17 +1,17 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 16:00.
+On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main`, all merges and pushes. Last updated 2026-12-24, 15:57.
 
-**Ready to merge: a833daf2.** On top of `main` at 5785006b, still on Blood 0.0.20. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, packages that load at startup, plugins that are programs of their own, and two fixes for detached sessions.
+**Ready to merge:** nothing until `main` is on Blood 0.0.22. Agreed with the first session: that goes first, then I merge `main`, check on macOS and Linux, and hand over one commit. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, packages that load at startup, plugins that are programs of their own, keys that wait for them, and two fixes for detached sessions.
 
-- On this Mac everything passes: check, lint, build, all recordings and `tools/check-sessions`. Ten tests failed while the load was over 80. Alone, all of them pass.
-- On Linux I last ran 1b1e15a6: all 839 tests of `red/editor` pass. Four tests elsewhere ran into their time limit under load and still have to run alone there. The next full run on Linux is for fb2e7688.
+- On Blood 0.0.20, everything in a833daf2 passes on this Mac: check, lint, build, all recordings and `tools/check-sessions`. Ten tests failed while the load was over 80. Alone, all of them pass.
+- On Linux I last ran 1b1e15a6: all 839 tests of `red/editor` pass. Four tests elsewhere ran into their time limit under load and still have to run alone there. The next run on Linux waits until the first session's is through.
 
 **Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
 
-**Now:** fb2e7688, checked right now. The rest of a key, a count, a macro and `.` wait until a plugin's program has answered. All 19 new recordings match, and ten scenes in a real terminal look the same as in Rust red.
+**Now:** fb2e7688 is written. The rest of a key, a count, a macro and `.` wait until a plugin's program has answered. All 19 new recordings match, and ten scenes in a real terminal look the same as in Rust red.
 
-**Next:** move to Blood 0.0.22 once `main` has it, then colors after languages reload, and the screens for packages.
+**Next:** move to Blood 0.0.22 once `main` has it. Then the package manager: its list, its questions and its results. Colors after languages reload belong to the second session's `phase-6-reload`.
 
 ## Files I'm changing
 
