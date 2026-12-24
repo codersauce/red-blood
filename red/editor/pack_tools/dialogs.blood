@@ -1,0 +1,245 @@
+// Staged packages and choices of language tools, from src/editor/pack_tools.rs.
+// Only the current dialog can confirm an operation, and closing a progress picker cancels it.
+namespace red.editor
+
+priv const PACKAGE_PROGRESS_PICKER: i32 = 9_105
+
+/// What the package screens remember for the session.
+@derive(Default)
+priv struct Packages {
+    /// Packs of the last catalog that arrived, by their ID.
+    priv catalog: std.BTreeMap<str, red.assets.plugin_contract.CatalogPackage>
+    /// Where that catalog came from. None before the first one arrives.
+    priv catalog_url: Option<str>
+    priv tools: ToolDialogs
+}
+
+@derive(Copy, Eq)
+priv enum ToolScope {
+    Active
+    Global
+    Project
+}
+
+impl Default for ToolScope {
+    fn default() -> ToolScope { .Active }
+}
+
+@derive(Default)
+priv struct ToolDialogs {
+    /// The number of the work that the progress picker waits for.
+    priv pending: Option<u64>
+    /// When the last daily check started.
+    priv daily: Option<u64>
+    /// Every new dialog raises it, so that an older one can't confirm anything.
+    priv generation: u64
+    priv group: str
+    priv servers_only: bool
+    /// The file that was open when the tools were looked up.
+    priv file: Option<str>
+    /// The workers hold a staged package that the user can still accept.
+    priv reviewing: bool
+    priv tools: Vec<red.language.Tool>
+    priv selected: u64
+    priv change: Option<red.language.Change>
+    priv scope: ToolScope
+    priv profile: u64
+    priv optional: Vec<str>
+    priv candidates: Vec<red.language.Candidate>
+    priv return_to_file: bool
+}
+
+priv fn no_packages() -> Packages { Packages.default() }
+
+/// Shows a progress picker while a worker prepares the next dialog.
+priv fn start_package_page(
+    mut editor: Editor,
+    title: str,
+    move task: PackageTask,
+    services: Services
+) needs { ActionServices } {
+    let .Some(work) = package_work(services) else { return }
+    editor.packages.tools.generation += 1
+    editor.packages.tools.reviewing = false
+    editor.packages.tools.change = .None
+    let number = editor.packages.tools.generation
+    editor.packages.tools.pending = .Some(number)
+    start_dialog_work(work, number, move task)
+    release_current_dialog_callbacks(mut editor, services)
+    let picker = red.ui.Picker.builder().title(title).id(PACKAGE_PROGRESS_PICKER).structured_items([]).busy(true)
+        .status("Esc to cancel").content_sized(62, 5).build(editor_picker_view(editor, services))
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+/// The user closed the progress picker, but its work hasn't ended yet.
+priv fn package_work_abandoned(editor: Editor) -> bool {
+    editor.packages.tools.pending.is_some() && plugin_picker_id(editor.dialogs) != .Some(PACKAGE_PROGRESS_PICKER)
+}
+
+/// First in every turn, as in Rust red.
+priv fn receive_package_pages(mut editor: Editor, services: Services) needs { ActionServices } {
+    let .Some(work) = services.plugin_work else { return }
+    check_tools_if_due(mut editor, work.packages, services.now.monotonic)
+    if package_work_abandoned(editor) { cancel_dialog_work(work.packages) }
+    while work.packages.pages.try_recv() is .Ok(reply) {
+        let PackagePageReply { number, page } = move reply
+        // Later work replaced this one.
+        if editor.packages.tools.pending != .Some(number) { continue }
+        let visible = !package_work_abandoned(editor)
+        editor.packages.tools.pending = .None
+        if finish_package_page(mut editor, move page, visible, services) { note_change(mut editor.changes, .Everything) }
+    }
+}
+
+priv fn finish_package_page(
+    mut editor: Editor,
+    move page: Option<Result<PackagePage, str>>,
+    visible: bool,
+    services: Services
+) -> bool needs { ActionServices } {
+    if visible {
+        release_current_dialog_callbacks(mut editor, services)
+        editor.dialogs.current_dialog = .None
+    }
+    let .Some(result) = move page else { return visible }
+    // Cancelling can come too late for the last step. What the change did counts then too, without a new dialog.
+    if result is .Ok(.Changed { return_to_file }) {
+        finish_tool_change(mut editor, return_to_file, visible, services)
+        return true
+    }
+    if !visible {
+        if result is .Ok(.Review(_)) { drop_package_review(services) }
+        return false
+    }
+    match move result {
+        .Ok(.Review(review)) => show_package_review(mut editor, review, services),
+        .Ok(.Tools { tools, setup }) => {
+            if editor.packages.tools.file != current_buffer(editor.documents).file { return true }
+            editor.packages.tools.tools = move tools
+            open_tool_results(mut editor, setup, services)
+        },
+        .Ok(.Candidates(found)) => {
+            if editor.packages.tools.file != current_buffer(editor.documents).file { return true }
+            editor.packages.tools.candidates = move found
+            show_tool_setup(mut editor, services)
+        },
+        .Ok(.Updates(tool)) => {
+            let selected = editor.packages.tools.selected
+            editor.packages.tools.tools[selected] = move tool
+            let generation = editor.packages.tools.generation
+            choose_tool(mut editor, generation, .Details, services)
+        },
+        .Ok(.Changed { .. }) => { assert false },
+        .Err(error) => set_routine_error(
+            mut editor.notifications, .Some("Language pack: $error"), services.now.monotonic
+        ),
+    }
+    true
+}
+
+priv fn finish_tool_change(
+    mut editor: Editor,
+    return_to_file: bool,
+    visible: bool,
+    services: Services
+) needs { ActionServices } {
+    if (try reload_package_languages(mut editor, services)) is .Err(error) {
+        let message = "Tool changed but reload failed: ${error.message}. Retry :languages reload."
+        report_issue(mut editor.notifications, "languages", message, services.now)
+        return
+    }
+    let tools: view ToolDialogs = editor.packages.tools
+    let message = if return_to_file { "Selected ${tools.tools[tools.selected].command}." }
+        else { "Tool changed. Language definitions reloaded." }
+    set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+    if return_to_file {
+        dismiss_server_setup(mut editor)
+    } else if visible {
+        let group = editor.packages.tools.group.clone()
+        let servers_only = editor.packages.tools.servers_only
+        let scope = editor.packages.tools.scope
+        inspect_tools(mut editor, group, servers_only, scope, false, services)
+    }
+}
+
+/// The second session's `reload_languages` takes this over once `phase-6-reload` is on `main`.
+priv fn reload_package_languages(
+    mut _editor: Editor,
+    _services: Services
+) needs { ActionServices } fails { Error } {
+    fail Error { message: "reloading languages isn't ported yet" }
+}
+
+priv fn review_package(mut editor: Editor, source: str, update: bool, services: Services) needs { ActionServices } {
+    if source.is_empty() {
+        set_routine_error(mut editor.notifications, .Some("Package source is empty"), services.now.monotonic)
+        return
+    }
+    start_package_page(mut editor, "Preparing package…", .Review { source: source.clone(), update }, services)
+}
+
+priv fn show_package_review(
+    mut editor: Editor,
+    review: ReviewedPackage,
+    services: Services
+) needs { ActionServices } {
+    let generation = editor.packages.tools.generation
+    let verb = if review.update { "Update" } else { "Install" }
+    let detail = escaped_text(review.source)
+    let choices: Vec<red.ui.ConfirmationChoice> = [red.ui.ConfirmationChoice.new(verb.clone(), .None, .Plugins(.PackageDecision(generation, .Some(true))))]
+    if review.grammar_count != 0 {
+        detail.push("\n\n$verb · ${review.approval_notice}\nSkip approval · Leave new grammars inactive.")
+        choices.push(red.ui.ConfirmationChoice.new(
+            "Skip approval", .None, .Plugins(.PackageDecision(generation, .Some(false)))
+        ))
+    }
+    let cancel = choices.len()
+    let selected: u64 = if review.grammar_count > 0 && review.preserve_unapproved { 1 } else { 0 }
+    choices.push(red.ui.ConfirmationChoice.new("Cancel", .None, .Plugins(.PackageDecision(generation, .None))))
+    release_current_dialog_callbacks(mut editor, services)
+    let question = red.ui.Confirmation.new_choices(
+        dialog_surface(editor), "$verb ${review.title}", move detail, move choices, selected, cancel,
+        services.now.monotonic
+    )
+    editor.dialogs.current_dialog = .Some(.Confirmation(move question))
+    editor.packages.tools.reviewing = true
+}
+
+/// None leaves the package as it is and removes the staged files.
+priv fn apply_package_review(mut editor: Editor, generation: u64, trust: Option<bool>, services: Services) {
+    if editor.packages.tools.generation != generation || !editor.packages.tools.reviewing { return }
+    editor.packages.tools.reviewing = false
+    let .Some(work) = package_work(services) else { return }
+    decide_package_review(work, trust)
+}
+
+priv fn drop_package_review(services: Services) {
+    let .Some(work) = package_work(services) else { return }
+    decide_package_review(work, .None)
+}
+
+/// The supplier's versions go into a cache that outlives this session. Off unless the config asks for it.
+priv fn check_tools_if_due(mut editor: Editor, work: PackageWork, now: u64) needs { std.sys.Env } {
+    if !editor.settings.config.updates.language_tools {
+        if editor.packages.tools.daily.take().is_some() { cancel_package_source(work.daily_check) }
+        return
+    }
+    if editor.packages.tools.daily is .Some(started) && now.saturating_sub(started) < DAY_SECONDS * 1_000_000_000 {
+        return
+    }
+    start_daily_check(work, .Daily {
+        directory: tool_directory(editor.settings), config: editor.settings.config.clone()
+    })
+    editor.packages.tools.daily = .Some(now)
+}
+
+/// Tool choices are kept next to the config.
+priv fn tool_directory(settings: Settings) -> std.path.OsPath needs { std.sys.Env } {
+    if settings.config_path.parent() is .Some(directory) { std.path.OsPath.from_bytes(directory) } else { red.config.Config.config_dir() }
+}
+
+/// One line that can't move the cursor, as str::escape_debug writes it.
+priv fn escaped_text(text: str) -> str {
+    let quoted = red.text.debug_string(text).replace("'", "\\'")
+    quoted[1..quoted.len() - 1].clone()
+}

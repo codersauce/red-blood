@@ -9,7 +9,8 @@ priv bundle PluginPathWorker = { std.sys.Fs, std.os.Libc }
 priv bundle PluginStatusWorker = { GitListing, std.tasks.Tasks }
 pub bundle PluginWorkers = {
     std.sys.Fs, std.os.Libc, red.plugin.filesystem.TrashHost, red.system.file_io.RenameSys,
-    red.system.children.Host
+    red.system.children.Host, std.sys.Clock, lua.Vm, red.syntax.highlighter.Queries,
+    red.lsp.grammar.ApprovalStorage
 }
 
 /// How often a running Git looks whether its request was cancelled.
@@ -65,6 +66,8 @@ pub struct PluginWork {
     priv trees: Mutex<red.system.workspace_paths.TreePathCache>
     priv git_cache: Mutex<GitStatusCache>
     priv pending_git: Mutex<Vec<PendingGitStatus>>
+    /// What the package screens ask for.
+    priv packages: PackageWork
 }
 
 priv enum PluginWorkReply {
@@ -80,20 +83,23 @@ pub fn PluginWork.new() -> PluginWork needs { std.sys.Env } {
         ignore_home: red.text.buffer.IgnoreHome.from_env(), home_trash: red.plugin.filesystem.home_trash(),
         trees: Mutex.new(move trees),
         git_cache: Mutex.new(GitStatusCache.default()),
-        pending_git: Mutex.new(Vec.new_linear<PendingGitStatus>())
+        pending_git: Mutex.new(Vec.new_linear<PendingGitStatus>()),
+        packages: new_package_work()
     }
 }
 
-/// The workers end after what they're doing. A running Git ends at once.
+/// The workers end after what they're doing. A running Git or download ends at once.
 pub fn PluginWork.shutdown(work: PluginWork) {
     work.files.close()
     work.paths.close()
     work.statuses.close()
     cancel_git_requests(work)
+    stop_package_work(work.packages)
 }
 
-pub fn PluginWork.close(move work: PluginWork) {
-    let PluginWork { files, paths, statuses, replies, trees, git_cache, pending_git, .. } = move work
+pub fn PluginWork.close(move work: PluginWork) needs { std.sys.Fs } {
+    let PluginWork { files, paths, statuses, replies, trees, git_cache, pending_git, packages, .. } = move work
+    close_package_work(move packages)
     std.sync.Channel.release(move files)
     std.sync.Channel.release(move paths)
     std.sync.Channel.close_drain(move statuses) { move job => close_status_job(move job) }
@@ -116,10 +122,30 @@ pub fn run_plugin_workers(
         let files = fork { run_plugin_files(work, waker) }
         let paths = fork { run_plugin_paths(work, waker) }
         let statuses = fork { run_plugin_statuses(work, children.service(), waker) }
+        let dialogs = fork { run_package_worker(work.packages.dialogs, work, children.service(), waker) }
+        let changes = fork { run_package_worker(work.packages.changes, work, children.service(), waker) }
+        let catalogs = fork { run_package_worker(work.packages.catalogs, work, children.service(), waker) }
+        let daily = fork { run_package_worker(work.packages.daily, work, children.service(), waker) }
         std.tasks.Task.join_ok(move files)
         std.tasks.Task.join_ok(move paths)
         std.tasks.Task.join_ok(move statuses)
+        std.tasks.Task.join_ok(move dialogs)
+        std.tasks.Task.join_ok(move changes)
+        std.tasks.Task.join_ok(move catalogs)
+        std.tasks.Task.join_ok(move daily)
     }
+}
+
+priv fn run_package_worker(
+    jobs: std.sync.Channel<PackageJob>,
+    work: PluginWork,
+    children: red.system.children.Service,
+    waker: tty.Waker
+) needs { PluginWorkers, std.tasks.Tasks, tty.WakeSys } {
+    // Reading the environment isn't safe on several threads.
+    provide {
+        std.sys.Env.Fixed(work.packages.environment.clone()), red.system.children.Programs.Shared(children)
+    } { serve_packages(jobs, work.packages, waker) }
 }
 
 /// Where trashed files go depends on the system. The environment was read before.
@@ -164,18 +190,20 @@ priv fn run_plugin_statuses(
 }
 
 /// Without workers, such as in a replay or a test of a plugin, the caller does what's waiting.
-pub fn PluginWork.run_waiting(work: PluginWork) needs { PluginFileWorker, PluginStatusWorker } {
+pub fn PluginWork.run_waiting(work: PluginWork) needs { PluginFileWorker, PluginStatusWorker, PackageWorker } {
     while work.files.try_recv() is .Ok(job) { run_file_job(work, job) }
     while work.paths.try_recv() is .Ok(job) { run_path_job(work, job) }
     while work.statuses.try_recv() is .Ok(job) {
         run_status_job(work, job)
         close_status_job(move job)
     }
+    run_waiting_packages(work.packages)
 }
 
 /// Nothing waits, neither work nor an answer.
 pub fn PluginWork.is_idle(work: PluginWork) -> bool {
     work.files.len() + work.paths.len() + work.statuses.len() + work.replies.len() == 0
+        && packages_are_idle(work.packages)
 }
 
 priv fn run_file_job(work: PluginWork, job: PluginFileJob) needs { PluginFileWorker } {

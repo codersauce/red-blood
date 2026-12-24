@@ -1,0 +1,228 @@
+// Slow work of the package screens, from src/editor/package_actions.rs and pack_tools.rs.
+// Rust red starts a task for each. Here each kind has a worker, so that a slow download doesn't hold up a dialog.
+// The editor alone sends jobs and takes answers.
+namespace red.editor
+
+priv bundle PackageWorker = {
+    red.plugin.Installation, red.language.Install, std.sys.Clock, std.sys.Env, std.tasks.Tasks
+}
+
+/// How often running work looks whether it was cancelled.
+priv const PACKAGE_CANCEL_CHECK_NS: u64 = 50_000_000
+
+/// What a dialog waits for. Closing its progress picker cancels it.
+priv enum PackagePage {
+    Review(ReviewedPackage)
+    Tools { tools: Vec<red.language.Tool>, setup: bool }
+    Candidates(Vec<red.language.Candidate>)
+    Updates(red.language.Tool)
+    Changed { return_to_file: bool }
+}
+
+/// What the question about a staged package says. The package itself stays with the workers.
+priv struct ReviewedPackage {
+    priv title: str
+    priv source: str
+    priv approval_notice: str
+    priv grammar_count: u64
+    priv preserve_unapproved: bool
+    priv update: bool
+}
+
+/// `page` is missing if the work was cancelled before it was done.
+priv struct PackagePageReply {
+    priv number: u64
+    priv page: Option<Result<PackagePage, str>>
+}
+
+priv struct PackageJob {
+    priv number: u64
+    priv task: PackageTask
+    priv cancelled: std.tasks.CancelSource
+}
+
+/// Part of PluginWork. Everything linear in here is closed with it.
+priv struct PackageWork {
+    /// Everything that stages, activates or drops a package runs here, one after the other.
+    priv dialogs: std.sync.Channel<PackageJob>
+    priv changes: std.sync.Channel<PackageJob>
+    priv catalogs: std.sync.Channel<PackageJob>
+    priv daily: std.sync.Channel<PackageJob>
+    priv pages: std.sync.Channel<PackagePageReply>
+    /// What Rust red sends as a request to itself. The editor runs it in the next turn.
+    priv actions: std.sync.Channel<red.config.Plugins>
+    priv problems: std.sync.Channel<str>
+    priv stopping: std.tasks.CancelSource
+    /// As red found it when it started.
+    priv environment: std.sys.EnvMap
+    priv dialog: Mutex<Option<std.tasks.CancelSource>>
+    priv daily_check: Mutex<Option<std.tasks.CancelSource>>
+    /// Only the worker for dialogs uses it.
+    priv review: Mutex<Option<red.plugin.PackageReview>>
+}
+
+priv fn new_package_work() -> PackageWork needs { std.sys.Env } {
+    PackageWork {
+        dialogs: std.sync.Channel.unbounded(), changes: std.sync.Channel.unbounded(),
+        catalogs: std.sync.Channel.unbounded(), daily: std.sync.Channel.unbounded(),
+        pages: std.sync.Channel.unbounded(), actions: std.sync.Channel.unbounded(),
+        problems: std.sync.Channel.unbounded(), stopping: std.tasks.CancelSource.new(),
+        environment: std.sys.Env.snapshot(),
+        dialog: Mutex.new(.None), daily_check: Mutex.new(.None), review: Mutex.new(.None)
+    }
+}
+
+/// Downloads and other programs end at once.
+priv fn stop_package_work(work: PackageWork) {
+    work.dialogs.close()
+    work.changes.close()
+    work.catalogs.close()
+    work.daily.close()
+    work.stopping.cancel()
+    cancel_package_source(work.dialog)
+    cancel_package_source(work.daily_check)
+}
+
+priv fn close_package_work(move work: PackageWork) needs { std.sys.Fs } {
+    let PackageWork {
+        dialogs, changes, catalogs, daily, pages, actions, problems, stopping, dialog, daily_check, review, ..
+    } = move work
+    close_package_channel(move dialogs)
+    close_package_channel(move changes)
+    close_package_channel(move catalogs)
+    close_package_channel(move daily)
+    std.sync.Channel.release(move pages)
+    std.sync.Channel.release(move actions)
+    std.sync.Channel.release(move problems)
+    std.tasks.CancelSource.close(move stopping)
+    close_package_source(move Mutex.into_inner(move dialog))
+    close_package_source(move Mutex.into_inner(move daily_check))
+    red.plugin.PackageReview.discard(move Mutex.into_inner(move review))
+}
+
+/// Replaces the work of the last dialog. It has to be done with cancelling before this starts.
+priv fn start_dialog_work(work: PackageWork, number: u64, move task: PackageTask) {
+    let cancelled = renew_package_source(work.dialog)
+    send_package_job(work.dialogs, PackageJob { number, task, cancelled })
+}
+
+/// The answer still comes, because the work may have been done just before.
+priv fn cancel_dialog_work(work: PackageWork) { cancel_package_source(work.dialog) }
+
+/// Nobody can cancel these, but they end with red.
+priv fn start_package_change(work: PackageWork, move task: PackageTask) {
+    send_package_job(work.changes, PackageJob { number: 0, task, cancelled: work.stopping.share() })
+}
+
+/// The dialog that asked is closed. Later dialogs must not cancel this, only wait for it.
+priv fn decide_package_review(work: PackageWork, trust: Option<bool>) {
+    let task: PackageTask = if trust is .Some(approve) { .Activate { trust: approve } } else { .Discard }
+    send_package_job(work.dialogs, PackageJob { number: 0, task, cancelled: work.stopping.share() })
+}
+
+priv fn fetch_package_catalog(work: PackageWork) {
+    send_package_job(work.catalogs, PackageJob { number: 0, task: .Catalog, cancelled: work.stopping.share() })
+}
+
+priv fn start_daily_check(work: PackageWork, move task: PackageTask) {
+    let cancelled = renew_package_source(work.daily_check)
+    send_package_job(work.daily, PackageJob { number: 0, task, cancelled })
+}
+
+priv fn serve_packages(
+    jobs: std.sync.Channel<PackageJob>,
+    work: PackageWork,
+    waker: tty.Waker
+) needs { PackageWorker, tty.WakeSys } {
+    while (try jobs.recv()) is .Ok(job) {
+        run_package_job(work, job)
+        close_package_job(move job)
+        waker.wake()
+    }
+}
+
+/// For a caller without workers, as in PluginWork.run_waiting.
+priv fn run_waiting_packages(work: PackageWork) needs { PackageWorker } {
+    run_waiting_jobs(work.dialogs, work)
+    run_waiting_jobs(work.changes, work)
+    run_waiting_jobs(work.catalogs, work)
+    run_waiting_jobs(work.daily, work)
+}
+
+priv fn run_waiting_jobs(jobs: std.sync.Channel<PackageJob>, work: PackageWork) needs { PackageWorker } {
+    while jobs.try_recv() is .Ok(job) {
+        run_package_job(work, job)
+        close_package_job(move job)
+    }
+}
+
+priv fn packages_are_idle(work: PackageWork) -> bool {
+    work.dialogs.len() + work.changes.len() + work.catalogs.len() + work.daily.len()
+        + work.pages.len() + work.actions.len() + work.problems.len() == 0
+}
+
+/// Work that finished right before it was cancelled still counts: it may have changed files.
+priv fn run_package_job(work: PackageWork, job: PackageJob) needs { PackageWorker } {
+    let finished = Mutex.new<Option<PackageOutcome>>(.None)
+    if !job.cancelled.is_cancelled() {
+        race {
+            finish_package_task(work, job.task, finished),
+            wait_package_cancel(job.cancelled)
+        }
+    }
+    match move Mutex.into_inner(move finished) {
+        .Some(.Page(page)) => { let _ = work.pages.send(PackagePageReply { number: job.number, page: .Some(move page) }) },
+        .Some(.Action(action)) => { let _ = work.actions.send(move action) },
+        .Some(.Nothing) => {},
+        .None => {
+            if job.number != 0 { let _ = work.pages.send(PackagePageReply { number: job.number, page: .None }) }
+        },
+    }
+}
+
+priv fn finish_package_task(
+    work: PackageWork,
+    task: PackageTask,
+    finished: Mutex<Option<PackageOutcome>>
+) needs { PackageWorker } {
+    let outcome = perform_package_task(work, task)
+    finished.with { slot => slot = .Some(move outcome) }
+}
+
+priv fn wait_package_cancel(cancelled: std.tasks.CancelSource) needs { std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if cancelled.token().wait_timeout(PACKAGE_CANCEL_CHECK_NS) { break }
+    }
+}
+
+priv fn send_package_job(jobs: std.sync.Channel<PackageJob>, move job: PackageJob) {
+    if move jobs.send(move job) is .Err(.Closed(refused) | .Full(refused)) { close_package_job(move refused) }
+}
+
+priv fn close_package_job(move job: PackageJob) {
+    let PackageJob { cancelled, .. } = move job
+    std.tasks.CancelSource.close(move cancelled)
+}
+
+priv fn close_package_channel(move jobs: std.sync.Channel<PackageJob>) {
+    std.sync.Channel.close_drain(move jobs) { move job => close_package_job(move job) }
+}
+
+/// Cancels what the slot held, and returns a share of the new source.
+priv fn renew_package_source(slot: Mutex<Option<std.tasks.CancelSource>>) -> std.tasks.CancelSource {
+    cancel_package_source(slot)
+    slot.with { held =>
+        let fresh = std.tasks.CancelSource.new()
+        let shared = fresh.share()
+        close_package_source(move std.mem.replace(mut held, move .Some(move fresh)))
+        move shared
+    }
+}
+
+priv fn cancel_package_source(slot: Mutex<Option<std.tasks.CancelSource>>) {
+    slot.with { held => if held is .Some(source) { source.cancel() } }
+}
+
+priv fn close_package_source(move source: Option<std.tasks.CancelSource>) {
+    if move source is .Some(held) { std.tasks.CancelSource.close(move held) }
+}
