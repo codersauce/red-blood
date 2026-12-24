@@ -758,6 +758,13 @@ From steps 3a and 3b:
 - Colors that get blended can differ by one step of 256 from Rust red on macOS, because Apple's `powf` rounds two values differently. On Linux both agree.
 - In very big files, comparing two versions of a text can run out of its time earlier, and then shows one large change instead of several small ones.
 
+From steps 3c and 3d:
+
+- Editing actions from the palette, a plugin or your own key bindings do what the same keys do (improvement 9). They also fill the registers `-` and `1`, and end Visual mode. If a line is too short for `ReplaceCharsAtCursor`, nothing happens and nothing is said, as after `9rx`.
+- Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
+- If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
+- A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
+
 From phase 5:
 
 - After an edit in code with syntax errors, a few colors or indents can differ, because tree-sitter repairs such code differently when it reuses an old tree. Rust red has the same two answers, depending on what was edited before (`STATUS-syntax.md`).
