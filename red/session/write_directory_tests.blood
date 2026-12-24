@@ -1,0 +1,438 @@
+// Unix rotation, ownership and locking tests from src/session.rs.
+// The fixture codec isolates the real publication path from schema migration.
+namespace red.session
+
+@derive(std.Json)
+priv struct FolderImage {
+    priv version: u32
+    priv generation: u64
+    priv contents: str
+}
+
+priv fn encode_folder(snapshot: SessionSnapshot) -> Result<Vec<u8>, Error> {
+    let image = FolderImage {
+        version: snapshot.version, generation: snapshot.generation,
+        contents: snapshot.buffers[0].contents.clone()
+    }
+    .Ok(std.bytes.of_str(std.json.encode(image)))
+}
+
+priv fn read_folder(file: std.os.Fd) -> SessionSnapshot needs { std.sys.Fs } fails { Error } {
+    let length = session_metadata(file)?.len
+    let bytes = red.system.file_io.read_bounded_bytes(file, length, MAX_SESSION_SNAPSHOT_BYTES) catch {
+        error => fail .Io(error)
+    }
+    let .Some(raw) = bytes else { fail .Invalid("session snapshot exceeds the recovery limit") }
+    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail .Invalid("invalid UTF-8") }
+    let image = std.json.decode<FolderImage>(text) catch { std.json.Bad { .. } => fail .Invalid("invalid image") }
+    if image.version > SESSION_SCHEMA_VERSION { fail .Unsupported("newer than supported") }
+    let snapshot = folder_snapshot(image.contents)
+    snapshot.version = image.version
+    snapshot.generation = image.generation
+    snapshot
+}
+
+priv fn publish_folder(
+    directory: SnapshotWriteDirectory,
+    mut snapshot: SessionSnapshot,
+    fault: SnapshotFault,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    publish_with_decoder(directory, mut snapshot, encode_folder, { file => try read_folder(file) },
+        fault, observe)?
+}
+
+priv fn put_folder(
+    directory: SnapshotWriteDirectory,
+    contents: str
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let snapshot = folder_snapshot(contents)
+    publish_folder(directory, mut snapshot, .None, { _ => () })?
+}
+
+priv fn read_folder_path(
+    path: std.path.OsPath
+) -> SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = open_snapshot(path)?
+    defer std.sys.Fs.close_quiet(move file)
+    read_folder(file)?
+}
+
+priv fn load_folder_slot(
+    directory: SnapshotWriteDirectory,
+    name: str
+) -> SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = open_file(directory, name)?
+    defer std.sys.Fs.close_quiet(move file)
+    read_folder(file)?
+}
+
+priv fn load_folder(
+    store: SessionStore
+) -> SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let directory = open_read_directory(store)?
+    defer close_directory(move directory)
+    load_folder_slot(directory, LATEST) catch {
+        Error.Invalid(_) => load_folder_slot(directory, PREVIOUS)?,
+        Error.Io(io) if io.kind == .NotFound => load_folder_slot(directory, PREVIOUS)?,
+        _ => ?
+    }
+}
+
+test "refuses to write through a symlinked snapshot directory or ancestor" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let target = dir.join("target")?
+        std.sys.Fs.create_dir(target)?
+        std.sys.Fs.symlink(target, dir.join("linked")?)?
+        for name in ["linked", "linked/sessions/editor-one"] {
+            let store = SessionStore.new(std.path.OsPath.from_str(dir.join(name)?))
+            match move (try open_write_directory(store, true)) {
+                .Ok(pinned) => { close_directory(move pinned); assert false },
+                .Err(error) => assert error is .Invalid(message) && message.contains("must not be a symlink"),
+            }
+        }
+        assert !std.sys.Fs.exists(std.path.join(target, LATEST))?
+        assert !std.sys.Fs.exists(std.path.join(target, "sessions"))?
+    }
+}
+
+test "snapshots and namespaced roots are owner only" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.join("sessions")?)
+        std.sys.Fs.create_dir(root.to_str_lossy())?
+        red.system.file_io.set_test_mode(root.to_str_lossy(), 0o755)?
+        let name = std.path.OsPath.from_str("editor-one")
+        let pinned = pin_session_directory(root, .Some(name), true, true)?
+        defer close_directory(move pinned)
+        put_folder(pinned, "private")?
+        let owner = root.join_path(name)
+        assert std.sys.Fs.stat_os(root)?.mode & 0o777 == 0o700
+        assert std.sys.Fs.stat_os(owner)?.mode & 0o777 == 0o700
+        assert std.sys.Fs.stat_os(owner.join_str(LATEST))?.mode & 0o777 == 0o600
+
+        let existing = owner.join_str("existing.tmp").to_str_lossy()
+        std.sys.write_text(existing, "existing")?
+        red.system.file_io.set_test_mode(existing, 0o666)?
+        match move (try create(pinned, "existing.tmp", .Temporary)) {
+            .Ok(file) => { std.sys.Fs.close_quiet(move file); assert false },
+            .Err(error) => assert error is .Io(io) && io.kind == .Exists,
+        }
+        assert std.sys.Fs.read_text(existing)? == "existing"
+    }
+}
+
+test "deeply nested snapshot writes keep one directory descriptor" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let parent = deep_session_path(dir)
+        for up in [false, true] {
+            let path = if up { parent.join_str("child/..") } else { parent.clone() }
+            let maximum: u64 = 0
+            let opened = open_or_create_session_directory_with_component_hook(path, { is_parent, held =>
+                if !up { assert !is_parent }
+                maximum = std.num.max(maximum, held)
+            })?
+            std.sys.Fs.close_quiet(move opened)
+            assert maximum == (if up { 2 } else { 1 })
+
+            let store = SessionStore.new(move path)
+            let pinned = open_write_directory(store, true)?
+            defer close_directory(move pinned)
+            let contents = if up { "parent snapshot" } else { "deep snapshot" }
+            put_folder(pinned, contents)?
+            assert load_folder(SessionStore.new(parent.clone()))?.buffers[0].contents == contents
+        }
+    }
+}
+
+test "another writer cannot rotate a claimed directory" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        let pinned = open_write_directory(store, true)?
+        defer close_directory(move pinned)
+        let first = folder_snapshot("first")
+        let busy = false
+        publish_folder(pinned, mut first, .None, { step =>
+            if step == .Claimed {
+                let attempt = try put_folder(pinned, "competing")
+                busy = attempt is .Err(.Busy(message)) && message.contains("being updated")
+            }
+        })?
+        assert busy
+        let next = folder_snapshot("next")
+        let before = next.generation
+        assert (try publish_folder(pinned, mut next, .AfterRotate, { _ => () })).is_err()
+        assert next.generation == before
+        assert load_folder(store)?.buffers[0].contents == "first"
+        publish_folder(pinned, mut next, .None, { _ => () })?
+        assert next.generation == first.generation + 1
+    }
+}
+
+test "a corrupt latest file never replaces the last known good snapshot on disk" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        let pinned = open_write_directory(store, true)?
+        defer close_directory(move pinned)
+        put_folder(pinned, "first")?
+        let original = std.sys.Fs.read(dir.join(LATEST)?)?
+        put_folder(pinned, "second")?
+        std.sys.write_text(dir.join(LATEST)?, "not a snapshot")?
+        put_folder(pinned, "third")?
+        assert load_folder(store)?.buffers[0].contents == "third"
+        assert load_folder_slot(pinned, PREVIOUS)?.buffers[0].contents == "first"
+        assert std.sys.Fs.read(dir.join(PREVIOUS)?)? == original
+    }
+}
+
+test "unsafe snapshot files fail closed unless a good backup exists" {
+    provide { red.system.file_io.TestFiles, std.sys.SystemProcess } {
+        for source in ["symlink", "fifo", "oversized"] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+            let pinned = open_write_directory(store, true)?
+            defer close_directory(move pinned)
+            let outside = dir.join("outside.json")?
+            std.sys.write_text(outside, "outside secret")?
+            let latest = dir.join(LATEST)?
+            if source == "symlink" { std.sys.Fs.symlink(outside, latest)? }
+            else if source == "fifo" { session_fifo(latest)? }
+            else {
+                let file = std.sys.Fs.open(latest, .CreateNew)?
+                defer std.sys.Fs.close_quiet(move file)
+                std.sys.Fs.truncate(file, MAX_SESSION_SNAPSHOT_BYTES + 1)?
+            }
+            let error = try read_folder_path(store.latest_path())
+            assert error is .Err(.Invalid(reason)) && (reason.contains("symlink")
+                || reason.contains("regular file") || reason.contains("recovery limit"))
+            assert (try load_folder(store)).is_err()
+            let refused = try put_folder(pinned, "replacement")
+            assert refused is .Err(.Invalid(message)) && message.contains("cannot replace the latest session snapshot")
+            assert std.sys.Fs.read_text(outside)? == "outside secret"
+
+            let .Ok(good) = encode_folder(folder_snapshot("known good")) else { assert false; return }
+            std.sys.Fs.write(dir.join(PREVIOUS)?, good)?
+            assert load_folder(store)?.buffers[0].contents == "known good"
+            put_folder(pinned, "replacement")?
+            assert load_folder(store)?.buffers[0].contents == "replacement"
+            assert std.sys.Fs.read_text(outside)? == "outside secret"
+        }
+    }
+}
+
+test "a replaced snapshot ancestor cannot redirect rotation or temporary cleanup" {
+    provide { red.system.file_io.TestFiles } {
+        for fault in [SnapshotFault.None, SnapshotFault.AfterTempSync, SnapshotFault.AfterRotate] {
+            check_moved_rotation(fault)?
+        }
+    }
+}
+
+priv fn check_moved_rotation(
+    fault: SnapshotFault
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys, std.r#test.Asserts }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let dir = session_temp()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.join("sessions")?
+    let moved = dir.join("original-sessions")?
+    let outside = dir.join("outside")?
+    let owner = std.path.OsPath.from_str("editor-one")
+    let decoy = std.path.OsPath.from_str(outside).join_path(owner)
+    std.sys.Fs.make_dir_all(decoy.to_str_lossy())?
+    std.sys.write_text(decoy.join_str(LATEST).to_str_lossy(), "outside latest")?
+    std.sys.write_text(decoy.join_str(PREVIOUS).to_str_lossy(), "outside previous")?
+
+    let pinned = pin_session_directory(std.path.OsPath.from_str(root), .Some(owner), true, true)?
+    defer close_directory(move pinned)
+    put_folder(pinned, "first")?
+    put_folder(pinned, "second")?
+    let third = folder_snapshot("third")
+    let result = try publish_folder(pinned, mut third, fault, { step =>
+        if step == .Claimed {
+            assert (try std.sys.Fs.rename(root, moved)).is_ok()
+            assert (try std.sys.Fs.symlink(outside, root)).is_ok()
+        }
+    })
+    assert result.is_ok() == (fault == .None)
+    assert std.sys.Fs.read_text_os(decoy.join_str(LATEST))? == "outside latest"
+    assert std.sys.Fs.read_text_os(decoy.join_str(PREVIOUS))? == "outside previous"
+
+    let original = SessionStore.new(std.path.OsPath.from_str(moved).join_path(owner))
+    check_no_staging(original)?
+    let latest = if fault == .None { "third" } else { "second" }
+    let previous = if fault == .AfterTempSync { "first" } else { "second" }
+    assert load_folder(original)?.buffers[0].contents == latest
+    assert load_folder_slot(pinned, PREVIOUS)?.buffers[0].contents == previous
+}
+
+priv fn check_no_staging(
+    store: SessionStore
+) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(store.directory.to_str_lossy())? {
+        assert !entry.name.starts_with(".red-save-")
+    }
+}
+
+test "failed temporary write is removed" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        let pinned = open_write_directory(store, true)?
+        defer close_directory(move pinned)
+        let snapshot = folder_snapshot("temporary")
+        assert (try publish_folder(pinned, mut snapshot, .AfterTempSync, { _ => () })).is_err()
+        check_no_staging(store)?
+    }
+}
+
+// The Rust crash test recovers "first" until publication and "second"
+// afterwards. Count actual checkpoints so short writes are covered too.
+test "an error and a crash after every publication step preserve a loadable generation" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        let pinned = open_write_directory(store, true)?
+        defer close_directory(move pinned)
+        put_folder(pinned, "first")?
+        let steps: Vec<Step> = []
+        let second = folder_snapshot("second")
+        publish_folder(pinned, mut second, .None, { step => steps.push(step) })?
+        // Two tiny fixture records, even at one byte per write.
+        assert steps.len() <= 256
+        assert steps.contains(.Backup(.SyncDirectory))
+        assert steps.contains(.Snapshot(.Rename))
+        for index in 0..steps.len() {
+            check_interrupted_rotation(index, steps[index], false)?
+            check_interrupted_rotation(index, steps[index], true)?
+        }
+    }
+}
+
+// A distinct normal exit distinguishes our checkpoint from an alarm or trap.
+priv const SESSION_STOP_EXIT: u8 = 73
+
+priv fn check_interrupted_rotation(
+    stop: u64,
+    expected: Step,
+    crash: bool
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys, std.r#test.TrapChild, std.r#test.Asserts }
+    fails { Error, std.sys.IoError, std.os.Errno } {
+    let dir = session_temp()?
+    defer std.r#test.TempDir.close(move dir)?
+    let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+    let pinned = open_write_directory(store, true)?
+    defer close_directory(move pinned)
+    put_folder(pinned, "first")?
+    let original = std.sys.Fs.read(dir.join(LATEST)?)?
+    let published = expected is .Snapshot(.Rename) | .Snapshot(.SyncDirectory)
+    if crash {
+        let status = std.r#test.run_child({ => stop_rotation(pinned, stop, expected) })?
+        assert status == SESSION_STOP_EXIT.to_i32() << 8
+    } else {
+        let second = folder_snapshot("second")
+        let before = second.generation
+        let index: u64 = 0
+        let injected = false
+        let result = try publish_folder(pinned, mut second, .None, { step =>
+            if index == stop && step == expected {
+                injected = (try interrupt_rotation(store, step)).is_ok()
+            }
+            index += 1
+        })
+        assert injected && result.is_err()
+        if !published { assert second.generation == before }
+        check_no_staging(store)?
+    }
+    let loaded = load_folder(store)?
+    assert loaded.buffers[0].contents == (if published { "second" } else { "first" })
+    if published { assert std.sys.Fs.read(dir.join(PREVIOUS)?)? == original }
+}
+
+priv fn stop_rotation(
+    pinned: SnapshotWriteDirectory,
+    stop: u64,
+    expected: Step
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } {
+    let index: u64 = 0
+    let second = folder_snapshot("second")
+    let result = try publish_folder(pinned, mut second, .None, { step =>
+        if index == stop && step == expected { std.os.exit(SESSION_STOP_EXIT) }
+        index += 1
+    })
+    assert result.is_ok()
+}
+
+// The observer cannot fail. Invalidate the held lock so the next check
+// fails normally. After the final check, remove the staged entry instead
+// to force a rename error. Neither injection touches a generation.
+priv fn interrupt_rotation(
+    store: SessionStore,
+    step: Step
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = store.directory.to_str_lossy()
+    if step is .Snapshot(.BeforePublish) | .Backup(.BeforePublish) {
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name.starts_with(".red-save-") { std.sys.Fs.remove(std.path.join(root, entry.name))? }
+        }
+    } else {
+        std.sys.Fs.remove(std.path.join(root, SNAPSHOT_LOCK))?
+    }
+}
+
+// Exercise the lifetime of the editor claim independently of resume ranking.
+test "a running editor keeps others out between snapshot writes" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        {
+            let live = folder_editor(store)?
+            let .Some(claim) = live else { assert false; return }
+            defer EditorClaim.release(move claim)?
+            verify_claim(claim)?
+            put_folder(claim.directory, "live")?
+            let intruder = folder_editor(store)?
+            if move intruder is .Some(other) {
+                EditorClaim.release(move other)?
+                assert false
+            }
+            assert load_folder(store)?.buffers[0].contents == "live"
+        }
+
+        let resumed = folder_editor(store)?
+        let .Some(editor) = resumed else { assert false; return }
+        defer EditorClaim.release(move editor)?
+        verify_claim(editor)?
+        put_folder(editor.directory, "resumed")?
+        assert load_folder(store)?.buffers[0].contents == "resumed"
+    }
+}
+
+priv fn folder_editor(
+    store: SessionStore
+) -> Option<EditorClaim> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let directory = open_write_directory(store, false)?
+    errdefer close_directory(move directory)
+    let file = create(directory, EDITOR_LOCK, .Lock)?
+    let claimed = red.system.private_storage.WorkspaceLock.try_claim(move file) catch {
+        error => fail .Io(error)
+    }
+    let .Some(lock) = claimed else {
+        close_directory(move directory)
+        return .None
+    }
+    .Some(EditorClaim { store: store.clone(), directory: move directory, lock: move lock })
+}
