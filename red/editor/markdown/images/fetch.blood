@@ -3,9 +3,20 @@
 // The five-second deadline bounds a stalled child between callbacks.
 namespace red.editor
 
+// A separate token may not wake when its enclosing race ends in Blood 0.0.20.
+priv const PICTURE_CANCEL_CHECK_NS: u64 = 10_000_000
 // One active decoder and one queued reply bound transient pixel memory.
 priv const IMAGE_JOB_LIMIT: u64 = 8
 priv const IMAGE_TIMEOUT_SECONDS: u64 = 5
+// reqwest default and libcurl header limit, respectively.
+priv const PICTURE_REDIRECTS: u64 = 10
+priv const PICTURE_HEADERS: u64 = 300 * 1024
+
+priv struct PictureResponse {
+    priv body: bool = false
+    priv headers: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv bytes: Vec<u8> = []
+}
 
 pub bundle ImageFiles = { std.sys.Fs }
 pub bundle ImageWorker = { ImageFiles, red.system.children.Programs, std.tasks.Tasks, tty.WakeSys }
@@ -20,24 +31,63 @@ pub fn ImageHost.open() -> ImageHost {
 /// Improvement 19. Try admission without waiting. Share cancellation with
 /// the pending request only on success. Coalesce users by web address.
 pub fn ImageHost.submit(host: ImageHost, request: u64, move url: str) -> bool {
-    todo.port("improvement 19 ImageHost.submit")
+    let cancelled = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancelled)
+    host.pending.with { pending =>
+        let job = ImageJob { request, url: url.clone(), cancelled: cancelled.share() }
+        match host.jobs.try_send(move job) {
+            .Ok(_) => {
+                pending.push_linear(PendingImage { request, cancelled: cancelled.share() })
+                true
+            }
+            .Err(.Full(job)) | .Err(.Closed(job)) => {
+                release_image_job(move job)
+                false
+            }
+        }
+    }
 }
 
 /// Improvement 19. Download and decode outside the loop, then wake its reader.
 /// Check cancellation before I/O, between chunks and after decoding.
 pub fn ImageHost.serve(host: ImageHost, wake: std.sys.Waker) needs { ImageWorker } {
-    todo.port("improvement 19 ImageHost.serve")
+    while (try host.jobs.recv()) is .Ok(job) {
+        defer release_image_job(move job)
+        // Make space for deferred admissions even when the queue was cancelled.
+        wake.wake()
+        if job.cancelled.is_cancelled() { continue }
+        let result = try download_picture(job)
+        if job.cancelled.is_cancelled() { continue }
+        let reply = ImageReply { request: job.request, url: job.url.clone(), result: move result }
+        if host.replies.send(move reply).is_err() { return }
+        wake.wake()
+    }
 }
 
 /// Improvement 19. Revoke a request on replacement, last user gone or Off.
 /// Reject late replies by request number even when the URL has been reused.
 pub fn ImageHost.cancel(host: ImageHost, request: u64) {
-    todo.port("improvement 19 ImageHost.cancel")
+    host.pending.with { pending =>
+        for i in 0..pending.len_linear() {
+            if pending[i].request != request { continue }
+            let assert .Some(entry) = pending.try_remove(i)
+            entry.cancelled.cancel()
+            release_pending_image(move entry)
+            break
+        }
+    }
 }
 
 /// Improvement 19. Cancel pending work and unblock both queues before join.
 pub fn ImageHost.shutdown(host: ImageHost) {
-    todo.port("improvement 19 ImageHost.shutdown")
+    host.pending.with { pending =>
+        while (try pending.pop_linear()) is .Ok(entry) {
+            entry.cancelled.cancel()
+            release_pending_image(move entry)
+        }
+        host.jobs.close()
+        host.replies.close()
+    }
 }
 
 /// Improvement 19. Release channels and cancellation handles after join.
@@ -51,7 +101,7 @@ priv fn fetch_remote(
     url: str,
     cancelled: std.tasks.CancelSource
 ) -> Vec<u8> needs { red.system.download.Worker } fails { Error } {
-    fail Error { message: todo.port("src/editor/markdown_images.rs:1044 fetch_remote") }
+    read_bounded_body(url, cancelled, MAX_IMAGE_BYTES)?
 }
 
 /// Reads the body in chunks and stops as soon as it passes `max_bytes`.
@@ -60,11 +110,29 @@ priv fn read_bounded_body(
     cancelled: std.tasks.CancelSource,
     max_bytes: u64
 ) -> Vec<u8> needs { red.system.download.Worker } fails { Error } {
-    fail Error { message: todo.port("src/editor/markdown_images.rs:1061 read_bounded_body") }
+    if cancelled.is_cancelled() { fail Error { message: "download failed" } }
+    let spec = picture_command(url)?
+    let response = PictureResponse {}
+    let refusal: Option<Error> = .None
+    let report = red.system.children.Programs.run(move spec, b"", { _, chunk =>
+        if cancelled.is_cancelled() { return false }
+        refusal = (try picture_chunk(mut response, chunk, max_bytes)).err()
+        refusal.is_none()
+    }) catch { _ => fail Error { message: "download failed" } }
+
+    // Killing curl on overflow must not obscure the original refusal.
+    if refusal is .Some(error) { fail error }
+    if cancelled.is_cancelled() || report.error.is_some() || report.stdout_error.is_some()
+        || report.cleanup != .Reaped || !(report.status is .Some(.Code(0))) || !response.body {
+        fail Error { message: "download failed" }
+    }
+    std.mem.take(mut response.bytes)
 }
 
 priv fn append_bounded(mut bytes: Vec<u8>, chunk: [u8], max_bytes: u64) -> bool {
-    todo.port("src/editor/markdown_images.rs:1078 append_bounded")
+    if bytes.len().saturating_add(chunk.len()) > max_bytes { return false }
+    bytes.push_bytes(chunk)
+    true
 }
 
 priv fn close_image_channels(
@@ -80,7 +148,11 @@ priv fn close_image_channels(
 priv fn read_local_image(
     path: str
 ) -> Vec<u8> needs { ImageFiles } fails { Error } {
-    fail Error { message: todo.port("improvement 19 read_local_image") }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_IMAGE_BYTES) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail Error { message: "too large" },
+        _ => fail Error { message: "unreadable" },
+    }
+    bytes.into_vec()
 }
 
 priv fn release_pending_image(move entry: PendingImage) {
@@ -91,4 +163,136 @@ priv fn release_pending_image(move entry: PendingImage) {
 priv fn release_image_job(move job: ImageJob) {
     let ImageJob { cancelled, .. } = move job
     std.tasks.CancelSource.close(move cancelled)
+}
+
+// Cancelling the losing task interrupts Programs.Shared even while curl
+// has no output. A chunk callback alone cannot stop a stalled connection.
+priv fn download_picture(job: ImageJob) -> DecodedImage needs { ImageWorker } fails { Error } {
+    let result = race {
+        try fetch_remote(job.url, job.cancelled),
+        wait_picture_cancel(job.cancelled)
+    }
+    let bytes = result?
+    if job.cancelled.is_cancelled() { fail Error { message: "download failed" } }
+    let decoded = decode_image_bytes(bytes)?
+    decoded.pixel_hash = .Some(image_pixel_hash(decoded))
+    decoded
+}
+
+priv fn wait_picture_cancel(cancelled: std.tasks.CancelSource) -> Result<Vec<u8>, Error> needs { std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        if cancelled.token().wait_timeout(PICTURE_CANCEL_CHECK_NS) { break }
+    }
+    .Err(Error { message: "download failed" })
+}
+
+priv fn picture_command(url: str) -> red.system.children.Spec fails { Error } {
+    let lower = url.ascii_lower_str()
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) || url.contains("\0") {
+        fail Error { message: "download failed" }
+    }
+    // --disable must be first. Keep URL globbing, option parsing and all
+    // non-HTTP protocols disabled even when a server redirects the request.
+    let words = [
+        "curl", "--disable", "--silent", "--globoff", "--proto", "=http,https",
+        "--proto-redir", "=http,https", "--location", "--max-redirs", "$PICTURE_REDIRECTS",
+        "--max-time", "$IMAGE_TIMEOUT_SECONDS", "--suppress-connect-headers", "--include",
+        "--user-agent", "", "--"
+    ]
+    let argv = [program_argument(word) for word in words]
+    argv.push(program_argument(url))
+    .{ argv: move argv, group: .Shared, end: .Drained, stderr: .Null,
+        timeout_ns: .Some(IMAGE_TIMEOUT_SECONDS * 1_000_000_000) }
+}
+
+priv fn picture_chunk(mut response: PictureResponse, chunk: [u8], limit: u64) fails { Error } {
+    let at: u64 = 0
+    while !response.body && at < chunk.len() {
+        let end = std.bytes.find_byte(chunk, at, chunk.len(), '\n')
+        let next = if end < chunk.len() { end + 1 } else { end }
+        if next - at > PICTURE_HEADERS - response.headers.len() { fail Error { message: "download failed" } }
+        response.headers.push_bytes(chunk[at..next])
+        at = next
+        let headers = response.headers.view_of()
+        if !headers.ends_with(b"\r\n\r\n") && !headers.ends_with(b"\n\n") { continue }
+        response.body = picture_headers(std.text.from_utf8_lossy(headers))?
+        response.headers.clear()
+    }
+    if !append_bounded(mut response.bytes, chunk[at..], limit) { fail Error { message: "too large" } }
+}
+
+// curl includes intermediate headers but only delivers the final body.
+priv fn picture_headers(headers: str) -> bool fails { Error } {
+    let lines = headers.lines()
+    if lines.is_empty() { fail Error { message: "download failed" } }
+    let status = lines[0].split(" ")
+    if status.len() < 2 || !status[0].starts_with("HTTP/") { fail Error { message: "download failed" } }
+    let code = std.num.parse_u64(status[1]) ?? 0
+    if code < 100 || code > 999 { fail Error { message: "download failed" } }
+    if code < 200 && code != 101 { return false }
+    if code >= 200 && code < 300 { return true }
+    if code is 301 | 302 | 303 | 307 | 308 {
+        for line in lines {
+            let colon = line.find(":") ?? line.len()
+            if colon < line.len() && line[..colon].eq_ignore_ascii_case("location")
+                && !line[colon + 1..].trim_view().is_empty() { return false }
+        }
+    }
+    fail Error { message: "http $code ${picture_status_reason(code)}" }
+}
+
+// reqwest formats StatusCode with its canonical reason, even for HTTP/2.
+priv fn picture_status_reason(code: u64) -> str {
+    match code {
+        101 => "Switching Protocols",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "<unknown status code>",
+    }
 }
