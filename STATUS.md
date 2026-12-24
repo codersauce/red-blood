@@ -14,6 +14,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
 
 - **After `O` or Enter below a partly scrolled line, the port shows the first line from its start.** Rust red keeps the old offset and starts the first line in its middle (`BUGS.md`). Following it would copy a drawing bug. Text and cursor are the same. The port has done this since 3b, so there is no commit of its own.
+- **`gv` after `U`, `~` or `r` in the middle of a line selects the same characters again,** as Neovim does. Rust red takes one more, so `veUgvd` deletes a character too many. At the end of a line the port did this already. Commit 263d06e.
 - **`tools/crash-red` asks Rust red about `:w` too.** One run of 200 seemed to come back with another text. Rust red gives the same text once it gets the same keys: `2gp`, Escape leaves a count waiting, and `:w` uses it up. The check is stricter now, not looser. Commit 3764e04.
 
 ## Questions for you
