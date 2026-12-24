@@ -14,8 +14,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** in an indented line, press `o` or Enter in Insert mode, then Left or Up, then Escape. If the new line still has nothing but its automatic indentation, red ends at once. What you changed since the last snapshot of the session is lost.
 - **Shortest test:** a Python file with the line `    a = 1`. Go to that line and press `o`, Left, Escape.
 - **Status:** confirmed with the release build.
-- **Fix:** only clean up while an undo step is open (`self.transaction_active() && self.cleanup_generated_indent()`), as the end of `execute_action_inner_body` already does. The indentation then stays. Neovim keeps it after Left as well, and removes it after Up.
-- **The port** does that. Found with random editing keys (`tools/compare-keys --edit`).
+- **Fix:** only clean up while an undo step is open (`self.transaction_active() && self.cleanup_generated_indent()`), as the end of `execute_action_inner_body` already does. The indentation then stays. Neovim keeps it after Left as well, and removes it after Up or Down.
+- **The port** doesn't crash, and it treats the indentation as Neovim does. Found with random editing keys (`tools/compare-keys --edit`).
 
 ### red 0.17.0: joining a selection and pressing dot ends the editor
 
