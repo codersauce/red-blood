@@ -1,0 +1,130 @@
+// Native hints for src/editor/file_watch.rs when macOS refuses an FSEvents
+// stream. kqueue watches existing files and their parents for new names.
+namespace red.editor
+
+// Darwin sys/event.h and sys/fcntl.h. O_EVTONLY avoids opening devices for I/O.
+priv const EVFILT_VNODE: i16 = -4
+priv const O_EVTONLY: i32 = 0x8000
+// NOTE_DELETE, WRITE, EXTEND, ATTRIB, LINK, RENAME and REVOKE.
+priv const VNODE_CHANGES: u32 = 0x7f
+
+priv struct VnodeWatch {
+    priv queue: i32 = -1
+    priv directories: Vec<i32> = []
+    priv files: Vec<VnodeFile> = []
+}
+
+priv struct VnodeFile {
+    priv path: str
+    priv fingerprint: FileFingerprint = .Missing
+    priv descriptor: i32 = -1
+}
+
+priv fn reset_vnode_watch(mut watch: VnodeWatch) needs { std.os.Libc } {
+    std.sys.close_raw(watch.queue)
+    for directory in watch.directories { std.sys.close_raw(directory) }
+    for file in watch.files { std.sys.close_raw(file.descriptor) }
+    watch = VnodeWatch {}
+}
+
+priv fn attach_vnode_root(
+    mut watch: VnodeWatch,
+    root: str,
+    files: [WatchPath]
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return false }
+    if watch.queue < 0 { watch.queue = open_vnode_queue() ?? -1 }
+    if watch.queue < 0 { return false }
+    let directory = watch_vnode(watch.queue, root, 0) ?? -1
+    if directory < 0 { return false }
+    watch.directories.push(directory)
+    // Tag zero denotes a directory. Positive tags are one-based file indices.
+    let attached = true
+    for file in files {
+        if file.root != root { continue }
+        let entry = VnodeFile { path: file.lexical.clone() }
+        let _ = refresh_vnode(mut entry, watch.queue, watch.files.len() + 1)
+        if entry.descriptor < 0 && !(entry.fingerprint is .Missing) { attached = false }
+        watch.files.push(move entry)
+    }
+    attached
+}
+
+priv fn open_vnode_queue() -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let queue = provide { std.os.KqueueSys } { std.os.KqueueSys.kqueue()? }
+    errdefer std.sys.close_raw(queue)
+    std.sys.close_on_exec(queue)?
+    queue
+}
+
+priv fn watch_vnode(
+    queue: i32,
+    path: str,
+    tag: u64
+) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let descriptor = std.os.Libc.open(path, O_EVTONLY | std.os.O_CLOEXEC, 0)?
+    errdefer std.sys.close_raw(descriptor)
+    let change = std.os.Kevent64 {
+        ident: descriptor.to_u64(), filter: EVFILT_VNODE, flags: std.os.EV_ADD | std.os.EV_CLEAR,
+        fflags: VNODE_CHANGES, udata: tag
+    }
+    let none = std.os.Kevent64.zero()
+    provide { std.os.KqueueSys } {
+        let _ = std.os.KqueueSys.kevent64_one(queue, change, 1, mut none, 0, 0, .None)?
+    }
+    descriptor
+}
+
+// A parent event carries no file name. Compare only after a kernel hint,
+// and reattach to the new vnode after creation or atomic replacement.
+priv fn pump_vnode_events(
+    mut watch: VnodeWatch
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { return [] }
+    if watch.directories.is_empty() { return [] }
+    let events = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
+    let timeout = std.os.Timespec { sec: 0, nsec: 0 }
+    let capacity = events.items.len().to_i32()
+    let count = provide { std.os.KqueueSys } {
+        std.os.KqueueSys.kevent64_64(watch.queue, .None, 0, mut events, capacity, 0, .Some(timeout)) catch {
+            std.os.Errno { code } if code == std.os.EINTR => return [],
+            std.os.Errno { code } => fail std.sys.io_of(code, "kevent64"),
+        }
+    }
+    if count == 0 { return [] }
+    let tags: Set<u64> = []
+    for event in events.items[..count.to_u64()] { tags.insert(event.udata) }
+
+    let paths: Vec<str> = []
+    for i in 0..watch.files.len() {
+        let tag = i + 1
+        if !tags.contains(0) && !tags.contains(tag) { continue }
+        if refresh_vnode(mut watch.files[i], watch.queue, tag) || tags.contains(tag) {
+            paths.push(watch.files[i].path.clone())
+        }
+    }
+    move paths
+}
+
+// Keep an existing subscription across ordinary writes. A rename over the
+// watched path changes the inode while the old descriptor stays open.
+priv fn refresh_vnode(
+    mut file: VnodeFile,
+    queue: i32,
+    tag: u64
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let next = capture_file_fingerprint(file.path)
+    if next == file.fingerprint { return false }
+    let previous = file.fingerprint
+    file.fingerprint = next
+    if previous is .Present { device, inode, .. } && next is .Present { device: dev, inode: ino, .. }
+        && device == dev && inode == ino && file.descriptor >= 0 { return true }
+
+    std.sys.close_raw(file.descriptor)
+    file.descriptor = if next is .Present { .. } { watch_vnode(queue, file.path, tag) ?? -1 } else { -1 }
+    true
+}
