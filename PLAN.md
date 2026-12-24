@@ -798,6 +798,7 @@ From phase 6:
 - A server's edit that brings a command with it gets applied, but its command doesn't run. That comes with code actions.
 - Arrow keys and Delete keep working in Insert mode after a list was open, such as suggestions or the palette, and so does a count after suggestions. In Rust red, the keys do nothing until you leave Insert, and `2ob` adds only one line (`BUGS.md`). The recorder patches Rust red for that (`red-suggestions.patch`).
 - Accepting a word that's already complete doesn't tell the server about a change, because nothing changed.
+- When a server changes the text while a snippet or the list of suggestions is open, the port doesn't replace text that it no longer knows the place of. Two edits of an item that start at the same place come out in the right order (`BUGS.md`).
 - A server that broke is gone. Rust red may report a second error of the same server.
 
 ## Which Blood files each big Rust file becomes
