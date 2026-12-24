@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-editor` in `~/code/red-port.agents`, on top of `main` with phase 11. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24, 18:35.
+On branch `phase-10-editor` in `~/code/red-port.agents`, on top of `main` with phase 11. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24, 19:05.
 
-**Ready to merge:** part 9, once the PR of the branch `phase-10-editor` has a run without new failures.
+**Ready to merge:** dd9e378e, part 9, as [PR 5](https://github.com/codersauce/red-port/pull/5). Its run has one failure, which `main` had too: "editor stops a binding when its Ex command is unavailable", fixed on `main` in 26ecfdb4. The other 931 editor tests and all other packages pass.
 
 **Part 9, "Agents in the editor, part 1":**
 
@@ -14,7 +14,7 @@ On branch `phase-10-editor` in `~/code/red-port.agents`, on top of `main` with p
 
 All of it is checked against recordings from Rust red or with Rust red's own tests. **One file is only compiled so far:** `edit_decision`, the question before an agent writes to a file with unsaved changes. Its tests need the tool calls, which come next. Nothing calls it yet.
 
-**Next, in this order:** the tool calls that read and change files, with the tests of `edit_decision`. Then the commands and events of an agent, `pane_host`, and the rest. After that `red/editor/inline`.
+**Now, not pushed yet:** the tool calls that read and change files, with Rust red's tests of `edit_decision` and 80 recorded sequences of calls. **After that:** the commands and events of an agent, `pane_host`, and the rest. After that `red/editor/inline`.
 
 **Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Each push to an open PR starts a run that costs money, so I collect commits and plan with three runs a day. `gitleaks` checks the new commits before every push, and no push is forced.
 
