@@ -1,0 +1,165 @@
+// Permanent archive and replay guard tests from PLAN.md, Crash safety.
+namespace red.session
+
+priv fn prepare_archive(
+    claim: EditorClaim
+) -> ReplayMarker needs { red.system.file_io.TestFiles } fails { Error } {
+    let writer = start_test_journal(claim)?
+    defer JournalWriter.close(move writer)?
+    test_append(mut writer, claim, 1)?
+    // Keep a torn tail and insignificant JSON whitespace. Re-encoding or
+    // copying only through the verified boundary would lose these bytes.
+    std.sys.Fs.write_all(writer.file, b"REDJ") catch { io => fail .Io(io) }
+    let path = claim.store.latest_path()
+    let bytes = std.sys.Fs.read_os(path) catch { io => fail .Io(io) }
+    bytes.push('\n')
+    std.sys.Fs.write(path.to_str_lossy(), bytes) catch { io => fail .Io(io) }
+    let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+    test_marker(claim, snapshot)?
+}
+
+priv fn interrupt_archive(
+    claim: EditorClaim,
+    mut stop: JournalStop
+) needs { red.system.file_io.TestFiles } fails { Error } {
+    let marker = prepare_archive(claim)?
+    let config = claim.store.directory.join_str("config")
+    let result = try set_aside(claim, config, marker, { _ => interrupt_journal(mut stop) })
+    check_interruption(stop, result.is_err())
+}
+
+priv fn check_archive_restart(
+    claim: EditorClaim
+) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+    let .SetAside(marker) = begin_replay(claim, snapshot, { _ => () })? else {
+        fail .Journal("restart did not preserve marker")
+    }
+    let config = claim.store.directory.join_str("config")
+    if marker.archived_journal_sha256.is_none() {
+        assert entry_metadata(claim.directory, JOURNAL_NAME)?.is_some()
+        assert read_test_actions(claim, marker)?.tail == .Incomplete
+    }
+    let failed = set_aside(claim, config, marker, { _ => () })?
+    assert failed.marker.archived_journal_sha256.is_some()
+    assert failed.snapshot.generation == snapshot.generation
+    assert entry_metadata(claim.directory, JOURNAL_NAME)?.is_none()
+    let base = std.sys.Fs.read_os(failed.archive.join_str(ARCHIVED_BASE)) catch { io => fail .Io(io) }
+    assert base == replay_base(claim.directory, marker)?
+    let bytes = std.sys.Fs.read_os(failed.archive.join_str(JOURNAL_NAME)) catch { io => fail .Io(io) }
+    let expected = std.bytes.Bytes.new()
+    let position = test_binding(snapshot).position
+    encode_anchor(mut expected, position, true)
+    let frame = std.bytes.Bytes.new()
+    encode_frame(mut frame, next_position(position)?, false, test_action(1)?)?
+    expected.push_bytes(frame)
+    expected.push_bytes(b"REDJ")
+    assert bytes.view_of().eq(expected)
+    assert (try finish_set_aside(claim, failed.marker, snapshot.generation, { _ => () })).is_err()
+}
+
+test "every set-aside error and exit preserves the exact pair and can restart" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        sweep_journal_steps({ claim, stop => try interrupt_archive(claim, mut stop) },
+            { claim => try check_archive_restart(claim) })?
+    }
+}
+
+test "archived fallback survives rotation past both slots and requires a fresh stream" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let marker = prepare_archive(claim)?
+        let original = std.sys.Fs.read_os(claim.store.latest_path())?
+        let replayed = journal_snapshot(1)
+        let _ = read_test_actions(claim, marker)?
+        save_journal_snapshot(claim, mut replayed)?
+        let config = claim.store.directory.join_str("config")
+        let failed = set_aside(claim, config, marker, { _ => () })?
+        assert std.sys.Fs.read_os(failed.archive.join_str(ARCHIVED_BASE))? == original
+
+        let fresh = journal_snapshot(0)
+        let checkpoint: JournalCheckpoint = test_binding(fresh).to_owned()
+        checkpoint.position.stream = JournalStream { high: 3, low: 4, base_generation: 0 }
+        fresh.journal = .Some(move checkpoint)
+        save_journal_snapshot(claim, mut fresh)?
+        let recovered = set_aside(claim, config, failed.marker, { _ => () })?
+        assert recovered.snapshot.generation == marker.generation
+        finish_set_aside(claim, recovered.marker, fresh.generation, { _ => () })?
+        let writer = JournalWriter.open(claim, test_binding(fresh), { _ => () })?
+        defer JournalWriter.close(move writer)?
+        test_append(mut writer, claim, 1)?
+        assert std.sys.Fs.read_os(failed.archive.join_str(ARCHIVED_BASE))? == original
+    }
+}
+
+test "a conflicting archive is permanent and a changed base blocks removal" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let marker = prepare_archive(claim)?
+        let config = claim.store.directory.join_str("config")
+        let archive = config.join_str(FAILED_JOURNALS).join_str(marker.archive_leaf)
+        let pinned = pin_session_directory(archive, .None, true, true)?
+        defer close_directory(move pinned)
+        let file = create(pinned, ARCHIVED_BASE, .Temporary)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, b"permanent")?
+        let journal = std.sys.Fs.read(dir.join(JOURNAL_NAME)?)?
+        assert (try set_aside(claim, config, marker, { _ => () })).is_err()
+        assert std.sys.Fs.read_text_os(archive.join_str(ARCHIVED_BASE))? == "permanent"
+        let original = std.sys.Fs.read_os(claim.store.latest_path())?
+        original.push(' ')
+        std.sys.Fs.write_os(claim.store.latest_path(), original)?
+        assert (try set_aside(claim, claim.store.directory, marker, { _ => () })).is_err()
+        assert read_marker(claim.directory)? == .Some(marker)
+        assert std.sys.Fs.read(dir.join(JOURNAL_NAME)?)? == journal
+    }
+}
+
+test "unsafe marker names block replay and archive creation" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let marker = prepare_archive(claim)?
+        let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+        let original = std.sys.Fs.read(dir.join(JOURNAL_NAME)?)?
+        for leaf in [".", "..", "../base", "/base", "a/b", ""] {
+            marker.archive_leaf = leaf.clone()
+            std.sys.write_text(dir.join(REPLAY_MARKER)?, std.json.encode(marker))?
+            assert (try begin_replay(claim, snapshot, { _ => () })).is_err()
+            assert (try set_aside(claim, claim.store.directory, marker, { _ => () })).is_err()
+            assert journal_work(claim.store, snapshot) == .Unknown
+        }
+        assert std.sys.Fs.read(dir.join(JOURNAL_NAME)?)? == original
+        assert !std.sys.Fs.exists(dir.join(FAILED_JOURNALS)?)?
+    }
+}
+
+test "interior corruption goes straight to set-aside without decoding" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        {
+            let writer = start_test_journal(claim)?
+            defer JournalWriter.close(move writer)?
+            test_append(mut writer, claim, 1)?
+            test_append(mut writer, claim, 2)?
+            assert writer.file.pwrite_non_append(b"x", FRAME_BYTES + FRAME_HEADER_BYTES)? == 1
+        }
+        let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+        let original = std.sys.Fs.read(dir.join(JOURNAL_NAME)?)?
+        assert journal_work(claim.store, snapshot) == .Unknown
+        let assert .SetAside(marker) = begin_replay(claim, snapshot, { _ => () })?
+        let failed = set_aside(claim, claim.store.directory, marker, { _ => () })?
+        assert std.sys.Fs.read_os(failed.archive.join_str(JOURNAL_NAME))? == original
+    }
+}
