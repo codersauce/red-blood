@@ -12,6 +12,7 @@ mod ipc;
 pub(crate) mod lsp;
 mod main_attach;
 mod markdown;
+mod onboarding;
 mod palette;
 pub(crate) mod plugins;
 mod providers;
@@ -22,6 +23,7 @@ mod syntax;
 mod text;
 mod ui;
 mod walks;
+mod welcome;
 
 use std::path::Path;
 
@@ -30,7 +32,7 @@ use std::path::Path;
 /// RED_ONLY=plugins about plugins, RED_ONLY=rendered about Markdown, code and diffs in panels,
 /// RED_ONLY=agents about the agent layer, RED_ONLY=providers about Codex and Claude Code,
 /// RED_ONLY=pictures about pictures and formulas in Markdown, RED_ONLY=ipc about detached sessions, and
-/// RED_ONLY=everyday about comments, reflow, selections and project paths.
+/// RED_ONLY=onboarding about lessons and release notes, RED_ONLY=everyday about comments, reflow, selections and project paths.
 pub fn run(root: &Path) -> anyhow::Result<()> {
     // Some questions end red, which is an answer too.
     if std::env::var_os("RED_SHOW_PANICS").is_none() {
@@ -66,6 +68,9 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "everyday") {
         return everyday::run(root);
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "onboarding") {
+        return onboarding::run(root);
+    }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "agents") {
         return agents::run(root);
     }
@@ -95,6 +100,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         agents::run(root)?;
         providers::run(root)?;
         palette::run(root)?;
+        onboarding::run(root)?;
         crate::editor::recorder::graphics::questions(root)?;
         ipc::run(root)?;
         detach::run(root)?;
