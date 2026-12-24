@@ -1,0 +1,201 @@
+// Protocol parameters and pending queue accounting. From src/lsp/client.rs.
+// The shared peer serializes the body and puts Content-Length before it.
+namespace red.lsp
+
+/// Apply negotiated save options even to saves queued before initialize.
+priv fn prepare_did_save(
+    mut params: std.json.Value,
+    capabilities: Option<view std.json.Value>
+) -> bool {
+    let .Some(server) = capabilities else { return false }
+    let .Some(include_text) = save_include_text(server) else { return false }
+    if include_text || !params.is_object() { return true }
+
+    let assert .Object { keys, values } = std.mem.replace(mut params, move .Null)
+    let keys = move keys
+    let values = move values
+    let kept: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i] == "text" { continue }
+        if kept != i {
+            keys.swap(kept, i)
+            values.swap(kept, i)
+        }
+        kept += 1
+    }
+    keys.truncate(kept)
+    values.truncate(kept)
+    params = .Object { keys: move keys, values: move values }
+    true
+}
+
+priv fn diagnostic_request_uri(request: Request) -> Option<view str> from { request } {
+    if request.method != "textDocument/diagnostic" { return .None }
+    request.params.get_view("textDocument")?.get_view("uri")?.as_str_view()
+}
+
+/// Count the bytes in a quoted JSON string without allocating a second copy.
+/// Charging every byte as a six-byte escape rejects ordinary didOpen messages
+/// once the source file reaches about one sixth of the pending byte limit.
+priv fn json_string_size(text: str) -> u64 {
+    if text.len() >= MAX_PENDING_LSP_BYTES { return std.u64.MAX }
+    let size: u64 = 2
+    for i in 0..text.len() {
+        size += match text.byte(i) {
+            '"' | '\\' | '\n' | '\r' | '\t' | 0x08 | 0x0c => 2,
+            byte if byte < ' ' => 6,
+            _ => 1,
+        }
+    }
+    size
+}
+
+priv fn json_value_size(value: std.json.Value) -> u64 {
+    match value {
+        .Null => 4,
+        .Bool(_) => 5,
+        .Number(_) => 32,
+        .Str(text) => json_string_size(text),
+        .List(items) => {
+            let size: u64 = 2
+            for item in items.view_of() {
+                size = size.saturating_add(json_value_size(item)).saturating_add(1)
+            }
+            size
+        },
+        .Object { keys, values } => {
+            let size: u64 = 2
+            for i in 0..keys.len() {
+                size = size.saturating_add(json_string_size(keys[i]))
+                    .saturating_add(json_value_size(values[i])).saturating_add(2)
+            }
+            size
+        },
+    }
+}
+
+priv fn outbound_message_size(message: OutboundMessage) -> u64 {
+    match message {
+        .Request(request) => request.method.len()
+            .saturating_add(json_value_size(request.params)).saturating_add(64),
+        .Notification(notification) => notification.method.len()
+            .saturating_add(json_value_size(notification.params)).saturating_add(48),
+        .Response(response) => {
+            let size = match response.outcome {
+                .Ok(result) => json_value_size(result),
+                .Err(error) => json_value_size(error),
+            }
+            json_value_size(response.id).saturating_add(size).saturating_add(64)
+        },
+    }
+}
+
+priv fn did_open_params(uri: str, move contents: str, language_id: str) -> std.json.Value {
+    let document = std.json.object()
+    push_param(mut document, "uri", .Str(uri.clone()))
+    push_param(mut document, "languageId", .Str(language_id.clone()))
+    push_param(mut document, "version", std.json.Value.from_i64(1))
+    push_param(mut document, "text", .Str(move contents))
+
+    let params = std.json.object()
+    push_param(mut params, "textDocument", document.finish())
+    params.finish()
+}
+
+priv fn did_change_params(
+    uri: str,
+    version: i64,
+    move changes: Vec<TextDocumentContentChangeEvent>
+) -> std.json.Value {
+    let content_changes = std.buf.new<std.json.Value>()
+    for change in move changes {
+        let value = std.json.object()
+        if change.range is .Some(range) {
+            let bounds = std.json.object()
+            push_param(mut bounds, "start", position_value(range.start))
+            push_param(mut bounds, "end", position_value(range.end))
+            push_param(mut value, "range", bounds.finish())
+        }
+        if change.range_length is .Some(length) {
+            push_param(mut value, "rangeLength", std.json.Value.from_u64(length.to_u64()))
+        }
+        push_param(mut value, "text", .Str(move change.text))
+        content_changes.push(value.finish())
+    }
+
+    let document = std.json.object()
+    push_param(mut document, "uri", .Str(uri.clone()))
+    push_param(mut document, "version", std.json.Value.from_i64(version))
+    let params = std.json.object()
+    push_param(mut params, "textDocument", document.finish())
+    push_param(mut params, "contentChanges", .List(move content_changes))
+    params.finish()
+}
+
+priv fn completion_params(uri: str, position: Position, trigger: Option<u32>) -> std.json.Value {
+    let context = std.json.object()
+    if trigger is .Some(character) {
+        push_param(mut context, "triggerKind", std.json.Value.from_u64(2))
+        push_param(mut context, "triggerCharacter", .Str(std.text.from_scalar(character)))
+    } else {
+        push_param(mut context, "triggerKind", std.json.Value.from_u64(INVOKED.to_u64()))
+    }
+
+    let document = std.json.object()
+    push_param(mut document, "uri", .Str(uri.clone()))
+    let params = std.json.object()
+    push_param(mut params, "textDocument", document.finish())
+    push_param(mut params, "position", position_value(position))
+    push_param(mut params, "context", context.finish())
+    params.finish()
+}
+
+priv fn position_value(position: Position) -> std.json.Value {
+    let value = std.json.object()
+    push_param(mut value, "line", std.json.Value.from_u64(position.line))
+    push_param(mut value, "character", std.json.Value.from_u64(position.character))
+    value.finish()
+}
+
+// ObjectBuilder.push clones its value, including the entire document on full sync.
+priv fn push_param(mut object: std.json.ObjectBuilder, move key: str, move value: std.json.Value) {
+    object.keys.push(move key)
+    object.values.push(move value)
+}
+
+/// Use the shared peer's LSP envelope policy. Never serialize local metadata.
+priv fn encode_outbound(message: OutboundMessage) -> Vec<u8> fails { LspError } {
+    let envelope = std.json.object()
+    envelope.push("jsonrpc", .Str("2.0"))
+    match message {
+        .Request(request) => {
+            envelope.push("id", std.json.Value.from_i64(request.id))
+            push_param(mut envelope, "method", .Str(request.method.clone()))
+            envelope.push("params", request.params)
+        },
+        .Notification(notification) => {
+            push_param(mut envelope, "method", .Str(notification.method.clone()))
+            envelope.push("params", notification.params)
+        },
+        .Response(response) => {
+            envelope.push("id", response.id)
+            match response.outcome {
+                .Ok(result) => envelope.push("result", result),
+                .Err(error) => envelope.push("error", error),
+            }
+        },
+    }
+    red.system.json_rpc.encode_frame(red.system.json_rpc.LSP, envelope.finish()) catch {
+        error => fail outbound_error(move error)
+    }
+}
+
+priv fn outbound_error(move error: red.system.json_rpc.Error) -> LspError {
+    match move error {
+        .InvalidJson { detail, .. } => .JsonError(detail),
+        .InvalidEnvelope { detail, .. } => .ProtocolError(detail),
+        .InvalidUtf8 => .ProtocolError("LSP message body is not valid UTF-8"),
+        .TooLarge { bytes, .. } => .ProtocolError(red.system.json_rpc.frame_too_large_message(bytes)),
+        .IdExhausted => .ProtocolError("language server request id exhausted"),
+    }
+}

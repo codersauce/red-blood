@@ -1,0 +1,216 @@
+// Handle-relative reads and resource operations. From src/lsp/workspace_edit.rs.
+namespace red.lsp
+
+/// Strip the pinned prefix. Walk only normal components with file_io.open_at(.Directory). Return an owned parent and a single leaf.
+priv fn secure_parent(
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath
+) -> (std.os.Fd, std.path.OsPath) needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let parts = relative_workspace_components(root.path, path)?
+    if parts.is_empty() || parts[parts.len() - 1].eq_bytes(b"..") {
+        fail .ProtocolError("LSP workspace path has no filename: ${path.to_str_lossy()}")
+    }
+    let directory = clone_workspace_directory(root.directory, path)?
+    errdefer std.sys.Fs.close_quiet(move directory)
+    for part in parts[..parts.len() - 1] {
+        if part.eq_bytes(b"..") { fail invalid_workspace_component(path) }
+        let child = open_workspace_child(directory, part, path)?
+        std.sys.Fs.close_quiet(move directory)
+        directory = move child
+    }
+    (move directory, parts[parts.len() - 1].clone())
+}
+
+/// Use nonblocking no-follow open_at(.Read). Only ENOENT means absent.
+/// Require a regular file and use read_bounded_bytes and FileFingerprint.from_metadata.
+priv fn secure_snapshot_file(
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath
+) -> FileSnapshot needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let (parent, leaf) = secure_parent(root, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    snapshot_workspace_leaf(parent, leaf, path)?
+}
+
+priv fn snapshot_workspace_leaf(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath,
+    path: std.path.OsPath
+) -> FileSnapshot needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let file = red.system.file_io.open_at(.Some(parent), leaf.view_of(), .Read) catch {
+        error => {
+            if error.code == std.os.ENOENT {
+                return FileSnapshot { path: path.clone(), contents: .None, permissions: .None, fingerprint: .None }
+            }
+            fail workspace_io(path, error)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let metadata = std.sys.Fs.stat_fd(file) catch { error => fail .IoError(error) }
+    if metadata.kind != .File { fail non_regular_workspace_file(path) }
+    let contents = red.system.file_io.read_bounded_bytes(file, metadata.len, MAX_WORKSPACE_FILE_BYTES) catch {
+        error => fail .IoError(error)
+    }
+    if contents.is_none() {
+        fail .ProtocolError("LSP workspace file exceeds $MAX_WORKSPACE_FILE_BYTES bytes: ${path.to_str_lossy()}")
+    }
+    FileSnapshot {
+        path: path.clone(), contents, permissions: .Some(metadata.mode.to_u32()),
+        fingerprint: .Some(red.system.file_io.FileFingerprint.from_metadata(metadata))
+    }
+}
+
+/// A file that a server creates follows the umask, unlike one from an agent.
+priv const CREATED_FILE_MODE: u32 = 0o644
+
+/// Publish an empty file without replacing even a dangling link (improvement 4).
+priv fn secure_create(
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath,
+    mut published: bool
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
+    published = false
+    let (parent, leaf) = secure_parent(root, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    publish_workspace_leaf(parent, leaf, path, b"", .Create(CREATED_FILE_MODE), .None) catch {
+        error => {
+            published = error.published()
+            fail workspace_write_error(error)
+        },
+    }
+    published = true
+}
+
+/// Require a regular non-link leaf with no-follow fstatat before unlinkat.
+priv fn secure_remove(
+    root: PinnedWorkspaceRoot,
+    path: std.path.OsPath
+) needs { std.sys.Fs, std.os.Libc } fails { LspError } {
+    let (parent, leaf) = secure_parent(root, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let metadata = workspace_stat(parent, leaf) catch { error => fail workspace_io(path, error) }
+    if metadata.kind != .File { fail non_regular_workspace_file(path) }
+    unlink_workspace_leaf(parent, leaf, path)?
+}
+
+/// Pin both parents. No-follow stat must find a regular source and either
+/// a missing destination or a regular destination explicitly allowed by overwrite.
+/// Overwrite cannot atomically compare inodes or recover a displaced entry.
+priv fn secure_rename(
+    root: PinnedWorkspaceRoot,
+    old: std.path.OsPath,
+    new: std.path.OsPath,
+    overwrite: bool
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { LspError } {
+    let (source, old_leaf) = secure_parent(root, old)?
+    defer std.sys.Fs.close_quiet(move source)
+    let (destination, new_leaf) = secure_parent(root, new)?
+    defer std.sys.Fs.close_quiet(move destination)
+    let metadata = workspace_stat(source, old_leaf) catch { error => fail workspace_io(old, error) }
+    if metadata.kind != .File { fail non_regular_workspace_file(old) }
+    match (try workspace_stat(destination, new_leaf)) {
+        .Ok(found) => {
+            if !overwrite { fail rename_target_exists(new) }
+            if found.kind != .File { fail non_regular_workspace_file(new) }
+        }
+        .Err(error) => if error.code != std.os.ENOENT { fail workspace_io(new, error) }
+    }
+    if !overwrite {
+        secure_rename_no_replace(source, old_leaf, destination, new_leaf, new)?
+        return
+    }
+    let from_dir = std.os.DirFd.from_raw(source.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move from_dir) }
+    let to_dir = std.os.DirFd.from_raw(destination.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move to_dir) }
+    from_dir.rename_at_bytes(old_leaf.view_of(), to_dir, new_leaf.view_of()) catch {
+        error => fail workspace_io(new, error)
+    }
+}
+
+/// Reject NULs. Use file_io.rename_exclusive and fail closed if unsupported. Never emulate with a check and rename.
+priv fn secure_rename_no_replace(
+    old_parent: std.os.Fd,
+    old_leaf: std.path.OsPath,
+    new_parent: std.os.Fd,
+    new_leaf: std.path.OsPath,
+    new_path: std.path.OsPath
+) needs { red.system.file_io.RenameSys } fails { LspError } {
+    if old_leaf.has_nul() { fail .ProtocolError("LSP rename source contains a NUL byte") }
+    if new_leaf.has_nul() { fail .ProtocolError("LSP rename target contains a NUL byte") }
+    red.system.file_io.rename_exclusive(
+        old_parent.borrow().raw_fd(), old_leaf.view_of(),
+        new_parent.borrow().raw_fd(), new_leaf.view_of()
+    ) catch { error => fail exclusive_rename_error(new_path, error) }
+}
+
+/// Distinguish an existing target from an unsupported atomic rename.
+priv fn exclusive_rename_error(path: std.path.OsPath, error: std.os.Errno) -> LspError {
+    if error.code == std.os.EEXIST { return rename_target_exists(path) }
+    // Darwin distinguishes EOPNOTSUPP (102) from ENOTSUP.
+    let unsupported = if std.os.target() is .MacOs { 102i32 } else { std.os.ENOTSUP }
+    if error.code == std.os.ENOSYS || error.code == std.os.EINVAL || error.code == unsupported {
+        let detail = if error.code == unsupported { "EOPNOTSUPP: Operation not supported on transport endpoint" }
+            else if error.code == std.os.ENOSYS { "ENOSYS: Function not implemented" }
+            else { "EINVAL: Invalid argument" }
+        return .ProtocolError("LSP atomic no-replace rename is unavailable for ${path.to_str_lossy()}: $detail")
+    }
+    workspace_io(path, error)
+}
+
+priv fn rename_target_exists(path: std.path.OsPath) -> LspError {
+    .ProtocolError("LSP rename target already exists: ${path.to_str_lossy()}")
+}
+
+priv fn non_regular_workspace_file(path: std.path.OsPath) -> LspError {
+    .ProtocolError("LSP workspace path is not a regular file: ${path.to_str_lossy()}")
+}
+
+priv fn workspace_io(path: std.path.OsPath, error: std.os.Errno) -> LspError {
+    .IoError(std.sys.io_of(error.code, path.to_str_lossy()))
+}
+
+priv fn clone_workspace_directory(
+    parent: std.os.Fd,
+    path: std.path.OsPath
+) -> std.os.Fd needs { std.os.Libc } fails { LspError } {
+    duplicate_workspace_fd(parent) catch { error => fail workspace_io(path, error) }
+}
+
+/// F_DUPFD_CLOEXEC duplicates the open description without resolving a name.
+priv fn duplicate_workspace_fd(fd: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let command: i32 = if std.os.target() is .MacOs { 67 } else { 1030 }
+    std.os.from_raw(std.os.Libc.fcntl(fd.borrow().raw_fd(), command, 0)?)
+}
+
+priv fn open_workspace_child(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath,
+    path: std.path.OsPath
+) -> std.os.Fd needs { std.os.Libc } fails { LspError } {
+    red.system.file_io.open_at(.Some(parent), leaf.view_of(), .Directory) catch {
+        error => fail workspace_io(path, error)
+    }
+}
+
+priv fn workspace_stat(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath
+) -> std.sys.Stat needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.validate_single_leaf_bytes_in(false, leaf.view_of())?
+    let dir = std.os.DirFd.from_raw(parent.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    std.sys.stat_meta(dir.fstatat_bytes(leaf.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?)
+}
+
+/// Unlink cannot be conditional on an inode. A racing replacement can lose its
+/// directory entry, but unlinkat never follows it or removes a directory.
+priv fn unlink_workspace_leaf(
+    parent: std.os.Fd,
+    leaf: std.path.OsPath,
+    path: std.path.OsPath
+) needs { std.os.Libc } fails { LspError } {
+    let dir = std.os.DirFd.from_raw(parent.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    dir.unlink_at_bytes(leaf.view_of(), 0) catch { error => fail workspace_io(path, error) }
+}

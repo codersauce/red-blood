@@ -1,0 +1,300 @@
+// Descriptor-relative workspace edits from src/lsp/workspace_edit.rs.
+// Exercise the filesystem boundary directly until URI and plan handling are available.
+namespace red.lsp
+
+// The sandbox grants no read handles on ancestors of the worktree. Use the
+// fixture base as the filesystem root and walk every requested component.
+priv bundle WorkspaceFiles = { red.system.file_io.TestFiles, WorkspaceDirectories.Fixture }
+
+priv layer WorkspaceDirectories.Fixture: WorkspaceDirectories needs { std.sys.Fs, std.os.Libc } {
+    fn open(path: std.path.OsPath) -> std.os.Fd fails { red.system.workspace_access.OpenDirectoryError } {
+        let base = std.sys.Fs.resolve("red/system") catch { _ => fail .InvalidComponent }
+        let physical = red.system.workspace_access.physical_workspace_root(path)
+        let prefix = if physical.starts_with_bytes(b"/private/var/") || physical.eq_bytes(b"/private/var") {
+            std.path.OsPath.from_str("/private/var")
+        } else { std.path.OsPath.from_str(base) }
+        let parts = relative_workspace_components(prefix, physical) catch { _ => fail .InvalidComponent }
+        let directory = std.sys.Fs.open(base, .ReadNonBlockNoFollow) catch { _ => fail .InvalidComponent }
+        errdefer std.sys.Fs.close_quiet(move directory)
+        for part in parts {
+            let child = red.system.file_io.open_at(.Some(directory), part.view_of(), .Directory) catch {
+                error => fail .Component(error)
+            }
+            std.sys.Fs.close_quiet(move directory)
+            directory = move child
+        }
+        move directory
+    }
+}
+
+test "agent directories are recursive, idempotent and enable nested writes" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("agent")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let directory = root.join_str("go/examples")
+        let created = secure_create_workspace_directory_in(root, directory)?
+        assert created == [std.path.OsPath.from_str("go"), std.path.OsPath.from_str("go/examples")]
+        assert secure_create_workspace_directory_in(root, directory)?.is_empty()
+        assert secure_create_workspace_directory_in(root, root)?.is_empty()
+        let path = root.join_str("samples/go/main.go")
+        secure_write_workspace_file_in(root, path, b"package main\n")?
+        assert std.sys.Fs.read_text_os(path)? == "package main\n"
+        assert std.sys.Fs.stat_os(path)?.mode & 0o777 == 0o600
+        red.system.file_io.set_test_mode(path.to_str()?, 0o644)?
+        secure_write_workspace_file_in(root, path, b"package sample\n")?
+        assert std.sys.Fs.read_text_os(path)? == "package sample\n"
+        assert std.sys.Fs.stat_os(path)?.mode & 0o777 == 0o644
+    }
+}
+
+test "agent directories reject unsafe paths before creating parents" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("unsafe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outside = red.system.file_io.test_directory("outside")?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        let root = std.path.OsPath.from_str(dir.path())
+        std.sys.write_text(dir.join("file")?, "untouched")?
+        std.sys.Fs.symlink(outside.path(), dir.join("linked")?)?
+        std.sys.Fs.symlink(outside.join("absent")?, dir.join("dangling")?)?
+        let escape = std.path.OsPath.from_str(outside.join("escape")?)
+        assert (try secure_create_workspace_directory_in(root, escape)).is_err()
+        for name in ["new/../escape", "new/.git/hooks", "new/.ssh/keys", "new/.red/plugins",
+            "new/.env.local", "file", "file/child", "linked/child", "dangling/child"] {
+            assert (try secure_create_workspace_directory_in(root, root.join_str(name))).is_err()
+        }
+        let deep = root.join_str("deep/".repeat(65))
+        assert (try secure_create_workspace_directory_in(root, deep)).is_err()
+        assert !std.sys.Fs.exists(dir.join("deep")?)?
+        assert !std.sys.Fs.exists(dir.join("new")?)?
+        assert !std.sys.Fs.exists(outside.join("child")?)?
+        assert !std.sys.Fs.exists(outside.join("absent")?)?
+        assert std.sys.Fs.read_text(dir.join("file")?)? == "untouched"
+        for name in ["new/.git/config", "linked/main.go"] {
+            assert (try secure_write_workspace_file_in(root, root.join_str(name), b"bad")).is_err()
+        }
+        assert !std.sys.Fs.exists(dir.join("new")?)?
+        assert !std.sys.Fs.exists(outside.join("main.go")?)?
+    }
+}
+
+test "agent directory creation rejects a replaced pinned root" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("swap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.join("workspace")?)
+        std.sys.Fs.create_dir(root.to_str()?)?
+        let pinned = pin_workspace_root(root)?
+        defer close_workspace_root(move pinned)
+        std.sys.Fs.rename(root.to_str()?, dir.join("moved")?)?
+        std.sys.Fs.create_dir(root.to_str()?)?
+        assert (try secure_create_directories(pinned, root.join_str("go"))).is_err()
+        assert !std.sys.Fs.exists(dir.join("workspace/go")?)?
+        assert !std.sys.Fs.exists(dir.join("moved/go")?)?
+    }
+}
+
+priv fn assert_workspace_protocol(result: Result<(), LspError>, fragment: str) {
+    assert result is .Err(.ProtocolError(message)) && message.contains(fragment)
+}
+
+test "a linked root or ancestor cannot redirect pinned operations or rollback" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("swapped-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.join("parent/project")?)
+        std.sys.Fs.make_dir_all(root.to_str()?)?
+        std.sys.Fs.make_dir_all(dir.join("outside/project")?)?
+        let pinned = pin_workspace_root(root)?
+        defer close_workspace_root(move pinned)
+        let snapshots: Vec<FileSnapshot> = []
+        for name in ["first", "second"] {
+            let path = root.join_str("$name.rs")
+            std.sys.write_text(path.to_str()?, name)?
+            std.sys.write_text(dir.join("outside/project/$name.rs")?, "outside $name")?
+            snapshots.push(secure_snapshot_file(pinned, path)?)
+        }
+        secure_remove(pinned, snapshots[0].path)?
+        std.sys.Fs.rename(dir.join("parent")?, dir.join("original-parent")?)?
+        std.sys.Fs.symlink(dir.join("outside")?, dir.join("parent")?)?
+        secure_remove(pinned, snapshots[1].path)?
+        assert_workspace_protocol(try verify_logical_workspace_root(pinned), "workspace root changed")
+        assert_linked_workspace_root(root)
+        for snapshot in snapshots {
+            let .Some(bytes) = snapshot.contents else { assert false; return }
+            let published = false
+            atomic_write_with_permissions(pinned, snapshot.path, bytes, snapshot.permissions, .None, mut published)?
+            assert published
+        }
+        for name in ["first", "second"] {
+            assert std.sys.Fs.read_text(dir.join("original-parent/project/$name.rs")?)? == name
+            assert std.sys.Fs.read_text(dir.join("outside/project/$name.rs")?)? == "outside $name"
+        }
+    }
+}
+
+priv fn assert_linked_workspace_root(root: std.path.OsPath) needs { WorkspaceFiles } {
+    match move (try pin_workspace_root(root)) {
+        .Ok(pinned) => { close_workspace_root(move pinned); assert false }
+        .Err(error) => {
+            let .IoError(io) = error else { assert false; return }
+            let message = std.text.ascii_lower_str(io.kind.message())
+            assert message.contains("not a directory") || message.contains("too many levels of symbolic links")
+        }
+    }
+    let .Some(parent) = root.parent() else { assert false; return }
+    let linked = std.path.OsPath.from_bytes(parent)
+    let result = try secure_write_workspace_file_in(linked, root.join_str("first.rs"), b"bad")
+    assert_workspace_protocol(result, "root must not be a symlink")
+}
+
+@target(os: "macos")
+test "pinned workspace root preserves the macOS var alias" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("alias")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let physical = std.path.OsPath.from_str(dir.path())
+        let .Some(name) = physical.file_name() else { assert false; return }
+        let alias = std.path.OsPath.from_str("/var").join(name)
+        std.sys.write_text(dir.join("target.rs")?, "trusted")?
+        let pinned = pin_workspace_root(alias)?
+        defer close_workspace_root(move pinned)
+        verify_logical_workspace_root(pinned)?
+        secure_remove(pinned, alias.join_str("target.rs"))?
+        assert !std.sys.Fs.exists(dir.join("target.rs")?)?
+    }
+}
+
+test "FIFO targets are rejected without blocking" {
+    provide { WorkspaceFiles, std.sys.SystemProcess } {
+        let dir = red.system.file_io.test_directory("fifo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fifo = dir.join("blocked.fifo")?
+        let cmd = std.sys.command("mkfifo")
+        cmd.args = ["-m", "600", fifo.clone()]
+        cmd.timeout_ns = 5_000_000_000
+        assert std.sys.run_bytes(cmd, 4096)?.status == .Code(0)
+        let root = std.path.OsPath.from_str(dir.path())
+        let result = try secure_write_workspace_file_in(root, std.path.OsPath.from_str(fifo), b"bad")
+        assert_workspace_protocol(result, "not a regular file")
+    }
+}
+
+test "no-replace rename preserves a concurrently created destination" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("rival")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let source = root.join_str("source.rs")
+        let target = root.join_str("destination.rs")
+        std.sys.write_text(source.to_str()?, "source")?
+        let pinned = pin_workspace_root(root)?
+        defer close_workspace_root(move pinned)
+        let (old_parent, old_leaf) = secure_parent(pinned, source)?
+        defer std.sys.Fs.close_quiet(move old_parent)
+        let (new_parent, new_leaf) = secure_parent(pinned, target)?
+        defer std.sys.Fs.close_quiet(move new_parent)
+        std.sys.write_text(target.to_str()?, "concurrent data")?
+        let result = try secure_rename_no_replace(old_parent, old_leaf, new_parent, new_leaf, target)
+        let .Err(.ProtocolError(message)) = result else { assert false; return }
+        assert message.contains("already exists") || message.contains("atomic no-replace rename is unavailable")
+        assert std.sys.Fs.read_text_os(source)? == "source"
+        assert std.sys.Fs.read_text_os(target)? == "concurrent data"
+    }
+}
+
+test "overwriting preserves permissions and rename replaces the destination" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("overwrite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let pinned = pin_workspace_root(root)?
+        defer close_workspace_root(move pinned)
+        let source = root.join_str("source.rs")
+        let target = root.join_str("destination.rs")
+        let created = root.join_str("created.rs")
+        std.sys.write_text(source.to_str()?, "source")?
+        std.sys.write_text(target.to_str()?, "old destination")?
+        std.sys.write_text(created.to_str()?, "old create")?
+        red.system.file_io.set_test_mode(created.to_str()?, 0o751)?
+        secure_write_workspace_file_in(root, created, b"")?
+        secure_rename(pinned, source, target, true)?
+        assert std.sys.Fs.read_os(created)?.is_empty()
+        assert std.sys.Fs.stat_os(created)?.mode & 0o777 == 0o751
+        assert std.sys.Fs.read_text_os(target)? == "source"
+        assert !std.sys.Fs.exists(source.to_str()?)?
+    }
+}
+
+test "protected control and secret paths are refused" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("protected")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        std.sys.Fs.make_dir_all(dir.join(".git/hooks")?)?
+        std.sys.Fs.create_dir(dir.join(".vscode")?)?
+        for name in [".git/hooks/pre-commit", ".env.local", ".vscode/tasks.json"] {
+            let path = root.join_str(name)
+            assert_workspace_protocol(try ensure_safe_path(root, path), "protected")
+            assert !std.sys.Fs.exists(path.to_str()?)?
+        }
+    }
+}
+
+test "identical bytes on another inode or a mode change invalidate publication" {
+    provide { WorkspaceFiles } {
+        for replacement in [true, false] {
+            let dir = red.system.file_io.test_directory("stale")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.path.OsPath.from_str(dir.path())
+            let path = root.join_str("delete.rs")
+            std.sys.write_text(path.to_str()?, "original")?
+            red.system.file_io.set_test_mode(path.to_str()?, 0o644)?
+            let pinned = pin_workspace_root(root)?
+            defer close_workspace_root(move pinned)
+            let snapshot = secure_snapshot_file(pinned, path)?
+            if replacement {
+                std.sys.Fs.rename(path.to_str()?, dir.join("original.rs")?)?
+                std.sys.write_text(path.to_str()?, "original")?
+                red.system.file_io.set_test_mode(path.to_str()?, 0o644)?
+            } else {
+                red.system.file_io.set_test_mode(path.to_str()?, 0o600)?
+            }
+            let published = false
+            let result = try atomic_write_with_permissions(
+                pinned, path, b"", snapshot.permissions, snapshot.fingerprint, mut published
+            )
+            assert_workspace_protocol(result, "changed during preparation")
+            assert !published
+            assert std.sys.Fs.read_text_os(path)? == "original"
+            let mode: u16 = if replacement { 0o644 } else { 0o600 }
+            assert std.sys.Fs.stat_os(path)?.mode & 0o777 == mode
+        }
+    }
+}
+
+test "recreate a renamed or deleted file in operation order" {
+    provide { WorkspaceFiles } {
+        for operation in ["rename", "delete"] {
+            let dir = red.system.file_io.test_directory("recreate")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.path.OsPath.from_str(dir.path())
+            let original = root.join_str("original.rs")
+            let renamed = root.join_str("renamed.rs")
+            std.sys.write_text(original.to_str()?, "original")?
+            let pinned = pin_workspace_root(root)?
+            defer close_workspace_root(move pinned)
+            if operation == "rename" {
+                secure_rename(pinned, original, renamed, false)?
+            } else {
+                secure_remove(pinned, original)?
+            }
+            let published = false
+            secure_create(pinned, original, mut published)?
+            assert published && std.sys.Fs.exists(original.to_str()?)?
+            assert std.sys.Fs.read_os(original)?.is_empty()
+            if operation == "rename" { assert std.sys.Fs.read_text_os(renamed)? == "original" }
+        }
+    }
+}

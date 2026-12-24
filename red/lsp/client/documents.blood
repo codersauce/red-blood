@@ -1,0 +1,112 @@
+// Open, change, save and close against one shared revision record. From src/lsp/client.rs.
+namespace red.lsp
+
+/// Record version one only after queue admission.
+priv fn did_open_with_language_id(
+    mut client: RealLspClient,
+    mut document: DocumentSync,
+    buffer: red.text.buffer.Buffer,
+    language_id: str
+) fails { LspError } {
+    if client.state is .Failed(_) { return }
+    let params = did_open_params(document.uri, move buffer.contents(), language_id)
+    send_notification(mut client, Notification { method: "textDocument/didOpen", params }, false)?
+    document.servers.insert(client.source.clone(), DocumentVersion { version: 1, revision: buffer.revision() })
+}
+
+/// Explicit legacy change, including an equal replacement. Increment the wire
+/// version and diff against the reconstructed base (empty before the first open).
+/// The manager skips unchanged revisions before calling this function.
+priv fn did_change(
+    mut client: RealLspClient,
+    mut document: DocumentSync,
+    buffer: red.text.buffer.Buffer,
+    now: u64
+) fails { LspError } {
+    if client.state is .Failed(_) { return }
+    let previous = document.servers.lookup(client.source)
+    let changes = if incremental_sync(client) {
+        legacy_changes(buffer, previous)
+    } else {
+        full_change(move buffer.contents())
+    }
+    send_changes(mut client, mut document, buffer.revision(), move changes, now)?
+}
+
+/// A stale before revision uses the journal. Never send ranges against a different base.
+priv fn did_change_edits(
+    mut client: RealLspClient,
+    mut document: DocumentSync,
+    buffer: red.text.buffer.Buffer,
+    change: DocumentChange,
+    now: u64
+) fails { LspError } {
+    if client.state is .Failed(_) { return }
+    let previous = document.servers.lookup(client.source)
+    if !incremental_sync(client) || change.changes.is_empty() || change.after != buffer.revision()
+        || !(previous is .Some(sent) && sent.revision == change.before) {
+        return did_change(mut client, mut document, buffer, now)?
+    }
+    send_changes(mut client, mut document, change.after, move change.changes.clone(), now)?
+}
+
+priv fn did_save(
+    mut client: RealLspClient,
+    document: DocumentSync,
+    buffer: red.text.buffer.Buffer
+) fails { LspError } {
+    if client.state is .Failed(_) { return }
+    // Save has no clock capability. Stamp it at the next poll, even when saves are disabled.
+    client.saved.insert(document.uri.clone(), ())
+    let include_text = if client.server_capabilities is .Some(server) {
+        save_include_text(server) ?? return
+    } else { true }
+    let params = std.json.object()
+    push_param(mut params, "textDocument", text_document(document.uri))
+    if include_text { push_param(mut params, "text", .Str(move buffer.contents())) }
+    let notification = Notification { method: "textDocument/didSave", params: params.finish() }
+    send_notification(mut client, move notification, false)?
+}
+
+/// Clear this version and diagnostic timer. Earlier notifications stay ordered
+/// before didClose. The manager retires its own deferred requests separately.
+priv fn did_close(
+    mut client: RealLspClient,
+    mut document: DocumentSync
+) fails { LspError } {
+    let _ = document.servers.remove(client.source)
+    let _ = client.pending_diagnostics.remove(document.uri)
+    let _ = client.saved.remove(document.uri)
+    let params = document_params(document.uri, .None)
+    send_notification(mut client, Notification { method: "textDocument/didClose", params }, false)?
+}
+
+priv fn incremental_sync(client: RealLspClient) -> bool {
+    client.server_capabilities is .Some(server) && change_kind(server) is .Some(.Incremental)
+}
+
+priv fn legacy_changes(
+    buffer: red.text.buffer.Buffer,
+    previous: Option<DocumentVersion>
+) -> Vec<TextDocumentContentChangeEvent> {
+    let .Some(sent) = previous else { return calculate_changes("", buffer.contents()) }
+    if sent.revision == buffer.revision() { return [] }
+    let .Some(edits) = buffer.edits_since(sent.revision) else {
+        return full_change(move buffer.contents())
+    }
+    calculate_changes(previous_contents(buffer, edits), buffer.contents())
+}
+
+priv fn send_changes(
+    mut client: RealLspClient,
+    mut document: DocumentSync,
+    revision: u64,
+    move changes: Vec<TextDocumentContentChangeEvent>,
+    now: u64
+) fails { LspError } {
+    let version = if document.servers.get_view(client.source) is .Some(sent) { sent.version + 1 } else { 1 }
+    let params = did_change_params(document.uri, version, move changes)
+    send_notification(mut client, Notification { method: "textDocument/didChange", params }, false)?
+    document.servers.insert(client.source.clone(), DocumentVersion { revision, version })
+    schedule_diagnostics(mut client, document.uri, now)
+}

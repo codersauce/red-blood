@@ -1,0 +1,279 @@
+// Ordered candidates and deferred dispatch. Only Waiting owns the request. From src/lsp/manager.rs.
+namespace red.lsp
+
+/// An explicit target never migrates to another instance. Untargeted work
+/// can move to the first ready provider before the first wire send.
+priv struct PendingDocumentRequest {
+    priv file: str
+    priv target: Option<LspRequestSource>
+    priv id: i64
+    priv force: bool
+    priv bytes: u64
+}
+
+/// Format an already resolved name and root in memory.
+pub fn client_key(document: DocumentInfo) -> str {
+    workspace_key(document.server_name, document.workspace_root)
+}
+
+/// Format the profile key without filesystem access.
+pub fn workspace_key(name: str, root: std.path.OsPath) -> str {
+    "$name:${root.to_str_lossy()}"
+}
+
+/// Look up the project override before the base name in memory.
+pub fn launch_config(config: ManagerConfig, key: str) -> Option<view ServerConfig> from { config } {
+    if config.project_servers.get_view(key) is .Some(server) { return .Some(server) }
+    let (name, _) = client_source_from_key(key, config)
+    config.servers.get_view(name)
+}
+
+/// Prefer the longest configured name. Both names and roots may contain colons.
+priv fn client_source_from_key(key: str, config: ManagerConfig) -> (str, str) {
+    let end = key.find(":") ?? key.len()
+    config.servers.for_each { name, _ =>
+        if name.len() > end && name.len() < key.len() && key.byte(name.len()) == ':' && key.starts_with(name) {
+            end = name.len()
+        }
+    }
+    let name: view str = key[..end]
+    let root: view str = if end < key.len() { key[end + 1..] } else { "" }
+    (name.to_owned(), root.to_owned())
+}
+
+priv fn candidate_keys_for_file(documents: Documents, file: str) -> Vec<str> {
+    let key = document_route_key(documents, file)
+    let .Some(routes) = documents.routes.get_view(key) else { return [] }
+    [client_key(route) for route in routes.view_of()]
+}
+
+priv fn ready_client_key<C>(
+    manager: LspManager<C>,
+    file: str,
+    method: str,
+    force: bool
+) -> Option<str> {
+    if manager.clients.len() == 0 { return .None }
+    for key in move candidate_keys_for_file(manager.documents, file) {
+        if manager.clients.get_view(key) is .Some(client) && ready_provider(client, method, force) {
+            return .Some(move key)
+        }
+    }
+    .None
+}
+
+priv fn starting_candidate<C>(manager: LspManager<C>, file: str) -> Option<LspRequestSource> {
+    for key in candidate_keys_for_file(manager.documents, file) {
+        if manager.clients.get_view(key) is .Some(client) && client.state is .Initializing(_) | .Starting {
+            return .Some(client.source.clone())
+        }
+    }
+    .None
+}
+
+priv fn route_prepared_request<C>(
+    mut manager: LspManager<C>,
+    target: Target,
+    move call: Call,
+    move owner: Owner<C>,
+    now: u64
+) -> Option<i64> fails { LspError } {
+    if manager.closing { return .None }
+    let index = match target {
+        .First => {
+            if manager.poll_order.is_empty() { return .None }
+            manager.clients.index_of(manager.poll_order[0]) ?? return .None
+        },
+        .Source(source) => {
+            if !manager.request_source_is_current(source) {
+                fail .ProtocolError("LSP request source is no longer available: ${source.key}")
+            }
+            manager.clients.index_of(source.key) ?? return .None
+        },
+        .File(file) => {
+            if ready_client_key(manager, file, call.method, call.force) is .Some(key) {
+                manager.clients.index_of(key) ?? return .None
+            } else {
+                if !call.force && call.method == "textDocument/typeDefinition" { return .None }
+                if starting_candidate(manager, file) is .Some(source) {
+                    let id = defer_request(mut manager, file, source, false, move call, move owner, now)?
+                    return .Some(id)
+                }
+                for key in candidate_keys_for_file(manager.documents, file) {
+                    if manager.clients.get_view(key) is .Some(client) && client.state is .Failed(reason) {
+                        fail .ProtocolError("language server unavailable: $reason")
+                    }
+                    if manager.failed_clients.contains(key) { fail .ProtocolError("language server unavailable") }
+                }
+                return .None
+            }
+        },
+    }
+    let clients = manager.clients.values_view_mut()
+    .Some(send_request(mut clients[index], mut manager.requests, move call, move owner, now)?)
+}
+
+priv fn enqueue_request<C>(
+    mut manager: LspManager<C>,
+    move pending: PendingDocumentRequest
+) fails { LspError } {
+    let total = manager.pending_bytes.saturating_add(pending.bytes)
+    if manager.pending.len() >= MAX_PENDING_LSP_MESSAGES || total > MAX_PENDING_LSP_BYTES {
+        fail .ProtocolError("language-server routing did not settle before its pending queue exceeded $MAX_PENDING_LSP_MESSAGES requests or $MAX_PENDING_LSP_BYTES bytes")
+    }
+    manager.pending_bytes = total
+    let id = pending.id
+    manager.pending.insert(id, move pending)
+}
+
+/// When rerouted, extract and reinsert the same ID with the new source before sending.
+priv fn dispatch_prepared_request<C>(
+    mut manager: LspManager<C>,
+    source: LspRequestSource,
+    id: i64,
+    force: bool,
+    now: u64
+) fails { LspError } {
+    if !manager.request_source_is_current(source) {
+        fail .ProtocolError("language server disappeared before request $id was dispatched")
+    }
+    retarget_request(mut manager.requests, id, source)?
+    let assert .Some(index) = manager.clients.index_of_opt(source.key)
+    let clients = manager.clients.values_view_mut()
+    send_prepared_request(mut clients[index], mut manager.requests, id, force, now)?
+}
+
+priv fn retire_pending_requests_for_file<C>(mut manager: LspManager<C>, file: str) {
+    retire_deferred(mut manager, file, "document closed before the language-server request was dispatched")
+}
+
+priv fn drain_pending_requests<C>(mut manager: LspManager<C>, now: u64, mut turn: Turn) {
+    if turn.remaining == 0 || manager.reconsider.is_empty() { return }
+    let assert .Ok(id) = try manager.reconsider.pop()
+    charge(mut turn)
+    let .Some(queued) = manager.pending.get_view(id) else { return }
+    let .Some(entry) = manager.requests.table.get_view(id) else {
+        remove_deferred(mut manager, id)
+        return
+    }
+    let assert .Some(request) = entry.origin.request
+    if deadline_time(entry.deadline) is .Some(time) && time <= now { return }
+    let force = queued.force
+    let source: Option<LspRequestSource> = if queued.target is .Some(target) {
+        if manager.clients.get_view(target.key) is .Some(client) && client.source == target
+            && ready_provider(client, request.method, force) { .Some(target.clone()) }
+        else { .None }
+    } else if ready_client_key(manager, queued.file, request.method, force) is .Some(key) {
+        let assert .Some(client) = manager.clients.get_view(key)
+        .Some(client.source.clone())
+    } else { .None }
+    if source is .Some(ready) {
+        remove_deferred(mut manager, id)
+        dispatch_prepared_request(mut manager, ready, id, force, now) catch {
+            error => complete_request(mut manager.requests, ready, id, .Error(.Local(move error)), .None)
+        }
+        return
+    }
+    if queued.target is .Some(target) {
+        if manager.clients.get_view(target.key) is .Some(client) && client.source == target
+            && client.state is .Initializing(_) | .Starting { return }
+    } else if starting_candidate(manager, queued.file) is .Some(next) {
+        if !manager.request_source_is_current(entry.server) {
+            let timeout = deadline_time(entry.deadline)
+            let assert .Ok(_) = try retarget_request(mut manager.requests, id, next)
+            if timeout is .Some(time) { schedule_deadline(mut manager, next, time) }
+        }
+        return
+    }
+
+    let error = LspError.ProtocolError("no language server supports ${request.method} for ${queued.file}")
+    let producer = entry.server.clone()
+    remove_deferred(mut manager, id)
+    complete_request(mut manager.requests, producer, id, .Error(.Local(move error)), .None)
+}
+
+/// Transfer an unsent reservation without exposing a completion. Waiting.update
+/// cannot change the producer. Reinsert the extracted entry under the same ID
+/// and update Request.source together with Entry.server.
+priv fn retarget_request<C>(
+    mut requests: Requests<C>,
+    id: i64,
+    source: LspRequestSource
+) fails { LspError } {
+    let .Some(current) = requests.table.get_view(id) else { fail .NotInitialized }
+    if current.server == source { return }
+    if current.origin.context.dispatched { fail .NotInitialized }
+    let previous = current.server.clone()
+    let table = move requests.table
+    let assert .Some(done) = table.finish<i64, LspRequestSource, RequestOrigin<Origin<C>>, Purpose, RequestFailure>(
+        id, previous, .Cancelled
+    )
+    let entry = move done.entry
+    entry.server = source.clone()
+    let assert .Some(request) = entry.origin.request.take()
+    let request = move request
+    request.source = .Some(source.clone())
+    entry.origin.request = .Some(move request)
+    let assert .Ok(_) = try table.insert(id, move entry)
+    requests.table = move table
+}
+
+priv fn ready_provider(client: RealLspClient, method: str, force: bool) -> bool {
+    client.state is .Ready && (force || client.server_capabilities is .Some(server) && supports_method(server, method))
+}
+
+priv fn defer_request<C>(
+    mut manager: LspManager<C>,
+    file: str,
+    source: LspRequestSource,
+    pinned: bool,
+    move call: Call,
+    move owner: Owner<C>,
+    now: u64
+) -> i64 fails { LspError } {
+    let bytes = call.method.len().saturating_add(json_value_size(call.params)).saturating_add(64)
+    let origin = Origin { context: move owner.context, deadline: owner.deadline, dispatched: false }
+    let deadline = owner.deadline
+    let timeout = now.saturating_add(REQUEST_TIMEOUT_NS)
+    if timeout < (deadline_time(deadline) ?? std.u64.MAX) { deadline = .After(timeout) }
+    let assert .Some(id) = start_request(
+        mut manager.requests.table, manager.requests.sequence, .Some(source.clone()), call.method,
+        move call.params, now, deadline, move origin, owner.purpose
+    )?
+    let pending = PendingDocumentRequest {
+        file: document_route_key(manager.documents, file), id, bytes, force: call.force,
+        target: if pinned { .Some(source.clone()) } else { .None }
+    }
+    enqueue_request(mut manager, move pending) catch {
+        error => {
+            let _ = manager.requests.table.finish(id, source, .Error(RequestFailure.Local(error.clone())))
+            fail move error
+        }
+    }
+    if deadline_time(deadline) is .Some(time) {
+        schedule_deadline(mut manager, source, time)
+    }
+    id
+}
+
+priv fn remove_deferred<C>(mut manager: LspManager<C>, id: i64) {
+    if manager.pending.remove(id) is .Some(queued) { manager.pending_bytes -= queued.bytes }
+}
+
+priv fn retire_deferred<C>(mut manager: LspManager<C>, file: str, message: str) {
+    let ids: Vec<i64> = []
+    manager.pending.for_each { id, queued => if queued.file == file { ids.push(id) } }
+    for id in ids {
+        remove_deferred(mut manager, id)
+        let .Some(entry) = manager.requests.table.get_view(id) else { continue }
+        let source = entry.server.clone()
+        let error = LspError.ProtocolError(message.clone())
+        complete_request(mut manager.requests, source, id, .Error(.Local(move error)), .None)
+    }
+}
+
+priv fn schedule_deadline<C>(mut manager: LspManager<C>, source: LspRequestSource, time: u64) {
+    let assert .Some(index) = manager.clients.index_of_opt(source.key)
+    let clients = manager.clients.values_view_mut()
+    earlier(mut clients[index].next_timeout, time)
+}

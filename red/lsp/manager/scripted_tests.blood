@@ -1,0 +1,468 @@
+// Multi-server mailbox tests from src/lsp/manager.rs. Every clock step and reply is explicit.
+namespace red.lsp
+
+priv struct Mailbox {
+    priv events: Vec<Option<ProgramEvent>> = []
+    priv read: u64 = 0
+    priv sent: Vec<std.json.Value> = []
+    priv broken: bool = false
+    priv stopped: bool = false
+    priv released: bool = false
+}
+
+priv struct Mailboxes {
+    priv programs: Vec<Mailbox> = []
+}
+
+priv layer ServerPrograms.Managed(script: Mutex<Mailboxes>): ServerPrograms {
+    fn start(
+        move spec: red.system.children.Spec,
+        _protocol: red.system.json_rpc.Options
+    ) -> Program fails { red.system.children.Error } {
+        if spec.argv[0].view_of().starts_with(b"/missing/") { fail .Spawn(2) }
+        script.with { state =>
+            let index = state.programs.len()
+            state.programs.push(Mailbox {})
+            Program.Recorded(index)
+        }
+    }
+
+    fn write(program: Program, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        let assert .Recorded(index) = program
+        script.with { state =>
+            if state.programs[index].broken { fail red.system.children.Error.Gone }
+            let assert .Ok(text) = try std.text.from_utf8_slice(bytes)
+            let assert .Ok(frame) = try std.text.split_once(text, "\r\n\r\n")
+            let assert .Ok(body) = try std.json.Value.parse(frame.after)
+            state.programs[index].sent.push(move body)
+            state.programs[index].sent.len()
+        }
+    }
+
+    fn next(program: Program) -> Option<ProgramEvent> fails { red.system.children.Error } {
+        let assert .Recorded(index) = program
+        script.with { state =>
+            let head = state.programs[index].read
+            if head == state.programs[index].events.len() { return .None }
+            state.programs[index].read += 1
+            state.programs[index].events[head].take()
+        }
+    }
+
+    fn stop(program: Program, _how: red.system.children.Stop) {
+        let assert .Recorded(index) = program
+        script.with { state =>
+            state.programs[index].stopped = true
+            state.programs[index].events.push(.Some(.Other(.Finished(red.system.children.Completion {
+                status: .Some(.Code(0)), error: .None, input_error: .None,
+                stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+            }))))
+        }
+    }
+
+    fn release(program: Program) {
+        let assert .Recorded(index) = program
+        script.with { state => state.programs[index].released = true }
+    }
+}
+
+priv fn server_says(script: Mutex<Mailboxes>, index: u64, text: str) {
+    script.with { state =>
+        let message = try red.system.json_rpc.decode(red.system.json_rpc.LSP, text)
+        state.programs[index].events.push(.Some(.Message(move message)))
+    }
+}
+
+priv fn server_ready(script: Mutex<Mailboxes>, index: u64, capabilities: str) fails { NotFound } {
+    let id = script.with { state => state.programs[index].sent[0].get("id")?.encode() }
+    server_says(script, index, "{\"id\":$id,\"result\":{\"capabilities\":$capabilities}}")
+}
+
+priv fn server_methods(script: Mutex<Mailboxes>, index: u64) -> Vec<str> {
+    script.with { state => [method_of(body) for body in state.programs[index].sent] }
+}
+
+// Bound scripted input even if a broken server keeps asking to poll again.
+priv const MAX_SCRIPT_ROUNDS: u64 = 256
+
+priv fn settle(
+    mut manager: LspManager<str>,
+    script: Mutex<Mailboxes>
+) -> Vec<ServerEvent<str>> needs { std.sys.Clock, std.r#test.Asserts } {
+    let events: Vec<ServerEvent<str>> = []
+    provide { ServerPrograms.Managed(script) } {
+        for _ in 0..MAX_SCRIPT_ROUNDS {
+            let turn = Turn {}
+            while turn.remaining > 0 && manager.poll(mut turn) is .Some(event) {
+                events.push(move event)
+            }
+            if !turn.again { return move events }
+        }
+    }
+    std.r#test.fail_msg("manager did not reach idle")
+    move events
+}
+
+test "missing_executable_reports_once_then_retries_after_reload" {
+    provide { ManagerTest } {
+        let missing = workspace_server("test", ["test"])
+        missing.command = "/missing/red-test-lsp"
+        let config = discovery_config([("custom", move missing)])
+        let manager = test_manager(config)?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let buffer = manager_buffer("")
+        for _ in 0..2 {
+            attach_test_file(mut manager, "a.test")?
+            manager.did_open("a.test", buffer)?
+            manager.did_open("a.test", buffer)?
+            let events = settle(mut manager, script)
+            let failures: Vec<str> = []
+            for event in events {
+                if event is .Message { message: .StartupFailure { message, .. }, .. } {
+                    failures.push(message.clone())
+                }
+            }
+            assert failures.len() == 1
+            assert failures[0].contains("custom") && failures[0].contains("/missing/red-test-lsp")
+            assert settle(mut manager, script).is_empty()
+            let _ = manager.reconfigure(config.clone())
+        }
+    }
+}
+
+test "a_chatty_language_server_cannot_starve_another_client" {
+    provide { ManagerTest } {
+        let config = discovery_config([
+            ("alpha", workspace_server("alpha", ["rs"])),
+            ("beta", workspace_server("beta", ["py"]))
+        ])
+        let manager = test_manager(config)?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        attach_test_file(mut manager, "a.rs")?
+        attach_test_file(mut manager, "b.py")?
+        let _ = settle(mut manager, script)
+        for method in ["alpha/one", "alpha/two"] {
+            server_says(script, 0, "{\"method\":\"$method\",\"params\":null}")
+        }
+        server_says(script, 1, r#"{"method":"beta/one","params":null}"#)
+        let turn = Turn {}
+        let first = next_event(mut manager, script, mut turn)
+        let second = next_event(mut manager, script, mut turn)
+        assert first is .Some(.Message { message: .UnknownNotification(_), .. })
+        assert second is .Some(.Message { message: .UnknownNotification(notification), .. })
+            && notification.method == "beta/one"
+        assert turn.remaining > 0
+    }
+}
+
+test "diagnostic_source_covers_unopened_workspace_files_and_survives_failure" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([("typescript", workspace_server("typescript", ["ts"]))]))?
+        let file = manager_path("manager-open.ts")?
+        let unopened = manager_path("manager-unopened.ts")?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, ["{}"])?
+        let source = manager.request_source_for_file(file, "textDocument/publishDiagnostics").get()?
+        let path = std.path.OsPath.from_str(unopened)
+        assert !manager.request_source_owns_file(source, unopened)
+        assert manager.request_source_owns_workspace_file(source, path)
+        script.with { state =>
+            state.programs[0].events.push(.Some(.Message(.Err(.InvalidEnvelope {
+                detail: "expected failure", reply: .None
+            }))))
+        }
+        let uri = file_uri(path)?
+        server_says(script, 0, """
+            {"method":"textDocument/publishDiagnostics","params":{"uri":"$uri","diagnostics":[]}}
+            """)
+        let events = settle(mut manager, script)
+        let messages = [event.clone() for event in events if event is .Message { .. }]
+        assert messages[0] is .Message { message: .ClientFailure { source: failed, .. }, .. } && failed == source
+        assert messages[1] is .Message { message: .Notification(.PublishDiagnostics(report)), .. }
+            && report.source == .Some(source.clone())
+        assert !manager.request_source_is_current(source)
+        // The setup dialog is for servers that didn't start. A file opened from now on asks for it.
+        assert manager.server_status_for_file(file) == "failed" && manager.failed_server_for_file(file).is_none()
+        attach_test_file(mut manager, unopened)?
+        assert manager.failed_server_for_file(unopened) == .Some(source.key.clone())
+    }
+}
+
+priv fn check_shutdown_pair(broken: bool) needs {
+    std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.sys.Env, std.r#test.Asserts
+} fails { std.sys.IoError, NotFound, LspError } {
+    let manager = test_manager(manager_pair("rust", "rs"))?
+    let script = Mutex.new(Mailboxes {})
+    defer { let _ = Mutex.into_inner(move script) }
+    begin_test_servers(mut manager, script, "pair.rs", ["{}", "{}"])?
+    script.with { state => state.programs[0].broken = broken }
+    manager.shutdown()
+    let _ = settle(mut manager, script)
+    if broken {
+        assert script.with({ state => state.programs[0].stopped })
+    } else {
+        assert server_methods(script, 0) == ["shutdown"]
+    }
+    assert server_methods(script, 1) == ["shutdown"]
+    std.sys.Clock.TestControl.advance(std.time.Duration { ns: SHUTDOWN_RESPONSE_NS.to_i64() })
+    let _ = settle(mut manager, script)
+    assert manager.closed()
+    assert script.with({ state => state.programs[1].released })
+}
+
+test "shutdowns_are_driven_concurrently" {
+    provide { ManagerTest } { check_shutdown_pair(false)? }
+}
+
+test "shutdown_error_does_not_cancel_other_clients" {
+    provide { ManagerTest } { check_shutdown_pair(true)? }
+}
+
+priv fn hover_request(
+    mut manager: LspManager<str>,
+    file: str
+) -> i64 needs { std.sys.Clock } fails { NotFound, LspError } {
+    let uri = manager.resolve_documents(file)[0].uri.clone()
+    let call = document_call(uri, .Hover(Position { line: 0, character: 0 }))?
+    manager.send_request(.File(file.clone()), move call, caller("hover"))?.get()?
+}
+
+@derive(Copy)
+priv enum DuringStartup { Ready, Failed, Reloaded, Companion }
+
+priv fn check_starting_request(case: DuringStartup)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.r#test.Asserts }
+    fails { NotFound, std.sys.IoError, LspError } {
+    let config = if case is .Companion { manager_pair("typescript", "ts") }
+        else { discovery_config([("typescript", workspace_server("typescript", ["ts"]))]) }
+    let file = "manager-close-pending.ts"
+    let manager = test_manager(config)?
+    let script = Mutex.new(Mailboxes {})
+    defer { let _ = Mutex.into_inner(move script) }
+    attach_test_file(mut manager, file)?
+    let id = hover_request(mut manager, file)?
+    assert manager.pending(id).get()? == "hover"
+    let _ = settle(mut manager, script)
+    let index: u64 = if case is .Companion { 1 } else { 0 }
+    let key = manager.attachment_sources_for_file(file)[index].clone()
+    if case is .Failed {
+        let init = script.with { state => state.programs[0].sent[0].get("id")?.encode() }
+        server_says(script, 0, """
+            {"id":$init,"error":{"code":-32601,"message":"expected failure"}}
+            """)
+    } else if case is .Reloaded {
+        let _ = manager.reconfigure(discovery_config([]))
+    } else {
+        server_ready(script, index, r#"{"hoverProvider":true}"#)?
+        let _ = settle(mut manager, script)
+        assert server_methods(script, index) == ["initialize", "initialized", "textDocument/hover"]
+        server_says(script, index, "{\"id\":$id,\"result\":null}")
+        server_says(script, index, "{\"id\":$id,\"result\":null}")
+    }
+    let events = settle(mut manager, script)
+    let count: u64 = 0
+    for event in events {
+        if event is .Finished { id: found, source, request: .Some(request), owner, outcome, .. } && found == id {
+            count += 1
+            assert owner.context == .Some("hover") && source.key == key
+            assert request.source == .Some(source.clone())
+            if case is .Ready | .Companion { assert outcome is .Answer(.Null) }
+            if case is .Reloaded | .Failed { assert outcome is .Error(.Local(_)) }
+        }
+    }
+    assert count == 1 && manager.pending(id).is_none()
+    assert manager.pending.is_empty() && manager.pending_bytes == 0
+}
+
+test "deferred request ends once after initialize" {
+    provide { ManagerTest } { check_starting_request(.Ready)? }
+}
+
+test "deferred request ends once after startup fails" {
+    provide { ManagerTest } { check_starting_request(.Failed)? }
+}
+
+test "deferred request ends once after reload" {
+    provide { ManagerTest } { check_starting_request(.Reloaded)? }
+}
+
+test "deferred request follows the first capable companion to become ready" {
+    provide { ManagerTest } { check_starting_request(.Companion)? }
+}
+
+priv fn next_event(
+    mut manager: LspManager<str>,
+    script: Mutex<Mailboxes>,
+    mut turn: Turn
+) -> Option<ServerEvent<str>> needs { std.sys.Clock } {
+    provide { ServerPrograms.Managed(script) } { manager.poll(mut turn) }
+}
+
+test "replacement ends old requests before reusing the key and drops late traffic" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([("typescript", workspace_server("typescript", ["ts"]))]))?
+        let file = "manager-route.ts"
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, [r#"{"hoverProvider":true}"#])?
+        let source = manager.request_source_for_file(file, "textDocument/hover").get()?
+        let id = hover_request(mut manager, file)?
+        let _ = settle(mut manager, script)
+        server_says(script, 0, "{\"id\":$id,\"result\":null}")
+        server_says(script, 0, r#"{"method":"alpha/one","params":null}"#)
+        let _ = manager.restart(source.key)
+        assert manager.pending(id).is_none()
+        attach_test_file(mut manager, file)?
+        let next = manager.request_sources_for_file(file, "textDocument/hover")[0].clone()
+        assert next.key == source.key && next.instance != source.instance
+        let events = settle(mut manager, script)
+        let count: u64 = 0
+        for event in events {
+            assert !(event is .Message { .. })
+            if event is .Finished { id: found, owner, outcome, .. } && found == id {
+                count += 1
+                assert outcome is .LostServer && owner.context == .Some("hover")
+            }
+        }
+        assert count == 1
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: SHUTDOWN_RESPONSE_NS.to_i64() })
+        let _ = settle(mut manager, script)
+        assert script.with({ state => state.programs[0].released })
+    }
+}
+
+test "a turn budgets invisible events and publishes the quiet server deadline" {
+    provide { ManagerTest } {
+        let manager = test_manager(manager_pair("typescript", "ts"))?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let file = "manager-route.ts"
+        begin_test_servers(mut manager, script, file, ["{}", "{}"])?
+        let source = manager.request_sources_for_file(file, "textDocument/publishDiagnostics")[1].clone()
+        let deadline = std.sys.Clock.now() + REQUEST_TIMEOUT_NS
+        let id = manager.wait_for_diagnostics(source, deadline, "diagnostics")?.get()?
+        script.with { state =>
+            for _ in 0..MAX_TURN_MESSAGES {
+                state.programs[0].events.push(.Some(.Message(.Ok(.None))))
+            }
+            state.programs[1].events.push(.Some(.Message(.Ok(.None))))
+        }
+        let turn = Turn {}
+        assert next_event(mut manager, script, mut turn).is_none()
+        assert turn.remaining == 0 && turn.again
+        assert script.with({ state => state.programs[1].read == state.programs[1].events.len() })
+        let idle = Turn {}
+        assert next_event(mut manager, script, mut idle).is_none()
+        assert !idle.again && idle.deadline == .Some(deadline)
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: REQUEST_TIMEOUT_NS.to_i64() })
+        let events = settle(mut manager, script)
+        assert events.len() == 1 && events[0] is .Finished { id: found, owner, outcome: .Timeout, .. }
+            && id == found && owner.context == .Some("diagnostics")
+    }
+}
+
+test "two thousand waits coexist with a full 512-message queue" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([("typescript", workspace_server("typescript", ["ts"]))]))?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let file = "manager-route.ts"
+        begin_test_servers(mut manager, script, file, ["{}"])?
+        let source = manager.request_source_for_file(file, "textDocument/publishDiagnostics").get()?
+        let deadline = std.sys.Clock.now() + REQUEST_TIMEOUT_NS
+        for _ in 0..2_000 {
+            let _ = manager.wait_for_diagnostics(source, deadline, "diagnostics")?.get()?
+        }
+        for _ in 0..512 {
+            let message = Notification { method: "alpha/one", params: .Null }
+            manager.send_notification(.Source(source.clone()), move message, false)?
+        }
+        let events = settle(mut manager, script)
+        assert events.is_empty()
+        assert script.with({ state => state.programs[0].sent.len() }) == 512
+        let waits = manager.matching { producer, context => producer == source && context == "diagnostics" }
+        assert waits.len() == 2_000
+        for id in waits { manager.finish_diagnostics(source, id, .Null) }
+        let finished = settle(mut manager, script)
+        assert finished.len() == waits.len()
+        for index in 0..waits.len() {
+            assert finished[index] is .Finished { id, owner, outcome: .Answer(.Null), .. }
+                && id == waits[index] && owner.context == .Some("diagnostics")
+        }
+    }
+}
+
+test "a failed provisional producer cannot consume a companion's unsent requests" {
+    provide { ManagerTest } {
+        let manager = test_manager(manager_pair("typescript", "ts"))?
+        let file = "manager-route.ts"
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        attach_test_file(mut manager, file)?
+        let ids = [hover_request(mut manager, file)?, hover_request(mut manager, file)?]
+        let _ = settle(mut manager, script)
+        let init = script.with { state => state.programs[0].sent[0].get("id")?.encode() }
+        server_says(script, 0, """
+            {"id":$init,"error":{"code":-32601,"message":"expected failure"}}
+            """)
+        let _ = settle(mut manager, script)
+        for id in ids { assert manager.pending(id).get()? == "hover" }
+        server_ready(script, 1, r#"{"hoverProvider":true}"#)?
+        let _ = settle(mut manager, script)
+        for id in ids { server_says(script, 1, "{\"id\":$id,\"result\":null}") }
+        let events = settle(mut manager, script)
+        assert events.len() == ids.len()
+        for index in 0..ids.len() {
+            assert events[index] is .Finished { id, owner, outcome: .Answer(.Null), .. }
+                && id == ids[index] && owner.context == .Some("hover")
+        }
+    }
+}
+
+test "workspace edit response stays with the originating instance" {
+    provide { ManagerTest } {
+        let manager = test_manager(typescript_servers())?
+        let file = "manager-route.ts"
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, file, ["{}", "{}"])?
+        server_says(script, 1, r#"{"id":"server-edit-1","method":"workspace/applyEdit","params":{"label":"Update imports","edit":{"changes":{}}}}"#)
+        let events = settle(mut manager, script)
+        let assert .Message { message: .ServerRequest(request), .. } = events[0]
+        assert manager.workspace_root_for_request(request) == .Some(manager.resolve_documents(file)[1].workspace_root.clone())
+        manager.respond_workspace_edit(request, false, .Some("buffer changed"))?
+        let _ = settle(mut manager, script)
+        let result = std.json.Value.parse(r#"{"applied":false,"failureReason":"buffer changed"}"#)?
+        let frame = script.with { state => state.programs[1].sent[0].clone() }
+        assert frame.get("id")? == .Str("server-edit-1") && frame.get("result")? == result
+        assert server_methods(script, 0).is_empty()
+        let source = request.source.clone().get()?
+        let _ = manager.restart(source.key)
+        attach_test_file(mut manager, file)?
+        assert manager.workspace_root_for_request(request).is_none()
+        assert (try manager.respond_workspace_edit(request, false, .Some("buffer changed"))).is_err()
+    }
+}
+
+test "diagnostic pulls coalesce while cancellation returns the original owner" {
+    provide { ManagerTest } {
+        let manager = test_manager(discovery_config([("rust", workspace_server("rust", ["rs"]))]))?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let file = "diagnostics.rs"
+        begin_test_servers(mut manager, script, file, [r#"{"diagnosticProvider":{}}"#])?
+        let uri = manager.resolve_documents(file)[0].uri.clone()
+        let id = manager.request_diagnostics(uri, caller("diagnostics"))?.get()?
+        let _ = settle(mut manager, script)
+        assert manager.request_diagnostics(uri, caller("diagnostics"))?.is_none()
+        manager.cancel_request(id)?
+        let events = settle(mut manager, script)
+        assert events.len() == 1 && events[0] is .Finished { id: found, owner, outcome: .Cancelled, .. }
+            && found == id && owner.context == .Some("diagnostics")
+        assert server_methods(script, 0) == ["textDocument/diagnostic", "$$/cancelRequest"]
+        assert script.with({ state => state.programs[0].sent[1].clone() }).get("params")?.get("id")?.as_i64() == .Some(id)
+    }
+}

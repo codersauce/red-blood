@@ -1,0 +1,377 @@
+// Worker-only route preparation and Cargo discovery. No client runs a blocking command. From src/lsp/manager.rs.
+namespace red.lsp
+
+/// Cache negative discoveries too. Reset when launch settings change.
+@derive(Default)
+pub struct CargoRoots {
+    priv roots: std.BTreeMap<std.path.OsPath, Option<std.path.OsPath>>
+}
+
+/// Only package.workspace and the workspace member lists affect discovery.
+priv struct CargoManifest {
+    priv package: Option<CargoPackage>
+    priv workspace: Option<CargoWorkspace>
+}
+
+priv struct CargoPackage {
+    priv workspace: Option<str>
+}
+
+priv struct CargoWorkspace {
+    priv members: Vec<str>
+    priv exclude: Vec<str>
+}
+
+// Apply the same project-file bound as rustup settings to Cargo.toml.
+priv const MAX_CARGO_MANIFEST_BYTES: u64 = 1_048_576
+
+/// Bound the ambiguous-manifest fallback on the shared discovery worker.
+priv const LOCATE_TIMEOUT_NS: u64 = 10_000_000_000
+priv const LOCATE_OUTPUT_BYTES: u64 = 65_536
+
+/// Worker only. Resolve roots and profiles before preparing per-workspace settings and argv.
+pub fn prepare_launches(
+    job: Discovery,
+    mut cache: CargoRoots,
+    lua_sdk: Option<std.path.OsPath>
+) -> Vec<ServerLaunch> needs { std.sys.Fs, std.sys.Env, red.system.children.Programs } fails { LspError } {
+    let selectors = matching_selectors(job.config, job.file)
+    if selectors.is_empty() { return [] }
+    let path = absolute_document_path(std.path.OsPath.from_str(job.file)) ?? return []
+    let uri = file_uri(path) ?? return []
+    let start = workspace_parent(path) ?? path.clone()
+    let profiles: view std.BTreeMap<str, Vec<str>> = job.config.profile_servers
+    let launches: Vec<ServerLaunch> = []
+    for (name, language) in selectors {
+        let .Some(server) = job.config.servers.get_view(name) else { continue }
+        let root = find_workspace_root(start, server, language, mut cache)
+
+        // An explicit offline member selection survives Cargo discovering a wider workspace.
+        if language == "rust" && !profiles.is_empty() && !profiles.contains(workspace_key(name, root)) {
+            let member = marker_workspace_root(start, server)
+            if profiles.contains(workspace_key(name, member)) { root = move member }
+        }
+        let names = profiles.get_cloned(workspace_key(name, root)) ?? profiles.get_cloned(name) ?? [name.clone()]
+        for selected in move names {
+            let document = DocumentInfo {
+                path: path.clone(), uri: uri.clone(), language_id: language.clone(),
+                workspace_root: root.clone(), server_name: move selected
+            }
+            launches.push(prepare_server(job.config, move document, lua_sdk)?)
+        }
+    }
+    launches
+}
+
+/// Resolve the common case without running Cargo during tool discovery.
+pub fn rust_tool_project(
+    file: std.path.OsPath,
+    server: ServerConfig
+) -> std.path.OsPath needs { std.sys.Fs } {
+    let start = workspace_parent(file) ?? file.clone()
+    if nearest_manifest(start) is .Some(manifest)
+        && workspace_canonical(manifest) is .Some(canonical)
+        && discover_cargo_workspace(canonical, start) is .Some(root) { return move root }
+    marker_workspace_root(start, server)
+}
+
+/// Search local markers only. Never invoke a server.
+pub fn marker_workspace_root(
+    start: std.path.OsPath,
+    server: ServerConfig
+) -> std.path.OsPath needs { std.sys.Fs } {
+    let directory = start.clone()
+    loop {
+        for marker in server.root_markers {
+            if (try std.sys.Fs.stat_follow_os(directory.join_str(marker))).is_ok() { return move directory }
+        }
+        let .Some(parent) = workspace_parent(directory) else { break }
+        directory = move parent
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? return start.clone()
+    std.path.OsPath.from_str(cwd)
+}
+
+priv fn prepare_server(
+    config: ManagerConfig,
+    move document: DocumentInfo,
+    lua_sdk: Option<std.path.OsPath>
+) -> ServerLaunch needs { std.sys.Fs, std.sys.Env } fails { LspError } {
+    let key = client_key(document)
+    let server = config.project_servers.get_cloned(key) ?? base_server(config, key) ?? {
+        fail .ProtocolError("missing LSP config for server ${document.server_name}")
+    }
+    apply_workspace_settings(mut server, document.workspace_root, document.language_id, lua_sdk)
+    apply_fast_startup_defaults(mut server, document.language_id)
+    let spec = server_spec(server, document.workspace_root)
+    let workspace_uri = file_uri(document.workspace_root)?
+    ServerLaunch { document: move document, config: move server, workspace_uri, spec: move spec }
+}
+
+// Both names and roots can contain colons. Use the longest configured prefix.
+priv fn base_server(config: ManagerConfig, key: str) -> Option<ServerConfig> {
+    let end = key.find(":") ?? key.len()
+    config.servers.for_each { name, _ =>
+        if name.len() > end && name.len() < key.len() && key.byte(name.len()) == ':' && key.starts_with(name) {
+            end = name.len()
+        }
+    }
+    config.servers.get_cloned(key[..end])
+}
+
+priv fn matching_selectors(config: ManagerConfig, file: str) -> Vec<(str, str)> {
+    if !config.enabled { return [] }
+    let path = std.path.OsPath.from_str(file)
+    let .Some(leaf) = path.file_name() else { return [] }
+    let filename = std.text.from_utf8_lossy(leaf)
+    let extension = red.system.utils.normalized_extension(file)
+    let exact: Vec<(str, str)> = []
+    let by_extension: Vec<(str, str)> = []
+    config.servers.for_each { name, server =>
+        let matched_extension = false
+        for document in server.documents {
+            if document.filenames.contains(filename) {
+                exact.push((name.clone(), document.language_id.clone()))
+                break
+            }
+            if !matched_extension && extension is .Some(suffix) {
+                for candidate in document.file_extensions {
+                    if selector_extension(candidate) == suffix {
+                        by_extension.push((name.clone(), document.language_id.clone()))
+                        matched_extension = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if exact.is_empty() { move by_extension } else { move exact }
+}
+
+priv fn selector_extension(extension: str) -> str {
+    let start: u64 = 0
+    while start < extension.len() && extension.byte(start) == '.' { start += 1 }
+    let suffix: view str = extension[start..]
+    std.text.ascii_lower_str(suffix.to_owned())
+}
+
+priv fn find_workspace_root(
+    start: std.path.OsPath,
+    server: ServerConfig,
+    language_id: str,
+    mut cache: CargoRoots
+) -> std.path.OsPath needs { std.sys.Fs, red.system.children.Programs } {
+    let marker = marker_workspace_root(start, server)
+    if language_id == "rust" && cargo_workspace_root(start, server, mut cache) is .Some(root) {
+        return move root
+    }
+    marker
+}
+
+priv fn nearest_manifest(start: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let directory = start.clone()
+    loop {
+        let manifest = directory.join_str("Cargo.toml")
+        if workspace_file(manifest) { return .Some(move manifest) }
+        directory = workspace_parent(directory)?
+    }
+}
+
+priv fn cargo_workspace_root(
+    start: std.path.OsPath,
+    server: ServerConfig,
+    mut cache: CargoRoots
+) -> Option<std.path.OsPath> needs { std.sys.Fs, red.system.children.Programs } {
+    let nearest = nearest_manifest(start)?
+    let manifest = workspace_canonical(nearest) ?? move nearest
+    if cache.roots.get_cloned(manifest) is .Some(cached) { return move cached }
+
+    let resolved = if discover_cargo_workspace(manifest, start) is .Some(root) {
+        .Some(move root)
+    } else {
+        locate_cargo_workspace(manifest, start, server)
+    }
+    cache.roots.insert(move manifest, resolved.clone())
+    resolved
+}
+
+priv fn discover_cargo_workspace(
+    manifest: std.path.OsPath,
+    document_directory: std.path.OsPath
+) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let directory = workspace_canonical(document_directory) ?? document_directory.clone()
+    let member = read_cargo_manifest(manifest)?
+    if member.package is .Some(package) && package.workspace.is_some() { return .None }
+    let member_root = workspace_parent(manifest)?
+    let repository = repository_root(directory)
+    let ancestor = member_root.clone()
+    loop {
+        if repository is .Some(root) && !workspace_contains(root, ancestor) { break }
+        let candidate = ancestor.join_str("Cargo.toml")
+        if workspace_file(candidate) {
+            if candidate == manifest {
+                if member.workspace.is_some() { return validated_cargo_workspace_root(ancestor, directory) }
+            } else if read_cargo_manifest(candidate)?.workspace is .Some(workspace) {
+                let relative = member_root.view_of()[ancestor.len()..]
+                let start: u64 = if relative.len() > 0 && workspace_separator(relative[0]) { 1 } else { 0 }
+                let path = std.path.OsPath.from_bytes(relative[start..])
+                if !cargo_workspace_member(workspace, path) { return .None }
+                return validated_cargo_workspace_root(ancestor, directory)
+            }
+        }
+        let .Some(parent) = workspace_parent(ancestor) else { break }
+        ancestor = move parent
+    }
+    validated_cargo_workspace_root(member_root, directory)
+}
+
+priv fn cargo_workspace_member(workspace: CargoWorkspace, relative: std.path.OsPath) -> bool {
+    for excluded in workspace.exclude {
+        if cargo_pattern_is_ambiguous(excluded) || cargo_path_matches(relative, excluded) { return false }
+    }
+    for member in workspace.members {
+        if cargo_path_matches(relative, member) { return true }
+    }
+    false
+}
+
+// Path equality skips interior dots and repeated separators, but preserves a
+// leading dot and parent components. Ambiguous matches must go through Cargo.
+priv fn cargo_path_matches(relative: std.path.OsPath, pattern: str) -> bool {
+    let path = std.path.OsPath.from_str(pattern)
+    if path.is_absolute() || pattern.starts_with("./") { return false }
+    for part in pattern.split("/") {
+        if part == ".." { return false }
+    }
+    path.normalize() == relative
+}
+
+priv fn read_cargo_manifest(path: std.path.OsPath) -> Option<CargoManifest> needs { std.sys.Fs } {
+    let file = std.sys.Fs.open_os(path, .Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move file)
+    let metadata = std.sys.Fs.stat_fd(file) ?? return .None
+    if metadata.kind != .File { return .None }
+    let contents = red.system.file_io.read_bounded_text(file, metadata.len, MAX_CARGO_MANIFEST_BYTES) ?? return .None
+    let parsed = toml.parse(contents?) ?? return .None
+    let package: Option<CargoPackage> = .None
+    if parsed.get("package") is .Some(section) {
+        if !(section is .Table(_)) { return .None }
+        let workspace: Option<str> = .None
+        if section.get("workspace") is .Some(value) {
+            let .Str(name) = move value else { return .None }
+            workspace = .Some(move name)
+        }
+        package = .Some(CargoPackage { workspace: move workspace })
+    }
+    let workspace: Option<CargoWorkspace> = .None
+    if parsed.get("workspace") is .Some(section) {
+        if !(section is .Table(_)) { return .None }
+        workspace = .Some(CargoWorkspace {
+            members: cargo_list(section, "members")?, exclude: cargo_list(section, "exclude")?
+        })
+    }
+    .Some(CargoManifest { package: move package, workspace: move workspace })
+}
+
+priv fn cargo_list(section: toml.Value, key: str) -> Option<Vec<str>> {
+    let .Some(value) = section.get(key) else { return .Some([]) }
+    let .Array(items) = move value else { return .None }
+    let entries: Vec<str> = []
+    for item in move items {
+        let .Str(pattern) = move item else { return .None }
+        entries.push(move pattern)
+    }
+    .Some(move entries)
+}
+
+priv fn cargo_pattern_is_ambiguous(pattern: str) -> bool {
+    pattern.contains("*") || pattern.contains("?") || pattern.contains("[") || pattern.contains("{")
+}
+
+priv fn locate_cargo_workspace(
+    manifest: std.path.OsPath,
+    document_directory: std.path.OsPath,
+    server: ServerConfig
+) -> Option<std.path.OsPath> needs { std.sys.Fs, red.system.children.Programs } {
+    let spec = cargo_command_for_server(server, manifest)
+    let output = red.system.children.run_captured(move spec, b"", LOCATE_OUTPUT_BYTES) ?? return .None
+    let completion = output.completion
+    if output.too_long || completion.error.is_some() || completion.input_error.is_some()
+        || completion.stdout_error.is_some() || completion.stderr_error.is_some()
+        || completion.cleanup != .Reaped || completion.status != .Some(.Code(0)) { return .None }
+
+    let stdout = std.text.from_utf8(output.stdout) ?? return .None
+    let path = std.path.OsPath.from_str(discovery_trim(stdout))
+    if !path.file_name()?.eq(b"Cargo.toml") || !workspace_file(path) { return .None }
+    validated_cargo_workspace_root(workspace_parent(path)?, document_directory)
+}
+
+priv fn validated_cargo_workspace_root(
+    workspace_root: std.path.OsPath,
+    document_directory: std.path.OsPath
+) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let root = workspace_canonical(workspace_root)?
+    let directory = workspace_canonical(document_directory) ?? document_directory.clone()
+    if !workspace_contains(root, directory) { return .None }
+    if repository_root(directory) is .Some(repository)
+        && workspace_canonical(repository) is .Some(boundary)
+        && !workspace_contains(boundary, root) {
+        return .None
+    }
+    .Some(move root)
+}
+
+priv fn cargo_command_for_server(
+    server: ServerConfig,
+    manifest: std.path.OsPath
+) -> red.system.children.Spec {
+    let argv: Vec<std.bytes.Bytes> = []
+    // Cargo uses the literal second argument, even when it is "--install".
+    let program = std.path.OsPath.from_str(server.command)
+    if program.file_name() is .Some(name) && (name.eq(b"rustup") || name.eq(b"rustup.exe"))
+        && server.args.len() >= 2 && server.args[0] == "run" {
+        argv.push(launch_word(server.command))
+        argv.push(launch_word("run"))
+        argv.push(launch_word(server.args[1]))
+    }
+    for arg in ["cargo", "locate-project", "--workspace", "--message-format", "plain", "--manifest-path"] {
+        argv.push(launch_word(arg))
+    }
+    argv.push(std.path.OsPath.into_bytes(manifest.clone()))
+    red.system.children.Spec { argv: move argv, timeout_ns: .Some(LOCATE_TIMEOUT_NS) }
+}
+
+priv fn workspace_parent(path: std.path.OsPath) -> Option<std.path.OsPath> {
+    .Some(std.path.OsPath.from_bytes(path.parent()?))
+}
+
+priv fn workspace_file(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(metadata) && metadata.kind == .File
+}
+
+// Fs.resolve also accepts a missing suffix. Rust's canonicalize requires it to exist.
+priv fn workspace_canonical(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() { return .None }
+    let text = path.to_str() ?? return .None
+    .Some(std.path.OsPath.from_str(std.sys.Fs.resolve(text) ?? return .None))
+}
+
+priv fn workspace_contains(root: std.path.OsPath, path: std.path.OsPath) -> bool {
+    if !path.starts_with_bytes(root.view_of()) { return false }
+    if root.len() == path.len() || root.is_empty() { return true }
+    workspace_separator(root.view_of()[root.len() - 1]) || workspace_separator(path.view_of()[root.len()])
+}
+
+priv fn workspace_separator(byte: u8) -> bool {
+    byte == '/' || (std.os.windows() && byte == '\\')
+}
+
+priv fn repository_root(start: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let directory = start.clone()
+    loop {
+        if (try std.sys.Fs.stat_follow_os(directory.join_str(".git"))).is_ok() {
+            return .Some(move directory)
+        }
+        directory = workspace_parent(directory)?
+    }
+}

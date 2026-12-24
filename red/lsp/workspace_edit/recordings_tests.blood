@@ -1,0 +1,241 @@
+// Edits of several files against real folders: what Rust red refuses, prepares, changes and restores.
+// From tools/recorder/red_lsp/workspace_edit.rs, where each case is described.
+namespace red.lsp
+
+// Every write reaches the disk for real, which takes most of the time. So the cases come in six groups.
+test "edits of several files agree with recordings 1 to 110" { provide { WorkspaceFiles, CreationMask } { compare_edits(0, 110)? } }
+test "edits of several files agree with recordings 111 to 220" { provide { WorkspaceFiles, CreationMask } { compare_edits(110, 220)? } }
+test "edits of several files agree with recordings 221 to 330" { provide { WorkspaceFiles, CreationMask } { compare_edits(220, 330)? } }
+test "edits of several files agree with recordings 331 to 440" { provide { WorkspaceFiles, CreationMask } { compare_edits(330, 440)? } }
+test "edits of several files agree with recordings 441 to 550" { provide { WorkspaceFiles, CreationMask } { compare_edits(440, 550)? } }
+test "edits of several files agree with recordings 551 to 659" { provide { WorkspaceFiles, CreationMask } { compare_edits(550, 659)? } }
+
+/// New files got their modes under the recorder's umask, and this machine's may differ.
+priv shareable extern service CreationMask {
+    fn umask(mask: u32) -> u32 = "umask"
+}
+priv const RECORDED_UMASK: u32 = 0o022
+
+priv bundle EditFiles = {
+    CreationMask, WorkspaceDirectories, std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys, std.r#test.Asserts
+}
+
+priv fn compare_edits(from: u64, to: u64)
+    needs { EditFiles } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound, LspError }
+{
+    let lines = std.sys.Fs.read_text("red/lsp/fixtures/workspace_edits.jsonl")?.lines()
+    assert lines.len() == 659
+    let before = CreationMask.umask(RECORDED_UMASK)
+    defer { let _ = CreationMask.umask(before) }
+    for i in from..to {
+        let row = std.json.Value.parse(lines[i])?
+        let case = row.get_view("case").get()?
+        let actual = play_edit(case)?
+        if i == RENAME_TO_CAPITAL && tells_case_apart()? {
+            let free = std.json.Value.parse(lines[RENAME_TO_NEW].replace("ROOT/new", "ROOT/A").replace("\"new\"", "\"A\""))?
+            let expected = free.get_view("answer").get()?
+            expect_edit("line ${i + 1}", expected, actual)
+        } else {
+            let expected = row.get_view("answer").get()?
+            expect_edit("line ${i + 1}", expected, actual)
+        }
+    }
+}
+
+// Renaming `a` to `A` was recorded on a Mac, where that name is taken. On Linux it's as free as `new`.
+priv const RENAME_TO_NEW: u64 = 58
+priv const RENAME_TO_CAPITAL: u64 = 73
+
+priv fn tells_case_apart() -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir = red.system.file_io.test_directory("case")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.write_text("${dir.path()}/a", "")?
+    !std.sys.Fs.exists("${dir.path()}/A")?
+}
+
+/// Builds the folder, prepares and applies the edit, and says what's in the folder afterwards.
+priv fn play_edit(case: std.json.Value) -> std.json.Value
+    needs { EditFiles } fails { std.sys.IoError, std.json.Bad, std.Malformed, NotFound, LspError }
+{
+    let dir = red.system.file_io.test_directory("edit")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let around = std.sys.Fs.resolve(dir.path())?
+    let root = "$around/root"
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.Fs.make_dir_all("$around/outside")?
+    std.sys.write_text("$around/outside/file", "outside")?
+    put_all(root, case.get_view("files").get()?.to_owned())?
+
+    let given = std.json.Value.parse(case.encode().replace("ROOT", root))?
+    let result = edit_result(root, given)?
+    assert std.sys.Fs.read_text("$around/outside/file")? == "outside"
+    let after = folder_content(root, "")?
+    let text = "{\"after\":{$after},\"result\":$result}".replace(root, "ROOT").replace(around, "AROUND")
+    std.json.Value.parse(text)?
+}
+
+priv fn edit_result(root: str, case: std.json.Value) -> str
+    needs { EditFiles } fails { NotFound, LspError }
+{
+    let edit = case.get_view("edit").get()?
+    let operations = workspace_edit_operations(edit)?
+    let folder = ""
+    if case.get_view("root") is .Some(name) { folder = name.as_str().get()? }
+    let workspace = std.path.OsPath.from_str(if folder == "" { root } else { "$root/$folder" })
+    let within: Option<view std.path.OsPath> = if folder == "none" { .None } else { .Some(workspace) }
+    let expected = expected_revisions(case)?
+    let open = open_documents(case)?
+    let prepared = match (try prepare_workspace_edit_in(operations, expected, move open, within)) {
+        .Err(error) => { return "{\"refused\":${std.json.encode(error.message())}}" },
+        .Ok(prepared) => move prepared,
+    }
+    defer PreparedWorkspaceEdit.close(move prepared)
+    let applied = try apply_workspace_resource_operations_with_hook(prepared, { step => meanwhile(root, case, step) })
+    let error = if applied is .Err(error) { std.json.encode(error.message()) } else { "null" }
+    let documents = ""
+    for document in prepared.documents() {
+        if documents != "" { documents.push(",") }
+        documents.push(told_document(document))
+    }
+    "{\"documents\":[$documents],\"operations\":${std.json.encode(prepared.resource_operations().to_vec())},\"error\":$error}"
+}
+
+/// What somebody else changes right before a step, and the step at which the test stops.
+priv fn meanwhile(root: str, case: std.json.Value, step: u64) -> Result<(), LspError>
+    needs { std.sys.Fs, std.os.Libc, std.r#test.Asserts }
+{
+    if case.get_view("meanwhile") is .Some(changes) {
+        for i in 0..changes.len() {
+            let .Some(change) = changes.at_view(i) else { continue }
+            if !(change.get_view("step") is .Some(at) && at.as_u64() == .Some(step)) { continue }
+            let .Some(files) = change.get_view("files") else { continue }
+            let done: Option<()> = try put_all(root, files.to_owned())
+            assert done.is_some()
+        }
+    }
+    if case.get_view("fail_at") is .Some(at) && at.as_u64() == .Some(step) { return .Err(.ProtocolError("the test stops here")) }
+    .Ok(())
+}
+
+priv fn expected_revisions(case: std.json.Value) -> Vec<(str, u64)> fails { NotFound } {
+    let all: Vec<(str, u64)> = []
+    if case.get_view("expected") is .Some(list) {
+        for i in 0..list.len() {
+            let pair = list.at_view(i).get()?
+            all.push((pair.at_view(0).get()?.as_str().get()?, pair.at_view(1).get()?.as_u64().get()?))
+        }
+    }
+    all
+}
+
+priv fn open_documents(case: std.json.Value) -> Vec<OpenWorkspaceDocument> fails { NotFound } {
+    let all: Vec<OpenWorkspaceDocument> = []
+    if case.get_view("open") is .Some(list) {
+        for i in 0..list.len() {
+            let open = list.at_view(i).get()?
+            all.push(OpenWorkspaceDocument {
+                index: i, buffer: red.text.buffer.BufferId.from_test_id(i + 1), uri: text_of(open, "uri")?,
+                contents: rope.Rope.from_str(text_of(open, "text")?),
+                revision: open.get_view("revision").get()?.as_u64() ?? 0,
+                version: if open.get_view("version") is .Some(version) { version.as_i64() } else { .None },
+                dirty: open.get_view("dirty").get()?.as_bool() ?? false,
+            })
+        }
+    }
+    all
+}
+
+priv fn told_document(document: PreparedWorkspaceDocument) -> str {
+    let batches = ""
+    for batch in document.edit_batches {
+        if batches != "" { batches.push(",") }
+        let edits = ""
+        for edit in batch {
+            if edits != "" { edits.push(",") }
+            edits.push("[${edit.start},${edit.end},${std.json.encode(edit.new_text)}]")
+        }
+        batches.push("[$edits]")
+    }
+    let index = if document.origin is .Some(origin) { "${origin.index}" } else { "null" }
+    let original = if document.original_uri is .Some(uri) { std.json.encode(uri) } else { "null" }
+    let before = told_text(document.original_contents.to_str())
+    let after = told_text(document.contents.to_str())
+    "{\"index\":$index,\"original_uri\":$original,\"uri\":${std.json.encode(document.uri)},\"before\":$before,\"after\":$after,\"text_changed\":${document.text_changed},\"batches\":[$batches]}"
+}
+
+/// A text, or the size of a long one.
+priv fn told_text(text: str) -> str {
+    if text.len() > 1000 { "${text.len()}" } else { std.json.encode(text) }
+}
+
+/// A text, `{"bytes": …}`, `{"text": …, "mode": …}`, `{"link": …}`, a name that ends with `/` for a folder, or null.
+priv fn put_all(root: str, files: std.json.Value)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, NotFound }
+{
+    let .Object { keys, values } = files else { return }
+    for i in 0..keys.len() { put(root, keys.get(i), values.get(i))? }
+}
+
+priv fn put(root: str, name: str, content: std.json.Value)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, NotFound }
+{
+    let path = "$root/${name.strip_suffix("/") ?? name}"
+    let parent = std.path.OsPath.from_str(path)
+    if parent.parent() is .Some(folder) { std.sys.Fs.make_dir_all(std.path.OsPath.from_bytes(folder).to_str_lossy())? }
+    if content.is_null() {
+        std.sys.Fs.remove(path)?
+        return
+    }
+    if name.ends_with("/") {
+        std.sys.Fs.make_dir_all(path)?
+        return
+    }
+    if content.get_view("link") is .Some(target) {
+        std.sys.Fs.symlink(target.as_str().get()?, path)?
+        return
+    }
+    let bytes: Vec<u8> = []
+    if content.get_view("bytes") is .Some(list) {
+        for i in 0..list.len() { bytes.push(list.at_view(i).get()?.as_u64().get()?.to_u8()) }
+    } else if content.get_view("size") is .Some(size) {
+        bytes = Vec.filled(size.as_u64().get()?, 120u8)
+    } else if content.get_view("text") is .Some(text) {
+        bytes = std.bytes.of_str(text.as_str().get()?)
+    } else {
+        bytes = std.bytes.of_str(content.as_str().get()?)
+    }
+    std.sys.Fs.write(path, bytes)?
+    let mode = if content.get_view("mode") is .Some(mode) { mode.as_u64().get()? } else { 0o644 }
+    red.system.file_io.set_test_mode(path, mode.to_u32())?
+}
+
+/// The inside of a JSON object with everything below a folder, as `files` in the recorder.
+priv fn folder_content(root: str, below: str) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError }
+{
+    let text = ""
+    for entry in std.sys.Fs.list("$root/$below")? {
+        if text != "" { text.push(",") }
+        let name = "$below${entry.name}"
+        let path = "$root/$name"
+        match entry.kind {
+            .Symlink => text.push("${std.json.encode(name)}:{\"link\":${std.json.encode(std.sys.Fs.read_link(path)?)}}"),
+            .Dir => {
+                text.push("${std.json.encode("$name/")}:null")
+                let more = folder_content(root, "$name/")?
+                if more != "" { text.push(",$more") }
+            },
+            _ => {
+                let stat = std.sys.Fs.stat(path)?
+                let bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?).into_str_lossy()
+                text.push("${std.json.encode(name)}:[${stat.mode & 0o777},${told_text(bytes)}]")
+            },
+        }
+    }
+    text
+}
+
+priv fn expect_edit(path: str, expected: std.json.Value, actual: std.json.Value) needs { std.r#test.Asserts } {
+    if expected == actual { return }
+    expect_json(path, expected, actual)
+}

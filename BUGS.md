@@ -107,6 +107,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** close the suggestions, then hand Escape to the Vim engine like any other key.
 - **The port** has no suggestions before phase 6, which should do it that way. Found by `tools/compare-sessions`.
 
+### red 0.17.0: `gv` selects one character too many after a change
+
+- **Where:** `capture_last_visual_selection` in `src/editor.rs:26177`. The end of the selection is a mark on its last character. An edit that replaces that character moves the mark behind the new text (`src/undo.rs:157`).
+- **What happens:** select the last word of a line, change it with `U`, `~`, `rx` or `c`, then press `gv`. The selection now has the line break too, so `d` joins the line with the next one.
+- **Shortest test:** a file with the lines `one bee` and `two`, and the keys `wveUgvd`. red leaves `one two`, Neovim leaves `one ` and `two`.
+- **Status:** confirmed with the release build and with Neovim 0.12.2.
+- **Fix:** keep the mark on the last character of the new text, for example by moving a mark right behind the selection instead, and stepping back one character for `gv`.
+- **The port** does what Neovim does, except in the middle of a line, where both reds select one character too many (`veUgvd`). Found by `tools/compare-keys --edit`.
+
 ### red 0.17.0: `dd` can delete two lines at a form feed
 
 - **Where:** red's text buffer uses `ropey` with its default features (`Cargo.toml:122`), which also end a line at VT, FF, NEL, U+2028, U+2029 and a lone `\r`. vimlet's `line_end` (`src/text.rs:101`) only ends one at `\n`.
@@ -243,6 +252,14 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs`, saved workspaces | A file with exactly one undo step, saved and closed with the workspace, comes back without its undo history. |
 | `src/editor.rs:12858` | Recording a macro leaves out the Delete key, although red understands `<Delete>` when it plays one. |
 | `src/buffer/history.rs:46` | In a read-only preview, a refused replacement can still end up in the undo history. The editor turns previews away before that, so I found no way to get there. |
+| `src/lsp/client.rs:1813` | Quitting can hang if a language server stopped reading and 512 messages wait for it, because the limit of one second only starts after `shutdown` got into the queue. It belongs to the first of the five problems at the top, a stuck server that freezes the editor. The port's queues never wait. |
+| `src/lsp/client.rs:1235,1378` | red still answers a server's question for its settings after the server refused to start. The port stops such a server. |
+| `src/lsp/client.rs:272` | A toolchain called `beta-.` counts as an official one, so red would offer to install rust-analyzer for it. rustup never prints such a name. The port does the same. |
+| `src/lsp/manager.rs:968` | If your settings start rust-analyzer with `rustup run --install stable rust-analyzer`, red takes `--install` for the name of the toolchain and can't ask Cargo for the project's folders. The port does the same. |
+| `src/lsp/workspace_edit.rs:404` | A language server that renames a file with invalid UTF-8 and edits it in the same step works on a text with replacement characters. A direct edit of such a file is refused. The port does the same. |
+| `src/lsp/workspace_edit.rs:347` | A language server that renames an open file twice in one step, from `a` to `b` to `c`, is refused, because `b` isn't on the disk yet. The port does the same, and a recording shows it. |
+| `src/language_tools/store.rs` | Red never deletes an installed language tool. Each upgrade keeps the old folder, and "Forget" only drops the choice. Servers with their npm packages can take hundreds of megabytes each, in `~/.config/red/language-tools` or `$XDG_DATA_HOME/red/language-tools`. The port does the same, as recorded. |
+| `src/copilot.rs:146` | Copilot may see a file that's a link to a file that doesn't exist yet, even if the link leads out of the project or to an excluded name such as `.env`. Links to existing files are checked. So only text that you type into such a new file, before you save it, could reach Copilot. The port does the same, and a recording shows it for a link inside the project. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
@@ -500,3 +517,18 @@ Found in 0.0.19. Issues #917, #717 and #403 are still open. The wrong results of
 
 - **Status:** confirmed, also in 0.0.21. The issue is open.
 - **The port** works around it: `red/syntax/syntax_indent/indentation.blood` copies `request.language` first.
+- **Maybe the same cause:** the compiler also refuses a number that a callback of `Waiting.update` captures. `mark_dispatched` in `red/lsp/client/requests.blood` takes the entry out and puts it back instead.
+
+### `blood check` accepts borrowed text that the test build refuses
+
+- **Where:** the compiler, error `BorrowedWrite`
+- **What happens:** two expressions with borrowed text pass `blood check`, and building the tests then stops with `BorrowedWrite`.
+- **Status:** seen twice in `red/editor`, not confirmed by a small test yet.
+- **The port** clones the text there.
+
+### Reading a borrowed message through `Option.get()` can go wrong
+
+- **Where:** probably the compiler's ownership rules
+- **What happens:** a notification that was borrowed with `Option.get()` had wrong contents when it was read.
+- **Status:** suspected, not confirmed by a small test yet.
+- **The port** matches on the value with `is .Some(...)` instead.

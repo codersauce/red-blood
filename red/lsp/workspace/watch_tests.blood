@@ -1,0 +1,150 @@
+// Workspace watch and document selector tests from src/lsp/workspace_watch.rs
+// and src/lsp/manager.rs. Native registration lives in the shared watch backend.
+namespace red.lsp
+
+test "rust_watcher_accepts_modules_and_manifests_but_not_generated_files" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let root = std.path.OsPath.from_str("/workspace")
+        let watcher = WorkspaceFileWatcher.new(root, rust_server())
+        for path in ["src/lib.rs", "src/nested/recap.RS", "Cargo.toml"] {
+            assert accepts_path(watcher.filter, root.join_str(path))
+        }
+        for path in [
+            "src/notes.md", "Cargo.lock", "target/generated.rs",
+            ".git/hooks/check.rs", "node_modules/package/index.rs"
+        ] {
+            assert !accepts_path(watcher.filter, root.join_str(path))
+        }
+        assert !accepts_path(watcher.filter, std.path.OsPath.from_str("/outside/lib.rs"))
+
+        let changes = watcher.take_changes([
+            .Changed(root.join_str("src/lib.rs")), .Changed(root.join_str("target/generated.rs"))
+        ], MAX_TURN_MESSAGES)?
+        assert changes.len() == 1
+        assert changes[0].uri == file_uri(root.join_str("src/lib.rs"))?
+        assert changes[0].kind == CHANGED
+    }
+}
+
+test "directory_fallback_reports_changes_while_native_registration_is_pending" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let root = std.path.OsPath.from_str("/workspace")
+        std.sys.Fs.make_dir_all("/workspace")?
+        let watcher = WorkspaceFileWatcher.new(root, rust_server())
+        watcher.watch_document(root.join_str("main.rs"))
+        let path = root.join_str("new.rs")
+        std.sys.write_text("/workspace/new.rs", "fn helper() {}\n")?
+        std.sys.write_text("/workspace/ignored.txt", "ignored")?
+        let interval = std.time.Duration { ns: OPEN_DIRECTORY_POLL_NS.to_i64() }
+        std.sys.Clock.TestControl.advance(interval)
+        let created = watcher.take_changes([], MAX_TURN_MESSAGES)?
+        assert created.len() == 1
+        assert created[0].uri == file_uri(path)?
+        assert created[0].kind == CREATED
+
+        std.sys.Fs.remove_os(path)?
+        std.sys.Clock.TestControl.advance(interval)
+        let deleted = watcher.take_changes([], MAX_TURN_MESSAGES)?
+        assert deleted.len() == 1
+        assert deleted[0].uri == file_uri(path)?
+        assert deleted[0].kind == DELETED
+    }
+}
+
+test "resolves_configured_language_by_extension" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let config = discovery_config([
+            ("rust", workspace_server("rust", ["rs"])), ("python", workspace_server("python", ["py"]))
+        ])
+        let launches = resolve_for_test(config, "example.py")?
+        let document: view DocumentInfo = launches[0].document
+        assert document.language_id == "python"
+        assert document.server_name == "python"
+        assert document.uri == file_uri(document.path)?
+    }
+}
+
+test "resolves_fish_files_to_the_default_fish_language_server" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        // Effective Fish selector and launch settings from src/lsp/config.rs.
+        let fish = workspace_server("fish", ["fish"])
+        fish.command = "fish-lsp"
+        fish.args = ["start"]
+        fish.root_markers = ["config.fish", ".git"]
+        let launches = resolve_for_test(discovery_config([("fish", move fish)]), "config.fish")?
+        let document: view DocumentInfo = launches[0].document
+        assert document.language_id == "fish"
+        assert document.server_name == "fish"
+        assert document.uri == file_uri(document.path)?
+    }
+}
+
+test "unresolved_language_returns_none" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let config = discovery_config([("rust", workspace_server("rust", ["rs"]))])
+        assert resolve_for_test(config, "README.md")?.is_empty()
+    }
+}
+
+test "disabled_lsp_returns_none" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let config = discovery_config([("rust", workspace_server("rust", ["rs"]))])
+        config.enabled = false
+        assert resolve_for_test(config, "src/main.rs")?.is_empty()
+    }
+}
+
+test "overlapping_servers_resolve_all_matches_by_name" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let config = discovery_config([
+            ("zeta", workspace_server("zeta", ["rs"])), ("alpha", workspace_server("alpha", ["rs"]))
+        ])
+        let launches = resolve_for_test(config, "example.rs")?
+        assert launches.len() == 2
+        assert launches[0].document.server_name == "alpha"
+        assert launches[0].document.language_id == "alpha"
+        assert launches[1].document.server_name == "zeta"
+        assert launches[1].document.language_id == "zeta"
+    }
+}
+
+test "resolves_document_selector_language_by_extension" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let web = workspace_server("", [])
+        web.documents = [
+            test_selector("typescript", ["ts"]), test_selector("typescriptreact", ["tsx"]),
+            test_selector("javascript", ["js"]), test_selector("javascriptreact", ["jsx"])
+        ]
+        let launches = resolve_for_test(discovery_config([("web", move web)]), "component.TSX")?
+        assert launches[0].document.language_id == "typescriptreact"
+        assert launches[0].document.server_name == "web"
+    }
+}
+
+test "exact_filenames_take_priority_over_extension_selectors" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let container = workspace_server("container", [])
+        container.documents[0].language_id = "dockerfile"
+        container.documents[0].filenames = ["Container.toml"]
+        let config = discovery_config([("container", move container), ("toml", workspace_server("toml", ["toml"]))])
+        let launches = resolve_for_test(config, "Container.toml")?
+        assert launches[0].document.server_name == "container"
+        assert launches[0].document.language_id == "dockerfile"
+        assert resolve_for_test(config, "container.toml")?[0].document.server_name == "toml"
+    }
+}
+
+test "exact_filename_tier_keeps_all_exact_matches" {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let first = workspace_server("first", [])
+        let second = workspace_server("second", [])
+        first.documents[0].filenames = ["Container.toml"]
+        second.documents[0].filenames = ["Container.toml"]
+        let config = discovery_config([
+            ("beta", move second), ("alpha", move first), ("toml", workspace_server("toml", ["toml"]))
+        ])
+        let launches = resolve_for_test(config, "Container.toml")?
+        let names = [launch.document.server_name.clone() for launch in launches]
+        assert names == ["alpha", "beta"]
+    }
+}

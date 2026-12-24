@@ -1,0 +1,505 @@
+// Request metadata and editor-facing events from src/lsp/mod.rs.
+// The shared peer owns wire envelopes. Changes carry revisions instead of cloned ropes.
+namespace red.lsp
+
+/// Ordered incremental changes. Each range refers to the preceding change's result.
+/// Borrow the current buffer for full sync. Never apply this batch to another revision.
+pub struct DocumentChange {
+    pub before: u64
+    pub after: u64
+    pub changes: Vec<TextDocumentContentChangeEvent>
+}
+
+/// One authority per document for what each live server instance has received.
+/// Finish uses edits_since once per action. Retain previous text only where a
+/// missing edit history or undo requires a diff, never for equality checks.
+pub struct DocumentSync {
+    pub uri: str
+    pub servers: Map<LspRequestSource, DocumentVersion>
+}
+
+/// The protocol version advances independently of the buffer revision.
+@derive(Copy, Eq)
+pub struct DocumentVersion {
+    pub revision: u64
+    pub version: i64
+}
+
+/// Failures at the transport, protocol and lifecycle boundary.
+@derive(Eq)
+pub enum LspError {
+    /// Elapsed monotonic nanoseconds, formatted as Rust's Duration debug output.
+    RequestTimeout(u64)
+    /// Error returned by the server.
+    ServerError(str)
+    /// Rustup selected an official toolchain without the server.
+    MissingRustAnalyzer { toolchain: str, rustup_home: Option<str> }
+    /// Unexpected message shape or lifecycle.
+    ProtocolError(str)
+    /// Process, pipe or filesystem failure.
+    IoError(std.sys.IoError)
+    /// JSON encoding or decoding failure.
+    JsonError(str)
+    /// Result could not be interpreted as the requested type.
+    ParseError(str)
+    /// Initialize handshake still pending.
+    NotInitialized
+}
+
+/// Stable producer identity. Restarting a configured server changes its instance.
+@derive(Eq, Hash, std.Json)
+pub struct LspRequestSource {
+    /// Configured name and workspace root.
+    pub key: str
+    pub instance: u64
+}
+
+/// Correlated request, including its local enqueue time in monotonic nanoseconds.
+pub struct Request {
+    pub id: i64
+    pub method: str
+    pub params: std.json.Value
+    pub timestamp: u64
+    pub source: Option<LspRequestSource>
+}
+
+/// Successful result and, when known, its originating request.
+pub struct ResponseMessage {
+    pub id: i64
+    pub result: std.json.Value
+    pub request: Option<Request>
+}
+
+/// Preserve the server's exact id. Source is local metadata only.
+@derive(Eq)
+pub struct ServerRequest {
+    pub id: std.json.Value
+    pub method: str
+    pub params: std.json.Value
+    pub source: Option<LspRequestSource>
+}
+
+/// Exactly one result or JSON-RPC error object, including a successful null.
+pub struct ServerResponse {
+    pub id: std.json.Value
+    pub outcome: Result<std.json.Value, std.json.Value>
+}
+
+/// Raw method and parameters, shared by outgoing and unknown incoming notifications.
+pub struct Notification {
+    pub method: str
+    pub params: std.json.Value
+}
+
+/// Keep server errors distinct from local request failures for editor error reporting.
+pub struct ResponseError {
+    pub id: Option<i64>
+    pub code: i64
+    pub message: str
+    pub data: Option<std.json.Value>
+    pub request: Option<Request>
+}
+
+/// Queued until initialization completes.
+pub enum OutboundMessage {
+    Request(Request)
+    Notification(Notification)
+    Response(ServerResponse)
+}
+
+/// Notifications affecting editor-owned state.
+pub enum ParsedNotification {
+    PublishDiagnostics(TextDocumentPublishDiagnostics)
+    Progress(ProgressParams)
+}
+
+/// Events delivered to the editor. Startup failures have no producer to clean up.
+pub enum InboundMessage {
+    Message(ResponseMessage)
+    Notification(ParsedNotification)
+    UnknownNotification(Notification)
+    ServerRequest(ServerRequest)
+    Error(ResponseError)
+    RequestError { id: i64, error: LspError }
+    ServerStderr(str)
+    ProcessingError(LspError)
+    StartupFailure { key: str, message: str }
+    ClientFailure { source: LspRequestSource, error: LspError }
+}
+
+/// Some servers search for imports only on explicit invocation.
+priv const INVOKED: u8 = 1
+
+/// User-visible prefixes from LspError::fmt. Append the detail without changing punctuation.
+priv const TIMEOUT_PREFIX: str = "LSP request timed out after "
+priv const SERVER_PREFIX: str = "LSP server error: "
+priv const MISSING_ANALYZER_PREFIX: str = "rust-analyzer is missing for "
+priv const PROTOCOL_PREFIX: str = "LSP protocol error: "
+priv const IO_PREFIX: str = "IO error: "
+priv const JSON_PREFIX: str = "JSON error: "
+priv const PARSE_PREFIX: str = "Parse error: "
+priv const NOT_INITIALIZED: str = "LSP client not initialized yet"
+
+pub fn LspError.message(error: LspError) -> str {
+    match error {
+        .RequestTimeout(ns) => "${TIMEOUT_PREFIX}${timeout_duration(ns)}",
+        .ServerError(detail) => "${SERVER_PREFIX}$detail",
+        .MissingRustAnalyzer { toolchain, .. } => "${MISSING_ANALYZER_PREFIX}$toolchain",
+        .ProtocolError(detail) => "${PROTOCOL_PREFIX}$detail",
+        // Rust's std refuses such a name before it asks the system.
+        .IoError(io) if io.kind is .Invalid && io.path.contains("\0") =>
+            "${IO_PREFIX}file name contained an unexpected NUL byte",
+        .IoError(io) => "${IO_PREFIX}${red.assets.read_error_message(io.kind)}",
+        .JsonError(detail) => "${JSON_PREFIX}$detail",
+        .ParseError(detail) => "${PARSE_PREFIX}$detail",
+        .NotInitialized => NOT_INITIALIZED,
+    }
+}
+
+/// Allocate the id only after choosing a route. Share the sequence across all LSP peers and instances.
+pub fn Request.new(id: i64, method: str, move params: std.json.Value, timestamp: u64) -> Request {
+    Request { id, method: method.clone(), params: move params, timestamp, source: .None }
+}
+
+// Rust prints the largest whole unit with a nonzero count, retaining every
+// significant fractional digit. Integer division keeps even long waits exact.
+priv fn timeout_duration(ns: u64) -> str {
+    let (scale, unit): (u64, str) = if ns >= 1_000_000_000 { (1_000_000_000, "s") }
+        else if ns >= 1_000_000 { (1_000_000, "ms") }
+        else if ns >= 1_000 { (1_000, "µs") }
+        else { (1, "ns") }
+    let text = "${ns / scale}"
+    if ns % scale != 0 { text.push(".") }
+    while ns % scale != 0 {
+        scale /= 10
+        text.push_u64(ns / scale % 10)
+    }
+    text.push(unit)
+    text
+}
+
+/// One message of a server: `process_lsp_message` with the shared peer. None for messages that red ignores.
+/// Errors keep Rust's texts. After "JSON error: " the parser's own words may differ.
+priv fn read_message(body: [u8]) -> Option<InboundMessage> fails { LspError } {
+    inbound_message(try red.system.json_rpc.decode(red.system.json_rpc.LSP, body))?
+}
+
+/// The same for a message that was already decoded, maybe on another thread.
+priv fn inbound_message(
+    move decoded: Result<Option<red.system.json_rpc.Message>, red.system.json_rpc.Error>
+) -> Option<InboundMessage> fails { LspError } {
+    let received = decoded? catch {
+        red.system.json_rpc.Error.InvalidUtf8 => fail .ProtocolError("LSP message body is not valid UTF-8"),
+        red.system.json_rpc.Error.InvalidJson { detail, .. } => fail .JsonError(move detail),
+        red.system.json_rpc.Error.InvalidEnvelope { detail, .. } => fail .ProtocolError(move detail),
+        red.system.json_rpc.Error.TooLarge { .. } =>
+            fail .ProtocolError("LSP frame exceeds ${red.system.json_rpc.LSP.max_incoming} bytes"),
+        red.system.json_rpc.Error.IdExhausted => fail .ProtocolError("LSP request id exhausted"),
+    }
+    let .Some(message) = received else { return .None }
+    match move message {
+        .Request { id, method, params } =>
+            .Some(.ServerRequest(ServerRequest { id, method, params, source: .None })),
+        .Notification { method, params } => {
+            if parse_notification(method, params)? is .Some(parsed) {
+                return .Some(.Notification(move parsed))
+            }
+            .Some(.UnknownNotification(Notification { method, params }))
+        },
+        .Answer { id, envelope } => {
+            let id = id.as_i64() ?? fail .ProtocolError("LSP response id is not an integer")
+            let result = reply_field(move envelope, "result") ?? fail .ProtocolError("LSP response is missing a result")
+            .Some(.Message(ResponseMessage { id, result, request: .None }))
+        },
+        .Error { id, envelope } => {
+            let error = reply_field(move envelope, "error") ?? fail .ProtocolError("Missing LSP error")
+            let code = error.get_view("code").and_then { move v => v.as_i64() }
+            let message = error.get_view("message").and_then { move v => v.as_str() }
+            let data = reply_field(move error, "data")
+            .Some(.Error(ResponseError {
+                id: id.and_then { move value => value.as_i64() },
+                code: code ?? fail .ProtocolError("LSP error response is missing an integer code"),
+                message: message ?? fail .ProtocolError("LSP error response is missing a message"),
+                data, request: .None,
+            }))
+        },
+    }
+}
+
+// A result can hold a whole workspace edit. Take ownership from the envelope.
+priv fn reply_field(move envelope: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = move envelope else { return .None }
+    let values = move values
+    while values.len() > 0 {
+        let field = values.pop()
+        if keys.get(values.len()) == name { return .Some(move field) }
+    }
+    .None
+}
+
+/// A malformed typed notification is an error, after which red gives up on the server (src/lsp/client.rs:393).
+priv fn parse_notification(
+    method: str,
+    params: std.json.Value
+) -> Option<ParsedNotification> fails { LspError } {
+    if method != "textDocument/publishDiagnostics" && method != "$/progress" { return .None }
+    let parsed = notification_from_value(params)
+    if parsed.is_none() { fail .JsonError("data did not match any variant of untagged enum ParsedNotification") }
+    parsed
+}
+
+// Both methods use the same untagged enum. A report wins even on $/progress.
+priv fn notification_from_value(value: std.json.Value) -> Option<ParsedNotification> {
+    if notification_report(value) is .Some(report) { return .Some(.PublishDiagnostics(move report)) }
+    if value.is_array() && value.len() > 8 { return .None }
+    let token = notification_field(value, "token", 0)?
+    let token: ProgressToken = if token is .Str(text) { .String(text.clone()) } else { .Number(token.as_u64()?) }
+    .Some(.Progress(ProgressParams {
+        token, value: notification_field(value, "value", 1)?.to_owned(),
+        kind: optional_field(value, "kind", 2, std.json.Value.as_str)?,
+        title: optional_field(value, "title", 3, std.json.Value.as_str)?,
+        message: optional_field(value, "message", 4, std.json.Value.as_str)?,
+        percentage: optional_field(value, "percentage", 5, std.json.Value.as_f64)?,
+        cancellable: optional_field(value, "cancellable", 6, std.json.Value.as_bool)?,
+        lsp_client: optional_field(value, "lspClient", 7, progress_client)?,
+    }))
+}
+
+priv fn progress_client(value: std.json.Value) -> Option<LspProgressClient> {
+    if value.is_array() && value.len() != 2 { return .None }
+    .Some(LspProgressClient {
+        name: notification_field(value, "name", 0)?.as_str()?,
+        workspace_root: notification_field(value, "workspaceRoot", 1)?.as_str()?,
+    })
+}
+
+priv fn notification_report(value: std.json.Value) -> Option<TextDocumentPublishDiagnostics> {
+    if value.is_array() && value.len() != 3 { return .None }
+    let diagnostics = notification_list(notification_field(value, "diagnostics", 2)?, notification_diagnostic)?
+    .Some(TextDocumentPublishDiagnostics {
+        uri: optional_field(value, "uri", 0, std.json.Value.as_str)?,
+        version: optional_field(value, "version", 1, { v =>
+            if v is .Number(n) && n.text == "-0" { return .None }
+            v.as_i64()
+        })?,
+        diagnostics, source: .None,
+    })
+}
+
+priv fn notification_diagnostic(value: std.json.Value) -> Option<Diagnostic> {
+    if value.is_array() && value.len() != 8 { return .None }
+    .Some(Diagnostic {
+        range: notification_range(notification_field(value, "range", 0)?)?,
+        severity: optional_field(value, "severity", 1, { v =>
+            (try DiagnosticSeverity.from_i32(diagnostic_number(v)?)).ok()
+        })?,
+        code: optional_field(value, "code", 2, { v =>
+            if v is .Str(s) { .Some(DiagnosticCode.String(s.clone())) }
+            else { .Some(DiagnosticCode.Int(v.as_u64()?)) }
+        })?,
+        source: optional_field(value, "source", 3, std.json.Value.as_str)?,
+        message: notification_field(value, "message", 4)?.as_str()?,
+        related_information: optional_field(value, "relatedInformation", 5, { v =>
+            notification_list(v, related_diagnostic)
+        })?,
+        data: optional_field(value, "data", 6, { v => .Some(v.clone()) })?,
+        tags: optional_field(value, "tags", 7, { v =>
+            notification_list(v) { tag => (try DiagnosticTag.from_i32(diagnostic_number(tag)?)).ok() }
+        })?,
+    })
+}
+
+priv fn diagnostic_number(value: std.json.Value) -> Option<i32> {
+    let number = value.as_u64()?
+    if number > std.i32.MAX.to_u64() { return .None }
+    .Some(number.to_i32())
+}
+
+priv fn related_diagnostic(value: std.json.Value) -> Option<DiagnosticRelatedInformation> {
+    if value.is_array() && value.len() != 2 { return .None }
+    let location = notification_field(value, "location", 0)?
+    if location.is_array() && location.len() != 2 { return .None }
+    .Some(DiagnosticRelatedInformation {
+        location: Location {
+            uri: notification_field(location, "uri", 0)?.as_str()?,
+            range: notification_range(notification_field(location, "range", 1)?)?,
+        },
+        message: notification_field(value, "message", 1)?.as_str()?,
+    })
+}
+
+priv fn notification_range(value: std.json.Value) -> Option<Range> {
+    if value.is_array() && value.len() != 2 { return .None }
+    .Some(Range {
+        start: notification_position(notification_field(value, "start", 0)?)?,
+        end: notification_position(notification_field(value, "end", 1)?)?,
+    })
+}
+
+priv fn notification_position(value: std.json.Value) -> Option<Position> {
+    if value.is_array() && value.len() != 2 { return .None }
+    .Some(Position {
+        line: notification_field(value, "line", 0)?.as_u64()?,
+        character: notification_field(value, "character", 1)?.as_u64()?,
+    })
+}
+
+// Serde also accepts records as sequences in declaration order.
+priv fn notification_field(
+    value: std.json.Value,
+    name: str,
+    index: u64
+) -> Option<view std.json.Value> from { value } {
+    if value.is_array() { return value.at_view(index) }
+    // The peer already collapsed duplicates. Direct serde input still rejects repeated known fields.
+    let .Object { keys, values } = value else { return .None }
+    let found: Option<u64> = .None
+    for i in 0..keys.len() {
+        if keys.get(i) != name { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    .Some(values.get(found?))
+}
+
+// A missing or null field is valid. A present field of the wrong type rejects the variant.
+priv fn optional_field<T>(
+    value: std.json.Value,
+    name: str,
+    index: u64,
+    read: std.json.Value -> Option<T>
+) -> Option<Option<T>> {
+    let .Some(field) = notification_field(value, name, index) else {
+        return if value.get_view(name).is_some() { .None } else { .Some(.None) }
+    }
+    if field.is_null() { return .Some(.None) }
+    .Some(.Some(read(field)?))
+}
+
+priv fn notification_list<T>(
+    value: std.json.Value,
+    read: std.json.Value -> Option<T>
+) -> Option<Vec<T>> {
+    let .List(items) = value else { return .None }
+    let result: Vec<T> = Vec.with_capacity(items.len())
+    for item in items.view_of() { result.push(read(item)?) }
+    .Some(move result)
+}
+
+priv fn text_document_params(file: str) -> std.json.Value needs { std.sys.Fs } fails { LspError } {
+    document_params(file_uri(std.path.OsPath.from_str(file))?, .None)
+}
+
+priv fn document_position_params(
+    file: str,
+    x: u64,
+    y: u64
+) -> std.json.Value needs { std.sys.Fs } fails { LspError } {
+    let uri = file_uri(std.path.OsPath.from_str(file))?
+    document_params(uri, .Some((x, y)))
+}
+
+priv fn document_params(uri: str, position: Option<(u64, u64)>) -> std.json.Value {
+    let params = std.json.object()
+    params.push("textDocument", text_document(uri))
+    if position is .Some((x, y)) {
+        let location = std.json.object()
+        location.push("line", std.json.Value.from_u64(y))
+        location.push("character", std.json.Value.from_u64(x))
+        params.push("position", location.finish())
+    }
+    params.finish()
+}
+
+priv fn text_document(uri: str) -> std.json.Value {
+    let document = std.json.object()
+    document.push("uri", .Str(uri.clone()))
+    document.finish()
+}
+
+priv fn code_action_params(uri: str, range: Range, diagnostics: [Diagnostic]) -> std.json.Value {
+    let writer = std.json.Writer.new()
+    writer.object { params =>
+        params.field("textDocument", text_document(uri))
+        params.field("range", range)
+        params.field_object("context") { context =>
+            context.field_array("diagnostics") { items =>
+                for diagnostic in diagnostics { items.value(diagnostic) }
+            }
+            context.field("triggerKind", INVOKED)
+        }
+    }
+    // The extra context can nest opaque server data deeper than the original frame.
+    let .Ok(params) = try std.json.decode_value_bytes(writer.view_of(), std.json.MAX_VALUE_DEPTH) else {
+        assert false // All fields above are produced by typed JSON encoders.
+        return .Null
+    }
+    move params
+}
+
+impl std.Json for ServerRequest {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, r#"{"id":"#)
+        std.Json.to_json(value.id, mut out, mut at)
+        std.json.put(mut out, mut at, r#","method":"#)
+        std.Json.to_json(value.method, mut out, mut at)
+        std.json.put(mut out, mut at, r#","params":"#)
+        std.Json.to_json(value.params, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let fields = start_wire_record(bytes, mut at, depth)?
+        let names: [str; 3] = ["id", "method", "params"]
+        let id: Option<std.json.Value> = .None
+        let method: Option<str> = .None
+        let params: Option<std.json.Value> = .None
+        while next_wire_field(mut fields, bytes, mut at, names)? is .Some(key) {
+            match key {
+                "id" => id = .Some(std.Json.from_json_at(bytes, mut at, depth + 1)?),
+                "method" => method = .Some(std.json.get_str(bytes, mut at)?),
+                "params" => params = .Some(std.Json.from_json_at(bytes, mut at, depth + 1)?),
+                _ => std.json.skip_value_at(bytes, mut at, depth + 1)?,
+            }
+        }
+        ServerRequest {
+            id: id ?? fail std.json.Bad { at, expected: "id", found: .Missing },
+            method: method ?? fail std.json.Bad { at, expected: "method", found: .Missing },
+            params: params ?? fail std.json.Bad { at, expected: "params", found: .Missing },
+            source: .None,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ServerRequest", found: .Missing }
+    }
+}
+
+impl std.Json for ParsedNotification {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        match value {
+            .PublishDiagnostics(report) => std.Json.to_json(report, mut out, mut at),
+            .Progress(progress) => std.Json.to_json(progress, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let params: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        notification_from_value(params) ?? fail std.json.Bad {
+            at: start, expected: "ParsedNotification", found: .Other
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ParsedNotification", found: .Missing }
+    }
+}

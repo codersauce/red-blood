@@ -1,0 +1,304 @@
+// Fair delivery, producer attribution and exactly-once completion. From src/lsp/manager.rs.
+namespace red.lsp
+
+/// Unsolicited messages and unknown replies have no caller context.
+pub enum ServerEvent<C> {
+    Message { source: Option<LspRequestSource>, method: Option<str>, message: InboundMessage }
+    Watch { source: LspRequestSource, change: WatchCommand }
+    Finished {
+        id: i64
+        source: LspRequestSource
+        request: Option<Request>
+        owner: Owner<C>
+        /// Preserve elapsed time for timeout and the cause for lost-server outcomes.
+        reason: Option<LspError>
+        outcome: red.system.json_rpc.Outcome<RequestFailure>
+    }
+}
+
+/// Drain ready events round-robin within the shared budget. Never wait for credit,
+/// a response or exit. Honor again and deadline even without a visible event.
+pub fn LspManager.poll<C>(
+    mut manager: LspManager<C>,
+    mut turn: Turn
+) -> Option<ServerEvent<C>> needs { ServerPrograms, std.sys.Clock } {
+    poll_clients(mut manager, mut turn, std.sys.Clock.now())
+}
+
+priv fn poll_clients<C>(
+    mut manager: LspManager<C>,
+    mut turn: Turn,
+    now: u64
+) -> Option<ServerEvent<C>> needs { ServerPrograms } {
+    let idle: u64 = 0
+    let retries: u64 = 0
+    while turn.remaining > 0 {
+        if !manager.delivery.is_empty() || !manager.requests.outcomes.is_empty() {
+            charge(mut turn)
+            if take_outcome(mut manager) is .Some(event) { return .Some(move event) }
+            continue
+        }
+        let count = manager.poll_order.len() + manager.retiring.len()
+        if count == 0 { return .None }
+        let before = turn.remaining
+        // Deferred dispatch gets one step between server visits.
+        drain_pending_requests(mut manager, now, mut turn)
+        if turn.remaining == 0 { break }
+        if !manager.requests.outcomes.is_empty() { continue }
+        let step = Turn { remaining: turn.remaining }
+        let produced = false
+        let index = manager.next_client_poll % count
+        manager.next_client_poll = (index + 1) % count
+        if index < manager.poll_order.len() {
+            let key = manager.poll_order[index].clone()
+            produced = poll_server(mut manager, key, now, mut step)
+        } else {
+            let retiring = index - manager.poll_order.len()
+            poll_retiring(mut manager, retiring, now, mut step)
+        }
+        turn.remaining = step.remaining
+        if step.deadline is .Some(time) { earlier(mut turn.deadline, time) }
+        // The client has already charged for both the read and its outcome.
+        if produced {
+            if turn.remaining == 0 { turn.again = true }
+            return take_outcome(mut manager)
+        }
+        if before != turn.remaining {
+            idle = 0
+            retries = 0
+        } else if step.again {
+            // An empty read may have given the next write its turn. Retry
+            // within this budget, without spinning on a stalled transport.
+            idle = 0
+            retries += 1
+            if retries > count { break }
+        } else {
+            idle += 1
+            if idle >= count { return .None }
+        }
+    }
+    turn.again = true
+    .None
+}
+
+priv fn enrich_message(
+    config: ManagerConfig,
+    source: LspRequestSource,
+    move message: InboundMessage
+) -> InboundMessage {
+    match move message {
+        .Notification(notification) => match move notification {
+            .Progress(progress) => {
+                let (name, root) = client_source_from_key(source.key, config)
+                let progress = move progress
+                progress.enrich(name, root)
+                .Notification(.Progress(move progress))
+            },
+            .PublishDiagnostics(report) => {
+                let report = move report
+                report.source = .Some(source.clone())
+                .Notification(.PublishDiagnostics(move report))
+            },
+        },
+        .ServerRequest(request) => {
+            let request = move request
+            request.source = .Some(source.clone())
+            .ServerRequest(move request)
+        },
+        other => move other,
+    }
+}
+
+/// Use Waiting.finish even on enqueue failure or loss of the server.
+priv fn finish_request<C>(
+    mut requests: Requests<C>,
+    id: i64,
+    source: LspRequestSource,
+    move outcome: red.system.json_rpc.Outcome<RequestFailure>,
+    move reason: Option<LspError>
+) -> bool {
+    if !(requests.table.get_view(id) is .Some(entry) && entry.server == source) { return false }
+    complete_request(mut requests, source, id, move outcome, move reason)
+    true
+}
+
+/// Finish reservations before reusing a key. Remove only this instance's versions.
+priv fn retire_source<C>(
+    mut manager: LspManager<C>,
+    source: LspRequestSource,
+    reason: Option<LspError>,
+    now: u64
+) {
+    if !(manager.clients.get_view(source.key) is .Some(live) && live.source == source) { return }
+    let assert .Some(client) = manager.clients.remove(source.key)
+    let client = move client
+    manager.poll_order.retain { key => key != source.key }
+    let ids = manager.requests.table.matching { _, entry => entry.server == source }
+    for id in ids {
+        remove_deferred(mut manager, id)
+        complete_request(mut manager.requests, source, id, .LostServer, reason.clone())
+    }
+    forget_versions(mut manager.documents, source)
+    if !manager.failed_clients.contains(source.key) {
+        manager.requests.outcomes.push(.Watch { source: source.clone(), change: .Stop })
+    }
+    if client.monitor.is_none() { return }
+    client.failed_ids.clear()
+    client.failure = .None
+    begin_shutdown(mut client, mut manager.requests, now) catch {
+        error => fail_server(mut client, mut manager.requests, error.message())
+    }
+    manager.retiring.push(move client)
+}
+
+// The client appends in wire order. Reverse each batch once to move out each
+// context in constant time, even on a reload with thousands of reservations.
+priv fn take_outcome<C>(mut manager: LspManager<C>) -> Option<ServerEvent<C>> {
+    if manager.delivery.is_empty() {
+        manager.delivery = move manager.requests.outcomes
+        manager.requests.outcomes = []
+        manager.delivery.reverse()
+    }
+    let assert .Ok(event) = try manager.delivery.pop()
+    match move event {
+        .Finished { id, source, request, owner, reason, outcome } => {
+            remove_deferred(mut manager, id)
+            .Some(.Finished { id, source, request, owner, reason, outcome })
+        },
+        .Message { source, method, message } => {
+            if source is .Some(producer) {
+                if !(manager.clients.get_view(producer.key) is .Some(client) && client.source == producer) {
+                    return .None
+                }
+                let message = enrich_message(manager.config, producer, move message)
+                return .Some(.Message { source, method, message: move message })
+            }
+            if message is .StartupFailure { key, .. } && !manager.failed_clients.contains(key) { return .None }
+            .Some(.Message { source, method, message })
+        },
+        .Watch { source, change } => {
+            if !(change is .Stop) && !manager.request_source_is_current(source) { return .None }
+            .Some(.Watch { source, change })
+        },
+    }
+}
+
+priv fn poll_server<C>(
+    mut manager: LspManager<C>,
+    key: str,
+    now: u64,
+    mut turn: Turn
+) -> bool needs { ServerPrograms } {
+    let assert .Some(index) = manager.clients.index_of_opt(key)
+    let clients = manager.clients.values_view_mut()
+    let starting = clients[index].state is .Initializing(_) | .Starting
+    let launching = clients[index].launch.is_some()
+    if clients[index].state is .Failed(_) && !manager.failed_clients.contains(key) {
+        record_failure(mut manager, key, false)
+        charge(mut turn)
+        return false
+    }
+    if clients[index].state is .Failed(_) {
+        // Let all unsent reservations move to any surviving provider before
+        // the client's failure snapshot starts consuming their IDs.
+        if !manager.reconsider.is_empty() { return false }
+        poll_failed(mut clients[index], mut manager.requests, mut turn)
+        return false
+    }
+    recv_response(mut clients[index], mut manager.requests, manager.documents, now, mut turn) catch {
+        error => report_failure(mut clients[index], mut manager.requests, move error, false)
+    }
+    if clients[index].state is .Failed(_) {
+        record_failure(mut manager, key, launching || clients[index].launch_failed)
+        return false
+    }
+    if starting && clients[index].state is .Ready {
+        reconsider_requests(mut manager)
+    }
+    !manager.requests.outcomes.is_empty()
+}
+
+priv fn reconsider_requests<C>(mut manager: LspManager<C>) {
+    manager.reconsider = manager.pending.keys_cloned()
+    manager.reconsider.reverse()
+}
+
+priv fn record_failure<C>(mut manager: LspManager<C>, key: str, launching: bool) {
+    let assert .Some(index) = manager.clients.index_of_opt(key)
+    let clients = manager.clients.values_view_mut()
+    let source = clients[index].source.clone()
+    let failure = clients[index].failure.take()
+    if failure.is_none() {
+        // Only queue overflow sets Failed directly outside recv_response.
+        // The stored detail already contains the protocol error prefix.
+        failure = .Some((queue_overflow(), false))
+    }
+    if launching && failure is .Some((error, _)) {
+        let (name, _) = client_source_from_key(key, manager.config)
+        let message = startup_message(name, clients[index].config.command, clients[index].workspace_root, false, error)
+        startup_failure(mut manager, key, move message)
+    } else {
+        manager.failed_clients.insert(key.clone())
+        if move failure is .Some((error, initialize)) {
+            let method: Option<str> = if initialize { .Some("initialize") } else { .None }
+            let message = InboundMessage.ClientFailure { source: source.clone(), error: move error }
+            manager.requests.outcomes.push(.Message { source: .Some(source.clone()), method, message })
+        }
+    }
+    manager.requests.outcomes.push(.Watch { source: source.clone(), change: .Stop })
+    // The setup dialog helps with programs that don't start. One that ran and then broke isn't its business.
+    if launching {
+        for file in manager.documents.routes.keys_cloned() { update_failed_document(mut manager, file) }
+    }
+    reconsider_requests(mut manager)
+}
+
+// Rust may already have buffered a diagnostic after a processing error.
+// Keep its old identity until replacement. Never accept a reply for a failed ID.
+priv fn poll_failed<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    mut turn: Turn
+) needs { ServerPrograms } {
+    if client.stopped && !client.finished && client.failed_ids.is_empty() {
+        let event = read_server(mut client, mut turn) ?? return
+        if event is .Some(.Other(.Finished(_))) { client.finished = true }
+        if move event is .Some(.Message(decoded)) {
+            if (inbound_message(move decoded) ?? .None) is .Some(.Notification(notification)) {
+                deliver(mut requests, client.source, .Notification(move notification))
+            }
+        }
+        return
+    }
+    // Failure draining can otherwise spend the entire shared budget on one source.
+    let step = Turn { remaining: 1 }
+    drain_failure(mut client, mut requests, mut step)
+    if step.remaining == 0 { charge(mut turn) }
+}
+
+priv fn poll_retiring<C>(
+    mut manager: LspManager<C>,
+    index: u64,
+    now: u64,
+    mut turn: Turn
+) needs { ServerPrograms } {
+    let before = manager.requests.outcomes.len()
+    recv_response(mut manager.retiring[index], mut manager.requests, manager.documents, now, mut turn) catch {
+        error => fail_server(mut manager.retiring[index], mut manager.requests, error.message())
+    }
+    // A shutdown failure belongs to the retired process only.
+    manager.requests.outcomes.truncate(before)
+    if manager.retiring[index].monitor.is_none() && manager.retiring[index].failed_ids.is_empty() {
+        let assert .Ok(_) = try manager.retiring.swap_remove(index)
+        manager.next_client_poll = manager.poll_order.len() + index
+    }
+}
+
+priv fn forget_versions(mut documents: Documents, source: LspRequestSource) {
+    let open = std.mem.take(mut documents.open)
+    while open.pop_first() is .Some((uri, document)) {
+        let document = move document
+        let _ = document.servers.remove(source)
+        if document.servers.len() > 0 { documents.open.insert(move uri, move document) }
+    }
+}

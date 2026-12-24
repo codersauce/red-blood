@@ -1,0 +1,100 @@
+// Handoff of the two stdout messages from src/lsp/client.rs's frame reader
+// test. A scripted mailbox lets us hold the worker back without sleeps.
+namespace red.lsp
+
+priv const PADDING_BYTES: u64 = 128 * 1024
+priv const FIRST_REPLY: str = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#
+priv const SECOND_REPLY: str = r#"{"jsonrpc":"2.0","method":"window/logMessage"}"#
+
+test "pending stdout blocks only its own mailbox through Closed and Finished" {
+    provide { std.tasks.PoolTasks } {
+        let decoder = red.system.json_rpc.Decoder.new()
+        defer red.system.json_rpc.Decoder.close(move decoder)
+        let wake = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wake)
+        let reader = Reader { protocol: red.system.json_rpc.LSP }
+        let other = reader
+        let events = scripted_mailbox()
+        let allocated = std.perf.heap_bytes()
+        let submitted = scripted_next(mut reader, decoder, mut events)?
+        // Queue bookkeeping fits below the size of even one copy of the body.
+        assert std.perf.heap_bytes() - allocated < PADDING_BYTES
+        assert submitted.is_none()
+        assert scripted_next(mut reader, decoder, mut events)?.is_none()
+        assert events.len() == 3
+
+        let small: Vec<red.system.children.Event> = [stdout_reply(SECOND_REPLY)]
+        assert scripted_next(mut other, decoder, mut small)? is .Some(.Message(.Ok(.Some(.Notification { .. }))))
+
+        scope {
+            let worker = fork { serve_programs(decoder, wake) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer decoder.shutdown()
+            assert wake.recv_timeout(5_000_000_000).is_ok()
+            let first = scripted_next(mut reader, decoder, mut events)?
+            assert first is .Some(.Message(.Ok(.Some(.Answer { id, .. })))) && id.as_i64() == .Some(1)
+            assert events.len() == 3
+            let second = scripted_next(mut reader, decoder, mut events)?
+            assert second is .Some(.Message(.Ok(.Some(.Notification { method: "window/logMessage", .. }))))
+            assert scripted_next(mut reader, decoder, mut events)? is .Some(.Other(.Closed { .. }))
+            assert scripted_next(mut reader, decoder, mut events)? is .Some(.Other(.Finished(_)))
+        }
+        assert wake.len() == 0
+    }
+}
+
+test "Live borrows both endpoints and rejects a recording without starting a child" {
+    provide { std.sys.Host } {
+        let children = red.system.children.Service.open()?
+        defer red.system.children.Service.close(move children)?
+        let decoder = red.system.json_rpc.Decoder.new()
+        defer red.system.json_rpc.Decoder.close(move decoder)
+        check_live(children, decoder)
+    }
+}
+
+priv fn check_live(
+    children: red.system.children.Service,
+    decoder: red.system.json_rpc.Decoder
+) needs { std.sys.Clock, std.r#test.Asserts } {
+    provide { ServerPrograms.Live(children, decoder) } {
+        assert (try ServerPrograms.next(.Recorded(1))) is .Err(.Gone)
+        assert (try ServerPrograms.write(.Recorded(1), "")) is .Err(.Gone)
+        ServerPrograms.release(.Recorded(1))
+    }
+}
+
+priv fn serve_programs(decoder: red.system.json_rpc.Decoder, wake: std.sync.Channel<bool>) {
+    decoder.serve({ => assert wake.try_send(true).is_ok() })
+}
+
+priv fn scripted_mailbox() -> Vec<red.system.children.Event> {
+    let completion = red.system.children.Completion {
+        status: .None, error: .None, input_error: .None,
+        stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+    }
+    // JSON whitespace changes only the delivery path. Pop in wire order.
+    let large = FIRST_REPLY.clone()
+    large.push(" ".repeat(PADDING_BYTES))
+    [
+        .Finished(completion),
+        .Closed { stream: .Stdout, error: .None, leader: .None },
+        stdout_reply(SECOND_REPLY),
+        stdout_reply(large)
+    ]
+}
+
+priv fn stdout_reply(body: str) -> red.system.children.Event {
+    .Output {
+        stream: .Stdout,
+        message: red.system.children.Message { bytes: std.bytes.of_str(body), boundary: .Complete }
+    }
+}
+
+priv fn scripted_next(
+    mut reader: Reader,
+    decoder: red.system.json_rpc.Decoder,
+    mut events: Vec<red.system.children.Event>
+) -> Option<ProgramEvent> fails { red.system.children.Error } {
+    next_program_event(mut reader, decoder, { => (try events.pop()).ok() })?
+}

@@ -1,0 +1,308 @@
+// Failures during src/lsp/workspace_edit.rs secure_write_workspace_file.
+// Improvement 4 requires preserving the input and releasing every descriptor and temporary.
+namespace red.lsp
+
+priv layer Fs.FailWorkspaceStep(step: red.system.save.Step, path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn allow_native_child_mutations(dir: std.os.Fd) -> bool {
+        step != .OpenDirectory && std.sys.Fs.allow_native_child_mutations(dir)
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        if step == .Read { fail std.sys.io_of(std.os.EIO, path) }
+        std.sys.Fs.read_some_max(fd, mut into, limit)?
+    }
+    fn temp_seed(name: str) -> (i32, u64) {
+        if step == .CreateTemporary { return (1, 0) }
+        std.sys.Fs.temp_seed(name)
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        // set_file_mode asks for the staged handle between write and file sync.
+        let .Ok(metadata) = try std.sys.Fs.stat_fd(fd) else { return .None }
+        if metadata.kind == .File {
+            if step == .SetPermissions { return .None }
+            if step == .SyncFile { assert (try std.sys.Fs.truncate(fd, 0)).is_ok() }
+        }
+        std.sys.Fs.native_fd(fd)
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let found = try std.sys.Fs.stat_fd(fd)
+        std.sys.Fs.close(move fd)?
+        if found is .Ok(metadata) && metadata.kind == .File && metadata.len == 3 {
+            if step == .CloseFile { fail std.sys.io_of(std.os.EIO, path) }
+            if step == .BeforePublish { red.system.file_io.set_test_mode(path, 0o600)? }
+        }
+    }
+    ..
+}
+
+priv layer RenameSys.FailWorkspace: red.system.file_io.RenameSys {
+    fn rename_exclusive(
+        _source: i32,
+        _old: [u8],
+        _destination: i32,
+        _new: [u8]
+    ) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOSPC }
+    }
+}
+
+priv fn workspace_descriptor_count() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("/dev/fd")?.len()
+}
+
+test "workspace write failures release all files and leave the original in place" {
+    provide { WorkspaceFiles } {
+        let steps: Vec<red.system.save.Step> = [
+            .Read, .OpenDirectory, .CreateTemporary, .SetPermissions, .SyncFile, .CloseFile, .BeforePublish
+        ]
+        for step in steps {
+            let dir = red.system.file_io.test_directory("write-failure")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.path.OsPath.from_str(dir.path())
+            let path = dir.join("target")?
+            std.sys.write_text(path, "original")?
+            red.system.file_io.set_test_mode(path, 0o644)?
+            // Exhaust the shared writer's bounded collision retries without
+            // relying on permission errors (privileged runners can bypass chmod).
+            if step == .CreateTemporary {
+                for n in 0u64..128 { std.sys.write_text(dir.join(".red-save-1-$n")?, "rival")? }
+            }
+            let before = workspace_descriptor_count()?
+            let entries = std.sys.Fs.list(dir.path())?.len()
+            let result = provide { Fs.FailWorkspaceStep(step, path) } {
+                try secure_write_workspace_file_in(root, root.join_str("target"), b"new")
+            }
+            std.r#test.assert_msg(result.is_err(), "write unexpectedly succeeded at $step")
+            if step == .BeforePublish { assert_workspace_protocol(result, "changed during preparation") }
+            assert workspace_descriptor_count()? == before
+            assert std.sys.Fs.list(dir.path())?.len() == entries
+            assert std.sys.Fs.read_text(path)? == "original"
+            if step == .CreateTemporary {
+                for n in 0u64..128 { assert std.sys.Fs.read_text(dir.join(".red-save-1-$n")?)? == "rival" }
+            }
+        }
+    }
+}
+
+test "a failed exclusive publication leaves neither a new file nor a temporary" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("rename-failure")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let before = workspace_descriptor_count()?
+        let result = provide { RenameSys.FailWorkspace } {
+            try secure_write_workspace_file_in(root, root.join_str("target"), b"new")
+        }
+        assert result is .Err(.IoError(io)) && io.kind == .Other(std.os.ENOSPC)
+        assert workspace_descriptor_count()? == before
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "oversized writes fail before root lookup or parent creation" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("oversize")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.join("missing")?)
+        let before = workspace_descriptor_count()?
+        let bytes = "x".repeat(16 * 1024 * 1024 + 1)
+        let result = try secure_write_workspace_file(root, root.join_str("go/main.go"), bytes)
+        assert_workspace_protocol(result, "workspace file exceeds")
+        assert workspace_descriptor_count()? == before
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+// The shared writer invokes native fsync directly. Inject its published error
+// at the return boundary, after a real rename with a real staged descriptor.
+test "failed directory sync restores prior bytes and mode or removes a new file" {
+    provide { WorkspaceFiles } {
+        for existing in [false, true] {
+            let dir = red.system.file_io.test_directory("restore")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.path.OsPath.from_str(dir.path())
+            let path = root.join_str("target")
+            if existing {
+                std.sys.write_text(path.to_str()?, "original")?
+                red.system.file_io.set_test_mode(path.to_str()?, 0o751)?
+            }
+            let before = workspace_descriptor_count()?
+            let result = failed_workspace_sync(root, path, false)?
+            assert result is .Err(.IoError(io)) && io.kind == .Other(std.os.EIO)
+            assert workspace_descriptor_count()? == before
+            if existing {
+                assert std.sys.Fs.list(dir.path())?.len() == 1
+                assert std.sys.Fs.read_text_os(path)? == "original"
+                assert std.sys.Fs.stat_os(path)?.mode & 0o777 == 0o751
+            } else {
+                assert std.sys.Fs.list(dir.path())?.is_empty()
+            }
+        }
+    }
+}
+
+test "rollback refuses an identical replacement after publication" {
+    provide { WorkspaceFiles } {
+        let dir = red.system.file_io.test_directory("refuse-restore")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let path = root.join_str("target")
+        let before = workspace_descriptor_count()?
+        assert_workspace_protocol(failed_workspace_sync(root, path, true)?, "rollback was refused")
+        assert workspace_descriptor_count()? == before
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        assert std.sys.Fs.read_text_os(path)? == "new"
+    }
+}
+
+priv fn failed_workspace_sync(
+    root: std.path.OsPath,
+    path: std.path.OsPath,
+    replace: bool
+) -> Result<(), LspError> needs { WorkspaceFiles } fails { LspError, std.sys.IoError, std.Malformed } {
+    let pinned = pin_workspace_root(root)?
+    defer close_workspace_root(move pinned)
+    let (parent, leaf) = secure_parent(pinned, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let snapshot = snapshot_workspace_leaf(parent, leaf, path)?
+    let staged = Mutex.new<Option<StagedWorkspaceFile>>(.None)
+    let result = tracked_workspace_write(parent, leaf, snapshot, b"new", staged)
+    let identity = Mutex.into_inner(move staged)
+    defer close_staged_file(move identity)
+    assert_staged_publication(result, identity, std.sys.Fs.read_text_os(path)?)
+    if replace {
+        std.sys.Fs.remove(path.to_str()?)?
+        std.sys.write_text(path.to_str()?, "new")?
+        red.system.file_io.set_test_mode(path.to_str()?, 0o600)?
+    }
+    let error = red.system.save.Error {
+        path: leaf.clone(), step: .SyncDirectory, cause: .Io(std.sys.io_of(std.os.EIO, ""))
+    }
+    try finish_workspace_write(parent, leaf, snapshot, b"new", identity.take(), .Err(error))
+}
+
+priv fn assert_staged_publication(
+    result: Result<(), red.system.save.Error>,
+    identity: Option<StagedWorkspaceFile>,
+    contents: str
+) {
+    assert result.is_ok()
+    assert identity.is_some()
+    assert contents == "new"
+}
+
+// Native pwrite bypasses Fs. Use the shared writer's checkpoint in a timed
+// child to replace only the verified temporary's descriptor with a read-only
+// handle on that same inode. The real write must fail and clean up its sibling.
+test "a native workspace write error removes the temporary and closes every descriptor" {
+    provide { WorkspaceFiles, std.r#test.TrapChild } {
+        let dir = red.system.file_io.test_directory("write-error")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let path = root.join_str("target")
+        std.sys.write_text(path.to_str()?, "original")?
+        let status = std.r#test.run_child({ =>
+            let checked: Option<bool> = try check_workspace_write_error(root, path)
+            if checked != .Some(true) { std.os.exit(1) }
+        })?
+        assert status == 0
+        assert std.sys.Fs.read_text_os(path)? == "original"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+priv fn check_workspace_write_error(
+    root: std.path.OsPath,
+    path: std.path.OsPath
+) -> bool needs { WorkspaceFiles, std.r#test.TrapChild } fails { LspError, std.sys.IoError, std.os.Errno } {
+    let pinned = pin_workspace_root(root)?
+    defer close_workspace_root(move pinned)
+    let (parent, leaf) = secure_parent(pinned, path)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let snapshot = snapshot_workspace_leaf(parent, leaf, path)?
+    let before = workspace_descriptor_count()?
+    let probe = duplicate_workspace_fd(parent)?
+    let next = probe.borrow().raw_fd()
+    std.sys.Fs.close(move probe)?
+
+    let options = red.system.save.Options { permissions: .Exact(snapshot.permissions ?? 0), replace: true }
+    let result = provide { Fs.FailWorkspaceStep(.CreateTemporary, path.to_str_lossy()) } {
+        try red.system.save.write_observed(.Some(parent), leaf, b"new", options, { directory =>
+            check_workspace_publication(directory, leaf, path, snapshot.fingerprint)
+        }, { step =>
+            if step == .CreateTemporary {
+                if (try make_workspace_temporary_read_only(parent, next)).is_err() { std.os.exit(2) }
+            }
+        })
+    }
+    let .Err(error) = result else { return false }
+    if error.step != .Write { return false }
+    let failure = try finish_workspace_write(parent, leaf, snapshot, b"new", .None, result)
+    failure is .Err(.IoError(io)) && io.kind == .Other(std.os.EBADF) && workspace_descriptor_count()? == before
+}
+
+priv fn make_workspace_temporary_read_only(
+    parent: std.os.Fd,
+    next: i32
+) needs { std.os.Libc, std.r#test.TrapChild } fails { std.os.Errno } {
+    let fd = red.system.file_io.open_at(.Some(parent), b".red-save-1-0", .Read)?
+    defer std.os.close_quiet(move fd)
+    let expected = std.sys.stat_meta(fd.fstat()?).file_id()
+    let current = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(next, mut current)?
+    if expected.is_none() || std.sys.stat_meta(current).file_id() != expected {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let _ = std.r#test.TrapChild.dup2(fd.borrow().raw_fd(), next)?
+}
+
+priv layer Fs.FailWorkspaceStat(at: u64, calls: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        if calls.fetch_add(1, .Relaxed) == at { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.stat_fd(fd)?
+    }
+    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
+    ..
+}
+
+test "each failed descriptor stat during a nested write releases its handles" {
+    provide { WorkspaceFiles } {
+        // Stop on the first uninterrupted run. The cap bounds the number of
+        // fixtures even if a regression keeps every attempt from completing.
+        for at in 0u64..32 {
+            let dir = red.system.file_io.test_directory("stat-error")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.path.OsPath.from_str(dir.path())
+            let path = root.join_str("go/main.go")
+            let before = workspace_descriptor_count()?
+            let calls = Atomic.new<u64>(0)
+            let result = fail_workspace_stat(root, path, at, calls)
+            assert workspace_descriptor_count()? == before
+            if calls.load(.Relaxed) <= at {
+                assert at > 0
+                assert result.is_ok()
+                assert std.sys.Fs.read_text_os(path)? == "package main\n"
+                return
+            }
+            assert result is .Err(.IoError(io)) && io.kind == .Other(std.os.EIO)
+            // Parent creation is irreversible. Any surviving parent must be empty.
+            if std.sys.Fs.exists(dir.join("go")?)? {
+                assert std.sys.Fs.list(dir.join("go")?)?.is_empty()
+                assert std.sys.Fs.list(dir.path())?.len() == 1
+            } else {
+                assert std.sys.Fs.list(dir.path())?.is_empty()
+            }
+        }
+        assert false
+    }
+}
+
+priv fn fail_workspace_stat(
+    root: std.path.OsPath,
+    path: std.path.OsPath,
+    at: u64,
+    calls: Atomic<u64>
+) -> Result<(), LspError> needs { WorkspaceFiles } {
+    provide { Fs.FailWorkspaceStat(at, calls) } {
+        try secure_write_workspace_file_in(root, path, b"package main\n")
+    }
+}

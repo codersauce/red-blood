@@ -1,0 +1,258 @@
+// Workspace changes. A shared filesystem worker owns registration, snapshots and teardown. From src/lsp/workspace_watch.rs.
+namespace red.lsp
+
+// FileChangeType values are fixed by the wire protocol.
+priv const CREATED: u8 = 1
+priv const CHANGED: u8 = 2
+priv const DELETED: u8 = 3
+// Poll open directories once a second even if the native watch appears healthy.
+priv const OPEN_DIRECTORY_POLL_NS: u64 = 1_000_000_000
+
+/// Coalesced wire kind and absolute file URI, normalized on the worker.
+pub struct WorkspaceFileChange {
+    pub uri: str
+    pub kind: u8
+}
+
+/// Post these operations to the shared watch backend in instance order.
+/// Never register or tear down a native watch on the editor thread.
+pub enum WatchCommand {
+    Start { root: std.path.OsPath, config: ServerConfig }
+    Document(std.path.OsPath)
+    Stop
+}
+
+/// Backend events can name both paths of a rename.
+pub enum WatchEvent {
+    Created(std.path.OsPath)
+    Changed(std.path.OsPath)
+    Deleted(std.path.OsPath)
+    Renamed(std.path.OsPath, std.path.OsPath)
+}
+
+/// Match only workspace source files and root markers.
+priv struct WorkspaceWatchFilter {
+    priv root: std.path.OsPath
+    priv husk: bool
+    priv extensions: Set<str>
+    priv filenames: Set<str>
+}
+
+/// Directory polling stays active during native registration or failure.
+@derive(Copy, Eq)
+priv struct FileFingerprint {
+    priv modified: Option<(i64, u64)>
+    priv len: u64
+}
+
+/// Worker state. Native handles belong to the backend, keyed by instance.
+pub struct WorkspaceFileWatcher {
+    priv filter: WorkspaceWatchFilter
+    priv directories: std.BTreeMap<std.path.OsPath, std.BTreeMap<std.path.OsPath, FileFingerprint>>
+    priv changes: std.BTreeMap<std.path.OsPath, u8>
+    priv last_directory_poll: u64
+}
+
+/// Worker only. Start fallback polling independently of native registration.
+pub fn WorkspaceFileWatcher.new(
+    root: std.path.OsPath,
+    config: ServerConfig
+) -> WorkspaceFileWatcher needs { std.sys.Clock } {
+    WorkspaceFileWatcher {
+        filter: watch_filter(root, config),
+        directories: std.BTreeMap.new(),
+        changes: std.BTreeMap.new(),
+        last_directory_poll: std.sys.Clock.now()
+    }
+}
+
+/// Restricted macOS environments can accept a native watch but never deliver events.
+/// Poll only an open document's ancestor directories, not the entire workspace tree.
+pub fn WorkspaceFileWatcher.watch_document(
+    mut watcher: WorkspaceFileWatcher,
+    path: std.path.OsPath
+) needs { std.sys.Fs } {
+    watch_husk_parents(mut watcher)
+    let current = workspace_parent(path)
+    while current is .Some(directory) {
+        if !workspace_contains(watcher.filter.root, directory) { break }
+        if !watcher.directories.contains(directory) {
+            let snapshot = directory_snapshot(watcher.filter, directory)
+            watcher.directories.insert(directory.clone(), move snapshot)
+        }
+        if directory == watcher.filter.root { break }
+        current = workspace_parent(directory)
+    }
+}
+
+/// Worker only. Coalesce backend events while preserving create/delete meaning.
+/// Retain surplus changes for the next batch.
+pub fn WorkspaceFileWatcher.take_changes(
+    mut watcher: WorkspaceFileWatcher,
+    events: [WatchEvent],
+    limit: u64
+) -> Vec<WorkspaceFileChange> needs { std.sys.Fs, std.sys.Clock } fails { LspError } {
+    watch_husk_parents(mut watcher)
+    for event in events { watch_changes(mut watcher, event) }
+    let now = std.sys.Clock.now()
+    if now.saturating_sub(watcher.last_directory_poll) >= OPEN_DIRECTORY_POLL_NS {
+        watcher.last_directory_poll = now
+        poll_directories(mut watcher)
+    }
+
+    let batch: Vec<WorkspaceFileChange> = []
+    while batch.len() < limit && watcher.changes.pop_first() is .Some(entry) {
+        batch.push(WorkspaceFileChange { uri: file_uri(entry.0)?, kind: entry.1 })
+    }
+    batch
+}
+
+/// Queue one bounded worker batch. Ignore stale instances and open documents.
+pub fn LspManager.watched_files<C>(
+    mut manager: LspManager<C>,
+    source: LspRequestSource,
+    changes: [WorkspaceFileChange]
+) needs { std.sys.Clock } fails { LspError } {
+    if !manager.request_source_is_current(source) { return }
+    let index = manager.clients.index_of(source.key) ?? return
+    let clients = manager.clients.values_view_mut()
+    publish_workspace_file_changes(mut clients[index], manager.documents, changes, std.sys.Clock.now())?
+}
+
+priv fn watch_filter(root: std.path.OsPath, config: ServerConfig) -> WorkspaceWatchFilter {
+    let extensions: Set<str> = []
+    let filenames: Set<str> = []
+    let husk = false
+    for document in config.documents {
+        if document.language_id == "husk" { husk = true }
+        for extension in document.file_extensions { extensions.insert(selector_extension(extension)) }
+        for name in document.filenames { filenames.insert(name.clone()) }
+    }
+    for marker in config.root_markers { filenames.insert(marker.clone()) }
+    if husk {
+        for name in ["Husk.lock", "extension.toml", "husk-adapter.json", "red-plugin.toml", "package.json"] {
+            filenames.insert(name.clone())
+        }
+        extensions.insert("huskext")
+        extensions.insert("wasm")
+    }
+    WorkspaceWatchFilter { root: root.clone(), husk, extensions: move extensions, filenames: move filenames }
+}
+
+priv fn accepts_path(filter: WorkspaceWatchFilter, path: std.path.OsPath) -> bool {
+    if !workspace_contains(filter.root, path) { return false }
+    let bytes = path.view_of()
+    let start = filter.root.len()
+    for i in start..=bytes.len() {
+        if i == bytes.len() || workspace_separator(bytes[i]) {
+            let part = bytes[start..i]
+            if part.eq(b".git") || part.eq(b"target") || part.eq(b"node_modules") { return false }
+            start = i + 1
+        }
+    }
+    let .Some(leaf) = path.file_name() else { return false }
+    let name = std.text.from_utf8_slice(leaf) ?? return false
+    if filter.husk && name.ends_with(".red-plugin.toml") { return true }
+    if filter.filenames.contains(name) { return true }
+    let .Some(extension) = path.extension() else { return false }
+    filter.extensions.contains(std.text.ascii_lower_str(std.text.from_utf8_lossy(extension)))
+}
+
+priv fn watch_changes(mut watcher: WorkspaceFileWatcher, event: WatchEvent) {
+    match event {
+        .Created(path) => watch_path(mut watcher, path, CREATED),
+        .Changed(path) => watch_path(mut watcher, path, CHANGED),
+        .Deleted(path) => watch_path(mut watcher, path, DELETED),
+        // notify reports both paths of a rename as a single Modify event.
+        .Renamed(before, after) => {
+            watch_path(mut watcher, before, CHANGED)
+            watch_path(mut watcher, after, CHANGED)
+        },
+    }
+}
+
+priv fn watch_path(mut watcher: WorkspaceFileWatcher, path: std.path.OsPath, kind: u8) {
+    if accepts_path(watcher.filter, path) {
+        record_change(mut watcher.changes, path.clone(), kind)
+    }
+}
+
+// A Red manifest can name a Husk package in a nested directory. The constructor
+// has only a clock, so capture these baselines at the worker's first Fs call.
+priv fn watch_husk_parents(mut watcher: WorkspaceFileWatcher) needs { std.sys.Fs } {
+    if !watcher.filter.husk || !watcher.directories.is_empty() { return }
+    let next = workspace_parent(watcher.filter.root)
+    while next is .Some(directory) {
+        let snapshot = directory_snapshot(watcher.filter, directory)
+        watcher.directories.insert(directory.clone(), move snapshot)
+        next = workspace_parent(directory)
+    }
+}
+
+priv fn poll_directories(mut watcher: WorkspaceFileWatcher) needs { std.sys.Fs } {
+    let directories = std.mem.take(mut watcher.directories)
+    while directories.pop_first() is .Some(entry) {
+        let (directory, previous) = move entry
+        let current = directory_snapshot(watcher.filter, directory)
+        current.for_each { path, fingerprint =>
+            if previous.get_view(path) is .Some(old) {
+                if old != fingerprint { record_change(mut watcher.changes, path.clone(), CHANGED) }
+            } else {
+                record_change(mut watcher.changes, path.clone(), CREATED)
+            }
+        }
+        previous.for_each { path, _ =>
+            if !current.contains(path) { record_change(mut watcher.changes, path.clone(), DELETED) }
+        }
+        watcher.directories.insert(move directory, move current)
+    }
+}
+
+priv fn directory_snapshot(
+    filter: WorkspaceWatchFilter,
+    directory: std.path.OsPath
+) -> std.BTreeMap<std.path.OsPath, FileFingerprint> needs { std.sys.Fs } {
+    let snapshot: std.BTreeMap<std.path.OsPath, FileFingerprint> = std.BTreeMap.new()
+    if !workspace_contains(filter.root, directory) {
+        let path = directory.join_str("red-plugin.toml")
+        if fingerprint(path) is .Some(file) { snapshot.insert(move path, file) }
+        return move snapshot
+    }
+    let text = directory.to_str() ?? return move snapshot
+    let entries = std.sys.Fs.list(text) ?? return move snapshot
+    for entry in entries {
+        let path = directory.join_str(entry.name)
+        if accepts_path(filter, path) && fingerprint(path) is .Some(file) {
+            snapshot.insert(move path, file)
+        }
+    }
+    snapshot
+}
+
+priv fn fingerprint(path: std.path.OsPath) -> Option<FileFingerprint> needs { std.sys.Fs } {
+    let metadata = std.sys.Fs.stat_follow_os(path) ?? return .None
+    if metadata.kind != .File { return .None }
+    let ns = metadata.modified.ns
+    // Keep the fraction nonnegative for timestamps before the epoch.
+    let seconds = ns / 1_000_000_000
+    let fraction = ns % 1_000_000_000
+    if fraction < 0 {
+        seconds -= 1
+        fraction += 1_000_000_000
+    }
+    let modified = (seconds, fraction.to_u64())
+    .Some(FileFingerprint { modified: .Some(modified), len: metadata.len })
+}
+
+priv fn record_change(
+    mut changes: std.BTreeMap<std.path.OsPath, u8>,
+    move path: std.path.OsPath,
+    kind: u8
+) {
+    let next = match (changes.get_cloned(path), kind) {
+        (.Some(CREATED), CHANGED) => CREATED,
+        (.Some(DELETED), CREATED) => CHANGED,
+        _ => kind,
+    }
+    changes.insert(move path, next)
+}

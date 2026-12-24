@@ -1,0 +1,200 @@
+// URI round trips, UTF-16 edits and workspace operations from the tests in src/lsp/edit.rs.
+namespace red.lsp
+
+test "file URIs round trip reserved and Unicode paths" {
+    provide { std.sys.Host } {
+        let root = std.path.OsPath.from_str(std.sys.Fs.resolve(".")?)
+        let path = root.join_str("folder with spaces").join_str("café #1%.rs")
+        let uri = file_uri(path)?
+        assert uri.contains("folder%20with%20spaces/caf%C3%A9%20%231%25.rs")
+        assert file_path(uri)? == path.to_str_lossy()
+    }
+}
+
+test "absolute file URIs still normalize parent segments" {
+    provide { std.sys.Host } {
+        let root = std.path.OsPath.from_str(std.sys.Fs.resolve(".")?)
+        let path = root.join_str("folder/nested/../main.rs")
+        assert file_path(file_uri(path)?)? == root.join_str("folder/main.rs").to_str_lossy()
+    }
+}
+
+test "file URIs reject invalid escapes and remote authorities" {
+    assert (try file_path("file:///tmp/bad%2.rs")).is_err()
+    assert (try file_path("file:///tmp/bad%GG.rs")).is_err()
+    assert (try file_path("file://remote/tmp/file.rs")).is_err()
+    assert (try file_path("untitled:notes")).is_err()
+    assert file_path("file://localhost/tmp/a%20b.rs")? == "/tmp/a b.rs"
+    if std.os.windows() {
+        let uri = "file:///D:/folder%20with%20spaces/caf%C3%A9%20%231%25.rs"
+        assert file_path(uri)? == r"D:\folder with spaces\café #1%.rs"
+    }
+}
+
+test "text edits apply across UTF-16 and CRLF lines" {
+    let text = rope.Rope.from_str("first\r\n👋 café\r\nlast")
+    let edits = [
+        test_edit((0, 5), (0, 5), "!"),
+        test_edit((1, 3), (1, 7), "tea"),
+        test_edit((2, 0), (2, 4), "done")
+    ]
+    assert apply_text_edits(text, edits)?.to_str() == "first!\r\n👋 tea\r\ndone"
+}
+
+test "text edits accept the empty line after a final newline" {
+    for contents in ["", "\n", "\r\n", "👋 café\n", "👋 café\r\n", "a\n\n", "a\r\n\r\n"] {
+        let text = rope.Rope.from_str(contents)
+        let eof = (contents.count("\n"), 0u64)
+        let count = contents.char_count()
+        let insert = test_edit(eof, eof, "tail")
+        assert text_edit_char_range(text, insert.range)? == (count, count)
+        assert apply_text_edits(text, [move insert])?.to_str() == "${contents}tail"
+
+        let replace = test_edit((0, 0), eof, "formatted\n")
+        assert text_edit_char_range(text, replace.range)? == (0, count)
+        assert apply_text_edits(text, [move replace])?.to_str() == "formatted\n"
+
+        let outside = test_edit((eof.0, 1), (eof.0, 1), "invalid")
+        assert (try text_edit_char_range(text, outside.range)).is_err()
+        assert (try apply_text_edits(text, [move outside])).is_err()
+    }
+}
+
+test "text edits preserve same position insert order" {
+    let edits = [test_edit((0, 1), (0, 1), "A"), test_edit((0, 1), (0, 1), "B")]
+    assert apply_text_edits(rope.Rope.from_str("xy"), edits)?.to_str() == "xABy"
+}
+
+test "text edits reject overlap invalid ranges and split surrogates" {
+    let text = rope.Rope.from_str("abcdef")
+    let overlap = [test_edit((0, 1), (0, 4), "x"), test_edit((0, 3), (0, 5), "y")]
+    assert (try apply_text_edits(text, overlap)).is_err()
+    assert (try apply_text_edits(text, [test_edit((0, 3), (0, 2), "x")])).is_err()
+
+    let wave = rope.Rope.from_str("👋")
+    assert (try apply_text_edits(wave, [test_edit((0, 1), (0, 2), "x")])).is_err()
+    let short = rope.Rope.from_str("a")
+    assert (try apply_text_edits(short, [test_edit((1, 0), (1, 0), "x")])).is_err()
+}
+
+test "workspace changes parse and sort documents" {
+    let value = std.json.Value.parse("""
+        {"changes": {
+            "file:///tmp/z.rs": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                "newText": "z"
+            }],
+            "file:///tmp/a%20b.rs": [{
+                "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}},
+                "newText": "a"
+            }]
+        }}
+        """)?
+    let documents = workspace_edits(value)?
+    assert documents.len() == 2
+    assert documents[0].uri == "file:///tmp/a%20b.rs"
+    assert documents[1].uri == "file:///tmp/z.rs"
+    assert documents[0].version.is_none()
+}
+
+test "workspace document changes preserve versions and accept annotations" {
+    let value = std.json.Value.parse("""
+        {"documentChanges": [{
+            "textDocument": {"uri": "file:///tmp/a.rs", "version": 7},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                "newText": "a",
+                "annotationId": "safe-change"
+            }]
+        }]}
+        """)?
+    let documents = workspace_edits(value)?
+    assert documents[0].version == .Some(7)
+    assert documents[0].edits[0].new_text == "a"
+}
+
+test "text-only workspace edits reject resources ambiguous forms and non-file URIs" {
+    let rename = std.json.Value.parse("""
+        {"documentChanges": [
+            {"kind": "rename", "oldUri": "file:///tmp/a.rs", "newUri": "file:///tmp/b.rs"}
+        ]}
+        """)?
+    let both = std.json.Value.parse(r#"{"changes": {}, "documentChanges": []}"#)?
+    let untitled = std.json.Value.parse(r#"{"changes": {"untitled:notes": []}}"#)?
+    assert (try workspace_edits(rename)).is_err()
+    assert (try workspace_edits(both)).is_err()
+    assert (try workspace_edits(untitled)).is_err()
+}
+
+test "workspace operations preserve resource order and options" {
+    let value = std.json.Value.parse("""
+        {"documentChanges": [
+            {"kind": "create", "uri": "file:///tmp/new%20file.rs", "options": {"overwrite": true}},
+            {
+                "textDocument": {"uri": "file:///tmp/new%20file.rs", "version": null},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                    "newText": "fn main() {}"
+                }]
+            },
+            {
+                "kind": "rename", "oldUri": "file:///tmp/new%20file.rs", "newUri": "file:///tmp/renamed.rs",
+                "options": {"ignoreIfExists": true}
+            },
+            {"kind": "delete", "uri": "file:///tmp/old.rs", "options": {"ignoreIfNotExists": true}}
+        ]}
+        """)?
+    let operations = workspace_edit_operations(value)?
+    assert operations[0] == .Create {
+        uri: "file:///tmp/new%20file.rs", overwrite: true, ignore_if_exists: false
+    }
+    assert operations[1].document().get()?.uri == "file:///tmp/new%20file.rs"
+    assert operations[2] == .Rename {
+        old_uri: "file:///tmp/new%20file.rs", new_uri: "file:///tmp/renamed.rs",
+        overwrite: false, ignore_if_exists: true
+    }
+    assert operations[3] == .Delete {
+        uri: "file:///tmp/old.rs", recursive: false, ignore_if_not_exists: true
+    }
+}
+
+test "workspace operations reject unknown kinds missing URIs and bad options" {
+    let copy = std.json.Value.parse(r#"{"documentChanges":[{"kind":"copy","uri":"file:///tmp/a.rs"}]}"#)?
+    let rename = std.json.Value.parse("""
+        {"documentChanges": [{"kind": "rename", "oldUri": "file:///tmp/a.rs"}]}
+        """)?
+    let create = std.json.Value.parse("""
+        {"documentChanges": [{"kind": "create", "uri": "file:///tmp/a.rs", "options": "overwrite"}]}
+        """)?
+    assert (try workspace_edit_operations(copy)).is_err()
+    assert (try workspace_edit_operations(rename)).is_err()
+    assert (try workspace_edit_operations(create)).is_err()
+}
+
+test "workspace operations reject change annotations requiring confirmation" {
+    let value = std.json.Value.parse("""
+        {
+            "documentChanges": [{
+                "textDocument": {"uri": "file:///tmp/a.rs", "version": 1},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                    "newText": "value",
+                    "annotationId": "dangerous"
+                }]
+            }],
+            "changeAnnotations": {
+                "dangerous": {"label": "Overwrite generated file", "needsConfirmation": true}
+            }
+        }
+        """)?
+    let result = try workspace_edit_operations(value)
+    assert result is .Err(.ProtocolError(message)) && message.contains("confirmation")
+}
+
+priv fn test_edit(start: (u64, u64), end: (u64, u64), text: str) -> TextEdit {
+    let range = Range {
+        start: Position { line: start.0, character: start.1 },
+        end: Position { line: end.0, character: end.1 }
+    }
+    TextEdit { range, new_text: text.clone() }
+}

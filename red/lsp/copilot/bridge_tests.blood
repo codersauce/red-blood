@@ -1,0 +1,499 @@
+// Privacy and transport tests from src/copilot.rs. A scripted mailbox and
+// monotonic test clock replace the duplex stream and Tokio timers.
+namespace red.lsp.copilot
+
+priv const FILE_A: str = "file:///workspace/a.rs"
+priv const FILE_B: str = "file:///workspace/b.rs"
+
+priv struct Provider {
+    priv events: Vec<Option<red.lsp.ProgramEvent>> = []
+    priv head: u64 = 0
+    priv sent: Vec<std.json.Value> = []
+    priv attempts: u64 = 0
+    priv full: bool = false
+    priv releases: u64 = 0
+}
+
+priv layer Scripted(move script: Shared<Mutex<Provider>>): red.lsp.ServerPrograms {
+    fn start(
+        move _spec: red.system.children.Spec,
+        _protocol: red.system.json_rpc.Options
+    ) -> red.lsp.Program fails { red.system.children.Error } { .Recorded(1) }
+
+    fn write(_program: red.lsp.Program, bytes: [u8]) -> u64 fails { red.system.children.Error } {
+        script.with_mutex { state =>
+            state.attempts += 1
+            if state.full { fail red.system.children.Error.Full }
+            state.sent.push(read_frame(bytes))
+            state.sent.len()
+        }
+    }
+
+    fn next(_program: red.lsp.Program) -> Option<red.lsp.ProgramEvent> fails { red.system.children.Error } {
+        script.with_mutex { state =>
+            if state.head == state.events.len() { return .None }
+            state.head += 1
+            state.events[state.head - 1].take()
+        }
+    }
+
+    fn stop(_program: red.lsp.Program, _how: red.system.children.Stop) {}
+    fn release(_program: red.lsp.Program) { script.with_mutex { state => state.releases += 1 } }
+}
+
+priv fn defaults() -> Config {
+    let assert .Ok(config) = try privacy_config(.Str("default"))
+    Config { enabled: false, command: "copilot-language-server", args: ["--stdio"], ..config }
+}
+
+test "privacy_defaults_and_invalid_patterns_fail_closed" {
+    provide { std.sys.Host } {
+        let config = defaults()
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let main = root.join_str("main.rs")
+        assert !config.enabled
+        assert config.allows(root, main, 100)
+        assert !config.allows(root, root.join_str(".env.local"), 100)
+        assert !config.allows(root, std.path.OsPath.from_str("/outside/main.rs"), 100)
+        assert !config.allows(root, main, config.max_file_bytes + 1)
+        config.excluded_patterns.push("[")
+        assert !config.allows(root, main, 100)
+    }
+}
+
+test "document_uri_paths_preserve_workspace_privacy" {
+    provide { std.sys.Host } {
+        let config = defaults()
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outside = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        let path = std.sys.Fs.resolve(dir.path())?
+        let root = std.path.OsPath.from_str(path)
+        std.sys.Fs.make_dir_all("$path/src")?
+        std.sys.write_text("$path/src/main.rs", "fn main() {}\n")?
+        std.sys.write_text("$path/.env.local", "secret")?
+        let uri_root = normalized_document_path(root).get()?
+        let existing = normalized_document_path(root.join_str("src/main.rs")).get()?
+        let unsaved = normalized_document_path(root.join_str("src/new.rs")).get()?
+        let excluded = normalized_document_path(root.join_str(".env.local")).get()?
+        let other = std.path.OsPath.from_str(outside.path()).join_str("main.rs")
+        let outside_file = normalized_document_path(other).get()?
+        for workspace in [root, uri_root] {
+            assert config.allows(workspace, existing, 100)
+            assert config.allows(workspace, unsaved, 100)
+            assert !config.allows(workspace, excluded, 100)
+            assert !config.allows(workspace, outside_file, 100)
+            assert !config.allows(workspace, existing, config.max_file_bytes + 1)
+        }
+    }
+}
+
+test "workspace_aliases_keep_lexical_and_resolved_exclusions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/workspace"
+        let name = "${dir.path()}/alias"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/main.rs", "source")?
+        std.sys.write_text("$root/.env.local", "secret")?
+        std.sys.Fs.symlink(root, name)?
+        std.sys.Fs.symlink("$root/main.rs", "$root/.env")?
+        std.sys.Fs.symlink("$root/.env.local", "$root/looks-safe.rs")?
+        let config = defaults()
+        let alias = std.path.OsPath.from_str(name)
+        assert config.allows(alias, alias.join_str("main.rs"), 6)
+        assert config.allows(alias, alias.join_str("new.rs"), 6)
+        assert !config.allows(alias, alias.join_str(".env"), 6)
+        assert !config.allows(alias, alias.join_str("looks-safe.rs"), 6)
+    }
+}
+
+test "document_end_uses_utf16" {
+    assert end_position("a\r\n😀") == red.lsp.Position { line: 1, character: 2 }
+    assert end_position("a\n") == red.lsp.Position { line: 1, character: 0 }
+}
+
+test "symlinks_cannot_bypass_exclusions_or_workspace_boundary" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outside = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        let path = std.sys.Fs.resolve(dir.path())?
+        let root = std.path.OsPath.from_str(path)
+        let source = "${outside.path()}/source.rs"
+        std.sys.write_text("$path/.env", "secret")?
+        std.sys.write_text(source, "private")?
+        std.sys.Fs.symlink("$path/.env", "$path/looks-safe.rs")?
+        std.sys.Fs.symlink(source, "$path/outside.rs")?
+        let config = defaults()
+        assert !config.allows(root, root.join_str("looks-safe.rs"), 6)
+        assert !config.allows(root, root.join_str("outside.rs"), 7)
+    }
+}
+
+priv fn suggestion(generation: u64, uri: str, text: str) -> CompletionRequest {
+    CompletionRequest {
+        snapshot: Snapshot {
+            generation, buffer_id: red.text.buffer.BufferId.from_test_id(generation),
+            revision: generation, cursor: red.text.undo.TextPosition { line: 0, character: 0 },
+            uri: uri.clone(), selected_completion_info: .None,
+        },
+        language_id: "rust", contents: text.clone(), position: red.lsp.Position { line: 0, character: 0 },
+        tab_size: 4, insert_spaces: true, automatic: true,
+    }
+}
+
+priv fn read_frame(bytes: [u8]) -> std.json.Value {
+    let assert .Ok(text) = try std.text.from_utf8_slice(bytes)
+    let assert .Ok(parts) = try std.text.split_once(text, "\r\n\r\n")
+    let assert .Ok(body) = try std.json.Value.parse(parts.after)
+    move body
+}
+
+priv fn read(mut protocol: Protocol) -> std.json.Value {
+    let assert .Ok(frame) = try protocol.outgoing.remove(0)
+    protocol.outgoing_bytes -= frame.len()
+    read_frame(frame)
+}
+
+priv fn method(frame: std.json.Value) -> str { field(frame, "method").as_str() ?? "" }
+
+test "protocol_syncs_cancels_and_closes_documents" {
+    let protocol = new_bridge().protocol
+    complete(mut protocol, suggestion(1, FILE_A, "😀"), 0)?
+    assert method(read(mut protocol)) == "textDocument/didOpen"
+    assert method(read(mut protocol)) == "textDocument/didFocus"
+    let first = read(mut protocol)
+    assert method(first) == "textDocument/inlineCompletion"
+    let params = first.get("params")?
+    assert params.get("textDocument")?.get("version")?.as_u64() == .Some(1)
+    assert params.get("context")?.get_view("selectedCompletionInfo").is_none()
+
+    complete(mut protocol, suggestion(2, FILE_A, "😀x"), 0)?
+    let cancelled = read(mut protocol)
+    assert method(cancelled) == "$/cancelRequest"
+    assert cancelled.get("params")?.get("id")? == first.get("id")?
+    let change = read(mut protocol).get("params")?
+    let range = change.get("contentChanges")?.at(0)?.get("range")?
+    assert range.get("end")?.get("character")?.as_u64() == .Some(2)
+    assert change.get("textDocument")?.get("version")?.as_u64() == .Some(2)
+    assert method(read(mut protocol)) == "textDocument/didFocus"
+    assert method(read(mut protocol)) == "textDocument/inlineCompletion"
+
+    complete(mut protocol, suggestion(3, FILE_B, "fn b() {}"), 0)?
+    assert method(read(mut protocol)) == "$/cancelRequest"
+    assert method(read(mut protocol)) == "textDocument/didClose"
+    assert method(read(mut protocol)) == "textDocument/didOpen"
+    assert method(read(mut protocol)) == "textDocument/didFocus"
+    let document = read(mut protocol).get("params")?.get("textDocument")?
+    assert document.get("version")?.as_u64() == .Some(1)
+    assert protocol.pending.len() == 1
+}
+
+test "selected_completion_context_never_changes_the_synchronized_document" {
+    let protocol = new_bridge().protocol
+    let input = suggestion(1, FILE_A, "foo")
+    let range = red.lsp.Range {
+        start: input.position, end: red.lsp.Position { line: 0, character: 3 },
+    }
+    input.snapshot.selected_completion_info = .Some(SelectedCompletionInfo { range, text: "foobar" })
+    complete(mut protocol, input.clone(), 0)?
+    let open = read(mut protocol)
+    assert open.get("params")?.get("textDocument")?.get("text")? == .Str("foo")
+    assert method(read(mut protocol)) == "textDocument/didFocus"
+    let first = read(mut protocol).get("params")?.get("context")?.get("selectedCompletionInfo")?
+    assert first.get("text")? == .Str("foobar")
+    assert first.get("range")?.get("end")?.get("character")?.as_u64() == .Some(3)
+
+    input.snapshot.generation += 1
+    input.snapshot.selected_completion_info = .Some(SelectedCompletionInfo { range, text: "foobaz" })
+    complete(mut protocol, move input, 0)?
+    assert method(read(mut protocol)) == "$/cancelRequest"
+    assert method(read(mut protocol)) == "textDocument/didFocus"
+    let second = read(mut protocol).get("params")?
+    assert second.get("textDocument")?.get("version")?.as_u64() == .Some(1)
+    assert second.get("context")?.get("selectedCompletionInfo")?.get("text")? == .Str("foobaz")
+    assert protocol.document is .Some(document) && document.contents == "foo"
+}
+
+test "completion items retain the recorder's field order before framing" {
+    // copilot_sessions.jsonl, session 65, second item
+    let item = std.json.Value.parse(r#"{"command":{"command":"other"},"insertText":"x"}"#)?
+    assert item_value(parse_item(item).get()?) == item
+}
+
+test "completion_commands_are_allowlisted" {
+    let protocol = new_bridge().protocol
+    let item = CompletionItem {
+        insert_text: "hello", range: .None,
+        command: .Some(std.json.Value.parse(r#"{"command":"dangerous.command"}"#)?),
+        extra: std.json.Value.parse(r#"{"data":{"id":"opaque"}}"#)?,
+    }
+    control(mut protocol, .Accepted(item.clone()), 0)?
+    assert protocol.pending.len() == 0
+    item.command = .Some(std.json.Value.parse(r#"{"command":"github.copilot.didAcceptCompletionItem","arguments":["id"]}"#)?)
+    control(mut protocol, .Shown(item.clone()), 0)?
+    let shown = read(mut protocol)
+    assert method(shown) == "textDocument/didShowCompletion"
+    assert shown.get("params")?.get("item")?.get("data")?.get("id")? == .Str("opaque")
+    control(mut protocol, .Accepted(move item), 0)?
+    assert read(mut protocol).get("params")?.get("command")? == .Str("github.copilot.didAcceptCompletionItem")
+}
+
+priv fn check_provider(check: Shared<Mutex<Provider>> -> () fails E) fails E {
+    let script = Shared.new_mutex(move Provider {})
+    defer Shared.release_mutex(move script)
+    check(script)?
+}
+
+priv fn start_bridge() -> Bridge needs { red.lsp.ServerPrograms, std.sys.Clock } {
+    Bridge.start(defaults(), std.path.OsPath.from_str("/workspace"), "file:///workspace", 1, "1")
+}
+
+priv fn poll_once(mut bridge: Bridge) -> Option<Event> needs { red.lsp.ServerPrograms, std.sys.Clock } {
+    let turn = red.lsp.Turn {}
+    bridge.poll(mut turn)
+}
+
+priv fn enqueue(script: Shared<Mutex<Provider>>, move event: red.lsp.ProgramEvent) {
+    let pending = Option.Some(move event)
+    script.with_mutex { state => state.events.push(pending.take()) }
+}
+
+priv fn reply(
+    mut bridge: Bridge,
+    script: Shared<Mutex<Provider>>,
+    body: str
+) -> Option<Event> needs { red.lsp.ServerPrograms, std.sys.Clock } {
+    enqueue(script, .Message(try red.system.json_rpc.decode(red.system.json_rpc.COPILOT, body)))
+    poll_once(mut bridge)
+}
+
+priv fn sent(script: Shared<Mutex<Provider>>, index: u64) -> std.json.Value {
+    script.with_mutex { state => state.sent[index].clone() }
+}
+
+priv fn initialize_bridge(
+    mut bridge: Bridge,
+    script: Shared<Mutex<Provider>>
+) needs { red.lsp.ServerPrograms, std.sys.Clock, std.r#test.Asserts } fails { NotFound } {
+    if script.with_mutex({ state => state.sent.is_empty() }) { enqueue(script, .Other(.Started)) }
+    assert poll_once(mut bridge).is_none()
+    let init = sent(script, 0)
+    assert method(init) == "initialize"
+    let id = init.get("id")?.encode()
+    let ready = reply(mut bridge, script, "{\"id\":$id,\"result\":{\"capabilities\":{}}}")
+    assert bridge.initialized
+    assert method(sent(script, 1)) == "initialized"
+    let configuration = sent(script, 2).get("params")?.get("settings")?
+    assert configuration.get("telemetry")?.get("telemetryLevel")? == .Str("off")
+    assert ready is .Some(.Status("Ready"))
+}
+
+test "initialization_authentication_and_server_requests_follow_protocol" {
+    check_provider { script => provide { Scripted(move script.share()), std.sys.Clock.Test } {
+        let bridge = start_bridge()
+        defer Bridge.stop(move bridge)
+        initialize_bridge(mut bridge, script)?
+        bridge.control(.SignIn)?
+        assert poll_once(mut bridge).is_none()
+        let signin = sent(script, 3).get("id")?.encode()
+        let command = r#"{"command":"github.copilot.finishDeviceFlow","arguments":[]}"#
+        let body = "{\"id\":$signin,\"result\":{\"userCode\":\"ABCD-EFGH\",\"command\":$command}}"
+        let event = reply(mut bridge, script, body)
+        assert event is .Some(.SignIn { user_code: "ABCD-EFGH", .. })
+        bridge.control(.FinishSignIn(std.json.Value.parse(command)?))?
+        assert poll_once(mut bridge).is_none()
+        let finish = sent(script, 4)
+        assert finish.get("params")?.get("command")? == .Str("github.copilot.finishDeviceFlow")
+        let id = finish.get("id")?.encode()
+        let done = reply(mut bridge, script, "{\"id\":$id,\"result\":null}")
+        assert done is .Some(.SignInFinished(.None))
+
+        bridge.control(.SignIn)?
+        assert poll_once(mut bridge).is_none()
+        let again = sent(script, 5).get("id")?.encode()
+        assert reply(mut bridge, script, "{\"id\":$again,\"result\":{}}") is .Some(.SignInFinished(.None))
+        bridge.control(.SignIn)?
+        assert poll_once(mut bridge).is_none()
+        let last = sent(script, 6).get("id")?.encode()
+        let error = r#"{"code":-32002,"message":"not authorized"}"#
+        let failed = reply(mut bridge, script, "{\"id\":$last,\"error\":$error}")
+        assert failed is .Some(.SignInFinished(.Some("not authorized")))
+
+        let edit = r#"{"id":"edit","method":"workspace/applyEdit","params":{}}"#
+        assert reply(mut bridge, script, edit).is_none()
+        assert sent(script, 7).get("result")?.get("applied")? == .Bool(false)
+        let request = r#"{"id":"message","method":"window/showMessageRequest","params":{"message":"Account issue","actions":[{"title":"First"},{"title":"Second"}]}}"#
+        assert reply(mut bridge, script, request) is .Some(.Message { actions, .. }) && actions.len() == 2
+    } }?
+}
+
+test "only the first 32 deferred controls leave in order after initialization" {
+    check_provider { script => provide { Scripted(move script.share()), std.sys.Clock.Test } {
+        let bridge = start_bridge()
+        defer Bridge.stop(move bridge)
+        enqueue(script, .Other(.Started))
+        for i in 0u64..32 {
+            bridge.control(.Respond { id: std.json.Value.from_u64(i), result: .Null })?
+        }
+        assert (try bridge.control(.SignIn)) is .Err(Error { message: "Copilot is busy or stopped" })
+        assert poll_once(mut bridge).is_none()
+        bridge.control(.SignOut)?
+        assert poll_once(mut bridge).is_none()
+        assert script.with_mutex({ state => state.sent.len() }) == 1
+        initialize_bridge(mut bridge, script)?
+        assert poll_once(mut bridge).is_none()
+        assert script.with_mutex({ state => state.sent.len() }) == 35
+        for i in 0u64..32 { assert sent(script, 3 + i).get("id")?.as_u64() == .Some(i) }
+    } }?
+}
+
+test "only the newest suggestion survives and cancellation discards late answers" {
+    check_provider { script => provide { Scripted(move script.share()), std.sys.Clock.Test } {
+        let bridge = start_bridge()
+        defer Bridge.stop(move bridge)
+        bridge.request(suggestion(1, FILE_A, "😀"))
+        bridge.cancel()
+        initialize_bridge(mut bridge, script)?
+        assert script.with_mutex({ state => state.sent.len() }) == 3
+
+        bridge.request(suggestion(2, FILE_A, "😀x"))
+        bridge.request(suggestion(3, FILE_B, "fn b() {}"))
+        assert poll_once(mut bridge).is_none()
+        let document = sent(script, 3).get("params")?.get("textDocument")?
+        assert document.get("uri")? == .Str(FILE_B)
+        assert document.get("text")? == .Str("fn b() {}")
+        let id = sent(script, 5).get("id")?.encode()
+        bridge.cancel()
+        let result = r#"{"items":[{"insertText":"hello"}]}"#
+        assert reply(mut bridge, script, "{\"id\":$id,\"result\":$result}").is_none()
+        assert method(sent(script, 6)) == "$/cancelRequest"
+        assert poll_once(mut bridge).is_none()
+
+        // The server can already know the document when the request stalls.
+        script.with_mutex { state => state.full = true }
+        bridge.request(suggestion(4, FILE_B, "fn b() {}"))
+        assert poll_once(mut bridge).is_none()
+        bridge.cancel()
+        script.with_mutex { state => state.full = false }
+        enqueue(script, .Other(.Written(7)))
+        assert poll_once(mut bridge).is_none()
+        assert script.with_mutex({ state => state.sent.len() == 8 })
+        assert method(sent(script, 7)) == "textDocument/didFocus"
+    } }?
+}
+
+test "a full pipe waits for Written and preserves every frame across turns" {
+    check_provider { script => provide { Scripted(move script.share()), std.sys.Clock.Test } {
+        let bridge = start_bridge()
+        defer Bridge.stop(move bridge)
+        initialize_bridge(mut bridge, script)?
+        script.with_mutex { state => state.full = true }
+        bridge.control(.SignIn)?
+        bridge.control(.SignOut)?
+        assert poll_once(mut bridge).is_none()
+        let idle = red.lsp.Turn {}
+        assert bridge.poll(mut idle).is_none()
+        assert !idle.again && idle.remaining == red.lsp.MAX_TURN_MESSAGES
+        assert script.with_mutex({ state => state.attempts == 4 && state.sent.len() == 3 })
+
+        script.with_mutex { state => state.full = false }
+        enqueue(script, .Other(.Written(3)))
+        let turn = red.lsp.Turn { remaining: 1 }
+        assert bridge.poll(mut turn).is_none()
+        assert turn.again && turn.remaining == 0
+        assert poll_once(mut bridge).is_none()
+        assert script.with_mutex({ state => state.attempts == 6 && state.sent.len() == 5 })
+        assert method(sent(script, 3)) == "signIn"
+        assert method(sent(script, 4)) == "signOut"
+    } }?
+}
+
+test "a suggestion times out after fifteen seconds and is cancelled once" {
+    check_provider { script => provide { Scripted(move script.share()), std.sys.Clock.Test } {
+        let bridge = start_bridge()
+        defer Bridge.stop(move bridge)
+        initialize_bridge(mut bridge, script)?
+        bridge.request(suggestion(1, FILE_A, "😀"))
+        let turn = red.lsp.Turn {}
+        assert bridge.poll(mut turn).is_none()
+        assert turn.deadline == .Some(15_000_000_000)
+        std.sys.Clock.TestControl.advance(std.time.seconds(15))
+        assert poll_once(mut bridge).is_none()
+        let cancelled = sent(script, 6)
+        assert method(cancelled) == "$/cancelRequest"
+        assert cancelled.get("params")?.get("id")? == sent(script, 5).get("id")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(15))
+        assert poll_once(mut bridge).is_none()
+        assert script.with_mutex({ state => state.sent.len() }) == 7
+    } }?
+}
+
+priv fn check_stopped(
+    script: Shared<Mutex<Provider>>,
+    move bridge: Bridge,
+    expected: str
+) needs { red.lsp.ServerPrograms, std.sys.Clock, std.r#test.Asserts } {
+    assert poll_once(mut bridge) is .Some(.Stopped(message)) && message == expected
+    assert poll_once(mut bridge).is_none()
+    assert (try bridge.control(.SignIn)) is .Err(Error { message: "Copilot is busy or stopped" })
+    Bridge.stop(move bridge)
+    assert script.with_mutex({ state => state.releases }) == 1
+}
+
+test "initialization times out after fifteen seconds" {
+    check_provider { script => provide { Scripted(move script.share()), std.sys.Clock.Test } {
+        let bridge = start_bridge()
+        let turn = red.lsp.Turn {}
+        assert bridge.poll(mut turn).is_none()
+        assert turn.deadline == .Some(15_000_000_000)
+        std.sys.Clock.TestControl.advance(std.time.seconds(15))
+        check_stopped(script, move bridge, "Copilot: initialization timed out")
+    } }
+}
+
+test "launch failure, exit and closed stdout each stop the bridge once" {
+    for kind in 0u64..3 {
+        check_provider { script => provide { Scripted(move script.share()), std.sys.Clock.Test } {
+            let bridge = start_bridge()
+            let expected = match kind {
+                0 => {
+                    enqueue(script, .Other(.Finished(red.system.children.Completion {
+                        status: .None, error: .Some(.Spawn(2)), input_error: .None,
+                        stdout_error: .None, stderr_error: .None, cleanup: .NeverStarted,
+                    })))
+                    "Copilot: could not start copilot-language-server; install @github/copilot-language-server or configure [copilot].command: No such file or directory (os error 2)"
+                },
+                1 => {
+                    enqueue(script, .Other(.Finished(red.system.children.Completion {
+                        status: .Some(.Code(23)), error: .None, input_error: .None,
+                        stdout_error: .None, stderr_error: .None, cleanup: .Reaped,
+                    })))
+                    "Copilot: language server exited with exit status: 23"
+                },
+                _ => {
+                    enqueue(script, .Other(.Closed { stream: .Stdout, leader: .None, error: .None }))
+                    "Copilot: language server closed its output"
+                },
+            }
+            check_stopped(script, move bridge, expected)
+        } }
+    }
+}
+
+test "stop releases the program exactly once during startup and after initialization" {
+    for ready in [false, true] {
+        check_provider { script => provide { Scripted(move script.share()), std.sys.Clock.Test } {
+            let bridge = start_bridge()
+            if ready { initialize_bridge(mut bridge, script)? }
+            Bridge.stop(move bridge)
+            assert script.with_mutex({ state => state.releases }) == 1
+        } }?
+    }
+}
