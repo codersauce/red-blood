@@ -34,10 +34,292 @@ priv fn change_session_part(mut sessions: SessionManager, part: red.session.Snap
 /// sync_file_registers and refresh_default_register_from_system_clipboard.
 /// Raise flags on value changes, never on an equivalent clipboard refresh.
 priv fn update_session_revisions(mut editor: Editor) {
-    todo.port<()>("IMPROVEMENTS.md 28: update_session_revisions")
+    let .Some(sessions) = editor.sessions.take() else { return }
+    if sessions.cwd != editor.git.working_directory {
+        sessions.cwd = editor.git.working_directory.clone()
+        change_session_part(mut sessions, .Workspace)
+    }
+    if editor.documents.journal.take() is .Some(journal) {
+        if journal.order_changed || !journal.changed.is_empty() || editor.screen.layout_changed {
+            revise_session_buffers(mut sessions, editor.documents, editor.screen, journal)
+            journal.changed.clear()
+            journal.order_changed = false
+        }
+        editor.documents.journal = .Some(move journal)
+    }
+    if sessions.revised_position != .Some(sessions.position) {
+        sessions.revised_position = .Some(sessions.position)
+        change_session_part(mut sessions, .Journal)
+    }
+
+    if editor.screen.layout_changed { change_session_part(mut sessions, .Layout) }
+    if editor.screen.jumps_changed { change_session_part(mut sessions, .Jumps) }
+    if editor.marks.marks_changed { change_session_part(mut sessions, .Marks) }
+    if editor.marks.visual_selections_changed { change_session_part(mut sessions, .VisualSelections) }
+    if editor.registers.registers_changed { change_session_part(mut sessions, .Registers) }
+    editor.screen.layout_changed = false
+    editor.screen.jumps_changed = false
+    editor.marks.marks_changed = false
+    editor.marks.visual_selections_changed = false
+    editor.registers.registers_changed = false
+    editor.sessions = .Some(move sessions)
 }
 
 /// Compare with the last synced ticket. Missing keys require a new image.
 priv fn session_part_changed(sessions: SessionManager, part: red.session.SnapshotPart) -> bool {
-    todo.port("IMPROVEMENTS.md 28: session_part_changed")
+    let .Some(saved) = sessions.saved else { return true }
+    let .Some(revision) = sessions.revisions.parts.get_cloned(part) else { return true }
+    saved.revisions.parts.get_cloned(part) != .Some(revision)
+}
+
+priv fn revise_session_buffers(
+    mut sessions: SessionManager,
+    documents: Documents,
+    screen: Screen,
+    journal: ActionJournal
+) {
+    if screen.layout_changed || journal.order_changed {
+        let order = [pane.id for pane in screen.window_manager.windows()]
+        let active = window(screen).id
+        if order != sessions.window_order || sessions.active_window != .Some(active) {
+            sessions.window_order = move order
+            sessions.active_window = .Some(active)
+            change_session_part(mut sessions, .Jumps)
+        }
+    }
+    if journal.order_changed { revise_session_order(mut sessions, documents, journal) }
+    if journal.order_changed || !journal.changed.is_empty() {
+        change_session_part(mut sessions, .Journal)
+    }
+
+    let visible = visible_buffer_positions(screen)
+    for buffer in documents.buffers {
+        if buffer.is_read_only() { continue }
+        let id = buffer.id()
+        let assert .Some(index) = sessions.indices.lookup(id)
+        let position = session_buffer_position(buffer, visible)
+        let changed = journal.changed.contains(id)
+        if !changed && sessions.positions.lookup(id) == .Some(position) { continue }
+        if session_buffer_key(journal, buffer, index) is .Some(key) {
+            change_session_part(mut sessions, .Buffer(key))
+        }
+        sessions.positions.insert(id, position)
+        if sessions.paths.get_view(id) is .Some(path) && path == buffer.file { continue }
+        sessions.paths.insert(id, buffer.file.clone())
+        change_session_part(mut sessions, .Jumps)
+    }
+}
+
+priv fn revise_session_order(
+    mut sessions: SessionManager,
+    documents: Documents,
+    journal: ActionJournal
+) {
+    let indices: Map<red.text.buffer.BufferId, u64> = []
+    let retained: Set<u64> = []
+    for buffer in documents.buffers {
+        if buffer.is_read_only() { continue }
+        let id = buffer.id()
+        let index = indices.len()
+        indices.insert(id, index)
+        let .Some(key) = session_buffer_key(journal, buffer, index) else { continue }
+        let _ = retained.insert(key)
+        if sessions.indices.lookup(id) != .Some(index) { change_session_part(mut sessions, .Buffer(key)) }
+    }
+    evict_session_buffers(mut sessions, indices, retained)
+    change_session_part(mut sessions, .Layout)
+    change_session_part(mut sessions, .Jumps)
+    change_session_part(mut sessions, .Marks)
+    change_session_part(mut sessions, .VisualSelections)
+    sessions.indices = move indices
+}
+
+priv fn evict_session_buffers(
+    mut sessions: SessionManager,
+    indices: Map<red.text.buffer.BufferId, u64>,
+    retained: Set<u64>
+) {
+    for id in sessions.indices.keys_view() {
+        if !indices.contains(id) {
+            let _ = sessions.paths.remove(id)
+            let _ = sessions.positions.remove(id)
+        }
+    }
+    for part in sessions.revisions.parts.keys_cloned() {
+        if part is .Buffer(key) && !retained.contains(key) {
+            let _ = sessions.revisions.parts.remove(part)
+        }
+    }
+}
+
+priv fn session_buffer_key(
+    journal: ActionJournal,
+    buffer: red.text.buffer.Buffer,
+    index: u64
+) -> Option<u64> {
+    if buffer.directory.is_some() { return .Some(index) }
+    .Some(journal.documents.lookup(buffer.id())?.id)
+}
+
+/// A restored table can have gaps after replay. Pair surviving documents
+/// in saved order before assigning new dense indices to the next capture.
+priv fn seed_session_journal(
+    documents: Documents,
+    binding: Option<view red.session.JournalCheckpoint>
+) -> ActionJournal fails { Error } {
+    let ids = std.BTreeMap.new<u64, u64>()
+    let journal = ActionJournal {
+        next_buffer_id: FIRST_JOURNAL_ID, documents: [], dirty_count: 0,
+        action: red.session.PendingAction.default(), waiting: std.VecDeque.new(),
+        failure: .None, warning: .None, retry_at: .None, changed: [], order_changed: true
+    }
+    if binding is .Some(checkpoint) {
+        journal.next_buffer_id = checkpoint.next_buffer_id
+        for entry in checkpoint.buffers {
+            if ids.contains(entry.index) || entry.id >= journal.next_buffer_id {
+                fail Error { message: "invalid journal buffer binding" }
+            }
+            ids.insert(entry.index, entry.id)
+        }
+    }
+    let keys: Set<u64> = []
+    for buffer in documents.buffers {
+        if buffer.is_read_only() { continue }
+        let id = if buffer.directory.is_some() {
+            keys.len()
+        } else {
+            seed_journal_document(mut journal, buffer, mut ids, binding.is_some())?
+        }
+        if !keys.insert(id) { fail Error { message: "duplicate session buffer identity" } }
+    }
+    if !ids.is_empty() { fail Error { message: "unused journal buffer identity" } }
+    move journal
+}
+
+priv fn seed_journal_document(
+    mut journal: ActionJournal,
+    buffer: red.text.buffer.Buffer,
+    mut ids: std.BTreeMap<u64, u64>,
+    restoring: bool
+) -> u64 fails { Error } {
+    let id = if restoring {
+        let .Some(pair) = ids.pop_first() else { fail Error { message: "missing journal buffer identity" } }
+        pair.1
+    } else {
+        let next = journal.next_buffer_id
+        journal.next_buffer_id += 1
+        next
+    }
+    let dirty = buffer.is_dirty()
+    if dirty { journal.dirty_count += 1 }
+    journal.documents.insert(buffer.id(), JournalDocument { id, dirty, since: buffer.change_position() })
+    id
+}
+
+priv fn initial_session_position(
+    binding: Option<view red.session.JournalCheckpoint>,
+    first: FirstSnapshot
+) -> red.session.JournalPosition needs { std.sys.Random } fails { Error } {
+    if first is .Replayed { end, .. } {
+        if binding is .Some(checkpoint) && checkpoint.position == end.position { return end.position }
+        fail Error { message: "unverified journal replay position" }
+    }
+    if first is .Initial && binding is .Some(checkpoint) { return checkpoint.position }
+    let bytes = std.sys.Random.bytes(16) catch {
+        std.os.Errno { code } => fail Error { message: "cannot allocate recovery stream: $code" },
+    }
+    let stream = red.session.JournalStream {
+        high: std.bytes.load_u64_le(bytes, 0), low: std.bytes.load_u64_le(bytes, 8), base_generation: 0
+    }
+    red.session.JournalPosition { stream, sequence: 0 }
+}
+
+priv fn new_session_manager(
+    config_dir: std.path.OsPath,
+    sessions_root: std.path.OsPath,
+    position: red.session.JournalPosition,
+    move first: FirstSnapshot
+) -> SessionManager {
+    let sessions = SessionManager {
+        config_dir: config_dir.clone(), sessions_root: sessions_root.clone(),
+        first: .Some(move first), position, last_snapshot_at: 0,
+        revisions: red.session.Revisions.default(), serial: 0, positions: [],
+        saved: .None, in_flight: .None, next_ticket: 1, warning: .None,
+        extensions: SessionExtensions.default()
+    }
+    let parts: Vec<red.session.SnapshotPart> = [
+        .Workspace, .Layout, .Panels, .Registers, .Jumps, .Marks, .VisualSelections,
+        .Agent, .InlineHistory, .Plugins, .LegacyExtensions, .Journal
+    ]
+    for part in parts { change_session_part(mut sessions, part) }
+    move sessions
+}
+
+// SessionSnapshot requires a root even for a sparse job. The worker replaces
+// the vacant leaf with the last synced layout before encoding.
+priv fn snapshot_metadata(
+    editor: Editor,
+    sessions: SessionManager,
+    now: red.config.NotificationTime
+) -> red.session.SessionSnapshot fails { Error } {
+    let current = sessions.indices.lookup(current_buffer(editor.documents).id()) ?? 0
+    let layout = if session_part_changed(sessions, .Layout) {
+        snapshot_layout(editor, sessions.indices, current)?
+    } else {
+        red.editing.window.WindowManagerSnapshot {
+            active_window_id: 0, root: .Window { buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0 }
+        }
+    }
+    let cwd = if session_part_changed(sessions, .Workspace) { sessions.cwd.to_str_lossy() } else { "" }
+    let saved_at_ms = std.num.max(now.wall.ns, 0).to_u64() / 1_000_000
+    let snapshot = red.session.SessionSnapshot.editor_view(move cwd, saved_at_ms, [], current, move layout, .None)
+    if session_part_changed(sessions, .Registers) {
+        editor.registers.values.for_each { name, content => snapshot.registers.insert(name, content.clone()) }
+    }
+    if session_part_changed(sessions, .Jumps) {
+        snapshot_window_jumps(editor.documents, editor.screen, sessions.indices, mut snapshot)
+    }
+    let marks = session_part_changed(sessions, .Marks)
+    let selections = session_part_changed(sessions, .VisualSelections)
+    if marks && selections {
+        snapshot_marks(editor.marks, sessions.indices, mut snapshot)
+    } else if marks {
+        snapshot_mark_banks(editor.marks, sessions.indices, mut snapshot)
+    } else if selections {
+        snapshot_visual_selections(editor.marks, sessions.indices, mut snapshot)
+    }
+    snapshot_extensions(sessions, mut snapshot)
+    move snapshot
+}
+
+priv fn snapshot_layout(
+    editor: Editor,
+    indices: Map<red.text.buffer.BufferId, u64>,
+    current: u64
+) -> red.editing.window.WindowManagerSnapshot fails { Error } {
+    if indices.is_empty() { fail Error { message: "no recoverable buffers" } }
+    let manager: view red.editing.window.WindowManager = editor.screen.window_manager
+    if manager.snapshot(indices) is .Some(layout) { return move layout }
+    // Preview panes keep their place, but cannot refer to generated text.
+    let mapped = indices.clone()
+    for buffer in editor.documents.buffers {
+        if buffer.is_read_only() { mapped.insert(buffer.id(), current) }
+    }
+    manager.snapshot(mapped) ?? fail Error { message: "window refers to a missing buffer" }
+}
+
+priv fn snapshot_extensions(sessions: SessionManager, mut snapshot: red.session.SessionSnapshot) {
+    let saved: view SessionExtensions = sessions.extensions
+    snapshot.agent_session_resumable = saved.agent_session_resumable
+    if session_part_changed(sessions, .Panels) { snapshot.panels = saved.panels.clone() }
+    if session_part_changed(sessions, .Agent) {
+        snapshot.agent_transcript = saved.agent_transcript.clone()
+        snapshot.agent_conversation = saved.agent_conversation.clone()
+        snapshot.legacy_agent_workspace = saved.legacy_agent_workspace.clone()
+    }
+    if session_part_changed(sessions, .InlineHistory) { snapshot.inline_history = saved.inline_history.clone() }
+    if session_part_changed(sessions, .Plugins) { snapshot.plugin_extensions = saved.plugin_extensions.clone() }
+    if session_part_changed(sessions, .LegacyExtensions) {
+        snapshot.legacy_extensions = saved.legacy_extensions.clone()
+    }
 }
