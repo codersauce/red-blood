@@ -7,8 +7,7 @@ write: red/editor/documents/changes.blood
 write: red/editor/construct.blood
 write: red/editor/service_background.blood
 write: red/editor/run_loop.blood
-write: red/editor/startup.blood
-write: red/editor/startup/
+write: red/startup.blood
 write: red/program.blood
 write: red/session_writer.blood
 check: blood check && blood lint red
