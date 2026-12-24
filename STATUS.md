@@ -7,9 +7,10 @@ For a session that starts fresh. Last updated 2026-12-24, in the night. Update i
 Current at every start of an area. The other sessions read this first, and I read `STATUS-syntax.md` before I start one.
 
 - `red/ui` (without `markdown/`, `text_link.blood`, `rendered_tests.blood`), `red/editing`, `red/commands`, `red/system/workspace_paths`, `red/search/walk.blood`: pickers, panels, the prompt and the command palette
-- **In `red/editor`, six jobs at the same time.** Each owns its new files and connects them with a few lines in shared ones:
-  - macros: `input/macros.blood`, `run_loop.blood`, `events/batches.blood` and `process.blood`, `actions/edits.blood`
-  - `multi_cursor/`, `search/substitute.blood`, `edit/comments.blood`, `mouse/`, `panes/resize.blood`: a few lines each in `actions/`, `events/`, `file_vim/{apply,targets,bindings}.blood`, `input/`, `prompt/`, `buffer/do.blood` and `rendering/`
+- **In `red/editor`, several jobs at the same time.** Each owns its new files and connects them with a few lines in shared ones:
+  - `search/substitute.blood`, `panes/resize.blood`: a few lines each in `actions/`, `events/`, `file_vim/{apply,targets,bindings}.blood`, `input/`, `prompt/`, `buffer/do.blood` and `rendering/`
+  - signatures only, in new files and with new fields in `state/`: `shell_command/`, `directory/`, `notifications/{persistent,browser}.blood`, `prompt/{picker_history,completion}.blood`, `input/keymap_hints.blood`, `actions/{pickers,messages}.blood`, `keyboard_shortcuts.blood`, `theme_browser.blood`, `workspace_search.blood`, `config_problems.blood`, `external_url.blood`
+  - macros, comments, the mouse and multiple cursors are merged
 
   Port syntax may keep working in `actions/` and `file_vim/`. I resolve the conflicts when I merge.
 
@@ -26,7 +27,9 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 They also wait in `QUESTIONS.md`.
 
-1. **May I list the 23 recordings of 3c that wait for later areas in `later.tsv`,** each with its reason? They need syntax trees (16), comments (4), a macro (1) and Markdown (2). Until then `tools/play-recordings --3c` ends with failures that everyone has to know by heart. Phase 4 makes the comments and the macro pass anyway.
+1. **May I list three recordings in `later.tsv`?** Of the 23 I first asked about, 20 pass by now, plus the one that waited for phase 4. What's left:
+   - two tests of `editor.markdown_tables` in `lib.jsonl`, for phase 8
+   - `comment_templates_follow_the_active_language-6`, as "never": it opens a Husk file, and the port leaves Husk out
 2. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 
 ## In short
@@ -37,14 +40,16 @@ They also wait in `QUESTIONS.md`.
 
 ## Results of phase 3
 
-### Checks on the final state
+### Checks
+
+Tests and recordings are from the current phase 4. The crash and random-key checks are from the end of phase 3.
 
 | Check | Result |
 |---|---|
-| Tests on macOS | red 1,814, vimlet 19, tty 20, langpack 5, grammars 1, all passed, 1 skipped |
-| Linux arm64 | All packages passed except two tests on a busy Mac: one archive test ran past its 30 seconds and is split now, and in one a missing language server was reported as "Broken pipe". Port syntax looks into that one. `red/editor` doesn't run there yet, because it still has unported parts. |
-| Recordings of 3a and 3b | 283 of 283 |
-| Recordings of 3c | 727 of 751. The other 24 need later areas, except one, see below. They're listed by name under "The 24 recordings that don't pass yet". |
+| Tests on macOS (5f53cab) | red 2,188, vimlet 19, tty 20, langpack 5, grammars 1, all passed, 1 skipped |
+| Linux arm64 (5f53cab) | All packages passed, now with `red/editor` and `red/ui` |
+| Recordings of 3a and 3b | 285 of 285 |
+| Recordings of 3c (df9e2e6) | 886 of 888. The other two draw Markdown tables, which comes in phase 8. |
 | Killing the editor while someone types | 200 of 200 runs brought everything back, 67 of them after a trap |
 | The other crash tests in `PLAN.md` | All passed: a record that crashes the replay, one of an unknown kind, one that doesn't fit the text, and old sessions that have to stay |
 | Session files next to Rust red's | 200 of 200 agree. Rust red runs without plugins there, because with them it scrolls one row further in two runs. |
@@ -70,8 +75,8 @@ The 45 by name:
 
 **The two of the 47 that were left out** don't belong to improvement 9. I had counted them by mistake:
 
-- `generated_indent_cleans_up_when_insert_mode_moves_to_another_line`: after `o` on an indented line, Down should remove the untouched indentation. The recording and Neovim agree on that, and only the keys in Rust red leave it. So the recording is right and stays. Phase 4 makes the port do what it says.
-- `open_line_commands_continue_comment_leaders-2`: `o` continues a comment. That comes with the comments in phase 4.
+- `generated_indent_cleans_up_when_insert_mode_moves_to_another_line`: after `o` on an indented line, Down should remove the untouched indentation. The recording and Neovim agree on that, and only the keys in Rust red leave it. So the recording is right and stays. The port does that now.
+- `open_line_commands_continue_comment_leaders-2`: `o` continues a comment. That works since phase 4.
 
 38 more recordings are marked as "Helix mode, never", which you approved.
 
@@ -96,17 +101,6 @@ In turns on the same Mac, Rust red measured before and after the port. Rust red 
 
 **One thing was slow and is fixed:** in very big files, the snapshot every five seconds stopped the editor for up to 437 ms.
 
-### The 24 recordings that don't pass yet
-
-23 wait for a later area:
-
-- **Syntax trees, phase 5 (16):** `comment_text_object_can_be_deleted`, `language_indentation_follows_variable_tab_stops_in_both_directions-4`, `rust_bracketed_paste_reindents_following_lines_without_range_formatting`, `rust_linewise_paste_reindents_multiline_clipboard_without_range_formatting`, `rust_paste_preserves_multiline_raw_string_contents`, `rust_paste_rebases_existing_clipboard_indentation`, `rust_paste_reindents_when_lsp_is_disabled`, `rust_syntax_indentation_enter_splits_empty_pair`, `rust_syntax_indentation_open_above_after_compound_closers`, `rust_syntax_indentation_open_above_closer`, `rust_syntax_indentation_open_lines_closer_and_undo`, `rust_whole_file_paste_dedents_code_without_changing_raw_string_contents`, `structural_comment_objects_synthesize_rust_inner_capture`, `structural_function_objects_support_change_and_case_operators`, `structural_operator_motions_accept_prefix_and_motion_counts` and `-2`. Port syntax's branch already passes 11 of them.
-- **Comments, phase 4 (4):** `enter_continues_documentation_comment_leaders`, `insert_mode_wraps_line_comments_and_undoes_the_session_atomically`, `open_line_commands_continue_comment_leaders` and `-2`
-- **Macros, phase 4 (1):** `counted_macro_playback_runs_the_register_repeatedly`
-- **Markdown tables, phase 8 (2):** two tests of `editor.markdown_tables` in `lib.jsonl`
-
-The 24th, `generated_indent_cleans_up_when_insert_mode_moves_to_another_line`, is the one under "The changed recordings" where the port should do what Neovim does. That's part of phase 4.
-
 ### Known view and cursor differences
 
 `tools/compare-keys --edit` still counts all of these. None of them changes the text, a register or the undo tree. All that are left are on purpose.
@@ -119,7 +113,7 @@ The seeds are those of `tools/compare-keys --edit`, with the shortest known keys
 | `skipcol` after `O` or Enter | 70216, 70253 | `o Escape 312a) Escape O`, window 30 by 9, `scrolloff` 99 | the first line starts in its middle | it starts at its beginning | On purpose (`BUGS.md`) |
 | `skipcol` after `0`, `^` or `$` | 70274, 70342, 70381, 70586 | `0` in a partly scrolled line | keeps the offset | goes back to the start | Known since 3b, see `PLAN.md` |
 
-The other eight aren't differences of this kind. In 70035, 70206, 70244 and 70545, Rust red ends with an error at dot after joining (`BUGS.md`, top) and the port goes on. In 70039, 70083, 70327 and 70572, a text object needs a syntax tree, which comes in phase 5.
+The other eight aren't differences of this kind. In 70035, 70206, 70244 and 70545, Rust red ends with an error at dot after joining (`BUGS.md`, top) and the port goes on. In 70039, 70083, 70327 and 70572, a text object needed a syntax tree. That's merged, but these seeds haven't run again yet.
 
 Five more that were on this list are fixed: 70195 (`12u` with a split window), 70023, 70517, and those after `Ctrl-d` followed by a change of mode (`f85c438`).
 
@@ -168,18 +162,19 @@ From `IDEAS.md`, none of them built:
 ## How to check everything
 
 - `blood check`, `blood lint red pkg/grammars vimlet pkg/tty`, and `blood test P --timeout 120` for `red`, `vimlet`, `pkg/grammars`, `pkg/langpack` and `pkg/tty`
-- `tools/play-recordings` has to end with 283 passed, 0 failed, 56 left for later. `red/fixtures/later.tsv` says why for each of the 56.
-- `tools/play-recordings --3c` plays what 3c has to pass: 727 of 751 pass, and the 24 others are explained above.
+- `tools/play-recordings` has to end with 285 passed, 0 failed, 55 left for later. `red/fixtures/later.tsv` gives the reasons.
+- `tools/play-recordings --3c`: 886 of 888 pass, the other two need Markdown tables.
 - Don't run `play-recordings`, `blood build` and `blood test` for the same package at the same time. One of them stops with "superseded".
 - `tools/compare-keys --runs 2000 --from 20000`: 1,992 passed on 2026-12-23. The other eight stop at `0`, `^` or `$` in a partly scrolled line, a known difference.
 - `tools/compare-keys --edit --runs 600 --from 70000` types random keys that also change the text. The last line counts what differs: only `vtop`, `cx`, `skipcol` and the like may appear there. `--shrink SEED` finds the shortest keys of a difference.
 - `tools/compare-sessions --runs 200` compares the session files that both reds leave behind.
 - `tools/recorder/record-as-keys --check` plays the 45 recordings of improvement 9 with keys in Rust red. `tools/time-letters` times typing in big files, and `tools/compare-packs RUST_RED PORT` compares `red plugin`.
 - `tools/crash-red` kills the editor, see above. `tools/check-recovery` runs the other three tests under "Crashes" in `PLAN.md`, except for the detached session of phase 9.
-- `tools/check-linux` for Linux arm64. It skips the tests of packages that still contain `todo.port`, such as `red/editor`, and lists them as not finished.
+- `tools/check-linux` for Linux arm64. It names the packages that still contain `todo.port`, and runs their tests too.
 
 ## Learned, not written down elsewhere
 
+- **The jail's checks run in a sandbox without file events.** Tests that need them carry `@tag("file-events")`, and checks in `tasks/` use `--skip-tag file-events`. Before that, a worker built a second file watcher to get its check to pass.
 - **Signatures change under parallel jobs.** After every merge run `blood check` on `main`: two jobs that pass on their own can disagree, as with `PendingFiletype`.
 - **Workers get the last commit.** Merge and commit what a job needs before you start it.
 - **A job that OpenAI stops as a security risk** isn't sent again in other words. The main session does that work itself, as with the review of `red/system`.

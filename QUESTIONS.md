@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-1. May I list the 23 recordings of 3c that wait for syntax trees, comments, a macro and Markdown in `later.tsv`, each with its reason? `STATUS.md` has the details.
+1. May I list three recordings in `later.tsv`? Two draw Markdown tables, which comes in phase 8. The third opens a Husk file, and the port leaves Husk out. `STATUS.md` has the details. The other 21 that waited pass by now.
 2. A second push to the public repo, once there's more to fix than the newer checkout action?
 
 ## Decided
