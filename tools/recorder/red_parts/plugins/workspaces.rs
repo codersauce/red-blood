@@ -122,7 +122,7 @@ fn model(random: &mut Random) -> Value {
 /// A diff with file headers, hunks, and lines that were removed, added or both.
 fn document(random: &mut Random) -> Value {
     let (mut old, mut new) = (1, 1);
-    let mut lines = vec![json!({"id": "meta", "text": "index 1234..5678", "kind": "metadata"})];
+    let mut lines = vec![json!({"id": "meta", "text": "index 1234..5678", "kind": "meta"})];
     for hunk in 0..random.below(5) {
         let hunk = format!("h{hunk}");
         lines.push(json!({"id": hunk, "text": format!("@@ -{old} +{new} @@"), "kind": "hunk", "hunk_id": hunk}));
@@ -132,6 +132,9 @@ fn document(random: &mut Random) -> Value {
             if kind != "added" { line["old_line"] = json!(old); old += 1; }
             if kind != "removed" { line["new_line"] = json!(new); new += 1; }
             lines.push(line);
+        }
+        if lines.len() % 3 == 0 {
+            lines.push(json!({"id": format!("{hunk}:end"), "text": r"\ No newline at end of file", "kind": "meta", "hunk_id": hunk}));
         }
     }
     json!({"path": (["src/main.rs", "notes.txt", ""][random.below(3)]), "lines": lines, "added": 3, "removed": 2, "total_lines": lines.len(), "truncated": random.below(4) == 0})
