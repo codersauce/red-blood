@@ -780,6 +780,7 @@ From steps 3c and 3d:
 - Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
 - If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
 - A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
+- `:w ~bob/x`, with the home folder of somebody else, only shows a message, as `:e ~bob/x` does. Rust red ends there, also with unsaved text, which `red --resume` brings back.
 - After Insert mode, an arrow key and Escape on an indented line that's still empty, the indentation stays. Rust red crashes there (`BUGS.md`, top).
 - After changing a selected word with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the character behind it. At the end of a line that's the line break, and `d` then joins two lines (`BUGS.md`).
 - After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
