@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Types the same random keys into Rust red and the port, and compares the session files that both leave behind.
+
+    tools/compare-sessions [--runs 40] [--from SEED] [--at-once 8] [--keep]
+
+After the keys, both get time for a snapshot, and then :q!. The last crash snapshot and the workspace file have to be
+equal, except for times, random IDs, generation numbers, the port's journal field, and fields of later phases. Run `tools/recorder/setup` first,
+and build .rust/red-plain with `cargo build --locked --release`. The files stay in .rust/compare-sessions, those of equal
+runs only with --keep.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import random
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("crash_red", str(ROOT / "tools/crash-red"))
+crash = importlib.util.module_from_spec(importlib.util.spec_from_loader("crash_red", loader))
+loader.exec_module(crash)
+WORK = ROOT / ".rust/compare-sessions"
+REDS = {"rust": ROOT / ".rust/red-plain/target/release/red", "port": ROOT / "red-blood"}
+CHANGING = {"saved_at_ms", "generation", "timestamp", "timestamp_ms", "created_at", "red-blood.journal", "plugin_extensions"}
+# Panels, agent, inline history and plugins come in later phases. Until then the port leaves these fields out.
+LATER = {"agent_conversation": None, "inline_history": {"conversations": [], "sources": {}},
+         "panels": {"focused": None, "panels": []}}
+
+
+def leave_files(name, seed, keys):
+    """Runs one red and returns its files, as {what: JSON}."""
+    home = WORK / f"{seed}-{name}"
+    config, file = crash.empty_home(home)
+    with (config / "config.toml").open("a") as settings:  # Neither is ported yet. Suggestions change what Escape does.
+        settings.write("on_save = false\n[completion]\nenabled = false\n")
+    window = crash.Window(REDS[name], home, str(file))
+    assert window.wait_for(rb"NORMAL"), f"{name} shows no text"
+    window.read(0.5)
+    for key in keys:
+        window.type(crash.sent(key))
+        window.read(0.03)
+    window.read(6)
+    found = {}
+    sessions = list((config / "sessions").glob("*/latest.json"))
+    assert len(sessions) == 1, f"{name} has {len(sessions)} sessions"
+    found["snapshot"] = json.loads(sessions[0].read_text())
+    window.type("\x1b[27u:q!\r")
+    status = window.end(None)
+    assert status == 0, f"{name} ended with {status}: {window.seen[-200:]!r}"
+    found["snapshot at the end"] = json.loads(sessions[0].read_text())
+    for path in config.rglob("latest.json"):
+        if path != sessions[0]:
+            found["workspace"] = json.loads(path.read_text())
+    for value in found.values():
+        for field, empty in LATER.items():
+            if value.get(field) == empty:
+                value.pop(field, None)
+        # Rust writes them in the order of a hash map.
+        value.get("special_marks", []).sort(key=lambda mark: (mark["name"], mark["buffer_index"]))
+    return {what: cleaned(value, str(home), {}) for what, value in found.items()}
+
+
+def cleaned(value, home, ids):
+    """Without what changes from run to run. Random IDs become numbers in the order they appear."""
+    if isinstance(value, dict):
+        return {key: ids.setdefault(item, len(ids)) if key in ("id", "transaction_id") and isinstance(item, str) else cleaned(item, home, ids)
+                for key, item in sorted(value.items()) if key not in CHANGING}
+    if isinstance(value, list):
+        return [cleaned(item, home, ids) for item in value]
+    return value.replace(home, "HOME") if isinstance(value, str) else value
+
+
+def differences(left, right, at=""):
+    if isinstance(left, dict) and isinstance(right, dict):
+        for key in sorted(left.keys() | right.keys()):
+            yield from differences(left.get(key, "missing"), right.get(key, "missing"), f"{at}.{key}")
+    elif isinstance(left, list) and isinstance(right, list) and len(left) == len(right):
+        for n, pair in enumerate(zip(left, right)):
+            yield from differences(*pair, f"{at}[{n}]")
+    elif left != right:
+        yield f"{at}: Rust {json.dumps(left)[:160]}, port {json.dumps(right)[:160]}"
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument("--runs", type=int, default=40)
+    options.add_argument("--from", type=int, default=1, dest="first")
+    options.add_argument("--at-once", type=int, default=8)
+    options.add_argument("--keep", action="store_true")
+    options = options.parse_args()
+    WORK.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["blood", "build", "red", "-o", "red-blood"], cwd=ROOT, check=True, capture_output=True)
+
+    def attempt(seed):
+        keys = crash.random_keys(random.Random(seed))
+        try:
+            rust, port = (leave_files(name, seed, keys) for name in REDS)
+            return seed, keys, list(differences(rust, port))
+        except Exception as error:  # Every kind of failure belongs in the report.
+            return seed, keys, [f"{type(error).__name__}: {error}"]
+
+    failed = 0
+    with ThreadPoolExecutor(options.at_once) as pool:
+        for seed, keys, found in pool.map(attempt, range(options.first, options.first + options.runs)):
+            if found:
+                failed += 1
+                print(f"seed {seed}: {' '.join(keys)[:200]}", *found[:6], sep="\n    ", flush=True)
+            elif not options.keep:
+                for name in REDS:
+                    shutil.rmtree(WORK / f"{seed}-{name}", ignore_errors=True)
+    print(f"{options.runs} runs, {failed} of them differ")
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()

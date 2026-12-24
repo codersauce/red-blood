@@ -1,5 +1,85 @@
 // Offline curl transport tests for the bounded receiver from src/download.rs.
-namespace red.system.download
+// This namespace shares the service, process and descriptor checks in stand_in_tests.blood.
+namespace red.system.children
+
+pub bundle ProgramTests = { Live }
+
+pub enum StandInFor {
+    Curl(str)
+    Git(std.path.OsPath)
+}
+
+/// Substitute only the command. The caller still controls its pipes, group and deadlines.
+pub layer Programs.StandIn(command: Spec, expected: StandInFor): Programs needs { Programs } {
+    fn run(
+        move spec: Spec,
+        input: [u8],
+        deliver: (Stream, [u8]) -> bool
+    ) -> Completion fails { Error } {
+        assert spec.group == .Shared && spec.end == .Drained
+        assert spec.stdin == .Null && input.is_empty() && spec.timeout_ns.is_none()
+        let last = spec.argv[spec.argv.len() - 1].view_of()
+        match expected {
+            .Curl(url) => {
+                assert spec.stdout == .Chunks && spec.stderr == .Null
+                assert last.eq(url)
+            }
+            .Git(stage) => {
+                assert spec.stderr == .Chunks && spec.stdout == .Null
+                assert stage.eq_bytes(last)
+            }
+        }
+        spec.argv = command.argv.clone()
+        Programs.run(move spec, input, deliver)?
+    }
+}
+
+priv layer Curl(script: str): Programs needs { Programs } {
+    fn run(
+        move spec: Spec,
+        input: [u8],
+        deliver: (Stream, [u8]) -> bool
+    ) -> Completion fails { Error } {
+        spec.argv[0] = std.bytes.Bytes.from_vec(std.bytes.of_str(script))
+        Programs.run(move spec, input, deliver)?
+    }
+}
+
+/// As in life_tests.blood, release the inherited pipe only after checking
+/// that the leader still occupies its slot. Used for both curl and git.
+pub fn check_drained(
+    steps: [str],
+    run: (Service, Spec) -> bool
+) needs { Real } fails { Error, std.sys.IoError, std.Malformed } {
+    with_service({ service, room =>
+        wait_for_descendant(service, room, stand_in(room, steps), run)?
+    })?
+}
+
+/// Cancel a running task after its program has recorded its PID.
+pub fn check_cancelled(
+    steps: [str],
+    run: (Service, Spec) -> bool
+) needs { Real } fails { Error, std.sys.IoError, std.Malformed } {
+    with_service({ service, room =>
+        let began = std.sys.Clock.now()
+        cancel_running(service, room, stand_in(room, steps), run)?
+        assert std.sys.Clock.now() - began < PATIENCE
+    })?
+}
+
+priv fn receive_with(
+    service: Service,
+    program: str,
+    request: red.system.download.Request,
+    maximum: u64,
+    limit_message: str,
+    deliver: [u8] -> Result<(), red.system.download.Error>
+) -> u64 needs { Host } fails { red.system.download.Error } {
+    provide { Programs.Shared(service), Curl(program) } {
+        red.system.download.receive(request, maximum, limit_message, deliver)?
+    }
+}
 
 // Every response and delay is finite even if the caller fails to stop the child.
 priv const CURL_SCRIPT: str = r#"#!/bin/sh
@@ -24,57 +104,141 @@ priv fn curl_fixture() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sy
 }
 
 test "The receiver checks both declared and streamed lengths before delivery" {
-    provide { std.sys.Host } {
+    provide { Live } {
         let dir = curl_fixture()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let program = std.path.join(dir.path(), "curl")
-        for suffix in ["overflow", "declared"] {
-            let request = Request { url: "https://example.com/$suffix" }
-            let result = try receive_with(program, request, 4, "too large", { _ =>
-                .Err(.Delivery("unexpected delivery"))
-            })
-            assert result is .Err(.Limit("too large"))
-        }
+        with_service({ service, _ =>
+            for suffix in ["overflow", "declared"] {
+                let request = red.system.download.Request { url: "https://example.com/$suffix" }
+                let result = try receive_with(service, program, request, 4, "too large", { _ =>
+                    .Err(.Delivery("unexpected delivery"))
+                })
+                assert result is .Err(.Limit("too large"))
+            }
+        })?
     }
 }
 
 test "The receiver reports the HTTP error before inspecting the body" {
-    provide { std.sys.Host } {
+    provide { Live } {
         let dir = curl_fixture()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let program = std.path.join(dir.path(), "curl")
-        let request = Request { url: "https://example.com/status" }
-        let result = try receive_with(program, request, 4, "limit", { _ => .Ok(()) })
-        assert result is .Err(.Status { code: 404, url: "https://example.com/status" })
+        with_service({ service, _ =>
+            let request = red.system.download.Request { url: "https://example.com/status" }
+            let result = try receive_with(service, program, request, 4, "limit", { _ => .Ok(()) })
+            assert result is .Err(.Status { code: 404, url: "https://example.com/status" })
+        })?
     }
 }
 
 test "The worker enforces the timeout even when curl never sends headers" {
-    provide { std.sys.Host } {
+    provide { Live } {
         let dir = curl_fixture()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let program = std.path.join(dir.path(), "curl")
-        let request = Request { url: "https://example.com/slow", timeout_seconds: .Some(1) }
-        let result = try receive_with(program, request, 4, "limit", { _ => .Ok(()) })
-        assert result is .Err(.Request("TimedOut"))
+        with_service({ service, _ =>
+            let request = red.system.download.Request { url: "https://example.com/slow", timeout_seconds: .Some(1) }
+            let result = try receive_with(service, program, request, 4, "limit", { _ => .Ok(()) })
+            assert result is .Err(.Request("TimedOut"))
+        })?
     }
 }
 
 test "Curl receives the exact HTTPS options and a single literal URL after the separator" {
-    provide { std.sys.Host } {
+    provide { Live } {
         let dir = curl_fixture()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let program = std.path.join(dir.path(), "curl")
-        let url = "https://example.com/[1-2]?a=1&b=2"
-        let request = Request { url: url.clone(), user_agent: .Some("red test"), timeout_seconds: .Some(30) }
-        let body = std.bytes.Bytes.new()
-        let _ = receive_with(program, request, 1024, "limit", { chunk =>
-            body.push_bytes(chunk)
-            .Ok(())
+        with_service({ service, _ =>
+            let url = "https://example.com/[1-2]?a=1&b=2"
+            let request = red.system.download.Request {
+                url: url.clone(), user_agent: .Some("red test"), timeout_seconds: .Some(30)
+            }
+            let body = std.bytes.Bytes.new()
+            let _ = receive_with(service, program, request, 1024, "limit", { chunk =>
+                body.push_bytes(chunk)
+                .Ok(())
+            })?
+            let expected = "<--disable><--silent><--globoff><--proto><=https><--proto-redir><=https>"
+            expected.push("<--location><--max-redirs><10><--suppress-connect-headers><--include>")
+            expected.push("<--user-agent><red test><--max-time><30><--><$url>")
+            assert body.to_str()? == expected
         })?
-        let expected = "<--disable><--silent><--globoff><--proto><=https><--proto-redir><=https>"
-        expected.push("<--location><--max-redirs><10><--suppress-connect-headers><--include>")
-        expected.push("<--user-agent><red test><--max-time><30><--><$url>")
-        assert body.to_str()? == expected
+    }
+}
+
+test "curl waits for a child holding stdout open" {
+    provide { Live } {
+        let steps = ["text=HTTP/2 200\\r\\n\\r\\nx", "child"]
+        check_drained(steps, download_from_stand_in)?
+    }
+}
+
+test "cancelling a download stops curl while it waits for the body" {
+    provide { Live } {
+        check_cancelled(["text=HTTP/2 200\\r\\n\\r\\n", "sleep"], download_from_stand_in)?
+    }
+}
+
+test "refusing delivery stops curl during the body" {
+    provide { Live } {
+        with_service({ service, room =>
+            let command = stand_in(room, ["text=HTTP/2 200\\r\\n\\r\\nx", "sleep"])
+            let began = std.sys.Clock.now()
+            let result = refuse_body(service, command)
+            assert result is .Err(.Delivery("refused"))
+            assert std.sys.Clock.now() - began < PATIENCE
+            assert living(room)?.is_empty()
+        })?
+    }
+}
+
+priv fn wait_for_descendant(
+    service: Service,
+    room: Room,
+    command: Spec,
+    run: (Service, Spec) -> bool
+) needs { Real } fails { std.sys.IoError, std.Malformed } {
+    scope {
+        let task = fork { run(service, command) }
+        defer { assert std.tasks.Task.join_ok(move task) }
+        wait_for(room, 2)?
+        pause(200)
+        assert service.counts().programs == 1
+        stop_survivor(room)?
+    }
+}
+
+priv fn cancel_running(
+    service: Service,
+    room: Room,
+    command: Spec,
+    run: (Service, Spec) -> bool
+) needs { Real } fails { std.sys.IoError, std.Malformed } {
+    scope {
+        let task = fork { run(service, command) }
+        defer std.tasks.Task.cancel(move task)
+        wait_for(room, 1)?
+        assert service.counts().programs == 1
+    }
+    assert living(room)?.is_empty()
+}
+
+priv fn download_from_stand_in(service: Service, command: Spec) -> bool needs { Host } {
+    let request = red.system.download.Request { url: "https://example.com/" }
+    provide { Programs.Shared(service), Programs.StandIn(command, .Curl(request.url.clone())) } {
+        (try red.system.download.bytes(request, 4, "limit")).is_ok()
+    }
+}
+
+priv fn refuse_body(
+    service: Service,
+    command: Spec
+) -> Result<u64, red.system.download.Error> needs { Host } {
+    let request = red.system.download.Request { url: "https://example.com/" }
+    provide { Programs.Shared(service), Programs.StandIn(command, .Curl(request.url.clone())) } {
+        try red.system.download.receive(request, 4, "limit", { _ => .Err(.Delivery("refused")) })
     }
 }
