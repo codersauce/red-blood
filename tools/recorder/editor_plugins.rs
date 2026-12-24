@@ -11,7 +11,8 @@ thread_local! {
     static CLOCK: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
 }
 
-/// The time for plugins' timers. In a recording it only goes on with `Input::Wait`.
+/// The time for plugins' timers, and for what the editor does after a delay. In a recording with plugins or stand-in
+/// language servers it only goes on with `Input::Wait`.
 pub fn clock() -> Instant {
     CLOCK.get().map_or_else(Instant::now, |(start, passed)| start + passed)
 }
@@ -26,7 +27,12 @@ pub fn passed() -> Option<i64> {
     CLOCK.get().map(|(_, passed)| passed.as_millis() as i64)
 }
 
-fn wait(milliseconds: u64) {
+/// A recording begins. Without plugins or stand-in servers the real time counts.
+pub fn begin(stands_still: bool) {
+    CLOCK.set(stands_still.then(|| (Instant::now(), Duration::ZERO)));
+}
+
+pub(super) fn wait(milliseconds: u64) {
     let (start, passed) = CLOCK.get().unwrap_or_else(|| (Instant::now(), Duration::ZERO));
     CLOCK.set(Some((start, passed + Duration::from_millis(milliseconds))));
 }
@@ -37,7 +43,6 @@ pub fn wanted(recording: &Recording) -> bool {
 }
 
 pub async fn play(mut editor: Editor, recording: &Recording, folder: &Path) -> anyhow::Result<()> {
-    wait(0);
     // Plugins are told where red was started. The recordings of one process are played one after the other.
     std::env::set_current_dir(folder)?;
     editor.recorder.root = Some(folder.to_path_buf());

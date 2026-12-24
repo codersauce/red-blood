@@ -1,0 +1,167 @@
+// The documentation of what's under the cursor, and the places its popup leads to. From src/editor/hover.rs.
+namespace red.editor
+
+/// Where the user asked. An answer only counts while the cursor is still there and the text is the same.
+@derive(Eq)
+priv struct HoverOrigin {
+    priv buffer: red.text.buffer.BufferId
+    priv revision: u64
+    priv window: red.editing.window.WindowId
+    priv position: red.lsp.Position
+    priv file: Option<str>
+}
+
+priv struct PendingHover {
+    priv number: u64
+    priv origin: HoverOrigin
+    /// The user pressed K again before the answer came.
+    priv focus: bool = false
+}
+
+priv fn hover_origin(editor: Editor) -> HoverOrigin {
+    let buffer = current_buffer(editor.documents)
+    HoverOrigin {
+        buffer: buffer.id(), revision: buffer.revision(), window: window(editor.screen).id,
+        position: cursor_lsp_position(editor), file: buffer.file.clone()
+    }
+}
+
+/// The first K shows the documentation. The next one moves into the popup and looks for the type.
+priv fn request_hover(
+    mut editor: Editor,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    if editor.dialogs.current_dialog is .Some(.Hover(open)) && open.belongs_to_server() {
+        let assert .Some(.Hover(popup)) = editor.dialogs.current_dialog.take()
+        if popup.needs_type_definition() { ask_for_types(mut editor, mut popup, services) } else { popup.focus_actions() }
+        editor.dialogs.current_dialog = .Some(.Hover(move popup))
+        return
+    }
+
+    let origin = hover_origin(editor)
+    if editor.lookups.hover.take() is .Some(pending) {
+        if pending.origin == origin {
+            editor.lookups.hover = .Some(PendingHover { focus: true, ..pending })
+            return
+        }
+    }
+    let number = next_lookup(mut editor.lookups)
+    if send_lookup(mut editor, .Hover(origin.position), .Hover(number))? {
+        editor.lookups.hover = .Some(PendingHover { number, origin: move origin })
+    }
+}
+
+/// A failure only leaves the popup without places to go to.
+priv fn ask_for_types(
+    mut editor: Editor,
+    mut popup: red.ui.HoverInfo,
+    services: Services
+) needs { ActionServices } {
+    let origin = hover_origin(editor)
+    let number = next_lookup(mut editor.lookups)
+    let position = origin.position
+    let known = known_uri(editor.servers, current_buffer(editor.documents)) is .Some(uri)
+        && editor.servers.manager.capabilities(
+            .File(server_file(uri.to_owned())), .Some("textDocument/typeDefinition")
+        ).is_some()
+    if !known { return popup.focus_actions() }
+    let task: ServerTask = .HoverTypes { number, origin: move origin }
+    let sent = try send_lookup(mut editor, .TypeDefinition(position), move task)
+    match sent {
+        .Ok(true) => popup.loading_types(number),
+        .Ok(false) => popup.focus_actions(),
+        .Err(error) => {
+            popup.focus_actions()
+            let message = "Type lookup failed: ${error.message}"
+            set_routine_warning(mut editor.notifications, .Some(move message), services.now.monotonic)
+        },
+    }
+}
+
+/// Any other key means that the user has gone on.
+priv fn forget_hover_after(mut lookups: Lookups, event: tty.Event) {
+    let goes_on = match event {
+        .Paste(_) => true,
+        .Key(key) => !(key.code is .Char('K')),
+        _ => false,
+    }
+    if goes_on { lookups.hover = .None }
+}
+
+/// A preview goes with the first key that isn't for it, and the editor still gets that key.
+priv fn dismiss_hover_preview(mut dialogs: Dialogs, event: tty.Event) -> bool {
+    let preview = event is .Key(_) | .Paste(_) && dialogs.current_dialog is .Some(.Hover(popup))
+        && popup.belongs_to_server() && popup.is_preview()
+    if preview { dialogs.current_dialog = .None }
+    preview
+}
+
+/// The request that still waits under this number, which no longer does.
+priv fn take_pending_hover(mut lookups: Lookups, number: u64) -> Option<PendingHover> {
+    let pending = lookups.hover.take()?
+    if pending.number == number { return .Some(move pending) }
+    lookups.hover = .Some(move pending)
+    .None
+}
+
+priv fn hover_action(
+    mut editor: Editor,
+    number: u64,
+    source: red.lsp.LspRequestSource,
+    answer: std.json.Value
+) -> Option<red.config.Action> needs { red.filetype.Callback } {
+    let pending = take_pending_hover(mut editor.lookups, number)?
+    if pending.origin != hover_origin(editor) || editor.dialogs.current_dialog.is_some()
+        || !editor.servers.manager.request_source_is_current(source) { return .None }
+    let first: view std.json.Value = if answer.is_array() { answer.at_view(0)? } else { answer }
+    let .Ok(hover) = try std.json.decode<red.lsp.Hover>(first.encode()) else { return .None }
+    let (text, format) = hover_text(hover.contents)?
+    let popup = red.ui.HoverInfo.for_view(
+        anchored_view(mut editor), move text, format, hover_link_actions(hover.actions ?? []), .Some(.Preview)
+    )
+    editor.dialogs.current_dialog = .Some(.Hover(move popup))
+    .Some(if pending.focus { .Language(.Hover) } else { .App(.ShowDialog) })
+}
+
+/// The popup says that it's still looking, so it needs an answer of some kind, however late.
+priv fn hover_types_action(
+    mut editor: Editor,
+    number: u64,
+    origin: HoverOrigin,
+    source: red.lsp.LspRequestSource,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    reason: Option<view red.lsp.LspError>
+) -> Option<red.config.Action> {
+    let current = origin == hover_origin(editor)
+    let targets: Vec<red.ui.HoverAction> = []
+    let next: red.config.Action = .App(.Refresh)
+    if outcome is .Answer(value) {
+        if current && editor.servers.manager.request_source_is_current(source) { targets = type_targets(value) }
+    } else if current {
+        next = .Messages(.PrintWarning("Type lookup failed: ${failure_message(outcome, reason)}"))
+    }
+    if !(editor.dialogs.current_dialog is .Some(.Hover(_))) { return .None }
+    let assert .Some(.Hover(popup)) = editor.dialogs.current_dialog.take()
+    let finished = popup.belongs_to_server() && popup.finish_types(number, move targets)
+    editor.dialogs.current_dialog = .Some(.Hover(move popup))
+    if finished { .Some(move next) } else { .None }
+}
+
+/// The code in a popup gets its colors with the next frame. They don't move anything.
+priv fn color_hover(mut editor: Editor) needs { red.syntax.Trees } {
+    let generation = editor.themes.theme_generation
+    if !(editor.dialogs.current_dialog is .Some(.Hover(open)) && open.belongs_to_server()) { return }
+    let assert .Some(.Hover(popup)) = editor.dialogs.current_dialog.take()
+    provide { TreeColors(editor.themes.theme, generation) } { popup.color_documentation(generation) }
+    editor.dialogs.current_dialog = .Some(.Hover(move popup))
+}
+
+priv layer TreeColors(theme: view red.theme.Theme, generation: u64): red.ui.markdown.CodeColors needs { red.syntax.Trees } {
+    fn styles(
+        language: str,
+        code: str,
+        mut _context: red.ui.markdown.Highlighting
+    ) -> Vec<red.syntax.highlighter.StyleInfo> {
+        red.syntax.Trees.code_styles(language, code, theme, generation)
+    }
+}
