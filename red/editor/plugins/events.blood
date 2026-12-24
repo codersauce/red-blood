@@ -1,4 +1,5 @@
 // Typed publications from src/editor.rs and src/editor/{save,file_watch,theme_browser}.rs.
+// Actions capture typed notes. The host supplies fresh listener facts between deliveries.
 namespace red.editor
 
 priv struct WindowFocusEvent {
@@ -7,10 +8,7 @@ priv struct WindowFocusEvent {
     priv cause: str
 }
 
-priv struct WindowLayoutEvent {
-    priv windows: Vec<red.plugin.PluginWindow>
-    priv cause: str
-}
+priv struct WindowLayoutEvent { priv windows: Vec<red.plugin.PluginWindow>, priv cause: str }
 
 priv struct CursorMovedEvent {
     priv from: red.plugin.CursorStateSnapshot
@@ -81,63 +79,127 @@ priv enum PluginEvent {
 /// Defer the earliest before and latest cause in a batch, except for mode changes.
 priv fn note_editor_event_changes(
     mut editor: Editor,
+    mut plugins: Plugins,
     move before: EditorEventSnapshot,
     after: EditorEventSnapshot,
     cause: str,
-    snapshots: PluginSnapshots
+    snapshots: PluginSnapshots,
+    defer_motion: bool
 ) needs { LanguageLookup } {
-    todo.port<()>("src/editor.rs:7653 note_editor_event_changes")
+    if !plugins_attached(plugins) { return }
+    let editing = editor.changes.replay is .Active(_)
+    if (defer_motion || editing || editor.changes.block_replay_depth > 0)
+        && !(editing && before.mode != after.mode) {
+        let earliest = if plugins.deferred_event.take() is .Some(pending) {
+            move pending.0
+        } else { move before }
+        plugins.deferred_event = .Some((move earliest, cause.clone()))
+        return
+    }
+
+    let buffer = before.buffer_index != after.buffer_index || before.buffer_id != after.buffer_id
+    let cursor = before.cx != after.cx || before.y != after.y || before.vtop != after.vtop || buffer
+    let resized = before.width != after.width || before.height != after.height
+    let viewport = editor.changes.viewport_rules_changed || before.vtop != after.vtop
+        || before.vleft != after.vleft || before.skipcol != after.skipcol
+        || before.wrap != after.wrap || resized || buffer
+    let layout = before.windows != after.windows || before.window_id != after.window_id || resized
+    if snapshots is .CheckForChanges {
+        if layout || buffer || before.buffer_revision != after.buffer_revision {
+            refresh_plugin_snapshots(mut editor, mut plugins, ALL_PLUGIN_SNAPSHOTS)
+        } else if cursor || viewport {
+            note_focused_view(mut editor, mut plugins, viewport)
+        }
+    }
+
+    if layout { note_plugin_layout(mut plugins, editor, before, after, cause) }
+    if before.window_id == after.window_id && buffer {
+        note_plugin_event(mut plugins, "window:buffer_changed", .None) {
+            .WindowBufferChanged(plugin_focus(after, cause))
+        }
+    }
+    note_plugin_motion(mut plugins, editor, before, after, cause, cursor, viewport)
 }
 
 /// Leave the batch intact during edit or block replay. AlreadyPublished applies only
 /// to an immediately preceding buffer publication.
 priv fn flush_deferred_plugin_event(
     mut editor: Editor,
+    mut plugins: Plugins,
     snapshots: PluginSnapshots
 ) needs { LanguageLookup } {
-    todo.port<()>("src/editor.rs:7818 flush_deferred_plugin_event")
+    if editor.changes.replay is .Active(_) || editor.changes.block_replay_depth > 0 { return }
+    let .Some((before, cause)) = plugins.deferred_event.take() else { return }
+    let after = event_snapshot(editor.documents, editor.screen, editor.mode())
+    note_editor_event_changes(mut editor, mut plugins, move before, after, cause, snapshots, false)
 }
 
 /// Publish one buffer without changing the active window or cursor.
 /// Improvement 23. Refresh all snapshots even when buffer:changed has no listeners.
-priv fn note_plugin_buffer_change(mut editor: Editor, index: u64) needs { LanguageLookup } {
-    todo.port<()>("src/editor.rs:23909 note_plugin_buffer_change")
+priv fn note_plugin_buffer_change(
+    mut editor: Editor,
+    mut plugins: Plugins,
+    index: u64
+) needs { LanguageLookup } {
+    if !plugins_attached(plugins) { return }
+    refresh_plugin_snapshots(mut editor, mut plugins, ALL_PLUGIN_SNAPSHOTS)
+    note_plugin_event(mut plugins, "buffer:changed", .None) {
+        let source: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        let active = window(editor.screen)
+        let (column, line, _) = if active.buffer_id == source.id() {
+            active.position_in_buffer()
+        } else { session_buffer_position(source, visible_buffer_positions(editor.screen)) }
+        .BufferChanged {
+            buffer_index: index, buffer_name: source.name().to_owned(), file_path: source.file.clone(),
+            revision: source.revision(), line_count: source.len(), line, column
+        }
+    }
 }
 
 /// Improvement 23. Include lazy activation and queued callbacks that can add listeners.
 /// Recheck against fresh facts at delivery before materializing a wire payload.
 priv fn plugin_listens(plugins: Plugins, topic: str, owner: Option<view str>) -> bool {
-    todo.port("src/editor.rs:7653 plugin_listens")
+    let .Some(facts) = plugins.facts else { return false }
+    plugins.listeners_may_change || plugin_topic_interest(facts, topic, owner)
 }
 
 /// Improvement 23. Check interest before invoking build. Direct replies and callbacks
-/// bypass topic filtering but still require attachment.
+/// have no topic and bypass topic filtering but still require attachment.
 priv fn note_plugin_event(
     mut plugins: Plugins,
     topic: str,
     owner: Option<view str>,
     build: () -> PluginEvent
 ) {
-    todo.port<()>("src/editor.rs:7653 note_plugin_event")
+    if !plugins_attached(plugins) || (!topic.is_empty() && !plugin_listens(plugins, topic, owner)) { return }
+    plugins.notes.push(.Event(move build()))
+    plugins.listeners_may_change = true
 }
 
 /// Improvement 23. Translate typed fields and legacy aliases only at delivery.
-/// Route targeted events, handles and request IDs through their own runtime methods.
+/// The owner supplies facts synchronized after the previous callback.
 priv fn deliver_plugin_event(
     mut runtime: red.plugin.Runtime,
-    move event: PluginEvent
+    move event: PluginEvent,
+    facts: PluginFacts
 ) needs { red.plugin.PluginHost } fails { Error } {
-    fail todo.port<Error>("src/editor.rs:7653 deliver_plugin_event")
+    deliver_plugin_callback(mut runtime, event, facts) catch {
+        red.plugin.Error { message } => fail Error { message: move message }
+    }
 }
 
 /// Improvement 23. Note only a newly opened file, before location navigation.
 priv fn note_plugin_file_opened(mut plugins: Plugins, path: str, index: u64) {
-    todo.port<()>("src/editor.rs:20635 note_plugin_file_opened")
+    note_plugin_event(mut plugins, "file:opened", .None) {
+        .FileOpened { file: path.clone(), buffer_index: index }
+    }
 }
 
 /// Improvement 23. Capture the saved file and stable ID, even for a hidden buffer.
 priv fn note_plugin_saved(mut plugins: Plugins, documents: Documents, index: u64) {
-    todo.port<()>("src/editor/save.rs:827 note_plugin_saved")
+    note_plugin_event(mut plugins, "file:saved", .None) {
+        .FileSaved(plugin_file(documents.buffers[index], index))
+    }
 }
 
 /// Improvement 23. None denotes an external reload after buffer publication.
@@ -147,26 +209,48 @@ priv fn note_plugin_file_change(
     index: u64,
     change: Option<red.text.buffer.ExternalFileChange>
 ) {
-    todo.port<()>("src/editor/file_watch.rs:475 note_plugin_file_change")
+    if change is .Some(kind) {
+        note_plugin_event(mut plugins, "file:external_change", .None) {
+            let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+            let file = FileEvent {
+                file: .Some(buffer.name().to_owned()), buffer_index: index, document_id: buffer.id()
+            }
+            .ExternalChange { file: move file, change: kind, dirty: buffer.is_dirty() }
+        }
+    } else {
+        note_plugin_event(mut plugins, "file:reloaded", .None) {
+            .FileReloaded { file: plugin_file(documents.buffers[index], index), external: true }
+        }
+    }
 }
 
 /// Improvement 23. None clears the highlight, otherwise include direction and source.
 priv fn note_plugin_search(mut plugins: Plugins, search: Search, source: Option<view str>) {
-    todo.port<()>("src/editor.rs:23859 note_plugin_search")
+    if source is .Some(name) {
+        note_plugin_event(mut plugins, "search:highlighted", .None) {
+            .SearchHighlighted {
+                term: search.search_term.clone(), direction: search.search_direction, source: name.to_owned()
+            }
+        }
+    } else {
+        note_plugin_event(mut plugins, "search:cleared", .None) { .SearchCleared(search.search_term.clone()) }
+    }
 }
 
 /// Improvement 23. Refresh only editor info before theme:changed.
 priv fn note_plugin_theme(
     mut editor: Editor,
+    mut plugins: Plugins,
     name: str,
     persisted: bool
 ) needs { LanguageLookup } {
-    todo.port<()>("src/editor/theme_browser.rs:130 note_plugin_theme")
+    refresh_plugin_snapshots(mut editor, mut plugins, .{ viewport: false, windows: false, editor_info: true })
+    note_plugin_event(mut plugins, "theme:changed", .None) { .ThemeChanged { name: name.clone(), persisted } }
 }
 
 /// Improvement 7. Publish editor:resize before the resize background turn.
 priv fn note_plugin_resize(mut plugins: Plugins, size: (u16, u16)) {
-    todo.port<()>("src/editor.rs:11844 note_plugin_resize")
+    note_plugin_event(mut plugins, "editor:resize", .None) { .Resize(size.0, size.1) }
 }
 
 /// Improvement 7. Queue releases for replaced handles in picker then composer order.
@@ -176,5 +260,239 @@ priv fn note_plugin_releases(
     picker: Option<red.config.PickerHandle>,
     composer: Option<red.config.ComposerHandle>
 ) {
-    todo.port<()>("src/editor.rs:22599 note_plugin_releases")
+    if !plugins_attached(plugins) { return }
+    if picker is .Some(handle) { plugins.notes.push(.Event(.ReleasePicker(handle))) }
+    if composer is .Some(handle) { plugins.notes.push(.Event(.ReleaseComposer(handle))) }
+}
+
+priv fn note_plugin_layout(
+    mut plugins: Plugins,
+    editor: Editor,
+    before: EditorEventSnapshot,
+    after: EditorEventSnapshot,
+    cause: str
+) {
+    if before.windows != after.windows {
+        let current: Set<red.editing.window.WindowId> = []
+        for pane in after.windows { current.insert(pane.id) }
+        for pane in before.windows {
+            if current.contains(pane.id) { continue }
+            let _ = plugins.window_bars.close_window(pane.id)
+            note_plugin_event(mut plugins, "window:closed", .None) {
+                .WindowClosed { window_id: pane.id.value, cause: cause.clone() }
+            }
+        }
+    }
+    if before.window_id != after.window_id {
+        note_plugin_event(mut plugins, "window:focused", .None) { .WindowFocused(plugin_focus(after, cause)) }
+    }
+    if plugin_listens(plugins, "window:layout_changed", .None) {
+        let layout = WindowLayoutEvent { windows: plugin_windows(editor, plugins), cause: cause.clone() }
+        plugins.notes.push(.Event(.LayoutChanged(move layout)))
+        plugins.listeners_may_change = true
+    }
+}
+
+priv fn plugin_focus(after: EditorEventSnapshot, cause: str) -> WindowFocusEvent {
+    let window_id = after.window_id.map { move id => id.value }
+    WindowFocusEvent { window_id, buffer_index: after.buffer_index, cause: cause.clone() }
+}
+
+priv fn note_plugin_motion(
+    mut plugins: Plugins,
+    editor: Editor,
+    before: EditorEventSnapshot,
+    after: EditorEventSnapshot,
+    cause: str,
+    cursor: bool,
+    viewport: bool
+) {
+    if before.mode != after.mode {
+        note_plugin_event(mut plugins, "mode:changed", .None) {
+            .ModeChanged { old: before.mode, new: after.mode, cause: cause.clone() }
+        }
+    }
+    if cursor {
+        note_plugin_event(mut plugins, "cursor:moved", .None) {
+            let character = plugin_lsp_character(current_buffer(editor.documents), after.y, after.cx, false)
+            .CursorMoved(.{
+                from: .{ x: before.cx, y: before.y },
+                to: .{ x: after.cx, y: after.y, lsp_character: character },
+                mode: after.mode, viewport_top: after.vtop, focus: plugin_focus(after, cause)
+            })
+        }
+    }
+    if viewport {
+        note_plugin_event(mut plugins, "viewport:changed", .None) {
+            .ViewportChanged(.{
+                vtop: after.vtop, vleft: after.vleft, skipcol: after.skipcol,
+                wrap: after.wrap, width: after.width, height: after.height, focus: plugin_focus(after, cause)
+            })
+        }
+    }
+}
+
+priv fn plugin_file(buffer: red.text.buffer.Buffer, index: u64) -> FileEvent {
+    FileEvent { file: buffer.file.clone(), buffer_index: index, document_id: buffer.id() }
+}
+
+priv fn plugin_topic_interest(facts: PluginFacts, topic: str, owner: Option<view str>) -> bool {
+    if owner is .Some(name) {
+        if facts.pending_owners.contains(name) { return true }
+        return facts.topics.get_view(topic) is .Some(owners) && owners.contains(name)
+    }
+    facts.receives_all_events || (facts.topics.get_view(topic) is .Some(owners) && !owners.is_empty())
+}
+
+priv fn deliver_plugin_callback(
+    mut runtime: red.plugin.Runtime,
+    event: PluginEvent,
+    facts: PluginFacts
+) needs { red.plugin.PluginHost } fails { red.plugin.Error } {
+    match event {
+        .Picker(handle, action) => { let _ = runtime.notify_picker(handle, action)? },
+        .Composer(handle, action) => { let _ = runtime.notify_composer(handle, action)? },
+        .Resolve(id, payload) => { let _ = runtime.resolve_request(id, payload)? },
+        .ReleasePicker(handle) => { let _ = runtime.release_registered_picker(handle) },
+        .ReleaseComposer(handle) => { let _ = runtime.release_composer(handle) },
+        .Notify { owner, topic, payload } => {
+            if !plugin_topic_interest(facts, topic, plugin_string_view(owner)) { return }
+            if owner is .Some(name) {
+                runtime.notify_plugin(name, topic, payload)?
+            } else { runtime.notify(topic, payload)? }
+        },
+        .Process { id, payload } => {
+            let topic = "process:$id"
+            if plugin_topic_interest(facts, topic, .None) { runtime.notify(topic, payload)? }
+        },
+        _ => {
+            let topic = plugin_event_topic(event)
+            if plugin_topic_interest(facts, topic, .None) {
+                runtime.notify(topic, plugin_event_payload(event))?
+            }
+        },
+    }
+}
+
+priv fn plugin_event_topic(event: PluginEvent) -> str {
+    match event {
+        .Ready => "editor:ready",
+        .Resize(_, _) => "editor:resize",
+        .WindowClosed { .. } => "window:closed",
+        .WindowFocused(_) => "window:focused",
+        .LayoutChanged(_) => "window:layout_changed",
+        .WindowBufferChanged(_) => "window:buffer_changed",
+        .ModeChanged { .. } => "mode:changed",
+        .CursorMoved(_) => "cursor:moved",
+        .ViewportChanged(_) => "viewport:changed",
+        .BufferChanged { .. } => "buffer:changed",
+        .FileOpened { .. } => "file:opened",
+        .FileSaved(_) => "file:saved",
+        .FileReloaded { .. } => "file:reloaded",
+        .ExternalChange { .. } => "file:external_change",
+        .SearchHighlighted { .. } => "search:highlighted",
+        .SearchCleared(_) => "search:cleared",
+        .ThemeChanged { .. } => "theme:changed",
+        .StateRestored(_) => "editor:state_restored",
+        .Timeout(_) => "timeout:callback",
+        .Notify { .. } | .Process { .. } | .Picker(_, _) | .Composer(_, _) | .Resolve(_, _)
+            | .ReleasePicker(_) | .ReleaseComposer(_) => { assert false },
+    }
+}
+
+priv fn plugin_event_payload(event: PluginEvent) -> std.json.Value {
+    match event {
+        .Ready => plugin_object([]),
+        .Resize(width, height) => plugin_list([plugin_number(width.to_u64()), plugin_number(height.to_u64())]),
+        .WindowClosed { window_id, cause } => plugin_object([
+            ("cause", .Str(cause.clone())), ("window_id", plugin_number(window_id))
+        ]),
+        .WindowFocused(focus) | .WindowBufferChanged(focus) => plugin_object(plugin_focus_fields(focus)),
+        .LayoutChanged(layout) | .StateRestored(layout) =>
+            plugin_windows_payload(layout.windows, .Some(layout.cause)),
+        .ModeChanged { old, new, cause } => {
+            let from = red.text.variant_name.variant_name(old)
+            let to = red.text.variant_name.variant_name(new)
+            plugin_object([
+                ("cause", .Str(cause.clone())), ("from", .Str(from.clone())), ("new_mode", .Str(to.clone())),
+                ("old_mode", .Str(move from)), ("to", .Str(move to))
+            ])
+        },
+        .CursorMoved(cursor) => plugin_motion_payload(cursor),
+        .ViewportChanged(viewport) => plugin_view_change_payload(viewport),
+        .BufferChanged { buffer_index, buffer_name, file_path, revision, line_count, line, column } =>
+            plugin_object([
+                ("buffer_id", plugin_number(buffer_index)), ("buffer_name", .Str(buffer_name.clone())),
+                ("cursor", plugin_object([("column", plugin_number(column)), ("line", plugin_number(line))])),
+                ("file_path", plugin_path_payload(file_path)), ("line_count", plugin_number(line_count)),
+                ("revision", plugin_number(revision))
+            ]),
+        .SearchHighlighted { term, direction, source } => plugin_object([
+            ("direction", .Str(red.text.variant_name.variant_name(direction))),
+            ("source", .Str(source.clone())), ("term", .Str(term.clone()))
+        ]),
+        .SearchCleared(term) => plugin_object([("term", .Str(term.clone()))]),
+        .ThemeChanged { name, persisted } =>
+            plugin_object([("name", .Str(name.clone())), ("persisted", .Bool(persisted))]),
+        .Timeout(id) => plugin_object([("timer_id", .Str(id.clone()))]),
+        _ => plugin_file_payload(event),
+    }
+}
+
+priv fn plugin_focus_fields(focus: WindowFocusEvent) -> Vec<(str, std.json.Value)> {
+    [("buffer_index", plugin_number(focus.buffer_index)), ("cause", .Str(focus.cause.clone())),
+        ("window_id", plugin_window_id_payload(focus.window_id))]
+}
+
+priv fn plugin_motion_payload(cursor: CursorMovedEvent) -> std.json.Value {
+    let fields = plugin_focus_fields(cursor.focus)
+    fields.append_move([
+        ("from", plugin_object([("x", plugin_number(cursor.from.x)), ("y", plugin_number(cursor.from.y))])),
+        ("lsp_character", plugin_number(cursor.to.lsp_character)),
+        ("mode", .Str(red.text.variant_name.variant_name(cursor.mode))),
+        ("to", plugin_object([("x", plugin_number(cursor.to.x)), ("y", plugin_number(cursor.to.y))])),
+        ("viewport_top", plugin_number(cursor.viewport_top)),
+        ("x", plugin_number(cursor.to.x)), ("y", plugin_number(cursor.to.y))
+    ])
+    plugin_object(move fields)
+}
+
+priv fn plugin_view_change_payload(viewport: ViewportChangedEvent) -> std.json.Value {
+    let fields = plugin_focus_fields(viewport.focus)
+    fields.append_move([
+        ("height", plugin_number(viewport.height)), ("skipcol", plugin_number(viewport.skipcol)),
+        ("vleft", plugin_number(viewport.vleft)), ("vtop", plugin_number(viewport.vtop)),
+        ("width", plugin_number(viewport.width)), ("wrap", .Bool(viewport.wrap))
+    ])
+    plugin_object(move fields)
+}
+
+priv fn plugin_file_payload(event: PluginEvent) -> std.json.Value {
+    let fields = match event {
+        .FileOpened { file, buffer_index } => return plugin_object([
+            ("buffer_index", plugin_number(buffer_index)), ("file", .Str(file.clone()))
+        ]),
+        .FileSaved(file) => plugin_file_fields(file),
+        .FileReloaded { file, external } => {
+            let fields = plugin_file_fields(file)
+            fields.push(("external", .Bool(external)))
+            move fields
+        },
+        .ExternalChange { file, change, dirty } => {
+            let name = match change {
+                .Modified => "modified", .Created => "created", .Deleted => "deleted",
+            }
+            let fields = plugin_file_fields(file)
+            fields.push(("change", .Str(move name)))
+            fields.push(("dirty", .Bool(dirty)))
+            move fields
+        },
+        _ => { assert false },
+    }
+    plugin_object(move fields)
+}
+
+priv fn plugin_file_fields(source: FileEvent) -> Vec<(str, std.json.Value)> {
+    [("buffer_index", plugin_number(source.buffer_index)),
+        ("document_id", plugin_number(source.document_id.as_u64())), ("file", plugin_path_payload(source.file))]
 }
