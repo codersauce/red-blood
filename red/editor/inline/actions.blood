@@ -1,0 +1,287 @@
+// Actions on inline comments, from src/editor/inline_actions.rs and inline_comments.rs.
+namespace red.editor
+
+/// What `Space C` writes, to try out how comments look.
+priv const SAMPLE_COMMENTS: [str; 5] = [
+    "Consider handling the empty case here.",
+    "This is a good place to explain why this value is needed.",
+    "The happy path looks clear. What should happen if this operation fails?",
+    "This longer sample comment is here to exercise wrapping in narrow editor splits. It should stay aligned with the source column without changing the file or its line numbers.",
+    "Could this be expressed more directly? A small helper might make the intent easier to see.",
+]
+
+/// The other inline actions belong to requests and their history.
+priv fn is_comment_action(action: red.config.Agent) -> bool {
+    action is .AddSampleInlineComment | .ClearInlineComments | .ShowInlineComment | .DismissInlineComment
+        | .NextInlineComment | .PreviousInlineComment | .NextOverlappingInlineComment
+        | .PreviousOverlappingInlineComment | .OpenInlineComment(_) | .FocusInlineComment(_)
+        | .ChooseInlineComment(_) | .NavigateInlineCommentCard { .. } | .DismissInlineCommentById(_)
+        | .NavigateOverlappingInlineComment { .. }
+}
+
+priv fn execute_inline_comment_action(
+    mut editor: Editor,
+    action: red.config.Agent,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    match action {
+        .AddSampleInlineComment => {
+            if editor.input.mode is .Normal | .Visual | .VisualLine { execute_add_sample(mut editor, services)? }
+        },
+        .ClearInlineComments => clear_inline_comments(mut editor.documents),
+        .ShowInlineComment => {
+            if current_comment_index(editor.documents, editor.screen) is .Some(index) {
+                let id = editor.documents.comments.items[index].id
+                open_inline_comment(mut editor, id, now)
+            } else { show_inline_comment(mut editor, false, now) }
+        },
+        .DismissInlineComment => dismiss_inline_comment(mut editor, now),
+        .NextInlineComment => navigate_inline_comment(mut editor, false, now),
+        .PreviousInlineComment => navigate_inline_comment(mut editor, true, now),
+        .NextOverlappingInlineComment | .PreviousOverlappingInlineComment => {
+            if current_comment_index(editor.documents, editor.screen) is .Some(index) {
+                let id = editor.documents.comments.items[index].id
+                let _ = cycle_overlapping_comment(mut editor, id, action is .PreviousOverlappingInlineComment, now)
+            } else { set_navigation_boundary_warning(mut editor.notifications, "inline items", now) }
+        },
+        .OpenInlineComment(id) => open_inline_comment(mut editor, id, now),
+        .FocusInlineComment(id) => focus_inline_comment(mut editor, id, now),
+        .ChooseInlineComment(id) => choose_inline_comment(mut editor, id, services),
+        .NavigateInlineCommentCard { id, backwards } => {
+            if cycle_overlapping_comment(mut editor, id, backwards, now) is .Some(next) {
+                focus_inline_comment(mut editor, next, now)
+            }
+        },
+        .DismissInlineCommentById(id) => {
+            if select_comment_by_id(mut editor, id, now) {
+                dismiss_inline_comment(mut editor, now)
+                editor.dialogs.current_dialog = .None
+            }
+        },
+        .NavigateOverlappingInlineComment { id, backwards, open } => {
+            if cycle_overlapping_comment(mut editor, id, backwards, now) is .Some(next) && open {
+                open_inline_comment(mut editor, next, now)
+            }
+        },
+        _ => assert false,
+    }
+    step.damage = .Everything
+}
+
+priv fn execute_add_sample(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    let (start, end) = comment_target_lines(editor)
+    let was_visual = is_visual(editor.input.mode)
+    let random = fresh_id() catch { error => fail Error { message: "Could not add a comment: $error" } }
+    let sample = random[0].to_u64() % SAMPLE_COMMENTS.len()
+    if comment_index_on_line(editor, start) is .Some(index)
+        && editor.documents.comments.items[index].message == SAMPLE_COMMENTS[sample] {
+        sample = (sample + 1) % SAMPLE_COMMENTS.len()
+    }
+    set_sample_comment(mut editor, SAMPLE_COMMENTS[sample], services.now.monotonic)?
+    if was_visual {
+        let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
+        go_to_comment_line(mut editor, start)
+    }
+    let scope = if start == end { "line ${start + 1}" } else { "lines ${start + 1}–${end + 1}" }
+    let message = "sample comment · $scope · Space C replace · Space X clear"
+    set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+}
+
+/// The selected lines, those of the comment that starts here, or the cursor's line.
+priv fn comment_target_lines(editor: Editor) -> (u64, u64) {
+    if editor.input.mode is .Visual | .VisualLine && editor.selection.selection is .Some(selected) {
+        return (std.num.min(selected.y0, selected.y1), std.num.max(selected.y0, selected.y1))
+    }
+    let line = buffer_line(editor.screen)
+    if comment_index_on_line(editor, line) is .Some(index) {
+        return editor.documents.comments.items[index].lines(current_buffer(editor.documents))
+    }
+    (line, line)
+}
+
+priv fn comment_index_on_line(editor: Editor, line: u64) -> Option<u64> {
+    for view in active_comment_projections(editor.documents, editor.screen) {
+        if view.start == line { return .Some(view.index) }
+    }
+    .None
+}
+
+priv fn set_sample_comment(
+    mut editor: Editor,
+    message: str,
+    now: u64
+) needs { std.sys.Random } fails { Error } {
+    let (start, end) = comment_target_lines(editor)
+    let index = active_index(editor.documents)
+    let buffer = editor.documents.buffers[index]
+    let id = buffer.id()
+    editor.documents.comments.items.retain { existing =>
+        existing.anchor.buffer_id != id || existing.origin != .Sample || existing.lines(buffer).0 != start
+    }
+    editor.documents.comments.epoch += 1
+    if editor.documents.comments.items.count({ comment => comment.anchor.buffer_id == id }) >= MAX_BUFFER_COMMENTS {
+        set_legacy_message(mut editor.notifications, .Some(COMMENT_LIMIT_REACHED), now)
+        return
+    }
+    let fresh = fresh_id() catch { error => fail Error { message: "Could not add a comment: $error" } }
+    let comment = make_inline_comment(buffer, fresh, start, end, message.clone(), .Sample)
+    set_active_inline_comment(mut editor.documents, editor.screen, .Some(fresh))
+    editor.documents.comments.push(move comment)
+}
+
+/// Requests that still run stay.
+priv fn clear_inline_comments(mut documents: Documents) {
+    let id = current_buffer(documents).id()
+    documents.comments.items.retain { comment =>
+        comment.anchor.buffer_id != id || comment.origin is .Activity { .. }
+    }
+    documents.comments.selections.retain { place, _ => place.1 != id }
+    documents.comments.epoch += 1
+}
+
+priv fn go_to_comment_line(mut editor: Editor, line: u64) needs { red.filetype.Callback } {
+    go_to_text_position(mut editor, red.text.undo.TextPosition.new(line, 0))
+    refresh_action_goal(mut editor)
+}
+
+/// Goes to the next comment of the buffer by line, around the end.
+priv fn navigate_inline_comment(mut editor: Editor, backwards: bool, now: u64) needs { red.filetype.Callback } {
+    let placed = placed_comments(editor.documents.comments, current_buffer(editor.documents))
+    if placed.is_empty() {
+        set_routine_warning(mut editor.notifications, .Some("no inline comments in this buffer"), now)
+        return
+    }
+    let count = placed.len()
+    let line = buffer_line(editor.screen)
+    let here: Option<u64> = if current_comment_index(editor.documents, editor.screen) is .Some(index) {
+        placed.find_index { place => place.index == index }
+    } else { .None }
+    let next = if here is .Some(at) {
+        (if backwards { at + count - 1 } else { at + 1 }) % count
+    } else {
+        // The last one above the cursor, or the first one from its line on.
+        let above = placed.count { place => place.start < line }
+        if backwards { (above + count - 1) % count } else { above % count }
+    }
+    let id = editor.documents.comments.items[placed[next].index].id
+    set_active_inline_comment(mut editor.documents, editor.screen, .Some(id))
+    go_to_comment_line(mut editor, placed[next].start)
+    let message = "comment ${next + 1}/$count · Space v view · Space x dismiss"
+    set_legacy_message(mut editor.notifications, .Some(move message), now)
+}
+
+/// Cycle only the connected overlap group containing the specified item.
+priv fn cycle_overlapping_comment(
+    mut editor: Editor,
+    id: [u8; 16],
+    backwards: bool,
+    now: u64
+) -> Option<[u8; 16]> needs { red.filetype.Callback } {
+    let view = comment_group_with(editor.documents, editor.screen, id)?
+    let count = view.members.len()
+    let position = view.members.find_index({ index => editor.documents.comments.items[index].id == id })?
+    let next = (if backwards { position + count - 1 } else { position + 1 }) % count
+    let comment = editor.documents.comments.items[view.members[next]]
+    let chosen = comment.id
+    let line = comment.lines(current_buffer(editor.documents)).0
+    set_active_inline_comment(mut editor.documents, editor.screen, .Some(chosen))
+    go_to_comment_line(mut editor, line)
+    let message = "inline ${next + 1} of $count here · [i previous · ]i next · Space v open"
+    set_legacy_message(mut editor.notifications, .Some(move message), now)
+    .Some(chosen)
+}
+
+priv fn select_comment_by_id(mut editor: Editor, id: [u8; 16], now: u64) -> bool needs { red.filetype.Callback } {
+    let buffer = current_buffer(editor.documents)
+    let comments: view InlineComments = editor.documents.comments
+    let line: Option<u64> = .None
+    if comments.index_of(id) is .Some(index) && comments.is_shown_in(comments.items[index], buffer.id()) {
+        line = .Some(comments.items[index].lines(buffer).0)
+    }
+    let .Some(start) = line else {
+        set_legacy_message(mut editor.notifications, .Some("inline item is no longer visible"), now)
+        return false
+    }
+    set_active_inline_comment(mut editor.documents, editor.screen, .Some(id))
+    go_to_comment_line(mut editor, start)
+    true
+}
+
+/// Opens the full comment. Those about work open that work instead.
+priv fn open_inline_comment(mut editor: Editor, id: [u8; 16], now: u64) needs { red.filetype.Callback } {
+    if !select_comment_by_id(mut editor, id, now) { return }
+    if comment_reports_work(editor.documents.comments, id) {
+        todo.port<()>("src/editor/inline_comments.rs:1096 open_inline_comment_by_id for work")
+    }
+    show_inline_comment(mut editor, false, now)
+}
+
+/// Opens the short card.
+priv fn focus_inline_comment(mut editor: Editor, id: [u8; 16], now: u64) needs { red.filetype.Callback } {
+    if comment_reports_work(editor.documents.comments, id) {
+        open_inline_comment(mut editor, id, now)
+        return
+    }
+    if select_comment_by_id(mut editor, id, now) { show_inline_comment(mut editor, true, now) }
+}
+
+priv fn comment_reports_work(comments: InlineComments, id: [u8; 16]) -> bool {
+    comments.index_of(id) is .Some(index) && comments.items[index].reports_work()
+}
+
+/// Removes the comment at the cursor and goes to the next one of its group.
+priv fn dismiss_inline_comment(mut editor: Editor, now: u64) needs { red.filetype.Callback } {
+    let .Some(index) = current_comment_index(editor.documents, editor.screen) else {
+        set_routine_warning(mut editor.notifications, .Some("no inline comment at the cursor"), now)
+        return
+    }
+    let removed = editor.documents.comments.items[index].id
+    match editor.documents.comments.items[index].origin {
+        .Activity { .. } => {
+            let message = "inline request retained · Space v to open · Ctrl-c to cancel"
+            set_legacy_message(mut editor.notifications, .Some(message), now)
+            return
+        },
+        .ChangeSummary { .. } | .AgentOutcome { .. } =>
+            todo.port<()>("src/editor/inline_comments.rs:1183 dismiss_inline_comment in the history"),
+        _ => {},
+    }
+    let next: Option<[u8; 16]> = .None
+    if comment_group_with(editor.documents, editor.screen, removed) is .Some(view) && view.members.len() > 1 {
+        let assert .Some(position) = view.members.find_index({ member => member == index })
+        next = .Some(editor.documents.comments.items[view.members[(position + 1) % view.members.len()]].id)
+    }
+    let _ = editor.documents.comments.items.try_remove(index)
+    editor.documents.comments.replace_selection(removed, next)
+    // The cursor may have reached this card without an explicit selection.
+    set_active_inline_comment(mut editor.documents, editor.screen, next)
+    if next is .Some(id) && editor.documents.comments.index_of(id) is .Some(shown) {
+        let line = editor.documents.comments.items[shown].lines(current_buffer(editor.documents)).0
+        go_to_comment_line(mut editor, line)
+    }
+}
+
+/// What a click on a box does. The arrows of the pager turn to the next comment, its count lists them.
+priv fn comment_click_action(editor: Editor, row: InlineCommentRow, content_x: u64) -> Option<red.config.Action> {
+    if content_x < row.text_offset { return .None }
+    let column = content_x - row.text_offset
+    let text = row.content.text()
+    if column >= red.text.unicode_utils.display_width(text) { return .None }
+    for view in active_comment_projections(editor.documents, editor.screen) {
+        if view.start != row.line { continue }
+        let id = editor.documents.comments.items[view.index].id
+        if row.starts_connection && view.members.len() > 1 {
+            let pager = InlinePager.new(view.ordinal, view.members.len(), editor.settings.config.window_borders_ascii)
+            if pager.direction_at(text, column) is .Some(backwards) {
+                return .Some(.Agent(.NavigateOverlappingInlineComment { id, backwards, open: false }))
+            }
+            if column < red.text.unicode_utils.display_width(pager.text) {
+                return .Some(.Agent(.ChooseInlineComment(id)))
+            }
+        }
+        return .Some(.Agent(.FocusInlineComment(id)))
+    }
+    .None
+}

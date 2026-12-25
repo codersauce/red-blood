@@ -1,0 +1,171 @@
+// The popup that shows a comment in full, and the list of those that overlap. From src/editor/inline_comments.rs.
+namespace red.editor
+
+// What the short popup shows of the comment, and of the request it answers.
+priv const CARD_MESSAGE_CHARACTERS: u64 = 240
+priv const CARD_PROVENANCE_CHARACTERS: u64 = 120
+
+/// Opens the comment at the cursor. The compact one leaves the cursor in the text's place, with a snippet.
+priv fn show_inline_comment(
+    mut editor: Editor,
+    compact: bool,
+    now: u64
+) needs { red.filetype.Callback } {
+    // Source layout must be settled before deriving terminal coordinates.
+    let _ = check_editor_bounds(mut editor)
+    let .Some(index) = current_comment_index(editor.documents, editor.screen) else {
+        set_routine_warning(mut editor.notifications, .Some("no inline comment at the cursor"), now)
+        return
+    }
+    let comment = editor.documents.comments.items[index]
+    let id = comment.id
+    let text = comment_popup_text(comment, current_buffer(editor.documents), compact)
+    let has_discussion = comment.origin is .Assist { .. } | .HistoryPreview { .. }
+    let navigation = current_inline_navigation(editor.documents, editor.screen)
+    let label = if navigation is .Some((_, ordinal, count)) { "Inline $ordinal of $count" } else { "Inline comment" }
+
+    let overlay = comment_overlay_layout(mut editor, id)
+    let popup = red.ui.HoverInfo.for_view(anchored_view(mut editor), move text, .Plaintext, [], .None).with_label(move label)
+    if overlay is .Some(layout) { popup = (move popup).with_inline_source(id, layout) }
+    if compact {
+        popup = (move popup).with_inline_card(id)
+            .with_shortcut(std.text.Char('v'), "full comment", .Agent(.OpenInlineComment(id)))
+    }
+    popup = (move popup).with_shortcut(std.text.Char('x'), "dismiss", .Agent(.DismissInlineCommentById(id)))
+    if has_discussion {
+        popup = (move popup)
+            .with_shortcut(std.text.Char('i'), "ask inline", .Agent(.AskInlineComment { id, in_agent: false }))
+            .with_shortcut(std.text.Char('A'), "ask Agent", .Agent(.AskInlineComment { id, in_agent: true }))
+            .with_shortcut(std.text.Char('r'), "refine discussion", .Agent(.RefineInlineComment(id)))
+            .with_shortcut(std.text.Char('d'), "resolve discussion", .Agent(.ResolveInlineComment(id)))
+    }
+    if navigation.is_some() {
+        popup = (move popup).with_inline_navigation(id)
+            .with_shortcut(std.text.Char('c'), "choose inline", .Agent(.ChooseInlineComment(id)))
+    }
+    editor.dialogs.current_dialog = .Some(.Hover(move popup))
+}
+
+priv fn comment_popup_text(comment: InlineComment, buffer: red.text.buffer.Buffer, compact: bool) -> str {
+    let (start, end) = comment.lines(buffer)
+    let provenance = comment_provenance(comment.origin)
+    let message: view str = comment.message
+    if compact {
+        provenance = shortened(provenance, CARD_PROVENANCE_CHARACTERS)
+        return "Lines ${start + 1}–${end + 1}${outdated_label(comment)}\n$provenance\n\n${shortened(message, CARD_MESSAGE_CHARACTERS)}"
+    }
+    "Lines ${start + 1}–${end + 1}${outdated_label(comment)}\n$provenance\n\n$message"
+}
+
+priv fn outdated_label(comment: InlineComment) -> str { if comment.stale { " · outdated" } else { "" } }
+
+priv fn shortened(text: str, limit: u64) -> str {
+    let part = red.text.unicode_utils.truncate_chars(text, limit)
+    if part.len() < text.len() { "$part…" } else { part.to_owned() }
+}
+
+/// Once the history of inline requests is ported, one that it still has shows what the user asked instead.
+priv fn comment_provenance(origin: InlineCommentOrigin) -> str {
+    match origin {
+        .Sample => "sample",
+        .Activity { .. } => "inline activity",
+        .ChangeSummary { .. } => "inline changes",
+        .AgentOutcome { .. } => "Agent changes",
+        .AgentAnnotation { turn_id, .. } => "Agent annotation · turn $turn_id",
+        .HistoryPreview { .. } => "history preview",
+        .Assist { session_id, request_id, .. } => "inline assist · session $session_id · request $request_id",
+    }
+}
+
+/// Beside the lines of the comment and its box, without covering them.
+priv fn comment_overlay_layout(
+    mut editor: Editor,
+    id: [u8; 16]
+) -> Option<red.ui.OverlayLayout> needs { red.filetype.Callback } {
+    let comment = editor.documents.comments.items[editor.documents.comments.index_of(id)?]
+    let active = editor.screen.window_manager.active_window()?
+    let buffer = editor.documents.buffers[buffer_index(editor.documents, active.buffer_id)?]
+    if buffer.id() != comment.anchor.buffer_id || comment.detached { return .None }
+    let (start, end) = comment.lines(buffer)
+    let window_id = active.id
+
+    let place = editor.buffer_to_window_coords(window_id, 0, start)
+    let pane = window(editor.screen)
+    let rows = prepared_rows(editor.markdown, pane, current_buffer(editor.documents))
+    let painted = layout_for_window(
+        editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout, pane, rows
+    )
+    let lines: Option<(u64, u64)> = .None
+    for segment in painted.rows {
+        if segment.line >= start && segment.line <= end { lines = .Some(wider(lines, segment.row)) }
+    }
+    let box: Option<(u64, u64)> = .None
+    for row in painted.inline_comments {
+        if row.line == start { box = .Some(wider(box, row.row)) }
+    }
+
+    let top = pane.position.y + window_content_top(editor.documents, pane)
+    let source = lines.map { move range => (top + range.0, top + range.1) }
+    let card = box.map { move range => (top + range.0, top + range.1) }
+    let avoided: Option<(u64, u64)> = if card is .Some(inner) && source is .Some(outer) {
+        .Some((std.num.min(inner.0, outer.0), std.num.max(inner.1, outer.1)))
+    } else if card.is_some() { card } else { source }
+    let anchor = if place is .Some((x, y)) { (window_to_terminal_x(pane, x), top + y) }
+        else { (pane.position.x + 1, if source is .Some(range) { range.0 } else { top }) }
+    .Some(red.ui.OverlayLayout {
+        viewport: red.ui.ScreenRect {
+            x: pane.position.x, y: top, width: pane.inner_width(),
+            height: window_content_height(editor.documents, pane)
+        },
+        anchor, avoid_rows: avoided, protected_rows: card
+    })
+}
+
+priv fn wider(range: Option<(u64, u64)>, row: u64) -> (u64, u64) {
+    if range is .Some((first, _)) { (first, row) } else { (row, row) }
+}
+
+/// An open popup stays with its comment when the text or the window changes.
+priv fn follow_comment_dialog(mut editor: Editor) -> bool needs { red.filetype.Callback } {
+    let .Some(.Hover(popup)) = editor.dialogs.current_dialog else { return false }
+    let .Some(id) = popup.inline_comment_id() else { return false }
+    let .Some(layout) = comment_overlay_layout(mut editor, id) else { return false }
+    let assert .Some(.Hover(open)) = editor.dialogs.current_dialog.take()
+    editor.dialogs.current_dialog = .Some(.Hover((move open).update_overlay_layout(layout)))
+    true
+}
+
+/// Lists the comments that share lines with this one.
+priv fn choose_inline_comment(mut editor: Editor, id: [u8; 16], services: Services) needs { ActionServices } {
+    let .Some(view) = comment_group_with(editor.documents, editor.screen, id) else { return }
+    let items: Vec<red.config.PickerItem> = []
+    let actions: std.BTreeMap<str, red.config.Action> = std.BTreeMap.new()
+    for index in view.members {
+        let comment = editor.documents.comments.items[index]
+        let (start, end) = comment.lines(current_buffer(editor.documents))
+        let name = comment_id_text(comment.id)
+        items.push(red.config.PickerItem {
+            id: name.clone(), label: comment_headline(comment.message), annotation: .Some("${start + 1}–${end + 1}")
+        })
+        actions.insert(move name, .Agent(.FocusInlineComment(comment.id)))
+    }
+    release_current_dialog_callbacks(mut editor, services)
+    let selection = picker_selection(mut editor.dialogs, move actions, "inline item is no longer visible")
+    let picker = red.ui.Picker.builder().title("Inline items here").structured_items(move items)
+        .content_sized(76, 8).placeholder("Find an inline item").initial_selection(comment_id_text(id))
+        .select_action(.Editor(selection.route)).build(editor_picker_view(editor, services))
+    editor.dialogs.picker = .Some(PickerContext { selection: .Some(move selection) })
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+/// The first line that says something.
+priv fn comment_headline(message: str) -> str {
+    for line in message.lines() {
+        if !line.trim().is_empty() { return red.text.unicode_utils.truncate_chars(line, 180).to_owned() }
+    }
+    "Inline item"
+}
+
+priv fn comment_id_text(id: [u8; 16]) -> str {
+    std.Uuid { hi: std.bytes.load_u64_be(id, 0), lo: std.bytes.load_u64_be(id, 8) }.text()
+}

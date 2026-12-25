@@ -1,0 +1,258 @@
+// Session-local annotations and their place in the text. From src/editor/inline_comments.rs.
+namespace red.editor
+
+/// Who wrote a comment. The history of inline requests finds its comments by it.
+@derive(Eq, Show)
+pub enum InlineCommentOrigin {
+    Sample
+    Activity { group_id: str }
+    ChangeSummary { request_id: str }
+    AgentOutcome {
+        request_id: str
+        file: str
+    }
+    AgentAnnotation {
+        session_id: str
+        turn_id: str
+    }
+    HistoryPreview {
+        request_id: str
+        comment_index: u64
+    }
+    Assist {
+        group_id: str
+        session_id: str
+        request_id: str
+        comment_index: u64
+    }
+}
+
+/// A comment covers whole lines, from that of the first anchor to that of the last.
+pub struct InlineComment {
+    priv id: [u8; 16]
+    priv anchor: EditAnchor
+    priv end_anchor: EditAnchor
+    priv message: str
+    priv origin: InlineCommentOrigin
+    priv stale: bool = false
+    priv detached: bool = false
+    /// Of the lines it was written about. None if they are too long to check.
+    priv expected_fingerprint: Option<[u8; 32]>
+}
+
+/// They take room in the text and in the gutter, so whoever lays out a window needs them.
+pub struct InlineComments {
+    priv items: Vec<InlineComment> = []
+    /// The one that a window shows where several overlap.
+    priv selections: Map<(red.editing.window.WindowId, red.text.buffer.BufferId), [u8; 16]> = Map.new()
+    /// The browser of old requests shows only its own previews.
+    priv browsing_history: bool = false
+    /// Grows with every change, so that no layout from before is used again.
+    priv epoch: u64 = 0
+}
+
+/// One note of an inline request. The lines count from the first one of the request.
+priv struct InlineCommentInput {
+    priv start_line: u64
+    priv end_line: Option<u64>
+    priv message: str
+}
+
+priv const MAX_BUFFER_COMMENTS: u64 = 256
+priv const MAX_FINGERPRINT_BYTES: u64 = 256 * 1024
+priv const COMMENT_LIMIT_REACHED: str = "inline comment limit reached; dismiss existing comments first"
+
+priv fn no_inline_comments() -> InlineComments { InlineComments {} }
+
+priv fn make_inline_comment(
+    buffer: red.text.buffer.Buffer,
+    id: [u8; 16],
+    start: u64,
+    end: u64,
+    move message: str,
+    move origin: InlineCommentOrigin
+) -> InlineComment {
+    let last = buffer.navigable_line_count().saturating_sub(1)
+    let first = std.num.min(start, last)
+    let final = std.num.min(std.num.max(end, first), last)
+    InlineComment {
+        id, anchor: comment_anchor(buffer, first), end_anchor: comment_anchor(buffer, final),
+        message: move message, origin: move origin, expected_fingerprint: comment_fingerprint(buffer, first, final)
+    }
+}
+
+priv fn comment_anchor(buffer: red.text.buffer.Buffer, line: u64) -> EditAnchor {
+    let position = red.text.undo.TextPosition.new(line, 0)
+    EditAnchor {
+        buffer_id: buffer.id(), file: buffer.file.clone(), char_index: buffer.position_to_char_idx(position),
+        fallback: position, affinity: .Right
+    }
+}
+
+/// The lines from `start` through `end`, unless that takes too long.
+priv fn comment_fingerprint(buffer: red.text.buffer.Buffer, start: u64, end: u64) -> Option<[u8; 32]> {
+    let after = end.saturating_add(1)
+    if buffer.line_range_byte_len(start, after) > MAX_FINGERPRINT_BYTES { return .None }
+    let digest = std.crypto.Sha256.new()
+    digest.update(buffer.line_range_contents(start, after))
+    .Some(digest.finish())
+}
+
+/// The first and the last line.
+pub fn InlineComment.lines(comment: InlineComment, buffer: red.text.buffer.Buffer) -> (u64, u64) {
+    let last = buffer.navigable_line_count().saturating_sub(1)
+    let start = std.num.min(buffer.char_idx_to_position(comment.anchor.char_index).line, last)
+    let end = std.num.min(buffer.char_idx_to_position(comment.end_anchor.char_index).line, last)
+    (start, std.num.max(start, end))
+}
+
+pub fn InlineComment.belongs_to(comment: InlineComment, group: str) -> bool {
+    comment.origin is .Assist { group_id, .. } && group_id == group
+}
+
+/// Requests, summaries and outcomes say what happened, so they stay true when the text changes.
+pub fn InlineComment.reports_work(comment: InlineComment) -> bool {
+    comment.origin is .Activity { .. } | .ChangeSummary { .. } | .AgentOutcome { .. }
+}
+
+pub fn InlineComment.refresh_staleness(mut comment: InlineComment, buffer: red.text.buffer.Buffer) {
+    if comment.reports_work() { return }
+    let (start, end) = comment.lines(buffer)
+    comment.stale = comment.expected_fingerprint.is_none()
+        || comment_fingerprint(buffer, start, end) != comment.expected_fingerprint
+}
+
+pub fn InlineComments.is_visible(comments: InlineComments, comment: InlineComment) -> bool {
+    !comment.detached && (comment.origin is .HistoryPreview { .. }) == comments.browsing_history
+}
+
+pub fn InlineComments.is_shown_in(
+    comments: InlineComments,
+    comment: InlineComment,
+    buffer: red.text.buffer.BufferId
+) -> bool {
+    comment.anchor.buffer_id == buffer && comments.is_visible(comment)
+}
+
+pub fn InlineComments.index_of(comments: InlineComments, id: [u8; 16]) -> Option<u64> {
+    comments.items.find_index { comment => comment.id == id }
+}
+
+pub fn InlineComments.selection(
+    comments: InlineComments,
+    window: red.editing.window.WindowId,
+    buffer: red.text.buffer.BufferId
+) -> Option<[u8; 16]> {
+    comments.selections.lookup((window, buffer))
+}
+
+pub fn InlineComments.select(
+    mut comments: InlineComments,
+    window: red.editing.window.WindowId,
+    buffer: red.text.buffer.BufferId,
+    id: Option<[u8; 16]>
+) {
+    if id is .Some(chosen) {
+        comments.selections.insert((window, buffer), chosen)
+    } else { let _ = comments.selections.remove((window, buffer)) }
+    comments.epoch += 1
+}
+
+/// Retarget every pane reading a removed item, without changing other panes.
+pub fn InlineComments.replace_selection(mut comments: InlineComments, removed: [u8; 16], next: Option<[u8; 16]>) {
+    comments.epoch += 1
+    if next is .Some(chosen) {
+        comments.selections.for_each_mut { _, selected => if selected == removed { selected = chosen } }
+    } else { comments.selections.retain { _, selected => selected != removed } }
+}
+
+pub fn InlineComments.push(mut comments: InlineComments, move comment: InlineComment) {
+    comments.items.push(move comment)
+    comments.epoch += 1
+}
+
+priv fn has_inline_comments(documents: Documents, buffer: red.text.buffer.BufferId) -> bool {
+    documents.comments.items.any { comment => documents.comments.is_shown_in(comment, buffer) }
+}
+
+/// A closed buffer takes its comments with it.
+priv fn forget_buffer_comments(mut comments: InlineComments, buffer: red.text.buffer.BufferId) {
+    if comments.items.is_empty() { return }
+    comments.items.retain { comment => comment.anchor.buffer_id != buffer }
+    comments.epoch += 1
+}
+
+/// Drops the selections of windows and buffers that are gone.
+priv fn prune_comment_selections(mut documents: Documents, screen: Screen) {
+    if documents.comments.selections.is_empty() { return }
+    let open = [buffer.id() for buffer in documents.buffers]
+    documents.comments.selections.retain { place, _ =>
+        screen.window_manager.window(place.0).is_some() && open.contains(place.1)
+    }
+}
+
+/// Whether another group of notes fits into the buffer. Those it replaces don't count, nor does what red writes itself.
+priv fn check_comment_capacity(
+    comments: InlineComments,
+    buffer: red.text.buffer.BufferId,
+    group: str,
+    count: u64
+) fails { Error } {
+    let retained = comments.items.count { comment =>
+        comment.anchor.buffer_id == buffer && !comment.belongs_to(group) && !comment.reports_work()
+            && !(comment.origin is .HistoryPreview { .. })
+    }
+    if retained.saturating_add(count) > MAX_BUFFER_COMMENTS { fail Error { message: COMMENT_LIMIT_REACHED } }
+}
+
+/// Publish annotations without changing the active buffer or current item. Returns the first of them.
+priv fn replace_comment_group(
+    mut documents: Documents,
+    buffer_index: u64,
+    group: str,
+    session: str,
+    request: str,
+    start_line: u64,
+    notes: [InlineCommentInput]
+) -> Option<[u8; 16]> needs { std.sys.Random } fails { std.os.Errno } {
+    let buffer = documents.buffers[buffer_index]
+    let added: Vec<InlineComment> = []
+    for i in 0..notes.len() {
+        let note = notes[i]
+        let origin = InlineCommentOrigin.Assist {
+            group_id: group.clone(), session_id: session.clone(), request_id: request.clone(), comment_index: i
+        }
+        added.push(make_inline_comment(
+            buffer, fresh_id()?, start_line + note.start_line - 1,
+            start_line + (note.end_line ?? note.start_line) - 1, note.message.clone(), move origin
+        ))
+    }
+
+    let first: Option<[u8; 16]> = if added.is_empty() { .None } else { .Some(added[0].id) }
+    let moves: Vec<([u8; 16], Option<[u8; 16]>)> = []
+    for comment in documents.comments.items {
+        match comment.origin {
+            .Assist { group_id, comment_index, .. } if group_id == group => {
+                let next: Option<[u8; 16]> = if comment_index < added.len() { .Some(added[comment_index].id) } else { first }
+                moves.push((comment.id, next))
+            },
+            .Activity { group_id } if group_id == group => moves.push((comment.id, .Some(first ?? comment.id))),
+            _ => {},
+        }
+    }
+    for (removed, next) in moves { documents.comments.replace_selection(removed, next) }
+    remove_comment_group(mut documents.comments, group)
+    for comment in move added { documents.comments.push(move comment) }
+    first
+}
+
+priv fn comment_group_count(comments: InlineComments, group: str) -> u64 {
+    comments.items.count { comment => comment.belongs_to(group) }
+}
+
+priv fn remove_comment_group(mut comments: InlineComments, group: str) {
+    let removed = [comment.id for comment in comments.items if comment.belongs_to(group)]
+    comments.items.retain { comment => !comment.belongs_to(group) }
+    comments.selections.retain { _, id => !removed.contains(id) }
+    comments.epoch += 1
+}
