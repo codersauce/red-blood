@@ -243,6 +243,7 @@ The seeds are those of `tools/compare-keys --edit`, with the shortest known keys
 | What | Seeds | Keys | Rust red | Port | Cause |
 |---|---|---|---|---|---|
 | Cursor or sideways scrolling after `gv` | 70146, 70167, 70272, 70341, 70459, 70469, 70482, 70531, 70544 | `v U g v` on the last word of a line | also selects the line break | selects the word | On purpose, as in Neovim (`BUGS.md`) |
+| The `>` mark in `tools/compare-sessions` | 9, 17 | `U`, `~` or `r` over a selection | is one character further | stays on the last character | On purpose, the same difference as in the row above. Without that one condition in `red/editor/edit/anchors.blood`, seeds 9 to 17 are all equal |
 | `skipcol` after `O` or Enter | 70216, 70253 | `o Escape 312a) Escape O`, window 30 by 9, `scrolloff` 99 | the first line starts in its middle | it starts at its beginning | On purpose (`BUGS.md`) |
 | `skipcol` after `0`, `^` or `$` | 70274, 70342, 70381, 70586 | `0` in a partly scrolled line | keeps the offset | goes back to the start | Known since 3b, see `PLAN.md` |
 
