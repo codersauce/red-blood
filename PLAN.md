@@ -353,6 +353,7 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - If two buffers have the same file, a save writes the right one, but without formatting it. Rust red can write the other one's text (`BUGS.md`).
 - `:wqa` doesn't quit if a file couldn't be written, also if the buffer looks saved again without the spaces at its line ends.
 - If you type on right after `:w`, before red has found out that a new file has no server, what you typed is saved, too.
+- `V}gq` that ends on an empty line leaves the cursor one line lower than in Rust red, as Neovim does.
 - Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red, and in the status line also the project folder of a file outside of Git.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.
 
