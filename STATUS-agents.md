@@ -30,7 +30,7 @@ On branch `phase-10-claude-trust` in `~/code/red-port.agents`, with `main` ad405
 
 The limit is 16 ms. In the last case red searches the whole text for each request after every edit, as Rust red does. Rust red isn't measured. If it ever matters, one search per pause in typing would do.
 
-**Next:** Claude's real question in a terminal, shown and cancelled. Both programs have finished their task in the live test, so red no longer says "Not ported yet: agents" at the start.
+**Next:** the PR for part 20. Both programs have finished their task in the live test, so red no longer says "Not ported yet: agents" at the start.
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -68,7 +68,7 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
 1. Part 20: all of `check-editor` and `check-sessions` on the second Mac, then a PR to `main`, and tell Port core.
-2. Copy the program from the second Mac (`port/big/.jobs/red-claude-trust`), show Claude's question in `.blood/live-agents/project`, and cancel it. Never answer yes.
+2. Claude's real question was shown and cancelled. Never answer it with yes. For another try, take a new repository outside of the port's folders, send one key at a time, and look before Enter.
 3. `red/config/later.blood` is gone, because "Agents" was the last entry.
 4. Measure keys with drawing in a file with many notes (`ssh m3pro port/run --alone`). For every key red computes the lines of all notes several times, as Rust red does. The walk 61 needs 0.9 seconds of CPU for that, the others 0.1 to 0.4.
 5. From `CATCHUP.md`:
@@ -112,9 +112,14 @@ Not tested: native Codex, which is the default. It asks for trust, and Codex may
 
 Inline requests go to Codex with this setting too, so they weren't tried again.
 
-**In a folder that isn't trusted:** red refused the first prompt, and nothing was sent. Rust red lets Claude Code ask its own question there. That was missing in the port, and is part 20 now. Still to do with the real program: show the question and cancel it. The user alone answers it with yes.
+**Claude's own question about trust (part 20, tried with the program of 863f5528).** It was missing in the port until the live test. Tried in a new repository in a temporary folder, for a conversation that goes on and for a new one:
 
-**In a worktree red refuses as well,** although Claude Code itself runs there without asking. Claude has an entry for the main checkout only (the adviser looked), and red looks from the folder up to the first `.git`, which is the worktree itself. Rust red has the same rule (`workspace_trusted` in `src/claude/launch.rs`), and its bug session knows. The port keeps the rule until that's decided.
+- "Trust this folder?" appears on red's terminal, with "No, exit" selected. After Escape red is back, and nothing was sent.
+- **The message is another one than expected.** Claude Code 2.1.358 ends with status 0 after Escape. So red looks at the record again and says "Claude Code has not trusted this workspace. No prompt was sent." The text "Claude Code setup cancelled. No prompt was sent." only comes if Claude ends with an error. Rust red decides by the same status.
+- Nobody has answered yes with the real program. `claude_setup` in `tools/check-editor` does that with a stand-in.
+- With an empty record, red asks in a folder outside of any repository too, so its check doesn't say yes too easily. With the user's record it didn't ask there, in two new folders. Something above them must be trusted.
+
+**A dead end in worktrees, in Rust red as well.** In a folder below this worktree, Claude Code ran `/exit` without a question, because it goes by the main checkout. red looks from the folder up to the first `.git`, finds no entry in the worktree, and refuses. So nobody gets past that inside red. The adviser found that Claude has an entry for the main checkout only, and has told Rust red's bug session. The port keeps the rule (`workspace_trusted` in `src/claude/launch.rs`) until that's decided.
 
 ## The split
 
