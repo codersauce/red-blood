@@ -1,0 +1,115 @@
+# Red's terminals in Blood: what they need, and the plan
+
+Written 2026-12-25 by Port terminals, before the pin. Read from Rust red `1fee481a7` (`origin/main`). Rows W26, W36 and W37 of `CATCHUP.md`. **No product code exists yet. It starts when the plan is approved and the pin is there.**
+
+## What the trials showed
+
+`probes/ghosttyprobe/run.sh` runs both on macOS arm64. The library and the system calls work for us there. **Linux hasn't been tried.** It needs Zig, which only the CI may have.
+
+| Question | Answer |
+|---|---|
+| Can Blood call the library? | Yes. The same steps through Blood and through red's own Rust crate print the same 220 lines: cells, colors, wide and combined characters, cursor, wrapped rows, scrolling, resizing, the text with its colors, answers to a program's questions, keys, mouse, paste, errors |
+| Does anything leak? | `leaks` found 0 after 2,000 terminals were opened, drawn and freed |
+| Is it fast enough? | Reading a full screen of 200x50 cells took 0.09 to 0.43 ms, and the library took in 137 to 636 MB/s. This Mac was busy, so these are rough, and there's no comparison with Rust red yet |
+| Can Blood start a shell in a terminal of its own? | Yes, with `posix_spawn` and no C code: own session, controlling terminal, size, the group in front, Ctrl-C, exit code. Ten runs at once all printed the same |
+| Can a worker wait for it with Blood's poller? | Yes, for output and for the end. Writing to a program that never reads fails at once instead of waiting |
+
+Three things to remember from them:
+
+- **Reset the signals.** A program inherits which signals red ignores. If red was started in the background, Ctrl-C did nothing in its terminals. `portable-pty` resets six signals, so the port has to as well.
+- **Turn off the palette in the text with colors.** The library puts all 256 colors in front unless told otherwise. The Rust crate always tells it.
+- **Ctrl-C right after a program starts can get lost,** in the shell itself. Tests have to wait until the program says it's ready.
+
+## 1. What red uses from the C library
+
+Only `session.rs` and `keys.rs` touch Ghostty, with about 60 functions. Results are numbers: 0 is fine, -1 out of memory, -2 invalid value, -3 not enough room (and how much is needed), -4 no value.
+
+| Group | Functions (`ghostty_…`) | Who owns it, who frees it |
+|---|---|---|
+| Terminal | `terminal_new`, `_free`, `_vt_write`, `_resize`, `_scroll_viewport`, `_get`, `_set`, `_grid_ref`, `_grid_ref_track` | We own it. `_vt_write` can't fail. The title from `_get` is only borrowed until the next write, so we copy it |
+| A place in the text | `grid_ref_row`, `_cell`, `_graphemes`, `row_get`, `cell_get` | Borrowed, and only valid until the terminal changes. Never kept |
+| A place that moves along | `tracked_grid_ref_snapshot`, `_point`, `_free` | We own it. It may outlive the terminal and then has no value |
+| Drawing | `render_state_new`, `_free`, `_update`, `_clean`, `_get`, and the same for `row_iterator` and `row_cells` | We own three handles for each terminal and use them again for every frame |
+| Text with colors | `formatter_terminal_new`, `_free`, `_set`, `_format_buf` | We own it. It reads the terminal, so it goes first. We bring the buffer, so there's no memory from C to free |
+| Keys | `key_encoder_*` (5), `key_event_*` (8) | We own both. The event borrows its text, so the text has to live until `_encode` |
+| Mouse, focus, paste | `mouse_encoder_*` (5), `mouse_event_*` (7), `focus_encode`, `paste_encode` | We own encoder and event. `paste_encode` changes its input, so it gets a copy |
+
+**Structs:** `Point`, `ScrollViewport`, `GridRef`, `Style`, `Cursor`, `ColorRgb`, `Mode`, `Position`, the mouse sizes, `Buffer` and `Selection`. As `@repr(C)` in Blood. A test compares their sizes and offsets with those of the C compiler, so a wrong one can't go unnoticed. Two need a few lines of C, because Blood has no address of a buffer to put into a struct.
+
+**Callbacks:** nine, all during `vt_write` or `resize` and on the same thread: answers to the program, title, progress, "hold the picture", clipboard, version, size, light or dark, and device attributes. They may not write to the same terminal, and their data is gone afterwards.
+
+- **C never calls into Blood.** A small C file of our own puts what happened into a list, and Blood takes it out after each write. Red's Rust crate does the same. So no Blood code can stop in the middle of a C call.
+
+**Ownership in Blood:** one `linear struct` for each kind of handle, so the compiler finds a forgotten or a second free. A terminal stays on the editor's thread.
+
+**Instead of the other Rust packages:** `portable-pty` becomes our own code on `posix_spawn` and a few system calls (`posix_openpt`, `tcgetpgrp`, `tcgetattr`, `killpg`, and `proc_pidinfo` or `/proc`). Blood's own `pty` package can't tell which program is in front. `fragile` isn't needed. The one use of `shlex` is a short function. **No new dependency.**
+
+## 2. Areas and sizes
+
+About 9,500 lines of Rust in files of their own, 1,800 in other files (with some tests in them), and 4,800 in test files. That's more than the 11,000 we expected, mostly because of `agent_watch.rs` and the tests.
+
+| | Area | Rust | Its test files | Needs | Who |
+|---|---|---|---|---|---|
+| A | **Library:** `pkg/ghostty` with the C file, the fetch script, CI | new | the trial | – | Port terminals |
+| B | **Colors, keys, input queue:** `sgr.rs`, `keys.rs`, `input.rs`, `mod.rs` | 755 | in the files | signatures | Astra |
+| C | **Starting and ending programs:** the process half of `session.rs` | ~700 | 870, with D | signatures | Ada |
+| D | **The screen:** the other half of `session.rs` | ~950 | see C | A, B | Ada |
+| E | **The user's windows:** `terminal_windows.rs`, `window.rs`, `:qa`, saved sessions | 1,887 | 833 | D, C for real programs | Astra, Ada for closing and quitting |
+| F | **Watching the agent's commands:** `agent_watch.rs`, `watch_effects.rs` | 1,453 | 577 | D | Astra |
+| G | **The agent's terminals:** `agent_terminals.rs`, `terminal_control.rs`, `agent_tools/terminal.rs` | 2,186 | 1,216 | D, E's windows, F | Astra |
+| H | **Codex and Claude Code:** `codex/terminal.rs`, `claude/terminal.rs` and their hooks | 675 | 604 | signatures | Ada, because it decides what may run |
+| I | **Terminals shared with the agent,** with W36 | 938 | 664 | C, E, G | Ada |
+| J | **The end:** `--self-check` and licences (W37), whole-program checks, speed | 150 | – | all | Port terminals |
+
+**Order:**
+
+1. **Before any area:** the trial on Linux (question 1). It's the biggest unknown.
+2. **Recordings,** and all signatures in one step by Ada, reviewed line by line.
+3. **Side by side:** A, B, C and H. They share no files.
+4. **D.** Everything visible waits for it.
+5. **Side by side:** E and F, in jobs of up to 450 lines.
+6. **G, then I.**
+7. **J.**
+
+E, G and I touch files that other sessions use: `run_loop`, `actions/windows`, `rendering/frame`, the session snapshot and the agent's service. I take those edits myself, in small commits, and list the files in `STATUS-terminals.md` first. Flare needs E and G.
+
+**The beta stays free of it.** `red` only starts to depend on `pkg/ghostty` after the beta. Until then nobody else has to fetch the library, and `Later.Terminals` stays in the list.
+
+## 3. Which checks prove it
+
+| Check | What it compares | State |
+|---|---|---|
+| **Screens** (new recorder part) | Bytes in, then rows, colors, cursor, title, answers, text with colors, and what each key sends. Fixed cases and random bytes, cut at random places. From Rust red | to build, first |
+| **Translated tests** | The 4,800 lines of tests, before the code they check | to do |
+| **Recorded sessions with terminals** (new inputs in the recorder) | The whole editor after every key: windows, focus, text, messages, titles | to build |
+| `tools/compare-keys --terminals` | Random keys with terminals open, in both versions | new option |
+| `tools/check-editor` | Real shells in the finished program: open, type, resize, freeze, quit, `:qa!`. No program is left behind, also after a crash or a hangup | new checks |
+| `tools/check-sessions` | A program goes on while nobody is attached, and shows its current screen after coming back | new check |
+| `tools/crash-red` | Terminals among the random keys. Afterwards no shell is left, and no terminal is in the saved session | new keys |
+| Memory | Open and close 1,000 terminals, with and without programs: no leak, no open file left | like `pkg/lua/check-memory` |
+| Speed | A program that prints a lot, typing in a shell, and typing in a file while another terminal prints, against Rust red on the second Mac | new scenarios |
+
+The recordings of the pin come from a build of red without the option `terminal`, as decided. Terminals get their own files from a second build with it, so none of the existing ones change.
+
+## 4. How terminals become repeatable
+
+Real programs depend on the clock, the system and the shell's version. So most checks don't use any:
+
+1. **No program, only its bytes.** Rust red can already show a program that runs elsewhere, for commands in Codex's sandbox. The recorder uses that for every terminal: `Output`, `Exits` and `Front` (which program is in front, in which folder) become inputs of a recording, in exactly these pieces. What red sends to the program is part of the result. The port plays the same. This covers D to G and most of I.
+2. **A clock that only moves when the recording says so.** The recorder has one (`Wait`). The terminal code reads the time in about 40 places, and the agent's half already takes it as an argument. In the port, everything gets `now` as an argument. That settles the limits of 6, 15, 200 and 500 ms and 2 s, and the animations.
+3. **A stand-in program for C.** It does one thing at a time when told to, through a pipe of its own, and says when it's done: print, read, change modes, start a child, ignore a hangup, end. Tests wait for its word, never for a time.
+4. **Real shells only where the shell is the point:** `sh`, `bash`, `zsh` and `fish` with an empty home and a fixed prompt. These tests compare the end state and wait for a condition with a generous limit. A shell that's missing counts as skipped, and the test says so.
+
+**A check has to be able to fail.** Rust red plays its own recordings again, twice in a row and on a busy machine. Each kind of recording also gets one that's wrong on purpose. The trial did that by itself: it found the 256 colors.
+
+## 5. Risks
+
+- **Linux is untested.** Same calls, but a closed terminal reports an error there instead of an end, and the library comes from another compiler.
+- **Ending programs.** A mistake leaves shells running or ends the wrong one. C and closing in E get a second review by Ada, and the checks look at real processes.
+- **Rights.** H and I decide what an agent may run and see. Their tests come first, and Ada reviews with only the Rust next to it.
+- **Red moves on.** Flare already changed three of these files. I compare again when the pin is named.
+
+## 6. Questions
+
+1. **May the trial run in the CI once, now?** It needs a small job with Zig 0.17.1 on Linux x86-64, through Port core. I recommend it: if the library fails there, the plan changes. The job runs `probes/ghosttyprobe/run.sh`.
+2. **What about Linux arm64?** `tools/check-linux` runs in a container on this Mac, and no Zig may be on the Macs. I recommend that the CI also builds the arm64 library and keeps it as a file, whose SHA-256 goes into our list. The container then only downloads it. Otherwise the container has to leave the terminals out, and only x86-64 gets checked.
