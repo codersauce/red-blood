@@ -8,10 +8,10 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 | | Entry | Who | State |
 |---|---|---|---|
-| 1 | B27, a second window comes up empty | this session | on `audit-core-6` |
+| 1 | B27, a second window comes up empty | this session | on `audit-core-6`. The title row of the panes was missing there as well, because restoring threw away the bars of plugins |
 | 2 | B22, suggestions in Markdown | this session | on `audit-core-6` |
 | 3 | B30, false warning about crash recovery | this session, agreed with the first one | on `audit-core-6`, reviewed by Ada |
-| 4 | B31, the view jumps in Markdown | this session | on `audit-core-6`, reviewed by Ada. Jumps, `gv`, undo and searches came after that, and get a second review (`tasks/catchup-jumps-review.md`) |
+| 4 | B31, the view jumps in Markdown | this session | on `audit-core-6`, reviewed by Ada. Jumps, `gv`, undo and searches came after that, and had a second review (`tasks/catchup-jumps-review.md`) |
 | 5 | A8, server and formatter in the status line | this session | on `audit-core-6` |
 | | A8, "agent working" | Port agents write `statusline_agent_activity`, this session shows it | waits for Port agents |
 | 6 | B25, B26, and B33's line in `PLAN.md` | this session | on `audit-core-6` |
@@ -22,7 +22,19 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **`audit-core-6` is the next PR.** It starts at `main` and has all the fixes of `audit-core-5`, which nobody needs any more.
 
-**Left over from B31:** a few motions still count the raw rows in Markdown: `%`, moving by one character across lines, `H`/`M`/`L`, sentences and paragraphs, and `selection.blood`. In a narrow window they may scroll differently than Rust red.
+**Left over from B31:** a few motions still count the raw rows in Markdown: `%`, moving by one character across lines, `H`/`M`/`L`, sentences and paragraphs, and `selection.blood`. In a narrow window they may scroll differently than Rust red. I do them on a branch of their own.
+
+**Random keys against Rust red on 2026-12-24** (`tools/compare-keys`, seeds of `random_run`, the same on `main` and here):
+
+| Texts | Runs | Differ on `main` | Differ here |
+|---|---|---|---|
+| all kinds, `--colors --edit`, from 9000 | 150 | 9 | the same 9 |
+| only Markdown, drawn, moving, from 20000 | 120 | 25 | 8 |
+| only Markdown, drawn, editing, from 30000 | 100 | 19 | 3 |
+
+- Known: the indentation that goes away after `o` and `Up` (`BUGS.md`), in 9035, 9062, 9107, 9143, and probably in 9096 and 30421 too. 9085 is probably `gv` after changing a word, which `PLAN.md` lists.
+- Not looked into, view or cursor in Markdown: 20559, 20923, 20947, 20962, 21062, 21071, 30522, 30769.
+- **For Port syntax,** not looked into, only colors: 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit), 20621 and 20822 (Markdown). All five are on `main` too.
 
 **`audit-core-4` waits:** the lock of `preferences.json` has Rust red's name (W20). Ada's review found that `preferences.json` can lose changes, and most of it was there before (`tasks/catchup-preferences-findings.md` on that branch). I repair that after `phase-7-rest` is on `main`, because both change `storage.blood`. Two more cases from Port plugins belong to it:
 
