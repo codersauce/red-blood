@@ -2,7 +2,10 @@
 
 On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** `phase-7-packages`, PR #8, once its run in the CI is done. One test is expected to fail there, because of `native_install` (question 1).
+**Ready to merge:** nothing yet. PR #8 (`phase-7-packages`) waits for question 1 and for PR #9.
+
+- Its first run failed in nine recorded sessions. Eight of them had the same cause: Rust red hashes the computer's platform into the keys of `language-tools.json`, and the recordings come from a Mac. The replay makes those keys again for the computer that it runs on, and still compares them exactly. That's in 2e1b8993, which I push together with the merge of PR #9.
+- The ninth is `native_install`.
 
 **Merged into `main`:** all of `phase-7` (PR #2, 5ead1e21): panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
@@ -34,6 +37,7 @@ The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `
 ## For the other sessions
 
 - **Second:** `setup_language_server` in `pack_tools/setup.blood` is what your hint can call. The package screens call your `reload_languages`.
+- **Second:** the port opens native grammars with `RTLD_NOW`, Rust red with `RTLD_LAZY` (seen in `native_install`). A grammar that lacks a function is refused at once here, and in Rust red only fails when the function is called.
 - **Fourth:** `state/pickers.blood` and `plugins/{dialogs,requests}.blood` are yours for the composer.
 
 ## For the morning
@@ -78,7 +82,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 ## Questions for you
 
-1. **May the replay leave the system's own words out of one message?** In the recorded session `native_install`, red tries to load a grammar that isn't a library. Its message ends with what macOS says about that, including the full path. A replay runs in another folder, and Linux uses other words, so that part can't match. I'd compare the message up to there, only in this one step. Until you decide, the session counts as not passed.
+1. **May the replay leave the system's own words out of one message?** PR #8 waits for this. In the recorded session `native_install`, red tries to load a grammar that isn't a library. Its message ends with what the system says about that. macOS and Linux use other words, and a replay has no real file there, so that part can't match. I'd compare everything up to there, only in step 7 of this one session. Leaving the whole session out would check less.
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
 
 ## Where it stands
