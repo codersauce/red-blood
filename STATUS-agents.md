@@ -1,14 +1,15 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-rest` in `~/code/red-port.agents`, on top of `main` with PR 12. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 00:00.
+On branch `phase-10-rest` in `~/code/red-port.agents`, on top of `train` (824be6f0: `main` with PRs 12 and 13). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 00:00.
 
-**Ready to merge:** part 12, comments between the lines, as the PR of `phase-10-rest`. **PR 13 (`audit-core-6`) goes first:** this branch contains it up to b4ca9bf7, because both change how the view follows the cursor. PR 11 is on `main`.
+**Ready to merge:** part 12, comments between the lines, as the PR of `phase-10-rest`. **`train` goes first:** this branch contains it, because PR 13 and this one both change how the view follows the cursor. PR 11 is on `main`.
 
 **Part 12, comments between the lines:** boxes above the lines they are about, the rail beside them, the popup, the list of what's on a line, and all their keys and clicks. The view counts their rows everywhere: scrolling, `H`, `M`, `L`, half pages, clicks, Markdown and several windows. They follow edits, undo and redo, and say when their line has changed.
 
 - Compared with Rust red: 864 boxes, 120 walks through edits, motions, clicks, splits and popups (5,183 steps, each with its state, screen and comments), and 19 folder windows from 80 cells to 1.
 - What agents and inline requests put into comments comes with the next parts, and so do the actions on their history. Until then nothing but the sample action creates one.
-- **On this Mac:** `check`, `lint` and the tests of the changed files. The recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone.
+- **On this Mac:** `check`, `lint` and the tests of the changed files. The recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26` now, because its last check compiles the whole editor.
+- **`blood test --dev`** made no difference for a single small file: 63 seconds, and 62 for the optimized build. I'll measure it again with bigger ones.
 
 **Next:** a check of ignore rules with braces, which Port syntax found `walk` reads differently. Then the annotations, saving and restoring conversations, language servers for agents, the preview of what an agent looks at, and the rest of `red/editor/inline`.
 
