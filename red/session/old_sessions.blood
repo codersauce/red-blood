@@ -5,6 +5,8 @@ namespace red.session
 
 /// Open, detached, uncertain and unsaved sessions do not consume this quota.
 pub const KEEP_CLEAN_SESSIONS: u64 = 20
+/// The snapshots wait for the cleanup, and so does quitting. The next start goes on with the rest.
+priv const DELETIONS_PER_RUN: u64 = 20
 /// Outside sessions/, on the same filesystem. Resume must never scan here.
 priv const RETIRED_SESSIONS: str = "retired-sessions"
 // Scratch space for one batch of native directory records.
@@ -49,6 +51,8 @@ pub struct CleanupFailure {
 pub struct CleanupReport {
     pub removed: u64
     pub failures: Vec<CleanupFailure>
+    /// Folders without a lock that stay because something about them is unclear. Nobody has to act on that.
+    pub unclear: Vec<CleanupFailure>
 }
 
 /// Run once in the background after acquiring the startup claim. Serialize
@@ -76,9 +80,8 @@ pub fn cleanup_old_sessions(
         let .Ok(owner) = try name.to_str() else { continue }
         if !valid_owner(owner) { continue }
         let store = SessionStore.for_owner(sessions, owner)?
-        let metadata = std.sys.Fs.stat_os(store.directory) catch { error => fail .Io(error) }
-        if metadata.kind != .Dir { continue }
-        match move (try cleanup_candidate(store, unlocked)) {
+        if !is_listed_directory(store.directory)? { continue }
+        match move (try cleanup_candidate(store, unlocked, mut report.unclear)) {
             .Ok(.Some(candidate)) => candidates.push(move candidate),
             .Ok(.None) => {},
             .Err(error) => report.failures.push(CleanupFailure { path: move store.directory, error: move error }),
@@ -87,7 +90,8 @@ pub fn cleanup_old_sessions(
     candidates.sort_by { a, b => newest_first(a, b) }
     observe(.Verified)
 
-    for index in KEEP_CLEAN_SESSIONS..candidates.len() {
+    let end = std.num.min(candidates.len(), KEEP_CLEAN_SESSIONS + DELETIONS_PER_RUN)
+    for index in KEEP_CLEAN_SESSIONS..end {
         let current = open_read_directory(root_store)?
         defer close_directory(move current)
         require_same_file(current.directory, root.directory, "sessions directory")?
@@ -95,12 +99,25 @@ pub fn cleanup_old_sessions(
         let candidate = candidates[index]
         match move (try delete_candidate(config_dir, candidate, unlocked, observe)) {
             .Ok(removed) => if removed { report.removed += 1 },
-            .Err(error) => report.failures.push(CleanupFailure {
-                path: candidate.store.directory.clone(), error: move error
-            }),
+            .Err(error) => {
+                let failure = CleanupFailure { path: candidate.store.directory.clone(), error: move error }
+                if candidate.lock_id.is_some() { report.failures.push(move failure) }
+                else { report.unclear.push(move failure) }
+            },
         }
     }
     move report
+}
+
+/// Another red's cleanup can take a folder away after it was listed.
+priv fn is_listed_directory(path: std.path.OsPath) -> bool needs { std.sys.Fs } fails { Error } {
+    let metadata = std.sys.Fs.stat_os(path) catch {
+        error => {
+            if error.kind == .NotFound { return false }
+            fail .Io(error)
+        }
+    }
+    metadata.kind == .Dir
 }
 
 priv fn delete_candidate(
@@ -231,8 +248,7 @@ priv fn preferred_session(
     let stores: Vec<SessionStore> = [move root]
     for name in move session_entries(pinned)? {
         let path = directory.join_path(name)
-        let metadata = std.sys.Fs.stat_os(path) catch { error => fail .Io(error) }
-        if metadata.kind == .Dir {
+        if is_listed_directory(path)? {
             stores.push(SessionStore { directory: move path, namespace_root: .Some(directory.clone()) })
         }
     }
@@ -383,12 +399,18 @@ priv fn recheck_session(
 
 priv fn cleanup_candidate(
     store: SessionStore,
-    unlocked: Option<UnlockedCleanup>
+    unlocked: Option<UnlockedCleanup>,
+    mut unclear: Vec<CleanupFailure>
 ) -> Option<OldSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let pending = claim_for_editor(store, .Cleanup) catch {
         Error.Io(io) if io.kind == .NotFound => {
             let .Some(rules) = unlocked else { return .None }
-            return unlocked_candidate(store, rules.now)?
+            return unlocked_candidate(store, rules.now) catch {
+                error => {
+                    unclear.push(CleanupFailure { path: store.directory.clone(), error: move error })
+                    .None
+                }
+            }
         },
         _ => ?
     }

@@ -2,7 +2,7 @@
 
 On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** `audit-core-8`, see below. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
+**Ready to merge:** `cleanup-unlocked` (W23), once the first session has read it, see below. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
 
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
@@ -45,7 +45,22 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 - **The wheel in Markdown,** broken since PR 14 or 15, and nobody noticed, because no test played `markdown.jsonl`. `suite_tests.blood` plays it now, and also `pictures`, `found`, `prompt` and `dialogs`.
 - **Reviewed twice by Ada.** I left three of the last seven points: a client that's attached doesn't always hear it when another one stops the session, and unsure recovery data counts as unsaved. Both are as in Rust red. And a session that's itself called `NAME-UUID` can show the message of `NAME`.
 
-**W23** is written on `cleanup-unlocked`, from `audit-core-8`: old recovery folders without a lock go, under the newer red's conditions (`red/session/unlocked_sessions.blood`). Tested with folders that have to stay, and in the real program (`tools/check-recovery`, two new checks). Ada's review is still open, so it isn't ready to merge. **For the release:** once the port takes over Rust red's folder, the rule that protects that folder keeps every one of them. The port's own folder never had sessions without a lock, so until then W23 has nothing to do.
+**W23** is on `cleanup-unlocked`, with `main` merged in, and ready for the first session's own review: old recovery folders without a lock go, under the newer red's conditions (`red/session/unlocked_sessions.blood`).
+
+- **Reviewed twice.** OpenAI's filter stopped Ada in the middle, after two findings. A separate Claude that didn't know my reasoning did the rest and found four more. All six are repaired. It found no folder that goes although it should stay.
+- **What the second review changed:** a save that's under way while its folder gets deleted brings the folder back, `--resume` skips a folder that another red has just deleted, one start deletes at most 20 folders, and an unclear folder without a lock is only logged.
+- **For each kind of folder that has to stay, a test** in `unlocked_sessions_tests.blood`:
+
+| Folder | Test |
+|---|---|
+| unsaved text, unreadable, a link to elsewhere, running session, ended by 0.17 (has a lock), a snapshot that's being written | "folders without a lock stay if anything about them is unclear" |
+| 29 days old | "a folder without a lock stays for a month" |
+| one of the 20 newest | "the newest sessions stay, also without a lock" |
+| the port's folder is a link to Rust red's, or the other way round | "nothing without a lock goes from a folder that Rust red uses", and "a sessions folder that becomes Rust red's at the last moment stays complete" |
+| opened or saved at the last moment | "a folder without a lock stays if a red opens or saves it at the last moment", "a save while the folder gets deleted brings it back" and "a save that is under way while the folder gets deleted still counts" |
+
+- In the real program, `tools/check-recovery` checks 29 days, 31 days and unsaved work, in a folder of the port's own and in Rust red's.
+- **For the release:** once the port takes over Rust red's folder, the rule that protects that folder keeps every one of them. The port's own folder never had sessions without a lock, so until then W23 has nothing to do.
 
 **Merged:** PR 4, PR 6, PR 7, PR 13 and PR 16.
 
@@ -60,7 +75,7 @@ Before each area I read the same list in the other four status files.
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
 - **For W20 and W5:** `red/preferences_writer.blood`, `red/editor/prompt/{history,picker_history}.blood`, `red/editor/prompt/saves.blood` (new), `red/editor/plugins/{settings,session_data,panel_sizes,programs}.blood`, a few lines in `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/agent/trust.blood` and `red/program.blood`
 - **For W21 and W22:** `red/detach/{server,connection}.blood`, `red/detach/attachment.blood` (new), then `red/startup.blood`, `red/session/`, `red/editor/notifications/publish.blood`, `tools/check-sessions`, `markdown_wheel` in `red/editor/markdown/travel.blood` and `red/editor/recordings/suite_tests.blood`
-- **For W23:** `red/session/{old_sessions,unlocked_sessions}.blood` and their tests, `red/assets/own_folder.blood`, `red/session_writer.blood`, one line in `red/program.blood`, `tools/check-recovery`
+- **For W23:** `red/session/{old_sessions,unlocked_sessions}.blood` and their tests, `red/assets/own_folder.blood`, `red/session_writer.blood`, `report_session_cleanup` in `red/editor/state/sessions.blood`, one line in `red/program.blood`, `tools/check-recovery`
 - **On `audit-core-7`:** `red/editor/buffer/actions.blood`, `red/editor/plugins/snapshots.blood`, `red/editor/file_vim/{apply,commands}.blood`, `red/editor/events/finish.blood`, `tools/recorder/record-editor-plugins`
 - **For the audit:** `red/plugin/runtime/reload.blood`, `red/editor/completion/request.blood`, `red/editor/rendering/statusline/`, `red/editor/{languages/objects,motions/named_mark,actions/edits,search/substitute,multi_cursor/rendering,diagnostics/draw}.blood`
 - `red/onboarding/preferences/`, `red/system/save/`, `red/config/later.blood`
