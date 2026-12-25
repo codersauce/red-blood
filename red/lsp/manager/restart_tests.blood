@@ -1,0 +1,136 @@
+// The manager's part of `:LspRestart`. From src/editor/lsp_restart.rs and src/lsp/manager.rs in the newer Rust red.
+namespace red.lsp
+
+priv const RESTART_FILE: str = "manager-route.ts"
+
+/// Two servers for one file, both ready. `alpha` is program 0 and `beta` is 1.
+priv fn restart_pair(
+    script: Mutex<Mailboxes>
+) -> LspManager<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.r#test.Asserts } fails {
+    NotFound, LspError, std.sys.IoError
+} {
+    let manager = test_manager(manager_pair("typescript", "ts"))?
+    begin_test_servers(mut manager, script, RESTART_FILE, [r#"{"hoverProvider":true}"#, r#"{"hoverProvider":true}"#])?
+    manager.did_open(RESTART_FILE, manager_buffer("one\n"))?
+    let _ = settle(mut manager, script)
+    move manager
+}
+
+test "one_of_two_servers_restarts_and_waits_for_its_old_process" {
+    provide { ManagerTest } {
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let manager = restart_pair(script)?
+        let routes = manager.servers_for_file(RESTART_FILE)
+        assert [route.name.clone() for route in routes] == ["alpha", "beta"]
+        assert manager.server_names_for_file("never-opened.ts") == ["alpha", "beta"]
+
+        let lookups = manager.restart([routes[0].key.clone()])
+        assert manager.launch_of(routes[0].key) == .Missing && manager.launch_of(routes[1].key) == .Started
+        // The other server answers as if nothing had happened.
+        let _ = hover_request(mut manager, RESTART_FILE)?
+        let _ = settle(mut manager, script)
+        assert server_methods(script, 1) == ["textDocument/didOpen", "textDocument/hover"]
+
+        for lookup in lookups { answer_test_lookup(mut manager, lookup)? }
+        manager.did_open(RESTART_FILE, manager_buffer("two\n"))?
+        let _ = settle(mut manager, script)
+        assert manager.launch_of(routes[0].key) == .Waiting
+        assert script.with({ state => state.programs.len() }) == 2
+        assert server_methods(script, 0) == ["textDocument/didOpen", "shutdown"]
+
+        // It never answers, so red ends it. Then the new one starts, with the present text.
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: SHUTDOWN_RESPONSE_NS.to_i64() })
+        let _ = settle(mut manager, script)
+        assert script.with({ state => state.programs[0].released && state.programs.len() == 3 })
+        server_ready(script, 2, "{}")?
+        let _ = settle(mut manager, script)
+        assert manager.launch_of(routes[0].key) == .Started
+        assert server_methods(script, 2) == ["initialize", "initialized", "textDocument/didOpen"]
+        let opened = script.with { state => state.programs[2].sent[2].clone() }
+        assert opened.get("params")?.get("textDocument")?.get("text")? == .Str("two\n")
+        assert server_methods(script, 1) == ["textDocument/didOpen", "textDocument/hover"]
+    }
+}
+
+test "requests_that_wait_for_a_starting_server_end_with_it" {
+    provide { ManagerTest } {
+        let cases: Vec<Vec<str>> = [["alpha", "beta"], ["alpha"]]
+        for restarted in cases {
+            let manager = test_manager(manager_pair("typescript", "ts"))?
+            let script = Mutex.new(Mailboxes {})
+            defer { let _ = Mutex.into_inner(move script) }
+            attach_test_file(mut manager, RESTART_FILE)?
+            let _ = settle(mut manager, script)
+            let id = hover_request(mut manager, RESTART_FILE)?
+            let keys = [route.key.clone() for route in manager.servers_for_file(RESTART_FILE) if restarted.contains(route.name)]
+            let _ = manager.restart(keys)
+            let events = settle(mut manager, script)
+            if restarted.len() == 1 {
+                // The other one can still answer.
+                assert finished_events(events).is_empty() && manager.pending(id).is_some()
+                continue
+            }
+            let ended: u64 = 0
+            for event in events {
+                if event is .Finished { id: found, reason, outcome, .. } && found == id {
+                    ended += 1
+                    assert outcome is .LostServer && reason is .Some(.ServerRestarted)
+                }
+            }
+            assert ended == 1 && manager.pending(id).is_none()
+        }
+    }
+}
+
+test "a_restart_ends_the_progress_of_the_old_process" {
+    provide { ManagerTest } {
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let manager = restart_pair(script)?
+        for index in 0u64..2 {
+            server_says(script, index, r#"{"method":"$/progress","params":{"token":"load","value":{"kind":"begin","title":"Loading","percentage":5}}}"#)
+        }
+        server_says(script, 0, r#"{"method":"$/progress","params":{"token":"done","value":{"kind":"begin","title":"Short"}}}"#)
+        server_says(script, 0, r#"{"method":"$/progress","params":{"token":"done","value":{"kind":"end"}}}"#)
+        assert settle(mut manager, script).len() == 4
+        let key = manager.servers_for_file(RESTART_FILE)[0].key.clone()
+        let _ = manager.restart([key])
+        let events = settle(mut manager, script)
+        let progress = [progress.clone() for event in events if event is .Message { message: .Notification(.Progress(progress)), .. }]
+        assert progress.len() == 1
+        assert progress[0].token == .String("load") && progress[0].kind == .Some("end")
+        assert progress[0].message == .Some("Stopped") && progress[0].percentage.is_none()
+        assert progress[0].lsp_client.clone().get()?.name == "alpha"
+    }
+}
+
+test "a_problem_on_stderr_after_every_edit_reaches_the_editor" {
+    provide { ManagerTest } {
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let manager = restart_pair(script)?
+        let found: Vec<(u64, str)> = []
+        let edits: u64 = 0
+        let buffer = manager_buffer("one\n")
+        while found.is_empty() && edits < 100 {
+            edits += 1
+            std.sys.Clock.TestControl.advance(std.time.seconds(4))
+            replace_all(mut buffer, "edit $edits")
+            manager.did_change(RESTART_FILE, buffer)?
+            let _ = settle(mut manager, script)
+            script.with { state =>
+                let line = b"alpha lsp: store refused at /store\n".to_vec()
+                let message = red.system.children.Message { bytes: move line, boundary: .Complete }
+                state.programs[0].events.push(.Some(.Other(.Output { stream: .Stderr, message: move message })))
+            }
+            for event in settle(mut manager, script) {
+                if event is .Message { message: .ServerProblem { key, problem }, .. } {
+                    assert key == manager.servers_for_file(RESTART_FILE)[0].key
+                    found.push((edits, problem.line.clone().get()?))
+                }
+            }
+        }
+        std.r#test.assert_msg(found == [(10, "alpha lsp: store refused at /store")], "$found after $edits edits: ${manager.clients.values_view()[0].stderr_watch.edits} ${server_methods(script, 0)}")
+    }
+}

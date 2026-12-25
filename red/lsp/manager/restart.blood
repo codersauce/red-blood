@@ -1,0 +1,151 @@
+// Starts servers again on request. From end_clients and restart in src/lsp/manager.rs of the newer Rust red (17a2279de).
+// Rust waits here until the old processes have ended. The port goes on, and only the new processes wait for them.
+namespace red.lsp
+
+/// More work in progress than that isn't worth remembering.
+priv const MAX_PROGRESS: u64 = 64
+
+/// Work that a server began and hasn't ended.
+priv struct ActiveProgress {
+    priv key: str
+    priv progress: ProgressParams
+}
+
+/// One of the servers that a file uses.
+@derive(Eq, Hash, Show)
+pub struct ServerRoute {
+    /// The server's name in the configuration.
+    pub name: str
+    /// Also names its workspace.
+    pub key: str
+}
+
+/// How far the process of a server has come.
+@derive(Copy, Eq, Show)
+pub enum Launch {
+    /// It hasn't started yet, for example because the old one still has to end.
+    Waiting
+    /// It started. That doesn't say how it's doing since.
+    Started
+    Failed
+    /// Red has no such server.
+    Missing
+}
+
+/// The servers of a file. Empty as long as a worker is still looking for them.
+pub fn LspManager.servers_for_file<C>(manager: LspManager<C>, file: str) -> Vec<ServerRoute> {
+    [ServerRoute { name: route.server_name.clone(), key: client_key(route) } for route in manager.resolve_documents(file)]
+}
+
+/// Their names. As long as nobody has looked for the file's servers, the configuration decides.
+pub fn LspManager.server_names_for_file<C>(manager: LspManager<C>, file: str) -> Vec<str> {
+    if !manager.config.enabled { return [] }
+    let routes = manager.resolve_documents(file)
+    if !routes.is_empty() { return [route.server_name.clone() for route in routes] }
+    let names: Vec<str> = []
+    for (name, _) in matching_selectors(manager.config, file) {
+        if manager.config.profile_servers.get_view(name) is .Some(companions) {
+            for companion in companions.view_of() { names.push(companion.clone()) }
+        } else { names.push(name.clone()) }
+    }
+    names
+}
+
+pub fn LspManager.launch_of<C>(manager: LspManager<C>, key: str) -> Launch {
+    let failed = manager.failed_clients.contains(key)
+    let .Some(client) = manager.clients.get_view(key) else { return if failed { .Failed } else { .Missing } }
+    if client.launch_failed { return .Failed }
+    // A failure after that is another matter.
+    if failed || client.monitor is .Some(monitor) && monitor.started { .Started } else { .Waiting }
+}
+
+/// Forgets everything about these servers. Requests they haven't answered fail. The files that used them need a worker
+/// to look again, and its answer starts the new processes. Other servers of these files don't notice.
+pub fn LspManager.restart<C>(
+    mut manager: LspManager<C>,
+    keys: [str]
+) -> Vec<Discovery> needs { std.sys.Clock } {
+    if manager.closing || !manager.config.enabled { return [] }
+    let now = std.sys.Clock.now()
+    let named: Set<str> = [key.clone() for key in keys]
+    keep_requests_of_others(mut manager, named)
+    for key in keys {
+        if manager.clients.get_view(key) is .Some(client) {
+            let source = client.source.clone()
+            retire_source(mut manager, source, .Some(.ServerRestarted), now)
+        }
+        manager.failed_clients.remove(key)
+    }
+    end_progress(mut manager, named)
+    drop_startup_failures(mut manager.requests.outcomes, named)
+    drop_startup_failures(mut manager.delivery, named)
+    manager.next_client_poll = 0
+
+    let lookups: Vec<Discovery> = []
+    for file in manager.documents.routes.keys_cloned() {
+        let candidates = candidate_keys_for_file(manager.documents, file)
+        if !candidates.any({ key => named.contains(key) }) { continue }
+        update_failed_document(mut manager, file)
+        manager.generation += 1
+        let ticket = manager.generation
+        let _ = manager.documents.rechecking.remove(file)
+        manager.documents.discovering.insert(file.clone(), ticket)
+        lookups.push(Discovery { ticket, file: file.clone(), config: manager.config.clone() })
+    }
+    if !manager.pending.is_empty() { reconsider_requests(mut manager) }
+    move lookups
+}
+
+/// A request that waits for any server of its file can still get an answer from one that stays.
+priv fn keep_requests_of_others<C>(mut manager: LspManager<C>, ended: Set<str>) {
+    let moves: Vec<(i64, LspRequestSource)> = []
+    manager.pending.for_each { id, queued =>
+        if queued.target.is_some() { return }
+        for key in candidate_keys_for_file(manager.documents, queued.file) {
+            if ended.contains(key) || manager.failed_clients.contains(key) { continue }
+            if manager.clients.get_view(key) is .Some(client) {
+                moves.push((id, client.source.clone()))
+                return
+            }
+        }
+    }
+    for (id, source) in moves {
+        let .Some(entry) = manager.requests.table.get_view(id) else { continue }
+        let timeout = deadline_time(entry.deadline)
+        if (try retarget_request(mut manager.requests, id, source)).is_err() { continue }
+        if timeout is .Some(time) { schedule_deadline(mut manager, source, time) }
+    }
+}
+
+/// Called for each progress message, so that a restart can end what the old process was doing.
+priv fn track_progress(mut active: Vec<ActiveProgress>, key: str, progress: ProgressParams) {
+    active.retain { known => known.key != key || known.progress.token != progress.token }
+    if progress.kind != .Some("end") && active.len() < MAX_PROGRESS {
+        active.push(ActiveProgress { key: key.clone(), progress: progress.clone() })
+    }
+}
+
+/// The new process doesn't know what the old one was doing.
+priv fn end_progress<C>(mut manager: LspManager<C>, ended: Set<str>) {
+    let kept: Vec<ActiveProgress> = []
+    for active in move std.mem.take(mut manager.progress) {
+        if !ended.contains(active.key) {
+            kept.push(move active)
+            continue
+        }
+        let progress = move active.progress
+        let value = std.json.object()
+        value.push("kind", .Str("end"))
+        value.push("message", .Str("Stopped"))
+        progress.value = value.finish()
+        progress.populate_work_done_fields()
+        manager.requests.outcomes.push(.Message {
+            source: .None, method: .None, message: .Notification(.Progress(move progress))
+        })
+    }
+    manager.progress = move kept
+}
+
+priv fn drop_startup_failures<C>(mut events: Vec<ServerEvent<C>>, ended: Set<str>) {
+    events.retain { event => !(event is .Message { message: .StartupFailure { key, .. }, .. } && ended.contains(key)) }
+}
