@@ -2,11 +2,11 @@
 
 On branch `plugin-purge` in `~/code/red-port.plugins`, on top of `worker-ends` and `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Being checked, not ready to merge yet: `plugin-purge`**, the two changes of the newest red that concern plugins (N31 and N32 in `CATCHUP.md`):
+**Ready to merge: `plugin-purge`**, the two changes of the newest red that concern plugins (N31 and N32 in `CATCHUP.md`):
 
 - **#574:** `red plugin remove NAME --purge` also removes the plugin's values from `preferences.json`. If that file is damaged or a link, the command fails and the package stays.
 - **#614:** the port already had the limit of 20 seconds for a worker. New: if the worker ends itself first, the message is the one about the 15 seconds.
-- **Not confirmed yet:** the comparison `tools/compare-purge` with red's newest `main` (8afb7a307), and the complete tests. The commit 6d3c48e2 didn't build. That's fixed since 8a9c0ba4, and the run is being repeated on top of PR 31.
+- **Checked at 2890a90c, on top of PR 31 (`main` 80c6febd), on the second Mac:** the release build, `blood check`, lint, 222 tests (`red/onboarding`, `red/plugin/package`, `red/plugin/author`, `red/system/save`, `red/cli`), six checks of `tools/check-editor`, and `tools/compare-purge` with red's newest `main` (8afb7a307): 14 kinds of `preferences.json` give the same result. Four messages have other words, listed in `PLAN.md` and with their exact text in the tool. All 687 tests of `red/plugin` passed before the merge with PR 31 (df7b0979).
 
 **Waits for the pin: `panel-copies`**, on top of `next-pin`: copies are confirmed in the panel and a drag copies (W16), the question is pinned above its answer with jumps to both ends (W17), and rebound jump keys win (W18). See the status file on that branch.
 
