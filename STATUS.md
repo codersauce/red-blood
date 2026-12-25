@@ -157,6 +157,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 All of them are at the top of `BUGS.md`. The third session lists more in `STATUS-plugins.md`.
 
+- **Text from the shell can disappear.** After `red <(git diff)` or `… | red /dev/stdin`: change something, `:w` (refused), `u`. Then the window is empty and counts as saved, so `:q` doesn't ask. Another `u` brings the text back. Save such text under a name of its own first, for example with `:w diff.txt`.
 - **A named pipe freezes the editor.** `:e PIPE`, or an open file that somebody replaces by a pipe, waits until another program opens it. `echo > PIPE` in another terminal frees it.
 - **"Overwrite" in `:diffdisk` can replace a version that you never saw,** if the file changed again while the dialog was open.
 - **Closing the terminal's window, or `kill`, loses what you typed since the last snapshot.** `red --resume` shows the text without the last words. Port plugins confirmed it with the installed red. Save before you close the window. The port keeps every word.
