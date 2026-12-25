@@ -60,10 +60,16 @@ pub fn begin_replay(
     defer release_journal_lock(move lock)?
     let directory: view SnapshotWriteDirectory = claim.directory
     if read_marker(directory)? is .Some(saved) {
+        let is_archived = saved.archived_journal_sha256.is_some()
+        // latest.json was damaged later. The archive has a good base.
+        if is_archived && has_damaged_checkpoint(snapshot) { return .SetAside(saved.clone()) }
         // Rust red can use the number again if the marked snapshot is damaged. Then no slot has the marked bytes.
-        let superseded = snapshot.generation > saved.generation || (snapshot.generation == saved.generation &&
-            (try replay_base(directory, saved)) is .Err(.Journal(_)))
+        // `select` can also have gone back behind it, and the replay starts anew from there.
+        let superseded = snapshot.generation > saved.generation ||
+            ((snapshot.generation == saved.generation || !is_archived) &&
+                (try replay_base(directory, saved)) is .Err(.Journal(_)))
         if !superseded { return .SetAside(saved.clone()) }
+        let _ = checked_checkpoint(snapshot)?
         // The marked replay or fallback was drawn and saved, or Rust red went on with the session. Going back to the
         // marked snapshot would lose what came after it.
         clear_marker(claim, saved, observe)?
@@ -75,13 +81,13 @@ pub fn begin_replay(
     }
     let .Some(saved) = binding else {
         // Rust red went on with a session of the port. It leaves the journal alone, and its snapshot is newer.
-        let marker = make_marker(directory, snapshot, .None)?
+        let (marker, _) = make_marker(directory, snapshot, .None)?
         errdefer { let _ = try clear_marker(claim, marker, observe) }
         publish_marker(claim, marker, false, observe)?
         verify_lock(directory, SNAPSHOT_LOCK, lock)?
         return .SetAside(move marker)
     }
-    let marker = make_marker(directory, snapshot, .Some(saved.position))?
+    let (marker, is_latest) = make_marker(directory, snapshot, .Some(saved.position))?
     let file = private_file(directory, JOURNAL_NAME)?
     defer std.sys.Fs.close_quiet(move file)
     let before = session_metadata(file)?
@@ -89,7 +95,8 @@ pub fn begin_replay(
     let scan = try scan_journal(file, saved)
     check_private_entry(directory, JOURNAL_NAME, before)?
     if scan is .Err(error) && !(error is .Journal(_)) { fail error.clone() }
-    if scan is .Ok(result) && result.0.position == saved.position &&
+    // Without a marker, the next snapshot wouldn't pass over a damaged latest.json.
+    if is_latest && scan is .Ok(result) && result.0.position == saved.position &&
         !saved.buffers.any({ b => b.active_history.is_some() || b.active_insert_end.is_some() }) {
         return .SnapshotOnly
     }
@@ -304,11 +311,12 @@ priv fn valid_digest(digest: str) -> bool {
     true
 }
 
+/// Also says whether the base is latest.json.
 priv fn make_marker(
     directory: SnapshotWriteDirectory,
     snapshot: SessionSnapshot,
     position: Option<JournalPosition>
-) -> ReplayMarker needs { std.sys.Fs, std.os.Libc } fails { Error } {
+) -> (ReplayMarker, bool) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let .Some(base) = select(.Recover, directory)? else { fail .Journal("missing snapshot") }
     let name = if base.is_latest { LATEST } else { PREVIOUS }
     let st = sync_slot(directory, name)?
@@ -316,11 +324,12 @@ priv fn make_marker(
     if encode_snapshot(decode_snapshot(bytes)?)? != encode_snapshot(snapshot)? {
         fail .Journal("snapshot changed before replay")
     }
-    ReplayMarker {
+    let marker = ReplayMarker {
         version: JOURNAL_VERSION, generation: snapshot.generation, position,
         base_sha256: std.enc.hex_str(std.crypto.sha256(bytes)), archive_leaf: journal_temp_name("failed"),
         archived_journal_sha256: .None
     }
+    (move marker, base.is_latest)
 }
 
 priv fn publish_marker(

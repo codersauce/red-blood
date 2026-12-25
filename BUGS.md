@@ -225,6 +225,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fixed in red** with 2805ba88b, after 0.17.0.
 - **The port** ends such a pattern after about 0.1 seconds and names the line.
 
+### red 0.17.0: a plugin's draft can keep a processor busy after red is gone
+
+- **Where:** `supervise` in `src/plugin/author/worker.rs:49`. `red plugin check`, `test` and `try` run the plugin in a second red, and only the first one watches the 15 seconds. `kill_on_drop` doesn't help when the first one gets killed.
+- **What happens:** the second red goes on for as long as the plugin does. One of our recordings left one that ran for more than two hours, with up to 91% of a processor.
+- **Test:** `tools/check-editor RED killed_red`. It kills `red plugin try` with SIGKILL while an endless command runs. The worker is still there 30 seconds later.
+- **Status:** confirmed with 9ca8e4c1d and by the leftover process.
+- **Fix:** give the second red a deadline of its own, such as `alarm(20)`.
+- **The port** does that. The living parent still reports the timeout after 15 seconds.
+
 ### red 0.17.0 on Linux: a damaged file in the trash ends the editor
 
 - **Where:** `list` in `src/freedesktop.rs:140` of the crate `trash` 5.2.6. It expects a `=` in every line of an info file but the first, and panics if there's none. red calls it on the editor's thread (`restore_paths` in `src/plugin/filesystem.rs:300`).
@@ -324,6 +333,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** in the first lesson of `:tutorial`, you type `i`, a letter, Escape and `u`, as asked. The letter goes away, but the tour stays at the same step.
 - **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
 - **The port** notices the undo and goes on.
+
+### red 0.17.0: the cursor can be shown on the wrong row at the end of a file
+
+- **Where:** `render` in `src/editor/rendering.rs:1410`. It follows the cursor, checks the bounds, paints, and then `render_diff` calls `draw_cursor`, which follows the cursor once more. With a last line taller than the window and a `scrolloff`, the bounds check and following the cursor disagree, so the view moves after the paint.
+- **What happens:** the screen shows the line before the last at the top, but the cursor stands on the first row, on text that isn't its own. The next key moves the view back.
+- **Test:** a window of 60x14 with `scrolloff = 3` and `breakindent`, two lines in `a.py`, the second one longer than the window once it's indented. Press `G`, `d`, `d`, `p`. The cursor is on line 2, which starts on the sixth row, and red puts it on the first.
+- **Status:** confirmed with the recorder in the pinned red and in 9ca8e4c1d, and the order of the calls with a debugger. Rare, and the text is right.
+- **The port** paints the same view and has the cursor on its line.
 
 ### red 0.17.0: Escape doesn't cancel a count
 
