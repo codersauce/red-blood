@@ -126,6 +126,10 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 All of them are at the top of `BUGS.md`. The third session lists more in `STATUS-plugins.md`.
 
+- **A named pipe freezes the editor.** `:e PIPE`, or an open file that somebody replaces by a pipe, waits until another program opens it. `echo > PIPE` in another terminal frees it.
+- **"Overwrite" in `:diffdisk` can replace a version that you never saw,** if the file changed again while the dialog was open.
+- **`:s foo` saves the text to a new file named `foo`**, although it is a mistyped substitution in Vim.
+- **Ctrl-C during a repeat such as `50000.` types stray letters,** one for every round that's left. `u` takes them back.
 - **Starting a detached session again after a crash deletes its unsaved text.** `red --detach` starts over in the same folder, and your second edit removes the old snapshot. Until it's fixed, run `red --resume` first.
 - **The guided tour of `:tutorial` stays at "press u to undo".** `:tutorial next` goes on.
 - **A damaged PNG in a Markdown file crashes red 0.17.0,** also when the picture comes from a web address. So somebody else's file can end your editor. It takes a PNG made for that. `markdown_images = "off"` avoids it.
