@@ -1,0 +1,394 @@
+// The Insert-mode keys together with dialogs, mapped keys, registers, several cursors, suggestions, snippets and CRLF
+// files. From src/editor/insert_keys/tests.rs of red 119a2d73e.
+namespace red.editor
+
+priv fn press(
+    mut editor: Editor,
+    code: tty.KeyCode,
+    modifiers: tty.KeyModifiers,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let _ = editor.process_editor_event(.Key(tty.KeyEvent.new(code, modifiers)), services)?
+}
+
+/// Types `keys` into `INSERT_TEXT` before `baz`.
+priv fn typed_before_baz(keys: str, services: Services) -> Editor needs { ActionServices } fails { Error } {
+    let editor = insert_key_editor(INSERT_TEXT, 1, 8, services)?
+    type_macro_keys(mut editor, keys, services)?
+    editor
+}
+
+/// Changes the text as a formatter or a suggestion does.
+priv fn insert_at_start(mut editor: Editor, text: str) needs { ActionServices } {
+    let id = current_buffer(editor.documents).id()
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        replace_at_cursor(mut target, red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 0)), text)
+    }
+}
+
+priv fn second_line(editor: Editor) -> str { text_of(editor).lines()[1].clone() }
+
+/// Types `keys`, accepts the first suggestion for them and types `more`.
+priv fn after_suggestion(
+    text: str,
+    keys: str,
+    more: str,
+    services: Services
+) -> Editor needs { ActionServices, std.r#test.Asserts } fails { Error } {
+    let editor = insert_key_editor(text, 1, 0, services)?
+    type_macro_keys(mut editor, keys, services)?
+    let _ = editor.execute(.Completion(.RequestCompletion), services)?
+    type_macro_keys(mut editor, "<Tab>", services)?
+    assert editor.dialogs.current_dialog.is_none()
+    type_and_paste(mut editor, more, services)?
+    editor
+}
+
+test "Ctrl and Alt keys without a meaning type nothing" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = typed_before_baz("i", services)?
+        let alt_shift = tty.KeyModifiers.ALT.union(tty.KeyModifiers.SHIFT)
+        let checked: u64 = 0
+        for letter in "abcdefghijklmnopqrstuvwxyz5-.(".chars() {
+            for modifiers in [tty.KeyModifiers.CONTROL, tty.KeyModifiers.ALT, alt_shift, tty.KeyModifiers.SUPER] {
+                let event: tty.Event = .Key(tty.KeyEvent.new(.Char(letter), modifiers))
+                let name = key_string_for_event(event) ?? ""
+                if editor.settings.config.keys.insert.get_view(name).is_some() || "hijm".contains(std.text.from_scalar(letter)) {
+                    continue
+                }
+                let _ = editor.process_editor_event(event, services)?
+                std.r#test.assert_msg(text_of(editor) == INSERT_TEXT && is_insert(editor.input.mode), name)
+                checked += 1
+            }
+        }
+        assert checked > 80
+    }
+}
+
+test "characters typed with AltGr are still text" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let alt_gr = tty.KeyModifiers.CONTROL.union(tty.KeyModifiers.ALT)
+        let editor = typed_before_baz("i", services)?
+        for letter in "@{€w".chars() { press(mut editor, .Char(letter), alt_gr, services)? }
+        assert second_line(editor) == "foo bar @{€wbaz"
+        // The name of a register can need AltGr too.
+        let named = typed_before_baz("i<C-r>", services)?
+        press(mut named, .Char(std.text.Char('"')), alt_gr, services)?
+        assert second_line(named) == "foo bar REGbaz"
+    }
+}
+
+test "Ctrl letters stand for Backspace, Enter, Tab and Escape" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for (keys, expected) in [
+            ("iab<C-h><C-h><C-h>", "foo barbaz"), ("iab<C-j>", "foo bar ab"), ("iab<C-m>", "foo bar ab")
+        ] { std.r#test.assert_msg(second_line(typed_before_baz(keys, services)?) == expected, keys) }
+        assert second_line(typed_before_baz("i<C-i>", services)?) == second_line(typed_before_baz("i<Tab>", services)?)
+        // Terminals with Kitty's keyboard protocol send this one as a key of its own.
+        let editor = typed_before_baz("iab<C-[>", services)?
+        assert !is_insert(editor.input.mode)
+        assert insert_outcome(editor) == "above word|foo bar abbaz|below text qq 1:9"
+        type_macro_keys(mut editor, "i<C-r><C-[>", services)?
+        assert is_insert(editor.input.mode) && editor.input.waiting_command.is_none()
+    }
+}
+
+test "a dialog that opens after Ctrl-R gets the next key" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = typed_before_baz("i<C-r>", services)?
+        let _ = editor.execute(.Pickers(.CommandPalette), services)?
+        assert editor.dialogs.current_dialog.is_some()
+        type_macro_keys(mut editor, "a", services)?
+        assert text_of(editor) == INSERT_TEXT
+        assert !editor.input.insert_register_pending && editor.input.waiting_command.is_none()
+    }
+}
+
+test "a picker keeps its own keys in Insert mode" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = typed_before_baz("i", services)?
+        let _ = editor.execute(.Pickers(.CommandPalette), services)?
+        assert editor.dialogs.current_dialog.is_some()
+        for letter in "jhmi".chars() {
+            assert insert_key_alias(editor, .Key(tty.KeyEvent.new(.Char(letter), tty.KeyModifiers.CONTROL))).is_none()
+        }
+        // Ctrl-J moves down. Enter would run the selected command and close the picker.
+        type_macro_keys(mut editor, "<C-j>", services)?
+        assert editor.dialogs.current_dialog.is_some() && text_of(editor) == INSERT_TEXT
+    }
+}
+
+test "keys that the user maps win" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for (name, typed) in [
+            ("Ctrl-w", "<C-w>"), ("Ctrl-u", "<C-u>"), ("Ctrl-r", "<C-r>"), ("Ctrl-c", "<C-c>"), ("Ctrl-h", "<C-h>"),
+            ("Alt-x", "<A-x>")
+        ] {
+            let editor = insert_key_editor(INSERT_TEXT, 1, 8, services)?
+            editor.settings.config.keys.insert.insert(name.clone(), .Single(.Edits(.InsertString("mine"))))
+            type_macro_keys(mut editor, "i$typed", services)?
+            std.r#test.assert_msg(second_line(editor) == "foo bar minebaz" && is_insert(editor.input.mode), name)
+        }
+    }
+}
+
+test "the key after Ctrl-R names a register or cancels" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = typed_before_baz("i<C-r>", services)?
+        assert editor.input.waiting_command == .Some("Ctrl-r")
+        type_macro_keys(mut editor, "<Esc>", services)?
+        assert editor.input.waiting_command.is_none() && is_insert(editor.input.mode)
+
+        editor.settings.config.clipboard.enabled = false
+        for (name, message) in [
+            ("%", "register % is not supported"), ("z", "nothing in register z"),
+            ("!", "register must be a letter, a digit or one of \" - + * _"), ("+", "the clipboard is disabled")
+        ] {
+            type_macro_keys(mut editor, "<C-r>$name", services)?
+            std.r#test.assert_msg(editor.notifications.last_error == .Some(message.clone()), name)
+            assert text_of(editor) == INSERT_TEXT
+        }
+
+        type_macro_keys(mut editor, "<C-r>", services)?
+        let _ = editor.process_editor_event(.Paste("a"), services)?
+        type_macro_keys(mut editor, "a<Esc>", services)?
+        assert second_line(editor) == "foo bar aabaz"
+    }
+}
+
+test "the keys work at every cursor" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for (keys, expected) in [
+            ("<C-n><C-n>cab cd<C-w>X<Esc>", "ab X two|ab X two|one two"),
+            ("<C-n><C-n>a s<C-u>X<Esc>", "oneX two|oneX two|one two"),
+            // The second one goes past the text that was typed.
+            ("<C-n><C-n>aB<C-w><C-w>X<Esc>", "X two|X two|one two"),
+            ("<C-n><C-n>c<C-r>a<C-r>\"<Esc>", "AAAREG two|AAAREG two|one two"),
+            ("<C-n><C-n>cab <C-w>X<Esc>u", "ab  two|ab  two|one two"),
+            ("<C-n><C-n>cab<C-c>", "ab two|ab two|one two"),
+        ] {
+            let editor = insert_key_editor("one two\none two\none two\n", 0, 0, services)?
+            type_macro_keys(mut editor, keys, services)?
+            let text = std.text.join(text_of(editor).lines(), "|")
+            std.r#test.assert_msg(text == expected, "$keys: $text")
+        }
+    }
+}
+
+test "each cursor stops where its own register row starts" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = insert_key_editor("one two\none two\n", 0, 0, services)?
+        editor.registers.values.insert('b', red.editing.Content.blockwise("X\nYZ\n"))
+        for (keys, expected) in [
+            ("<C-n><C-n>a<C-r>b", "oneX two\noneYZ two\n"), ("<C-w>", "one two\none two\n"), ("<C-w>", " two\n two\n")
+        ] {
+            type_macro_keys(mut editor, keys, services)?
+            std.r#test.assert_msg(text_of(editor) == expected, "$keys: ${text_of(editor)}")
+        }
+    }
+}
+
+test "the keys work when something else changed the text" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = typed_before_baz("iab", services)?
+        // Formatting or a suggestion ends the insertion that dot would repeat.
+        insert_at_start(mut editor, "- ")
+        type_macro_keys(mut editor, " cd<C-w><C-r>a<C-w><C-r>l<C-u>X<Esc>", services)?
+        assert text_of(editor) == "- above word\nl1\n  l2\nl3Xfoo bar ab baz\nbelow text qq\n"
+    }
+}
+
+test "joined and inserted lines keep CRLF" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = insert_key_editor("one\r\ntwo\r\n", 1, 0, services)?
+        type_macro_keys(mut editor, "i<C-r>l<Esc>", services)?
+        assert text_of(editor) == "one\r\nl1\r\n  l2\r\nl3\r\ntwo\r\n"
+        type_macro_keys(mut editor, "I<C-w><C-r>c<C-w><Esc>", services)?
+        assert text_of(editor) == "one\r\nl1\r\n  l2\r\nl3c1\r\n  c2\r\ntwo\r\n"
+    }
+}
+
+test "inserted lines get the line ending of the file" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "one two\none two\nlast\n"
+        let crlf_text = text.replace("\n", "\r\n")
+        for keys in [
+            "i<C-r>c<Esc>", "i<Left><C-r>c<Esc>", "i<Left><C-r>c<C-r>c<Esc>", "i<Left><C-r>c<Esc>02.",
+            "3i<Left><C-r>c<Esc>", "o<Left><C-r>c<Esc>", "<C-v>jI<C-r>c<Esc>", "<C-v>jA<C-r>c<Esc>",
+            "<C-v>jc<C-r>c<Esc>", "<C-n><C-n>a<C-r>c<Esc>", "<C-n><C-n>a<C-r>c<C-w><BS><BS><Esc>"
+        ] {
+            let lf = insert_key_editor(text, 0, 2, services)?
+            type_macro_keys(mut lf, keys, services)?
+            std.r#test.assert_msg(!text_of(lf).contains("\r") && text_of(lf) != text, "$keys in LF")
+            let crlf = insert_key_editor(crlf_text, 0, 2, services)?
+            type_macro_keys(mut crlf, keys, services)?
+            let expected = text_of(lf).replace("\n", "\r\n")
+            std.r#test.assert_msg(text_of(crlf) == expected, "$keys: ${std.json.encode(text_of(crlf))}")
+            std.r#test.assert_msg(place_of(crlf) == place_of(lf), "$keys, the cursor")
+            type_macro_keys(mut crlf, "uuuu", services)?
+            std.r#test.assert_msg(text_of(crlf) == crlf_text, "$keys, undone: ${std.json.encode(text_of(crlf))}")
+        }
+    }
+}
+
+test "lines inserted after a suggestion get the line ending of the file" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for keys in ["<C-r>c", "x<C-r>c", "x<Left><C-r>c"] {
+            let lf = after_suggestion("albaz word\n\nlast\n", "ial", keys, services)?
+            let crlf = after_suggestion("albaz word\r\n\r\nlast\r\n", "ial", keys, services)?
+            assert text_of(lf).contains("c1\n  c2\nc3")
+            std.r#test.assert_msg(text_of(crlf) == text_of(lf).replace("\n", "\r\n"), "$keys: ${text_of(crlf)}")
+            assert place_of(crlf) == place_of(lf)
+        }
+    }
+}
+
+test "inserted lines follow the nearest line in a mixed file" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for (line, expected) in [
+            (0u64, "onc1\r\n  c2\r\nc3e\r\ntwo\nlast"), (1, "one\r\ntwc1\n  c2\nc3o\nlast"),
+            (2, "one\r\ntwo\nlac1\n  c2\nc3st")
+        ] {
+            let editor = insert_key_editor("one\r\ntwo\nlast", line, 1, services)?
+            type_macro_keys(mut editor, "a<Left><Right><C-r>c<Esc>", services)?
+            std.r#test.assert_msg(text_of(editor) == expected, std.json.encode(text_of(editor)))
+        }
+        // Each of several cursors has its own nearest line.
+        for (keys, expected) in [
+            ("<C-n><C-n>a<C-r>c", "onec1\n  c2\nc3 x\nonec1\r\n  c2\r\nc3 y\r\n"),
+            ("<C-n><C-n>a<C-r>c<C-w>Z", "onec1\n  c2\nZ x\nonec1\r\n  c2\r\nZ y\r\n")
+        ] {
+            let editor = insert_key_editor("one x\none y\r\n", 0, 0, services)?
+            type_macro_keys(mut editor, keys, services)?
+            std.r#test.assert_msg(text_of(editor) == expected, "$keys: ${std.json.encode(text_of(editor))}")
+        }
+    }
+}
+
+test "a block register goes into the column of the cursor" {
+    provide { InputTestHost } {
+        // A tab that the column splits becomes spaces, and short lines are filled up.
+        let services = input_services()
+        let editor = insert_key_editor("ab cd\n\tx\n日本語\n", 0, 3, services)?
+        editor.registers.values.insert('b', red.editing.Content.blockwise("1\n22\n3\n4\n"))
+        type_macro_keys(mut editor, "i<C-r>b<Esc>", services)?
+        let lines = text_of(editor).lines()
+        assert lines[0] == "ab 1 cd"
+        assert lines[1].starts_with("   22 ") && lines[1].ends_with("x")
+        assert lines[2] == "日本3 語" && lines[3] == "   4"
+    }
+}
+
+test "one Insert-mode key publishes once" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = typed_before_baz("ione-long-name-without-blanks", services)?
+        let before = editor.changes.publication.published_changes
+        type_macro_keys(mut editor, "<C-u>", services)?
+        assert editor.changes.publication.published_changes == before + 1
+        assert text_of(editor) == INSERT_TEXT
+    }
+}
+
+test "the keys close the list of suggestions" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for (keys, expected, insert) in [
+            ("<C-w>", "foo bar baz", true), ("<C-u>", "foo bar baz", true), ("<C-c>", "foo bar bebaz", false),
+            ("<C-r>a", "foo bar beAAAbaz", true), ("<C-h>", "foo bar bbaz", true)
+        ] {
+            let editor = typed_before_baz("ibe", services)?
+            let _ = editor.execute(.Completion(.RequestCompletion), services)?
+            assert editor.dialogs.current_dialog.is_some()
+            type_macro_keys(mut editor, keys, services)?
+            std.r#test.assert_msg(second_line(editor) == expected, "$keys: ${second_line(editor)}")
+            std.r#test.assert_msg(is_insert(editor.input.mode) == insert, keys)
+            if keys != "<C-h>" { std.r#test.assert_msg(editor.dialogs.current_dialog.is_none(), keys) }
+        }
+    }
+}
+
+test "the stop follows a joined line after a suggestion" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = after_suggestion("albaz word\n\n", "ial", "", services)?
+        assert text_of(editor) == "albaz word\nalbaz\n"
+        let joined = after_suggestion("albaz word\n\n", "ial", "<BS><BS><BS><BS><BS><BS>xy<C-u>", services)?
+        std.r#test.assert_msg(insert_outcome(joined) == "albaz word 0:10", insert_outcome(joined))
+    }
+}
+
+test "a block insertion goes on after a suggestion and Ctrl-W" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = insert_key_editor("alpha\n  one\n  two\n", 1, 0, services)?
+        type_macro_keys(mut editor, "<C-v>jIal", services)?
+        let _ = editor.execute(.Completion(.RequestCompletion), services)?
+        type_macro_keys(mut editor, "<C-w>be<Esc>", services)?
+        assert text_of(editor) == "alpha\nbe  one\nbe  two\n"
+    }
+}
+
+test "a long pasted line is deleted at once" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = typed_before_baz("i", services)?
+        let _ = editor.process_editor_event(.Paste("x".repeat(200_000)), services)?
+        type_macro_keys(mut editor, "<C-u>", services)?
+        assert text_of(editor) == INSERT_TEXT
+        type_macro_keys(mut editor, "ab<Esc>", services)?
+        assert second_line(editor) == "foo bar abbaz"
+        // Dot repeats only what is left, also at the start of a line.
+        type_macro_keys(mut editor, "j0.", services)?
+        assert text_of(editor) == "above word\nfoo bar abbaz\nabbelow text qq\n"
+    }
+}
+
+test "dot repeats a change whose long text was deleted" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = insert_key_editor(INSERT_TEXT, 1, 4, services)?
+        type_macro_keys(mut editor, "cwone ", services)?
+        let _ = editor.process_editor_event(.Paste("x".repeat(5_000)), services)?
+        type_macro_keys(mut editor, "<C-w>two<Esc>j0.", services)?
+        assert text_of(editor) == "above word\nfoo one two baz\none two text qq\n"
+    }
+}
+
+test "the keys replace a selected snippet placeholder" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for (keys, expected) in [
+            ("<C-r>a", "call(AAA)"), ("<C-r>c", "call(c1\n  c2\nc3)"), ("<C-w>", "call()"), ("<C-u>X", "call(X)"),
+            ("<C-h>X", "call(X)"),
+            // Tab goes to the end of the snippet.
+            ("<C-i>X", "call(name)X"),
+            // The key after Ctrl-R names a register or cancels.
+            ("<C-r><Tab><C-r>a", "call(AAA)")
+        ] {
+            let editor = insert_key_editor("", 0, 0, services)?
+            type_macro_keys(mut editor, "i", services)?
+            let snippet = parse_snippet("call($${1:name})$$0")
+            insert_at_start(mut editor, snippet.text)
+            let start = red.text.undo.TextPosition.new(0, 0)
+            start_snippet(mut editor.marks, current_buffer(editor.documents), start, snippet)
+            go_to_text_position(mut editor, red.text.undo.TextPosition.new(0, 5), true)
+            type_macro_keys(mut editor, keys, services)?
+            std.r#test.assert_msg(text_of(editor).trim_end() == expected, "$keys: ${text_of(editor)}")
+        }
+    }
+}
