@@ -1,4 +1,4 @@
-"""The files that both editors open: a copy of red's own source as a Git repository, and three generated ones."""
+"""The files that both editors open: a copy of red's own source as a Git repository, and four generated ones."""
 import random
 import subprocess
 from pathlib import Path
@@ -14,6 +14,7 @@ BIG_RUST = "src/editor.rs"  # 51,558 lines, 2 MB
 LUA = "plugins/git/dashboard.lua"
 MARKDOWN = "guide.md"  # 6,000 lines, with tables, lists and code
 TEXT = "notes.txt"  # 5,000 lines
+LONG_LINES = "letters.txt"  # 2,000 paragraphs, each a single line that takes several rows
 BIG_TEXT = "big.txt"  # 60 MB
 WORDS = ("the editor keeps every line of your text safe while you type and draws only what has changed on screen since "
          "the last key so that long files feel as quick as short ones").split()
@@ -26,6 +27,8 @@ def prepare(folder):
     chance = random.Random(1)
     (folder / TEXT).write_text("".join(prose(chance) for _ in range(5000)))
     (folder / MARKDOWN).write_text("".join(chapter(chance, number) for number in range(200)))
+    other = random.Random(2)  # so that the files above and below stay the same
+    (folder / LONG_LINES).write_text("".join(paragraph(other) for _ in range(2000)))
     with (folder / BIG_TEXT).open("w") as big:
         part = "".join(prose(chance) for _ in range(20_000))
         while big.tell() < 60e6:
@@ -40,6 +43,10 @@ def prepare(folder):
 
 def prose(chance):
     return " ".join(chance.choices(WORDS, k=chance.randint(4, 16))).capitalize() + ".\n"
+
+
+def paragraph(chance):
+    return " ".join(prose(chance).strip() for _ in range(chance.randint(4, 12))) + "\n"
 
 
 def chapter(chance, number):
