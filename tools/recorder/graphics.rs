@@ -176,7 +176,7 @@ fn overlays() -> Vec<Value> {
 
 /// Every command that red knows, alone and in groups, and every letter above and below the line.
 fn formulas(root: &Path) -> anyhow::Result<Vec<Value>> {
-    let source = std::fs::read_to_string(root.join(".rust/red-plain/src/editor/markdown_math.rs"))?;
+    let source = std::fs::read_to_string(root.join(".rust/red/src/editor/markdown_math.rs"))?;
     let source = source.split("mod tests").next().unwrap();
     let mut bodies: Vec<String> = Vec::new();
     for quoted in source.split('"').skip(1).step_by(2).filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphabetic())) {
