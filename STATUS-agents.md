@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-claude-trust` in `~/code/red-port.agents`, with `main` ad4052f6 (PR 30) merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `worktree-trust` in `~/code/red-port.agents`: `next-pin` 8961fa84 with `phase-10-claude-trust` merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** not yet. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
+**Ready to merge:** nothing for `next-pin` yet. The trust of worktrees (red #622) is ported and waits for `local-paths`, which replaces my stand-in 56294e60. For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
 **What it has:**
 
@@ -73,7 +73,7 @@ The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, 
 4. Measure keys with drawing in a file with many notes (`ssh m3pro port/run --alone`). For every key red computes the lines of all notes several times, as Rust red does. The walk 61 needs 0.9 seconds of CPU for that, the others 0.1 to 0.4.
 5. From `CATCHUP.md`:
    - **W19:** the check is on `phase-10-claude-trust` (3d31afe4). The corrected jump targets wait for the pin on the branch `agents-after-pin` (26834718), because they change a recorded change summary, `["b\né\r\nc\rend", …]`. It has to be recorded again with the pin.
-   - **red#622,** the trust of worktrees, with the pin.
+   - **red#622,** the trust of worktrees: written in 17da1ce3. When `local-paths` is pushed: go back to 3bae92ad, merge it, take 17da1ce3 over again, run `blood test red/providers/claude` and `check`, push, tell Port core.
    - **W25, W33** and my part of **W11** wait for the pin and aren't started. Port plugins takes W16, W17 and W18.
 
 ## The live test with the real programs
