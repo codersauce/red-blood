@@ -79,6 +79,20 @@ impl Drop for Folder {
     }
 }
 
+/// Makes a repository with everything in the folder. The settings of the user don't count.
+fn commit(folder: &Path) -> anyhow::Result<()> {
+    for arguments in ["init -q -b main", "add -A", "-c user.name=red -c user.email=red@example.com commit -q -m start"] {
+        let git = std::process::Command::new("git")
+            .args(arguments.split(' '))
+            .current_dir(folder)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .status()?;
+        anyhow::ensure!(git.success(), "git {arguments}");
+    }
+    Ok(())
+}
+
 async fn replay(text: &str) -> anyhow::Result<()> {
     let given = serde_json::from_str::<Recording>(text)?.start.folder;
     let folder = Folder::new(given.as_deref())?;
@@ -93,8 +107,12 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, text)?;
     }
+    if start.repository {
+        commit(folder.path())?;
+    }
     let stand_ins = start.folder.is_some() && !plugins::wanted(&recording);
     plugins::begin(stand_ins || plugins::wanted(&recording));
+    red::buffer::NEXT_BUFFER_ID.store(1, std::sync::atomic::Ordering::Relaxed);
     let buffers = if stand_ins {
         // Like a user who starts red with these files. The recordings of one process are played one after the other.
         std::env::set_current_dir(folder.path())?;

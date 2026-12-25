@@ -360,6 +360,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/package.rs`, `set_enabled`, `remove` | Before the first installation, `red plugin disable NAME` says that it can't claim the packages folder, not that NAME isn't installed. |
 | `src/tutorial.rs`, the tutorial's practice text | The practice file shows `println!(\"Total: {}\", …)` with the backslashes, because a raw string in the Rust escapes its quotes. The port shows the same. |
 | `src/cli.rs:327` | `red plugin install OWNER/REPO --catalog-url URL` ignores the URL without a word, although the option needs `--catalog`. |
+- **`:explore` in a window of five rows or less** still makes room for its sidebar, but paints nothing there. The stripe has the terminal's own colors instead of the theme's (`explore_sidebar_rect` in `src/editor/explore_ui.rs:651`). The port does the same for now.
 
 ### red 0.17.0: smaller mistakes read in the code
 
@@ -873,3 +874,10 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **What happens:** a notification that was borrowed with `Option.get()` had wrong contents when it was read.
 - **Status:** suspected, not confirmed by a small test yet.
 - **The port** matches on the value with `is .Some(...)` instead.
+
+### `blood build` refuses to load an atomic value through a borrowed field
+
+- **Where:** the compiler, error `invalid_bir (rule 33)`
+- **What happens:** `scan.stopping.load(.Relaxed)` passes `blood check` if `stopping` is a `view Atomic<bool>` in a struct. The build then stops, without a place in the code. With `Option<view Atomic<bool>>`, `check` refuses it too.
+- **Status:** seen in 0.0.22 with `red/syntax/explore/index/scan.blood`, no small test yet.
+- **The port** passes the field to a small function that loads it (`is_set`).
