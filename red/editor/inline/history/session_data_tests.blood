@@ -1,0 +1,170 @@
+// What a session file has of inline requests, and what comes back from it.
+namespace red.editor
+
+priv const ASKED_FILE: str = "/workspace/sample.c"
+
+priv fn asked_editor(services: Services) -> Editor needs { InputTestHost } fails { Error } {
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some(ASKED_FILE.clone()), "alpha\nbeta\n")
+    save_test_editor(services, [move buffer])?
+}
+
+/// Asks about whole lines, as if the prompt had gone to the agent already.
+priv fn ask_about(
+    mut editor: Editor, group: str, request: str, lines: (u64, u64), prompt: str, services: Services
+) needs { ActionServices } fails { Error } {
+    let range = red.text.undo.TextRange.new(
+        red.text.undo.TextPosition.new(lines.0, 0), red.text.undo.TextPosition.new(lines.1, 0)
+    )
+    let assert .Some(window) = editor.screen.window_manager.active_stable_window_id()
+    let open = new_inline_request(editor.documents, group, window, range, "test", false)
+    open.request = .Some(request.clone())
+    open.session = .Some("provider")
+    editor.inline.open = .Some(move open)
+    begin_inline_turn(mut editor, request, prompt, range, services.now)?
+}
+
+priv fn answer_request(
+    mut editor: Editor, request: str, move replacement: Option<str>, message: str, services: Services
+) needs { ActionServices } fails { Error } {
+    let result = red.agent.InlineAssistResult {
+        expanded_scope: .None, needs_agent: .None, replacement: move replacement,
+        comments: [red.agent.InlineCommentInput { start_line: 1, end_line: .None, message: message.clone() }]
+    }
+    apply_inline_result(mut editor, request, "provider", result, services)?
+}
+
+// src/editor/inline_history/tests.rs, history_snapshot_recovers_without_provider_or_old_buffer_ids
+test "the history comes back without the agent, and what was running is cancelled" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = asked_editor(services)?
+        ask_about(mut editor, "one", "completed", (0, 1), "Explain alpha", services)?
+        answer_request(mut editor, "completed", .None, "Alpha note", services)?
+        ask_about(mut editor, "two", "pending", (1, 2), "Explain beta", services)?
+        let taken = agent_in_session(mut editor)?
+        taken.buffers.push(journal_image(editor.documents.buffers[0], 0, .None))
+        let bytes = red.session.encode_snapshot(taken) catch { error => fail session_error(error) }
+        let snapshot = red.session.decode_snapshot(bytes) catch { error => fail session_error(error) }
+
+        let restored = asked_editor(services)?
+        restore_session_agent(mut restored, snapshot, store_time(0))
+        let assert .Some(pending) = restored.inline.history.turn("pending")
+        assert pending.state == .Cancelled
+        let notes: view Vec<InlineComment> = restored.documents.comments.items
+        assert notes.len() == 1 && notes[0].message == "Alpha note"
+        assert restored.inline.open.is_none()
+        let searched = SearchedTexts {}
+        let assert .Some(turn) = restored.inline.history.turn("completed")
+        assert find_turn(restored.documents, restored.inline, mut searched, turn) is .Some(found) && found.state == .Unchanged
+
+        restored.settings.config.persist_inline_history = .Some(false)
+        let assert .Some(emptied) = agent_in_session(mut restored)?.inline_history
+        assert emptied.conversations().is_empty()
+        let without = asked_editor(services)?
+        without.settings.config.persist_inline_history = .Some(false)
+        restore_session_agent(mut without, snapshot, store_time(0))
+        assert without.inline.history.conversations().is_empty() && without.documents.comments.items.is_empty()
+    }
+}
+
+test "the notes of requests come back before those of the agent" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = asked_editor(services)?
+        ask_about(mut editor, "one", "first", (0, 1), "Explain alpha", services)?
+        answer_request(mut editor, "first", .None, "Alpha note", services)?
+        let talk = session_talk("/workspace")
+        talk.annotations.push(red.agent.AgentAnnotationRecord {
+            id: "11111111-1111-4111-8111-111111111111", session_id: "", turn_id: "", path: ASKED_FILE.clone(),
+            start_line: 1, end_line: 1, message: "Agent note", expected_fingerprint: .None
+        })
+        set_conversation(mut editor.agents, .Some(move talk))
+        let snapshot = agent_in_session(mut editor)?
+
+        let restored = asked_editor(services)?
+        restore_session_agent(mut restored, snapshot, store_time(0))
+        let messages = [comment.message.clone() for comment in restored.documents.comments.items]
+        assert messages == ["Alpha note", "Agent note"]
+    }
+}
+
+test "only a changed history or another setting goes into the next snapshot" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = asked_editor(services)?
+        seed_capture(mut editor)?
+        saved_capture(mut editor)
+        assert agent_in_session(mut editor)?.inline_history.is_none()
+
+        ask_about(mut editor, "one", "first", (0, 1), "Explain alpha", services)?
+        update_session_revisions(mut editor)
+        let assert .Some(history) = agent_in_session(mut editor)?.inline_history
+        assert history.conversations().len() == 1
+        saved_capture(mut editor)
+        update_session_revisions(mut editor)
+        assert agent_in_session(mut editor)?.inline_history.is_none()
+
+        editor.settings.config.persist_inline_history = .Some(false)
+        update_session_revisions(mut editor)
+        let assert .Some(emptied) = agent_in_session(mut editor)?.inline_history
+        assert emptied.conversations().is_empty()
+    }
+}
+
+test "after a crash, the journal has what a request changed in the text" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = asked_editor(services)?
+        seed_capture(mut editor)?
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[0]
+        let layout = red.editing.window.WindowManagerSnapshot {
+            active_window_id: 0, root: .Window { buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0 }
+        }
+        let image = journal_image(buffer, 0, journal_disk_contents(buffer))
+        let base = red.session.SessionSnapshot.editor_view("/workspace", 0, [move image], 0, move layout, .None)
+        let indices: Map<red.text.buffer.BufferId, u64> = Map.new()
+        indices.insert(buffer.id(), 0)
+        let binding = session_journal_checkpoint(editor.documents, indices, test_journal_position())
+        binding.generation = binding.position.stream.base_generation
+        base.generation = binding.generation
+        base.journal = .Some(move binding)
+        let replay = begin_journal_replay(services.buffer_ids, mut base) catch { error => fail session_error(error) }
+
+        ask_about(mut editor, "one", "edit", (0, 1), "Say it louder", services)?
+        answer_request(mut editor, "edit", .Some("ALPHA\n"), "Louder", services)?
+        assert current_buffer(editor.documents).contents() == "ALPHA\nbeta\n"
+        let action = take_test_action(mut editor.documents, replay.position) catch { error => fail session_error(error) }
+        apply_journal_action(mut replay, services.buffer_ids, move action) catch { error => fail session_error(error) }
+        assert_live_journal(editor.documents, replay)
+    }
+}
+
+test "a place only follows an edit for its own request" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = asked_editor(services)?
+        ask_about(mut editor, "one", "first", (0, 1), "Explain alpha", services)?
+        ask_about(mut editor, "two", "second", (1, 2), "Explain beta", services)?
+        answer_request(mut editor, "second", .None, "Beta note", services)?
+        let id = editor.documents.buffers[0].id()
+        follow_document_places(mut editor.inline, mut editor.marks, id)
+        let shift: u64 = 0
+        for place in mut editor.marks.places[0].places {
+            shift += 100
+            place.start_char += shift
+            place.moved = true
+        }
+        // The first one is gone when the edit ends, and there's a new one.
+        let _ = editor.inline.bindings.remove("first")
+        ask_about(mut editor, "three", "third", (1, 2), "Explain beta again", services)?
+        release_document_places(mut editor.inline, mut editor.marks, editor.documents.buffers[0])
+        let starts: Vec<u64> = []
+        for request in ["first", "second", "third"] {
+            let assert .Some(turn) = editor.inline.history.turn(request)
+            starts.push(turn.location.start_char)
+        }
+        assert starts == [0, 206, 6]
+        let assert .Some(second) = editor.inline.history.turn("second")
+        assert second.comment_locations.len() == 1 && second.comment_locations[0].start_char == 306
+    }
+}

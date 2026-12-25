@@ -1,6 +1,6 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-inline` in `~/code/red-port.agents`, with `main` at cc00d8cb merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 12:05.
+On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `phase-10-inline` (PR 28) and `speed-28` (PR 29). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 12:05.
 
 **Ready to merge:** the PR of `phase-10-inline` (parts 17 and 18), its last commit, once its run is green. On this Mac: `check` passes, and so do the 1,190 tests of the folders around it (run before PR 26 came in, which has no file in common). Three of them only passed when run on their own: one ran into the time limit of the recordings, and two can't run in the background of a shell, which switches off Ctrl-C. Parts 1 to 16 are on `main`.
 
@@ -10,7 +10,25 @@ On branch `phase-10-inline` in `~/code/red-port.agents`, with `main` at cc00d8cb
 - **Part 18, asking the agent about a few lines:** prompts, answers as notes or edits, wider proposals, going on with a question, undo and review, the history, and what an agent did for a request. Compared with Rust red in 91 walks with more than 5,600 steps. Four tests go through the real side of Codex with a scripted program.
 - **In the language servers for agents (Port syntax's part):** a rename by an agent is in the history of its request too.
 
-**Next:** the history of inline requests in a saved session. Until then it's lost when red ends, and an old session keeps its history unread.
+**In work, after PR 29:** the history of inline requests in a saved session (part 19).
+
+- `red.session` uses the type and the checks of `red.agent`, and its own copies are gone. Both refused the same 13,384 of 19,290 histories, most of them damaged on purpose.
+- A session without a history loads. A damaged history still takes its whole generation with it, as in Rust red, and red falls back to the one before.
+- What a request changes in the text is in the journal. A test replays it after a crash.
+- After a jump out of the history browser, the jump list leads to where the browser was opened. A notice about a finished request counts as a message when red decides whether the badge fits.
+
+**How long a keystroke takes beside inline requests** (2 MB file, 41,000 lines, one deleted character, median of 21, optimized, on a busy Mac):
+
+| Requests in the file | Time |
+|---|---|
+| None | 0.05 ms |
+| 20, their code unchanged | 0.36 ms |
+| 1, its code changed since | 0.33 ms |
+| 20, all of their code changed since | 4.9 ms (longest 5.9 ms) |
+
+The limit is 16 ms. In the last case red searches the whole text for each request after every edit, as Rust red does. Rust red isn't measured. If it ever matters, one search per pause in typing would do.
+
+**Next:** the four tests of `red --agent-check` in `tools/check-editor`, and the live test with the real programs, which needs the user's OK. Until that has passed, red says "Not ported yet: agents" at the start.
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -32,6 +50,7 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 - `red/editor/agent/` (new) and its recordings `red/editor/fixtures/agent_*.jsonl`
 - `tools/recorder/editor_agents.rs`, `editor_agents/` and `copy-agents` (new), and their lines in `setup`, `record-parts` and `red_parts/mod.rs`
 - `.github/`, `tools/linux/`, `tools/check-linux`: finished for now, and on `main`
+- **For the history in saved sessions (agreed with Port core):** `red/session/{snapshot,generation}.blood` without `select` and `decode`, `red/editor/session/{restore,revisions,snapshot}.blood`, `red/editor/state/sessions.blood`, `red/session_writer.blood` (one function), `red/config/later.blood`, `red/editor/{jumps,events/finish,actions/dispatch,rendering/commandline}.blood`
 
 - **For the preview:** a few lines each in `red/editor/rendering/{frame,content,colors,motion}.blood`, `rendering/statusline/bar.blood` (Port syntax's folder), `mouse/gestures.blood`, `plugins/panel_keys.blood` and `edit_history.blood`
 - `red/ui/agent_composer.blood` with its tests and `red/ui/fixtures/composers.jsonl` (new), one variant in `red/ui/dialogs.blood`, and `tools/recorder/red_parts/dialogs.rs`
@@ -120,6 +139,9 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | The worker for agents' files also reads the code around an inline request | Improvement 25. The editor never waits for the disk. | 88377bdf |
 | A tool call that ended still gets an answer | Codex makes one call after the other, so it would wait forever. | 88377bdf |
 | Code in popups and in the history gets its colors from the editor's own parser | One parser instead of one per window. | 88377bdf |
+| A session has the history with the type of `red.agent`, frozen only when it or its setting has changed | One set of checks. Rust red writes it each time. | this PR |
+| A history that breaks a rule stays out of the snapshot, and the text is saved without it | The writer checks what it has written, so it would refuse the whole snapshot. Nothing is known that breaks a rule. Found by the review. | this PR |
+| A place that follows an edit remembers its request | Port core's review: with a changed list, an index could have moved the wrong one. | this PR |
 
 ## Rules for the editor's part
 
@@ -181,3 +203,4 @@ The first four areas overlap: I worked on them side by side.
 | 16. The preview of an agent's edit | 330 | 12-25, 04:00 to 07:20 | me | The recording found two: one row too many was cleared, and the status line had the user's position instead of the preview's |
 | 17. The two windows of inline requests | 1,420 without tests | 12-25, 06:55 to 07:44 | me | None yet |
 | 18. Inline requests in the editor | 5,400 with some tests | 12-25, 07:00 to 10:30 | me | The first run of the 90 walks showed 36 differences: the selection after a request, a missing line in a popup, the popup's place under a dialog, and the length of a last line. The check of the whole project found a worker without the user's environment. The review of another Claude model found one: undoing from the popup could bring back notes of an older turn |
+| 19. The history of inline requests in a saved session | 60, with the 230 of the copied checks gone | 12-25, 11:40 to 12:55 | me | No bug. A damaged history could have kept unsaved text out of a snapshot, and four tests were too weak: the review by another Claude model |
