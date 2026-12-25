@@ -1,0 +1,165 @@
+// One preview for the selected item of the list and for what Copilot writes behind it. From src/editor/inline_completion.rs.
+namespace red.editor
+
+/// The selection that the current request is about.
+priv struct ObservedCompletion {
+    priv item: red.lsp.CompletionResponseItem
+    priv snapshot: CompletionSnapshot
+}
+
+priv struct CoordinatedCompletion {
+    priv item: red.lsp.CompletionResponseItem
+    priv info: red.lsp.copilot.SelectedCompletionInfo
+    /// What the item itself adds at the cursor.
+    priv insertion: str
+}
+
+/// The part of a suggestion that is left once its item is in the text.
+priv struct CoordinatedContinuation {
+    priv buffer_id: red.text.buffer.BufferId
+    priv contents: rope.Rope
+    priv cursor: red.text.undo.TextPosition
+    priv insertion: str
+    priv item: red.lsp.copilot.CompletionItem
+    priv shown: bool
+}
+
+/// A dialog that shares the keys with the text, and shows something.
+priv fn visible_completion_menu(dialogs: Dialogs) -> bool {
+    if dialogs.current_dialog is .Some(.Completion(popup)) { return popup.has_shortcut_context() }
+    dialogs.current_dialog.is_some() && dialog_accepts_passthrough(dialogs)
+}
+
+/// The item that the preview has to agree with. It always belongs to `editor.completion.snapshot`.
+priv fn completion_selection(editor: Editor) -> Option<red.lsp.CompletionResponseItem> {
+    let config = editor.settings.config.completion
+    if !copilot_enabled(editor) || !config.enabled || !(config.inline_mode is .Coordinated)
+        || !visible_completion_menu(editor.dialogs) { return .None }
+    let .Some(snapshot) = editor.completion.snapshot else { return .None }
+    if !completion_snapshot_fits(editor, snapshot) { return .None }
+    let .Some(.Completion(popup)) = editor.dialogs.current_dialog else { return .None }
+    .Some(popup.selected_item()?.to_owned())
+}
+
+/// Like completion_snapshot_is_current, without looking for the file.
+priv fn completion_snapshot_fits(editor: Editor, snapshot: CompletionSnapshot) -> bool {
+    let buffer = current_buffer(editor.documents)
+    if snapshot.buffer_id != buffer.id() || snapshot.revision != buffer.revision()
+        || snapshot.cursor != cursor_text_position(editor.documents, editor.screen) { return false }
+    let .Some(uri) = snapshot.uri else { return true }
+    known_uri(editor.servers, buffer) is .Some(known) && known == uri
+}
+
+priv fn completion_selection_is_observed(editor: Editor) -> bool {
+    let .Some(item) = completion_selection(editor) else { return editor.copilot.observed_selection.is_none() }
+    let .Some(observed) = editor.copilot.observed_selection else { return false }
+    let .Some(snapshot) = editor.completion.snapshot else { return false }
+    snapshot == observed.snapshot && item == observed.item
+}
+
+priv fn coordinated_completion(editor: Editor) -> Option<CoordinatedCompletion> {
+    if !completion_selection_is_observed(editor) { return .None }
+    editor.copilot.selected_completion.clone()
+}
+
+/// Another item changes the preview, but not the text, so it needs a request of its own. True if the screen changes.
+priv fn refresh_coordinated_completion(mut editor: Editor, now: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if completion_selection_is_observed(editor) { return false }
+    let observed: Option<ObservedCompletion> = .None
+    if completion_selection(editor) is .Some(item) && editor.completion.snapshot is .Some(snapshot) {
+        observed = .Some(ObservedCompletion { item: item.clone(), snapshot: snapshot.clone() })
+    }
+    let selected: Option<CoordinatedCompletion> = .None
+    if observed is .Some(selection) { selected = prepare_coordinated_completion(mut editor, selection) }
+    let changed = selected.is_some() || editor.copilot.selected_completion.is_some()
+    editor.copilot.observed_selection = move observed
+    editor.copilot.selected_completion = move selected
+    if changed { schedule_inline_completion(mut editor, now) }
+    changed
+}
+
+/// Only an item that just adds text at the cursor can share a preview. Runs once per selection, not per frame.
+priv fn prepare_coordinated_completion(
+    mut editor: Editor,
+    observed: ObservedCompletion
+) -> Option<CoordinatedCompletion> needs { std.sys.Env, std.sys.Fs } {
+    let item: view red.lsp.CompletionResponseItem = observed.item
+    if item.insert_text_format == .Some(.Snippet) || item.command.is_some() { return .None }
+    if item.additional_text_edits is .Some(edits) && !edits.is_empty() { return .None }
+    if !copilot_file_allowed(mut editor) { return .None }
+    let edit = completion_main_edit(editor, item, .Some(observed.snapshot.clone()))?
+    let buffer = current_buffer(editor.documents)
+    let cursor = red.lsp.position_to_lsp(buffer, cursor_text_position(editor.documents, editor.screen))
+    if edit.range.end != cursor { return .None }
+    let candidate = red.lsp.copilot.CompletionItem {
+        insert_text: edit.new_text.clone(), range: .Some(edit.range), command: .None, extra: std.json.object().finish()
+    }
+    let insertion = insertion_for_edit(buffer.contents(), cursor, candidate, true)?
+
+    // The list doesn't adapt line endings, so the preview could promise other text than the item inserts.
+    let contents = buffer.contents_snapshot()
+    let real = (try red.lsp.apply_text_edits(contents, [edit.clone()])).ok()?
+    let place = red.lsp.Range { start: cursor, end: cursor }
+    let promised = (try red.lsp.apply_text_edits(contents, [red.lsp.TextEdit { range: place, new_text: insertion.clone() }])).ok()?
+    if real != promised { return .None }
+    .Some(CoordinatedCompletion {
+        item: item.to_owned(), insertion: move insertion,
+        info: red.lsp.copilot.SelectedCompletionInfo { range: edit.range, text: edit.new_text.clone() }
+    })
+}
+
+/// Taken before the item goes into the text, which makes the suggestion old.
+priv fn coordinated_completion_continuation(
+    editor: Editor,
+    item: red.lsp.CompletionResponseItem,
+    commit_character: Option<red.config.CommitCharacter>
+) -> Option<CoordinatedContinuation> {
+    if commit_character.is_some() { return .None }
+    let suggestion = visible_inline_suggestion(editor)?
+    let selected = coordinated_completion(editor)?
+    if selected.item != item || !suggestion.insertion.starts_with(selected.insertion) { return .None }
+    let rest: view str = suggestion.insertion[selected.insertion.len()..]
+    if rest.is_empty() { return .None }
+    let buffer = current_buffer(editor.documents)
+    let edit = red.lsp.TextEdit { range: selected.info.range, new_text: selected.info.text.clone() }
+    let prepared = (try prepare_completion_edits(buffer, [edit.clone()], .None)).ok()?
+    .Some(CoordinatedContinuation {
+        buffer_id: buffer.id(),
+        contents: (try red.lsp.apply_text_edits(buffer.contents_snapshot(), [edit.clone()])).ok()?,
+        cursor: offset_text_position(prepared[0].range.start, prepared[0].text, prepared[0].text.char_count()),
+        insertion: rest.to_owned(), item: suggestion.item.clone(), shown: suggestion.shown
+    })
+}
+
+priv fn restore_coordinated_completion(
+    mut editor: Editor,
+    move rest: CoordinatedContinuation
+) needs { std.sys.Env, std.sys.Fs } {
+    let buffer = current_buffer(editor.documents)
+    if buffer.id() != rest.buffer_id || buffer.contents_snapshot() != rest.contents
+        || cursor_text_position(editor.documents, editor.screen) != rest.cursor
+        || !inline_editor_focused(editor) || !copilot_enabled(editor) { return }
+    let _ = drop_completion_menu(mut editor)
+    forget_coordinated_completion(mut editor.copilot)
+    dismiss_inline_completion(mut editor)
+    let .Some(snapshot) = inline_snapshot(mut editor) else { return }
+    editor.copilot.suggestion = .Some(Suggestion {
+        snapshot: move snapshot, insertion: move rest.insertion, item: move rest.item, shown: rest.shown
+    })
+    redraw_suggestion(mut editor)
+}
+
+priv fn forget_coordinated_completion(mut copilot: Copilot) {
+    copilot.observed_selection = .None
+    copilot.selected_completion = .None
+}
+
+/// Closes the list, together with all requests that could open it again. True if there was one.
+priv fn drop_completion_menu(mut editor: Editor) -> bool {
+    editor.completion.scheduled = .None
+    editor.servers.manager.forget { task => task is .Completion(_) }
+    if editor.dialogs.current_dialog.is_none() || !dialog_accepts_passthrough(editor.dialogs) { return false }
+    editor.dialogs.current_dialog = .None
+    editor.completion.snapshot = .None
+    true
+}

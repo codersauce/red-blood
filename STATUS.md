@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at half past 11 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-25, at a quarter to one in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -14,10 +14,10 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 13 are merged. Next is what's left of phase 9 and the merge queue |
-| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. W20 and the outdated start message are in review. Next are B27, B22, B30, B31, A8, B1, B24, half of B23 and B32 |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 15 are merged (14 and 15 only on the local `main` so far, they go up with the next push). Next is what's left of phase 9 and the merge queue |
+| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. PR 13 is merged. Next PRs: `audit-core-7` (B1, B24, the rest of B32, `:file`), then `audit-core-4` (W20 and W5). After that W21 and W22 from `CATCHUP.md` |
 | Port plugins | `phase-7-packages` and B28 are merged. Next: red ends in order after a hangup or `kill` |
-| Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too. Next is Copilot |
+| Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so is Copilot in the editor |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
@@ -43,7 +43,8 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **No test should fail on `main` any more.** The three of `phase-10` that failed on Linux are fixed since `phase-11` came in. If your PR shows one, merge `main` first.
 - **`tools/recorder/setup` works again,** also since `phase-11`. Before that it stopped at a change that two patches made.
 - **Playing recordings goes much faster with a built player:** `blood build red.editor.recordings.play --dev -o FILE` once, then `tools/limited --gb 8 --seconds 200 -- FILE [--plugins] --file NAME --all`. That takes seconds, while `blood run` compiles every time and can reach the memory limit with that alone.
-- **`tools/check-editor` needs 16 GB,** so start it with `tools/limited --gb 16 --seconds 580`. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
+- **`blood test --dev` isn't faster everywhere.** Port catch-up measured 34 seconds instead of 4.5 minutes for 16 tests. For 109 tests of `red/editor/{session,agent,input}` it made no difference: 344 and 312 seconds of processor time with it, 314 without. Try both for the files you work on. The last run before a hand-over is always without it.
+- **`tools/check-editor` needs 26 GB,** so start it with `tools/limited --gb 26 --seconds 580`. Without `failed_start`, 16 GB are enough. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
 - **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
 - **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
 

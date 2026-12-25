@@ -806,7 +806,7 @@ From steps 3c and 3d:
 - A syntax error in `config.toml` has the same line, but its column can differ by a few characters, because the port has another TOML parser.
 - Saving the status line's layout changes only its values in `config.toml`. Rust red writes the table again, without the comments inside it.
 - `:w ~bob/x`, with the home folder of somebody else, only shows a message, as `:e ~bob/x` does. So do `:w new.txt` and `Ctrl-P` after red's starting folder was deleted. Rust red ends there, also with unsaved text, which `red --resume` brings back.
-- After Insert mode, an arrow key and Escape on an indented line that's still empty, the indentation stays. Rust red crashes there (`BUGS.md`, top).
+- On a new line with only automatic indentation, Up and Down remove the indentation, as in Neovim, and Left keeps it. Rust red keeps it after all three, and crashes at the next Escape (`BUGS.md`, top).
 - After changing a selected word with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the character behind it. At the end of a line that's the line break, and `d` then joins two lines (`BUGS.md`).
 - After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
 - A settings folder that is a link to a name that isn't UTF-8 (only possible on Linux) can't hold sessions, because Blood's `Fs` can't resolve such a link. Rust red can.
@@ -834,13 +834,13 @@ From phase 6:
 - When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
 - `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
 - Arrow keys and Delete keep working in Insert mode after a list was open, such as suggestions or the palette, and so does a count after suggestions. In Rust red, the keys do nothing until you leave Insert, and `2ob` adds only one line (`BUGS.md`). The recorder patches Rust red for that (`red-suggestions.patch`).
-- Accepting a word that's already complete doesn't tell the server about a change, because nothing changed.
 - When a server changes the text while a snippet or the list of suggestions is open, the port doesn't replace text that it no longer knows the place of. Two edits of an item that start at the same place come out in the right order (`BUGS.md`).
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
 - In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
+- **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's. To offer Copilot, red looks for its program at most once a second. Rust red looks after every key, which takes most of a millisecond.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
 
 From phase 7:
@@ -1122,7 +1122,7 @@ The files are inside `red/editor/`. This table goes by function and type, becaus
 | `editor/inline_actions.rs` | 755 | `red/editor/inline/actions/` | `dispatch`, `submit` and `review` 1 | 10 | 26 |
 | `editor/inline_agent_outcomes.rs` | 615 | `red/editor/inline/agent_outcomes/` | `outcomes` 1, `views` 362 | 10 | 28 |
 | `editor/inline_comments.rs` | 1,606 | `red/editor/inline/comments/` | `types` 1, `set` 269, `select` 590, `actions` 923, `overlay` 1258 | 10 | 26 |
-| `editor/inline_completion.rs` | 1,047 | `red/editor/inline/completion/` | `state` 1, `coordinated` 292 and 925, `copilot` 390 and 579, `service` 566 and 626 | 6 | 12 |
+| `editor/inline_completion.rs` | 1,047 | `red/editor/inline/completion/` | `state` 1, `coordinated` 292 and 925, `copilot` 390 and 626, `sign_in` 425 and 566 | 6 | 12 |
 | `editor/inline_history.rs` | 1,862 | `red/editor/inline/history/` | `rows` 1, `browser` 295, `actions` 671, `annotations` 1056, `turns` 1336, `anchors` 1579 | 10 | 13, 26 |
 | `editor/inline_jobs.rs` | 886 | `red/editor/inline/jobs/` | `sessions` 1, `answers` 334, `open` 680 | 10 | 26 |
 | `editor/markdown_blocks.rs` | 753 | `red/editor/markdown/blocks/` | `layout` 1, `view` 411 | 8 | 19 |

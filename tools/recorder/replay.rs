@@ -13,6 +13,7 @@ use red::config::Config;
 use red::editor::recorder::{plugins, use_scripted_servers, Recording};
 use red::editor::Editor;
 use red::lsp::{LspClient, LspManager};
+use red::preferences::PreferencesStore;
 use red::theme::Theme;
 
 /// Rust red's biggest functions need a lot of stack in debug builds.
@@ -140,7 +141,13 @@ async fn replay(text: &str) -> anyhow::Result<()> {
     } else {
         Box::new(mock_lsp::MockLsp)
     };
-    let mut editor = Editor::test_with_size(lsp, width, height, config, theme, buffers)?;
+    // Red keeps its own settings only if the recording has a file for them.
+    let preferences = if start.files.contains_key("preferences.json") {
+        PreferencesStore::load(folder.path().join("preferences.json"))
+    } else {
+        PreferencesStore::in_memory()
+    };
+    let mut editor = Editor::test_with_size_and_preferences(lsp, width, height, config, theme, buffers, preferences)?;
     editor.test_disable_terminal_output();
     if start.files.contains_key("config.toml") {
         // What `:languages reload` reads.

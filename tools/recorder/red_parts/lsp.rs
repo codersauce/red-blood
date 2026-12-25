@@ -22,6 +22,7 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     std::fs::write(rpc.join("codex.jsonl"), lines(crate::codex::recorder::answers()?))?;
     std::fs::write(lsp.join("copilot_sessions.jsonl"), lines(crate::copilot::recorder::sessions()?))?;
     std::fs::write(lsp.join("copilot_files.jsonl"), lines(crate::copilot::recorder::allowed()?))?;
+    std::fs::write(lsp.join("copilot_exclusions.jsonl"), lines(crate::copilot::recorder::exclusions()?))?;
     std::fs::write(lsp.join("workspace_edits.jsonl"), lines(crate::lsp::workspace_edit::recorder::run()?))?;
     Ok(())
 }
