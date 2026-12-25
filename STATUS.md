@@ -6,7 +6,7 @@ For a session that starts fresh. Last updated 2026-12-25, at half past two in th
 
 Current at every start of an area. The other sessions read this first, and I read theirs before I start one.
 
-**Phase 8, "Markdown and images".** Finished and merged, with links and pictures. All 146 picture recordings pass. Only the comparison of its speed is missing, for a quiet Mac.
+**Phase 8, "Markdown and images".** Finished and merged, with links and pictures. All 146 picture recordings pass. Only the comparison of its speed is missing, which Port speed has now.
 
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
@@ -14,10 +14,11 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 18 are merged. Next is what's left of phase 9 and the merge queue |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 18 are merged. Next is the merge queue |
 | Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. Next is W23, which you decided on 2026-12-25: the port deletes old recovery folders under Rust red's conditions, only in its own folder |
 | Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for |
 | Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so are Copilot in the editor and five mistakes that random keys found (PR 18) |
+| Port speed (the audit session until 2026-12-25) | Measures the port against Rust red, scenario by scenario, and makes it faster step by step. The goal is twice as fast as Rust red with the same behavior. Branch `speed` in `~/code/red-port.audit/.jobs/speed/tree`, notes in `STATUS-speed.md`. It also has the comparisons that phases 4, 8 and 9 still miss, and the one of the release builds (full, `--lto thin`, `--dev`) |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
