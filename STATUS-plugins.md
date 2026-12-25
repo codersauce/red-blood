@@ -1,37 +1,25 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
+On branch `phase-7-rest` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** PR #8 (`phase-7-packages`), once its CI run is green. It has `main` at 4e2e5ad1.
-
-- **Its first run failed in nine recorded sessions, and all pass now.** Eight had the same cause: Rust red hashes the computer's platform into the keys of `language-tools.json`, and the recordings come from a Mac. The replay makes those keys again for the computer that it runs on, and still compares them exactly (2e1b8993). The ninth was `native_install`, see "Decided overnight" (795cefed).
-- **A mistake of mine is fixed that was never on `main`:** two reds that started at the same moment could fail to get a lock on macOS (8a43b795). A test with two threads covers it.
-- **The hint about a missing server opens the screens for language tools,** and so does `i` in `:messages`.
-
-**Merged into `main`:** all of `phase-7` (PR #2, 5ead1e21): panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
-
-**In PR #8,** on top of `main` at 4e2e5ad1:
-
-- **The screens of the package manager and of the language tools.** Ada's seven findings are fixed. All 47 recorded sessions match Rust red in every step, with one exception for the system's own words.
-- **What plugins ask of language servers:** symbols, references, inlay hints, and the four plain actions such as hover. All 24 recorded sessions match, with 939 steps. Ada's seven findings are fixed.
-- **`:plugin-status` works now.** Its screen was there, but the command still said that it isn't ported, and long paths in it wrapped in other places. Eight new sessions, 1,176 steps.
-- **A gap from before is closed:** after `o` or `O`, plugins only heard of the text. Now they also hear of the mode and the cursor, as in Rust red.
-
-**The PR after it, `phase-7-rest`:**
+**Ready to merge:** the PR of `phase-7-rest`, once its CI run is green. It has `main` at 9c435c9c. It brings:
 
 - **B28 of the audit: `red --resume` gives plugins back what they stored,** if `preferences.json` lost it, and packages take over fields of old sessions. Ada reviewed it. Three of the six findings are repaired, Port catch-up takes one, and two are the same in Rust red (`BUGS.md`).
-- **The check for improvement 22 is done:** four scenes, each from a plugin in Lua and from a program, lead to the same screens in Rust red and in the port. That's 8 new recorded sessions with 268 steps.
-- Port catch-up has B27, B1, B24, B32 and the plugin half of B23, and takes `Later.Plugins` away.
+- **The check for improvement 22:** four scenes, each from a plugin in Lua and from a program, lead to the same screens in Rust red and in the port. That's 8 new recorded sessions with 268 steps.
+
+**Merged into `main`:**
+
+- **PR #8** (9c435c9c): the screens of the package manager and of the language tools, what plugins ask of language servers, `:plugin-status`, and the mode and cursor that plugins hear of after `o` and `O`. All 47 + 24 + 8 new recorded sessions match Rust red, with one exception for the system's own words, see "Decided overnight".
+- **PR #2** (5ead1e21), all of `phase-7`: panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
+
+**With Port catch-up:** B27, B1, B24, B32, the plugin half of B23, and removing `Later.Plugins`. **With the fourth session:** agents' calls and events.
 
 ## Files I'm changing
 
-Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`. Everything from `phase-7` is on `main`, so its files are free again.
+Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`. Everything from PR #8 is on `main`, so its files are free again.
 
-- **New in `red/editor`:** `plugin_manager/`, `package_actions/`, `pack_tools/`
-- **A few lines each in `red/editor`:** `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices,host_tests}.blood`, `plugin_recordings/`, `recordings/suite.blood`, `notifications/{commands,tools}.blood`
-- **On `phase-7-rest`:** `plugins/session_data.blood` (new), `state/sessions.blood`, `red/onboarding/preferences/storage.blood`, then a line each in `session/revisions.blood` and `red/startup.blood`
-- **Elsewhere:** `red/plugin/`, and `red/system/private_storage.blood`, where a lock is opened inside its folder now, with `file_io.blood` and `save/settings.blood`
-- **For calls to language servers:** new `plugins/{server_requests,server_answers}.blood` and `red/plugin/calls/language.blood`, and a few lines in `language_servers/{documents,requests}.blood`, `lookups/state.blood`, `plugins/{requests,background}.blood`, `recordings/{servers,suite,play}.blood`, `file_vim/{apply,commands}.blood` and `events/finish.blood`
+- **`red/editor`:** `plugins/session_data.blood` (new), `plugin_recordings/`, `state/sessions.blood`, `service_background.blood`, `session/{late_start,restore,revisions}.blood`, and `plugin_manager/`, `package_actions/`, `pack_tools/` for a note of the linter
+- **Elsewhere:** `red/onboarding/preferences/storage.blood`, `red/session/snapshot.blood`, `red/startup.blood`, `tools/recorder/record-editor-plugins`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
