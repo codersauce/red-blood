@@ -65,6 +65,89 @@ pub fn read_bounded_text(
     .Some(std.text.from_utf8(bytes)?)
 }
 
+/// The path names a pipe or a socket. Opening one can wait for another program for ever.
+@derive(Copy)
+pub struct NotAFile {}
+
+/// Reads a file that a person or another program named, and refuses pipes and sockets. The shell's
+/// own pipes, as in `red <(command)`, have a program at their other end already.
+pub fn read_file(path: std.path.OsPath) -> Vec<u8> needs { std.sys.Fs } fails { NotAFile, std.sys.IoError } {
+    if is_inherited(path) { return std.sys.Fs.read_os(path)? }
+    if is_pipe(path) { fail NotAFile {} }
+    // A pipe can take the file's place at any time, so don't wait here either.
+    let file = std.sys.Fs.open_os(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if file_kind(stat) == NAMED_PIPE { fail NotAFile {} }
+    // Room for the read that finds the end, so the bytes don't move for it. The size can be far from the truth.
+    let contents = std.bytes.Bytes.with_capacity(std.num.min(stat.len, FIRST_ROOM) + std.sys.READ_SPARE)
+    while std.sys.Fs.read_some_max(file, mut contents, std.u64.MAX)? > 0 {}
+    std.bytes.Bytes.into_vec(move contents)
+}
+
+priv const FIRST_ROOM: u64 = 16 * 1024 * 1024
+
+/// Whether opening the path could wait for another program.
+pub fn is_pipe(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    if is_inherited(path) { return false }
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(path) else { return false }
+    let kind = file_kind(stat)
+    kind == NAMED_PIPE || kind == SOCKET
+}
+
+/// Writes to a named pipe that another program is reading, without waiting for one. ENXIO means that nobody reads.
+pub fn write_pipe(path: std.path.OsPath, contents: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let pipe = std.os.open_bytes(path.view_of(), std.os.O_WRONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC, 0)?
+    defer std.os.close_quiet(move pipe)
+    let raw = pipe.borrow().raw_fd()
+    let written: u64 = 0
+    let naps: u64 = 0
+    while written < contents.len() {
+        let end = std.num.min(contents.len(), written + std.os.IO_MAX)
+        let count = std.os.Libc.write(raw, contents[written..end]) catch {
+            std.os.Errno { code } if code == std.os.EINTR => 0,
+            std.os.Errno { code } if code == std.os.EAGAIN && naps < PATIENCE => {
+                naps += 1
+                nap(raw)?
+                0
+            },
+            _ => ?,
+        }
+        if count > 0 { naps = 0 }
+        written += count.to_u64()
+    }
+}
+
+/// The reader has a second to take something out of the full pipe.
+priv const PATIENCE: u64 = 500
+priv const NAP_MS: i32 = 2
+
+/// Waits a moment, or until the reader leaves. Don't ask for room (POLLOUT): macOS says that a named pipe has some as soon
+/// as one byte is free, but refuses short writes until all of their bytes fit. That would become a loop without an end.
+priv fn nap(pipe: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let waiting = std.os.poll_batch(pipe, 0)
+    let _ = std.os.Libc.poll(mut waiting, std.ffi.CNfds.from_u64(1), NAP_MS) catch {
+        std.os.Errno { code } if code == std.os.EINTR => 0,
+        _ => ?,
+    }
+}
+
+priv const FILE_KIND: u32 = 0o170000
+priv const NAMED_PIPE: u32 = 0o010000
+priv const SOCKET: u32 = 0o140000
+
+priv fn file_kind(stat: std.sys.Stat) -> u32 { stat.mode.to_u32() & FILE_KIND }
+
+/// Whether the path names a file that red got from the program that started it, as in `red <(command)` or `red /dev/stdin`.
+/// It can be read only once: after that, the same path gives nothing more.
+pub fn is_inherited(path: std.path.OsPath) -> bool {
+    let name = path.to_str_lossy()
+    for parent in ["/dev/fd", "/dev/stdin", "/proc/self/fd"] {
+        if name == parent || name.starts_with("$parent/") { return true }
+    }
+    false
+}
+
 /// Publish a complete new file only if the destination is still vacant.
 /// Use save.write with Create(0o666) and no replacement. Preserve Exists for buffer conflicts.
 pub fn write_new_file(
