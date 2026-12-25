@@ -2,7 +2,7 @@
 //! at `src/lsp/client/recorder/scripted.rs`.
 //!
 //! There's no process: a recording says what each server writes. Every recording is played on a thread of its own.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::super::*;
 use super::sessions::read_sent;
@@ -24,10 +24,22 @@ struct Server {
 thread_local! {
     /// In the order that red started them. `None` lets red start real programs.
     static SERVERS: RefCell<Option<Vec<StandIn>>> = const { RefCell::new(None) };
+    /// What time it is for the delay before red asks for diagnostics. `None` is the real time.
+    static HELD: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 pub fn enable() {
     SERVERS.with_borrow_mut(|servers| *servers = Some(Vec::new()));
+    HELD.set(None);
+}
+
+/// Until the next call, no time passes for that delay, however slow this Mac is.
+pub fn hold_time(at: Instant) {
+    HELD.set(Some(at));
+}
+
+pub(in crate::lsp::client) fn now() -> Instant {
+    HELD.get().unwrap_or_else(Instant::now)
 }
 
 pub fn enabled() -> bool {
