@@ -1,0 +1,218 @@
+// What the editor asks of its agent for a conversation. From src/editor/agent_commands.rs.
+//
+// Each command first deals with a program that has ended meanwhile, so that it can start a new one.
+namespace red.editor
+
+/// Sends a prompt, or keeps it until the running turn has ended. A prompt that can't be sent goes back to the pane.
+priv fn send_agent_prompt(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, move prompt: QueuedPrompt, now: u64
+) needs { red.providers.ProviderNeeds } fails { Error } {
+    if provider.has_ended() {
+        settle_agent_loss(mut editor, mut provider, "before the prompt was sent", .Prompt(move prompt), now)
+        return
+    }
+    if !provider.is_running() {
+        forget_agent_program(mut editor.agents)
+        return_prompt(mut editor, prompt, "No ${provider.kind.worker()} session is running")
+        return
+    }
+    let session = red.agent.SessionId { raw: prompt.session.clone() }
+    // A stopped turn runs until the agent confirms the stop, and its end must not hit the next one.
+    if provider.turn(session).is_some() {
+        editor.agents.queued.push(move prompt)
+        return
+    }
+    let turn = red.agent.TurnId.mint() catch { _ => fail Error { message: "could not create an ID for the agent's turn" } }
+    editor.agents.follow = Follow {}
+    change_conversation(mut editor.agents, prompt.session) { mut conversation =>
+        conversation.append_user(turn.text(), prompt.text)
+    }
+    notify_agent(mut editor, "agent:turn_started", plugin_object([
+        ("session_id", .Str(prompt.session.clone())), ("turn_id", .Str(turn.text()))
+    ]))
+    let sent = try provider.run(.Prompt {
+        session, turn,
+        prompt: red.agent.Prompt { text: prompt.text.clone(), context: prompt.context.clone(), recap: .None }
+    }, now)
+    match move sent {
+        .Ok(_) => (),
+        .Err(.Gone(_)) =>
+            settle_agent_loss(mut editor, mut provider, "while sending the prompt", .Prompt(move prompt), now),
+        .Err(.Unavailable(message)) => return_prompt(mut editor, prompt, message),
+    }
+}
+
+/// The prompt never reached the agent, so the pane can send it again.
+priv fn return_prompt(mut editor: Editor, prompt: QueuedPrompt, message: str) {
+    notify_agent(mut editor, "agent:session_lost", plugin_object([
+        ("message", .Str(message.clone())), ("prompt", .Str(prompt.text.clone())),
+        ("session_id", .Str(prompt.session.clone())),
+    ]))
+}
+
+/// Starts the agent in this folder unless it runs there. Fails if it runs elsewhere.
+priv fn ensure_agent(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, cwd: std.path.OsPath, now: u64
+) needs { red.providers.ProviderNeeds } fails { Error } {
+    if editor.settings.config.disable_ai { fail Error { message: "agent support is disabled by `disable_ai = true`" } }
+    let wanted = red.system.utils.absolutize_file_path(cwd) catch {
+        error => fail Error { message: red.system.utils.io_message(error.kind) }
+    }
+    if editor.agents.root is .Some(root) && root != wanted {
+        let (asked, active) = (wanted.to_str_lossy(), root.to_str_lossy())
+        fail Error {
+            message: "${provider.kind.name()} session root `$asked` does not match the active agent workspace `$active`"
+        }
+    }
+    if provider.is_running() { return }
+    provider.run(.Ensure { root: wanted.clone() }, now) catch { error => fail Error { message: agent_error_text(error) } }
+    editor.agents.root = .Some(move wanted)
+}
+
+priv fn agent_error_text(error: red.agent.AgentError) -> str {
+    match error { .Unavailable(message) | .Gone(message) => message.clone() }
+}
+
+priv fn start_agent_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, cwd: std.path.OsPath, now: u64
+) needs { red.providers.ProviderNeeds } {
+    // A program that only answered questions had no conversation to lose.
+    settle_agent_loss(mut editor, mut provider, "unexpectedly", .NewSession { always: false }, now)
+    if (try ensure_agent(mut editor, mut provider, cwd, now)) is .Err(Error { message }) {
+        notify_agent(mut editor, "agent:error", plugin_object([("message", .Str(message))]))
+        return
+    }
+    match try provider.run(.NewSession { cwd: cwd.clone(), model: editor.agents.next_model.clone() }, now) {
+        .Ok(_) => (),
+        .Err(.Gone(_)) => settle_agent_loss(
+            mut editor, mut provider, "while starting the session", .NewSession { always: true }, now
+        ),
+        .Err(.Unavailable(message)) =>
+            notify_agent(mut editor, "agent:error", plugin_object([("message", .Str(message.clone()))])),
+    }
+}
+
+/// Goes on with the pane's conversation after the agent has ended, or in a new red.
+priv fn resume_agent_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, cwd: std.path.OsPath, session: str, now: u64
+) needs { red.providers.ProviderNeeds } {
+    // Nothing is known against a conversation without a version of its tools.
+    let contract = conversation_contract(editor.agents, session) ?? provider.contract()
+    let saved = saved_agent_session(editor.agents, provider, session, .Some(contract))
+    if provider.continuity(saved) != .Rejoin {
+        fail_agent_restore(
+            mut editor, session, "Agent tools changed after this conversation was saved; the transcript remains available and the next message will start a compatible session"
+        )
+        return
+    }
+    settle_agent_loss(mut editor, mut provider, "before restoration", .Silent, now)
+    restore_agent_session(mut editor, mut provider, cwd, saved, "while restoring the session", now)
+}
+
+/// Opens the conversation that the user picked. With `resume` it goes on, if it has the current tools. Otherwise it's
+/// copied into a new one.
+priv fn switch_agent_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, cwd: std.path.OsPath, session: str, resume: bool,
+    now: u64
+) needs { red.providers.ProviderNeeds } {
+    if !switch_pane(mut editor.agents.pane, session) {
+        fail_agent_restore(
+            mut editor, session, "The Agent conversation is busy, has held follow-ups, or is already selected"
+        )
+        return
+    }
+    let contract: Option<red.agent.ContractStamp> = .None
+    if resume { contract = conversation_contract(editor.agents, session) }
+    let saved = saved_agent_session(editor.agents, provider, session, contract)
+    // Picking a closed conversation brings it back on purpose. Codex could still report the old one, but a Claude that
+    // was closed says nothing anymore.
+    if saved.backend == .Claude { let _ = editor.agents.forgotten.remove(session) }
+    settle_agent_loss(mut editor, mut provider, "before switching sessions", .Silent, now)
+    restore_agent_session(mut editor, mut provider, cwd, saved, "while switching sessions", now)
+}
+
+priv fn saved_agent_session(
+    agents: Agents, provider: red.providers.AgentProvider, session: str, contract: Option<red.agent.ContractStamp>
+) -> red.agent.SavedSession {
+    let saved = red.agent.SavedSession {
+        backend: provider.kind, session: red.agent.SessionId { raw: session.clone() }, contract, model: .None
+    }
+    if conversation_of(agents, session) is .Some(conversation) {
+        saved.backend = conversation.backend ?? .Codex
+        if conversation.model_info is .Some(info) {
+            saved.model = .Some(red.agent.ModelSelection { model: info.model.clone(), effort: info.effort.clone() })
+        }
+    }
+    saved
+}
+
+/// `when` says when the agent ended, if it does so now.
+priv fn restore_agent_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, cwd: std.path.OsPath,
+    saved: red.agent.SavedSession, when: str, now: u64
+) needs { red.providers.ProviderNeeds } {
+    let session = saved.session.raw
+    if (try ensure_agent(mut editor, mut provider, cwd, now)) is .Err(Error { message }) {
+        fail_agent_restore(mut editor, session, message)
+        return
+    }
+    match try provider.run(.Restore { cwd: cwd.clone(), saved: saved.clone() }, now) {
+        .Ok(_) => (),
+        .Err(.Gone(_)) => settle_agent_loss(mut editor, mut provider, when, .Restore(session.clone()), now),
+        .Err(.Unavailable(message)) => fail_agent_restore(mut editor, session, message),
+    }
+}
+
+priv fn fail_agent_restore(mut editor: Editor, session: str, message: str) {
+    notify_agent(mut editor, "agent:session_restore_failed", plugin_object([
+        ("message", .Str(message.clone())), ("session_id", .Str(session.clone()))
+    ]))
+}
+
+/// Stops the running turn of a conversation. Without one there's nothing to do, and a later turn must not be hit.
+priv fn stop_agent_turn(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, session: str, now: u64
+) needs { red.providers.ProviderNeeds } {
+    abandon_edit(mut editor, mut provider, .Some(session), "the turn was cancelled")
+    let id = red.agent.SessionId { raw: session.clone() }
+    let .Some(running) = provider.turn(id) else { return }
+    let turn = running.id
+    if !provider.is_running() { return }
+    tell_if_stopped(mut editor, provider.kind, try provider.run(.Stop { session: id, turn }, now))
+}
+
+priv fn close_agent_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, session: str, now: u64
+) needs { red.providers.ProviderNeeds } {
+    abandon_edit(mut editor, mut provider, .Some(session), "the conversation was closed")
+    let _ = take_queued_texts(mut editor.agents, session)
+    close_pane_session(mut editor.agents.pane, session)
+    if !provider.is_running() { return }
+    let closed = try provider.run(.Close { session: red.agent.SessionId { raw: session.clone() } }, now)
+    tell_if_stopped(mut editor, provider.kind, closed)
+}
+
+priv fn tell_if_stopped(mut editor: Editor, kind: red.agent.BackendKind, result: Result<(), red.agent.AgentError>) {
+    if result.is_err() {
+        notify_agent(mut editor, "agent:error", plugin_object([("message", .Str("${kind.worker()} stopped"))]))
+    }
+}
+
+/// The user starts over. The agent may not change files for this conversation anymore.
+priv fn forget_agent_session(mut editor: Editor, mut provider: red.providers.AgentProvider, session: str) {
+    abandon_edit(mut editor, mut provider, .Some(session), "the conversation was reset")
+    provider.put_away(red.agent.SessionId { raw: session.clone() })
+    forget_conversation(mut editor.agents, session)
+    forget_answers(mut editor.agents.decisions, session)
+}
+
+priv fn archive_agent_session(mut editor: Editor, mut provider: red.providers.AgentProvider, session: str) {
+    abandon_edit(mut editor, mut provider, .Some(session), "the conversation was archived")
+    provider.put_away(red.agent.SessionId { raw: session.clone() })
+}
+
+/// Every event about agents goes through here: first the pane follows it, then plugins hear it.
+priv fn notify_agent(mut editor: Editor, topic: str, move payload: std.json.Value) {
+    observe_pane(mut editor.agents.pane, topic, payload)
+    queue_plugin_callback(mut editor.plugins, .Notify { owner: .None, topic: topic.clone(), payload: move payload })
+}

@@ -1,0 +1,207 @@
+// What the agent pane makes of the events that plugins hear. From src/editor/agent_pane.rs:724.
+namespace red.editor
+
+/// Follows the same events as the plugins, so that the pane and the editor never disagree.
+priv fn observe_pane(mut pane: AgentPane, topic: str, payload: std.json.Value) {
+    let session = payload_text(payload, "session_id")
+    // Older notifications about a restore only have a thread.
+    let restored = if session.is_empty() { payload_text(payload, "thread_id") } else { session }
+    let turn: Option<str> = .None
+    if payload.get_view("turn_id") is .Some(.Str(known)) { turn = .Some(known.clone()) }
+    match topic {
+        // The conversation that the pane asked for, or one that somebody else started while it had none.
+        "agent:session_created" => if pane.phase == .Starting || (pane.phase == .Idle && pane.session.is_none()) {
+            pane_session_created(mut pane, session)
+        },
+        "agent:update" => pane_reply_delta(mut pane, session, payload_text(payload, "text")),
+        "agent:turn_started" => if turn.is_some() && is_pane_session(pane, session) { pane.turn = move turn },
+        "agent:completed" => {
+            let completed = payload_text(payload, "stop_reason") is "end_turn" | "completed" | ""
+            pane_turn_ended(mut pane, session, turn, completed)
+        },
+        "agent:error" => if session.is_empty() {
+            pane_start_failed(mut pane)
+        } else {
+            pane_turn_ended(mut pane, session, turn, false)
+        },
+        // Somebody else stopped the turn, so there's nothing to interrupt.
+        "agent:cancelled" => if is_pane_session(pane, session) && pane.phase == .Working {
+            pane.phase = .Stopping
+            pane.stop_requested = true
+            pane.stop_failed = false
+        },
+        "agent:cancel_failed" => if is_pane_session(pane, session) && pane.phase == .Stopping {
+            pane.phase = .Working
+            pane.stop_failed = true
+        },
+        "agent:session_lost" => if session.is_empty() || pane.session.is_none() || is_pane_session(pane, session) {
+            check_delivery(mut pane, session, .None)
+            // The payload has a prompt if that never reached the agent.
+            pane_session_lost(mut pane, !payload_text(payload, "prompt").is_empty())
+        },
+        "agent:conversation_restore_pending" => pane_restore_pending(mut pane, restored, payload_text(payload, "cwd")),
+        "agent:session_restored" => pane_restored(mut pane, restored),
+        "agent:conversation_resumable" => if pane.session.is_none() && pane.phase == .Idle {
+            // It comes back when the pane opens or the user writes. So a red that never uses the agent doesn't start it.
+            pane.session = .Some(restored)
+            pane.resume_cwd = .Some(payload_text(payload, "cwd"))
+            pane.recap_pending = false
+        },
+        "agent:session_restore_failed" => pane_restore_failed(mut pane, session),
+        "agent:transcript_restored" => if pane.session.is_none() {
+            pane.recap_pending = !red.text.unicode_utils.trim_text(payload_text(payload, "transcript")).is_empty()
+        },
+        _ => {},
+    }
+}
+
+priv fn payload_text(payload: std.json.Value, name: str) -> str {
+    if payload.get_view(name) is .Some(.Str(text)) { text.clone() } else { "" }
+}
+
+priv fn pane_session_created(mut pane: AgentPane, session: str) {
+    pane.forgotten = .None
+    if pane.session is .Some(previous) && previous != session { pane.effects.push(.CloseSession(previous.clone())) }
+    pane.session = .Some(session.clone())
+    pane.phase = .Idle
+    advance_pane(mut pane)
+}
+
+/// The prompts wait until the user tries again.
+priv fn pane_start_failed(mut pane: AgentPane) {
+    if pane.phase != .Starting { return }
+    pane.phase = .Idle
+    pane.paused = !pane.queue.is_empty()
+}
+
+/// Keeps the transcript up to date, so that a recap after this turn has the whole reply.
+priv fn pane_reply_delta(mut pane: AgentPane, session: str, text: str) {
+    if !pane_turn_runs(pane) || text.is_empty() || !is_pane_session(pane, session) { return }
+    if !pane.reply_open {
+        pane.reply_open = true
+        end_transcript_line(mut pane)
+        pane.transcript_tail.push("Agent: ")
+    }
+    push_transcript(mut pane, text)
+}
+
+/// Ignores another session's turn, and an earlier one.
+priv fn pane_turn_ended(mut pane: AgentPane, session: str, turn: Option<str>, completed: bool) {
+    if !is_pane_session(pane, session) || !pane_turn_runs(pane) { return }
+    if turn is .Some(ended) && pane.turn is .Some(current) && ended != current { return }
+    // A stop that came too late still means "stop here".
+    let hold = pane.stop_requested || !completed
+    close_reply(mut pane)
+    let sent = pane.in_flight.take()
+    if !completed && !pane.stop_requested {
+        // Cut off without the user asking for it, so they can retry or continue.
+        pane.interrupted = if sent is .Some(known) { .Some(known.prompt.clone()) } else { .None }
+    }
+    end_pane_turn(mut pane)
+    if hold { pane.paused = !pane.queue.is_empty() } else { advance_pane(mut pane) }
+}
+
+/// A prompt that never reached the agent is sent again in a new conversation. One that did isn't, because the agent may
+/// have changed files already.
+priv fn pane_session_lost(mut pane: AgentPane, unsent: bool) {
+    // The prompt is back in the queue already, and so will be the conversation.
+    if unsent && pane.phase == .Restoring { return }
+    let running = pane_turn_runs(pane)
+    let sent = pane.in_flight.take()
+    if !unsent && running && sent is .Some(cut_off) { pane.interrupted = .Some(cut_off.prompt.clone()) }
+    pane.resume_cwd = .None
+    let had_session = pane.session.take().is_some()
+    close_reply(mut pane)
+    if had_session || (unsent && sent.is_some()) { pane.recap_pending = true }
+    end_pane_turn(mut pane)
+    if unsent && sent is .Some(retry) {
+        requeue_first(mut pane, retry)
+        pane.paused = false
+        advance_pane(mut pane)
+        return
+    }
+    pane.paused = !pane.queue.is_empty()
+}
+
+/// Claude ended before it confirmed the prompt of this turn. Its history will say whether the prompt arrived.
+priv fn check_on_resume(mut pane: AgentPane, session: str, turn: str) {
+    let is_turn = pane.turn is .Some(current) && current == turn
+    if !is_pane_session(pane, session) || !is_turn || !pane_turn_runs(pane) || pane.stop_requested { return }
+    let sent = pane.in_flight.take()
+    pane.unconfirmed = if move sent is .Some(prompt) { .Some((turn.clone(), prompt)) } else { .None }
+}
+
+/// Sends the prompt again only if the saved history certainly doesn't have it, and only after the user agreed.
+priv fn check_delivery(mut pane: AgentPane, session: str, history: Option<view red.agent.RestoredHistory>) {
+    if !is_pane_session(pane, session) { return }
+    let .Some((turn, sent)) = pane.unconfirmed.take() else { return }
+    let never_arrived = history is .Some(saved) && !saved.truncated
+        && saved.turns.all { known => known.id is .Some(id) && id != turn }
+    if never_arrived {
+        requeue_first(mut pane, sent)
+        // Otherwise red would try forever if every new program ends right away.
+        pane.paused = true
+    } else {
+        pane.interrupted = .Some(sent.prompt.clone())
+    }
+}
+
+/// The agent ended, and the editor brings its conversation back. Nothing is sent until the user has decided about a
+/// turn that was running.
+priv fn pane_restore_pending(mut pane: AgentPane, session: str, cwd: str) {
+    pane.switch_target = .None
+    pane.switch_previous = .None
+    if pane_turn_runs(pane) {
+        // Without a turn, the editor never sent the prompt.
+        let was_sent = pane.turn.is_some()
+        if pane.in_flight.take() is .Some(sent) {
+            if was_sent { pane.interrupted = .Some(sent.prompt.clone()) } else { requeue_first(mut pane, sent) }
+        }
+        pane.paused = !pane.queue.is_empty() && (was_sent || pane.stop_requested)
+    }
+    close_reply(mut pane)
+    end_pane_turn(mut pane)
+    pane.session = .Some(session.clone())
+    pane.phase = .Restoring
+    pane.in_flight = .None
+    pane.resume_cwd = .None
+    pane.effects.push(.ResumeSession { session: session.clone(), cwd: cwd.clone() })
+}
+
+priv fn pane_restored(mut pane: AgentPane, session: str) {
+    if pane.switch_target.take().is_some() {
+        if pane.switch_previous.take() is .Some(previous) && previous != session {
+            pane.effects.push(.CloseSession(previous.clone()))
+        }
+        pane.forgotten = .None
+    } else {
+        if pane.forgotten is .Some(dropped) && dropped == session { return }
+        // The editor can bring one back without being asked, for example when the pane's plugin starts again.
+        if pane.session is .Some(current) && current != session { return }
+    }
+    pane.session = .Some(session.clone())
+    pane.phase = .Idle
+    pane.recap_pending = false
+    pane.resume_cwd = .None
+    advance_pane(mut pane)
+}
+
+/// The saved conversation can't come back. The next one gets its transcript as a recap.
+priv fn pane_restore_failed(mut pane: AgentPane, session: str) {
+    if pane.switch_target is .Some(target) && target == session {
+        pane.switch_target = .None
+        pane.session = pane.switch_previous.take()
+        pane.phase = .Idle
+        // Whatever the user wrote meanwhile was meant for the other conversation.
+        pane.paused = !pane.queue.is_empty()
+        return
+    }
+    if !is_pane_session(pane, session) { return }
+    check_delivery(mut pane, session, .None)
+    pane.session = .None
+    pane.resume_cwd = .None
+    pane.phase = .Idle
+    pane.recap_pending = true
+    pane.effects.push(.ForgetSession(session.clone()))
+    advance_pane(mut pane)
+}

@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::super::{agent_changes, agent_disk_revision, agent_file_page, agent_follow, agent_payloads, commit_message_prompt};
+use super::super::{agent_changes, agent_disk_revision, agent_pane, agent_file_page, agent_follow, agent_payloads, commit_message_prompt};
 use crate::agent_backend::events::*;
-use crate::agent_backend::ids::{SessionId, TurnId};
+use crate::agent_backend::ids::{BackendKind, SessionId, TurnId};
 use crate::agent_backend::types::{Activity, ModelInfo, RestoredHistory, ToolActivity, ToolKind, ToolStatus};
 use super::super::{Editor, Mode, Rect};
 use crate::buffer::Buffer;
@@ -15,6 +15,9 @@ use crate::config::Config;
 use crate::theme::Theme;
 use crate::undo::{TextPosition, TextRange};
 use crate::recorder::{lines, Random};
+
+mod talks;
+pub use talks::hear;
 
 pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_events.jsonl"), lines(events()))?;
@@ -24,6 +27,12 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_files.jsonl"), lines(files()))?;
     std::fs::write(folder.join("agent_commits.jsonl"), lines(commits()))?;
     std::fs::write(folder.join("agent_context.jsonl"), lines(contexts()?))?;
+    std::fs::write(folder.join("agent_panes.jsonl"), lines(panes()))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    std::fs::write(folder.join("agent_calls.jsonl"), lines(runtime.block_on(calls())?))?;
+    // The wire to the program needs a thread that may wait.
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    std::fs::write(folder.join("agent_talks.jsonl"), lines(runtime.block_on(talks::talks())?))?;
     Ok(())
 }
 
@@ -297,6 +306,293 @@ fn contexts() -> anyhow::Result<Vec<Value>> {
         let folder = root.parent().unwrap().to_string_lossy().into_owned();
         serde_json::from_str(&row.to_string().replace(&folder, "HOME")).unwrap()
     }).collect())
+}
+
+const WORK_FILES: [&str; 7] = ["src/main.rs", "notes.md", "windows.txt", "new.rs", "deep/er/new.md", "no_end.txt", "empty.txt"];
+
+/// `[backend, [[step, answer, effects, state], ...]]`. The steps are those of `pane_step`. Only `submit` and `switch` answer.
+/// A state that's the same as before is null.
+fn panes() -> Vec<Value> {
+    let mut random = Random(47);
+    let mut rows = Vec::new();
+    for row in 0..80 {
+        let backend = if row % 2 == 0 { BackendKind::Codex } else { BackendKind::Claude };
+        let mut pane = agent_pane::AgentPaneLifecycle::default();
+        pane.backend = backend;
+        let mut known = Value::Null;
+        let mut steps = Vec::new();
+        for _ in 0..40 {
+            let step = pane_step(&mut random, &pane.snapshot());
+            let text = |index: usize| step[index].as_str().unwrap_or_default();
+            let mut answer = Value::Null;
+            let effects = match text(0) {
+                "submit" => {
+                    let (result, effects) = pane.submit(long_text(&step[1]), &long_text(&step[2]));
+                    answer = json!(result != agent_pane::AgentSubmitResult::QueueFull);
+                    effects
+                }
+                "stop" => pane.stop(),
+                "send" => pane.send_queued(&long_text(&step[1])),
+                "discard" => { pane.discard_queued(); Vec::new() }
+                "reset" => pane.reset(),
+                "start" => pane.start(),
+                "prepare" => pane.prepare(),
+                "switch" => { answer = json!(pane.switch_pending(text(1))); Vec::new() }
+                "resolve" => pane.resolve_interruption(agent_pane::AgentInterruptionChoice::parse(text(1)).unwrap(), &long_text(&step[2])),
+                "closed" => { pane.session_closed(text(1)); Vec::new() }
+                "check" => { pane.check_on_resume(text(1), text(2)); Vec::new() }
+                "history" => {
+                    let turns = step[2].as_array().unwrap().iter()
+                        .map(|id| crate::agent_backend::types::RestoredTurn { id: id.as_str().map(Into::into), items: Vec::new() }).collect();
+                    pane.check_delivery(text(1), Some(&RestoredHistory { truncated: step[3] == true, turns }));
+                    Vec::new()
+                }
+                topic => pane.observe(&format!("agent:{topic}"), &step[1]),
+            };
+            let effects: Vec<Value> = effects.into_iter().map(|effect| match effect {
+                agent_pane::AgentPaneEffect::StartSession => json!(["start"]),
+                agent_pane::AgentPaneEffect::ResumeSession { session_id, cwd } => json!(["resume", session_id, cwd]),
+                agent_pane::AgentPaneEffect::Dispatch { session_id, wire_text } => json!(["dispatch", session_id, short_text(&wire_text)]),
+                agent_pane::AgentPaneEffect::Interrupt { session_id } => json!(["interrupt", session_id]),
+                agent_pane::AgentPaneEffect::CloseSession { session_id } => json!(["close", session_id]),
+                agent_pane::AgentPaneEffect::ForgetSession { session_id } => json!(["forget", session_id]),
+            }).collect();
+            let state = serde_json::to_value(pane.snapshot()).unwrap();
+            steps.push(json!([step, answer, effects, if state == known { Value::Null } else { state.clone() }]));
+            known = state;
+        }
+        rows.push(json!([backend.name(), steps]));
+    }
+    rows
+}
+
+/// A number stands for a text with that many characters.
+fn long_text(told: &Value) -> String {
+    match told.as_u64() {
+        Some(length) => (0..length).map(|at| if at % 50 == 49 { '\n' } else { ['a', '日', 'é'][at as usize % 3] }).collect(),
+        None => told.as_str().unwrap().to_string(),
+    }
+}
+
+/// Long texts only as their length and hash.
+fn short_text(text: &str) -> Value {
+    if text.len() <= 1000 { json!(text) } else { json!([text.len(), agent_disk_revision(text)]) }
+}
+
+/// Mostly what can happen next in this state, with some that's too early, too late or about another conversation.
+fn pane_step(random: &mut Random, state: &agent_pane::AgentPaneSnapshot) -> Value {
+    use agent_pane::AgentPanePhase::*;
+    let current = state.session_id.clone().unwrap_or("s1".into());
+    let session = if random.below(6) == 0 { pick(random, &["s1", "s2", "s3", ""]).to_string() } else { current };
+    let turn = if random.below(8) == 0 { "t9".to_string() } else { state.turn_id.clone().unwrap_or("t1".into()) };
+    let transcript = match random.below(12) {
+        0 => json!([5999, 6000, 6001, 9000][random.below(4)]),
+        1 => json!("  \n"),
+        2 => json!(""),
+        _ => json!(pick(random, &["You: hi\nAgent: hello", "You: hi\n", "日本\u{3000}\n"])),
+    };
+    let saved = pick(random, &[json!([turn, "t9"]), json!(["t8", "t9"]), json!(["t8", null])]);
+    let truncated = random.below(4) == 0;
+    let ended = pick(random, &["end_turn", "completed", "", "interrupted", "max_tokens"]);
+    let submit = json!(["submit", pick(random, &["fix it", "and test\nit", "Previous conversation (the last turn was interrupted):\nx"]), transcript]);
+    let any = [
+        submit.clone(), json!(["stop"]), json!(["send", transcript]), json!(["discard"]), json!(["reset"]), json!(["start"]), json!(["prepare"]),
+        json!(["switch", pick(random, &["s1", "s2", "s3", ""])]), json!(["resolve", pick(random, &["retry", "continue", "dismiss"]), transcript]),
+        json!(["closed", session]), json!(["check", session, turn]),
+        json!(["history", session, saved, truncated]),
+        json!(["session_created", {"session_id": pick(random, &["s1", "s2", "s3"])}]),
+        json!(["error", {"message": "no"}]), json!(["error", {"session_id": session, "message": "no"}]),
+        json!(["session_lost", {"message": "gone"}]), json!(["session_lost", {"session_id": session, "message": "gone", "prompt": pick(random, &["", "fix it"])}]),
+        json!(["conversation_restore_pending", {"session_id": session, "cwd": "/work"}]), json!(["conversation_restore_pending", {"thread_id": session, "cwd": "/w"}]),
+        json!(["conversation_resumable", {"session_id": session, "cwd": "/work"}]),
+        json!(["session_restored", {"session_id": session}]), json!(["session_restore_failed", {"session_id": session, "message": "no"}]),
+        json!(["transcript_restored", {"transcript": transcript}]), json!(["unknown", {"session_id": session}]),
+        json!(["cancelled", {"session_id": session}]), json!(["cancel_failed", {"session_id": session}]),
+    ];
+    if random.below(4) == 0 { return any[random.below(any.len())].clone() }
+    if state.interrupted.is_some() && random.below(2) == 0 { return any[8].clone() }
+    let likely = match state.phase {
+        Idle => vec![submit, json!(["prepare"]), json!(["send", transcript])],
+        Starting => vec![submit, json!(["session_created", {"session_id": pick(random, &["s1", "s2", "s3"])}])],
+        Restoring => vec![submit, json!(["session_restored", {"session_id": session}])],
+        Working | Stopping => vec![submit, json!(["turn_started", {"session_id": session, "turn_id": turn}]),
+            json!(["update", {"session_id": session, "text": pick(random, &["Hel", "lo\n", "", "日"])}]),
+            json!(["completed", {"session_id": session, "turn_id": turn, "stop_reason": ended}]),
+            json!(["completed", {"session_id": session, "stop_reason": ended}]), json!(["stop"]),
+            json!(["cancel_failed", {"session_id": session}])],
+    };
+    likely[random.below(likely.len())].clone()
+}
+
+/// Where `calls_state` has the texts of buffers and files.
+const TEXT_PARTS: [usize; 2] = [5, 6];
+
+/// `[[step, answer, after it], ...]`, each row in a fresh workspace. See `call_step` for the steps and `calls_state` for what
+/// is after them. The answer is null, `{"ok": value}` or `{"error": text}`.
+async fn calls() -> anyhow::Result<Vec<Value>> {
+    let home = std::env::temp_dir().join(format!("red-calls-{}", std::process::id()));
+    let mut random = Random(43);
+    let mut rows = Vec::new();
+    for _ in 0..80 {
+        let root = home.join("work");
+        std::fs::create_dir_all(root.join("src"))?;
+        let root = root.canonicalize()?;
+        let many: String = (0..60).map(|line| format!("line {line} text\n")).collect();
+        std::fs::write(root.join("src/main.rs"), many)?;
+        std::fs::write(root.join("notes.md"), "# Title\n\n日本 👩‍👩‍👧 é\nlast\n")?;
+        std::fs::write(root.join("windows.txt"), "one\r\ntwo\r\nthree\r\n")?;
+        std::fs::write(root.join("no_end.txt"), "first\nsecond")?;
+        std::fs::write(root.join("empty.txt"), "")?;
+        std::fs::write(root.join(".env"), "SECRET=1\n")?;
+        let config = Config::default();
+        let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+        let buffer = Buffer::load_or_create(Some(root.join("src/main.rs").to_string_lossy().into_owned())).await?;
+        let mut editor = Editor::with_size(lsp, 80, 24, config, Theme::default(), vec![buffer])?;
+        editor.test_disable_terminal_output();
+        editor.agent_manager.set_root(Some(root.clone()));
+        editor.agent_manager.mark_session_active("t");
+        editor.test_set_viewport_cursor(10, 3, 7);
+        let mut runtime = crate::plugin::Runtime::new();
+        let mut frame = super::super::RenderBuffer::new(80, 24, &crate::theme::Style::default());
+        let mut steps = Vec::new();
+        let mut known = json!([null, null, null, null, null, null, null]);
+        for _ in 0..12 {
+            let step = call_step(&mut random, &root);
+            let answer = match step[0].as_str().unwrap() {
+                "call" => {
+                    let result = run_call(&mut editor, &step[1], &mut frame, &mut runtime).await?;
+                    match result {
+                        Ok(value) => json!({"ok": value}),
+                        Err(message) => json!({"error": message}),
+                    }
+                }
+                "type" => {
+                    let at = TextRange::insertion(TextPosition::new(step[1].as_u64().unwrap() as usize, 0));
+                    editor.current_buffer_mut().replace_range_raw(at, step[2].as_str().unwrap());
+                    editor.current_buffer_mut().refresh_dirty();
+                    Value::Null
+                }
+                "save" => {
+                    if let Some(file) = editor.current_buffer().file.clone().filter(|file| Path::new(file).parent().unwrap().is_dir()) {
+                        std::fs::write(file, editor.current_buffer().contents())?;
+                        editor.current_buffer_mut().mark_saved();
+                    }
+                    Value::Null
+                }
+                "undo" => {
+                    editor.test_execute_production_action(super::super::Action::Undo).await?;
+                    Value::Null
+                }
+                _ => {
+                    std::fs::write(root.join(step[1].as_str().unwrap()), step[2].as_str().unwrap())?;
+                    Value::Null
+                }
+            };
+            let mut state = calls_state(&editor, &root);
+            for part in TEXT_PARTS {
+                // Null stands for the same texts as after the step before.
+                let texts = state[part].take();
+                if known[part] != texts { state[part] = texts.clone() }
+                known[part] = texts;
+            }
+            steps.push(json!([step, answer, state]));
+        }
+        // A path like "../x" leads outside the workspace, and the answer names it.
+        let outside = root.parent().unwrap().to_string_lossy().into_owned();
+        let text = json!(steps).to_string().replace(&*root.to_string_lossy(), "ROOT").replace(&outside, "OUTSIDE");
+        // Breadcrumbs name each folder on its own.
+        let folders: Vec<_> = root.iter().map(|part| json!(part.to_string_lossy()).to_string()).collect();
+        let text = text.replace(&folders.join(","), "\"ROOT\"");
+        rows.push(serde_json::from_str(&text)?);
+        std::fs::remove_dir_all(&home)?;
+    }
+    Ok(rows)
+}
+
+/// `["call", {tool, ...}]` with `"now"` for the revision that the agent would have read, `["type", line, text]`, `["save"]`,
+/// `["undo"]` or `["disk", file, text]` for another program that writes a file.
+fn call_step(random: &mut Random, root: &Path) -> Value {
+    let file = WORK_FILES[[0, 0, 0, 1, 1, 2, 3, 4, 5, 6][random.below(10)]];
+    let mut named = json!(file);
+    if random.below(6) == 0 { named = json!(root.join(file)) }
+    if random.below(14) == 0 { named = json!(pick(random, &[".env", "../outside", "", "src", ".git/config"])) }
+    let revision = if random.below(9) == 0 { json!(99) } else { json!("now") };
+    let line = random.below(5);
+    let at = |line: usize, character: usize| json!({"line": line, "character": character});
+    match random.below(24) {
+        0 => json!(["type", 0, pick(random, &["x", "human ", "a\nb\n"])]),
+        1 => json!(["save"]),
+        2 | 3 => json!(["undo"]),
+        4 => json!(["disk", pick(random, &["src/main.rs", "notes.md", "windows.txt"]), pick(random, &["external\n", "one\r\ntwo\r\nthree\r\n"])]),
+        5 | 6 => json!(["call", {"tool": "read_file", "path": named, "start_line": random.below(4) + 1, "line_count": random.below(4) + 1}]),
+        7 => json!(["call", {"tool": "get_editor_state"}]),
+        8 | 9 => json!(["call", {"tool": "create_directory", "path": pick(random, &["a", "a/b/c", "src", "src/main.rs", "../x", ".git/x", ""])}]),
+        10 => json!(["call", {"tool": "open_file", "path": named, "line": random.below(70), "character": random.below(8),
+            "target": pick(random, &["current", "current", "horizontal", "vertical"])}]),
+        11 | 12 => {
+            let end = line + random.below(3);
+            json!(["call", {"tool": "select_text", "path": named, "start": at(line, random.below(6)), "end": at(end, random.below(6)),
+                "kind": pick(random, &["character", "line", "block"])}])
+        }
+        13 => json!(["call", {"tool": "run_editor_action", "action": pick(random, &["jump_back", "jump_forward", "next_buffer", "previous_buffer"])}]),
+        14..=17 => json!(["call", {"tool": "write_file", "path": named, "expected_revision": revision,
+            "content": pick(random, &["", "\n", "new\n", "one\ntwo\n", "one\r\nTWO\r\nthree\r\n", "no end", "nul\u{0}", "日本\nxhuman a\nb\n"])}]),
+        _ => {
+            let mut edits = Vec::new();
+            for index in 0..random.below(3) + 1 {
+                let start = line + index * 7 * random.below(2);
+                let end = start + random.below(2);
+                let mut edit = json!({"start": at(start, random.below(4)), "end": at(end, random.below(4) + 2),
+                    "new_text": pick(random, &["", "X", "added\nlines\n", "é"])});
+                if random.below(5) == 0 { edit["old_text"] = json!(pick(random, &["line", "ne 1"])) }
+                edits.push(edit);
+            }
+            json!(["call", {"tool": "apply_edits", "path": named, "expected_revision": revision, "edits": edits}])
+        }
+    }
+}
+
+fn pick<T: Clone>(random: &mut Random, choices: &[T]) -> T {
+    choices[random.below(choices.len())].clone()
+}
+
+async fn run_call(
+    editor: &mut Editor, told: &Value, frame: &mut super::super::RenderBuffer, runtime: &mut crate::plugin::Runtime,
+) -> anyhow::Result<Result<Value, String>> {
+    let mut told = told.clone();
+    if told["expected_revision"] == "now" {
+        // As if the agent had just read the file.
+        let read = json!({"tool": "read_file", "path": told["path"], "start_line": 1, "line_count": 1});
+        let known = send_call(editor, read, frame, runtime).await?;
+        told["expected_revision"] = known.map_or(json!(0), |value| value["revision"].clone());
+    }
+    send_call(editor, told, frame, runtime).await
+}
+
+async fn send_call(
+    editor: &mut Editor, told: Value, frame: &mut super::super::RenderBuffer, runtime: &mut crate::plugin::Runtime,
+) -> anyhow::Result<Result<Value, String>> {
+    let (response, _receiver) = tokio::sync::oneshot::channel();
+    let request = crate::agent_tools::EditorToolRequest {
+        session_id: SessionId::from_raw("t".into()), turn: None, call: serde_json::from_value(told)?,
+    };
+    let pending = crate::agent_tools::PendingEditorTool { request, response: response.into() };
+    Ok(editor.run_staged_agent_tool(pending, None, frame, runtime).await)
+}
+
+/// `[active file, [vtop, cx, cy], mode, selection, last error, [[file, text, unsaved], ...], {file: text on disk}, preview]`
+fn calls_state(editor: &Editor, root: &Path) -> Value {
+    let window = editor.window_manager.active_window().unwrap();
+    let selection = editor.selection.map(|rect| json!([rect.x0, rect.y0, rect.x1, rect.y1]));
+    let buffers: Vec<Value> = editor.buffer_manager.iter().map(|buffer| json!([buffer.file, buffer.contents(), buffer.is_dirty()])).collect();
+    let disk: serde_json::Map<String, Value> = WORK_FILES.iter()
+        .filter_map(|file| Some((file.to_string(), json!(std::fs::read_to_string(root.join(file)).ok()?)))).collect();
+    let preview = editor.agent_follow.current.as_ref().map(|edit| {
+        let lines: Vec<_> = edit.lines.iter().map(|line| json!([line.start, line.end])).collect();
+        json!([edit.name, edit.created, edit.saved, lines, edit.anchor, edit.added, edit.removed])
+    });
+    json!([editor.current_buffer().file, [window.vtop, window.cx, window.cy], format!("{:?}", editor.mode), selection,
+        editor.last_error, buffers, disk, preview])
 }
 
 /// `[[step, after it], ...]`. A step is `["edit", file, name, ms, reduced motion]`, `["poll", ms, whether the turns are over]`
