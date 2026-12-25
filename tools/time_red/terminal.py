@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -16,7 +17,10 @@ from . import counters
 
 ROWS, COLUMNS = 50, 120
 FRAME_END = b"\x1b[?2026l"  # Both editors end each picture with it.
-QUESTION, ANSWER = b"\x1b[c", b"\x1b[?0u\x1b[?62;22c"  # Without an answer, both wait two seconds at the start.
+# What terminals answer at the start: the kind of terminal, the keyboard, and the size of a cell. Both editors wait for
+# that, and each question needs its own answer, because the port asks one of them twice to know when all are in.
+ANSWERS = {b"\x1b[c": b"\x1b[?62;22c", b"\x1b[?u": b"\x1b[?0u", b"\x1b[16t": b"\x1b[6;20;10t"}
+QUESTION = re.compile(b"|".join(map(re.escape, ANSWERS)))
 QUIET = 0.02  # Seconds without output after which a key's work counts as done.
 CONFIG = """\
 show_whats_new = false
@@ -83,7 +87,7 @@ class Editor:
     def answer_to(self, keys, quiet, most):
         first = last = None
         rest = memoryview(keys or b"")
-        tail = b""
+        tail = b""  # what may be the beginning of a question, or of the picture's end
         while True:
             now = time.perf_counter()
             if first and not rest and now - last > quiet:
@@ -100,12 +104,13 @@ class Editor:
                 if not data:
                     raise SystemExit(f"{self.binary} ended after {(keys or b'its start')[:20]!r}")
                 last = time.perf_counter()
-                tail = (tail + data)[-len(data) - 16:]
+                tail += data
                 if first is None and not rest and FRAME_END in tail:
                     first = last
-                if QUESTION in tail and keys is None:
-                    os.write(self.terminal, ANSWER)
-                    tail = b""
+                asked = list(QUESTION.finditer(tail)) if keys is None else []
+                for question in asked:
+                    os.write(self.terminal, ANSWERS[question[0]])
+                tail = tail[asked[-1].end() if asked else 0:][-16:]
         self.first.append((first - self.began) * 1000)
         self.settled.append((last - self.began) * 1000)
 
