@@ -8,7 +8,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 ## How it's measured
 
-`tools/time-red RUST PORT` plays the same keys in both editors, in turns: the same files, settings, plugins and window (50 rows, 120 columns). Both are release builds, the port with `--lto thin`. Rust red is the unchanged copy at the pin.
+`tools/time-red RUST PORT` plays the same keys in both editors, in turns: the same files, settings, plugins and window (50 rows, 120 columns). Both are release builds, the port with `--lto thin`. Rust red is the unchanged copy at the pin. Every row says which Mac it comes from. On the second one, the M3 Max, nothing else runs. Rust red is built there with Rust 1.98.1, and with 1.99.1 on the M5 Max.
 
 - **Above 1.00, the port is faster.** Every number is the middle of the pairs, with the least and the most in brackets.
 - **Instructions** count everything the editor's process does, in all threads. They hardly depend on what else runs on this Mac, so they lead while it's busy.
@@ -23,34 +23,34 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 <!-- The table, written by tools/time-red -->
 
-- **Instructions: 1.32 times as fast as Rust red** over all scenarios. Slower in 4 of them: Start with 60 MB of text, Type in a text file, Type in a Rust file, Save the session twice with 60 MB of text.
+- **Instructions: 1.32 times fewer than Rust red** over all scenarios. Worse in 4 of them: Start with 60 MB of text, Type in a text file, Type in a Rust file, Save the session twice with 60 MB of text.
 - **Time:** not measured yet, this needs a quiet Mac.
 
-| Scenario | Instructions | Time | Rust red, p50 and p95 | Port, p50 and p95 | Memory, MB | Output, KB | Commit, date, load |
+| Scenario | Instructions | Time | Rust red, p50 and p95 | Port, p50 and p95 | Memory, MB | Output, KB | Commit, date, load, Mac |
 |---|---|---|---|---|---|---|---|
-| Start without a file | 1.06 (1.04 to 1.08) | - | - | - | 16 → 15 | 5 → 5 | 42876950, 2026-12-25, 56 to 65 |
-| Start with a text file | 1.15 (1.12 to 1.17) | - | - | - | 18 → 19 | 12 → 12 | 42876950, 2026-12-25, 56 to 65 |
-| Start with a Rust file | 1.11 (1.07 to 1.12) | - | - | - | 19 → 20 | 19 → 19 | 42876950, 2026-12-25, 56 to 65 |
-| Start with a Rust file, no plugins | 1.08 (1.04 to 1.09) | - | - | - | 13 → 13 | 10 → 10 | 42876950, 2026-12-25, 60 to 71 |
-| Start with 60 MB of text | **0.51 (0.49 to 0.74)** | - | - | - | 209 → 517 | 13 → 13 | 42876950, 2026-12-25, 60 to 63 |
-| Type in a text file | **0.83 (0.81 to 1.00)** | - | - | - | 19 → 20 | 25 → 25 | 42876950, 2026-12-25, 60 to 80 |
-| Type in a Rust file | **0.94 (0.87 to 1.02)** | - | - | - | 27 → 27 | 34 → 34 | 42876950, 2026-12-25, 71 to 80 |
-| Type in a Markdown file | 1.87 (1.85 to 1.89) | - | - | - | 37 → 38 | 25 → 25 | 42876950, 2026-12-25, 61 to 77 |
-| Search in a Rust file | 1.16 (1.01 to 1.21) | - | - | - | 21 → 21 | 55 → 53 | 42876950, 2026-12-25, 61 to 73 |
-| Search in 2 MB of Rust | 2.27 (2.19 to 2.30) | - | - | - | 42 → 72 | 308 → 302 | 42876950, 2026-12-25, 52 to 69 |
-| Find a file by its name | 1.41 (1.36 to 1.44) | - | - | - | 22 → 21 | 96 → 108 | 42876950, 2026-12-25, 52 to 57 |
-| Scroll a Rust file with j | 1.41 (1.34 to 1.44) | - | - | - | 22 → 22 | 1177 → 1177 | 42876950, 2026-12-25, 46 to 55 |
-| Scroll Markdown with the wheel | 1.56 (1.49 to 1.62) | - | - | - | 30 → 30 | 685 → 685 | 42876950, 2026-12-25, 46 to 52 |
-| Half pages through 2 MB of Rust | 1.93 (1.93 to 2.00) | - | - | - | 30 → 74 | 837 → 797 | 42876950, 2026-12-25, 45 to 52 |
-| Jump around in 60 MB of text | 2.55 (2.25 to 2.75) | - | - | - | 459 → 889 | 112 → 108 | 42876950, 2026-12-25, 47 to 70 |
-| Save the session twice with 60 MB of text | **0.98 (0.96 to 0.98)** | - | - | - | 768 → 1013 | 2 → 9 | 42876950, 2026-12-25, 57 to 69 |
-| Delete, undo and redo in 2 MB of Rust | 1.14 (1.12 to 1.23) | - | - | - | 40 → 65 | 231 → 227 | 42876950, 2026-12-25, 57 to 70 |
-| Paste 1 MB, undo and redo it | 1.04 (0.70 to 1.38) | - | - | - | 30 → 35 | 31 → 31 | 42876950, 2026-12-25, 55 to 62 |
-| Open the Git screen and move in it | 1.31 (0.85 to 1.53) | - | - | - | 23 → 22 | 38 → 40 | 42876950, 2026-12-25, 55 to 64 |
-| Move and scroll in a detached session | 1.26 (1.19 to 1.31) | - | - | - | 22 → 22 | 770 → 780 | 42876950, 2026-12-25, 52 to 60 |
-| Four seconds without a key | 3.45 (1.75 to 3.65) | - | - | - | 20 → 20 | 0 → 0 | 42876950, 2026-12-25, 49 to 63 |
-| The same in a detached session | 2.21 (1.37 to 2.58) | - | - | - | 20 → 22 | 0 → 10 | 42876950, 2026-12-25, 49 to 60 |
-| Quit | 1.01 (1.01 to 1.07) | - | - | - | 20 → 20 | 0 → 0 | 42876950, 2026-12-25, 49 to 57 |
+| Start without a file | 1.06 (1.04 to 1.08) | - | - | - | 16 → 15 | 5 → 5 | 42876950, 2026-12-25, 56 to 65, M5 Max |
+| Start with a text file | 1.15 (1.12 to 1.17) | - | - | - | 18 → 19 | 12 → 12 | 42876950, 2026-12-25, 56 to 65, M5 Max |
+| Start with a Rust file | 1.11 (1.07 to 1.12) | - | - | - | 19 → 20 | 19 → 19 | 42876950, 2026-12-25, 56 to 65, M5 Max |
+| Start with a Rust file, no plugins | 1.08 (1.04 to 1.09) | - | - | - | 13 → 13 | 10 → 10 | 42876950, 2026-12-25, 60 to 71, M5 Max |
+| Start with 60 MB of text | **0.51 (0.49 to 0.74)** | - | - | - | 209 → 517 | 13 → 13 | 42876950, 2026-12-25, 60 to 63, M5 Max |
+| Type in a text file | **0.83 (0.81 to 1.00)** | - | - | - | 19 → 20 | 25 → 25 | 42876950, 2026-12-25, 60 to 80, M5 Max |
+| Type in a Rust file | **0.94 (0.87 to 1.02)** | - | - | - | 27 → 27 | 34 → 34 | 42876950, 2026-12-25, 71 to 80, M5 Max |
+| Type in a Markdown file | 1.87 (1.85 to 1.89) | - | - | - | 37 → 38 | 25 → 25 | 42876950, 2026-12-25, 61 to 77, M5 Max |
+| Search in a Rust file | 1.16 (1.01 to 1.21) | - | - | - | 21 → 21 | 55 → 53 | 42876950, 2026-12-25, 61 to 73, M5 Max |
+| Search in 2 MB of Rust | 2.27 (2.19 to 2.30) | - | - | - | 42 → 72 | 308 → 302 | 42876950, 2026-12-25, 52 to 69, M5 Max |
+| Find a file by its name | 1.41 (1.36 to 1.44) | - | - | - | 22 → 21 | 96 → 108 | 42876950, 2026-12-25, 52 to 57, M5 Max |
+| Scroll a Rust file with j | 1.41 (1.34 to 1.44) | - | - | - | 22 → 22 | 1177 → 1177 | 42876950, 2026-12-25, 46 to 55, M5 Max |
+| Scroll Markdown with the wheel | 1.56 (1.49 to 1.62) | - | - | - | 30 → 30 | 685 → 685 | 42876950, 2026-12-25, 46 to 52, M5 Max |
+| Half pages through 2 MB of Rust | 1.93 (1.93 to 2.00) | - | - | - | 30 → 74 | 837 → 797 | 42876950, 2026-12-25, 45 to 52, M5 Max |
+| Jump around in 60 MB of text | 2.55 (2.25 to 2.75) | - | - | - | 459 → 889 | 112 → 108 | 42876950, 2026-12-25, 47 to 70, M5 Max |
+| Save the session twice with 60 MB of text | **0.98 (0.96 to 0.98)** | - | - | - | 768 → 1013 | 2 → 9 | 42876950, 2026-12-25, 57 to 69, M5 Max |
+| Delete, undo and redo in 2 MB of Rust | 1.14 (1.12 to 1.23) | - | - | - | 40 → 65 | 231 → 227 | 42876950, 2026-12-25, 57 to 70, M5 Max |
+| Paste 1 MB, undo and redo it | 1.04 (0.70 to 1.38) | - | - | - | 30 → 35 | 31 → 31 | 42876950, 2026-12-25, 55 to 62, M5 Max |
+| Open the Git screen and move in it | 1.31 (0.85 to 1.53) | - | - | - | 23 → 22 | 38 → 40 | 42876950, 2026-12-25, 55 to 64, M5 Max |
+| Move and scroll in a detached session | 1.26 (1.19 to 1.31) | - | - | - | 22 → 22 | 770 → 780 | 42876950, 2026-12-25, 52 to 60, M5 Max |
+| Four seconds without a key | 3.45 (1.75 to 3.65) | - | - | - | 20 → 20 | 0 → 0 | 42876950, 2026-12-25, 49 to 63, M5 Max |
+| The same in a detached session | 2.21 (1.37 to 2.58) | - | - | - | 20 → 22 | 0 → 10 | 42876950, 2026-12-25, 49 to 60, M5 Max |
+| Quit | 1.01 (1.01 to 1.07) | - | - | - | 20 → 20 | 0 → 0 | 42876950, 2026-12-25, 49 to 57, M5 Max |
 
 <!-- End of the table -->
 

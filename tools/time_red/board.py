@@ -128,7 +128,8 @@ def save(results, build):
     commit = subprocess.run(["git", "describe", "--always", "--dirty", "--exclude=*"], cwd=ROOT, capture_output=True,
                             text=True, check=True).stdout.strip()
     runs = json.loads(BOARD.read_text()) if BOARD.exists() else []
-    runs.append({"commit": commit, "date": datetime.datetime.now().isoformat(" ", "minutes"), "build": build, "scenarios": results})
+    mac = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, check=True).stdout.strip()
+    runs.append({"commit": commit, "mac": mac, "date": datetime.datetime.now().isoformat(" ", "minutes"), "build": build, "scenarios": results})
     BOARD.write_text(json.dumps(runs, indent=1) + "\n")
     before, _, rest = PAGE.read_text().partition(BEGIN)
     PAGE.write_text(before + BEGIN + "\n\n" + table(runs) + "\n" + END + rest.partition(END)[2])
@@ -144,8 +145,9 @@ def table(runs):
             lines.append(f"- **{title}:** not measured yet, this needs a quiet Mac.")
             continue
         names = ", ".join(SCENARIOS[name].title for name in slower) or "none"
-        lines.append(f"- **{title}: {mean:.2f} times as fast as Rust red** over all scenarios. Slower in {len(slower)} of them: {names}.")
-    lines += ["", "| Scenario | Instructions | Time | Rust red, p50 and p95 | Port, p50 and p95 | Memory, MB | Output, KB | Commit, date, load |",
+        meaning = "times fewer than Rust red" if measure == "instructions" else "times as fast as Rust red"
+        lines.append(f"- **{title}: {mean:.2f} {meaning}** over all scenarios. Worse in {len(slower)} of them: {names}.")
+    lines += ["", "| Scenario | Instructions | Time | Rust red, p50 and p95 | Port, p50 and p95 | Memory, MB | Output, KB | Commit, date, load, Mac |",
               "|---|---|---|---|---|---|---|---|"]
     for name, result in results.items():
         run, rust, port = newest[name][0], result["rust"], result["port"]
@@ -154,7 +156,7 @@ def table(runs):
             f"| {SCENARIOS[name].title}", ratio(result, "instructions"), ratio(result, "time_ms") + (noisy if "p50_ms" in rust else ""),
             *(f"{side['p50_ms']:.1f} and {side['p95_ms']:.1f} ms" if "p50_ms" in side else "-" for side in (rust, port)),
             f"{rust['memory_mb']:.0f} → {port['memory_mb']:.0f}", f"{rust['output'] / 1e3:.0f} → {port['output'] / 1e3:.0f}",
-            f"{run['commit']}, {run['date'][:10]}, {result['load'][0]:.0f} to {result['load'][1]:.0f} |"]))
+            f"{run['commit']}, {run['date'][:10]}, {result['load'][0]:.0f} to {result['load'][1]:.0f}, {run.get('mac', 'Apple M5 Max').removeprefix('Apple ')} |"]))
     return "\n".join(lines) + "\n"
 
 
