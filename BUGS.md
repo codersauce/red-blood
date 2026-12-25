@@ -260,6 +260,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
 - **The port** notices the undo and goes on.
 
+### red 0.17.0: Escape doesn't cancel a count
+
+- **Where:** `event_to_key_action` in `src/editor.rs:25885`. The count is only cleared once a key has an action. Escape has none in Normal mode, and neither do unknown keys such as `gp`.
+- **What happens:** you type `2`, change your mind, press Escape and then `dd`. Red deletes two lines. Pressing Escape several times doesn't help.
+- **Shortest test:** a file with three lines and the keys `2`, Escape, `dd`. Red leaves one line, Neovim leaves two.
+- **Status:** confirmed with the release build and with Neovim 0.12.1.
+- **Fix:** clear the count on Escape, and after a key that does nothing.
+- **The port** does the same, until you decide otherwise. Found by `tools/compare-sessions --suggestions`.
+
 ### red 0.17.0: `--self-check` passes with an unreadable theme
 
 - **Where:** `bundled_theme_files` in `src/assets.rs:327` leaves out a built-in theme that isn't valid UTF-8, and `src/self_check.rs` only looks at the files it gets.
@@ -333,7 +342,7 @@ Read in the code by Ada, not tried in red.
 ### red 0.17.0: after a list was open, arrow keys and Delete do nothing until you leave Insert
 
 - **Where:** `continue_file_vim` in `src/editor/file_vim.rs:171`. The Vim engine types the text in Insert mode. Opening or closing a list, such as suggestions, the file picker or the command palette, is an action that it doesn't know. So red ends the engine's Insert, although the editor stays in Insert mode.
-- **What happens:** from then on Left, Right, Up, Down, Home, End and Delete do nothing, because only the engine handles them (`src/editor.rs:17169`). They work again after Escape. And `2o`, `b`, Escape adds one line instead of two if suggestions were open. `3i`, `3a`, `3A` and `3O` behave the same.
+- **What happens:** from then on Left, Right, Up, Down, Home, End and Delete do nothing, because only the engine handles them (`src/editor.rs:17169`). They work again after Escape. And `2o`, `b`, Escape adds one line instead of two if suggestions were open. `3i`, `3a`, `3A` and `3O` behave the same. `3.` makes three steps for undo instead of one. After `iax`, an emoji with a skin tone in two parts, Escape and `.`, the cursor is one place too far to the right.
 - **Shortest tests:** a file with the line `alpha beta`. `oal`, Tab, Left, `x` gives `alphax` instead of `alphxa`. `2ob`, Escape adds one line.
 - **Status:** the count is confirmed with the release build, the arrow keys with recordings of the unchanged editor: in 600 random sessions, Left and Home did nothing in 9 of 9 cases after an accepted suggestion. Seven older recordings in `dialogs.jsonl` show it after the palette and the pickers. Neovim moves the cursor and adds two lines.
 - **Fix:** `tools/recorder/red-suggestions.patch`. Opening and closing suggestions leaves the engine alone, and an arrow key or Delete gives Insert back to it. That's about 15 lines.
@@ -1015,4 +1024,4 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **What happens:** `!{public/a.key,b.key}` allows a `b.key` in any folder. In the crate that Rust red uses, a slash anywhere ties the whole pattern to the top folder, so only the topmost `b.key` is allowed. `private\/` excludes nothing, where Rust's crate reads it as `private/`.
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
 - **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
-- **The port** matches the patterns for Copilot with code of its own (`red/lsp/copilot/exclusions.blood`), which agrees with Rust red on 34,000 random lists. The agents' check of `.gitignore` files in `red/system/workspace_access.blood` still uses `walk`.
+- **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.

@@ -233,8 +233,10 @@ Overflow or a bad index ends a Blood program with exit status 101, and none of o
 - **Old sessions** get deleted in the background after each start, by `red/session/old_sessions` (proposal 5). This protects the ones in use:
   - A running editor holds a lock on its session's folder, whether a terminal is attached or not. The system frees the lock when the editor ends, even by a crash, and even if a language server it started goes on (checked).
   - The clean-up has to get that lock before it deletes a folder, and then looks for unsaved work once more. If it can't get the lock or can't read the session, the folder stays. `--resume` takes the same lock, so it never opens a session that's being deleted.
+  - Red before 0.17 made no lock. As in the newer Rust red, such a folder goes if it's an ordinary editor's, hasn't been written for 30 days and has no unsaved work (W23). It first moves out of the sessions folder, and moves back if anything has changed by then. Nothing without a lock goes from a folder that Rust red uses, also through a link. **At the release,** the port takes over Rust red's folder, and then this rule keeps all of them. `rust_folders` in `red/assets/own_folder.blood` has to change with it.
+  - One start deletes at most 20 folders, because the snapshots and quitting wait for it. That's about a second on this Mac when it's busy. A folder without a lock that stays because it can't be read is only in the log.
   - Rust red uses the same lock, but only from its first snapshot on, after five seconds (checked). The port takes it right at the start.
-  - Folders without a lock file stay too. They come from a red older than 0.17.0, which may still be running. That includes nearly all of the folders you have today, so I ask you about those before the release.
+  - So nearly all of the folders that you have today stay. They're in Rust red's folder, and I ask you about them before the release.
 - **Telling the user.** The crash message would vanish with the editor's screen. So the registered text ends with a line that stays visible: "red stopped unexpectedly. Run red --resume to get your edits back." (checked)
 
 ### Plugins, languages and built-in files
@@ -817,8 +819,8 @@ From steps 3c and 3d:
 
 From phase 5:
 
-- After an edit in code with syntax errors, a few colors or indents can differ, because tree-sitter repairs such code differently when it reuses an old tree. Rust red has the same two answers, depending on what was edited before (`STATUS-syntax.md`).
-- How much code above a window gets parsed for its colors can differ, and with it the colors of code that starts further up. In Rust red it depends on how often it happened to draw: two windows of one buffer push each other's part of the text out, and `3` before Ctrl-O draws each jump. The port parses once for what it finally shows. In 600 random runs over colored code, 4 showed this.
+- After an edit in code with syntax errors, a few colors or indents can differ, because tree-sitter repairs such code differently when it reuses an old tree. Rust red has the same two answers, depending on what was edited before (`STATUS-syntax.md`). With two windows on one buffer it can also happen in valid YAML: after an undo, Rust red paints some keys like strings, also after further redraws, and the port paints them right.
+- How much code above and below a window gets parsed for its colors can differ, and with it the colors of code that starts further up or goes on further down. In Rust red it depends on how often it happened to draw: two windows of one buffer push each other's part of the text out, and `3` before Ctrl-O draws each jump. The port parses once for what it finally shows. So with two windows on one broken file, a function name can stay without its color in one of them until the next scroll or edit. In 600 random runs over colored code, 4 showed this.
 - While you type inside a comment or a string, code with a syntax error elsewhere on the screen can change its colors. Rust red keeps the old ones until something makes it parse again.
 - If a language's color query fails, the text is shown without colors, and a message says why. In Rust red, the error ends the editor's current action.
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).

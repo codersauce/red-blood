@@ -1,0 +1,221 @@
+// The conversation that red keeps for each folder, so that its next start can go on with it. From
+// src/editor/agent_continuity.rs.
+//
+// Each folder has `<hash of its path>.json`. Only the red that holds the lock of `<hash>.lock` may resume, write or
+// remove it, and it keeps the lock until it ends. So two editors in one folder never use the same thread of an agent: the
+// second one starts its own, and that's never saved. The system gives the lock back when its holder crashes.
+namespace red.agent
+
+pub bundle StoreFiles = { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys }
+
+priv const RECORD_VERSION: u64 = 1
+priv const MAX_CONVERSATION_BYTES: u64 = 16 * 1024 * 1024
+priv const CONVERSATION_NAME: str = "agent conversation"
+
+/// What an earlier red saved for a folder.
+pub struct SavedConversation {
+    pub saved_at_ms: u64
+    pub conversation: AgentConversationSnapshot
+}
+
+@derive(std.Json)
+priv struct ConversationRecord {
+    priv version: u64
+    priv workspace: str
+    priv saved_at_ms: u64
+    priv conversation: AgentConversationSnapshot
+}
+
+/// Who may resume and save the conversation of a folder.
+@derive(Copy, Eq)
+pub enum Claim {
+    Owned
+    HeldElsewhere
+}
+
+pub struct StoreError { pub message: str }
+
+/// Its owner calls `release_all` in the end, because nothing else closes the locks.
+pub struct ConversationStore {
+    priv directory: std.path.OsPath
+    /// The locks of this editor, by the hash of their folder.
+    priv held: Map<str, red.system.private_storage.KeptLock> = Map.new()
+    /// Another editor had these when this one asked, or nobody could tell. What this one talks about there is never saved,
+    /// not even after the other one ends, or it could replace the other's conversation.
+    priv denied: Set<str> = Set.new()
+    /// Folders that this editor left, but whose records couldn't be removed yet.
+    priv retiring: Vec<str> = []
+    /// For the log.
+    priv notes: Vec<str> = []
+}
+
+pub fn ConversationStore.new(directory: std.path.OsPath) -> ConversationStore {
+    ConversationStore { directory: directory.clone() }
+}
+
+/// The owner keeps the folder until `release_all`, or until its record is retired.
+pub fn ConversationStore.claim(
+    mut store: ConversationStore, workspace: str
+) -> Claim needs { StoreFiles } fails { StoreError } {
+    let key = workspace_key(workspace)
+    if store.held.contains(key) { return .Owned }
+    if store.denied.contains(key) { return .HeldElsewhere }
+    red.system.private_storage.ensure_private_directory(store.directory, CONVERSATION_NAME) catch {
+        error => fail store_error(error)
+    }
+    let claimed = red.system.private_storage.WorkspaceLock.try_acquire(store.directory.join_str("$key.lock")) catch {
+        error => fail store_error(.Io(error))
+    }
+    let .Some(lock) = move claimed else {
+        let _ = store.denied.insert(move key)
+        return .HeldElsewhere
+    }
+    store.held.insert(move key, red.system.private_storage.WorkspaceLock.keep(move lock))
+    .Owned
+}
+
+pub fn ConversationStore.owns(store: ConversationStore, workspace: str) -> bool needs { std.sys.Fs } {
+    store.held.contains(workspace_key(workspace))
+}
+
+/// From here on, the next editor in these folders can resume.
+pub fn ConversationStore.release_all(mut store: ConversationStore) needs { std.sys.Fs } {
+    let keys = [key.clone() for key in store.held.keys_view()]
+    for key in keys { store.release(key) }
+}
+
+priv fn ConversationStore.release(mut store: ConversationStore, key: str) needs { std.sys.Fs } {
+    if store.held.remove(key) is .Some(lock) && !lock.release() {
+        store.notes.push("could not unlock the agent conversation $key")
+    }
+}
+
+/// Never saves this folder. Its record may be one that this editor couldn't read safely.
+pub fn ConversationStore.refuse(mut store: ConversationStore, workspace: str) needs { std.sys.Fs } {
+    let _ = store.denied.insert(workspace_key(workspace))
+}
+
+/// The conversation has moved on to another folder. Its record goes, and then others may have the folder.
+pub fn ConversationStore.retire(mut store: ConversationStore, workspace: str) needs { std.sys.Fs } {
+    if store.owns(workspace) && !store.retiring.contains(workspace) { store.retiring.push(workspace.clone()) }
+    store.retry_retirements()
+}
+
+pub fn ConversationStore.has_retirements(store: ConversationStore) -> bool { !store.retiring.is_empty() }
+
+/// What still can't be removed waits for the next time.
+pub fn ConversationStore.retry_retirements(mut store: ConversationStore) needs { std.sys.Fs } {
+    for workspace in move std.mem.take(mut store.retiring) {
+        match try store.remove(workspace) {
+            .Ok(_) => store.release(workspace_key(workspace)),
+            .Err(error) => {
+                store.notes.push("could not remove the agent conversation saved for $workspace: ${error.message}")
+                store.retiring.push(move workspace)
+            },
+        }
+    }
+}
+
+/// None if there's no record, or none that was saved for exactly this folder.
+pub fn ConversationStore.load(
+    store: ConversationStore, workspace: str
+) -> Option<SavedConversation> needs { std.sys.Fs } {
+    let source = workspace_source(workspace)
+    let path = store.directory.join_str("${source_key(source)}.json")
+    let read = try red.system.private_storage.read_json<ConversationRecord>(
+        path, CONVERSATION_NAME, MAX_CONVERSATION_BYTES
+    )
+    let .Some(record) = (move read).ok()? else { return .None }
+    if record.version != RECORD_VERSION || record.workspace != source { return .None }
+    let ConversationRecord { saved_at_ms, conversation, .. } = move record
+    .Some(SavedConversation { saved_at_ms, conversation: (try checked_conversation(move conversation)).ok()? })
+}
+
+/// False if this editor doesn't own the folder.
+pub fn ConversationStore.save(
+    store: ConversationStore, workspace: str, conversation: AgentConversationSnapshot, now_ms: u64
+) -> bool needs { StoreFiles } fails { StoreError } {
+    let source = workspace_source(workspace)
+    let key = source_key(source)
+    if !store.held.contains(key) { return false }
+    let contents = std.json.encode(ConversationRecord {
+        version: RECORD_VERSION, workspace: move source, saved_at_ms: now_ms, conversation: conversation.clone()
+    })
+    if contents.len() > MAX_CONVERSATION_BYTES { fail StoreError { message: "agent conversation is too large to save" } }
+    red.system.private_storage.write_record(
+        store.directory.join_str("$key.json"), CONVERSATION_NAME, std.bytes.of_str(contents)
+    ) catch { error => fail store_error(error) }
+    true
+}
+
+/// False if there was nothing to remove, or if this editor doesn't own the folder.
+pub fn ConversationStore.remove(
+    store: ConversationStore, workspace: str
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if !store.owns(workspace) { return false }
+    let path = store.directory.join_str("${workspace_key(workspace)}.json")
+    try {
+        // `remove_os` would take an empty folder too, and that's not red's.
+        if std.sys.Fs.stat_os(path)?.kind == .Dir {
+            fail std.sys.IoError { kind: .Denied, path: path.to_str_lossy() }
+        }
+        std.sys.Fs.remove_os(path)?
+    } catch {
+        error => {
+            if error.kind == .NotFound { return false }
+            fail store_error(.Io(error))
+        }
+    }
+    true
+}
+
+/// What went wrong without stopping anything.
+pub fn ConversationStore.take_notes(mut store: ConversationStore) -> Vec<str> { std.mem.take(mut store.notes) }
+
+/// How long ago red saved a conversation, such as "3 minutes ago".
+pub fn describe_age(saved_at_ms: u64, now_ms: u64) -> str {
+    let seconds = now_ms.saturating_sub(saved_at_ms) / 1000
+    if seconds < 60 { return "a moment ago" }
+    let (count, unit) = if seconds < 3_600 { (seconds / 60, "minute") }
+        else if seconds < 86_400 { (seconds / 3_600, "hour") }
+        else { (seconds / 86_400, "day") }
+    if count == 1 { "1 $unit ago" } else { "$count ${unit}s ago" }
+}
+
+priv fn store_error(error: red.system.private_storage.Error) -> StoreError {
+    let message = match error {
+        .Io(problem) => red.system.utils.io_message(problem.kind),
+        .Invalid(text) => text.clone(),
+        .Json(_) => "the saved agent conversation isn't valid JSON",
+        .Write(problem) => match problem.cause {
+            .Io(cause) => red.system.utils.io_message(cause.kind),
+            .Rejected(text) => text.clone(),
+            .TooLarge { .. } => "agent conversation is too large to save",
+        },
+    }
+    StoreError { message: move message }
+}
+
+/// One folder has one name, however the user got there.
+priv fn workspace_source(workspace: str) -> str needs { std.sys.Fs } {
+    // `resolve` also follows the links above a folder that's gone. Rust red then keeps the name as it is.
+    let exists = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(workspace))).is_ok()
+    let resolved = if exists { (try std.sys.Fs.resolve(workspace)).ok() ?? workspace.clone() } else { workspace.clone() }
+    if std.os.target() is .MacOs { macos_alias(resolved) } else { move resolved }
+}
+
+/// macOS has its folders for temporary files under `/private`, but only says so for a folder that exists.
+priv fn macos_alias(path: str) -> str {
+    for folder in ["/var", "/tmp"] {
+        if path == folder || path.starts_with("$folder/") { return "/private$path" }
+    }
+    path.clone()
+}
+
+priv fn source_key(source: str) -> str {
+    let digest = std.crypto.Sha256.new()
+    digest.update(source)
+    red.system.publication.hex_digest(digest.finish())
+}
+
+priv fn workspace_key(workspace: str) -> str needs { std.sys.Fs } { source_key(workspace_source(workspace)) }
