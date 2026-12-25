@@ -45,6 +45,12 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **`speed-quit`: one last snapshot instead of two.** Port plugins and Port core have read it. `save_last_values` in `red/editor/prompt/saves.blood` saves what plugins store in `before_exit` and waits for that, for 100 ms at most. If that isn't enough, the second snapshot corrects the first, as before. If a signal or a closed terminal ends red, it doesn't wait. A signal that arrives while red is already quitting doesn't shorten the wait.
 
+**The new pin** (from Port core, 2026-12-25): red 881ac1915ccca24c3d02033f17e9506962513d3b (0.18 without #626) and vimlet 0.2.2, 4a021dc7f567e0c8c394154ba66008f018302647. The comparison of tonight, 22:30, still uses `main` and the old pin. Once the new pin is in `main`, the same comparison runs again:
+
+- Rust red at the new pin goes into `~/port/big/.rust/red-plain` on the second Mac. The old one there has to make room, and `red-source` beside it can fetch the new commit.
+- red's `main` asks the terminal through `detty` now. Check that `tools/time_red/terminal.py` answers all of its questions at the start, or the times of starting are wrong again.
+- Then measure `wrapped` with the cursor in the middle of the window too, for Port catch-up.
+
 **Where to go on** (2026-12-25: big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`. No big runs on this Mac until red 0.18 is out):
 
 1. `speed-28` at 49330ea9 is handed over for PR 29. Without a result on it: the tests in `red/editor/agent`, `red/editor/plugins` and `red/editor/state`, one folder at a time with `--dev` and 48 GB.
