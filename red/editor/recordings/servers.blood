@@ -6,7 +6,7 @@ namespace red.editor
 priv struct ServerLine {
     priv server: u64
     priv message: std.json.Value
-    /// The number of the request that this answers, from 1.
+    /// The number of the request that this answers, from 1. The newest one is 0.
     priv to: Option<u64> = .None
 }
 
@@ -56,7 +56,15 @@ priv layer StandInPrograms(script: Mutex<StandIns>): red.lsp.ServerPrograms {
         let assert .Ok(text) = try std.text.from_utf8_slice(bytes)
         let assert .Ok(frame) = try std.text.split_once(text, "\r\n\r\n")
         let assert .Ok(body) = try std.json.Value.parse(frame.after)
-        script.with { state => state.servers[index].sent.push(move body) }
+        script.with { state =>
+            // Rust red's stand-in never answers this, so red says `exit` a second later, within the same step.
+            if sent_method(body) == "shutdown" && body.get_view("id") is .Some(id) {
+                let answer = with_id(with_member(with_member(std.json.object().finish(), "jsonrpc", .Str("2.0")), "result", .Null), id)
+                let decoded = try red.system.json_rpc.decode(red.system.json_rpc.LSP, answer.encode())
+                state.servers[index].events.push_back(.Message(move decoded))
+            }
+            state.servers[index].sent.push(move body)
+        }
         1
     }
 
@@ -89,6 +97,12 @@ priv layer NoPrograms: red.system.children.Programs {
     }
 }
 
+/// The recordings with a folder have language servers. Those with plugins only have them if a server says something.
+priv fn has_stand_in_servers(recording: Recording) -> bool {
+    recording.folder.is_some() && (!wants_plugin_replay(recording)
+        || recording.steps.any({ step => step.input is .Server(_) | .ServerFails(_) }))
+}
+
 /// What a step does on the servers' side. False if it's an input for the editor.
 priv fn replay_server_input(script: Mutex<StandIns>, input: ReplayInput) -> bool needs { ServerClock } {
     match input {
@@ -98,9 +112,10 @@ priv fn replay_server_input(script: Mutex<StandIns>, input: ReplayInput) -> bool
                 if line.server >= state.servers.len() { return }
                 if line.to is .Some(number) {
                     let asked: view Vec<std.json.Value> = state.servers[line.server].requests
-                    // Red may not have asked that much.
-                    if number > asked.len() { return }
-                    message = with_id(message, asked[number - 1])
+                    // 0 is the newest one. Red may not have asked that much.
+                    let place = if number == 0 { asked.len() } else { number }
+                    if place == 0 || place > asked.len() { return }
+                    message = with_id(message, asked[place - 1])
                 }
                 let decoded = try red.system.json_rpc.decode(red.system.json_rpc.LSP, message.encode())
                 state.servers[line.server].events.push_back(.Message(move decoded))
@@ -108,14 +123,33 @@ priv fn replay_server_input(script: Mutex<StandIns>, input: ReplayInput) -> bool
         },
         .ServerFails(failure) => script.with { state =>
             if failure.server >= state.servers.len() { return }
+            if failure.reason.starts_with("error: Unknown binary 'rust-analyzer'") {
+                return end_with_message(mut state.servers[failure.server].events, failure.reason)
+            }
             let error: red.system.json_rpc.Error = .InvalidEnvelope { detail: failure.reason.clone(), reply: .None }
             state.servers[failure.server].events.push_back(.Message(.Err(move error)))
         },
         .Wait(milliseconds) => std.sys.Clock.Test.advance(std.time.millis(milliseconds.to_i64())),
-        .Background => {},
+        // play.blood has written the files.
+        .Background | .Write(_) => {},
         _ => return false,
     }
     true
+}
+
+/// The server's program writes the message on stderr and ends with an error.
+priv fn end_with_message(mut events: std.VecDeque<red.lsp.ProgramEvent>, text: str) {
+    let status = Option.Some(std.sys.Exit.Code(1))
+    events.push_back(.Other(.Output {
+        stream: .Stderr,
+        message: red.system.children.Message { bytes: std.bytes.of_str("$text\n"), boundary: .Complete }
+    }))
+    for stream in [red.system.children.Stream.Stdout, red.system.children.Stream.Stderr] {
+        events.push_back(.Other(.Closed { stream, error: .None, leader: status }))
+    }
+    events.push_back(.Other(.Finished(red.system.children.Completion {
+        status, error: .None, input_error: .None, stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+    })))
 }
 
 /// The editor hears what arrived since the last round, and then what this step added.
@@ -232,22 +266,4 @@ priv fn with_member(object: std.json.Value, key: str, value: std.json.Value) -> 
     }
     members.push(key, value)
     members.finish()
-}
-
-/// Rust and Blood write the members of an object in different orders.
-priv fn sorted_json(value: std.json.Value) -> str {
-    match value {
-        .Object { keys, values } => {
-            let order = [at for at in 0..keys.len()]
-            order.sort_by { a, b => keys[a].cmp(keys[b]) }
-            let members = ["${std.json.encode(keys[at])}:${sorted_json(values[at])}" for at in order]
-            "{${std.text.join(members, ",")}}"
-        },
-        .List { items } => {
-            let all: Vec<str> = []
-            for i in 0..items.len() { all.push(sorted_json(items[i])) }
-            "[${std.text.join(all, ",")}]"
-        },
-        _ => value.encode(),
-    }
 }

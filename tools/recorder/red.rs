@@ -17,6 +17,7 @@ use super::*;
 use crate::lsp::client::recorder::scripted;
 
 pub mod completion;
+pub mod diagnostic_cache;
 pub mod graphics;
 pub mod plugins;
 pub mod rpc;
@@ -55,6 +56,12 @@ pub struct Start {
     /// shortens it, so it has to be the same in every run. The names of files begin here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// Which of the languages in the config come from an installed plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_languages: Vec<String>,
+    /// The folder is a Git repository, and the files are its only commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repository: bool,
     /// As in a step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<String>,
@@ -109,6 +116,10 @@ pub enum Input {
     /// The clock goes on by this many milliseconds, in the editor and for its servers and plugins, and a round of
     /// background work follows.
     Wait(u64),
+    /// Another program writes these files in the current folder, and a round of background work follows.
+    Write(BTreeMap<String, String>),
+    /// Rounds of background work, until code explore has read the project or a long file.
+    Explored,
     /// The test itself changed these parts of the state.
     Set(Value),
 }
@@ -326,6 +337,8 @@ impl Editor {
                     Some(_) => std::env::current_dir().ok(),
                     None => self.recorder.started.clone(),
                 },
+                package_languages: BTreeSet::from_iter(self.config.package_language_ids.iter().cloned()).into_iter().collect(),
+                repository: self.scripted_manager().is_some() && Path::new(".git").is_dir(),
                 graphics: Vec::new(),
             },
             steps: Vec::new(),
@@ -494,12 +507,17 @@ impl Editor {
         lsp.downcast_mut().filter(|_| scripted::enabled())
     }
 
-    #[doc(hidden)]
-    pub async fn replay_input(&mut self, input: Input) -> anyhow::Result<()> {
+    /// The time since the last input doesn't count for the servers.
+    fn forget_idle_time(&mut self) {
         let idle = self.recorder.done.map(|done| done.elapsed());
         if let (Some(idle), Some(manager)) = (idle, self.scripted_manager()) {
             crate::lsp::manager::recorder::postpone(manager, idle, true);
         }
+    }
+
+    #[doc(hidden)]
+    pub async fn replay_input(&mut self, input: Input) -> anyhow::Result<()> {
+        self.forget_idle_time();
         let result = self.replay_one(input).await;
         self.recorder.done = Some(Instant::now());
         result
@@ -529,9 +547,28 @@ impl Editor {
                 }
                 self.background_after(input).await
             }
+            Input::Write(files) => {
+                for (name, text) in files {
+                    std::fs::write(name, text)?;
+                }
+                self.background_after(input).await
+            }
+            Input::Explored => self.test_finish_exploring().await,
             // The next input notices the change and records it.
             Input::Set(state) => self.replay_set(&state),
         }
+    }
+
+    /// All rounds count as one input, however long the thread takes.
+    async fn test_finish_exploring(&mut self) -> anyhow::Result<()> {
+        let recorded = self.record_before(|| Input::Explored);
+        let mut result = Ok(());
+        while result.is_ok() && (self.explore_index.is_some() || self.explore_buffer_parse.is_some()) {
+            std::thread::sleep(Duration::from_millis(1));
+            result = self.test_service_background().await;
+        }
+        self.record_after(recorded, result.as_ref().err().map(|error| error.to_string()));
+        result
     }
 
     async fn background_after(&mut self, input: Input) -> anyhow::Result<()> {

@@ -1,0 +1,157 @@
+// Stable release selection and bounded HTTPS requests from src/update.rs.
+namespace red.update
+
+priv struct ReleaseSource {
+    priv repository: str
+    priv api: str
+    priv downloads: str
+    priv public_keys: Vec<str>
+}
+
+// Never point the port at the Rust editor's release feed.
+priv const OFFICIAL_RELEASES: Option<ReleaseSource> = .None
+
+@derive(std.Json)
+priv struct ReleaseAsset {
+    priv name: str
+    priv size: u64
+}
+
+@derive(std.Json)
+priv struct LatestRelease {
+    priv tag_name: str
+    priv draft: bool
+    priv prerelease: bool
+    priv assets: Vec<ReleaseAsset>
+}
+
+priv struct Candidate {
+    priv version: semver.Version
+    priv tag: str
+    priv archive: str
+    priv archive_size: u64
+    priv checksum_size: u64
+    priv signature_size: u64
+}
+
+priv const CHECKSUM_ASSET: str = "SHA256SUMS.txt"
+priv const SIGNATURE_ASSET: str = "SHA256SUMS.txt.minisig"
+// Bound the feed independently of the asset sizes it advertises.
+priv const MAX_METADATA_BYTES: u64 = 256 * 1024
+priv const MAX_CHECKSUM_BYTES: u64 = 256 * 1024
+priv const MAX_SIGNATURE_BYTES: u64 = 4 * 1024
+priv const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024
+priv const DOWNLOAD_SECONDS: u64 = 30
+
+priv service Network {
+    fn bytes(request: red.system.download.Request, limit: u64, message: str) -> Vec<u8> fails { Error }
+}
+
+priv layer ReleaseDownloads: Network needs { red.system.download.Worker } {
+    fn bytes(request: red.system.download.Request, limit: u64, message: str) -> Vec<u8> fails { Error } {
+        red.system.download.bytes(request, limit, message) catch {
+            error => fail problem(download_message(error))
+        }
+    }
+}
+
+priv fn download_message(error: red.system.download.Error) -> str {
+    match error {
+        .Status { code, url } => "HTTP status $code for $url",
+        .Request(message) | .Body(message) | .Limit(message) | .Delivery(message) => message.clone(),
+    }
+}
+
+priv fn release_target() -> str fails { Error } {
+    let arch = match std.os.host_arch_raw() {
+        .Some(.Aarch64) => "aarch64",
+        .Some(.X86_64) => "x86_64",
+        .None => "unknown",
+    }
+    let os = match std.os.target() {
+        .MacOs => "macos", .Linux => "linux", .Windows => "windows", .Wasm => "wasm",
+    }
+    if os == "macos" && arch != "unknown" { return "$arch-apple-darwin" }
+    if os == "linux" && arch == "x86_64" { return "x86_64-unknown-linux-gnu" }
+    if os == "windows" && arch == "x86_64" { return "x86_64-pc-windows-msvc" }
+    fail problem("automatic update is not published for $os $arch; use the installation method for this platform")
+}
+
+priv fn archive_name() -> str fails { Error } {
+    let extension = if std.os.windows() { "zip" } else { "tar.gz" }
+    let target = release_target()?
+    "red-$target.$extension"
+}
+
+priv fn download_bytes(
+    source: ReleaseSource,
+    url: str,
+    limit: u64,
+    archive: bool
+) -> Vec<u8> needs { Network } fails { Error } {
+    if !url.starts_with("https://") { fail problem("expected an HTTPS URL") }
+    let request = red.system.download.Request {
+        url: url.clone(),
+        user_agent: .Some("red/$VERSION (${source.repository})"),
+        timeout_seconds: .Some(DOWNLOAD_SECONDS),
+        expected_size: if archive { .Some(limit) } else { .None }
+    }
+    let message = if archive { "release archive was too large" } else { "update response exceeded its size limit" }
+    let bytes = Network.bytes(request, limit, message)?
+    if bytes.len() > limit { fail problem(message) }
+    bytes
+}
+
+priv fn latest_candidate(
+    current: semver.Version,
+    source: ReleaseSource
+) -> Option<Candidate> needs { Network } fails { Error } {
+    let bytes = download_bytes(source, source.api, MAX_METADATA_BYTES, false)?
+    let text = std.text.from_utf8(bytes) catch { _ => fail problem("latest Red release metadata was invalid") }
+    let release = std.json.decode<LatestRelease>(text) catch {
+        _ => fail problem("latest Red release metadata was invalid")
+    }
+    select_candidate(release, current, archive_name)?
+}
+
+priv fn select_candidate(
+    release: LatestRelease,
+    current: semver.Version,
+    name: () -> str fails E
+) -> Option<Candidate> fails { Error, E } {
+    if release.draft || release.prerelease { fail problem("GitHub's latest Red release is not stable") }
+    if !release.tag_name.starts_with("v") { fail problem("latest Red release tag does not start with v") }
+    let version = semver.Version.parse_bytes(release.tag_name[1..]) catch {
+        _ => fail problem("latest Red release tag is not SemVer")
+    }
+    if version.is_prerelease() { fail problem("latest Red release is a prerelease") }
+    if version <= current { return .None }
+
+    let archive = name()?
+    let archive_size = exact_asset(release.assets, archive)?
+    let checksum_size = exact_asset(release.assets, CHECKSUM_ASSET)?
+    let signature_size = exact_asset(release.assets, SIGNATURE_ASSET)?
+    if archive_size == 0 || archive_size > MAX_ARCHIVE_BYTES {
+        fail problem("release archive size is outside Red's update limit")
+    }
+    if checksum_size == 0 || checksum_size > MAX_CHECKSUM_BYTES {
+        fail problem("release checksum size is outside Red's update limit")
+    }
+    if signature_size == 0 || signature_size > MAX_SIGNATURE_BYTES {
+        fail problem("release signature size is outside Red's update limit")
+    }
+    .Some(Candidate {
+        version, tag: release.tag_name.clone(), archive, archive_size, checksum_size, signature_size
+    })
+}
+
+priv fn exact_asset(assets: [ReleaseAsset], name: str) -> u64 fails { Error } {
+    let size: Option<u64> = .None
+    for asset in assets {
+        if asset.name != name { continue }
+        if size.is_some() { fail problem("latest Red release contains duplicate $name assets") }
+        size = .Some(asset.size)
+    }
+    let .Some(found) = size else { fail problem("latest Red release is missing $name") }
+    found
+}

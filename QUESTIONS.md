@@ -1,6 +1,7 @@
 # Questions for the next stop
 
 1. A second push to the public repo, once there's more to fix than the newer checkout action?
+2. Where should the port's own releases come from, and who signs them? `:update` needs an address and a public key. It can wait until the port gets packaged.
 
 ## Decided
 

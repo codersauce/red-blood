@@ -1,0 +1,193 @@
+// Actions of the package screens, from src/editor/package_actions.rs.
+namespace red.editor
+
+priv fn execute_package_action(
+    mut editor: Editor,
+    action: red.config.Plugins,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    match action {
+        .ListPlugins => list_packages(mut editor, services),
+        .PluginManagerCatalogLoaded { catalog_url, packages, error } =>
+            show_loaded_catalog(mut editor, catalog_url, packages, error, services)?,
+        .PluginManagerSelect(selection) => select_package(mut editor, selection, services)?,
+        .PluginManagerCatalogConsent { catalog_url, package } =>
+            ask_catalog_consent(mut editor, catalog_url, package.get(), services)?,
+        .PluginManagerTrustConsent(id) => ask_trust_consent(mut editor, id, services)?,
+        .PluginManagerTrustConfirmed { package, digests } => {
+            set_legacy_message(mut editor.notifications, .Some("Approving native grammar bytes…"), now)
+            change_packages(services, .Trust { package: package.clone(), digests: digests.clone() })
+        },
+        .PluginManagerCatalogInstall { catalog_url, package, trust_native_grammars } => {
+            let chosen = package.get()
+            set_legacy_message(mut editor.notifications, .Some("Installing ${chosen.name}…"), now)
+            change_packages(services, .Install {
+                catalog_url: catalog_url.clone(), package: move chosen, trust: trust_native_grammars
+            })
+        },
+        .PluginManagerInstall(source) =>
+            review_package(mut editor, red.text.unicode_utils.trim_text(source), false, services),
+        .PackageDecision(generation, trust) => apply_package_review(mut editor, generation, trust, services),
+        .PluginManagerAction(operation) => {
+            if (try operation.strip_prefix("update\t")) is .Ok(id) {
+                review_package(mut editor, id, true, services)
+            } else {
+                set_legacy_message(mut editor.notifications, .Some("Updating plugin installation…"), now)
+                change_packages(services, .Operation { operation: operation.clone(), seen: operated_package(operation) })
+            }
+        },
+        .PluginManagerFinished { package, message, reload_languages, restart_plugins } => finish_package_change(
+            mut editor, package, message, reload_languages, restart_plugins, services
+        ),
+        _ => { assert false },
+    }
+}
+
+priv fn package_work(services: Services) -> Option<view PackageWork> from { services } {
+    if services.plugin_work is .Some(work) { .Some(work.packages) } else { .None }
+}
+
+priv fn change_packages(services: Services, move task: PackageTask) {
+    let .Some(work) = package_work(services) else { return }
+    start_package_change(work, move task)
+}
+
+/// The package that "remove" or another verb is about. None if it's gone, which the worker then reports.
+priv fn operated_package(operation: str) -> Option<red.plugin.InstalledPlugin> needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(split) = try operation.split_once("\t") else { return .None }
+    (try still_installed(split.after)).ok()
+}
+
+/// Answers of workers and what red asks of itself. As in Rust red, they queue behind what plugins have asked for.
+priv fn queue_package_actions(mut runtime: red.plugin.Runtime, services: Services) {
+    let .Some(work) = services.plugin_work else { return }
+    while work.packages.actions.try_recv() is .Ok(action) {
+        runtime.send_request(.Action(.Plugins(move action)))
+    }
+}
+
+priv fn run_package_action_next(mut editor: Editor, services: Services, move action: red.config.Plugins) {
+    let .Some(work) = services.plugin_work else { return }
+    let _ = work.packages.actions.send(move action)
+    editor.plugins.background_before_next_input = true
+}
+
+/// The list shows what's installed at once, and the catalog when it arrives.
+priv fn list_packages(mut editor: Editor, services: Services) needs { ActionServices } {
+    let installed = package_manager().list() catch {
+        error => {
+            set_legacy_message(mut editor.notifications, .Some(move error.message), services.now.monotonic)
+            []
+        },
+    }
+    show_language_packs(mut editor, installed, "Loading official catalog…", true, services)
+    let .Some(work) = services.plugin_work else { return }
+    fetch_package_catalog(work.packages)
+}
+
+priv fn show_language_packs(
+    mut editor: Editor,
+    installed: Vec<red.plugin.InstalledPlugin>,
+    status: str,
+    busy: bool,
+    services: Services
+) needs { ActionServices } {
+    let items = plugin_manager_items(installed, editor.packages.catalog, known_catalog_url(editor.packages))
+    release_current_dialog_callbacks(mut editor, services)
+    let picker = red.ui.Picker.builder().title("Language packs").structured_items(move items)
+        .id(PLUGIN_MANAGER_PICKER).placeholder("Search language packs").status(status.clone()).busy(busy)
+        .filter_action(.PluginManager).content_sized(88, 14).fit_content_width(56).status_on_query_line()
+        .select_action(.PluginManagerSelect).build(editor_picker_view(editor, services))
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+/// The address is only read once a catalog hasn't arrived yet.
+priv fn known_catalog_url(packages: Packages) -> str needs { std.sys.Env } {
+    packages.catalog_url.clone() ?? red.plugin.catalog_url()
+}
+
+/// The list may be closed by now, or a dialog of a pack may be open. Then only the catalog is kept.
+priv fn show_loaded_catalog(
+    mut editor: Editor,
+    catalog_url: str,
+    packages: Vec<red.config.CatalogPackage>,
+    error: Option<str>,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    if error.is_none() {
+        let catalog: std.BTreeMap<str, red.assets.plugin_contract.CatalogPackage> = std.BTreeMap.new()
+        for package in packages { catalog.insert(package.id.clone(), checked_package(package)?) }
+        editor.packages.catalog = move catalog
+        editor.packages.catalog_url = .Some(catalog_url.clone())
+    }
+    let installed = installed_packages()
+    let items = plugin_manager_items(installed, editor.packages.catalog, known_catalog_url(editor.packages))
+    let selection: Option<str> = .None
+    if error.is_some() {
+        let retry = [red.config.PickerItem {
+            id: "retry-catalog", label: "Retry official catalog", kind: .Some("Retry"),
+            annotation: .Some("The last refresh failed")
+        }].to_vec()
+        retry.append_move(move items)
+        items = move retry
+        selection = .Some("retry-catalog")
+    } else if installed.is_empty() && items.find_index({ item => item.id.starts_with("catalog:") }) is .Some(first) {
+        selection = .Some(items[first].id.clone())
+    }
+    let count = editor.packages.catalog.len()
+    let status = if error is .Some(problem) { "Catalog unavailable: $problem" }
+        else { "$count pack${if count == 1 { "" } else { "s" }}" }
+    update_plugin_picker(mut editor, PLUGIN_MANAGER_PICKER, .Items(move items), services)
+    if move selection is .Some(id) { update_plugin_picker(mut editor, PLUGIN_MANAGER_PICKER, .Selection(move id), services) }
+    update_plugin_picker(mut editor, PLUGIN_MANAGER_PICKER, .Status(.Some(move status)), services)
+    update_plugin_picker(mut editor, PLUGIN_MANAGER_PICKER, .Busy(false), services)
+}
+
+priv fn finish_package_change(
+    mut editor: Editor,
+    package: Option<str>,
+    outcome: str,
+    reloads: bool,
+    restarts: bool,
+    services: Services
+) needs { ActionServices } {
+    let message = outcome.clone()
+    if reloads {
+        match (try reload_languages(mut editor, services)) {
+            .Ok(_) => message.push(" Language definitions reloaded."),
+            .Err(error) => {
+                message.push(" The package was changed, but language reload failed: ${error.message}. ")
+                message.push("Fix configuration and run :languages reload.")
+                report_issue(mut editor.notifications, "languages", message, services.now)
+            },
+        }
+    }
+    if restarts {
+        message.push(" Restart Red to refresh plugin code.")
+        report_issue(mut editor.notifications, "package-restart", message, services.now)
+    }
+    set_legacy_message(mut editor.notifications, .Some(message.clone()), services.now.monotonic)
+    let installed = installed_packages()
+    if package is .Some(id) && reloads && brings_tools(editor.settings.config, installed, id) {
+        offer_package_setup(mut editor, id, services)
+    } else {
+        show_language_packs(mut editor, installed, message, false, services)
+    }
+}
+
+/// Whether a language of this pack has a server or a formatter to set up.
+priv fn brings_tools(config: red.config.Config, installed: Vec<red.plugin.InstalledPlugin>, id: str) -> bool {
+    installed.any({ plugin =>
+        plugin.id.as_str() == id && plugin.languages.any({ language =>
+            config.languages.get_view(language) is .Some(rules)
+                && (config.lsp.enabled && rules.lsp.is_some() || rules.formatter.is_some())
+        })
+    })
+}
+
+/// Nothing, if their record can't be read. As in Rust red, the list then only offers what can be installed.
+priv fn installed_packages() -> Vec<red.plugin.InstalledPlugin> needs { std.sys.Env, std.sys.Fs } {
+    let .Ok(installed) = try package_manager().list() else { return [] }
+    move installed
+}

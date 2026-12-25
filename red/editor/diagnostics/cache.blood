@@ -1,0 +1,373 @@
+// What red keeps of reported problems for its next start. From src/editor/diagnostic_cache.rs.
+//
+// They only fill the time until the servers are ready. The file, the settings of its server and the manifests of the
+// project have to be the same as back then. All of this runs on the worker that finds the servers.
+namespace red.editor
+
+priv const CACHE_VERSION: u32 = 1
+priv const MAX_CACHED_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_CACHE_AGE_MS: u64 = 24 * 60 * 60 * 1000
+
+priv const WORKSPACE_MANIFESTS: [str; 17] = [
+    "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "Husk.toml", "package.json",
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "pyproject.toml", "poetry.lock",
+    "uv.lock", "requirements.txt", "go.mod", "go.sum"
+]
+
+@derive(std.Json)
+priv struct CachedWorkspace {
+    priv version: u32
+    priv workspace_root: str
+    priv workspace_sha256: Vec<u8>
+    priv captured_at_ms: u64
+    priv documents: Vec<CachedDocument>
+}
+
+@derive(std.Json)
+priv struct CachedDocument {
+    priv uri: str
+    priv server_name: str
+    priv content_sha256: Vec<u8>
+    priv server_config_sha256: Vec<u8>
+    @std.Json(default) priv push: Vec<red.lsp.Diagnostic>
+    @std.Json(default) priv pull: Vec<red.lsp.Diagnostic>
+}
+
+/// What the worker has to know of the editor. Without reports if it should only look for older ones.
+pub struct ReportSnapshot {
+    priv directory: std.path.OsPath
+    priv config: red.lsp.ManagerConfig
+    priv open: Vec<OpenText>
+    /// When loading, the number of this request. When saving, the last one whose answer red has used. None if red
+    /// doesn't show reports and so never reads them.
+    priv load: Option<u64>
+    priv reports: Vec<KnownReports> = []
+}
+
+priv struct OpenText {
+    priv file: str
+    priv uri: str
+    priv id: red.text.buffer.BufferId
+    priv revision: u64
+    /// None if the worker got this revision before, or won't need it.
+    priv text: Option<rope.Rope>
+}
+
+/// Everything that one server has said about one document.
+pub struct KnownReports {
+    priv uri: str
+    priv producer: str
+    priv push: Vec<red.lsp.Diagnostic>
+    priv pull: Vec<red.lsp.Diagnostic>
+    /// The buffer and the revision that they are about. None if the worker compared the file on the disk.
+    priv text: Option<(red.text.buffer.BufferId, u64)> = .None
+}
+
+/// What the worker remembers.
+@derive(Default)
+pub struct ReportStore {
+    /// Projects with the number of the request that read them. Each is read once, also if another of its files opens.
+    priv loaded: Map<str, u64>
+    /// Of open buffers, by revision.
+    priv hashes: Map<red.text.buffer.BufferId, (u64, Vec<u8>)>
+}
+
+pub enum ReportWork {
+    Load(ReportSnapshot)
+    Save(ReportSnapshot)
+}
+
+pub enum ReportAnswer {
+    /// The problems are for the log. Such a file counts as missing.
+    Loaded { reports: Vec<KnownReports>, problems: Vec<str> }
+    Saved(Result<(), Error>)
+}
+
+/// Worker only. Looks for the projects anew each time, because a manifest may have changed.
+pub fn do_report_work(work: ReportWork, mut store: ReportStore) -> ReportAnswer needs { CacheWriting } {
+    let roots = red.lsp.CargoRoots.default()
+    match work {
+        .Load(snapshot) => {
+            remember_texts(mut store, snapshot.open)
+            let (reports, problems) = load_reports(snapshot, mut store, mut roots)
+            .Loaded { reports: move reports, problems: move problems }
+        },
+        .Save(snapshot) => {
+            remember_texts(mut store, snapshot.open)
+            .Saved(try save_reports(snapshot, store, mut roots))
+        },
+    }
+}
+
+priv fn remember_texts(mut store: ReportStore, open: [OpenText]) {
+    store.hashes.retain { id, _ => open.any { document => document.id == id } }
+    for document in open {
+        let .Some(text) = document.text else { continue }
+        let digest = std.crypto.Sha256.new()
+        let chunks = text.chunks()
+        while chunks.next() is .Some(chunk) { digest.update(chunk) }
+        store.hashes.insert(document.id, (document.revision, digest.finish().to_vec()))
+    }
+}
+
+priv bundle CacheReading = { std.sys.Fs, std.sys.Clock, red.system.children.Programs }
+
+/// The second list is for the log.
+priv fn load_reports(
+    snapshot: ReportSnapshot,
+    mut store: ReportStore,
+    mut roots: red.lsp.CargoRoots
+) -> (Vec<KnownReports>, Vec<str>) needs { CacheReading } {
+    let found: Vec<KnownReports> = []
+    let problems: Vec<str> = []
+    for document in snapshot.open {
+        for route in red.lsp.resolve_documents(snapshot.config, document.file, mut roots) {
+            let root = canonical_root(route.workspace_root)
+            if store.loaded.contains(root.to_str_lossy()) { continue }
+            store.loaded.insert(root.to_str_lossy(), snapshot.load ?? 0)
+            let path = cache_path(snapshot.directory, root)
+            let read = try red.system.private_storage.read_json<CachedWorkspace>(path, "diagnostic cache", MAX_CACHED_BYTES)
+            match read {
+                .Ok(.Some(workspace)) => restore_workspace(snapshot, store, root, workspace, mut roots, mut found),
+                .Ok(.None) => {},
+                .Err(error) => problems.push("${path.to_str_lossy()}: ${storage_message(error)}"),
+            }
+        }
+    }
+    (move found, move problems)
+}
+
+priv fn restore_workspace(
+    snapshot: ReportSnapshot,
+    store: ReportStore,
+    root: std.path.OsPath,
+    workspace: CachedWorkspace,
+    mut roots: red.lsp.CargoRoots,
+    mut found: Vec<KnownReports>
+) needs { CacheReading } {
+    if workspace.version != CACHE_VERSION || workspace.workspace_root != root.to_str_lossy() { return }
+    if cache_time_ms().saturating_sub(workspace.captured_at_ms) > MAX_CACHE_AGE_MS { return }
+    let fingerprint = workspace_fingerprint(root, snapshot.config) catch { std.sys.IoError { .. } => return }
+    if workspace.workspace_sha256 != fingerprint { return }
+    for cached in workspace.documents {
+        if cached.push.is_empty() && cached.pull.is_empty() { continue }
+        let .Ok(file) = try red.lsp.file_path(cached.uri) else { continue }
+        let .Some(server) = snapshot.config.servers.get_view(cached.server_name) else { continue }
+        if server_fingerprint(server) != cached.server_config_sha256 { continue }
+        for route in red.lsp.resolve_documents(snapshot.config, file, mut roots) {
+            if route.uri != cached.uri || route.server_name != cached.server_name { continue }
+            if canonical_root(route.workspace_root) != root { continue }
+            let (hash, text) = content_hash(snapshot, store, cached.uri, file) catch { std.sys.IoError { .. } => break }
+            if hash == cached.content_sha256 {
+                found.push(KnownReports {
+                    uri: cached.uri.clone(), producer: red.lsp.client_key(route),
+                    push: cached.push.clone(), pull: cached.pull.clone(), text
+                })
+            }
+            break
+        }
+    }
+}
+
+priv bundle CacheWriting = { CacheReading, std.os.Libc, red.system.file_io.RenameSys }
+
+/// Writes a file for each project with an open document, also if nobody has reported anything there. If red hasn't seen
+/// yet what the file says, it stays as it is.
+priv fn save_reports(
+    snapshot: ReportSnapshot,
+    store: ReportStore,
+    mut roots: red.lsp.CargoRoots
+) needs { CacheWriting } fails { Error } {
+    let workspaces = std.BTreeMap.new<str, CachedWorkspace>()
+    for document in snapshot.open {
+        for route in red.lsp.resolve_documents(snapshot.config, document.file, mut roots) {
+            let root = canonical_root(route.workspace_root)
+            let name = root.to_str_lossy()
+            if workspaces.contains(name) { continue }
+            if snapshot.load is .Some(seen) && !(store.loaded.get_cloned(name) is .Some(load) && load <= seen) { continue }
+            let fingerprint = workspace_fingerprint(root, snapshot.config) catch {
+                std.sys.IoError { path, kind } => fail Error { message: "$path ${kind.message()}" }
+            }
+            workspaces.insert(name.clone(), CachedWorkspace {
+                version: CACHE_VERSION, workspace_root: name, workspace_sha256: move fingerprint,
+                captured_at_ms: cache_time_ms(), documents: []
+            })
+        }
+    }
+    let kept: Vec<(str, CachedDocument)> = []
+    for report in snapshot.reports {
+        if keep_document(snapshot, store, report, mut roots) is .Some((root, document)) && workspaces.contains(root) {
+            kept.push((move root, move document))
+        }
+    }
+    let paths: Vec<str> = []
+    workspaces.for_each { root, _ => paths.push(root.clone()) }
+    for root in paths {
+        let assert .Some(workspace) = workspaces.remove(root)
+        let workspace = move workspace
+        workspace.documents = [document.clone() for (owner, document) in kept if owner == root]
+        workspace.documents.sort_by { left, right =>
+            left.uri.cmp(right.uri).then(left.server_name.cmp(right.server_name))
+        }
+        write_workspace(snapshot.directory, workspace)?
+    }
+}
+
+/// The project of a report, and what goes into its file. None if red couldn't tell later that it still holds.
+priv fn keep_document(
+    snapshot: ReportSnapshot,
+    store: ReportStore,
+    report: KnownReports,
+    mut roots: red.lsp.CargoRoots
+) -> Option<(str, CachedDocument)> needs { CacheReading } {
+    if report.push.is_empty() && report.pull.is_empty() { return .None }
+    let .Ok(file) = try red.lsp.file_path(report.uri) else { return .None }
+    for route in red.lsp.resolve_documents(snapshot.config, file, mut roots) {
+        if red.lsp.client_key(route) != report.producer { continue }
+        if route.uri != report.uri { return .None }
+        let server = snapshot.config.servers.get_view(route.server_name)?
+        let (hash, _) = content_hash(snapshot, store, report.uri, file) catch { std.sys.IoError { .. } => return .None }
+        return .Some((canonical_root(route.workspace_root).to_str_lossy(), CachedDocument {
+            uri: report.uri.clone(), server_name: route.server_name.clone(), content_sha256: move hash,
+            server_config_sha256: server_fingerprint(server), push: report.push.clone(), pull: report.pull.clone()
+        }))
+    }
+    .None
+}
+
+priv fn write_workspace(
+    directory: std.path.OsPath,
+    workspace: CachedWorkspace
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let contents = std.json.encode(workspace)
+    if contents.len() > MAX_CACHED_BYTES { fail Error { message: "diagnostic cache exceeds its write limit" } }
+    let path = cache_path(directory, std.path.OsPath.from_str(workspace.workspace_root))
+    red.system.private_storage.write_record(path, "diagnostic cache", contents) catch {
+        error => fail Error { message: storage_message(error) }
+    }
+}
+
+priv fn storage_message(problem: red.system.private_storage.Error) -> str {
+    match problem {
+        .Io(error) => "${error.path}: ${error.kind.message()}",
+        .Invalid(reason) => reason.clone(),
+        .Json(bad) => bad.format(),
+        .Write(error) => "couldn't write ${error.path.to_str_lossy()}",
+    }
+}
+
+priv fn cache_path(directory: std.path.OsPath, root: std.path.OsPath) -> std.path.OsPath {
+    directory.join_str("${std.enc.hex_str(std.crypto.sha256(root.to_str_lossy()))}.json")
+}
+
+priv fn canonical_root(root: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } {
+    let text = root.to_str() ?? return root.clone()
+    std.path.OsPath.from_str(std.sys.Fs.resolve(text) ?? return root.clone())
+}
+
+priv fn cache_time_ms() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { 0 } else { now.to_u64() / 1_000_000 }
+}
+
+/// The text of an open buffer counts, else the file. Says which text it was.
+priv fn content_hash(
+    snapshot: ReportSnapshot,
+    store: ReportStore,
+    uri: str,
+    file: str
+) -> (Vec<u8>, Option<(red.text.buffer.BufferId, u64)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for document in snapshot.open {
+        if document.uri != uri { continue }
+        if store.hashes.get_view(document.id) is .Some(known) && known.0 == document.revision {
+            return (known.1.clone(), .Some((document.id, known.0)))
+        }
+        // The file can have another text than the buffer.
+        fail std.sys.IoError { path: file.clone(), kind: .Invalid }
+    }
+    (hash_file(std.path.OsPath.from_str(file))?, .None)
+}
+
+priv fn hash_file(path: std.path.OsPath) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_os(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let metadata = std.sys.Fs.stat_fd(file)?
+    let contents: Option<Vec<u8>> = if metadata.kind == .File {
+        red.system.file_io.read_bounded_bytes(file, metadata.len, MAX_CACHED_BYTES)?
+    } else { .None }
+    let .Some(bytes) = contents else { fail std.sys.IoError { path: path.to_str_lossy(), kind: .Invalid } }
+    std.crypto.sha256(bytes).to_vec()
+}
+
+/// Other settings of a server can give other problems.
+priv fn server_fingerprint(server: red.lsp.ServerConfig) -> Vec<u8> {
+    let parts: Vec<str> = [
+        std.json.encode(server.command), std.json.encode(server.args), std.json.encode(server.language_id),
+        std.json.encode(server.documents), std.json.encode(server.root_markers), std.json.encode(server.workspace_name),
+        sorted_json(server.initialization_options ?? .Null), sorted_json(server.settings ?? .Null)
+    ]
+    server.env.for_each { name, value => parts.push("${std.json.encode(name)}:${std.json.encode(value)}") }
+    std.crypto.sha256("[${std.text.join(parts, ",")}]").to_vec()
+}
+
+/// The order of names in a table of the config doesn't matter.
+priv fn sorted_json(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values } => {
+            let order = [at for at in 0..keys.len()]
+            order.sort_by { a, b => keys[a].cmp(keys[b]) }
+            let members = ["${std.json.encode(keys[at])}:${sorted_json(values[at])}" for at in order]
+            "{${std.text.join(members, ",")}}"
+        },
+        .List { items } => {
+            let all: Vec<str> = []
+            for i in 0..items.len() { all.push(sorted_json(items[i])) }
+            "[${std.text.join(all, ",")}]"
+        },
+        _ => value.encode(),
+    }
+}
+
+/// Every manifest that can change what a server reports, and every marker that can move the root of the project.
+priv fn workspace_fingerprint(
+    root: std.path.OsPath,
+    config: red.lsp.ManagerConfig
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let markers = [name.clone() for name in WORKSPACE_MANIFESTS]
+    config.servers.for_each { _, server =>
+        for marker in server.root_markers {
+            if is_single_name(marker) { markers.push(marker.clone()) }
+        }
+    }
+    markers.sort()
+    markers.dedup()
+    let digest = std.crypto.Sha256.new()
+    for marker in markers {
+        digest.update(marker)
+        digest.update([0])
+        let path = root.join_str(marker)
+        match (try std.sys.Fs.stat_follow_os(path)) {
+            .Ok(metadata) if metadata.kind == .File => {
+                digest.update([1])
+                digest.update(hash_file(path)?)
+            },
+            .Ok(metadata) => digest.update([if metadata.kind == .Dir { 2 } else { 3 }]),
+            .Err(error) if error.kind == .NotFound => digest.update([0]),
+            .Err(error) => fail error,
+        }
+    }
+    digest.finish().to_vec()
+}
+
+/// As Rust counts the parts of a path: a slash at the end isn't one.
+priv fn is_single_name(marker: str) -> bool {
+    let names: u64 = 0
+    for part in marker.split("/") {
+        if part == "." && names > 0 { continue }
+        if part == "." || part == ".." { return false }
+        // A slash at the start makes it an absolute path.
+        if part.is_empty() && names == 0 { return false }
+        if !part.is_empty() { names += 1 }
+    }
+    names == 1
+}

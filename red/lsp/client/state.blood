@@ -72,6 +72,8 @@ priv struct RealLspClient {
     priv expired: Vec<i64> = []
     /// Alternate reads and writes when both remain ready.
     priv read_next: bool
+    /// For the log, once the program starts.
+    priv notes: Vec<str>
     /// Debounced diagnostic pulls keyed by normalized URI.
     priv saved: std.BTreeMap<str, ()>
     priv pending_diagnostics: std.BTreeMap<str, u64>
@@ -86,6 +88,7 @@ priv fn new_client(move source: LspRequestSource, move launch: ServerLaunch) -> 
         workspace_uri: move launch.workspace_uri,
         state: .Starting,
         launch: .Some(move launch.spec),
+        notes: move launch.notes,
         monitor: .None,
         server_capabilities: .None,
         pending: MessageQueue.default(),
@@ -119,13 +122,43 @@ priv fn retire_client<C>(mut client: RealLspClient, requests: Requests<C>) {
     client.failed_ids = requests.table.matching { _, entry => entry.server == client.source }
 }
 
-priv fn poll_process_failure(mut client: RealLspClient) -> Option<LspError> {
+priv fn poll_process_failure(mut client: RealLspClient, now: u64) -> Option<LspError> {
     let .Some(monitor) = client.monitor.take() else { return .None }
     let monitor = move monitor
-    let failure = process_failure(client, monitor)
+    if monitor.exit_due.is_none() && waits_for_exit(client, monitor) {
+        monitor.exit_due = .Some(now.saturating_add(EXIT_REPORT_NS))
+    }
+    let failure: Option<LspError> = if monitor.leader.is_none() && monitor.exit_due is .Some(time) && now < time && !client.finished {
+        .None
+    } else { process_failure(client, monitor) }
     if failure.is_some() { monitor.failure_reported = true }
     client.monitor = .Some(move monitor)
     move failure
+}
+
+/// Both also happen to a program that runs on, so this can't wait forever.
+priv fn waits_for_exit(client: RealLspClient, monitor: LspProcessMonitor) -> bool {
+    if client.finished || monitor.failure_reported || monitor.leader.is_some() { return false }
+    if monitor.transport_error is .Some(error) {
+        return error is .IoError(cause) && cause.kind is .BrokenPipe
+    }
+    monitor.stdout_closed
+}
+
+/// A write came too late for a program that did start. If it doesn't say why, the broken pipe counts in the end.
+priv fn note_lost_input(mut client: RealLspClient, now: u64) {
+    let .Some(monitor) = client.monitor.take() else { return }
+    let monitor = move monitor
+    if monitor.started && monitor.transport_error.is_none() { monitor.transport_error = .Some(program_error(.Gone)) }
+    client.monitor = .Some(move monitor)
+    let _ = poll_process_failure(mut client, now)
+}
+
+/// When to look again for a program that may have ended.
+priv fn exit_deadline(client: RealLspClient) -> Option<u64> {
+    let .Some(monitor) = client.monitor else { return .None }
+    if monitor.failure_reported || monitor.leader.is_some() { return .None }
+    monitor.exit_due
 }
 
 priv fn process_failure(client: RealLspClient, monitor: LspProcessMonitor) -> Option<LspError> {
@@ -265,6 +298,7 @@ priv fn report_failure<C>(
     move error: LspError,
     initialize: bool
 ) {
+    log_client(mut requests, client, "failed: ${error.message()}")
     fail_server(mut client, mut requests, error.message())
     client.failure = .Some((move error, initialize))
 }
@@ -291,7 +325,7 @@ priv fn drain_retired<C>(
     mut turn: Turn
 ) needs { ServerPrograms } {
     if !client.stopped && !client.finished && client.monitor.is_some() {
-        stop_client(mut client, .Kill)
+        stop_client(mut client, mut requests, .Kill)
         charge(mut turn)
         return
     }
@@ -303,7 +337,7 @@ priv fn drain_retired<C>(
         complete_request(mut requests, client.source, id, .LostServer, move reason)
         charge(mut turn)
     }
-    if turn.remaining > 0 { reap_client(mut client, mut turn) }
+    if turn.remaining > 0 { reap_client(mut client, mut requests, mut turn) }
 }
 
 // The manager and the client share Waiting. A late reply, or an ID retired

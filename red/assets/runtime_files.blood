@@ -1,0 +1,211 @@
+// Runtime inventory and ejection from src/assets.rs. Roots supplies both
+// directories so listing and lookup see the same RED_RUNTIME.
+namespace red.assets
+
+priv struct AssetSources {
+    priv source: RuntimeAssetSource
+    priv shadows: Vec<RuntimeAssetSource> = []
+}
+
+// Size of one directory read. Module paths can have non-UTF-8 components.
+priv const ASSET_DIRECTORY_CHUNK: u64 = 32 * 1024
+
+/// Lists effective assets and all lower-precedence shadowed sources.
+pub fn list_runtime_assets(
+    mut bundled: Bundled,
+    kind: RuntimeAssetKind,
+    roots: Roots
+) -> Vec<RuntimeAssetListEntry> needs { Data, std.sys.Fs, std.os.Libc } fails { Error } {
+    let by_file: std.BTreeMap<str, AssetSources> = std.BTreeMap.new()
+    let user = list_files_in_dir(roots.config_dir.join_str(kind.dir_name()), kind)?
+    for file in move user {
+        add_asset_source(mut by_file, effective_name(bundled, kind, move file), .User)
+    }
+    if roots.runtime_dir is .Some(dir) {
+        let runtime = list_files_in_dir(dir.join_str(kind.dir_name()), kind)?
+        for file in move runtime {
+            add_asset_source(mut by_file, effective_name(bundled, kind, move file), .Runtime)
+        }
+    }
+    let embedded = embedded_files(bundled, kind)
+    for file in move embedded { add_asset_source(mut by_file, move file, .Embedded) }
+
+    let entries: Vec<RuntimeAssetListEntry> = []
+    while by_file.pop_first() is .Some(pair) {
+        let (file, sources) = move pair
+        let name: Option<str> = .None
+        if resolve_runtime_asset(mut bundled, kind, file, roots) is .Some(winner) {
+            match kind {
+                .Plugin => file = move winner.file
+                .Theme => name = theme_name_from_json(winner)
+            }
+        }
+        let AssetSources { source, shadows } = move sources
+        entries.push(RuntimeAssetListEntry { kind, file, name, source, shadows })
+    }
+    move entries
+}
+
+/// Copies a development or embedded asset into the user configuration layer.
+///
+/// The asset path must name `plugins/<file>` or `themes/<file>`. Existing
+/// targets are preserved unless `force` is true.
+pub fn eject_runtime_asset(
+    mut bundled: Bundled,
+    asset: str,
+    roots: Roots,
+    force: bool
+) -> std.path.OsPath needs { Data, red.assets.plugin_manifest.Publishing } fails { Error } {
+    let (kind, file) = parse_asset_path(asset)?
+    let .Some(source) = resolve_non_user_runtime_asset(mut bundled, kind, file, roots) else {
+        fail Error {
+            message: "runtime asset `${kind.dir_name()}/$file` was not found in $$RED_RUNTIME or embedded assets"
+        }
+    }
+    let directory = roots.config_dir.join_str(kind.dir_name())
+    let target = directory.join_str(source.file)
+    if (try std.sys.Fs.stat_follow_os(target)).is_ok() && !force {
+        fail Error { message: "${target.to_str_lossy()} already exists; use --eject-force to overwrite it" }
+    }
+
+    if kind == .Plugin && source.file.ends_with(".lua") {
+        eject_lua(mut bundled, source, target, force)?
+        return target
+    }
+
+    let contents = source.read_to_string()?
+    create_asset_directory(directory) catch { error => fail asset_io_error(error) }
+    if kind == .Plugin {
+        red.assets.plugin_manifest.eject(source, target, contents, force)?
+    } else {
+        write_theme(target, contents) catch { error => fail asset_io_error(error) }
+    }
+    move target
+}
+
+// Config directories can contain non-UTF-8 components. Try the leaf first
+// as create_dir_all does, so a non-directory ancestor reports ENOTDIR.
+pub fn create_asset_directory(path: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    let attempt = try std.sys.Fs.create_dir_os(path)
+    if attempt is .Err(error) && error.kind == .NotFound && path.parent() is .Some(parent) {
+        create_asset_directory(std.path.OsPath.from_bytes(parent))?
+        attempt = try std.sys.Fs.create_dir_os(path)
+    }
+    if attempt is .Err(error) {
+        if (try std.sys.Fs.stat_follow_os(path)) is .Ok(stat) && stat.kind == .Dir { return }
+        fail error
+    }
+}
+
+priv fn parse_asset_path(asset: str) -> (RuntimeAssetKind, str) fails { Error } {
+    if (try asset.find("/")) is .Ok(slash) {
+        let file: view str = asset[slash + 1..]
+        if safe_relative_path(file).is_none() {
+            fail Error { message: "invalid runtime asset path: $asset" }
+        }
+        if file.contains("/") {
+            fail Error { message: "runtime asset must be directly inside `plugins/` or `themes/`: $asset" }
+        }
+
+        let kind: RuntimeAssetKind = match asset[..slash] {
+            "plugins" => .Plugin
+            "themes" => .Theme
+            _ => fail Error { message: "asset must start with `plugins/` or `themes/`: $asset" }
+        }
+        if !accepts_file_name(kind, std.path.OsPath.from_str(file)) {
+            fail Error { message: "unsupported runtime asset file: $asset" }
+        }
+        return (kind, file.to_owned())
+    }
+
+    if safe_relative_path(asset).is_none() {
+        fail Error { message: "invalid runtime asset path: $asset" }
+    }
+    let path = std.path.OsPath.from_str(asset)
+    if accepts_file_name(.Plugin, path) { return (.Plugin, asset.clone()) }
+    if accepts_file_name(.Theme, path) { return (.Theme, asset.clone()) }
+    fail Error {
+        message: "asset must look like `plugins/name.lua`, `themes/name.json`, or a bare plugin/theme file name"
+    }
+}
+
+// Rust uses fs::write for themes, which truncates in place and follows links.
+priv fn write_theme(
+    target: std.path.OsPath,
+    contents: str
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(target, .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, contents)?
+}
+
+// Only a bundled Lua successor makes the two spellings share a row.
+// The winning file can still be the old .hk, even though we sort by .lua.
+priv fn effective_name(bundled: Bundled, kind: RuntimeAssetKind, move file: str) -> str {
+    if kind == .Plugin && (try file.strip_suffix(".hk")) is .Ok(stem) {
+        let successor = "$stem.lua"
+        if bundled_plugin_specifier(bundled, successor).is_some() { return successor }
+    }
+    move file
+}
+
+// Layers arrive in precedence order. A layer with both aliases counts once.
+priv fn add_asset_source(
+    mut by_file: std.BTreeMap<str, AssetSources>,
+    move file: str,
+    source: RuntimeAssetSource
+) {
+    let sources = by_file.remove(file) ?? AssetSources { source }
+    if precedence(source) > precedence(sources.source) && !sources.shadows.contains(source) {
+        sources.shadows.push(source)
+    }
+    by_file.insert(move file, move sources)
+}
+
+priv fn theme_name_from_json(asset: ResolvedRuntimeAsset) -> Option<str> needs { std.sys.Fs } {
+    let contents = asset.read_to_string() ?? return .None
+    let text = jsonc.strip_comments(contents) ?? return .None
+    let options = std.json.ParseOptions { surrogates: .Reject }
+    let metadata = std.json.Doc.parse_with(text, options) ?? return .None
+    let name = metadata.root().get("name")?.as_str()?
+    let trimmed = red.text.unicode_utils.trim_text(name)
+    if trimmed.is_empty() { .None } else { .Some(trimmed.to_owned()) }
+}
+
+priv fn list_files_in_dir(
+    dir: std.path.OsPath,
+    kind: RuntimeAssetKind
+) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if (try std.sys.Fs.stat_follow_os(dir)).is_err() { return [] }
+    let files: Vec<str> = []
+    for name in asset_children(dir)? {
+        if !accepts_file(kind, dir.join_path(name)) { continue }
+        if (try name.to_str()) is .Ok(file) { files.push(move file) }
+    }
+    files.sort()
+    move files
+}
+
+priv fn asset_children(
+    dir: std.path.OsPath
+) -> Vec<std.path.OsPath> needs { std.os.Libc } fails { Error } {
+    try {
+        let handle = std.os.DirFd.open_dir_bytes(dir.view_of())?
+        defer std.os.DirFd.close_quiet(move handle)
+        let cursor = std.os.DirCursor.new()
+        let buffer = std.bytes.Bytes.new()
+        let names: Vec<std.path.OsPath> = []
+        while cursor.next(handle, mut buffer, ASSET_DIRECTORY_CHUNK)? is .Some(entry) {
+            let bytes = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+            names.push(std.path.OsPath.from_bytes(bytes))
+        }
+        move names
+    } catch {
+        std.os.Errno { code } => fail asset_io_error(std.sys.io_of(code, ""))
+    }
+}
+
+priv fn asset_io_error(error: std.sys.IoError) -> Error {
+    Error { message: read_error_message(error.kind) }
+}

@@ -5,8 +5,9 @@ namespace red.program
 priv const OWNER_SIZE: (u16, u16) = (80, 24)
 
 /// The owner has no terminal. Only clients show the editor.
-priv layer NoTerminal: red.editor.Terminal, red.editor.InputSource, red.editor.JobControl needs { std.sys.Clock } {
+priv layer NoTerminal: red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl needs { std.sys.Clock } {
     fn size() -> (u16, u16) { OWNER_SIZE }
+    fn pressed() -> bool { false }
     fn enter() -> red.editing.keyboard.KeyboardProtocol { .Legacy }
     fn leave(protocol: red.editing.keyboard.KeyboardProtocol) {}
     fn write(bytes: [u8]) {}
@@ -25,12 +26,35 @@ priv fn run_owner(args: red.cli.Args, session: str) needs { Host } fails { red.e
     defer tty.Sleeper.close(move sleeper)
     let waker = sleeper.waker()
     defer tty.Waker.release(move waker)
+    let guard = guard_installation()?
+    defer release_installation(move guard)
     provide { NoTerminal } {
         let host = red.editor.SessionHost.new()
         let result = try run_prepared_editor(args, waker, host, .Some(sleeper))
         if (try red.editor.SessionHost.close(move host)) is .Err(error) { print_error(error) }
         (move result)?
     }
+}
+
+/// No update replaces the program while this session runs from it. Only an installation of the updater has such a lock.
+priv fn guard_installation() -> Option<red.update.ManagedSessionGuard> needs { Host } fails { red.editor.Error } {
+    let children = red.system.children.Service.open() catch {
+        error => fail red.editor.Error { message: "can't run other programs: $error" }
+    }
+    defer { let _ = try red.system.children.Service.close(move children) }
+    claim_installation(children)?
+}
+
+priv fn claim_installation(
+    children: red.system.children.Service
+) -> Option<red.update.ManagedSessionGuard> needs { Host } fails { red.editor.Error } {
+    provide { red.system.children.Programs.Alone(children) } {
+        red.update.managed_session_guard() catch { error => fail red.editor.Error { message: error.message } }
+    }
+}
+
+priv fn release_installation(move guard: Option<red.update.ManagedSessionGuard>) needs { Host } {
+    if move guard is .Some(held) { red.update.ManagedSessionGuard.release(move held) }
 }
 
 /// Only after the editor is ready. A client that finds the socket then gets an answer at once.
@@ -67,20 +91,41 @@ priv fn own_session(
         editor.shutdown(services)
         fail red.editor.Error { message: "Could not open child service ($error)" }
     } }
+    let servers = red.editor.ServerHost.new()
     let work = red.editor.PluginWork.new()
     defer red.editor.PluginWork.close(move work)
+    let explore = red.editor.ExploreHost.new()
+    defer red.editor.ExploreHost.close(move explore)
+    let agent_files = red.providers.AgentFileQueue.new()
+    defer red.providers.AgentFileQueue.close(move agent_files)
+    let agent_search = red.search.WorkspaceSearch.from_env()
     let result = scope {
         let driver = fork { try children.serve(waker) }
         // Without a terminal, pictures in Markdown are drawn as blocks.
         let picturing = fork { red.editor.serve_pictures(images, children, wake) }
         let asking = fork { releases.serve(children, wake) }
         let shell = fork { red.editor.run_shell_workers(children, waker) }
+        let formatting = fork {
+            // A worker can't read the live environment, only the copy from the start.
+            provide { std.sys.Env.Snapshot } { children.run_formatters() }
+        }
+        let reading = fork { servers.read_answers(waker) }
+        let finding = fork {
+            provide { std.sys.Env.Snapshot } { servers.find_servers(children.service(), waker) }
+        }
+        let watching = fork { servers.watch_projects(waker) }
         let plugins = fork { red.editor.run_plugin_workers(work, children, waker) }
+        let exploring = fork {
+            provide { std.sys.Env.Snapshot } { explore.run(children.service(), waker) }
+        }
+        let agent_reading = fork { red.editor.run_agent_files(agent_files, agent_search, waker) }
         let (ended, ids) = {
             let lent = services.lend()
             lent.children = .Some(children)
             lent.plugin_work = .Some(work)
-            let ended = try own_pickers(move editor, children.service(), mut lent, session, sleeper)
+            lent.explore = .Some(explore)
+            lent.servers = .Some(servers)
+            let ended = try own_pickers(move editor, children.service(), servers.decoder(), agent_files, mut lent, session, sleeper)
             (move ended, lent.take_ids())
         }
         services.restore_ids(move ids)
@@ -88,13 +133,24 @@ priv fn own_session(
         releases.shutdown()
         // In case the core never started.
         work.shutdown()
+        servers.shutdown()
+        explore.shutdown()
+        agent_files.shutdown()
+        children.shutdown()
+        std.tasks.Task.join_ok(move agent_reading)
+        std.tasks.Task.join_ok(move watching)
+        std.tasks.Task.join_ok(move finding)
+        std.tasks.Task.join_ok(move reading)
+        std.tasks.Task.join_ok(move exploring)
         std.tasks.Task.join_ok(move plugins)
         std.tasks.Task.join_ok(move picturing)
+        std.tasks.Task.join_ok(move formatting)
         std.tasks.Task.join_ok(move asking)
         std.tasks.Task.join_ok(move shell)
         let _ = std.tasks.Task.join_ok(move driver)
         move ended
     }
+    red.editor.ServerHost.close(move servers)
     if (try red.editor.ChildHost.close(move children)) is .Err(error) {
         std.sys.Stdio.eprintln("Could not close child service ($error)")
     }
@@ -105,6 +161,8 @@ priv fn own_session(
 priv fn own_pickers(
     move editor: red.editor.Editor,
     programs: view red.system.children.Service,
+    decoder: view red.system.json_rpc.Decoder,
+    agent_files: view red.providers.AgentFileQueue,
     mut services: red.editor.Services,
     session: red.session.ipc.BoundSession,
     sleeper: tty.Sleeper
@@ -130,7 +188,7 @@ priv fn own_pickers(
             let lent = services.lend()
             lent.pickers = .Some(host)
             lent.layout_writer = .Some(queue)
-            let ended = try serve_session(move editor, programs, mut lent, session, sleeper)
+            let ended = try serve_session(move editor, programs, decoder, agent_files, mut lent, session, sleeper)
             (move ended, lent.take_ids())
         }
         services.restore_ids(move ids)
@@ -152,6 +210,8 @@ priv fn own_pickers(
 priv fn serve_session(
     move editor: red.editor.Editor,
     programs: view red.system.children.Service,
+    decoder: view red.system.json_rpc.Decoder,
+    agent_files: view red.providers.AgentFileQueue,
     mut services: red.editor.Services,
     session: red.session.ipc.BoundSession,
     sleeper: tty.Sleeper
@@ -159,7 +219,9 @@ priv fn serve_session(
     Host, red.editor.ActionServices, red.editor.PluginSupport, red.editor.Workers, red.editor.PreferencesWriter
 } fails { red.editor.Error } {
     provide {
-        red.detach.OwnerWait.Live(sleeper), red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live,
+        red.detach.OwnerWait.Live(sleeper), red.lsp.ServerPrograms.Live(programs, decoder),
+        red.system.json_rpc.MessagePrograms.Live(programs, decoder), red.providers.AgentFiles.Queue(agent_files),
+        red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live,
         red.plugin.PluginPrograms.Live(programs)
     } {
         let core = red.editor.DetachedEditorCore.new(move editor, mut services)?
@@ -171,10 +233,15 @@ priv fn serve_session(
 
 /// Starts the owner, waits until it answers, and shows it here.
 priv fn detach(args: red.cli.Args, session: str) needs { Host } fails { red.editor.Error } {
-    let pid = red.detach.start_detached_owner(session, args.root, args.config_overrides, args.files) catch {
-        error => fail session_failure(move error)
+    {
+        // Until the owner holds this lock itself, so that no update can come in between.
+        let guard = guard_installation()?
+        defer release_installation(move guard)
+        let pid = red.detach.start_detached_owner(session, args.root, args.config_overrides, args.files) catch {
+            error => fail session_failure(move error)
+        }
+        red.detach.wait_for_detached_owner(session, pid) catch { error => fail session_failure(move error) }
     }
-    red.detach.wait_for_detached_owner(session, pid) catch { error => fail session_failure(move error) }
     attach(session)?
 }
 
