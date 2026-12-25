@@ -21,10 +21,10 @@ const VARIABLES: [&str; 9] = ["HOME", "PATH", "XDG_DATA_HOME", "K1_HOME", "RED_N
 const CHECKED_AT: u64 = 1_700_000_000;
 
 /// All sessions. Red reads its environment, so nothing else may run meanwhile.
-pub fn sessions() -> Result<Vec<Value>> {
+pub fn sessions(newer: bool) -> Result<Vec<Value>> {
     let before: Vec<_> = VARIABLES.iter().map(|name| (name, std::env::var_os(name))).collect();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let (all, wrong): (Vec<_>, Vec<_>) = cases::all().into_iter().map(|case| {
+    let (all, wrong): (Vec<_>, Vec<_>) = cases::all(newer).into_iter().map(|case| {
         let first = runtime.block_on(play(&case)).with_context(|| format!("{}", case["name"]))?;
         // Red walks through hash maps, and the folder's name goes into hashes.
         ensure!(first == runtime.block_on(play(&case))?, "red isn't sure about {}", case["name"]);

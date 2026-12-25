@@ -1,0 +1,141 @@
+// The code that a new request is about, and what the agent gets to know about it. From src/editor.rs:8094 and 8207.
+namespace red.editor
+
+priv const MAX_TARGET_BYTES: u64 = 64 * 1024
+priv const MAX_SURROUNDING_CHARACTERS: u64 = 40_000
+priv const SURROUNDING_LINES: u64 = 20
+
+/// The selection, the function around the cursor, or its line. The text tells the user what it is.
+priv fn inline_assist_target(
+    mut editor: Editor
+) -> (red.text.undo.TextRange, str) needs { red.filetype.Callback, red.syntax.Trees } fails { Error } {
+    if editor.input.mode == .VisualBlock {
+        fail Error { message: "inline assist does not support block selections yet; use a character or line selection" }
+    }
+    if editor.input.mode is .Visual | .VisualLine {
+        let .Some(selected) = editor.selection.selection else { fail Error { message: "visual selection is empty" } }
+        let range = selected_range(editor.documents, editor.input.mode, selected)
+        let first = range.start.line + 1
+        let scope = if range.start.line == range.end.line { "line $first selection" } else {
+            "lines $first–${shown_last_line(range)} selection"
+        }
+        return (range, scope)
+    }
+    if function_at_cursor(mut editor) is .Some(range) {
+        return (range, "function · lines ${range.start.line + 1}–${shown_last_line(range)}")
+    }
+    let line = buffer_line(editor.screen)
+    let range = whole_line(editor.documents, line)
+    // Without a line break at the end, Rust takes the graphemes of the line for characters (see BUGS.md).
+    if range.end.line == line { range.end.character = length_for_line(editor.documents, line) }
+    (range, "line ${line + 1}")
+}
+
+priv fn selected_range(documents: Documents, mode: red.editing.Mode, selected: Rect) -> red.text.undo.TextRange {
+    if mode == .VisualLine {
+        let lines = whole_line(documents, selected.y1)
+        return red.text.undo.TextRange.new(red.text.undo.TextPosition.new(selected.y0, 0), lines.end)
+    }
+    let start = grapheme_to_char_on_line(documents, selected.x0, selected.y0)
+    let end = grapheme_to_char_on_line(documents, selected.x1.saturating_add(1), selected.y1)
+    red.text.undo.TextRange.new(
+        red.text.undo.TextPosition.new(selected.y0, start), red.text.undo.TextPosition.new(selected.y1, end)
+    )
+}
+
+/// With its line break, if it has one.
+priv fn whole_line(documents: Documents, line: u64) -> red.text.undo.TextRange {
+    let end = if line < current_buffer(documents).len() { red.text.undo.TextPosition.new(line + 1, 0) } else {
+        red.text.undo.TextPosition.new(line, line_character_len(documents, line))
+    }
+    red.text.undo.TextRange.new(red.text.undo.TextPosition.new(line, 0), end)
+}
+
+/// None if the cursor isn't in a function, or if that's too long for the agent.
+priv fn function_at_cursor(
+    mut editor: Editor
+) -> Option<red.text.undo.TextRange> needs { red.filetype.Callback, red.syntax.Trees } {
+    let index = active_index(editor.documents)
+    let language = highlight_language_id_for_buffer_index(editor.documents, mut editor.syntax, index)?
+    let cursor = cursor_text_position(editor.documents, editor.screen)
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let request = red.syntax.ObjectRequest { buffer, language_id: language, cursor, kind: .Function }
+    let .Ok(.Some(object)) = try red.syntax.Trees.select(request, .Around) else { return .None }
+    let range = object.range
+    if is_before(cursor, range.start) || !is_before(cursor, range.end) { return .None }
+    let lines = linewise_text_object_range(editor.documents, range)
+    let before = buffer.text_in_range(red.text.undo.TextRange.new(lines.start, range.start))
+    let after = buffer.text_in_range(red.text.undo.TextRange.new(range.end, lines.end))
+    let alone = red.text.unicode_utils.trim_text(before).is_empty() && red.text.unicode_utils.trim_text(after).is_empty()
+    let chosen = if alone { lines } else { range }
+    if buffer.text_in_range(chosen).len() > MAX_TARGET_BYTES { return .None }
+    .Some(chosen)
+}
+
+/// All that the agent gets besides the prompt. Fails for a file that it mustn't see.
+priv fn inline_assist_context(
+    mut editor: Editor, range: red.text.undo.TextRange
+) -> str needs { std.sys.Fs, red.filetype.Callback, std.sys.Env } fails { Error } {
+    let tabs = active_tab_stops(editor.documents, editor.settings, mut editor.syntax)
+    let known = agent_context_payload(editor, tabs)
+    if !json_is_true(known, "included") {
+        fail Error { message: json_text(known, "summary") ?? "editor context is unavailable" }
+    }
+    let language = current_language_id(editor.documents, editor.settings, mut editor.syntax) ?? "plain text"
+    let buffer: view red.text.buffer.Buffer = current_buffer(editor.documents)
+    let target = buffer.text_in_range(range)
+    if target.len() > MAX_TARGET_BYTES { fail Error { message: "inline target exceeds the 64 KiB limit" } }
+    if target.contains("\0") { fail Error { message: "inline target contains binary data" } }
+
+    let first = range.start.line.saturating_sub(SURROUNDING_LINES)
+    let last = std.num.min(last_line_of(range) + SURROUNDING_LINES, buffer.len())
+    let source = buffer.line_range_contents(first, last + 1)
+    let surrounding = red.text.unicode_utils.truncate_chars(source, MAX_SURROUNDING_CHARACTERS)
+    let workspace = red.system.utils.get_workspace_path()
+    let context = "Workspace: ${workspace.to_str_lossy()}\n"
+    context.push("File: ${json_text(known, "file") ?? "[No Name]"}\n")
+    context.push("Unsaved changes: ${buffer.is_dirty()}\nLanguage: $language\n")
+    context.push("Target range: ${range.start.line}:${range.start.character} to ${range.end.line}:${range.end.character}")
+    context.push(" (zero-based, end exclusive)\n")
+    context.push("Comment lines are one-based relative to the target below, not the file.\n")
+    context.push("Diagnostics:\n${told_problems(known)}\n\n")
+    context.push("<target>\n$target</target>\n\n<target_lines>\n${target_lines(target)}\n</target_lines>\n\n")
+    context.push("<surrounding lines=\"${first + 1}-${last + 1}\">\n$surrounding</surrounding>")
+    context.push("\n\nEditor revision: ${buffer.revision()}\nScope expansion: ")
+    let wider = editor.inline.open is .Some(open) && open.allow_expansion
+    context.push(if wider { "a wider same-file proposal is allowed, but requires user review and approval" } else {
+        "forbidden; this is an exact selection"
+    })
+    context.push("\n")
+    // Without a name it's a conversation with Codex.
+    if editor.agents.conversation is .Some(conversation) && conversation.backend.is_none()
+        && conversation.inline_discussion(workspace) is .Some(discussion) {
+        context.push(discussion)
+    }
+    if editor.inline.open is .Some(open) && open.parent_comment is .Some(parent) { context.push(parent.prompt_context()) }
+    context
+}
+
+priv fn json_text(value: std.json.Value, name: str) -> Option<str> {
+    if value.get_view(name) is .Some(.Str(text)) { .Some(text.clone()) } else { .None }
+}
+
+priv fn told_problems(context: std.json.Value) -> str {
+    let lines: Vec<str> = []
+    if context.get_view("diagnostics") is .Some(.List(problems)) {
+        for i in 0..problems.len() {
+            let line = if problems[i].get_view("line") is .Some(number) { number.encode() } else { "0" }
+            let severity = json_text(problems[i], "severity") ?? "Diagnostic"
+            lines.push("- line $line $severity: ${json_text(problems[i], "message") ?? ""}")
+        }
+    }
+    if lines.is_empty() { "none" } else { std.text.join(lines, "\n") }
+}
+
+/// The numbers that the agent's comments refer to.
+priv fn target_lines(target: str) -> str {
+    if target.is_empty() { return "1: " }
+    let numbered: Vec<str> = []
+    for line in red.text.unicode_utils.text_lines(target) { numbered.push("${numbered.len() + 1}: $line") }
+    std.text.join(numbered, "\n")
+}

@@ -7,21 +7,26 @@ namespace red.editor
 /// Starts and talks with the agents' programs, and reads files for them.
 pub bundle AgentPrograms = { red.system.json_rpc.MessagePrograms, red.providers.AgentFiles }
 
+pub bundle AgentFileWorker = { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock, red.system.children.Host }
+
 /// The unfinished work of Codex may end by itself in this time.
 priv const AGENT_GOODBYE_NS: u64 = 2_000_000_000
 priv const AGENT_GOODBYE_TICK_NS: u64 = 5_000_000
 
 /// Reads files for the agents until the queue shuts down.
 pub fn run_agent_files(
-    files: red.providers.AgentFileQueue, search: red.search.WorkspaceSearch, waker: tty.Waker
-) needs { red.providers.AgentFileReader, std.tasks.Tasks, tty.WakeSys } {
+    files: red.providers.AgentFileQueue, search: red.search.WorkspaceSearch, children: red.system.children.Service,
+    waker: tty.Waker
+) needs { AgentFileWorker, std.tasks.Tasks, tty.WakeSys } {
     let wakes = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move wakes)
     scope {
         let relay = fork { while (try wakes.recv()).is_ok() { waker.wake() } }
         defer std.tasks.Task.join_ok(move relay)
         defer wakes.close()
-        files.serve(search, { => let _ = wakes.try_send(true) })
+        provide { red.system.children.Programs.Shared(children) } {
+            files.serve(search, { => let _ = wakes.try_send(true) })
+        }
     }
 }
 
@@ -32,6 +37,9 @@ priv enum AgentErrand {
     UnsavedEdit(red.config.AgentUnsavedChoice)
     Approval { id: [u8; 16], accept: bool }
     Workspace { id: [u8; 16], allow: bool }
+    SubmitInline(InlinePrompt)
+    /// The session of an inline request that's over.
+    CloseInline(str)
 }
 
 priv fn agent_errand_waits(editor: Editor) -> bool { !editor.agents.errands.is_empty() }
@@ -67,12 +75,17 @@ priv fn service_agents(
     let more = provider.advance(now)
     let _ = run_agent_errands(mut editor, mut runtime, mut provider, services, true)?
     service_agent_tools(mut editor, mut runtime, mut provider, services)
-    service_agent_events(mut editor, mut provider, now)?
+    service_agent_events(mut editor, mut provider, services)?
     deliver_plugin_notes(mut editor, mut runtime, services)?
     serve_agent_requests(mut editor, mut runtime, mut provider, services)?
     let finished = provider.work() != .Some(.Running)
     let follows = poll_follow(mut editor.agents.follow, now, finished) && agent_preview(editor).is_some()
-    if note_agent_work(mut editor.agents, provider) || follows { note_change(mut editor.changes, .Everything) }
+    let turned = poll_inline_activity(mut editor, now)
+    let faded = poll_inline_notice(mut editor.inline, now)
+    refresh_live_history(mut editor, services)?
+    if note_agent_work(mut editor.agents, provider) || follows || turned || faded {
+        note_change(mut editor.changes, .Everything)
+    }
     save_conversation(mut editor, !finished, false, services.now)
     editor.agents.more = provider.advance(now) || more
     log_agent_notes(editor.settings, mut provider, services.now)
@@ -116,6 +129,8 @@ priv fn run_agent_errands(
             .Workspace { id, allow } => if answer_workspace_question(mut editor, id, allow, now) is .Some(verdict) {
                 continue_agent_start(mut editor, mut provider, verdict, now)
             },
+            .SubmitInline(prompt) => send_inline_prompt(mut editor, mut provider, prompt, now),
+            .CloseInline(session) => end_inline_session(mut provider, session, now),
         }
         note_change(mut editor.changes, .Everything)
         deliver_plugin_notes(mut editor, mut runtime, services)?
@@ -137,6 +152,8 @@ priv fn log_agent_notes(
 priv fn agent_deadline(editor: Editor, provider: red.providers.AgentProvider, now: u64) -> u64 {
     if editor.agents.more || agent_errand_waits(editor) || provider.has_events() { return now }
     let next = std.num.min(provider.deadline() ?? std.u64.MAX, follow_deadline(editor.agents.follow, now))
+    next = std.num.min(next, inline_deadline(editor))
+    next = std.num.min(next, server_query_deadline(editor, now))
     if editor.agents.continuity is .Some(continuity) {
         let streaming = provider.work() == .Some(.Running)
         next = std.num.min(next, conversation_save_due(continuity, editor.agents.conversation_revision, streaming))

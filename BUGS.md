@@ -14,7 +14,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** after `kill PID`, a closed session or Ctrl-C from outside, the shell stays in raw mode on the editor's screen. The same goes for `kill -TSTP` while red is paused. `reset` helps.
 - **What gets lost:** what you typed since the last snapshot, also when you close the terminal's window. Type a few words, wait two seconds, close the window: `red --resume` shows the text without them. A plugin's program that ignores its closed input goes on running after `kill`.
 - **Status:** confirmed by the session that audited the port, and the lost words by Port plugins with the installed red.
-- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that.
+- **Fixed in red** with 3e11bc81d (#588) and dcd769fe7 (#593), except for the next entry.
+- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that. After that it gives the terminal back without waiting for anything, as the newer red does.
+
+### red after 0.17.0 (9ca8e4c1d): closing the window can still lose the last words
+
+- **Where:** `watch` in `src/termination.rs`. It takes any second signal for "don't wait any longer". When a window closes, the system and the shell both send a hangup, right after each other. So red ends before it has written its snapshot.
+- **Test:** start red in a zsh, wait six seconds, type a few words and close the window half a second later. The words were in the snapshot in 7 of 15 runs. With the unchanged 0.17.0 it was 0 of 12, with the port 15 of 15. With bash it was 3 of 3 for both.
+- **Always with a paused red in bash:** press `Ctrl-Z`, then close the window. Bash sends a hangup and a `kill` within the same millisecond, and red writes no snapshot at all.
+- **Fix:** don't count a second hangup, and give red a second to save after the first signal in any case. After that, a second `kill` or Ctrl-C can still end the wait.
+- **The port** does it that way. The cases `hangups` and `hangup and kill` of `ended_from_outside` in `tools/check-editor` check it.
 
 ### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 
@@ -43,7 +52,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** after `:w`, `:w!`, `:e!` or `:diffdisk`, no key works any more, also with unsaved text.
 - **Shortest test:** `red /dev/stdin`, type `one`, Enter and Ctrl-D, then `:w`. To get out, `kill` red from another terminal.
 - **Status:** confirmed on macOS with 9ca8e4c1d in an empty home. In one try, `red --resume` found nothing to bring back after the kill. Not tried with the installed red.
-- **The port** has it too at 868470fc, except for `:w!`, and there `--resume` brought the text back.
+- **The port** refuses `:w`, `:e!` and `:diffdisk` there, and also `:e /dev/stdin` later on. `text_from_the_shell` in `tools/check-editor` tries it.
 
 ### red on Linux: saving text from the shell freezes the editor
 
@@ -51,7 +60,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** after `red <(git diff)` and `:w`, no key should work any more. `:w!` should write into a pipe that nobody else reads and call the text saved, and with more than the pipe holds (usually 64 KiB) it should freeze as well.
 - **On Linux, reading should freeze too** with `red >(command)`, where red waits for the end of a pipe that it could write to itself.
 - **Status:** suspected, read in the code and not tried. In the port, the CI run of PR 27 timed out in the test for it. macOS refuses to open the pipe.
-- **The port:** Port core repairs the save on `merge-27`.
+- **The port** uses the descriptor that it got instead of opening the path again.
 
 ### red 0.17.0: a named pipe freezes the editor
 
@@ -145,9 +154,10 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `CloseScratchBuffer` in `src/editor.rs:10762`. It deletes the active buffer with `force` if its number fits, without checking that a plugin opened it. Numbers move up when an earlier buffer closes, and get used again.
 - **What happens:** the Git plugin remembers the number of the buffer with the commit message, and closes that number later. Open a commit message, close it with `:bd!` instead of `:q`, then open and change another file. If you now run "Cancel Git message" or "Submit Git message", red closes that file, and your changes are gone.
 - **Shortest test:** change a file that's the only buffer, then let a plugin call `red.buffers.close_scratch(0)`. An empty buffer is left.
-- **Status:** the call is confirmed with the recorder's copy of Rust red. The way through the Git plugin is read from its code (`plugins/git/commit.lua:288`), not tried.
-- **Fix:** only close a buffer that's in `scratch_buffers`.
-- **The port** does that. No recording shows the difference. Found by Ada.
+- **It can also commit your file's text:** with a file in place of the closed message, "Submit Git message" makes a commit with the text of that file as its message. Tried with the pinned red (`git_message` in `tools/check-editor`).
+- **Status:** the call is confirmed with the recorder's copy of Rust red.
+- **Fixed in red** with ee5bda74f, after 0.17.0: a plugin can only close a buffer that it opened itself, and the Git plugin knows its message by the buffer's ID.
+- **The port** does the same. Found by Ada.
 
 ### red 0.17.0: a plugin that undoes its edit while you type deletes the wrong text
 
@@ -211,8 +221,9 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `limited_state` in `src/plugin/lua/mod.rs:109`. It stops a plugin after 2,000,000 Lua instructions, but a whole `string.find`, `match`, `gmatch` or `gsub` counts as one.
 - **What happens:** plugins run on the editor's thread. A pattern that has to try many combinations can keep it busy for minutes, and nothing stops it.
 - **Shortest test:** `('a'):rep(26):find(('a?'):rep(26) .. ('a'):rep(26))` takes 1.9 seconds, and every two letters more take four times as long. Run `tools/recorder/record-crates lua`, then `.rust/crates/release/crates lua-slow-pattern`.
-- **Status:** confirmed with mlua under red's limits, not in red itself. Rare in practice, because it takes an unusual pattern.
-- **The port** has the same limit so far. Lua's own code would have to count the steps in a pattern.
+- **Status:** confirmed in red too. `red plugin check` was still busy with `('a'):rep(3000):match(('.-'):rep(6) .. 'b')` after ten seconds. Rare in practice, because it takes an unusual pattern.
+- **Fixed in red** with 2805ba88b, after 0.17.0.
+- **The port** ends such a pattern after about 0.1 seconds and names the line.
 
 ### red 0.17.0 on Linux: a damaged file in the trash ends the editor
 
@@ -244,7 +255,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the installed red in an empty home, with a missing folder and with a broken manifest.
 - **Until it's fixed:** `red plugin remove ID` still works. The ID is the folder's name in `~/.config/red/plugins`.
 - **Fix:** at the start, leave out a package that can't be read, and say so in a message that names it. Don't read the manifests of disabled ones there.
-- **The port** still does the same, tried with a build of this branch. Found by Ada in the review `plugins-review-session-data`.
+- **Fixed in red** with 3e11bc81d (#588). Two gaps are left there: if the installation record itself is broken, `red plugin install` fails, although the message says to install the package again. Only `red plugin remove` helps. And `red plugin update --all` skips a damaged package without a word.
+- **The port** does what the newer red does, with recordings from it, also in the two gaps. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: a full disk can cut off the file you save
 
@@ -292,6 +304,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `paint_agent_preview` in `src/editor/rendering.rs:2288`. If the window has no bar at the top, red makes room for the title and lowers the height by one. Then it clears the area from the old first row with the new height, so it misses the last row.
 - **What happens:** with Follow on, an agent changes a file that's shorter than the window. The last row of the preview still has the line number of the file underneath.
 - **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_preview.jsonl`, walk 4).
+- **The port** does the same.
+
+### red 0.17.0: an inline request about the last line leaves out its end if the line has emoji families or accents
+
+- **Where:** `current_line_range` in `src/editor.rs:26958`. For a last line without a line break it takes `length_for_line`, which counts what the user sees as one character, as the number of code points.
+- **What happens:** the cursor is on the last line, `日本語 wide 👩‍👩‍👧 line é`, and you press `Space i`. The agent gets the line without its last four characters. If it proposes an edit, the new text replaces only that part, and `ne é` stays behind it. Undo brings the old line back.
+- **Shortest test:** a file with only that line and no line break at its end. A line break, or a selection with `V`, avoids it.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/inline_requests.jsonl`, walk 34).
+- **The port** does the same.
+
+### red 0.17.0: "Inline answer" opens on top of the comment that it belongs to
+
+- **Where:** `anchored_view` in `src/editor/surfaces.rs`. While another popup is open, there's no cursor on the screen, so red takes the cursor's place inside its window. That misses the window's own place and the rows of comments above the line.
+- **What happens:** ask something with `Space i`, wait for the answer, and press `v` in its popup. The answer covers the rows of the comment instead of opening below the line.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/inline_requests.jsonl`).
 - **The port** does the same.
 
 ### red 0.17.0: on a Mac, an agent that checks a plugin gets cut-off paths of a folder that's already gone
@@ -483,8 +510,8 @@ Read in the code by Ada, not tried in red.
 - **What happens:** a plugin deletes a value with `red/StorageDelete`. That's in `preferences.json` at once, but the snapshot is up to five seconds older, or more if nothing on the screen has changed since. If red crashes before the next one, `red --resume` puts the deleted value back, also on disk. Only plugins that are programs of their own can delete values, the ones in Lua have no call for it.
 - **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
 - **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
-- **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
-- **The port** does the same. Found by Ada in the review `plugins-review-session-data`.
+- **Fixed in red** with 9521de7c8 (#589): the snapshot says whether saving the values had failed. If not, and if `preferences.json` can be read, `--resume` leaves the values alone.
+- **The port** does the same as the newer red. Its preferences are saved by a thread of their own, so its snapshot also calls a value unsaved while that's still going on. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: an empty preview can be edited
 
@@ -652,6 +679,11 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/diagnostic_cache.rs:371,491` | Two editors in one project overwrite each other's kept problems, because each writes the whole file. After a start, some can be missing or old until the server is ready. Suspected by Ada from the code. The port does the same. |
 | `src/copilot.rs:146` | Copilot may see a file that's a link to a file that doesn't exist yet, even if the link leads out of the project or to an excluded name such as `.env`. Links to existing files are checked. So only text that you type into such a new file, before you save it, could reach Copilot. The port does the same, and a recording shows it for a link inside the project. |
 | `src/editor.rs:23490` | Deleting whole lines at the end of a file counts what's seen as one character but cuts by code points. If the last line has no line break and holds an `é` made of two code points, triple-clicking it in Insert mode and deleting leaves the accent behind. The port does the same. Not tested. |
+| `src/lsp/client.rs:870` | If a server puts off an agent's question about problems, for example because it's still loading, the agent only hears that when its time is up, after up to 20 seconds. red asks the server again by itself but doesn't pass that answer on. A recording shows it. The port does the same. |
+| `src/editor/agent_lsp.rs:1140` | An agent hears "not received" about a file that one server has found to be fine, if another server with problems in it has crashed. After a file was closed and opened again, it can also hear "already reported" although the reports are gone. Recordings show both. The port does the same. |
+| `src/editor/agent_lsp.rs:429,467` | A rename by an agent can go into the wrong place of a file with unsaved changes, if the file belongs to another server. red tells the server only about its own files, but takes its edits for every open file of the project. An example is a crate's name in an unsaved `Cargo.toml`. The agent sees the wrong place in the preview, and undo takes it back. Found by reading the code. The port does the same. |
+| `src/editor/agent_lsp.rs:1250` | `lsp_prepare_rename` may crash red if the file is open under a path outside of the project, for example through a linked folder. Suspected from the code. The port answers with an error. |
+| `src/editor/agent_lsp.rs:454` | A server hears twice of each file that you opened after the start, once an agent asks about any file. It then checks the same text again. The port does the same. |
 | `src/editor.rs:26662` | Deleting the lines of a comment at the end of a file keeps the line break before it. `jdgc` on `x` and `//`, with an empty last line, leaves a blank line. The port does the same. |
 | `src/ui/messages.rs:193,380` | If the question about an installation is open while you search the messages, Escape cancels the installation, although the footer says "clear". The port does the same. |
 | `src/command_completion.rs:251` | Tab after `:s!` offers files, although `!` separates the parts of a substitution there. The port does the same. |
@@ -1080,3 +1112,11 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
 - **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
 - **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.
+
+### Looking at a big struct copies it several times
+
+- **Where:** the compiler, in release builds too
+- **What happens:** `for item in items` copies each element about 5 times, and `let .Some(item) = slot` about 13 times inside a loop, although both only read it. That isn't wrong, only slow: the 4,680 bytes of a plugin record were copied so often that it took 12% of the time while typing. `let item: view Item = items[i]` copies nothing.
+- **Shortest test:** none yet. Small structs with the same kinds of fields aren't copied. It shows with `red.plugin.PluginRecord` before the commit "Plugins: read records in place": count the calls to `memmove` in `red.plugin.find_command`.
+- **Status:** confirmed in 0.0.22, by reading the machine code. No issue filed.
+- **The port** works around it where it matters (`PORTING.md`).

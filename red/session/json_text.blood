@@ -1,0 +1,147 @@
+// The JSON of a buffer, whose texts can take 100 MB.
+// Blood's writer goes over each text three times. This does it once, with the same result.
+// Kernel: push_json_text finds what needs an escape 64 bytes at a time.
+// Reference: std.json.encode
+// Test: red/session/json_text_tests.blood#texts and buffers read like Blood's own JSON
+namespace red.session
+
+/// The same bytes as `std.json.encode(buffer)`. Most buffers have the same text three times: in red, as it was saved, and
+/// on disk. It's encoded once then. With `saved_is_contents`, the buffer leaves out the saved one because of that.
+priv fn encode_buffer(buffer: SessionBufferSnapshot, saved_is_contents: bool) -> PartJson {
+    let text: view str = buffer.contents
+    let same_saved = if buffer.saved_contents is .Some(saved) { saved == text } else { saved_is_contents }
+    let same_disk = buffer.disk_contents is .Some(disk) && disk == text
+    // All at once, or a second big text makes the first one move. The rest rarely takes more than a kilobyte.
+    let room = json_room(text.len()) + 1_024
+    if buffer.saved_contents is .Some(saved) && !same_saved { room += json_room(saved.len()) }
+    if buffer.disk_contents is .Some(disk) && !same_disk { room += json_room(disk.len()) }
+
+    let json = BufferJson { out: std.bytes.Bytes.with_capacity(room), order: [], open: 0 }
+    json.out.push_byte('{')
+    push_fields(mut json.out) { head =>
+        head.field_u64("index", buffer.index)
+        head.field("path", buffer.path)
+        if buffer.directory is .Some(folder) { head.field_str("directory", folder) }
+    }
+    json.out.push_str(",\"contents\":")
+    let contents = json.push_text(text)
+    if same_saved {
+        json.out.push_str(",\"saved_contents\":")
+        json.repeat(contents)
+    } else if buffer.saved_contents is .Some(saved) {
+        json.out.push_str(",\"saved_contents\":")
+        let _ = json.push_text(saved)
+    }
+    json.out.push_byte(',')
+    push_fields(mut json.out) { rest =>
+        rest.field_bool("dirty", buffer.dirty)
+        rest.field_u64("revision", buffer.revision)
+        rest.field_u64("cursor_x", buffer.cursor_x)
+        rest.field_u64("cursor_y", buffer.cursor_y)
+        rest.field_u64("viewport_top", buffer.viewport_top)
+        rest.field("undo_history", buffer.undo_history)
+    }
+    json.out.push_str(",\"disk_contents\":")
+    if buffer.disk_contents is .Some(disk) {
+        if same_disk { json.repeat(contents) } else { let _ = json.push_text(disk) }
+    } else {
+        json.out.push_str("null")
+    }
+    json.out.push_byte('}')
+    json.close()
+    PartJson { bytes: std.bytes.Bytes.into_vec(move json.out), order: move json.order }
+}
+
+priv struct BufferJson {
+    priv out: std.bytes.Bytes
+    priv order: Vec<Span>
+    /// Where the bytes start that `order` doesn't have yet.
+    priv open: u64
+}
+
+priv fn BufferJson.push_text(mut json: BufferJson, text: str) -> Span {
+    json.close()
+    push_json_text(mut json.out, text)
+    let span = Span { from: json.open, to: json.out.len(), is_text: true }
+    json.order.push(span)
+    json.open = span.to
+    span
+}
+
+/// The next bytes are the same as the ones at `earlier`.
+priv fn BufferJson.repeat(mut json: BufferJson, earlier: Span) {
+    json.close()
+    json.order.push(earlier)
+}
+
+priv fn BufferJson.close(mut json: BufferJson) {
+    if json.out.len() > json.open { json.order.push(Span { from: json.open, to: json.out.len() }) }
+    json.open = json.out.len()
+}
+
+// The writer only makes whole objects, so its braces are left out here.
+priv fn push_fields(mut out: std.bytes.Bytes, write: (mut std.json.Writer) -> ()) {
+    let fields = std.json.Writer.new()
+    fields.begin_object()
+    write(mut fields)
+    fields.end_object()
+    let json = fields.finish_bytes()
+    out.push_bytes(json.view_of()[1..json.len() - 1])
+}
+
+/// The same bytes as `std.json.encode(text)`.
+priv fn push_json_text(mut out: std.bytes.Bytes, text: str) {
+    out.reserve(text.len() + 2)
+    out.push_byte('"')
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let escapes = find_escapes(text, at)
+        while escapes != 0 {
+            let next = at + escapes.trailing_zeros()
+            out.push_str_range(text, copied, next - copied)
+            push_escape(mut out, text.byte(next))
+            copied = next + 1
+            escapes &= escapes - 1
+        }
+        at += 64
+    }
+    out.push_str_range(text, copied, text.len() - copied)
+    out.push_byte('"')
+}
+
+/// Enough for the quotes and one escape for every 32 bytes, which most texts stay below.
+priv fn json_room(length: u64) -> u64 {
+    length + length / 32 + 2
+}
+
+/// One bit for each of the next 64 bytes that JSON has to escape.
+@inline
+priv fn find_escapes(text: str, at: u64) -> u64 {
+    if text.len() - at >= 64 {
+        let group = std.simd.u8x64.load(text, at)
+        return ((group < 32) | (group == '"') | (group == '\\')).bitmask()
+    }
+    let found: u64 = 0
+    for i in at..text.len() {
+        let byte = text.byte(i)
+        if byte < 32 || byte == '"' || byte == '\\' { found |= 1u64 << (i - at) }
+    }
+    found
+}
+
+priv fn push_escape(mut out: std.bytes.Bytes, byte: u8) {
+    out.push_byte('\\')
+    match byte {
+        '\n' => out.push_byte('n'),
+        '\r' => out.push_byte('r'),
+        '\t' => out.push_byte('t'),
+        8 => out.push_byte('b'),
+        12 => out.push_byte('f'),
+        '"' | '\\' => out.push_byte(byte),
+        _ => {
+            out.push_str("u00")
+            out.push_hex(byte.to_u64(), 2, .Lower)
+        },
+    }
+}

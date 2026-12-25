@@ -1,0 +1,90 @@
+// What the recording can't show: how a waiting call affects the next ones, and when red looks at it again.
+namespace red.editor
+
+/// Closures can't use services, so the tests only name what happens.
+@derive(Copy)
+priv enum WaitingScene { StoppedTurn, KnownServers }
+
+test "a stopped turn of Codex doesn't hold back the calls of the next one" {
+    provide { SaveTestHost } { play_waiting_call(.StoppedTurn)? }
+}
+
+test "red looks at a call again as soon as its servers are known" {
+    provide { SaveTestHost } { play_waiting_call(.KnownServers)? }
+}
+
+/// The agent asks about a file whose servers a worker still has to find.
+priv fn play_waiting_call(scene: WaitingScene) needs { SaveTestHost, std.r#test.Asserts } fails {
+    NotFound, Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    let folder = std.r#test.TempDir.with_prefix("red-waiting")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let root = std.sys.Fs.resolve(folder.path())?
+    let script = Mutex.new(AgentScript {})
+    defer { let _ = Mutex.into_inner(move script) }
+    let files = red.providers.AgentFileQueue.new()
+    defer files.close()
+    ask_about_problems(scene, script, files, root)?
+}
+
+priv fn ask_about_problems(
+    scene: WaitingScene, script: Mutex<AgentScript>, files: red.providers.AgentFileQueue, root: str
+) needs { SaveTestHost, std.r#test.Asserts } fails {
+    NotFound, Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    provide { ScriptedAgent(script), red.providers.AgentFiles.Queue(files) } {
+        let desk = AgentDesk.open(script, root)?
+        desk.editor.connect_language_servers(red.lsp.Initialization { template: [], process_id: 1 })
+        let call = desk.calls(
+            script, "lsp_diagnostics", "{'scope':'file','path':'document.rs','refresh':true,'wait_ms':20000}"
+        )
+        desk.turn()
+        assert agent_heard(script, call).is_none() && desk.editor.agents.servers.queries.len() == 1
+        match scene {
+            .StoppedTurn => the_user_stops_the_turn(mut desk, script)?,
+            .KnownServers => the_worker_finds_nothing(mut desk, script, call)?,
+        }
+        desk.provider.shutdown()
+    }
+}
+
+/// Codex makes one call after the other, and red has to end the first one for that.
+priv fn the_user_stops_the_turn(
+    mut desk: AgentDesk, script: Mutex<AgentScript>
+) needs { AgentDeskNeeds } fails { red.agent.AgentError } {
+    desk.provider.run(.Stop { session: agent_test_session(), turn: agent_test_turn() }, 0)?
+    let ended = "{'threadId':'t','turn':{'id':'u','status':'interrupted'}}"
+    agent_says(script, "{'method':'turn/completed','params':$ended}")
+    hear_agent(mut desk)
+    desk.turn()
+    assert desk.editor.agents.servers.queries.is_empty()
+
+    desk.provider.run(.Prompt {
+        session: agent_test_session(), turn: red.agent.TurnId { uuid: std.Uuid.after(std.Uuid.nil()) },
+        prompt: red.agent.Prompt { text: "go on", context: .None, recap: .None }
+    }, 0)?
+    hear_agent(mut desk)
+    answer_turn_start(script, "u")
+    hear_agent(mut desk)
+    let next = desk.calls(script, "get_editor_state", "{}")
+    desk.turn()
+    assert agent_heard(script, next).is_some()
+}
+
+priv fn hear_agent(mut desk: AgentDesk) needs { AgentDeskNeeds } {
+    while desk.provider.advance(0) {}
+    while desk.provider.next_event().is_some() {}
+}
+
+priv fn the_worker_finds_nothing(
+    mut desk: AgentDesk, script: Mutex<AgentScript>, call: str
+) needs { AgentDeskNeeds } fails { NotFound } {
+    let now = desk.services.now.monotonic
+    assert server_query_deadline(desk.editor, now) > now
+    for lookup in desk.editor.take_server_lookups() {
+        desk.editor.attach_language_servers(lookup, .Ok([]), desk.services)
+    }
+    assert server_query_deadline(desk.editor, now) == now
+    desk.turn()
+    assert agent_heard(script, call).get()?.get("status")? == .Str("unsupported")
+}

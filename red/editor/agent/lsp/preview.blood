@@ -1,0 +1,174 @@
+// Works out what a rename would change, and compares files with what a plan was made for. From prepare_rename_preview in
+// src/editor/agent_lsp.rs:1291.
+//
+// Reading and comparing files can take a while, so a worker does it. It gets copies of everything and can't touch the editor.
+namespace red.editor
+
+/// For all files of one preview.
+priv const MAX_PREVIEW_BYTES: u64 = 64 * 1024
+priv const MAX_RENAMED_DOCUMENTS: u64 = 64
+
+/// `query` is the number of the query that waits for it.
+priv enum EditWork {
+    Preview { query: u64, edit: std.json.Value, context: QueryContext }
+    /// Are the files on disk still those that the agent has seen the rename for?
+    Verify { query: u64, uris: Vec<str>, files: red.lsp.PlannedFiles, root: std.path.OsPath, allow_sensitive_paths: bool }
+}
+
+priv struct EditFinding {
+    priv query: u64
+    priv outcome: Result<EditOutcome, str>
+}
+
+priv enum EditOutcome {
+    Previewed(PreparedRename)
+    Verified
+}
+
+/// What the server wants to change, and how the agent sees it.
+priv struct PreparedRename {
+    priv documents: Vec<red.lsp.PreparedWorkspaceDocument>
+    priv files: red.lsp.PlannedFiles
+    /// For each file, its name and the number of edits.
+    priv names: Vec<std.json.Value>
+    priv diff: str
+    priv truncated: bool
+}
+
+/// Serves the editor until it closes the channel.
+pub fn ServerHost.check_agent_edits(
+    host: ServerHost, waker: tty.Waker
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } {
+    while (try host.edits.recv()) is .Ok(work) {
+        if host.edits.is_closed() { return }
+        if host.checked.try_send(do_edit_check(move work)).is_err() { return }
+        waker.wake()
+    }
+}
+
+/// Without workers, the result is there at once. Either way, the next turn looks at it.
+priv fn do_edit_work(
+    mut editor: Editor, move work: EditWork, services: Services
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let .Some(host) = services.servers else {
+        editor.agents.servers.findings.push(do_edit_check(move work))
+        return
+    }
+    // If the editor is about to quit, nobody hears the answer either.
+    let _ = host.edits.try_send(move work)
+}
+
+/// What the worker has found out since the last turn.
+priv fn take_edit_findings(mut editor: Editor, services: Services) -> Vec<EditFinding> {
+    let findings = std.mem.take(mut editor.agents.servers.findings)
+    if services.servers is .Some(host) {
+        while host.checked.try_recv() is .Ok(finding) { findings.push(move finding) }
+    }
+    move findings
+}
+
+priv fn do_edit_check(move work: EditWork) -> EditFinding needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    match move work {
+        .Preview { query, edit, context } => {
+            let outcome = match move (try prepare_rename(edit, context)) {
+                .Ok(rename) => Result<EditOutcome, str>.Ok(.Previewed(move rename)),
+                .Err(Error { message, .. }) => Result<EditOutcome, str>.Err(move message),
+            }
+            EditFinding { query, outcome: move outcome }
+        },
+        .Verify { query, uris, files, root, allow_sensitive_paths } => {
+            let outcome = match move (try check_renamed_files(uris, files, root, allow_sensitive_paths)) {
+                .Ok(()) => Result<EditOutcome, str>.Ok(.Verified),
+                .Err(Error { message, .. }) => Result<EditOutcome, str>.Err(move message),
+            }
+            EditFinding { query, outcome: move outcome }
+        },
+    }
+}
+
+priv fn check_renamed_files(
+    uris: [str], files: red.lsp.PlannedFiles, root: std.path.OsPath, allow_sensitive_paths: bool
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    check_renamed_paths(uris, root, allow_sensitive_paths)?
+    files.verify() catch { error => fail server_error(error) }
+}
+
+/// The agent may write to all of these, and none is there twice under another name.
+priv fn check_renamed_paths(
+    uris: [str], root: std.path.OsPath, allow_sensitive_paths: bool
+) needs { std.sys.Fs } fails { Error } {
+    let identities = red.system.utils.FileIdentities.default()
+    for uri in uris {
+        if !identities.insert(renamed_path(uri, root, allow_sensitive_paths)?) {
+            fail Error { message: "rename includes multiple paths for the same file" }
+        }
+    }
+}
+
+priv fn renamed_path(
+    uri: str, root: std.path.OsPath, allow_sensitive_paths: bool
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    let file = red.lsp.file_path(uri) catch { error => fail server_error(error) }
+    red.system.workspace_access.resolve_agent_tool_path_with_policy(root, file, allow_sensitive_paths) catch {
+        error => fail Error { message: error.message() }
+    }
+}
+
+priv fn prepare_rename(
+    edit: std.json.Value, context: QueryContext
+) -> PreparedRename needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Error } {
+    let operations = red.lsp.workspace_edit_operations(edit) catch { error => fail server_error(error) }
+    if operations.is_empty() || operations.len() > MAX_RENAMED_DOCUMENTS {
+        fail Error { message: "rename must contain 1..64 text document operations" }
+    }
+    for operation in operations {
+        let .Document { edit: change } = operation else {
+            fail Error { message: "agent rename supports text edits only; resource operations require explicit editor handling" }
+        }
+        let path = renamed_path(change.uri, context.root, context.allow_sensitive_paths)?
+        if statusline_strip_prefix(path.to_str_lossy(), context.server_root).is_none() {
+            fail Error { message: "rename target is outside the originating server workspace" }
+        }
+    }
+    let open = [document.clone() for document in context.documents]
+    let revisions: Vec<(str, u64)> = [(document.uri.clone(), document.revision) for document in context.documents]
+    let prepared = red.lsp.prepare_workspace_edit(operations, revisions, move open, .Some(context.root)) catch {
+        error => fail server_error(error)
+    }
+    let (documents, files) = red.lsp.PreparedWorkspaceEdit.into_plan(move prepared) catch {
+        error => fail server_error(error)
+    }
+    check_renamed_paths([document.uri.clone() for document in documents], context.root, context.allow_sensitive_paths)?
+    let size: u64 = 0
+    for document in documents {
+        if document.contents.to_str().contains("\0") { fail Error { message: "rename cannot insert NUL bytes" } }
+        size += document.original_contents.len_bytes() + document.contents.len_bytes()
+    }
+    if size > MAX_QUERY_BYTES { fail Error { message: "rename exceeds LSP preview byte budget" } }
+    show_rename(move documents, move files, context.root)?
+}
+
+/// The preview for the agent, which can be shorter than the whole rename.
+priv fn show_rename(
+    move documents: Vec<red.lsp.PreparedWorkspaceDocument>, move files: red.lsp.PlannedFiles, root: std.path.OsPath
+) -> PreparedRename needs { std.sys.Clock } fails { Error } {
+    let names: Vec<std.json.Value> = []
+    let diff = ""
+    let truncated = false
+    for document in documents {
+        if !document.text_changed { continue }
+        let file = red.lsp.file_path(document.uri) catch { error => fail server_error(error) }
+        let name = workspace_name(file, root)
+        let count: u64 = 0
+        for batch in document.edit_batches { count += batch.len() }
+        names.push(plugin_object([("edit_count", plugin_number(count)), ("path", .Str(name.clone()))]))
+        let change = red.editing.quick_printed_diff(
+            .{ name, text: document.original_contents.to_str() }, .{ name, text: document.contents.to_str() }
+        )
+        let left = MAX_PREVIEW_BYTES.saturating_sub(diff.len())
+        truncated = truncated || change.len() > left
+        diff.push(bounded_text(change, left))
+    }
+    if names.is_empty() { fail Error { message: "rename returned no text changes" } }
+    PreparedRename { documents: move documents, files: move files, names: move names, diff: move diff, truncated }
+}

@@ -1,0 +1,376 @@
+// Walks through inline requests, recorded by tools/recorder/editor_agents/requests.rs, which also says what a step looks
+// like: keys, and what the agent says. Every step compares the state, the screen, the damage, the comments, the history,
+// the open and the parked requests, and what red asks of the agent.
+namespace red.editor
+
+test "requests go through prompts, answers, edits and the history as in Rust, 0 to 22" {
+    provide { RecordingHost } { check_request_walks(0, 23)? }
+}
+
+test "requests go through prompts, answers, edits and the history as in Rust, 23 to 44" {
+    provide { RecordingHost } { check_request_walks(23, 45)? }
+}
+
+test "requests go through prompts, answers, edits and the history as in Rust, 45 to 67" {
+    provide { RecordingHost } { check_request_walks(45, 68)? }
+}
+
+test "requests go through prompts, answers, edits and the history as in Rust, 68 to 90" {
+    provide { RecordingHost } { check_request_walks(68, 91)? }
+}
+
+/// red only tells an agent about files in the folder that it runs in.
+pub layer StartedIn(folder: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == "." { return folder.clone() }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+@derive(Copy, std.Json)
+priv struct RequestWalkSettings { priv auto_apply: bool }
+
+/// Requests, conversations and comments have the number in which they appeared.
+priv struct RequestNumbers {
+    priv comments: Vec<[u8; 16]> = []
+    priv requests: Vec<str> = []
+    priv groups: Vec<str> = []
+    /// What red asks of the agent, whose program runs from the start.
+    priv calls: Vec<std.json.Value> = []
+    priv agent_runs: bool = true
+}
+
+priv fn check_request_walks(first: u64, end: u64) needs { RecordingHost, std.r#test.Asserts } fails { Error } {
+    let lines = read_fixture("red/editor/fixtures/inline_requests.jsonl")?
+    let names = red.config.action_names()
+    let report = RecordingReport {}
+    let number: u64 = 0
+    for line in lines.lines_views() {
+        if number >= first && number < end {
+            run_request_walk(mut report, line, names) catch {
+                Error { message } => report.failures.push("walk $number $message")
+            }
+        }
+        number += 1
+    }
+    assert number == 91
+    for failure in report.failures { std.sys.Stdio.eprintln(red.text.unicode_utils.truncate_chars(failure, 1500)) }
+    assert report.failures.is_empty()
+}
+
+priv fn run_request_walk(
+    mut report: RecordingReport, line: str, names: red.config.ActionNames
+) needs { RecordingHost } fails { Error } {
+    let row = std.json.Value.parse(line) catch { bad => fail Error { message: "invalid walk $bad" } }
+    let settings: RequestWalkSettings = record_decode(record_at(row, 0)?)?
+    let steps = read_walk_steps(row, "agent", names)?
+    let (status, output) = std.r#test.child_report() {
+        provide { std.sys.Env.Test, std.sys.Clock.Test, Clipboard.Memory, NoPrograms, std.sys.MemFs } {
+            std.sys.Env.Test.set("HOME", "/home/user")
+            match (try play_in_work_folder(settings, steps)) {
+                .Ok(_) => std.sys.Stdio.eprintln("passed ${steps.recording.steps.len()}"),
+                .Err(error) => std.sys.Stdio.eprintln("failed ${one_line(error.message)}"),
+            }
+        }
+    } catch {
+        errno => fail Error { message: "cannot isolate the walk $errno" }
+    }
+    check_child_report(mut report, steps.recording, status, output)?
+}
+
+priv fn play_in_work_folder(
+    settings: RequestWalkSettings, walk: WalkSteps
+) needs { ReplayHost, std.sys.Random, std.os.Libc } fails { Error } {
+    provide { StartedIn("/work") } { play_request_walk(settings, walk)? }
+}
+
+priv fn play_request_walk(
+    settings: RequestWalkSettings, walk: WalkSteps
+) needs { ReplayHost, std.sys.Random, std.os.Libc } fails { Error } {
+    let services = walk_services()
+    let recording: view Recording = walk.recording
+    install_recorded_files(recorded_folder(recording), recording.files)?
+    let config = inline_walk_config()?
+    config.agent.auto_apply_inline_edits = settings.auto_apply
+    let editor = Editor.test_with_size(
+        services, recording.size.0.to_u64(), recording.size.1.to_u64(), move config, red.theme.Theme.default(),
+        recorded_buffers(recording, services)?
+    )?
+    let trees = editor.open_trees(false)?
+    let script = Mutex.new(AgentScript {})
+    defer { let _ = Mutex.into_inner(move script) }
+    let files = red.providers.AgentFileQueue.new()
+    defer red.providers.AgentFileQueue.close(move files)
+    provide { red.syntax.Trees.Live(move trees) } { walk_beside_agent(mut editor, walk, services, script, files)? }
+}
+
+priv fn walk_beside_agent(
+    mut editor: Editor, walk: WalkSteps, services: Services, script: Mutex<AgentScript>,
+    files: red.providers.AgentFileQueue
+) needs { ReplayServices, std.sys.Random, std.os.Libc } fails { Error } {
+    provide { ScriptedAgent(script), red.providers.AgentFiles.Queue(files) } {
+        play_request_steps(mut editor, walk, services)?
+    }
+}
+
+priv fn play_request_steps(
+    mut editor: Editor, walk: WalkSteps, services: Services
+) needs { ReplayServices, std.sys.Random, red.providers.ProviderNeeds } fails { Error } {
+    let recording: view Recording = walk.recording
+    let folder = recorded_folder(recording)
+    let expected = initial_expected(recording)?
+    let drawing = ReplayDrawing {
+        frame: Frame.new(services.now), painter: Painter.new(recording.size.0.to_u64(), recording.size.1.to_u64())
+    }
+    check_replay_frame(mut editor, mut drawing, expected, .None, recording.styles, folder, services)?
+
+    // Only its loss needs one. Everything that red asks of it is taken from the errands.
+    let provider = red.providers.AgentProvider.from_config(
+        red.config.AgentConfig {}, "0", std.path.OsPath.from_str("/home/user/locks")
+    )
+    let numbers = RequestNumbers {}
+    // What `note` in the recorder tells, in its order.
+    let parts: Vec<str> = ["comments", "history", "open request", "parked requests", "calls"]
+    let known: Vec<str> = ["null", "null", "null", "null", "null"]
+    for i in 0..recording.steps.len() {
+        std.sys.Stdio.eprintln("step ${i + 1}")
+        let step: view ReplayStep = recording.steps[i]
+        let result: Option<str> = .None
+        if walk.commands[i] is .Some(words) {
+            handle_agent_event(mut editor, mut provider, agent_words(numbers, words)?, services)?
+            if record_decode<str>(record_at(words, 0)?)? == "lose" { numbers.agent_runs = false }
+        } else { result = replay_input(mut editor, step.input, services)? }
+        let _ = settle_editor_view(mut editor)
+
+        number_requests(mut numbers, editor)
+        numbers.calls = agent_calls(mut editor, mut numbers)
+        let told = [
+            told_comments(editor, numbers), told_history(editor, numbers), told_open(editor, numbers),
+            told_parked(editor, numbers), plugin_list(numbers.calls.clone())
+        ]
+        for part in 0..told.len() {
+            let now = record_at(walk.known[i], part)?
+            if !now.is_null() { known[part] = red.system.sorted_json(now).encode() }
+            replay_equal(parts[part], known[part].clone(), red.system.sorted_json(told[part]).encode())?
+        }
+        advance_expected(mut expected, step, recording.styles.len())?
+        check_replay_frame(mut editor, mut drawing, expected, result, recording.styles, folder, services)?
+    }
+}
+
+priv fn agent_words(numbers: RequestNumbers, words: std.json.Value) -> red.agent.Event fails { Error } {
+    let name: str = record_decode(record_at(words, 0)?)?
+    if name == "lose" {
+        return .Lost(red.agent.Lost { r#scope: .Backend, message: record_decode(record_at(words, 1)?)?, had_sessions: false })
+    }
+    let named = record_at(words, 1)?
+    let request: Option<str> = if named.is_null() { .None } else { .Some(numbers.requests[record_decode<u64>(named)?].clone()) }
+    let about = request.clone() ?? ""
+    .Inline(match name {
+        "created" => .SessionCreated { request: about, session: agent_session(record_at(words, 2)?)? },
+        "read" => .ContextRead { request: about, description: record_decode(record_at(words, 2)?)? },
+        "delta" => .AnswerDelta { request: about, text: record_decode(record_at(words, 2)?)? },
+        "result" => .Result {
+            request: about, session: agent_session(record_at(words, 2)?)?, result: record_decode(record_at(words, 3)?)?
+        },
+        "failed" => {
+            let lost = record_at(words, 2)?
+            let session: Option<red.agent.SessionId> = if lost.is_null() { .None } else { .Some(agent_session(lost)?) }
+            .Failed { request, session, message: record_decode(record_at(words, 3)?)? }
+        },
+        _ => fail Error { message: "the agent can't say $name" },
+    })
+}
+
+priv fn agent_session(name: std.json.Value) -> red.agent.SessionId fails { Error } {
+    red.agent.SessionId { raw: record_decode(name)? }
+}
+
+priv fn number_requests(mut numbers: RequestNumbers, editor: Editor) {
+    if editor.inline.open is .Some(open) && !numbers.groups.contains(open.group) { numbers.groups.push(open.group.clone()) }
+    for conversation in editor.inline.history.conversations() {
+        if !numbers.groups.contains(conversation.id) { numbers.groups.push(conversation.id.clone()) }
+        for turn in conversation.turns {
+            if !numbers.requests.contains(turn.request_id) { numbers.requests.push(turn.request_id.clone()) }
+        }
+    }
+    for comment in editor.documents.comments.items {
+        if !numbers.comments.contains(comment.id) { numbers.comments.push(comment.id) }
+    }
+}
+
+/// Does the errands as `run_agent_errands` does them, but writes down what the agent would be asked.
+priv fn agent_calls(mut editor: Editor, mut numbers: RequestNumbers) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let calls: Vec<std.json.Value> = []
+    for errand in std.mem.take(mut editor.agents.errands) {
+        match errand {
+            .SubmitInline(prompt) => {
+                let .Some(command) = inline_command(mut editor.inline, prompt) else { continue }
+                if !numbers.agent_runs { calls.push(plugin_list([.Str("ensure")])) }
+                numbers.agent_runs = true
+                calls.push(told_command(numbers, command))
+            },
+            .CloseInline(session) =>
+                if numbers.agent_runs { calls.push(plugin_list([.Str("close"), .Str(session.clone())])) },
+            _ => calls.push(plugin_list([.Str("other")])),
+        }
+    }
+    calls
+}
+
+priv fn told_command(
+    numbers: RequestNumbers, command: red.agent.Command
+) -> std.json.Value needs { std.sys.Fs } {
+    match command {
+        .InlineStart { request, prompt, context, .. } => plugin_list([
+            .Str("start"), told_request(numbers, request), .Str(prompt.clone()), told_context(numbers, context)
+        ]),
+        .InlineFollowup { request, session, prompt, context } => plugin_list([
+            .Str("followup"), told_request(numbers, request), .Str(session.raw.clone()), .Str(prompt.clone()),
+            told_context(numbers, context)
+        ]),
+        _ => plugin_list([.Str("other")]),
+    }
+}
+
+/// A question about a comment quotes the ID of its request, which is random.
+priv fn told_context(numbers: RequestNumbers, context: str) -> std.json.Value needs { std.sys.Fs } {
+    let told = context.replace(red.system.utils.get_workspace_path().to_str_lossy(), "<cwd>")
+    for number in 0..numbers.requests.len() { told = told.replace(numbers.requests[number], "<request $number>") }
+    .Str(told)
+}
+
+priv fn told_comments(editor: Editor, numbers: RequestNumbers) -> std.json.Value {
+    let comments: view InlineComments = editor.documents.comments
+    let items: Vec<std.json.Value> = []
+    for comment in comments.items {
+        let place = buffer_index(editor.documents, comment.anchor.buffer_id)
+        let (start, end) = if place is .Some(at) { comment.lines(editor.documents.buffers[at]) } else { (0u64, 0u64) }
+        let origin: Vec<std.json.Value> = match comment.origin {
+            .Activity { group_id } => [.Str("activity"), told_group(numbers, group_id)],
+            .ChangeSummary { request_id } => [.Str("summary"), told_request(numbers, request_id)],
+            .HistoryPreview { request_id, comment_index } =>
+                [.Str("preview"), told_request(numbers, request_id), plugin_number(comment_index)],
+            .Assist { group_id, session_id, request_id, comment_index } => [
+                .Str("assist"), told_group(numbers, group_id), .Str(session_id.clone()),
+                told_request(numbers, request_id), plugin_number(comment_index)
+            ],
+            _ => [.Str("other")],
+        }
+        items.push(plugin_list([
+            told_comment(numbers, .Some(comment.id)), told_number(place), plugin_number(start), plugin_number(end),
+            .Bool(comment.stale), .Bool(comment.detached), plugin_list(move origin), .Str(comment.message.clone())
+        ]))
+    }
+    let selected: Vec<std.json.Value> = []
+    for pane in editor.screen.window_manager.windows() {
+        let buffer = editor.documents.buffers[pane_buffer_index(editor.documents, pane)].id()
+        selected.push(told_comment(numbers, comments.selection(pane.id, buffer)))
+    }
+    plugin_list([plugin_list(move items), plugin_list(move selected)])
+}
+
+priv fn told_history(editor: Editor, numbers: RequestNumbers) -> std.json.Value {
+    let conversations: Vec<std.json.Value> = []
+    for conversation in editor.inline.history.conversations() {
+        let shown: std.json.Value =
+            if conversation.visible_request is .Some(id) { told_request(numbers, id) } else { .Null }
+        conversations.push(plugin_list([
+            told_group(numbers, conversation.id), .Str(conversation.file.clone()), .Bool(conversation.resolved), shown,
+            plugin_list([told_turn(editor, numbers, turn) for turn in conversation.turns])
+        ]))
+    }
+    plugin_list(move conversations)
+}
+
+priv fn told_turn(editor: Editor, numbers: RequestNumbers, turn: red.agent.InlineHistoryTurn) -> std.json.Value {
+    let bound = editor.inline.bindings.contains(turn.request_id)
+    let wider: std.json.Value = if turn.expanded_location is .Some(place) { told_place(place, bound) } else { .Null }
+    plugin_list([
+        told_request(numbers, turn.request_id), .Str(turn.prompt.clone()), .Str(turn.answer.clone()),
+        told_json(turn.context_reads), .Str(turn.before.clone()), .Bool(turn.allow_expansion),
+        told_place(turn.location, bound), wider, told_json(turn.state), told_json(turn.disposition),
+        told_json(turn.result), told_json(turn.error), .Bool(turn.transaction_id.is_some()),
+        told_json(turn.change_summary), told_json(turn.session_id), told_json(turn.hidden_comments),
+        plugin_list([std.json.Value.Bool(known.is_some()) for known in turn.comment_fingerprints]),
+        plugin_list([told_place(place, bound) for place in turn.comment_locations]),
+        plugin_list([std.json.Value.Bool(known.is_some()) for known in turn.comment_source_ids])
+    ])
+}
+
+priv fn told_open(editor: Editor, numbers: RequestNumbers) -> std.json.Value {
+    let .Some(open) = editor.inline.open else { return plugin_list([]) }
+    let range = open.range
+    plugin_list([
+        told_group(numbers, open.group), told_latest(numbers, open), told_json(open.session), .Str(open.scope.clone()),
+        plugin_list([
+            plugin_number(range.start.line), plugin_number(range.start.character), plugin_number(range.end.line),
+            plugin_number(range.end.character)
+        ]),
+        .Str(open.expected_text.clone()), .Bool(open.allow_expansion), .Bool(open.transaction.is_some()),
+        .Bool(target_matches(editor.documents, open)), told_state(request_state(editor, open))
+    ])
+}
+
+priv fn told_parked(editor: Editor, numbers: RequestNumbers) -> std.json.Value {
+    let parked: Vec<std.json.Value> = []
+    for group in editor.inline.parked.keys_cloned() {
+        let assert .Some(known) = editor.inline.parked.get_view(group)
+        let state = if known.draft is .Some(draft) {
+            red.ui.InlineAssistPopupState.Prompt { initial: draft.text.clone(), refining: draft.refining }
+        } else { request_state(editor, known.request) }
+        parked.push(plugin_list([
+            told_group(numbers, group), told_latest(numbers, known.request), told_json(known.request.session),
+            told_state(state), told_place(known.place, known.bound.is_some())
+        ]))
+    }
+    plugin_list(move parked)
+}
+
+priv fn told_latest(numbers: RequestNumbers, request: InlineRequest) -> std.json.Value {
+    if request.request is .Some(id) { told_request(numbers, id) } else { .Null }
+}
+
+priv fn told_state(state: red.ui.InlineAssistPopupState) -> std.json.Value {
+    plugin_list(match state {
+        .Prompt { initial, refining } => [.Str("prompt"), .Str(initial.clone()), .Bool(refining)],
+        .Working => [.Str("working")],
+        .Ready { stale } => [.Str("ready"), .Bool(stale)],
+        .WiderReady { stale, summary } => [.Str("wider"), .Str(summary.clone()), .Bool(stale)],
+        .AnswerRetained(text) => [.Str("retained"), .Str(text.clone())],
+        .Applied { edited, comments } => [.Str("applied"), .Bool(edited), plugin_number(comments)],
+        .NeedsAgent(text) => [.Str("needs agent"), .Str(text.clone())],
+        .Declined(text) => [.Str("declined"), .Str(text.clone())],
+        .Failed(text) => [.Str("failed"), .Str(text.clone())],
+    })
+}
+
+priv fn told_place(place: red.agent.InlineLocation, bound: bool) -> std.json.Value {
+    plugin_list([
+        .Str(place.file.clone()), plugin_number(place.start_char), plugin_number(place.end_char), .Bool(place.detached),
+        .Str(place.context_before.clone()), .Str(place.context_after.clone()), .Bool(bound)
+    ])
+}
+
+priv fn told_group(numbers: RequestNumbers, id: str) -> std.json.Value {
+    told_number(numbers.groups.find_index { known => known == id })
+}
+
+priv fn told_request(numbers: RequestNumbers, id: str) -> std.json.Value {
+    told_number(numbers.requests.find_index { known => known == id })
+}
+
+priv fn told_comment(numbers: RequestNumbers, id: Option<[u8; 16]>) -> std.json.Value {
+    let .Some(wanted) = id else { return .Null }
+    told_number(numbers.comments.find_index { known => known == wanted })
+}
+
+priv fn told_number(number: Option<u64>) -> std.json.Value {
+    if number is .Some(known) { plugin_number(known) } else { .Null }
+}
+
+priv fn told_json<T: std.Json>(value: T) -> std.json.Value {
+    let assert .Ok(told) = try std.json.Value.parse(std.json.encode(value))
+    told
+}

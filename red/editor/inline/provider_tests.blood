@@ -1,0 +1,232 @@
+// Inline requests on their whole way: from the user's prompt through the real side of Codex to the text. Only the
+// program is a script. What the user sees at each step is in `request_walks_tests.blood`.
+namespace red.editor
+
+test "the agent reads the user's unsaved text, and its edit goes into the text without a save" {
+    provide { SaveTestHost } { play_inline_case(.ReadAndEdit)? }
+}
+
+test "a request that can't start tells the user why, and the agent's program stays as it was" {
+    provide { SaveTestHost } { play_inline_case(.FailedStart)? }
+}
+
+test "a request fails with the program that worked on it" {
+    provide { SaveTestHost } { play_inline_case(.LostProgram)? }
+}
+
+test "the agent can't read for a request that the user has closed" {
+    provide { SaveTestHost } { play_inline_case(.ClosedRequest)? }
+}
+
+test "a rename by the agent's language server is part of what the agent did for a request" {
+    provide { SaveTestHost } { play_inline_case(.Renamed)? }
+}
+
+@derive(Copy)
+priv enum InlineCase { ReadAndEdit, FailedStart, LostProgram, ClosedRequest, Renamed }
+
+/// In a folder with `document.rs`, which the user has just changed.
+priv fn play_inline_case(case: InlineCase) needs { SaveTestHost, std.r#test.Asserts } fails { Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError } {
+    let folder = std.r#test.TempDir.with_prefix("red-inline")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let root = std.sys.Fs.resolve(folder.path())?
+    let script = Mutex.new(AgentScript {})
+    defer { let _ = Mutex.into_inner(move script) }
+    let files = Mutex.new(red.providers.FileAnswers {})
+    defer { let _ = Mutex.into_inner(move files) }
+    play_beside_files(case, script, files, root)?
+}
+
+priv fn play_beside_files(
+    case: InlineCase, script: Mutex<AgentScript>, files: Mutex<red.providers.FileAnswers>, root: str
+) needs { SaveTestHost, std.r#test.Asserts } fails { Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError } {
+    provide { ScriptedAgent(script), red.providers.FilesAtOnce(files), StartedIn(root) } {
+        let desk = AgentDesk.open(script, root)?
+        defer desk.provider.shutdown()
+        match case {
+            .ReadAndEdit => check_read_and_edit(mut desk, script)?,
+            .FailedStart => check_failed_start(mut desk)?,
+            .LostProgram => check_lost_program(mut desk, script)?,
+            .ClosedRequest => check_closed_request(mut desk, script)?,
+            .Renamed => {
+                desk.asks_inline("a better name")?
+                check_rename(mut desk.editor, desk.provider, desk.services, root, desk.path)?
+            },
+        }
+    }
+}
+
+priv fn check_read_and_edit(
+    mut desk: AgentDesk, script: Mutex<AgentScript>
+) needs { InlineDeskNeeds } fails { Error } {
+    desk.asks_inline("shorten it")?
+    desk.sends_inline()?
+    answer_inline_start(mut desk, script)
+    desk.hears()?
+    assert desk.request_state() == .Some(.Pending)
+
+    let read = inline_call(mut desk, script, "read_file", "{'path':'document.rs'}")
+    desk.turn()
+    finish_context_reads(mut desk.editor.inline, mut desk.provider)
+    while desk.provider.advance(desk.services.now.monotonic) {}
+    let assert .Some(answer) = agent_heard(script, read)
+    assert answer.encode().contains("human one")
+
+    let sent = inline_call(mut desk, script, "submit_replacement", "{'replacement':'1\\n'}")
+    assert agent_heard(script, sent) is .Some(accepted) && accepted.encode().contains("accepted")
+    agent_says(script,
+        "{'method':'turn/completed','params':{'threadId':'i','turn':{'id':'w','status':'completed'}}}")
+    while desk.provider.advance(desk.services.now.monotonic) {}
+    desk.hears()?
+    assert desk.request_state() == .Some(.Completed)
+    assert desk.text() == "1\ntwo\n" && desk.on_disk() == "one\ntwo\n"
+
+    let _ = desk.editor.execute(.Edits(.Undo), desk.services)?
+    assert desk.text() == "human one\ntwo\n"
+}
+
+priv fn check_failed_start(mut desk: AgentDesk) needs { InlineDeskNeeds } fails { Error } {
+    desk.editor.settings.config.disable_ai = true
+    desk.asks_inline("shorten it")?
+    assert desk.request_state() == .Some(.Pending)
+    desk.sends_inline()?
+    assert desk.request_state() == .Some(.Failed)
+    assert desk.editor.inline.history.conversations()[0].turns[0].answer_text().contains("disable_ai")
+    assert shown_assist(desk.editor) is .Some(.Failed(message)) && message.contains("disable_ai")
+    assert desk.provider.is_running()
+}
+
+priv fn check_lost_program(
+    mut desk: AgentDesk, script: Mutex<AgentScript>
+) needs { InlineDeskNeeds } fails { Error } {
+    desk.asks_inline("shorten it")?
+    desk.sends_inline()?
+    answer_inline_start(mut desk, script)
+    desk.hears()?
+    agent_ends(script, 1, "")
+    while desk.provider.advance(desk.services.now.monotonic) {}
+    desk.hears()?
+    assert desk.request_state() == .Some(.Failed)
+    assert shown_assist(desk.editor) is .Some(.Failed(_))
+    assert desk.text() == "human one\ntwo\n"
+}
+
+priv fn check_closed_request(
+    mut desk: AgentDesk, script: Mutex<AgentScript>
+) needs { InlineDeskNeeds } fails { Error } {
+    desk.asks_inline("shorten it")?
+    desk.sends_inline()?
+    answer_inline_start(mut desk, script)
+    desk.hears()?
+    let read = inline_call(mut desk, script, "read_file", "{'path':'document.rs'}")
+    let _ = desk.editor.execute(.Agent(.CancelInlineAssist), desk.services)?
+    desk.turn()
+    finish_context_reads(mut desk.editor.inline, mut desk.provider)
+    while desk.provider.advance(desk.services.now.monotonic) {}
+    let assert .Some(answer) = agent_heard(script, read)
+    assert !answer.encode().contains("human one") && desk.editor.inline.reads.is_empty()
+}
+
+/// The user has handed the request over, and the agent renames `human`.
+priv fn check_rename(
+    mut editor: Editor, provider: red.providers.AgentProvider, services: Services, root: str, path: str
+) needs { InlineDeskNeeds } fails { Error } {
+    let request = editor.inline.history.conversations()[0].turns[0].request_id.clone()
+    let session = agent_test_session().raw
+    editor.inline.history.change_turn(request) { turn =>
+        turn.agent_outcomes.push(red.agent.InlineAgentOutcome.new(session, "u"))
+    }
+    let buffer: view red.text.buffer.Buffer = current_buffer(editor.documents)
+    let before = buffer.contents_snapshot().to_owned()
+    let uri = red.lsp.file_uri(std.path.OsPath.from_str(path)) catch { error => fail server_error(error) }
+    let context = QueryContext {
+        session: session.clone(), turn: .None, root: std.path.OsPath.from_str(root),
+        server_root: std.path.OsPath.from_str(root), file: path.clone(), uri: uri.clone(),
+        source: red.lsp.LspRequestSource { key: "one", instance: 1 }, buffer: buffer.id(), documents: [],
+        allow_sensitive_paths: false
+    }
+    let renamed = red.lsp.PreparedWorkspaceDocument {
+        origin: .None, original_uri: .None, uri: move uri, original_contents: move before,
+        contents: rope.Rope.from_str("first one\ntwo\n"), text_changed: true,
+        edit_batches: [[red.lsp.PreparedWorkspaceTextEdit { start: 0, end: 5, new_text: "first" }]]
+    }
+    let _ = apply_rename(mut editor, provider, context, [move renamed], services)?
+    assert current_buffer(editor.documents).contents() == "first one\ntwo\n"
+
+    let assert .Some(turn) = editor.inline.history.turn(request)
+    let outcome: view red.agent.InlineAgentOutcome = turn.agent_outcomes[0]
+    assert outcome.files.len() == 1 && outcome.files[0].path == path && !outcome.files[0].created
+    let edit: view red.agent.InlineAgentEdit = outcome.files[0].edits[0]
+    assert edit.after == "first one\ntwo\n" && !edit.saved && edit.transaction_ids.len() == 1
+}
+
+pub bundle InlineDeskNeeds = { AgentDeskNeeds, red.providers.AgentFiles }
+
+/// About the line of the cursor. The prompt waits as an errand.
+pub fn AgentDesk.asks_inline(mut desk: AgentDesk, prompt: str) needs { AgentDeskNeeds } fails { Error } {
+    let _ = desk.editor.execute(.Agent(.InlineAssist), desk.services)?
+    let _ = desk.editor.execute(.Agent(.SubmitInlineAssist(prompt.clone())), desk.services)?
+}
+
+/// The errand of the prompt runs.
+pub fn AgentDesk.sends_inline(mut desk: AgentDesk) needs { AgentDeskNeeds } fails { Error } {
+    let now = desk.services.now.monotonic
+    for errand in move std.mem.take(mut desk.editor.agents.errands) {
+        let .SubmitInline(prompt) = errand else { fail Error { message: "another errand waits" } }
+        send_inline_prompt(mut desk.editor, mut desk.provider, prompt, now)
+    }
+    while desk.provider.advance(now) {}
+}
+
+/// The editor reads what the provider has to say.
+pub fn AgentDesk.hears(mut desk: AgentDesk) needs { InlineDeskNeeds } fails { Error } {
+    service_agent_events(mut desk.editor, mut desk.provider, desk.services)?
+}
+
+/// Of the only request.
+pub fn AgentDesk.request_state(desk: AgentDesk) -> Option<red.agent.InlineTurnState> {
+    let known = desk.editor.inline.history.conversations()
+    if known.is_empty() { .None } else { .Some(known[0].turns[0].state) }
+}
+
+/// Codex starts the thread `i` and its turn `w`, whatever it's asked on the way.
+priv fn answer_inline_start(mut desk: AgentDesk, script: Mutex<AgentScript>) needs { AgentDeskNeeds } {
+    let answered: Vec<str> = []
+    loop {
+        let next = script.with { state =>
+            let found: Option<(str, str)> = .None
+            for frame in state.heard {
+                let .Some(.Str(id)) = frame.get_view("id") else { continue }
+                let .Some(.Str(method)) = frame.get_view("method") else { continue }
+                let is_known = id.starts_with("red-") && id.len() == 5 && id.byte(4) <= 52
+                if !is_known && id != "red-initialize" && id != "red-account" && !answered.contains(id) {
+                    found = .Some((id.clone(), method.clone()))
+                    break
+                }
+            }
+            found
+        }
+        let .Some((id, method)) = next else { return }
+        let result = match method {
+            "config/read" => "{'config':{'mcp_servers':{}}}",
+            "configRequirements/read" => "{'requirements':null}",
+            "thread/start" => "{'thread':{'id':'i'}}",
+            "turn/start" => "{'turn':{'id':'w'}}",
+            _ => "{}",
+        }
+        agent_says(script, "{'id':'$id','result':$result}")
+        answered.push(id)
+        while desk.provider.advance(desk.services.now.monotonic) {}
+    }
+}
+
+/// The agent calls a tool for the inline request. Returns the call's ID.
+priv fn inline_call(
+    mut desk: AgentDesk, script: Mutex<AgentScript>, tool: str, arguments: str
+) -> str needs { AgentDeskNeeds } {
+    let id = "inline $tool"
+    let params = "{'threadId':'i','turnId':'w','callId':'$id','tool':'$tool','arguments':$arguments}"
+    agent_says(script, "{'id':'$id','method':'item/tool/call','params':$params}")
+    while desk.provider.advance(desk.services.now.monotonic) {}
+    id
+}

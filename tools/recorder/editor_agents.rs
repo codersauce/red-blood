@@ -21,8 +21,16 @@ mod comments;
 mod continuity;
 mod plugin_calls;
 mod preview;
+mod requests;
+mod servers;
 mod talks;
 pub use talks::hear;
+
+/// Only what agents get from language servers.
+pub fn run_servers(folder: &Path) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    Ok(std::fs::write(folder.join("agent_servers.jsonl"), lines(runtime.block_on(servers::walks())?))?)
+}
 
 pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_events.jsonl"), lines(events()))?;
@@ -36,15 +44,22 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("inline_comment_blocks.jsonl"), lines(comments::blocks()))?;
     std::fs::write(folder.join("inline_comments.jsonl"), lines(comments::walks()?))?;
     std::fs::write(folder.join("inline_comment_folders.jsonl"), lines(comments::folders()?))?;
+    run_requests(folder)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     std::fs::write(folder.join("agent_calls.jsonl"), lines(runtime.block_on(calls())?))?;
     std::fs::write(folder.join("agent_annotations.jsonl"), lines(runtime.block_on(annotations::walks())?))?;
     std::fs::write(folder.join("agent_continuity.jsonl"), lines(continuity::walks()?))?;
     std::fs::write(folder.join("agent_plugin_calls.jsonl"), lines(runtime.block_on(plugin_calls::walks())?))?;
+    std::fs::write(folder.join("agent_servers.jsonl"), lines(runtime.block_on(servers::walks())?))?;
     std::fs::write(folder.join("agent_preview.jsonl"), lines(runtime.block_on(preview::walks())?))?;
     // The wire to the program needs a thread that may wait.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     std::fs::write(folder.join("agent_talks.jsonl"), lines(runtime.block_on(talks::talks())?))?;
+    Ok(())
+}
+
+pub fn run_requests(folder: &Path) -> anyhow::Result<()> {
+    std::fs::write(folder.join("inline_requests.jsonl"), lines(requests::walks()?))?;
     Ok(())
 }
 

@@ -1,0 +1,184 @@
+// The marks of requests that run, wait or are done, next to their code. From src/editor/inline_jobs.rs:497 and 723.
+namespace red.editor
+
+/// Only for the picture, so the history doesn't know it.
+@derive(Default)
+priv struct InlineActivity {
+    /// When the first of the running requests got its mark.
+    priv since: u64
+    priv frame: u64
+    /// The prompts of the running requests, by their conversation.
+    priv running: Map<str, str>
+}
+
+priv struct ActivityMarker {
+    priv group: str
+    /// Which of the open buffers.
+    priv index: u64
+    priv range: red.text.undo.TextRange
+    priv message: str
+    /// The prompt, while the agent works on it.
+    priv working: Option<str>
+}
+
+priv const MAX_MARKER_PROMPT_WIDTH: u64 = 64
+priv const MAX_MARKER_ANSWER_CHARACTERS: u64 = 4096
+
+priv fn InlineActivity.message(activity: InlineActivity, prompt: str) -> str {
+    "${red.ui.spinner_frame(activity.frame * red.ui.SPINNER_FRAME_INTERVAL_MS)} Working · $prompt · Space H"
+}
+
+/// Call this after each change of a request.
+priv fn sync_inline_activity(mut editor: Editor, now: u64) needs { std.sys.Fs } {
+    if editor.inline.activity.running.len() == 0 {
+        editor.inline.activity.since = now
+        editor.inline.activity.frame = 0
+    }
+    let markers = activity_markers(editor)
+    editor.documents.comments.items.retain { comment =>
+        if comment.origin is .Activity { group_id } { markers.any({ marker => marker.group == group_id }) } else { true }
+    }
+    for marker in markers { place_activity(mut editor, marker) }
+    let running: Map<str, str> = Map.new()
+    for marker in markers { if marker.working is .Some(prompt) { running.insert(marker.group.clone(), prompt.clone()) } }
+    editor.inline.activity.running = move running
+    sync_change_summaries(mut editor)
+    mark_history_dirty(mut editor.inline)
+    editor.documents.comments.epoch += 1
+}
+
+priv fn activity_markers(editor: Editor) -> Vec<ActivityMarker> {
+    let markers: Vec<ActivityMarker> = []
+    let searched = SearchedTexts {}
+    if editor.inline.open is .Some(open) && activity_marker(editor, mut searched, open, .None) is .Some(marker) {
+        markers.push(marker)
+    }
+    for group in editor.inline.parked.keys_cloned() {
+        let .Some(parked) = editor.inline.parked.get_view(group) else { continue }
+        if activity_marker(editor, mut searched, parked.request, .Some(parked)) is .Some(marker) { markers.push(marker) }
+    }
+    markers
+}
+
+/// None if the user learns nothing from it, or if red doesn't know where the code is.
+priv fn activity_marker(
+    editor: Editor, mut searched: SearchedTexts, request: InlineRequest, parked: Option<view ParkedRequest>
+) -> Option<ActivityMarker> {
+    let turn = turn_of(editor.inline, request)
+    if turn is .Some(known) && !known.agent_outcomes.is_empty() { return .None }
+    let state = if parked is .Some(waiting) && waiting.draft is .Some(draft) {
+        red.ui.InlineAssistPopupState.Prompt { initial: draft.text.clone(), refining: draft.refining }
+    } else { request_state(editor, request) }
+    let settled = state is .Applied { .. } | .NeedsAgent(_) | .Declined(_) | .Failed(_)
+    let resolved = conversation_in(editor.inline, request.group) is .Some(conversation) && conversation.resolved
+    if resolved && settled { return .None }
+    // A change has a mark of its own.
+    if state is .Applied { .. } && turn is .Some(known) && known.has_code_change() { return .None }
+    let message = activity_message(editor.inline.activity, state, turn, parked.is_some())?
+    let (index, range) = activity_place(editor, mut searched, request, parked, state is .WiderReady { .. })?
+    let working: Option<str> = if state is .Working { .Some(marker_prompt(state, turn)) } else { .None }
+    .Some(ActivityMarker { group: request.group.clone(), index, range, message, working })
+}
+
+priv fn activity_message(
+    activity: InlineActivity, state: red.ui.InlineAssistPopupState, turn: Option<view red.agent.InlineHistoryTurn>,
+    parked: bool
+) -> Option<str> {
+    let prompt = marker_prompt(state, turn)
+    match state {
+        .Working => .Some(activity.message(prompt)),
+        .Ready { .. } => .Some("● Ready · $prompt · Space H"),
+        .WiderReady { .. } => .Some("◈ Review wider edit · $prompt · Space H"),
+        .NeedsAgent(_) => .Some("↗ Needs Agent · $prompt · Space H"),
+        .Failed(_) => .Some("! Stopped · $prompt · Space H"),
+        .Declined(_) => .Some("– Declined · $prompt · Space H"),
+        .Prompt { .. } => if parked { .Some("✎ Draft · $prompt · Space H") } else { .None },
+        .AnswerRetained(_) => .Some(answer_message("✓ Answer retained", turn)),
+        .Applied { comments, .. } => {
+            let has_notes = turn is .Some(known) && known.result is .Some(result) && !result.comments.is_empty()
+            if comments > 0 || has_notes { .None } else { .Some(answer_message("✓ Done", turn)) }
+        },
+    }
+}
+
+priv fn answer_message(status: str, turn: Option<view red.agent.InlineHistoryTurn>) -> str {
+    let .Some(known) = turn else { return "$status · Inline assist · Space H" }
+    "$status · Space H\n${red.text.unicode_utils.truncate_chars(known.answer_text(), MAX_MARKER_ANSWER_CHARACTERS)}"
+}
+
+priv fn marker_prompt(state: red.ui.InlineAssistPopupState, turn: Option<view red.agent.InlineHistoryTurn>) -> str {
+    let prompt = if state is .Prompt { initial, .. } { initial.clone() }
+        else if turn is .Some(known) { known.prompt.clone() } else { "Inline assist" }
+    red.text.unicode_utils.truncate_display_width(red.ui.first_prompt_line(prompt), MAX_MARKER_PROMPT_WIDTH)
+}
+
+priv fn activity_place(
+    editor: Editor, mut searched: SearchedTexts, request: InlineRequest, parked: Option<view ParkedRequest>, wider: bool
+) -> Option<(u64, red.text.undo.TextRange)> {
+    let found: Option<FoundSource> = .None
+    if turn_of(editor.inline, request) is .Some(turn) {
+        if wider { found = find_wider(editor.documents, editor.inline, mut searched, turn, true) }
+        if !wider || turn.expanded_location.is_none() {
+            let bound = editor.inline.bindings.lookup(turn.request_id)
+            found = find_source(editor.documents, mut searched, turn.location, bound, request.expected_text, true)
+        }
+    } else if parked is .Some(waiting) {
+        found = find_source(
+            editor.documents, mut searched, waiting.place, waiting.bound, request.expected_text, true
+        )
+    } else if request_place(editor, request) is .Some((place, bound)) {
+        found = find_source(editor.documents, mut searched, place, bound, request.expected_text, true)
+    }
+    let source = found?
+    if source.state == .Detached { return .None }
+    .Some((source.index, source.range))
+}
+
+/// A mark that's there already keeps its ID, so that a window goes on showing it.
+priv fn place_activity(mut editor: Editor, marker: ActivityMarker) {
+    let buffer = editor.documents.buffers[marker.index].id()
+    let known = editor.documents.comments.items.find_index { comment =>
+        comment.origin is .Activity { group_id } && group_id == marker.group
+    }
+    let id = if known is .Some(at) { editor.documents.comments.items[at].id } else { editor.documents.comments.new_id() }
+    let comment = make_marker(
+        editor.documents.buffers[marker.index], id, marker.range.start.line, last_line_of(marker.range),
+        marker.message.clone(), .Activity { group_id: marker.group.clone() }
+    )
+    if known is .Some(at) {
+        editor.documents.comments.items[at] = move comment
+        return
+    }
+    editor.documents.comments.push(move comment)
+    if editor.inline.open is .Some(open) && open.group == marker.group {
+        editor.documents.comments.selections.insert((open.window, buffer), id)
+    }
+}
+
+/// Turns the spinners. True if the user can see one of them.
+priv fn poll_inline_activity(mut editor: Editor, now: u64) -> bool {
+    if editor.inline.activity.running.len() == 0 { return false }
+    let frame = now.saturating_sub(editor.inline.activity.since) / 1_000_000 / red.ui.SPINNER_FRAME_INTERVAL_MS
+    if frame == editor.inline.activity.frame { return false }
+    editor.inline.activity.frame = frame
+    let changed: Vec<red.text.buffer.BufferId> = []
+    for i in 0..editor.documents.comments.items.len() {
+        let .Activity { group_id } = editor.documents.comments.items[i].origin else { continue }
+        let .Some(prompt) = editor.inline.activity.running.get_view(group_id) else { continue }
+        let message = editor.inline.activity.message(prompt)
+        if editor.documents.comments.items[i].message == message { continue }
+        editor.documents.comments.items[i].message = move message
+        changed.push(editor.documents.comments.items[i].anchor.buffer_id)
+    }
+    if changed.is_empty() { return false }
+    editor.documents.comments.epoch += 1
+    // A dialog has an animation of its own. The text behind it can wait.
+    if editor.dialogs.current_dialog.is_some() || workspace_active(editor) { return false }
+    changed.any { id => document_has_window(editor.screen, id) }
+}
+
+/// When the spinners turn on. None if there are none.
+priv fn inline_activity_deadline(inline: Inline) -> Option<u64> {
+    if inline.activity.running.len() == 0 { return .None }
+    .Some(inline.activity.since + (inline.activity.frame + 1) * red.ui.SPINNER_FRAME_INTERVAL_MS * 1_000_000)
+}
