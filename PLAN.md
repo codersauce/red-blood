@@ -783,7 +783,10 @@ Each phase adds what it finds.
 - A read-only preview isn't there after a crash. In Rust red it comes back as an editable "[No Name]".
 - The actions `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` are left out and say so. Nothing in Rust red uses the first three, and `DoPing` only sends the language server an empty search.
 - Ctrl-C during a counted repeat such as `50000.` stops after the current round. Rust red types the first key of every round that's left.
-- A named pipe is refused while the editor runs. Rust red waits until another program opens it, and freezes until then.
+- Text from the shell, as in `red <(git diff)`, never counts as changed on disk, because it can be read only once. Rust red can load an empty text instead (`BUGS.md`).
+- Pipes and sockets are refused, except for the shell's own, as in `red <(git diff)`. `:w!` writes into a pipe that a program is reading. The pinned Rust red waits until another program opens the pipe, and freezes until then. The next one does the same as the port (#588).
+- The current line keeps its background while suggestions or a hover preview are open. The pinned Rust red takes it away. The next one doesn't (#589).
+- Two names of the same file count as one, also if you may not read it. The pinned Rust red opens such files to compare them, so it takes them for two. The next one doesn't (#588).
 - "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
 - Quitting during `:update` also stops the update. It either hasn't touched the installed program by then or has already replaced it. In Rust red the update goes on after red has ended.
@@ -843,6 +846,7 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+- **A language server that stops reading** gets given up once more than 512 messages or 16 MiB wait, on top of what its pipe's writer already holds (as much again), and it has taken nothing for ten seconds: "… stopped reading messages". One that still takes a message now and then stays, however much is waiting. Rust red never keeps more than its limit. The editor goes on meanwhile. The pinned Rust red freezes. The newer one freezes for a second and then gives the server up.
 - Each start of a detached session has a recovery folder of its own. In the newer Rust red, all starts share one until it holds unsaved work. The message about `red --resume` is the same. The owner takes 32 connections at once, and any more wait. Rust red has no limit.
 - In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
@@ -856,7 +860,7 @@ From phase 7:
 - When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 - **Ending from outside:** after `kill`, a hangup or a closed window, red puts the terminal back, saves what's unsaved for `--resume` and stops its programs. It has five seconds, then the signal ends it. The exit status stays the signal's. Rust red ends at once (`BUGS.md`). The owner of a detached session still does that too.
 - **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
-- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`).
+- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`). A companion ends with its plugin, also when the plugin loads again, and `$cancel` ends a running call at once. In the pinned Rust red it goes on, and `$cancel` waits its turn. The next one does the same as the port (03064d0e2).
 
 From phase 10, language servers for agents:
 
