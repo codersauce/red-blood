@@ -1,0 +1,155 @@
+// Shows the agent's latest edit in place of the active window, as long as the conversation has the keys.
+// From src/editor/agent_follow.rs and paint_agent_preview in src/editor/rendering.rs.
+//
+// Only the picture changes. The preview is a copy of the active window that shows another buffer. It's prepared next to
+// the real windows and never becomes one, so the user's view, cursor and jumps stay as they are.
+namespace red.editor
+
+priv const AGENT_PANEL: str = "agent-conversation"
+priv const MIN_PREVIEW_WIDTH: u64 = 25
+priv const MIN_PREVIEW_HEIGHT: u64 = 4
+
+/// The window of the preview, before its title takes a row. None if there's nothing to show, or no room for it.
+priv fn agent_preview(editor: Editor) -> Option<red.editing.window.Window> {
+    if !editor.settings.config.agent.follow_tool_calls || editor.dialogs.current_dialog.is_some()
+        || workspace_active(editor) || !agent_panel_has_keys(editor.screen.panels) {
+        return .None
+    }
+    let .Some(target) = editor.agents.follow.current else { return .None }
+    let index = buffer_index(editor.documents, target.id)?
+    if editor.documents.buffers[index].revision() != target.revision { return .None }
+    let .Some(active) = editor.screen.window_manager.active_window() else { return .None }
+    if !editor.screen.window_manager.is_presented(active.id) || active.inner_width() < MIN_PREVIEW_WIDTH
+        || active.inner_height() < MIN_PREVIEW_HEIGHT {
+        return .None
+    }
+    let shown = active.to_owned()
+    shown.buffer_id = target.id
+    shown.active = false
+    shown.wrap = false
+    shown.cx = 0
+    shown.vleft = 0
+    shown.skipcol = 0
+    shown.vtop = target.anchor.saturating_sub(window_content_height(editor.documents, shown) / 3)
+    shown.cy = target.anchor - shown.vtop
+    .Some(move shown)
+}
+
+priv fn agent_panel_has_keys(panels: red.plugin.PanelManager) -> bool {
+    panels.focused_panel_id() is .Some(id) && id == AGENT_PANEL
+}
+
+/// Keeps room for a title, even if the window has no bar.
+priv fn below_preview_title(documents: Documents, move window: red.editing.window.Window) -> red.editing.window.Window {
+    if window_content_top(documents, window) == 0 {
+        window.position.y += 1
+        window.size.1 -= 1
+    }
+    move window
+}
+
+/// A click opens the file at that line, and the wheel moves the preview. Neither reaches the file underneath.
+/// None if the pointer is somewhere else.
+priv fn preview_mouse(
+    mut editor: Editor, pointer: tty.MouseEvent
+) -> Option<red.config.KeyAction> needs { red.filetype.Callback } {
+    let window = agent_preview(editor)?
+    if !window.contains_position(pointer.column.to_u64(), pointer.row.to_u64()) { return .None }
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[pane_buffer_index(editor.documents, window)]
+    match pointer.kind {
+        .Down(.Left) => {
+            let path = buffer.file.clone()?
+            let place = red.config.PluginLocation {
+                path, line: clicked_preview_line(mut editor, window, pointer.row.to_u64()), column: 0
+            }
+            editor.screen.panels.focus_editor()
+            .Some(.Single(.Files(.OpenLocation(move place, .Current))))
+        },
+        .ScrollUp | .ScrollDown => {
+            let step = editor.settings.config.mouse_scroll_lines ?? 3
+            let last = buffer.navigable_line_count().saturating_sub(1)
+            let anchor = preview_anchor(editor.agents.follow)
+            hold_preview_at(mut editor.agents.follow, if pointer.kind is .ScrollUp {
+                anchor.saturating_sub(step)
+            } else {
+                std.num.min(anchor.saturating_add(step), last)
+            })
+            .Some(.Single(.App(.Refresh)))
+        },
+        _ => .None,
+    }
+}
+
+/// The first row below the title is the first line, also if the window has no bar.
+priv fn clicked_preview_line(
+    mut editor: Editor, window: red.editing.window.Window, row: u64
+) -> u64 needs { red.filetype.Callback } {
+    let anchor = preview_anchor(editor.agents.follow)
+    let top = window.position.y + std.num.max(window_content_top(editor.documents, window), 1)
+    if row < top { return anchor }
+    let rows = prepared_rows(
+        editor.markdown, window, editor.documents.buffers[pane_buffer_index(editor.documents, window)]
+    )
+    let layout = layout_for_window(
+        editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout, window, rows
+    )
+    if layout.row(row - top) is .Some(segment) { segment.line } else { anchor }
+}
+
+priv fn preview_anchor(follow: Follow) -> u64 {
+    if follow.current is .Some(target) { target.anchor } else { 0 }
+}
+
+/// From now on the preview only moves when the user moves it, or with the next edit.
+priv fn hold_preview_at(mut follow: Follow, line: u64) {
+    if follow.current.take() is .Some(target) {
+        target.anchor = line
+        follow.current = .Some(move target)
+    }
+    follow.start = .None
+    follow.frame = LAST_FOLLOW_FRAME
+}
+
+/// Alt-q asks about the change, and Alt-j and Alt-k go to the next and the previous changed place. False if the key
+/// isn't for the preview.
+priv fn preview_key(
+    mut editor: Editor, code: tty.KeyCode, now: u64
+) -> bool needs { red.editing.AreaEditServices } {
+    let .Some(window) = agent_preview(editor) else { return false }
+    let .Some(target) = editor.agents.follow.current.clone() else { return false }
+    match code {
+        .Char('q') => ask_about_preview(mut editor, target, now),
+        .Char('j' | 'k') => {
+            let next = if code is .Char('j') { change_after(target) } else { change_before(target) }
+            let last = editor.documents.buffers[pane_buffer_index(editor.documents, window)].last_navigable_line()
+            let line = if next is .Some(line) { std.num.min(line, last) } else { target.anchor }
+            hold_preview_at(mut editor.agents.follow, line)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// After the last place comes the first one again.
+priv fn change_after(target: FollowTarget) -> Option<u64> {
+    for line in target.lines { if line.start > target.anchor { return .Some(line.start) } }
+    if target.lines.is_empty() { .None } else { .Some(target.lines[0].start) }
+}
+
+priv fn change_before(target: FollowTarget) -> Option<u64> {
+    for i in 0..target.lines.len() {
+        let line = target.lines[target.lines.len() - 1 - i]
+        if line.start < target.anchor { return .Some(line.start) }
+    }
+    if target.lines.is_empty() { .None } else { .Some(target.lines[target.lines.len() - 1].start) }
+}
+
+/// Starts a question in the composer, unless the user has begun one.
+priv fn ask_about_preview(
+    mut editor: Editor, target: FollowTarget, now: u64
+) needs { red.editing.AreaEditServices } {
+    let question = "About ${target.name} at line ${target.anchor + 1}: "
+    if (try editor.screen.panels.load_text_panel_draft(AGENT_PANEL, question, .None)) is .Ok(.Loaded) { return }
+    let kept = "Current draft kept. Clear it before asking about this change."
+    set_quiet_message(mut editor.notifications, .Some(kept), now)
+}
