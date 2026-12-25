@@ -2,7 +2,18 @@
 
 On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing.
+**Ready to merge:** nothing yet. The next PR of `phase-7-programs` has the last checks of phase 7.
+
+**What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
+
+- **The 12 bundled plugins of this phase run,** and all 124 calls and 28 events that don't belong to agents have a recording from Rust red, or a check that also passes with Rust red. The last 17 calls and one event came with `rare.jsonl` (16 sessions) and `plugin_programs` in `tools/check-editor`.
+- **Session files with plugins turned on:** 22 of 24 random sessions leave the same files (`tools/compare-sessions --plugins`). Seeds 9 and 17 differ in the end of the `>` mark by one character, also without plugins.
+- **`RED_PERF` shows what plugins cost,** with the labels of Rust red. Before, red's own benchmark for the Git screen couldn't run with the port. The time for drawing panels is a part of `render:prepare`.
+- **Speed, measured with a load of 20 to 40, both editors in turns:**
+  - A callback after moving the cursor takes at most 1.0 ms for 95 of 100 (Rust red: 1.2). The limit is 4 ms. In red's benchmark for the Git screen it's 0.15 ms (Rust red: 0.47).
+  - Starting with all plugins takes 86 ms with a text file (Rust red: 77). That's 11% more, and the limit is 25%. Loading the plugins takes 26 ms of that (Rust red: 14), because Rust red loads them side by side and the port one after the other. A Lua state must stay on its thread here, so changing that would be a new design.
+  - **With a Rust file the start is over the limit:** 100 to 109 ms (Rust red: 77 to 79), because `render:prepare` of the first frame takes 15 to 20 ms. With a text file it takes 0.1 ms, so it's probably the highlighting. That's not phase 7. The second session knows.
+- **Still to do:** the calls and events of agents, which belong to phase 10.
 
 **Merged into `main`:**
 
@@ -24,7 +35,9 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-Nothing at the moment. Everything from PR #17 is on `main`.
+- `red/plugin`: `runtime/{timing,host,reload,companions}`, `registry/{events,commands}`
+- `red/editor`: `plugins/background.blood`, `plugin_recordings/`, and one line in `run_loop.blood` that lends the plugins red's timer
+- `tools/{check-editor,compare-sessions,time-plugins}`, `tools/recorder/record-editor-plugins`, `red/fixtures/plugins/{rare,configs}`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
@@ -113,7 +126,6 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.
 - Full checks on a05ddaf, on top of `main` at fa739a3, on macOS and Linux: check, lint and build pass, and 2,870 of 2,876 tests in `red` (one more only runs on Linux). In `red/plugin` 668 of 672 pass. The other four run `red plugin test` or `try` and need the editor without a screen. In `red/editor` two tests count the recordings and don't know the new ones of dialogs and the prompt yet. The same recordings stop `tools/play-recordings` at 41 of 348, on `main` as well, because their code is being written. All other packages pass.
-- **What the editor has to do for panels:** measure the time of `panel:paint` around drawing, as `editor.rs` does with the others. The panels have no access to its trace.
 - **Not recorded:** a plugin whose state can't be exported after it changed its own tables, and copied files' times and attributes. Folders with names that aren't UTF-8 can't be deleted with their contents, and modules behind links with such names are refused.
 
 ## The split
