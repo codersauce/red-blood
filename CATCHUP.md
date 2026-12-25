@@ -140,7 +140,7 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W39 | e139aa0c2 (#618) | Flare asks the current Sonnet or Sol, or the model in `flare_model` under `[agent]`. If red can't use the first answer, it asks once more. | with W34 | the setting is on `stuck-server` (f603901b). The rest is a part of W34 |
 | W40 | 61a8e0b51 (#617) | Red picks files and repositories only on this computer, or on the network share that the project is on: pictures, links, Git's status, file lists and the agents' tools (`src/local_paths.rs`, with a file walk of its own in `src/local_walk.rs`). | `red/system/`, `red/editor/markdown/`, `red/ui/file_picker` and others | Port core, on `local-paths` |
 | W41 | 0021e85f3 (#621) | Escape cancels a count, whatever else it does. In Normal and Visual mode, Ctrl-[ and Ctrl-C count as Escape if they have no mapping. In Visual mode, Escape after a register also ends the selection. | `red/editor/file_vim/`, `red/editor/input/` | the pin and W32. Port core, on `escape-count`. The recordings that this changes get a commit of their own |
-| W42 | 98d2961a6 (#619) | `:blood` paints a moving fluid over the page and switches to a new theme, Blood, until it's used again. A new action (`ToggleBloodMode`), an entry in the palette and `themes/blood.json`. About 900 lines without tests. While it moves, red waits 3 ms for a key instead of 10. | new, `red/commands/command_palette/`, `red/assets/bundled/`, drawing of a frame | Port plugins. If it isn't ported when the pin moves, the lists with the action, the entry and the theme are a known difference |
+| W42 | 98d2961a6 (#619) | `:blood` paints a moving fluid over the page and switches to a new theme, Blood, until it's used again. A new action (`ToggleBloodMode`), an entry in the palette and `themes/blood.json`. About 900 lines without tests. While it moves, red waits 3 ms for a key instead of 10. | new, `red/commands/command_palette/`, `red/assets/bundled/`, drawing of a frame | Port plugins or Port syntax, not settled yet. If it isn't ported when the pin moves, the lists with the action, the entry and the theme are a known difference |
 | W43 | 1fee481a7 (#622) | Claude Code works in the worktrees of a repository that the user trusts (`src/claude/trust.rs`). | `red/providers/claude/` | Port agents |
 | W44 | #623, not merged yet | Suggestions after `.`, and red asks a server again after "content modified". | `red/editor/completion/`, `red/lsp/` | Port core, once it's merged. **The pin comes after it** |
 
@@ -234,6 +234,12 @@ Expected from the code, not measured. The real list comes from recording with th
 
 ## When the pin moves
 
+- **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
+    - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
+    - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.
+    - If a recording would go missing, its recorder names it, keeps the old file and fails (607aa778). `RED_DROP=yes` allows it, but only after a look at the reason.
+    - `record-as-keys` comes last, because it changes recordings that are there. `record-damaged-packages` and `record-damaged-language-packs` go away with the pin.
+- **Commits:** the ordinary changes, the 33 rows of `sessions.jsonl` (W38), Escape after a count (W41) and the lists with `:blood` (W42) get a commit each. The user approves changes to shared recordings first.
 - **Merge:** `catch-up`, `syntax-after-pin` (b8b1c0c6), `pin-config` (2e29f802) and `symbols-after-pin` (179a881b).
 - **Wire numbers** in `red/config/action` move up by one from 303 on, because of `:LspRestart`.
 - **Record again,** besides the shared recordings: `red/editor/fixtures/agent_servers.jsonl` (30 of its 278 rows differ after W4, unchecked behind the first difference), `lsp_symbols_document` in `red/fixtures/plugins/servers.jsonl`, and the `api describe`, `check` and `example` commands in `author.jsonl` that name `lsp_symbols.lua`. `tools/recorder/record-author --newer` does the last.
