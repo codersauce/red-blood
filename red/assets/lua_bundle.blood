@@ -1,0 +1,115 @@
+// Eject a Lua entry and its module closure from src/assets/lua_bundle.rs.
+// Prepare the files before replacing a user file, and restore previous
+// contents on a failed rename.
+namespace red.assets
+
+priv struct LuaFile {
+    priv relative: std.path.OsPath
+    priv contents: Vec<u8>
+}
+
+priv fn eject_lua(
+    mut bundled: Bundled,
+    source: ResolvedRuntimeAsset,
+    target: std.path.OsPath,
+    force: bool
+) needs { Data, red.assets.plugin_manifest.Publishing } fails { Error } {
+    let .Some(parent) = target.parent() else { fail Error { message: "missing plugins directory" } }
+    let directory = std.path.OsPath.from_bytes(parent)
+    let entry = std.path.OsPath.from_str(source.file)
+    let assert .Some(modules) = entry.with_extension_str("")
+    let files: Vec<LuaFile> = []
+    if source.path() is .Some(path) {
+        let .Some(root) = path.parent() else { fail Error { message: "plugin has no parent" } }
+        let base = std.path.OsPath.from_bytes(root)
+        if (try std.sys.Fs.stat_follow_os(base.join_path(modules))).is_ok() {
+            collect_lua(mut files, base, modules)?
+        }
+    } else {
+        embedded_lua(mut files, mut bundled, modules)
+    }
+
+    // Publish the entrypoint last.
+    files.sort_by { a, b => lua_path_order(a.relative.view_of(), b.relative.view_of()) }
+    let contents = source.read_to_string()?
+    files.push(LuaFile { relative: entry, contents: std.bytes.of_str(contents) })
+
+    create_asset_directory(directory) catch { error => fail asset_io_error(error) }
+    red.system.publication.transaction<()>(directory, { tx =>
+        try publish_lua(mut tx, directory, files, force)
+    }) catch { error => fail Error { message: error.message } }
+}
+
+priv fn embedded_lua(
+    mut files: Vec<LuaFile>,
+    mut bundled: Bundled,
+    modules: std.path.OsPath
+) needs { Data } {
+    let folder = embedded_path(.Plugin, modules.to_str_lossy())
+    for file in bundled.index.list(folder) {
+        let relative = std.path.OsPath.from_str(file.path()[PLUGINS.len() + 1..])
+        if relative.extension() is .Some(ext) && ext.eq("lua") {
+            let contents = bundled.cache.read(file).bytes().to_vec()
+            files.push(LuaFile { relative, contents })
+        }
+    }
+}
+
+priv fn collect_lua(
+    mut files: Vec<LuaFile>,
+    base: std.path.OsPath,
+    relative: std.path.OsPath
+) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let path = base.join_path(relative)
+    if (try std.sys.Fs.stat_os(path)) is .Ok(metadata) && metadata.kind == .Symlink {
+        fail Error { message: "cannot eject a symlink: ${path.to_str_lossy()}" }
+    }
+    if (try std.sys.Fs.stat_follow_os(path)) is .Ok(metadata) && metadata.kind == .Dir {
+        for child in asset_children(path)? {
+            collect_lua(mut files, base, relative.join_path(child))?
+        }
+    } else if path.extension() is .Some(ext) && ext.eq("lua") {
+        let contents = std.sys.Fs.read_os(path) catch { error => fail asset_io_error(error) }
+        files.push(LuaFile { relative: relative.clone(), contents })
+    }
+}
+
+// Rust's BTreeMap<PathBuf, _> compares one component at a time.
+// At the first difference a separator ends a shorter component.
+priv fn lua_path_order(a: [u8], b: [u8]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] == b[i] { continue }
+        if a[i] == '/' { return .Less }
+        if b[i] == '/' { return .Greater }
+        return a[i].cmp(b[i])
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn publish_lua(
+    mut tx: red.system.publication.Publication,
+    directory: std.path.OsPath,
+    files: [LuaFile],
+    force: bool
+) needs { red.assets.plugin_manifest.Publishing } fails { red.system.publication.Error } {
+    for file in files {
+        let path = directory.clone()
+        let relative = file.relative.view_of()
+        let start: u64 = 0
+        for i in 0..relative.len() {
+            if relative[i] == '/' {
+                path.push(relative[start..i])
+                tx.directory(path)?
+                start = i + 1
+            }
+        }
+        path.push(relative[start..])
+        let original = red.system.publication.read_optional_regular_file(path)?
+        if !force && original.is_some() {
+            fail red.system.publication.Error {
+                message: "${path.to_str_lossy()} exists; use --eject-force to overwrite"
+            }
+        }
+        tx.write(path, move original, file.contents)?
+    }
+}

@@ -1,0 +1,153 @@
+// Exclusive installation claim, sibling staging and atomic publication from src/update.rs.
+namespace red.update
+
+priv linear struct ManagedInstall {
+    priv identity: std.os.Fd
+    priv lock: red.system.private_storage.WorkspaceLock
+}
+
+priv const CHANGED: str = "the managed Red executable changed during the update; retry"
+
+priv fn acquire(executable: std.path.OsPath) -> ManagedInstall needs { std.sys.Fs } fails { Error } {
+    validate_receipt(executable)?
+    let identity = red.system.private_storage.open_regular(executable, "Red executable") catch {
+        _ => fail problem("could not identify ${executable.to_str_lossy()}")
+    }
+    errdefer std.sys.Fs.close_quiet(move identity)
+    let parent = installation_directory(executable)?
+    let file = open_lock(parent, .ReadWriteNoFollow)?
+    let claim = red.system.private_storage.WorkspaceLock.try_lock_file(move file) catch {
+        _ => fail problem("could not lock the managed Red installation")
+    }
+    let .Some(lock) = claim else {
+        fail Error { message: "another Red update or detached session is active", deferred: true }
+    }
+    errdefer unlock(move lock)
+    write_test(parent)?
+    ManagedInstall { identity: move identity, lock: move lock }
+}
+
+priv fn release_install(move managed: ManagedInstall) needs { std.sys.Fs } {
+    let ManagedInstall { identity, lock } = move managed
+    unlock(move lock)
+    std.sys.Fs.close_quiet(move identity)
+}
+
+priv fn unlock(move lock: red.system.private_storage.WorkspaceLock) needs { std.sys.Fs } {
+    // release also closes the descriptor when explicit unlocking fails.
+    let _ = (try red.system.private_storage.WorkspaceLock.release(move lock)).is_ok()
+}
+
+priv fn revalidate(
+    managed: ManagedInstall,
+    executable: std.path.OsPath,
+    running: semver.Version
+) needs { std.sys.Fs, Validation } fails { Error } {
+    let current = red.system.private_storage.open_regular(executable, "Red executable") catch {
+        _ => fail problem("the managed Red executable disappeared during the update")
+    }
+    defer std.sys.Fs.close_quiet(move current)
+    let original = std.sys.Fs.stat_fd(managed.identity) catch { error => fail io_error(error) }
+    let now = std.sys.Fs.stat_fd(current) catch { error => fail io_error(error) }
+    if original.file_id().is_none() || original.file_id() != now.file_id() { fail problem(CHANGED) }
+    if executable_version(executable)? != running { fail problem(CHANGED) }
+}
+
+priv fn temporary_path(
+    parent: std.path.OsPath,
+    prefix: str,
+    suffix: str
+) -> std.path.OsPath needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+    parent.join_str("$prefix$pid.$nonce$suffix")
+}
+
+priv fn write_test(parent: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    let path = temporary_path(parent, ".red.update-write-test.", "")
+    let file = std.sys.Fs.open_mode_os(path, .CreateNew, 0o600) catch {
+        _ => fail problem("Red installation is not writable: ${parent.to_str_lossy()}")
+    }
+    std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.remove_os(path) catch { error => fail io_error(error) }
+}
+
+priv fn stage_binary(
+    archive: [u8],
+    installed: std.path.OsPath
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    let parent = installation_directory(installed)?
+    let suffix = if std.os.windows() { ".exe" } else { "" }
+    let path = temporary_path(parent, ".red.update.", suffix)
+    let file = std.sys.Fs.open_mode_os(path, .CreateNew, 0o600) catch {
+        _ => fail problem("could not stage the Red update beside the installation")
+    }
+    errdefer remove_staged(path)
+    errdefer std.sys.Fs.close_quiet(move file)
+    extract_binary(archive, file)?
+    std.sys.Fs.sync(file, .Stable) catch { error => fail io_error(error) }
+    let stat = std.sys.Fs.stat_follow_os(installed) catch { error => fail io_error(error) }
+    std.sys.set_file_mode(file, stat.mode.to_u32()) catch { error => fail io_error(error) }
+    std.sys.Fs.close_quiet(move file)
+    path
+}
+
+priv fn remove_staged(path: std.path.OsPath) needs { std.sys.Fs } {
+    // Like TempPath::drop, only clean up a name that this attempt created.
+    let _ = (try std.sys.Fs.remove_os(path)).is_ok()
+}
+
+priv fn replace_binary(
+    installed: std.path.OsPath,
+    staged: std.path.OsPath
+) needs { std.sys.Fs } fails { Error } {
+    if std.os.windows() { return replace_with_recovery(installed, staged)? }
+    std.sys.Fs.rename_os(staged, installed) catch { _ => fail problem("could not replace the Red executable") }
+}
+
+// Blood has no self_replace helper. Use the filesystem's atomic replacement,
+// retaining the synced recovery copy if Windows refuses to replace a live image.
+priv fn replace_with_recovery(
+    installed: std.path.OsPath,
+    staged: std.path.OsPath
+) needs { std.sys.Fs } fails { Error } {
+    let parent = installation_directory(installed)?
+    let recovery = parent.join_str(".red-update-recovery.exe")
+    let name = recovery.to_str_lossy()
+    if (try std.sys.Fs.stat_os(recovery)).is_ok() {
+        fail problem("a previous recovery copy remains at $name; preserve it and rerun the installer")
+    }
+    copy_recovery(installed, recovery) catch { _ => fail problem("could not create the Red recovery copy") }
+    std.sys.Fs.rename_os(staged, installed) catch {
+        error => {
+            if (try std.sys.Fs.stat_follow_os(installed)).is_err() {
+                let reason = red.system.utils.io_message(error.kind)
+                copy_recovery(recovery, installed) catch {
+                    _ => fail problem("replacement failed ($reason); automatic recovery also failed; restore $name manually")
+                }
+            }
+            fail problem("could not replace Red; recovery copy retained at $name")
+        }
+    }
+    std.sys.Fs.remove_os(recovery) catch {
+        _ => fail problem("Red was updated but its recovery copy could not be removed")
+    }
+}
+
+priv fn copy_recovery(
+    source: std.path.OsPath,
+    destination: std.path.OsPath
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open_os(source, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open_mode_os(destination, .CreateNew, 0o600)?
+    errdefer remove_staged(destination)
+    defer std.sys.Fs.close_quiet(move output)
+    let block = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(input, mut block, BLOCK_BYTES)? != 0 {
+        std.sys.Fs.write_all(output, block)?
+        block.clear()
+    }
+    std.sys.Fs.sync(output, .Stable)?
+    let stat = std.sys.Fs.stat_fd(input)?
+    std.sys.set_file_mode(output, stat.mode.to_u32())?
+}

@@ -1,2 +1,107 @@
-/// Updates
+// Terminal updater entry points and installation order from src/update.rs.
+// The command-line child runner supplies blocking calls in place of Tokio.
 namespace red.update
+
+/// Prefix of `red update --auto` output when installation was postponed.
+pub const DEFERRED_PREFIX: str = "Update deferred:"
+/// Prefix of update output announcing a newer release that wasn't installed.
+pub const AVAILABLE_PREFIX: str = "Update available:"
+/// Prefix of update output after a newer release replaced the executable.
+pub const INSTALLED_PREFIX: str = "Updated Red"
+
+priv const NO_RELEASES: str = "This version of Red has no releases to update from yet."
+// red.editor.RED_VERSION lives in a package that depends on this one.
+pub const VERSION: str = "0.17.0"
+
+@derive(Show)
+pub struct Error {
+    pub message: str
+    /// Another update or detached owner can clear this condition on its own.
+    pub deferred: bool = false
+}
+
+pub bundle Updater = {
+    std.sys.Env, std.sys.Clock, red.system.executable.Native,
+    red.session.ipc.Endpoint, red.system.children.Programs, minisign.Monocypher
+}
+
+/// Without any, nobody has to look for them.
+pub fn has_releases() -> bool { OFFICIAL_RELEASES.is_some() }
+
+/// Reports whether the designated latest stable Red release is newer.
+pub fn check() -> str needs { red.system.children.Programs } fails { Error } {
+    let .Some(source) = OFFICIAL_RELEASES else { return NO_RELEASES }
+    provide { ReleaseDownloads } { check_from(source)? }
+}
+
+/// Downloads, verifies, validates, and installs the designated latest stable release.
+pub fn install() -> str needs { Updater } fails { Error } {
+    let .Some(source) = OFFICIAL_RELEASES else { return NO_RELEASES }
+    let running = running_version()?
+    let executable = canonical_executable()?
+    provide { ReleaseDownloads } {
+        install_from(executable, running, source, red.config.Config.path("run"))?
+    }
+}
+
+/// Installs unattended when the standalone updater owns this executable.
+/// Package-manager and source builds only check. Transient locks defer installation.
+pub fn automatic() -> str needs { Updater } fails { Error } {
+    if OFFICIAL_RELEASES.is_none() { return NO_RELEASES }
+    let executable = canonical_executable()?
+    if (try validate_receipt(executable)).is_err() { return check()? }
+    install() catch {
+        error => {
+            if error.deferred { return "$DEFERRED_PREFIX ${error.message}" }
+            fail error
+        }
+    }
+}
+
+priv fn check_from(source: ReleaseSource) -> str needs { Network } fails { Error } {
+    let current = running_version()?
+    let .Some(candidate) = latest_candidate(current, source)? else { return "Red $VERSION is up to date." }
+    "$AVAILABLE_PREFIX Red ${candidate.version.to_str()} (installed $VERSION). Run `red update`."
+}
+
+priv fn install_from(
+    executable: std.path.OsPath,
+    running: semver.Version,
+    source: ReleaseSource,
+    session_directory: std.path.OsPath
+) -> str needs { Network, Validation, red.session.ipc.Endpoint, minisign.Monocypher } fails { Error } {
+    let managed = acquire(executable)?
+    defer release_install(move managed)
+    let installed = executable_version(executable)?
+    if installed != running {
+        fail problem("Red changed on disk after this process started; relaunch and retry")
+    }
+    ensure_no_detached_owner(session_directory)?
+
+    let .Some(candidate) = latest_candidate(installed, source)? else {
+        return "Red ${installed.to_str()} is already up to date."
+    }
+    let archive = verified_archive(candidate, source)?
+    let staged = stage_binary(archive, executable)?
+    errdefer remove_staged(staged)
+    validate_candidate(staged, candidate.version)?
+
+    revalidate(managed, executable, running)?
+    ensure_no_detached_owner(session_directory)?
+    replace_binary(executable, staged)?
+    "$INSTALLED_PREFIX ${installed.to_str()} to ${candidate.version.to_str()} at ${executable.to_str_lossy()}. New sessions will use it."
+}
+
+priv fn ensure_no_detached_owner(directory: std.path.OsPath) needs { red.session.ipc.Endpoint } fails { Error } {
+    if std.os.windows() { return }
+    let active = red.session.ipc.any_session_active(directory) catch { error => fail problem(error.message) }
+    if active {
+        fail Error { message: "a detached Red session is active; save and stop it before updating", deferred: true }
+    }
+}
+
+priv fn problem(message: str) -> Error { Error { message: message.clone() } }
+
+priv fn running_version() -> semver.Version fails { Error } {
+    semver.Version.parse(VERSION) catch { _ => fail problem("Red version output was not SemVer") }
+}
