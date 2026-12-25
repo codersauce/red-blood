@@ -2,14 +2,15 @@
 
 On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** nothing yet. PR #8 (`phase-7-packages`) waits for PR #9. Then I merge `main` and push once.
+**Ready to merge:** PR #8 (`phase-7-packages`), once its CI run is green. It has `main` at 4e2e5ad1.
 
-- Its first run failed in nine recorded sessions. Eight of them had the same cause: Rust red hashes the computer's platform into the keys of `language-tools.json`, and the recordings come from a Mac. The replay makes those keys again for the computer that it runs on, and still compares them exactly. That's in 2e1b8993, which I push together with the merge of PR #9.
-- The ninth was `native_install`. The replay now leaves the system's own words out of one message there, see "Decided overnight". That's in 795cefed. All 47 sessions pass on this Mac.
+- **Its first run failed in nine recorded sessions, and all pass now.** Eight had the same cause: Rust red hashes the computer's platform into the keys of `language-tools.json`, and the recordings come from a Mac. The replay makes those keys again for the computer that it runs on, and still compares them exactly (2e1b8993). The ninth was `native_install`, see "Decided overnight" (795cefed).
+- **A mistake of mine is fixed that was never on `main`:** two reds that started at the same moment could fail to get a lock on macOS (8a43b795). A test with two threads covers it.
+- **The hint about a missing server opens the screens for language tools,** and so does `i` in `:messages`.
 
 **Merged into `main`:** all of `phase-7` (PR #2, 5ead1e21): panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
-**In PR #8,** on top of `main` at 2c940442:
+**In PR #8,** on top of `main` at 4e2e5ad1:
 
 - **The screens of the package manager and of the language tools.** Ada's seven findings are fixed. All 47 recorded sessions match Rust red in every step, with one exception for the system's own words.
 - **What plugins ask of language servers:** symbols, references, inlay hints, and the four plain actions such as hover. All 24 recorded sessions match, with 939 steps. Ada's seven findings are fixed.
@@ -27,20 +28,21 @@ On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session own
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`. Everything from `phase-7` is on `main`, so its files are free again.
 
 - **New in `red/editor`:** `plugin_manager/`, `package_actions/`, `pack_tools/`
-- **A few lines each in `red/editor`:** `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices,host_tests}.blood`, `plugin_recordings/`, `recordings/suite.blood`
+- **A few lines each in `red/editor`:** `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices,host_tests}.blood`, `plugin_recordings/`, `recordings/suite.blood`, `notifications/{commands,tools}.blood`
 - **On `phase-7-rest`:** `plugins/session_data.blood` (new), `state/sessions.blood`, `red/onboarding/preferences/storage.blood`, then a line each in `session/revisions.blood` and `red/startup.blood`
-- **Elsewhere:** `red/plugin/`, and `red/system/private_storage.blood`, where a lock is opened inside its folder now
+- **Elsewhere:** `red/plugin/`, and `red/system/private_storage.blood`, where a lock is opened inside its folder now, with `file_io.blood` and `save/settings.blood`
 - **For calls to language servers:** new `plugins/{server_requests,server_answers}.blood` and `red/plugin/calls/language.blood`, and a few lines in `language_servers/{documents,requests}.blood`, `lookups/state.blood`, `plugins/{requests,background}.blood`, `recordings/{servers,suite,play}.blood`, `file_vim/{apply,commands}.blood` and `events/finish.blood`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
 ## For the other sessions
 
-- **Second:** `setup_language_server` in `pack_tools/setup.blood` is what your hint can call. The package screens call your `reload_languages`.
 - **Second:** the port opens native grammars with `RTLD_NOW`, Rust red with `RTLD_LAZY` (seen in `native_install`). A grammar that lacks a function is refused at once here, and in Rust red only fails when the function is called.
 - **Fourth:** `state/pickers.blood` and `plugins/{dialogs,requests}.blood` are yours for the composer.
 
 ## For the morning
+
+- **A damaged package stops red 0.17.0 from starting,** also `red --resume`, and even if the package is disabled. `red plugin remove ID` helps. At the top of `BUGS.md`, confirmed with your installed version.
 
 - **363 of Git's file monitors run on this Mac and use 1.9 GB of memory.** Your Git settings switch them on for every repository, and each one keeps running until its folder is deleted. Most belong to repositories and worktrees in `~/code`, a few to temporary folders of Claude sessions. I didn't stop any. `git fsmonitor--daemon stop` in a repository ends its monitor.
 
