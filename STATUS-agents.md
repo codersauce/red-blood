@@ -71,7 +71,9 @@ The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, 
 2. The live test with Claude Code, once the user has answered the question below.
 3. Then "Agents" leaves `red/config/later.blood`, in a commit of its own.
 4. Measure keys with drawing in a file with many notes (`ssh m3pro port/run --alone`). For every key red computes the lines of all notes several times, as Rust red does. The walk 61 needs 0.9 seconds of CPU for that, the others 0.1 to 0.4.
-5. From `CATCHUP.md`: W25 and W33 after the pin, and what's left of W11 and W19. Port plugins takes W16, W17 and W18.
+5. From `CATCHUP.md`:
+   - **W19:** the check is on `phase-10-claude-trust` (3d31afe4). The corrected jump targets wait for the pin on the branch `agents-after-pin` (26834718), because they change a recorded change summary, `["b\né\r\nc\rend", …]`. It has to be recorded again with the pin.
+   - **W25, W33** and my part of **W11** wait for the pin and aren't started. Port plugins takes W16, W17 and W18.
 
 ## The live test with the real programs
 
@@ -184,6 +186,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | A place that follows an edit remembers its request | Port core's review: with a changed list, an index could have moved the wrong one. | this PR |
 | Claude Code's question runs between two turns of the main loop, not in the middle of a request | Only the loop can give the terminal away, as for Ctrl-Z. Nothing else happens between the two. | 85378962 |
 | If several conversations wait, one yes counts for all in that folder | red looks again before each. In Rust red the requests come one after the other, so it's the same. | 85378962 |
+| The history of a saved session may have other jump targets than red computes, only not another number of them | W19, from red 4821cc381. Ahead of the pin, because otherwise the corrected version would refuse sessions of the beta. No recording changes. | 3d31afe4 |
 
 ## Rules for the editor's part
 
