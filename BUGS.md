@@ -43,6 +43,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed in both editors by the same session. A file that exists isn't overwritten.
 - **The port** does the same, until you decide otherwise.
 
+### red 0.17.0: Ctrl-C during a long repeat types stray letters
+
+- **Where:** `src/editor/file_vim/apply.rs:39` and `src/editor.rs:12806`. Ctrl-C ends the current round of a counted `.`, but not the count itself. Every round that's left still plays its first key.
+- **What happens:** type `ix Escape`, then `50000.`, and press Ctrl-C after a second. 1,659 rounds were done, and red then put 48,341 stray `i`s into the text. It also took 7 more seconds.
+- **Status:** confirmed with the release build, twice.
+- **Until it's fixed:** press `u` after such a Ctrl-C, and look at the text before you save.
+- **Fix:** leave the count's loop when the replay is cancelled, as the loop of a macro does.
+- **The port** stops at once and keeps the rounds that were done.
+
 ### red 0.17.0: typing in front of a block changes only its first line
 
 - **What happens:** `Ctrl-v jj I X Escape` should write "X" in front of three lines. If the list of suggestions opens meanwhile, as it does by default, only the first line gets it. The cause is the bug below, "after a list was open, arrow keys and Delete do nothing until you leave Insert".
@@ -406,7 +415,7 @@ Read in the code by Ada, not tried in red.
 - **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
 - **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
 - **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
-- **The port** will do the same once `phase-7-rest` is on `main`. Until then it doesn't bring plugin data back at all. Found by Ada in the review `plugins-review-session-data`.
+- **The port** does the same. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: an empty preview can be edited
 

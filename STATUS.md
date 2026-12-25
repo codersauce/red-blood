@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at half past 10 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at half past 11 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -14,14 +14,14 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8, 10 and 11 are merged. Next is what's left of phase 9 and the merge queue |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 12 are merged. Next is what's left of phase 9 and the merge queue |
 | Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. W20 and the outdated start message are in review. Next are B27, B22, B30, B31, A8, B1, B24, half of B23 and B32 |
-| Port plugins | `phase-7-packages` is merged. B28 comes with `phase-7-rest` |
+| Port plugins | `phase-7-packages` and B28 are merged. Next: red ends in order after a hangup or `kill` |
 | Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too. Next is Copilot |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
-**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". `:update` came after it, with `red update`, `--self-check`, `--agent-check`, `--runtime-files` and `--eject`. Ada reviewed `:update`. Only `--no-typecheck` still says "not ported yet".
+**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". `:update` came after it, with `red update`, `--self-check`, `--agent-check`, `--runtime-files` and `--eject`. Ada reviewed `:update`. `--no-typecheck` and `red husk` say that this version has no Husk.
 
 - `red/update/` (new), `red/editor/{red_update,self_check}.blood` (new), `red/assets/{runtime_files,lua_bundle}.blood` (new), `red/cli/runtime_files.blood` (new), `red/{cli,utilities,program,program_sessions}.blood`
 - `red/session/journal/append.blood`, `red/editor/session/journal.blood` and `red/editor/service_background.blood` for B19
@@ -119,6 +119,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`:update` never installs a release of Rust red over the port.** It says "This version of Red has no releases to update from yet.", and nothing looks for updates once a day. Where the port's own releases will come from is a question for you, below. Commits dbc795bf and bf1e384e.
 - **A damaged note about the last daily check counts as expired.** Rust red never checks again after one. Commit bf1e384e.
 - **`--self-check` leaves the settings alone.** The port copies Rust red's settings on its first start, but not for this check, because an update runs it in a program that isn't installed yet. Commit 855bb925.
+- **Ctrl-C during a counted repeat such as `50000.` stops at once** and keeps the finished rounds. Before, the port didn't react at all. Rust red does, but then types the first key of every round that's left, 48,341 stray letters in my test (`BUGS.md`). The terminal's layer now answers whether Ctrl-C was pressed (`Interrupts` in `red/editor/state/services.blood`), and keeps every other key for later. Commit 5351c952.
 - **Named pipes and "Overwrite" work differently from Rust red,** because copying it would freeze the editor or lose somebody's text (`BUGS.md`). The port refuses a named pipe while it runs, for opening, reloading and saving, also with `:w!`. And if a file changed again while `:diffdisk` was open, "Overwrite" shows the new difference and asks once more. That also holds for a played macro and a repeat. Commits 42eeade0 and 7ee58376. Ada's review of it was stopped by OpenAI's security filter, so I checked it myself, and nobody else has read it yet.
 
 ## New bugs in your installed red
