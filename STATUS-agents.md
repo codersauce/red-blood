@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `phase-10-inline` (PR 28) and `speed-28` (PR 29). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 12:05.
+On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `phase-10-inline` (PR 28) and `speed-28` (PR 29). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 13:10.
 
-**Ready to merge:** the PR of `phase-10-inline` (parts 17 and 18), its last commit, once its run is green. On this Mac: `check` passes, and so do the 1,190 tests of the folders around it (run before PR 26 came in, which has no file in common). Three of them only passed when run on their own: one ran into the time limit of the recordings, and two can't run in the background of a shell, which switches off Ctrl-C. Parts 1 to 16 are on `main`.
+**Ready to merge:** nothing right now. Parts 1 to 18 are on `main` (PR 28 came with PR 27, 3ab63958). Part 19 follows after PR 29: this branch gets `main` merged in then, and the commit goes to Port core.
 
 **What it has:**
 
@@ -10,12 +10,14 @@ On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `pha
 - **Part 18, asking the agent about a few lines:** prompts, answers as notes or edits, wider proposals, going on with a question, undo and review, the history, and what an agent did for a request. Compared with Rust red in 91 walks with more than 5,600 steps. Four tests go through the real side of Codex with a scripted program.
 - **In the language servers for agents (Port syntax's part):** a rename by an agent is in the history of its request too.
 
-**In work, after PR 29:** the history of inline requests in a saved session (part 19).
+**Written, waits for PR 29:** the history of inline requests in a saved session (part 19).
 
 - `red.session` uses the type and the checks of `red.agent`, and its own copies are gone. Both refused the same 13,384 of 19,290 histories, most of them damaged on purpose.
 - A session without a history loads. A damaged history still takes its whole generation with it, as in Rust red, and red falls back to the one before.
 - What a request changes in the text is in the journal. A test replays it after a crash.
 - After a jump out of the history browser, the jump list leads to where the browser was opened. A notice about a finished request counts as a message when red decides whether the badge fits.
+
+- On this Mac, with the finished program: all 34 checks of `check-editor` pass. `no_room_for_recovery` failed in three of four runs before I changed it, although no edit was lost: it looked for "world" on the screen, and the cursor's color can stand between two of the letters. Now it saves the resumed text and reads the file.
 
 **How long a keystroke takes beside inline requests** (2 MB file, 41,000 lines, one deleted character, median of 21, optimized, on a busy Mac):
 
@@ -28,7 +30,7 @@ On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `pha
 
 The limit is 16 ms. In the last case red searches the whole text for each request after every edit, as Rust red does. Rust red isn't measured. If it ever matters, one search per pause in typing would do.
 
-**Next:** the four tests of `red --agent-check` in `tools/check-editor`, and the live test with the real programs, which needs the user's OK. Until that has passed, red says "Not ported yet: agents" at the start.
+**Next:** the live test with the real programs, which needs the user's OK. Until that has passed, red says "Not ported yet: agents" at the start.
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -90,7 +92,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 
 ## What I need from others
 
-- **`red --agent-check` is connected (4e2e5ad1, by the first session).** Of its four tests in Rust, the ones for Claude and for a missing theme aren't compared yet. They start the finished program, so I add all four to `tools/check-editor` later.
+- **`red --agent-check` is connected (4e2e5ad1, by the first session).** Its four tests in Rust start the finished program, so they are in `tools/check-editor` (`agent_check`).
 - **`red/plugin/host/agent.blood` has the queries for models and sessions.** They belong to `red/agent`, and `red/plugin` can use them from there.
 
 ## Decided on the way
