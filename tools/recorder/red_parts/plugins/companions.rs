@@ -50,8 +50,8 @@ fn cases() -> Vec<Value> {
         special("no companion", "no companion", Some(&sh("exit 0")), 0o755, one()),
         special("escapes its package", "link outside", None, 0o755, one()),
         special("a folder", "folder", None, 0o755, one()),
-        // It ends without an answer. The short sleep lets red read the text on stderr first.
-        case_of("ends at once", "exit 3", one()),
+        // It ends without an answer. It reads the request first, because red could also fail to write it. The short sleep lets red read the text on stderr first.
+        case_of("ends at once", "read -r request; exit 3", one()),
         case_of("ends with a reason", "read -r request; echo '  no license found ' >&2; echo second >&2; sleep 0.3; exit 1", one()),
         case_of("ends with a long reason", "read -r request; printf '%20000s' '' | tr ' ' e >&2; echo last >&2; sleep 0.3; exit 1", one()),
         case_of("ends with bytes that are no text", r"read -r request; printf 'a\377b\n' >&2; sleep 0.3", one()),
