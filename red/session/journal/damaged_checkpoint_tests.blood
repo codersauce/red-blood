@@ -138,38 +138,152 @@ test "without a replay, no snapshot passes over a damaged journal block" {
     }
 }
 
-/// The replay itself failed, so the user gets the text of previous.json.
-priv fn set_damaged_aside(claim: EditorClaim, mut stop: JournalStop) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+/// What `--resume` does until the first snapshot is there. Every step can stop it.
+priv fn resume_over_damage(claim: EditorClaim, mut stop: JournalStop) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
     two_snapshots(claim, 1, 3)?
-    let _ = damage_latest(claim) catch {
-        std.sys.IoError { kind, path } => fail .Io(std.sys.io(kind, path)), std.Malformed { .. } => fail .Invalid("damaged test file")
-    }
-    let marker = test_marker(claim, chosen(claim)?)?
-    let config = claim.store.directory.join_str("config")
-    let result = try set_aside(claim, config, marker, { _ => interrupt_journal(mut stop) })
+    let _ = damage_latest(claim) catch { _ => fail .Invalid("damaged test file") }
+    let result = try finish_resume(claim, false, { _ => interrupt_journal(mut stop) })
     check_interruption(stop, result.is_err())
 }
 
-priv fn check_damaged_aside(claim: EditorClaim) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
-    let damaged = std.sys.Fs.read_os(claim.store.latest_path()) catch { io => fail .Io(io) }
-    let .SetAside(marker) = begin_replay(claim, chosen(claim)?, { _ => () })? else { fail .Journal("expected the marker") }
-    let failed = set_aside(claim, claim.store.directory.join_str("config"), marker, { _ => () })?
-    assert failed.snapshot.generation == 1
-    let newer = std.sys.Fs.read_os(failed.archive.join_str(ARCHIVED_NEWER)) catch { io => fail .Io(io) }
-    assert newer == damaged
-
+/// The replay itself can fail too. Then the user gets the text of the base.
+priv fn finish_resume(claim: EditorClaim, fails_to_replay: bool, observe: Step -> ()) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    let config = claim.store.directory.join_str("config")
+    let _ = keep_damaged_snapshot(claim, config, observe)?
+    let set_aside_from: Option<ReplayMarker> = .None
+    match begin_replay(claim, chosen(claim)?, observe)? {
+        .SnapshotOnly => return,
+        .SetAside(marker) => set_aside_from = .Some(marker.clone()),
+        .Replay(marker) => if fails_to_replay { set_aside_from = .Some(marker.clone()) } else {
+            let end = read_test_actions(claim, marker)?
+            let replayed = journal_snapshot(end.position.sequence)
+            publish_snapshot(claim.directory, mut replayed, { s => try encode_snapshot(s) }, .None, observe)?
+            finish_replay(claim, marker, end, replayed.generation, observe)?
+        },
+    }
+    let .Some(marker) = set_aside_from else { return }
+    let failed = set_aside(claim, config, marker, observe)?
     let fresh = journal_snapshot(0)
     let checkpoint: JournalCheckpoint = test_binding(fresh).to_owned()
     checkpoint.position.stream = JournalStream { high: 3, low: 4, base_generation: 0 }
     fresh.journal = .Some(move checkpoint)
-    save_journal_snapshot(claim, mut fresh)?
-    finish_set_aside(claim, failed.marker, fresh.generation, { _ => () })?
-    assert chosen(claim)?.generation == fresh.generation
+    publish_snapshot(claim.directory, mut fresh, { s => try encode_snapshot(s) }, .None, observe)?
+    finish_set_aside(claim, failed.marker, fresh.generation, observe)?
 }
 
-test "if the replay from the previous snapshot fails, the damaged one is in the archive too" {
+/// After whatever happened before, the next resume works, and there's one copy of the damaged file.
+priv fn check_next_resume(claim: EditorClaim) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    finish_resume(claim, false, { _ => () })?
+    assert entry_metadata(claim.directory, REPLAY_MARKER)?.is_none()
+    let latest = chosen(claim)?
+    assert latest.generation > 1 && !has_damaged_checkpoint(latest)
+    assert kept_copies(claim)?.len() == 1
+}
+
+priv fn kept_copies(claim: EditorClaim) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let folder = claim.store.directory.join_str("config").join_str(FAILED_JOURNALS)
+    let copies: Vec<Vec<u8>> = []
+    for entry in std.sys.Fs.list(folder.to_str_lossy()) catch { io => fail .Io(io) } {
+        if !entry.name.starts_with("damaged-") { continue }
+        copies.push(std.sys.Fs.read_os(folder.join_str(entry.name)) catch { io => fail .Io(io) })
+    }
+    copies
+}
+
+test "a resume that goes back to the previous snapshot can stop at every step" {
     provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
-        sweep_journal_steps({ claim, stop => try set_damaged_aside(claim, mut stop) },
-            { claim => try check_damaged_aside(claim) })?
+        sweep_journal_steps({ claim, stop => try resume_over_damage(claim, mut stop) }, { claim => try check_next_resume(claim) })?
+    }
+}
+
+priv fn fail_over_damage(claim: EditorClaim, mut stop: JournalStop) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    two_snapshots(claim, 1, 3)?
+    let _ = damage_latest(claim) catch { _ => fail .Invalid("damaged test file") }
+    let result = try finish_resume(claim, true, { _ => interrupt_journal(mut stop) })
+    check_interruption(stop, result.is_err())
+}
+
+test "a replay from the previous snapshot can fail and stop at every step" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        sweep_journal_steps({ claim, stop => try fail_over_damage(claim, mut stop) }, { claim => try check_next_resume(claim) })?
+    }
+}
+
+test "the text of the damaged snapshot is still there afterwards" {
+    provide { red.system.file_io.TestFiles } {
+        for fails_to_replay in [false, true] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            two_snapshots(claim, 1, 1)?
+            // The journal had lost track, so only the snapshot has this text, at the same position.
+            let _ = change_text(claim, "exact base", "only in here")?
+            let damaged = damage_latest(claim)?
+            assert rank_if_any(claim.store)? is .Some(session) && session.rank.unsaved
+            finish_resume(claim, fails_to_replay, { _ => () })?
+            assert !std.sys.Fs.read_text_os(claim.store.latest_path())?.contains("only in here")
+            assert kept_copies(claim)? == [damaged]
+        }
+    }
+}
+
+priv fn change_text(claim: EditorClaim, from: str, to: str) -> str needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let path = claim.store.latest_path()
+    let text = std.sys.Fs.read_text_os(path)?
+    let changed = text.replace(from, to)
+    assert changed != text
+    std.sys.Fs.write_os(path, text_bytes(changed))?
+    changed
+}
+
+test "a marker from an earlier resume doesn't block a snapshot that was damaged later" {
+    provide { red.system.file_io.TestFiles } {
+        // The earlier resume ended during its replay, after the archive, or right before the archive's journal went.
+        for case in 0u64..3 {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            two_snapshots(claim, 1, 3)?
+            let journal = claim.store.directory.join_str(JOURNAL_NAME)
+            let bytes = std.sys.Fs.read_os(journal)?
+            let marker = test_marker(claim, chosen(claim)?)?
+            if case > 0 { let _ = set_aside(claim, claim.store.directory.join_str("config"), marker, { _ => () })? }
+            if case == 2 {
+                let file = create(claim.directory, JOURNAL_NAME, .Temporary)?
+                defer std.sys.Fs.close_quiet(move file)
+                std.sys.Fs.write_all(file, bytes)?
+            }
+            let _ = damage_latest(claim)?
+            check_next_resume(claim)?
+            // And the one after it has nothing left to do.
+            finish_resume(claim, false, { _ => () })?
+        }
+    }
+}
+
+test "a damaged journal block in the previous snapshot doesn't stop the next one" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 1)?
+        let previous = claim.store.directory.join_str(PREVIOUS)
+        let good = std.sys.Fs.read_text_os(previous)?
+        let at = good.find("\"$JOURNAL_FIELD\":")?
+        let block = good[at..].clone()
+        for (from, to, passes) in [("\"generation\":1", "\"generation\":8", true), ("\"version\":1", "\"version\":2", false)] {
+            let changed = block.replace(from, to)
+            assert changed != block
+            std.sys.Fs.write_os(previous, text_bytes("${good[..at]}$changed"))?
+            let next = journal_snapshot(1)
+            assert (try save_journal_snapshot(claim, mut next)).is_ok() == passes
+            if passes {
+                let writer = JournalWriter.open(claim, test_binding(next), { _ => () })?
+                JournalWriter.close(move writer)?
+            }
+        }
     }
 }

@@ -8,8 +8,6 @@ priv const FAILED_JOURNALS: str = "failed-journals"
 priv const ARCHIVED_BASE: str = "base.json"
 /// Only next to a base from Rust red: the snapshot before it, which can be the port's own one that the journal belongs to.
 priv const ARCHIVED_OLDER: str = "older.json"
-/// Only next to a base from previous.json: the newer snapshot, whose journal block is damaged. Its texts can still be good.
-priv const ARCHIVED_NEWER: str = "newer.json"
 /// Fixed metadata and a single archive leaf. Never read an unbounded marker.
 priv const MAX_MARKER_BYTES: u64 = 4096
 
@@ -62,9 +60,14 @@ pub fn begin_replay(
     defer release_journal_lock(move lock)?
     let directory: view SnapshotWriteDirectory = claim.directory
     if read_marker(directory)? is .Some(saved) {
+        let is_archived = saved.archived_journal_sha256.is_some()
+        // latest.json was damaged later. The archive has a good base.
+        if is_archived && has_damaged_checkpoint(snapshot) { return .SetAside(saved.clone()) }
         // Rust red can use the number again if the marked snapshot is damaged. Then no slot has the marked bytes.
-        let superseded = snapshot.generation > saved.generation || (snapshot.generation == saved.generation &&
-            (try replay_base(directory, saved)) is .Err(.Journal(_)))
+        // `select` can also have gone back behind it, and the replay starts anew from there.
+        let superseded = snapshot.generation > saved.generation ||
+            ((snapshot.generation == saved.generation || !is_archived) &&
+                (try replay_base(directory, saved)) is .Err(.Journal(_)))
         if !superseded { return .SetAside(saved.clone()) }
         let _ = checked_checkpoint(snapshot)?
         // The marked replay or fallback was drawn and saved, or Rust red went on with the session. Going back to the
@@ -392,9 +395,8 @@ priv fn archive_pair(
     let st = session_metadata(source)?
     if marker.position is .Some(position) { reject_foreign_anchor(source, st.len, position)? }
     if entry_metadata(parent, marker.archive_leaf)?.is_none() {
-        let (name, other) = if marker.position.is_none() { (ARCHIVED_OLDER, replaced_snapshot(claim.directory)?) }
-            else { (ARCHIVED_NEWER, damaged_snapshot(claim.directory)?) }
-        stage_archive(root, parent, marker.archive_leaf, base, source, name, other, observe)?
+        let older: Option<Vec<u8>> = if marker.position.is_none() { replaced_snapshot(claim.directory)? } else { .None }
+        stage_archive(root, parent, marker.archive_leaf, base, source, older, observe)?
     }
     let archive = archive_directory(parent, marker.archive_leaf, false)?
     defer close_directory(move archive)
@@ -476,24 +478,13 @@ priv fn replaced_snapshot(
     .Some((move bytes)?)
 }
 
-/// A latest.json that the replay didn't start from, because its journal block is damaged. The next snapshot overwrites it.
-priv fn damaged_snapshot(
-    directory: SnapshotWriteDirectory
-) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let stamp = entry_stamp(directory, LATEST)?
-    if stamp.is_none() { return .None }
-    let bytes = stamped_snapshot_bytes(directory, LATEST, stamp) catch { Error.Invalid(_) => return .None, _ => ? }
-    if (try decode_snapshot(bytes)) is .Ok(snapshot) && has_damaged_checkpoint(snapshot) { .Some(move bytes) } else { .None }
-}
-
 priv fn stage_archive(
     root: SnapshotWriteDirectory,
     parent: SnapshotWriteDirectory,
     leaf: str,
     base: [u8],
     source: std.os.Fd,
-    other_name: str,
-    other: Option<Vec<u8>>,
+    older: Option<Vec<u8>>,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     if !std.sys.Fs.allow_native_child_mutations(root.directory) ||
@@ -510,7 +501,7 @@ priv fn stage_archive(
     observe(.Created)
     let original = stage_archive_file(staged, ARCHIVED_BASE, base, source, mut created, observe)?
     let copy = stage_archive_file(staged, JOURNAL_NAME, base, source, mut created, observe)?
-    if other is .Some(bytes) { let _ = stage_archive_file(staged, other_name, bytes, source, mut created, observe)? }
+    if older is .Some(bytes) { let _ = stage_archive_file(staged, ARCHIVED_OLDER, bytes, source, mut created, observe)? }
     sync_directory(staged)?
     observe(.SyncedDirectory)
     check_private_entry(staged, ARCHIVED_BASE, original)?
@@ -559,9 +550,7 @@ priv fn discard_staging(
     if entry_metadata(root, name)? != .Some(session_metadata(staged.directory)?) { return }
     if created.len() > 0 { remove_if_exists(staged, ARCHIVED_BASE, created[0])? }
     if created.len() > 1 { remove_if_exists(staged, JOURNAL_NAME, created[1])? }
-    if created.len() > 2 {
-        for other in [ARCHIVED_OLDER, ARCHIVED_NEWER] { remove_if_exists(staged, other, created[2])? }
-    }
+    if created.len() > 2 { remove_if_exists(staged, ARCHIVED_OLDER, created[2])? }
     let dir = std.os.DirFd.from_raw(root.directory.borrow().raw_fd())
     defer { let _ = std.os.DirFd.into_raw(move dir) }
     dir.unlink_at_bytes(name, std.os.AT_REMOVEDIR) catch {
