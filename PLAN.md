@@ -804,7 +804,7 @@ From steps 3a and 3b:
 
 From steps 3c and 3d:
 
-- Editing actions from the palette, a plugin or your own key bindings do what the same keys do (improvement 9). They also fill the registers `-` and `1`, and end Visual mode. If a line is too short for `ReplaceCharsAtCursor`, nothing happens and nothing is said, as after `9rx`.
+- Editing actions from the palette, a plugin or your own key bindings do what the same keys do (improvement 9). They also fill the registers `-` and `1`, and end Visual mode. `ToggleCommentSelection`, `FormatSelection` and `ToggleCommentLines` stay in Visual mode as in Rust red, because their default keys leave it with an action of their own. With a count, the port still comments or formats only once, like `2gc`. Rust red does it that many times, so that `2` comments and uncomments. If a line is too short for `ReplaceCharsAtCursor`, nothing happens and nothing is said, as after `9rx`.
 - Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
 - If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
 - A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
