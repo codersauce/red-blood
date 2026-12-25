@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-25, at five in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-25, at half past six in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -14,7 +14,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 22 are merged. Next is the merge queue, and from `CATCHUP.md` N12, N17, N19, N16 and N23. N25 and N11 are done on `next-core` and come with the next PR: what's typed while red starts, and the file picker with a folder that can't be read. They change `pkg/tty/{reader,mode}.blood`, `red/editor/markdown/images/{startup,probe,hints}.blood`, `red/program.blood`, `red/search/walk.blood` and `red/system/workspace_paths/{discover,stream}.blood` |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 22 are merged. From `CATCHUP.md`, N11, N12, N16, N17, N19, N23 and N25 are done on `next-core` and come with my next PR. The second part of N12 waits for the next pin on the branch `pin-config`, because it changes recorded answers. `next-core` changes `pkg/tty/{reader,mode}.blood`, `red/editor/markdown/images/{startup,probe,hints}.blood`, `red/{program,startup}.blood`, `red/search/walk.blood`, `red/system/workspace_paths/{discover,stream}.blood`, `red/session/disk.blood`, `red/text/buffer/disk.blood`, `red/editor/session/restore.blood`, `red/editor/file_watch/conflicts.blood`, `red/editor/save/{write,format}.blood`, one field in `red/editor/state/editor.blood`, a few lines in `red/editor/{language_servers/documents,actions/pickers}.blood` and the `:learn` commands, `lsp_symbols.lua` and `tools/check-editor`. Next: the merge queue, then "Overwrite" as in the newer red (`write_over`) |
 | Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. W23, which you decided on 2026-12-25, is done too (PR 22): the port deletes old recovery folders under Rust red's conditions. W13, W14 and W8 are ported on `catch-up` and wait for the next pin. Next: the leftover motions in Markdown, then N13, N21 and N24 |
 | Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for. The last recordings of plugins and `tools/time-plugins` are merged too (PR 19). Next: N20, N18 and N10 from `CATCHUP.md`, on `phase-7-catch-up` |
 | Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so are Copilot in the editor and five mistakes that random keys found (PR 18). The first screen of a Rust file is faster (PR 21). **Next: language servers for agents** (`src/editor/agent_lsp.rs`) in new files `red/editor/agent/lsp*.blood`, then W1 to W4 of `CATCHUP.md` |
@@ -137,6 +137,16 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - **Old recovery folders without a lock (W23): where the port is stricter than Rust red.** You wanted Rust red's conditions, and to keep a folder when in doubt. So the port also keeps one if its older snapshot is damaged or newer than the latest one, if a link is inside, or if anything changes while it gets deleted. Then it moves the folder back. One start deletes at most 20 folders, because quitting waits for it. That limit also holds for finished sessions with a lock, and the next start goes on. Nothing goes from a folder that Rust red uses, also through a link. A separate Claude finished Ada's review, and I read all of it too. **It deletes nothing until the release,** because the port's own folder never had such sessions. When the port takes over Rust red's folder, `rust_folders` in `red/assets/own_folder.blood` has to change.
 
+- **What `next-core` takes from the newer Rust red** (#588 and #589, which your installed red doesn't have yet). No recording changed.
+  - **Keys that you type while red starts now arrive in the text (N25).** Text that comes through a pipe no longer runs as commands. Red also shows its first screen sooner, 82 instead of 139 milliseconds in a rough measurement on a busy Mac. Commit 4e73f930.
+  - **A folder that can't be read only hides its own files in the picker (N11).** The newer red also logs which one it skipped, the port doesn't. Commit dfe527bf.
+  - **The symbol pickers work with incomplete settings (N12).** The other half merges your plugin settings over red's defaults. That changes three recorded answers, so it waits for the next pin on `pin-config`. Commits 26db3830 and 7ae9d01d.
+  - **Wrong arguments for `:learn` and `:tutorial` give a warning (N16).** Commit d52ec7c0.
+  - **Without a terminal, red says that it needs one (N19),** also if the settings folder is a link. Commit c65fd247.
+  - **After `--resume`, red notices files that changed since they were opened (N17),** at every resume, not only the first one. Before, a later `:w` could replace somebody else's version without asking. Commit 5d0f188f.
+  - **A save that fails before it writes stays visible until one succeeds (N23),** for example if the current folder is gone, and a waiting `:wq` doesn't quit any more. Commit 29089126.
+- **Text that a full disk cut off in its file stays unsaved after `--resume`.** Ada found this while reviewing N17: if a save failed halfway and you had undone your edits before a crash, the port took the recovered text for the saved one and loaded the damaged file over it. Now it keeps the text, and `:w` asks first. Rust red doesn't remember such damage, also without a crash. Commit 7b23e088.
+
 ## New bugs in your installed red
 
 All of them are at the top of `BUGS.md`. The third session lists more in `STATUS-plugins.md`.
@@ -158,6 +168,7 @@ They also wait in `QUESTIONS.md`.
 
 1. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 2. **Releases of the port:** where should they come from, and who signs them? `:update` is ready, but it needs an address and a public key. The repository is private, so its releases can't be downloaded without an account. This can wait until the port gets packaged at the end of phase 11.
+3. **Should Escape cancel a count that you've started?** After `2`, Escape, `dd`, both versions delete two lines, Vim deletes one. I recommend following Vim in both.
 
 ## In short
 
