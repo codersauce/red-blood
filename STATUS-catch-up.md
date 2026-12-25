@@ -17,7 +17,7 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 - **Text from the shell** (`red <(command)`, `red /dev/stdin`) disappeared after a refused `:w` and an undo. It's also in Rust red, see the top part of `BUGS.md`.
 - **`:w! PIPE` could hang** if the reader took a few bytes and then stopped. Both have a test and a live check that fail with the version before. `stuck_save` ran with the build before these two, all other checks with the last one.
 
-**W10 is on `catch-up`** and waits for the pin, because `status/a_command_fails` runs a stopped command: a key whose plugin is missing or stopped opens a notice that takes the keys until Escape. Port speed's `speed-registry` goes first in `red/plugin/registry/`.
+**W10 is on `catch-up`** and waits for the pin, because `status/a_command_fails` runs a stopped command: a key whose plugin is missing or stopped opens a notice that takes the keys until Escape. Reviewed by Ada (`tasks/catchup-unavailable-review.md`). Two of its points are as in Rust red and stay: the question of `:s///c` gets its keys before an open notice, and a plugin's program that can't be started only leaves a message. Its point about messages that new diagnostics clear is W4. Port speed's `speed-registry` goes first in `red/plugin/registry/`.
 
 **Done on `catch-up` on 2026-12-25:** W8, W12 (panels leave room for the text), W13 (Windows line endings) and W14 (registers). They change what the pin's recordings expect, so they wait here for the pin. The evidence is in `CATCHUP.md`, "Done".
 
