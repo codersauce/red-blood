@@ -2,6 +2,43 @@
 
 For a session that starts fresh. Last updated 2026-12-25, at a quarter past seven in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
+## The finish line, and who does what
+
+The user decided on 2026-12-25 how the port gets finished: first a beta without terminals and Flare, then both of them, then speed. `PLAN.md` has it under "The finish line". Once PRs 30 and 31 are merged, there are four areas:
+
+| Area | Who | What |
+|---|---|---|
+| Merges, pin, beta | Port core | The merge queue, the new pin, and the beta |
+| Terminals | Port syntax, in a new conversation, after `phase-10-markdown-colors` | #587 and what followed (W26, W36, W37). It needs an answer to question 5 first |
+| Flare | Port catch-up, after the pin | #599 (W34) |
+| Finishing | Port agents and Port plugins | The live test with the real Codex and Claude Code, which the user has approved, the rest of `CATCHUP.md`, and packaging |
+
+- **Port speed** finishes `speed-typing`, and then only runs the comparisons on the second Mac.
+- **Codex workers write most of the terminals and Flare:** small tasks, each with a check, side by side.
+- **The second Mac, `m3pro`** (M3 Max, 16 cores, 48 GB), gets all big runs: `check-editor`, `check-sessions`, `crash-red`, release builds and measurements. On the first Mac there are only `check`, `lint` and tests of single files, at least until red 0.18 is out.
+  - **How:** push the branch with `tools/push BRANCH` (without a PR that starts no CI), then `ssh m3pro port/run BRANCH COMMAND`. It queues. `--side` is for small runs beside a big one (up to 12 GB), `--alone` for measurements, and `--list` shows what runs. The limit is 90 minutes.
+  - **Build and check in one command,** because all sessions share the checkout: `ssh m3pro port/run BRANCH sh -c "'blood build red.main --release --lto thin -o .jobs/red && tools/limited --gb 26 --seconds 900 tools/check-editor .jobs/red'"`.
+  - **Only `~/port` is ours there.** No logins, settings or installs without asking. Rust red and the recorder aren't there yet: `tools/recorder/setup` in a lane.
+  - **Speed numbers** say which Mac they come from.
+- **The CI's test of the editor** gets split over two machines, with small parts bundled (branch `ci-parts`, for PR 31).
+
+**Ready for the pin:** the branch `next-pin`. It has `catch-up`, `syntax-after-pin`, `pin-config`, `symbols-after-pin` and `main`, and also the names of all new actions and the `[terminal]` section, as of red 4c391cf55. So the wire numbers change only once. What isn't ported yet says so when it's used.
+
+When the user names the commit:
+
+1. **Port core:** the pin in `PLAN.md` and `tools/recorder/setup`, and new actions with their numbers if there are any. Then the jail gets the commit (`tools/codex-job setup`), after a word to the user.
+2. **Port catch-up:** the recorder's patches, all recordings again from a build of red without the option `terminal`, and a list of what changed and why. `CATCHUP.md`, "When the pin moves", has the ones outside of the shared recordings.
+3. **Port core:** the merge into `main`, with the complete checks.
+
+**What the beta still needs after that,** from `CATCHUP.md`. None of it needs the terminals, and it can go side by side:
+
+| Rows | What | Who |
+|---|---|---|
+| W24, W27, W35 | Pictures: splits, zoom, sixel, tmux | Port core |
+| W30, W32 | "Overwrite" compares under the lock. Ctrl-W, Ctrl-U, Ctrl-R and Ctrl-C in Insert mode | Port catch-up, before Flare |
+| W16 to W18 | Copying in a panel, Alt-u and Alt-d, and your own jump keys in the pane | Port plugins |
+| W19, W25, W33 | Sessions with wrong jump targets, and pictures for the agent (W33 after W24) | Port agents |
+
 ## Files I'm changing
 
 Current at every start of an area. The other sessions read this first, and I read theirs before I start one.
@@ -14,11 +51,11 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 29 are merged. From `CATCHUP.md`, N11, N16, N17, N19, N23 and N25 are done (PR 23). N12 waits for the next pin on the branch `pin-config`, because it changes recorded answers. `next-core` changes `pkg/tty/{reader,mode}.blood`, `red/editor/markdown/images/{startup,probe,hints}.blood`, `red/{program,startup}.blood`, `red/search/walk.blood`, `red/system/workspace_paths/{discover,stream}.blood`, `red/session/disk.blood`, `red/text/buffer/disk.blood`, `red/editor/session/restore.blood`, `red/editor/file_watch/conflicts.blood`, `red/editor/save/{write,format}.blood`, one field in `red/editor/state/editor.blood`, a few lines in `red/editor/{language_servers/documents,actions/pickers}.blood` and the `:learn` commands, and `tools/check-editor`. Next: the merge queue, then "Overwrite" as in the newer red (`write_over`) |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 30 are merged. From `CATCHUP.md`, N11, N16, N17, N19, N23 and N25 are done (PR 23). N12 waits for the next pin on the branch `pin-config`, because it changes recorded answers. `next-core` changes `pkg/tty/{reader,mode}.blood`, `red/editor/markdown/images/{startup,probe,hints}.blood`, `red/{program,startup}.blood`, `red/search/walk.blood`, `red/system/workspace_paths/{discover,stream}.blood`, `red/session/disk.blood`, `red/text/buffer/disk.blood`, `red/editor/session/restore.blood`, `red/editor/file_watch/conflicts.blood`, `red/editor/save/{write,format}.blood`, one field in `red/editor/state/editor.blood`, a few lines in `red/editor/{language_servers/documents,actions/pickers}.blood` and the `:learn` commands, and `tools/check-editor`. Next: the merge queue, then "Overwrite" as in the newer red (`write_over`) |
 | Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. W23, which you decided on 2026-12-25, is done too (PR 22): the port deletes old recovery folders under Rust red's conditions. W13, W14 and W8 are ported on `catch-up` and wait for the next pin. The leftover motions in Markdown and N13 are merged (PR 23), and so are N24, N14 and W6 (PR 27). Text from the shell is only read once, so `:e!` and `:diffdisk` can't hang there any more (PR 29). Next: W10, then the pin with "Overwrite" as in the newer red |
-| Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for. The last recordings of plugins and `tools/time-plugins` are merged too (PR 19). N20 (a damaged package no longer stops red), N18 (deleted values of plugins stay deleted after a crash) and N10 (the terminal comes back even if red ends late) are merged (PR 23). Slow text patterns of a plugin get stopped (W7), Git commands only take the commit message (W15), and lists that fill up later preview unsaved text (W9, first part): merged with PR 29. Next: workers of `red plugin check` that end when their red is gone, on `worker-ends`. The second part of W9 waits for the next pin on `symbols-after-pin` (179a881b), which starts from `pin-config` |
+| Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for. The last recordings of plugins and `tools/time-plugins` are merged too (PR 19). N20 (a damaged package no longer stops red), N18 (deleted values of plugins stay deleted after a crash) and N10 (the terminal comes back even if red ends late) are merged (PR 23). Slow text patterns of a plugin get stopped (W7), Git commands only take the commit message (W15), and lists that fill up later preview unsaved text (W9, first part): merged with PR 29. Workers of `red plugin check`, `test` and `try` end by themselves when their red is gone (PR 30). The second part of W9 waits for the next pin on `symbols-after-pin` (179a881b), which starts from `pin-config` |
 | Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so are Copilot in the editor and five mistakes that random keys found (PR 18). The first screen of a Rust file is faster (PR 21). Agents can use language servers (PR 25). A language server that stops reading is given up after ten seconds (W1, PR 26). `:languages reload` keeps the reports of other servers, and every licence has its text (PR 29). Next: `gv` after `gc`, which selects only one line on `main`, on `phase-10-markdown-colors`. W2 to W4 of `CATCHUP.md` wait for the next pin on `syntax-after-pin` |
-| Port agents | Phase 10. Parts 13 and 14 are done (PR 20): notes of agents, and going on with a conversation. What agents do with plugins and the preview of what an agent looks at are done too (PR 24). Inline requests are done too (PR 28): asking the agent about a few lines, with notes, edits and a history. Next: that history in a saved session, on `phase-10-inline-sessions`, with PR 30 |
+| Port agents | Phase 10. Parts 13 and 14 are done (PR 20): notes of agents, and going on with a conversation. What agents do with plugins and the preview of what an agent looks at are done too (PR 24). Inline requests are done too (PR 28): asking the agent about a few lines, with notes, edits and a history. That history is in a saved session too (PR 30) |
 | Port speed (the audit session until 2026-12-25) | Measures the port against Rust red, scenario by scenario, and makes it faster step by step. The goal is twice as fast as Rust red with the same behavior. So far it's 1.30 times as fast (PR 27). Big files need much less memory, and red writes only one recovery file while quitting (PR 29). Next: typing, on `speed-typing`. Branches in `~/code/red-port.audit/.jobs/speed/tree`, notes in `STATUS-speed.md`. It also has the comparisons that phases 4, 8 and 9 still miss, and the one of the release builds (full, `--lto thin`, `--dev`). Slow quitting too, because it goes through `red/session` |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
@@ -154,7 +191,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **What came from the shell never counts as changed on disk,** as in `red <(git diff)`. Rust red reads it again after a refused `:w` and an undo, gets nothing, and shows an empty text as saved (`BUGS.md`, also in the installed red). Found with Port catch-up. Commit 6cb696ac.
 - **The Git plugin comes from the newer red already (W15), and twelve recorded answers with it.** The old one can commit the text of another file as its message, or close that file with its unsaved changes. The recordings of the pinned red stay as they are. The newer answers are in `red/fixtures/next/author.jsonl`, and the test insists that each of them is used. With the pin, that file goes. Commit 97356ea5.
 - **Red waits up to 100 ms for the plugins' last values before it writes its last recovery file.** Otherwise it writes the file twice at every quit, because the file tree always stores something. If red is ended from outside, it doesn't wait. Commit fc16f345.
-- **`--resume` with a damaged journal block** goes back to `previous.json` now, on the branch `damaged-checkpoint`. A separate Claude has reviewed it twice, because OpenAI's filter stopped Ada's review. It goes into PR 30. Its two new tests in `red/editor/session/resume_twice_tests.blood` still have to run, with 28 GB. A checksum over that block is written there too, but not tested or reviewed yet. Without it, a wrong digit in `sequence` can make red skip actions of the journal without noticing.
+- **`--resume` goes back one snapshot if the journal block of the newest one is damaged** (PR 30). Before, it refused to start, although the snapshot before it and the journal still had everything. Because the damaged file can have text that the journal lacks, red first copies it to `failed-journals/` and says where it is. A checksum over the block finds wrong digits. A separate Claude reviewed all of it three times, because OpenAI's filter stopped Ada's review. Commits bf22fb25, 6f5797a7, fc6cc5b4 and 8ea95fd4.
+  - **Two rare cases stay,** each after three faults in a row. An archive whose marker can't be removed, followed by a damaged snapshot, can bring back older text than `previous.json` has. So can Rust red's use of the session in between, if the snapshot's own number was damaged. The newest text is in the copy or in Rust red's file.
 - **Left for later, from the same reviews:** a Save As whose folder can't be synced gives the buffer its old name back, although the new file is there. The same can happen if you rename the buffer with `:file` while a Save As waits for a formatter. All of that needs a failing disk or bad timing, and no text gets lost.
 
 ## New bugs in your installed red
@@ -168,6 +206,7 @@ All of them are at the top of `BUGS.md`. The third session lists more in `STATUS
 - **`:s foo` saves the text to a new file named `foo`**, although it is a mistyped substitution in Vim. You decided on 2026-12-25 that this stays, so the port does the same.
 - **Ctrl-C during a repeat such as `50000.` types stray letters,** one for every round that's left. `u` takes them back.
 - **Starting a detached session again after a crash deletes its unsaved text.** `red --detach` starts over in the same folder, and your second edit removes the old snapshot. Until it's fixed, run `red --resume` first.
+- **What you type at the end of a very long paragraph can land below the window's edge.** An example is 750 letters without a line break in a window of 80 by 24. Nothing gets lost. The port does it too until the next pin: the repair is on `catch-up` (6287ebdc) and changes shared recordings.
 - **The guided tour of `:tutorial` stays at "press u to undo".** `:tutorial next` goes on.
 - **A damaged PNG in a Markdown file crashes red 0.17.0,** also when the picture comes from a web address. So somebody else's file can end your editor. It takes a PNG made for that. `markdown_images = "off"` avoids it.
 - **red 0.17.0 crashes on a Markdown table with a split flag,** such as ``🇦`🇧🇨`|`` followed by `-|`. It's rare, but red ends as soon as it opens such a file. `--resume` works afterwards.
@@ -180,6 +219,8 @@ They also wait in `QUESTIONS.md`.
 1. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 2. **Releases of the port:** where should they come from, and who signs them? `:update` is ready, but it needs an address and a public key. The repository is private, so its releases can't be downloaded without an account. This can wait until the port gets packaged at the end of phase 11.
 3. **Should Escape cancel a count that you've started?** After `2`, Escape, `dd`, both versions delete two lines, Vim deletes one. I recommend following Vim in both.
+4. **May the port get red's `LICENSE` (MIT) in its root?** I recommend yes. It's needed before a release, not for the beta.
+5. **May the terminals use the same library as Rust red?** That's `libghostty-vt`. I recommend yes. Port syntax needs the answer before it starts.
 
 ## In short
 
