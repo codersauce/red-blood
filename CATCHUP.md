@@ -1,6 +1,6 @@
 # Catching up with red
 
-What changed in Rust red from the pin, `a9af0d1f`, and what each change means for the port. The first 41 commits, up to `77c52609b`, are from 2026-12-24, with the port's `main` at 9a1c43e2. The next 11, up to `9ca8e4c1d` (#583 to #590, #593, #595, #596), are from 2026-12-25, with `main` at 7f274bb0. #591 (keys in Insert mode) and #592 (pictures in the conversation) aren't merged in red yet.
+What changed in Rust red from the pin, `a9af0d1f`, and what each change means for the port. The first 41 commits, up to `77c52609b`, are from 2026-12-24, with the port's `main` at 9a1c43e2. The next 11, up to `9ca8e4c1d` (#583 to #590, #593, #595, #596), are from 2026-12-25, with `main` at 7f274bb0. The next 21, up to `4c391cf55` (#574, #591, #592, #597 to #611, #613 to #615), were merged the same day, with `main` at d5decc15. I read their code, but haven't recorded anything from them yet.
 
 **The next pin is the commit of red's next release.** Until then nothing gets prepared for another one, and what changes the answers of shared recordings waits for it.
 
@@ -44,6 +44,13 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
 | N23 | 3e11bc81d (#588) | If the current folder is gone, the file picker and `:w NAME` say so. A language server that fails after the file was written is only worth a note. To check. The port already reports `:w ~bob/x`. | `red/editor/save/`, `red/ui/file_picker/` | Port core |
 | N24 | 3e11bc81d (#588) | Sockets are refused like pipes, `/dev/stdin` and `/dev/fd` still work inside the editor, and `:w!` writes into a pipe if a reader comes within a second. The port refuses named pipes (R26). The rest is to check. `refuse_pipe` also runs before `load_or_create` in `red/editor/plugins/restore.blood` and `red/editor/agent/tool_calls.blood`. | `red/text/buffer/disk.blood`, `red/system/save/` | done, see "Done" |
 | N25 | 8af4e5f5b (#590) | What you type while red starts is kept. **Missing:** the port asks the terminal about pictures and drops every key that arrives with the answer. A key can also end up cut in two. | `red/editor/markdown/images/probe.blood`, `pkg/tty/` | Port core, started on 2026-12-25 |
+| N26 | a84185303 (#597) | `o`, an arrow key and Escape no longer end red (`BUGS.md`). The port never crashed there. **Different:** the newer red removes the untouched indentation after Right without room to move, and leaving the line removes it in the same undo step. The port keeps it after `o`, Right, Escape (tried in the real program). | `red/editor/edit/indent.blood`, `red/editor/file_vim/apply.blood` | this session |
+| N27 | b6baa4b75 (#601) | After an accepted suggestion, arrow keys and Delete go on working, which the port has (`red-suggestions.patch`). **New:** what follows an arrow key isn't repeated by a count. To check, together with W32. | `red/editor/file_vim.blood` | this session |
+| N28 | 014e2811c (#606) | Several lines pasted in Insert mode get the line ending of the file, also with several cursors, each that of its own line. To check. | `red/editor/edit/line_endings.blood`, `red/editor/multi_cursor/` | this session |
+| N29 | 4f8333908 (#609) | Text put from a register gets the line ending of the file, unless the file has both kinds. **Missing:** `adopt_line_endings` only covers typed and repeated lines (W13). | `red/editor/edit/line_endings.blood`, `red/editor/file_vim/apply.blood` | this session |
+| N30 | bd3d08cbd (#605) | Two signals within 300 ms are one request, as `timeout` sends them. The port already ignores a second hangup and always takes a second to save. **Different:** a second `kill` right after the first shortens the five seconds to one. | `red/program_signals.blood` | this session |
+| N31 | e38fde0e1 (#574) | `red plugin remove --purge` also removes the plugin's stored values from `preferences.json`. | `red/plugin/package/`, `red/onboarding/preferences/` | Port plugins, on `plugin-purge` |
+| N32 | a9907bfcd (#614) | A stuck plugin worker ends itself when red is gone. Mostly done in `worker-ends` (PR 30). | `red/plugin/author/worker.blood` | Port plugins, on `plugin-purge` |
 
 ### Done
 
@@ -119,6 +126,13 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W28 | 95317fb30 (#596) | The cursor stays visible next to comments, also if a comment leaves only one row. **It also changes files without comments:** a wrapped line scrolls until the cursor's own row is visible, no longer only until some row of the line is. In the shared recordings that's `words_2` and `words_3` in `markdown_motions`, `jumps_0_2`, `jumps_3_2` and `paste_2` in `markdown_moves`, and probably `a_menu_in_a_small_window` in `completions`. | `red/editor/selection.blood`, `red/editor/scroll/wrapped.blood` | done, see "Done". With the pin, `red-comments.patch` goes away and the walks with comments get recorded again |
 | W29 | 9521de7c8 (#589), second part of N12 | A plugin's settings are merged over red's defaults, a value of the wrong kind is reported (CFG102), and `picker.icons` is a known setting. **Finished** on the branch `pin-config` (7ae9d01d). | `red/config/` | the pin: it changes three recorded answers, settings 1583, files 32 and leftovers 10 |
 | W30 | 3e11bc81d (#588), rest of R27 | "Overwrite" compares the file again under the lock (`write_over`), so not even a few milliseconds stay open. The port checks right before it writes, but not under the lock. | `red/editor/file_watch/dialog.blood`, `red/system/save/`, `red/config/action/` | the pin, because of a new action. Then this session |
+| W31 | c5a0879da (#611) | A new split goes on where the old window was, as in Vim, and no longer at line 1. The other half of the commit, less margin in small windows, is in the port already (`bounds.blood`). | `split_active` in `red/editing/window/arrange.blood` | the pin: every shared session with a split of the same file changes. Then this session |
+| W32 | e377d27e2 (#591), with parts of #597, #601, #606 | Ctrl-W, Ctrl-U, Ctrl-R and Ctrl-C in Insert mode, as in Vim, also for dot, counts, blocks, several cursors and snippets. About 1,000 lines without tests. | new `red/editor/insert_keys/`, `red/editor/file_vim/`, `red/config/action/`, `default_config.toml` | the pin: three new actions and new keys. Then this session |
+| W33 | 627a57d87 (#592) | Pictures in the conversation with the agent. Plugins see the picture of a tool call (host API 0.25.0). About 1,200 lines without tests. | `red/agent/`, `red/editor/agent/`, `red/plugin/`, the bundled `agent` plugin | the pin and W24. Then agents |
+| W34 | 4c391cf55 (#599) | **Flare:** Alt-g opens a small layer in which you tell the editor in your own words what to do. It needs an effect for each command, an undo for a whole request and the terminals (W26). **About 9,700 lines without tests,** more than all other rows of this list together. | new `red/guide/`, `red/editor/guide/`, `red/ui/guide/`, `red/commands/` | the user: does the port's first release need it? |
+| W35 | b711d802e (#604) | In tmux, pictures are drawn through text cells, so they stay in their place. Without exact colors, tmux gets block characters. | `red/editor/markdown/images/` | the pin and W24. Then Port core |
+| W36 | 79fee143b (#603) | A command of the agent in a shared terminal can't write to the clipboard. | with W26 | agents |
+| W37 | f8220eea5 (#598) | `red self-check` also says whether terminals work. The licenses of the terminal library come along. | `red/utilities.blood`, with W26 | agents |
 
 ## Already right in the port
 
@@ -157,6 +171,7 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | R31 | 9521de7c8 (#589) | After the wheel, the status line didn't show the newly active window. | The port draws it at once (`BUGS.md`). |
 | R32 | 9521de7c8 (#589) | `red completions bash` crashed if nobody read its output. | The port ends quietly (`BUGS.md`). |
 | R33 | 95317fb30 (#596) | Red looked for Copilot's program with every key. | `COPILOT_OFFER_PAUSE_NS` in `inline/completion/copilot.blood` waits a second. |
+| R34 | fc366be34 (#613) | Red didn't start if the language server couldn't open the first file. | `Editor.attach_language_servers` in `red/editor/language_servers/documents.blood` reports it and goes on. Read, not tried. |
 
 ## Nothing to do
 
@@ -170,6 +185,10 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | 1c0e87252 (#585) | More kinds of Mermaid diagrams, also in the agent's conversation. The first release leaves Mermaid out (`PLAN.md`, "Scope and versions"), so the port shows the source. |
 | 4821cc381, third part, and 0479d2da8 (#573), fourth part | Helix mode, which the port leaves out |
 | 2a3dceae6 (#576), first part | Rust's threads can panic while red goes on. In Blood, a crash ends the program. `PLAN.md` lists that difference. |
+| c2b5feb05 (#608), 3578af636 (#610) | Tests of Rust |
+| 0b7d9509b (#602), cbe42ff7f (#600) | Windows. What you type while red starts is N25. |
+| 8fefca0ba (#607) | Rust red's build for older Linux systems. What the port's own build needs there belongs to its release. |
+| 851fa7505 (#615) | The README |
 
 ## Recordings that the newer red would answer differently
 
