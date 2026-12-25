@@ -784,6 +784,7 @@ Each phase adds what it finds.
 - The actions `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` are left out and say so. Nothing in Rust red uses the first three, and `DoPing` only sends the language server an empty search.
 - Ctrl-C during a counted repeat such as `50000.` stops after the current round. Rust red types the first key of every round that's left.
 - Pipes and sockets are refused, except for the shell's own, as in `red <(git diff)`. `:w!` writes into a pipe that a program is reading. The pinned Rust red waits until another program opens the pipe, and freezes until then. The next one does the same as the port (#588).
+- The current line keeps its background while suggestions or a hover preview are open. The pinned Rust red takes it away. The next one doesn't (#589).
 - Two names of the same file count as one, also if you may not read it. The pinned Rust red opens such files to compare them, so it takes them for two. The next one doesn't (#588).
 - "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.

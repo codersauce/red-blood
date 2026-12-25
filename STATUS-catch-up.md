@@ -8,6 +8,8 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **N24 is on `pipes`,** which starts from `markdown-motions`: pipes and sockets as in the newer red. No shared recording changes. Port plugins and Port agents agreed to the line that went away in `red/editor/plugins/restore.blood` and `red/editor/agent/tool_calls.blood`, and Port agents to `same_file_path` in `red/system/utils.blood`. `tools/check-editor BINARY named_pipes` tries it with the real program.
 
+**N14 is on `current-line`,** which starts from `pipes`: the current line keeps its background while suggestions are open. No shared recording changes. `red/fixtures/next/current_line.jsonl` has 18 sessions of red 9ca8e4c1d, 6 of which failed before.
+
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
 | | Entry | Who | State |
@@ -86,6 +88,7 @@ Before each area I read the same list in the other four status files.
 
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
 - **On `pipes`:** `red/system/{file_io,utils}.blood`, `red/text/buffer/{disk,buffer}.blood`, `red/editor/file_watch/dialog.blood`, one line each in `red/editor/{documents/open,plugins/restore,agent/tool_calls}.blood`, `named_pipes` in `tools/check-editor`
+- **On `current-line`:** `red/editor/rendering/{content,overlays}.blood`, `red/editor/recordings/changes_tests.blood` (new)
 - **On `markdown-motions`:** `red/editor/actions/{dispatch,motions,text_motions}.blood`, `red/editor/motions/{matchit,move_to,viewport}.blood`, `red/editor/{selection,scroll/targets,display_layout/lines,display_layout/edges,markdown/travel,file_vim/apply}.blood`, `tools/recorder/record-markdown`. **Next, for N21 and N24:** `red/editor/actions/edits.blood`, `red/text/buffer/disk.blood` and the callers of `refuse_pipe`
 - **For W20 and W5:** `red/preferences_writer.blood`, `red/editor/prompt/{history,picker_history}.blood`, `red/editor/prompt/saves.blood` (new), `red/editor/plugins/{settings,session_data,panel_sizes,programs}.blood`, a few lines in `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/agent/trust.blood` and `red/program.blood`
 - **For W21 and W22:** `red/detach/{server,connection}.blood`, `red/detach/attachment.blood` (new), then `red/startup.blood`, `red/session/`, `red/editor/notifications/publish.blood`, `tools/check-sessions`, `markdown_wheel` in `red/editor/markdown/travel.blood` and `red/editor/recordings/suite_tests.blood`
