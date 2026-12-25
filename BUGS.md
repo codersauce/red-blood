@@ -423,6 +423,15 @@ Read in the code by Ada, not tried in red.
 - **Fix:** `tools/recorder/red-suggestions.patch`. Opening and closing suggestions leaves the engine alone, and an arrow key or Delete gives Insert back to it. That's about 15 lines.
 - **The port** does the same as the patch. After an accepted suggestion, the count is still lost, as in Rust red. Found by `tools/compare-sessions` and random sessions with completions.
 
+### red's `main`, since b6baa4b75 (#601): after an arrow key, the next letter replaces the selected place of a snippet
+
+- **Where:** `execute_file_or_native_action` in `src/editor/file_vim.rs:355`. An arrow key in Insert mode goes to the Vim engine and returns before `finish_snippet_after_action` runs (`src/editor.rs:23088`). So the snippet's place stays selected, also when the cursor is elsewhere. Red 0.17.0 doesn't have this, because the arrow keys did nothing there (see above).
+- **What happens:** you accept `turn(left, right)`, and `left` is selected. Left, then `x` gives `turn(x, right)` instead of `turnx(left, right)`: a word disappears that isn't at the cursor. `u` brings it back. Also, after Up to another line, Tab jumps back into the snippet.
+- **Shortest test:** the recording `leaving_a_snippet` in `red/fixtures/completions.jsonl`, from step 10.
+- **Status:** confirmed by playing that recording with red 119a2d73e, with and without the line below. The code is the same in e139aa0c2.
+- **Fix:** call `finish_snippet_after_action` after such a key, too, with a motion if it was an arrow, Home or End. `tools/recorder/red-suggestions.patch` on `next-recorder` does that.
+- **The port** has always done it right.
+
 ### red 0.17.0: `gv` selects one character too many after a change
 
 - **Where:** `capture_last_visual_selection` in `src/editor.rs:26177`. The end of the selection is a mark on its last character. An edit that replaces that character moves the mark behind the new text (`src/undo.rs:157`).

@@ -2,9 +2,9 @@
 
 On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25. What each change of red means for the port is in `CATCHUP.md`, and what's done has its evidence there. Older notes are in this file's history.
 
-**Ready to merge into `next-pin`:** `overwrite-lock` (W30, f019ea95), written and reviewed. `insert-keys` (W32, 97642c8a) is too, but still waits for the comparison of the whole suite. On `catch-up` there's nothing new but notes.
+**Ready to merge into `next-pin`:** nothing new. W30 is merged (1de23d07). `insert-keys` (W32, 9f6ee998) is written and reviewed, but still waits for the comparison of the whole suite. On `catch-up` there are only notes.
 
-**Needs a review by someone else:** the line endings N26, N28 and N29 (c234e78f), with GPT-Ada now (`catchup-line-endings-review`). W28's last step (6287ebdc) no longer does: N33 replaced it, and Port core has approved that. N30 and W31 are approved, too.
+**Reviews:** GPT-Ada has read the line endings (N26, N28, N29). Two findings were right and are repaired in 9f6ee998 on `insert-keys`: an arrow key that couldn't move changed where redo puts the cursor, and leftover indentation stayed if no undo step was open. The other two are fine: one follows from improvement 9, and the newer red already repaired the other. So nothing on `catch-up` waits for a review.
 
 ## What runs on the second Mac
 
@@ -13,10 +13,10 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 
 ## Next
 
-- **For the agents' recordings, asked for by Port agents:** prompts with 0 to 3 pictures (small PNG and JPEG, a name with a space and an accent, a missing file, a text file named `.png`, a folder), Claude's Read tool on pictures with a good, a failed and no result, Codex's `imageView` and `imageGeneration` in all their forms, restored conversations with pictures, and the functions of `src/agent_images.rs` as a recording of their own. Paths need a fixed name.
+- **The agents' recordings with pictures** are ready on `next-recorder` (7f88b3f3). Port agents has checked a trial recording, and no case is missing. The real one comes with the pin.
 - **To record again with the pin:** `red/lsp/fixtures/sessions.jsonl` (W38) and the walks of `red/editor/agent/lsp/replay_tests.blood`. What changes because Escape cancels a count (W41) gets a commit of its own.
 
-- **`next-recorder`** (e83b7f26) has the recorder for the new pin, changed directly in `tools/recorder`, without the option `terminal`. It compiles with red 119a2d73e (`tools/recorder/check-red`), but it hasn't recorded anything yet. When the user names the commit, it only has to follow the rest of the way. **To check:** after an arrow key, red may leave a snippet's places open. Our patch closes them, as before.
+- **`next-recorder`** (7f88b3f3) has the recorder for the new pin, changed directly in `tools/recorder`, without the option `terminal`. It works with red 119a2d73e. When the user names the commit, it only has to follow the rest of the way. Our patch for suggestions keeps one line that red still needs: `BUGS.md`, "after an arrow key, the next letter replaces the selected place of a snippet".
 - **W32** is on `insert-keys`, from `next-pin`. It also repairs a mistake that the port had before: after `$c`, some text and Enter in a block, the other rows got their text in the wrong place.
 - **With the new recorder:** N26 to N29, N33, W31 and W32, and the scenes of `record-dialogs` (4c85c8e3). In them, `drawn_block_target` in `file_vim/targets.blood` cuts a block by characters, and red's N2 may have changed that.
 - **After the pin:** Flare (W34), see "The finish line" in `PLAN.md`. Port core has read that it uses only two small functions of the terminals. To check when I write the signatures.
