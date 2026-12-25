@@ -2,6 +2,10 @@
 
 How fast the Blood port is next to Rust red, step by step. **The goal is twice as fast:** over all scenarios, the geometric mean of Rust red's cost divided by the port's is at least 2.0, and no scenario is slower than in Rust red.
 
+**The second goal is memory:** no scenario takes clearly more than in Rust red. An idea that gains speed with a lot of memory says so in its row.
+
+**The order:** first the scenarios below 1.00, then typing and scrolling, which people feel most. Crash safety comes before speed: changes to quitting and snapshots are reviewed by Ada and Port core before they're handed over, and in doubt a sync stays.
+
 ## How it's measured
 
 `tools/time-red RUST PORT` plays the same keys in both editors, in turns: the same files, settings, plugins and window (50 rows, 120 columns). Both are release builds, the port with `--lto thin`. Rust red is the unchanged copy at the pin.
@@ -71,6 +75,14 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 - **Starting.** macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all. For 2x, everything else would have to take half as long as now. The biggest parts are loading the plugins (18%), compiling the color queries (13%) and reading the settings (9%).
 - **Starting with 60 MB of text.** The port writes its first snapshot right away, because the crash journal builds on it, and Rust red writes its first one about five seconds later. So this scenario measures the port's snapshot against nothing. It happens in the background: nobody waits for it.
 - **Quitting.** Most of the time is waiting for the disk. With a 1.4 MB file, the port asks it 8 times to write everything down, Rust red twice. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
+
+## Where the memory goes
+
+Measured with the build of 4777b546, one run each.
+
+- **60 MB of text:** 519 MB in the port, 458 in Rust red, once both have written their first snapshot. The board shows 516 against 210, because Rust red writes its first snapshot after about five seconds, when the scenario is already over. Both numbers are true, so both stay here.
+- **What the port holds then:** the text and its saved state (128 MB), the same two again for the snapshot (134), their finished JSON (126), and while writing, that JSON once more as a whole (126). The last two steps aren't needed: the JSON can go to the file in parts, and the texts can go once it's written. In an unchanged file, both texts are the same, so one is enough.
+- **2 MB of Rust:** 46 MB in the port, 38 in Rust red after the start. Half pages take the port to 95 and Rust red to 29. The cursor is saved with the buffer, so the port copies and encodes all of it again after scrolling, and freed blocks stay with the program.
 
 ## Ideas that would also help Rust red
 
