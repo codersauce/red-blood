@@ -1,8 +1,16 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `worker-ends` in `~/code/red-port.plugins`, on top of `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `plugin-purge` in `~/code/red-port.plugins`, on top of `worker-ends` and `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge: `worker-ends`, for PR 30.** Port core has read it.
+**Ready to merge: `plugin-purge`**, the two changes of the newest red that concern plugins (N31 and N32 in `CATCHUP.md`):
+
+- **#574:** `red plugin remove NAME --purge` also removes the plugin's values from `preferences.json`. If that file is damaged or a link, the command fails and the package stays.
+- **#614:** the port already had the limit of 20 seconds for a worker. New: if the worker ends itself first, the message is the one about the 15 seconds.
+- **Checked at 2890a90c, on top of PR 31 (`main` 80c6febd), on the second Mac:** the release build, `blood check`, lint, 222 tests (`red/onboarding`, `red/plugin/package`, `red/plugin/author`, `red/system/save`, `red/cli`), six checks of `tools/check-editor`, and `tools/compare-purge` with red's newest `main` (8afb7a307): 14 kinds of `preferences.json` give the same result. Four messages have other words, listed in `PLAN.md` and with their exact text in the tool. All 687 tests of `red/plugin` passed before the merge with PR 31 (df7b0979).
+
+**Waits for the pin: `panel-copies`**, on top of `next-pin`: copies are confirmed in the panel and a drag copies (W16), the question is pinned above its answer with jumps to both ends (W17), and rebound jump keys win (W18). See the status file on that branch.
+
+**On `main` since PR 30: `worker-ends`** (7b23a222).
 
 - **The worker of `red plugin check`, `test` and `try` ends by itself** when its red was killed, after 20 seconds at the latest. Rust red leaves it running (`BUGS.md`). A companion already ended with its input. The new check `killed_red` in `tools/check-editor` kills both parents with SIGKILL. It fails with the port before this and with Rust red.
 - **Nothing stays after a stopped run:** `tools/check-editor`, `record-author`, `red_command.py` (three recorders) and `compare-packs` run red under `tools/limited`, which ends everything that red started. A `timeout` of Python only ended the first process. `tools/crash-red` could wait forever for a killed editor whose output nobody read.
@@ -50,7 +58,7 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`worker-ends`:** `red/plugin/author/worker.blood` and its tests, `red/plugin/package.blood`, one line each in `red/cli/plugins.blood` and `red/editor/agent/plugin_tool_work.blood`, `tools/{check-editor,crash-red,compare-packs}`, `tools/recorder/{record-author,red_command.py}`
+- **`plugin-purge`:** `red/plugin/author/worker.blood`, `red/plugin/package/update.blood`, `red/onboarding/preferences/{files,purge}.blood`, `red/system/save/saver.blood` (`Job.run`), and tests
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
