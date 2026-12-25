@@ -33,7 +33,15 @@ Tried out for the point about linked folders: the settings folder moved while re
 - After an error behind the rename, `latest.json` can be good without being known. It only becomes the previous one if there's no known previous one. The journal stays complete until both are known again.
 - If neither file is usable, the writer writes anyway. The editor still has all texts.
 - While quitting, red can write two snapshots in a row. The second one reads the first one back before it replaces anything.
-- If the first snapshot after `--resume` fails after it has replaced `latest.json`, the editor tries again later (`SnapshotOutcome.Replaced`). Before, it stopped for good, because the old snapshot and journal had to stay as they were.
+- If the first snapshot after `--resume` fails after it has replaced `latest.json`, the editor tries again later (`SnapshotOutcome.Replaced`). Before, it stopped for good, because the old snapshot and journal had to stay as they were. The same goes for a snapshot whose replay marker can't be removed.
+- After a late or restarted snapshot, a second one follows at once. The buffers have new IDs then, and both files need them, or `--resume` would have to put the journal aside if `latest.json` got damaged.
+
+**A changed test:** "damage that the stamp doesn't show never replaces the good generation" ended by expecting a refusal from a writer that had published before. Such a writer writes anyway now, which has its own test. The refusal is checked with a new writer on the same files.
+
+**Left as it is:**
+
+- **A `latest.json` that can't be read** because of an error of the disk (`.Io`) fails the snapshot, as on `main`. Such errors can be temporary, the editor tries again, and the user is warned. An idea: if `previous.json` is known by its digest, an unreadable `latest.json` could be passed over.
+- **A `latest.json` from a program without the lock,** such as a sync program or a backup, is overwritten if `previous.json` is known. Before, it became `previous.json`. The running editor has the newer text.
 
 **Not mine:** the first frame of a Rust file (Port syntax, `red/editor/languages/startup_colors.blood`), and until its next PR `red/plugin/runtime/{timing,host,reload,companions}`, `red/plugin/registry/{events,commands}` and `red/editor/plugins/background.blood` (Port plugins).
 
