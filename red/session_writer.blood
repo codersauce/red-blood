@@ -3,7 +3,7 @@
 // travels with a request. A single receiver serializes all publications.
 namespace red.program
 
-/// Only a synced image may supply unchanged fields to the next job.
+/// Only a synced image may supply unchanged fields to the next job. The writer has its texts, already encoded.
 priv struct SessionWriter {
     priv writer: red.session.SnapshotWriter
     priv image: Option<red.session.SessionSnapshot>
@@ -62,6 +62,7 @@ priv fn write_session(
         return red.editor.SnapshotReply { ticket, outcome: .Skipped }
     }
     let revisions = job.revisions.clone()
+    let before = state.writer.last_generation()
     let result = try {
         let snapshot = assemble_session(mut state, move job)?
         let written = state.writer.write_changed(mut snapshot, revisions, reason, observe)?
@@ -71,22 +72,29 @@ priv fn write_session(
             fail red.session.Error.Journal("unbound published checkpoint")
         }
         let published = checkpoint.clone()
+        state.writer.drop_texts(mut snapshot)
+        // Nobody trims the journal while quitting. What stays in it too long does no harm.
+        let coverage = if reason == .Quit { Result<Option<red.session.Coverage>, red.session.Error>.Ok(.None) }
+            else { try state.writer.coverage(observe) }
+        // Then the file has something else than this snapshot, so the editor has to send everything again.
+        if coverage is .Err(error) {
+            if !state.writer.has_snapshot() { fail error.clone() }
+        }
         state.image = .Some(move snapshot)
         state.revisions = .Some(move revisions)
-        move published
+        (move published, move coverage)
     }
     let outcome: red.editor.SnapshotOutcome = match move result {
-        .Ok(checkpoint) => {
-            // Nobody trims the journal while quitting. What stays in it too long does no harm.
-            let coverage = if reason == .Quit { Result<Option<red.session.Coverage>, red.session.Error>.Ok(.None) }
-                else { try state.writer.coverage() }
+        .Ok((checkpoint, coverage)) => {
             let checked = state.writer.checked(checkpoint.generation)
             .Published { checkpoint: move checkpoint, coverage: move coverage, checked: move checked }
         },
         .Err(error) => {
             state.image = .None
             state.revisions = .None
-            .Failed(move error)
+            // After a damaged file, two generations in a row can have the same number. By then the editor knows that the
+            // old snapshot is gone.
+            if state.writer.last_generation() == before { .Failed(move error) } else { .Replaced(move error) }
         },
     }
     red.editor.SnapshotReply { ticket, outcome: move outcome }
@@ -114,10 +122,11 @@ priv fn assemble_session(
     }
     let changed: Set<u64> = []
     for frozen in move buffers {
-        let key = frozen.id
+        let (key, saved_is_contents) = (frozen.id, frozen.saved_is_contents)
         if !changed.insert(key) { fail .Invalid("duplicate frozen buffer") }
         let (image, history) = finish_frozen_buffer(move frozen)
         cache.images.insert(key, move image)
+        state.writer.got_texts(key, saved_is_contents)
         let _ = cache.histories.remove(key)
         if history is .Some(live) { cache.histories.insert(key, move live) }
     }
@@ -133,7 +142,7 @@ priv fn assemble_session(
 priv fn finish_frozen_buffer(
     move frozen: red.editor.FrozenBuffer
 ) -> (red.session.SessionBufferSnapshot, Option<red.session.JournalBuffer>) needs { std.sys.Fs, std.os.Libc } {
-    let red.editor.FrozenBuffer { id, image, fingerprint } = move frozen
+    let red.editor.FrozenBuffer { id, image, fingerprint, .. } = move frozen
     if image.directory.is_some() { return (move image, .None) }
 
     let live = red.session.JournalBuffer.capture(id, image.index, image.undo_history)

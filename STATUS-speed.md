@@ -19,6 +19,32 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **The journal's last sync when quitting stays.** Both say that it may be skipped if the same open journal has synced up to its end and nothing has happened to it since. That would be a change of its own.
 
+**`speed-memory`, a change of its own on top of `speed`, was reviewed twice.** Changed: `red/session/{snapshot_json,json_text,snapshot,store,checked_generation,generation,write_directory,workspace_session}.blood`, `red/session/journal/{record,trim}.blood`, `red/session_writer.blood`, `red/editor/session/{snapshot,frozen_parts}.blood`, `red/system/save/write.blood` and `Buffer.is_as_saved` in `red/text/buffer/reading.blood`. The questions for the review:
+
+- The writer's image has no texts after a snapshot. A buffer that changed has to bring them again, or the snapshot fails with "the text of buffer N is gone". Can a text get lost in another way?
+- If the saved text is the same as the current one, the editor leaves it out, and the writer puts it into the JSON twice. Can the two get mixed up, for example after a failed write?
+- After writing, the file is compared byte by byte with what the writer holds. The JSON is checked where it is: each big text by itself, and the rest with `""` in their places. Is that as strict as decoding the file?
+- `write_pieces` writes several parts one after another. The order of the steps, the checkpoints and the syncs are the same as before.
+
+**The findings of both reviews, repaired:** damage can leave a snapshot valid, for example with one letter changed. The writer noticed it, but then accepted the file because its JSON was fine. `main` has the same gap. Now one rule decides:
+
+- **Once a writer has put a snapshot in place, only the digests in `known` count.** They're the snapshots that it found at first, and later those that it has written and read back. Any other file is unusable, whatever is wrong with it, and nothing gets decoded for that. A new writer still takes any valid snapshot that it finds.
+- If `latest.json` isn't what was written, it's written once more at once, and the previous one stays. If that doesn't help, the snapshot has failed, and the next one brings everything again within five seconds.
+- After an error behind the rename, `latest.json` can be good without being known. It only becomes the previous one if there's no known previous one. The journal stays complete until both are known again.
+- If neither file is usable, the writer writes anyway. The editor still has all texts.
+- While quitting, red can write two snapshots in a row. The second one reads the first one back before it replaces anything.
+- If the first snapshot after `--resume` fails after it has replaced `latest.json`, the editor tries again later (`SnapshotOutcome.Replaced`). Before, it stopped for good, because the old snapshot and journal had to stay as they were. The same goes for a snapshot whose replay marker can't be removed.
+- After a late or restarted snapshot, a second one follows at once. The buffers have new IDs then, and both files need them, or `--resume` would have to put the journal aside if `latest.json` got damaged.
+
+**A changed test:** "damage that the stamp doesn't show never replaces the good generation" ended by expecting a refusal from a writer that had published before. Such a writer writes anyway now, which has its own test. The refusal is checked with a new writer on the same files.
+
+**Left as it is:**
+
+- **A `latest.json` that can't be read** because of an error of the disk (`.Io`) fails the snapshot, as on `main`. Such errors can be temporary, the editor tries again, and the user is warned. An idea: if `previous.json` is known by its digest, an unreadable `latest.json` could be passed over.
+- **A `latest.json` from a program without the lock,** such as a sync program or a backup, is overwritten if `previous.json` is known. Before, it became `previous.json`. The running editor has the newer text.
+
+**`speed-quit`: one last snapshot instead of two.** Port plugins and Port core have read it. `save_last_values` in `red/editor/prompt/saves.blood` saves what plugins store in `before_exit` and waits for that, for 100 ms at most. If that isn't enough, the second snapshot corrects the first, as before. If a signal or a closed terminal ends red, it doesn't wait. A signal that arrives while red is already quitting doesn't shorten the wait.
+
 **Not mine:** the first frame of a Rust file (Port syntax, `red/editor/languages/startup_colors.blood`), and until its next PR `red/plugin/runtime/{timing,host,reload,companions}`, `red/plugin/registry/{events,commands}` and `red/editor/plugins/background.blood` (Port plugins).
 
 **Build it:** `BLOOD_PKG_CACHE=$PWD/third_party/blood-packages blood build red.main --release --lto thin -o FILE`. Without the variable it asks for `blood pkg fetch`. `--symbols` adds the function names that `sample` needs.
