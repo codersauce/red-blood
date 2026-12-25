@@ -76,7 +76,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `open_disk_conflict_dialog` in `src/editor/file_watch.rs:357`. The answer is a forced save, which doesn't look at the file again.
 - **What happens:** `:diffdisk` shows how the file on disk differs from yours. While you read, another program saves it once more. The dialog keeps showing the old difference, and `y` overwrites the newer text without a word.
 - **Status:** confirmed in both editors by the same session.
-- **The port** asks again, with the new difference.
+- **Fixed in red** with 3e11bc81d (#588).
+- **The port** asks again, with the new difference. It compares while it holds the file's lock, as the newer red does.
 
 ### red 0.17.0: `:s foo` saves the text to a new file
 
@@ -667,7 +668,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/statusline_layout.rs:190` | In the status line's layout, `x` on a field that isn't used jumps to the last field in that list and changes nothing. |
 | `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
 | `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
-| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. |
+| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. The port does the same: a test that replaced the file right after red had opened it confirmed it. |
 | `src/editor.rs:27206` | `:q` closes a file that was deleted on disk without asking, if it has no changes. The text on the screen was the last copy. |
 | `src/editor/save.rs:969` | The binding `["ForceSave", { Quit = true }]` on a new buffer without a name quits, although the save failed. Same cause as the binding with `Save` above. |
 | `src/editor.rs:23803` | Pasting a block of one row into an empty buffer adds a line. |
