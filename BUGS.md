@@ -360,7 +360,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** a file with three lines and the keys `2`, Escape, `dd`. Red leaves one line, Neovim leaves two.
 - **Status:** confirmed with the release build and with Neovim 0.12.1.
 - **Fix:** clear the count on Escape, and after a key that does nothing.
-- **The port** does the same, until you decide otherwise. Found by `tools/compare-sessions --suggestions`.
+- **Decided on 2026-12-25:** Escape cancels the count, in Rust red from 0.18 on and in the port with the next pin. Until then the port does the same as 0.17. Found by `tools/compare-sessions --suggestions`.
 
 ### red 0.17.0: `--self-check` passes with an unreadable theme
 
