@@ -28,6 +28,11 @@ priv fn check_generation(
 ) -> CheckedGeneration needs { std.sys.Fs } fails { Error } {
     let stamp = red.system.file_io.FileFingerprint.from_metadata(session_metadata(file)?)
     if proof == .Stamp && known.find_index({ seen => seen.stamp == stamp }) is .Some(i) { return known[i].clone() }
+    if known_bytes(file, stamp, known)? is .Some(same) {
+        let checked = CheckedGeneration { stamp, ..move same }
+        remember(file, mut known, checked)?
+        return move checked
+    }
 
     let bytes = red.system.file_io.read_bounded_bytes(file, stamp.len, MAX_SESSION_SNAPSHOT_BYTES) catch {
         error => fail .Io(error)
@@ -36,21 +41,92 @@ priv fn check_generation(
         check_oversized(file)?
         fail snapshot_too_large()
     }
-    let digest = std.crypto.sha256(contents)
-    let same = known.find_index({ seen => seen.digest == digest }).map { move i => known[i].clone() }
-    // Whatever had this stamp before may have been about other bytes.
+    // Whatever had this stamp before was about other bytes.
     known.retain { seen => seen.stamp != stamp }
-    let checked = if move same is .Some(seen) {
-        CheckedGeneration { stamp, ..move seen }
-    } else {
-        let snapshot = decode_read(file, stamp.len, contents, .Rotate, .Skip)?
-        describe_generation(snapshot, stamp, digest)?
-    }
-    // Without this, a change during the read would go unnoticed later.
-    if red.system.file_io.FileFingerprint.from_metadata(session_metadata(file)?) == stamp {
+    let snapshot = decode_read(file, stamp.len, contents, .Rotate, .Skip)?
+    let checked = describe_generation(snapshot, stamp, std.crypto.sha256(contents))?
+    remember(file, mut known, checked)?
+    move checked
+}
+
+/// The facts of the snapshot that the writer has just written, if the file holds exactly these bytes.
+/// Then the JSON gets checked where it is, and a snapshot of 100 MB doesn't have to fit into memory once more.
+priv fn check_written(
+    file: std.os.Fd,
+    json: SnapshotJson,
+    mut known: Vec<CheckedGeneration>
+) -> Option<CheckedGeneration> needs { std.sys.Fs } fails { Error } {
+    let stamp = red.system.file_io.FileFingerprint.from_metadata(session_metadata(file)?)
+    let same = true
+    let i: u64 = 0
+    let used: u64 = 0
+    let digest = read_windows(file, stamp.len, { window =>
+        let at: u64 = 0
+        while same && at < window.len() {
+            if i == json.count() { same = false; break }
+            let piece = json.piece(i)
+            let count = std.num.min(piece.len() - used, window.len() - at)
+            same = window[at..at + count].eq(piece[used..used + count])
+            at += count
+            used += count
+            if used == piece.len() { i += 1; used = 0 }
+        }
+    })?
+    if !same || i != json.count() { return .None }
+    let .Some(bytes) = digest else { return .None }
+    let checked = describe_generation(read_outline(json)?, stamp, bytes)?
+    remember(file, mut known, checked)?
+    .Some(move checked)
+}
+
+/// Keep what is known about the file, unless it changed while it was read.
+priv fn remember(
+    file: std.os.Fd,
+    mut known: Vec<CheckedGeneration>,
+    checked: CheckedGeneration
+) needs { std.sys.Fs } fails { Error } {
+    known.retain { seen => seen.stamp != checked.stamp }
+    if red.system.file_io.FileFingerprint.from_metadata(session_metadata(file)?) == checked.stamp {
         known.push(checked.clone())
     }
-    move checked
+}
+
+/// The known generation with the same bytes as the file. This never has the whole file in memory.
+priv fn known_bytes(
+    file: std.os.Fd,
+    stamp: red.system.file_io.FileFingerprint,
+    known: [CheckedGeneration]
+) -> Option<CheckedGeneration> needs { std.sys.Fs } fails { Error } {
+    if known.is_empty() || stamp.len > MAX_SESSION_SNAPSHOT_BYTES { return .None }
+    let .Some(digest) = read_windows(file, stamp.len, { _ => () })? else { return .None }
+    let i = known.find_index({ seen => seen.digest == digest })?
+    .Some(known[i].clone())
+}
+
+priv const WINDOW_BYTES: u64 = 1_048_576
+
+/// Go through the whole file and return its SHA-256. None if it isn't `length` bytes long.
+priv fn read_windows(
+    file: std.os.Fd,
+    length: u64,
+    look: [u8] -> ()
+) -> Option<[u8; 32]> needs { std.sys.Fs } fails { Error } {
+    let hash = std.crypto.Sha256.new()
+    let window = std.bytes.Bytes.with_capacity(WINDOW_BYTES)
+    let offset: u64 = 0
+    loop {
+        window.clear()
+        // One byte more than expected, to notice a longer file.
+        let count = std.num.min(WINDOW_BYTES, length + 1 - offset)
+        let read = std.sys.Fs.read_at(file, offset, count, mut window) catch { error => fail .Io(error) }
+        if read == 0 { break }
+        offset += read
+        if offset > length { return .None }
+        hash.update(window)
+        look(window)
+    }
+    if offset != length { return .None }
+    .Some(hash.finish())
 }
 
 priv fn describe_generation(
