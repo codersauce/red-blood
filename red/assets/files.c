@@ -169,172 +169,173 @@
     X(162, "red/assets/bundled/themes/ayu-mirage-bordered.json", 28635, "e6eeb3cb8d7335bff7a3ad66b6bd68d8b2c2a942cf3b6fc045822337c8c67dfd") \
     X(163, "red/assets/bundled/themes/ayu-mirage.json", 28585, "c4152e3a008467be95db396a8621c0af2505fa26e6034fffae711201d9557350") \
     X(164, "red/assets/bundled/themes/bamboo.json", 4434, "c7ac38d19c5aca1e39cd2fb638dfdbd699f4ab4303135d17e12f49bd3e1bdc73") \
-    X(165, "red/assets/bundled/themes/bluloco-dark.json", 4316, "0732f377274b77337c9c795b82a82bc06c75854260b9f2d854c07ae854126131") \
-    X(166, "red/assets/bundled/themes/bluloco-light.json", 4317, "e642608ad632440ccc5e5ece8d7efacf91361be5cd7b5d5c7e4b0a6d964dd06b") \
-    X(167, "red/assets/bundled/themes/cobalt2.json", 24666, "6367d0909cc341b91e8df88dc7c5f0ac691ff0378bf1721f35b5da78a830356c") \
-    X(168, "red/assets/bundled/themes/community-material-theme-darker-high-contrast.json", 25154, "5d036dd40772a6ae7fe6bfec6996cd5f956d729e2209a34683b2499597b218b8") \
-    X(169, "red/assets/bundled/themes/community-material-theme-darker.json", 25140, "2e1fbd82f5d54a90f74518d04baa3bdcbfb01b149e026d0147d7cea8db6c3f6d") \
-    X(170, "red/assets/bundled/themes/community-material-theme-high-contrast.json", 25155, "34978ea28c9a532dca2b4c61e3e207685d69b1e66e7373c46c99b2422276657d") \
-    X(171, "red/assets/bundled/themes/community-material-theme-lighter-high-contrast.json", 25158, "5c42e29c76beef0e88d379319506bf0f78c59ee7a36e5f1876353c3d3f12bea4") \
-    X(172, "red/assets/bundled/themes/community-material-theme-lighter.json", 25144, "b5276c6f3dd1f9ca594f576ca5ce9e9e0bdf3ccbd28f4cd0098dcbd0ca59c202") \
-    X(173, "red/assets/bundled/themes/community-material-theme-ocean-high-contrast.json", 25163, "b1d6dc436c62fcf6fe658660c4b5809d31f7b23e3d285af8fd590a877bc3b6a8") \
-    X(174, "red/assets/bundled/themes/community-material-theme-ocean.json", 25149, "64806655dc1ce4a0552d18fd297024890b77fcaaf0df37190b30855b945d00a7") \
-    X(175, "red/assets/bundled/themes/community-material-theme-palenight-high-contrast.json", 25299, "14a513061d83a06a201ca7837bff8be2c878ef16c3335e93caee7d1d544f0dee") \
-    X(176, "red/assets/bundled/themes/community-material-theme-palenight.json", 25143, "4f3eddff4c6e2ee94dcc62c300c0a07c3e09e574d38939fe1bed88e3667f2f03") \
-    X(177, "red/assets/bundled/themes/community-material-theme.json", 25141, "da24a95c787998351779b0350aa40ec2722311b95a62523e267b6d856f8d1442") \
-    X(178, "red/assets/bundled/themes/cyberdream.json", 4314, "d9bc876770976f3c377a9c23ce4d33451c8c5da2dde872102288b18eba545cf1") \
-    X(179, "red/assets/bundled/themes/dracula-soft.json", 39820, "4003c1709b14dc17c7e49e188a7738052bcfb47313df45f571729aebcd9ead96") \
-    X(180, "red/assets/bundled/themes/dracula.json", 39820, "ae473d11bdef6ad5d3fc3c6cf3a104e98c9fd8a195f13c5cc1699df33a2537eb") \
-    X(181, "red/assets/bundled/themes/duckbones.json", 4495, "f138fab6a0bd58dee9f2d2cc1b2783d503847bc4282e24e9c62b3b7bd9222b72") \
-    X(182, "red/assets/bundled/themes/edge.json", 4339, "2382c72e8a4946405798f963990830840f24a01c7e2c95fd19ef408038e92bf8") \
-    X(183, "red/assets/bundled/themes/everforest.json", 4345, "20d8f55b5eaa875d3215c84977bac457325658fe1d66c28da6ed69830cf7f527") \
-    X(184, "red/assets/bundled/themes/fluoromachine.json", 4636, "a5764db8ceb6b25da71af8ee20799952f27f0a7e9d82092c51aaebf4efc25dc4") \
-    X(185, "red/assets/bundled/themes/forestbones.json", 4555, "97cb112bbcef01e54a01f7fc8c679e39cde78398fe49cb77cea3a90060729310") \
-    X(186, "red/assets/bundled/themes/frappe.json", 65043, "dc276e4b6f6e3f4862a560d98d1f7e7dcd30f94477ae9f9e9baa9f7612d1bfbd") \
-    X(187, "red/assets/bundled/themes/github-dark-colorblind-beta.json", 18613, "045b24d9cfba19132ca1562f158b2905d7f96fa72780433c06d48b9324a4940c") \
-    X(188, "red/assets/bundled/themes/github-dark-default.json", 18610, "0960679de3e4e22c37c8bb542c2a7496f7c1bae6a99af89d047e4b5573eadbb1") \
-    X(189, "red/assets/bundled/themes/github-dark-dimmed.json", 18609, "3f67f81b061a91797fbe4dbab35cd0a3ccaf36176155ccb47dbad844f7323f3c") \
-    X(190, "red/assets/bundled/themes/github-dark-high-contrast.json", 18788, "105d591b3f1fafa4e18852ea49b3dbcef33fe0fc31c8d792e598acf0942ce983") \
-    X(191, "red/assets/bundled/themes/github-dark.json", 15086, "cb34830665227aced97ef86c12b0a12a1ffbf9a2b5c04cf415f1054c36c692c2") \
-    X(192, "red/assets/bundled/themes/github-light-colorblind-beta.json", 18448, "95043b6d8b06c00eea79a095950a1b706d36bb2800f0de9ae8bd99624241d42f") \
-    X(193, "red/assets/bundled/themes/github-light-default.json", 18445, "4d0cdbbfe13a750cb8f7d927ba4f6516295d9905c90b258256f04527bba27d65") \
-    X(194, "red/assets/bundled/themes/github-light-high-contrast.json", 18576, "c0f863e39d755f7912f3cc979b37b8d472d8854c04311dac0b8f865b032e1a6e") \
-    X(195, "red/assets/bundled/themes/github-light.json", 14877, "ed630fa5fb3154d3f5953cce7258101946ad1e2e88f1355f7ba3b78312ae8138") \
-    X(196, "red/assets/bundled/themes/gruvbox.json", 4464, "0177d4e5200f01805d639bf0b3343e345317be00f91c7c5b4e103dbdd82cd405") \
-    X(197, "red/assets/bundled/themes/iceberg.json", 4344, "dbc6834beb7507dc44509bf1ba148b0590b9622fa2be6aba8df48b8d8e25d8a4") \
-    X(198, "red/assets/bundled/themes/jellybeans-mono.json", 4386, "4b4ab809f20e8a1296e62836a2916ad896b528dbacb131b2c20989f0c5235288") \
-    X(199, "red/assets/bundled/themes/jellybeans-muted.json", 4444, "6f1eb0b0936b2debd68f05b67f189784d40a60097cbe96be021450af36e7c61e") \
-    X(200, "red/assets/bundled/themes/jellybeans.json", 4438, "016d78c75c5c9b5abf952769da8bfa461b8159cfd9a3ea4324cf58cb9902b052") \
-    X(201, "red/assets/bundled/themes/kanagawa-dragon.json", 4439, "28bef4c46b5b2c160718220d6b4016175bb68d9a1e1b3ccd452368394f3e1274") \
-    X(202, "red/assets/bundled/themes/kanagawa-lotus.json", 4438, "e6de925e26b95c2c9635123812df3b88dfdd25ed0f49ba9ca910c1d1c8a7a749") \
-    X(203, "red/assets/bundled/themes/kanagawa-wave.json", 4437, "504c4d37e330a43cdabe566ed1a8c79b458d0dd14f9c69f6157916f691dd209f") \
-    X(204, "red/assets/bundled/themes/kanagawa.json", 4432, "c94a9a091b0fe5b7c6baa1ef75174bcc9007fbe7bf06a49042e5477d5a47018f") \
-    X(205, "red/assets/bundled/themes/kanagawabones.json", 4586, "97bfdc40576da3eac3a398ead2a4f4200c3589d1ec404b85d36cbbba219c5ac4") \
-    X(206, "red/assets/bundled/themes/kanso.json", 8100, "106bb5d86e817f0a62047984a8d49db44cfa4553b122ca0619b19d7064f5f536") \
-    X(207, "red/assets/bundled/themes/koda.json", 4366, "dbb811c996082d6757481f21aa256926ac666a09aa4bb1c4d6486aa341881865") \
-    X(208, "red/assets/bundled/themes/lackluster-dark.json", 4319, "e8ff8ff5ed1965f587b55432afd802fa7979b53429b2ccf8962fb14368828de9") \
-    X(209, "red/assets/bundled/themes/lackluster-hack.json", 4319, "e8f0fde108d93d0c24db8735375cb0615e4fb762058a999e327dc70022e455a5") \
-    X(210, "red/assets/bundled/themes/lackluster-mint.json", 4319, "918096f330b6cb20f7855bf150c50644b04949a96addb668567509272b3cf5a2") \
-    X(211, "red/assets/bundled/themes/lackluster-night.json", 4320, "7d3818fc6f00f6d49459f380b91831b6d133b74a76d25047057b26fea120d136") \
-    X(212, "red/assets/bundled/themes/lackluster.json", 4314, "0ff7e4badcff532334548c57a5ae05a41500ef13fa1beb439ea48183c03214f0") \
-    X(213, "red/assets/bundled/themes/latte.json", 65042, "684d2a084dab4bd8b31b6ec47f815e09217b9adf2bdff3cd5789346d96db2141") \
-    X(214, "red/assets/bundled/themes/licenses/ahmadawais-shades-of-purple.txt", 1181, "13887101ed76a0be45b0ff6655d515ae81afeededa12be7230efa3813ebc618b") \
-    X(215, "red/assets/bundled/themes/licenses/akamud-vscode-theme-onedark.txt", 1079, "3ef9ebb4bf1676792b5c98efaaf27335a3f6c5861c68d952e565df2fa7524d5e") \
-    X(216, "red/assets/bundled/themes/licenses/akamud-vscode-theme-onelight.txt", 1079, "3ef9ebb4bf1676792b5c98efaaf27335a3f6c5861c68d952e565df2fa7524d5e") \
-    X(217, "red/assets/bundled/themes/licenses/alexvzyl-nordic-nvim.txt", 1074, "3cc1fa3766d75bcd4106a3096319ff45bfae9fccdb94afa117478f09dd8262de") \
-    X(218, "red/assets/bundled/themes/licenses/azemoh-one-monokai.txt", 1070, "92da655d0e8ac3ac5d1a8c4162d28b5a067be04033ee26496e1d9a99a08a233f") \
-    X(219, "red/assets/bundled/themes/licenses/baliestri-aura-theme.txt", 1075, "b5c478ca2824e1a9544810d7644e2901a5d2b9ace72104dc5bdfdc2a5312d9b9") \
-    X(220, "red/assets/bundled/themes/licenses/bluz71-vim-moonfly-colors.txt", 1091, "edd11671f979344729adb1b4beab3a2a0762a451c231d6e9179fd73c05a1a3e0") \
-    X(221, "red/assets/bundled/themes/licenses/bluz71-vim-nightfly-colors.txt", 1092, "ca68fa0657173dc526b2e1a80af13c9de6fe607f935955fd9596360b13e9908e") \
-    X(222, "red/assets/bundled/themes/licenses/cocopon-iceberg-vim.txt", 1068, "2b6d22b85919da692bc11c1a82842541e37d509966ecc6e87ba90ab958850047") \
-    X(223, "red/assets/bundled/themes/licenses/craftzdog-solarized-osaka-nvim.txt", 11346, "9d6646760f242c7797b148512f0cdaf71ecb6ba6fa9be2a0ca2dc09aec1aed7c") \
-    X(224, "red/assets/bundled/themes/licenses/datsfilipe-vesper-nvim.txt", 1067, "ef707b74afb70793e042dedd6c06468749c741d1ea80f35afe9e1afad886ad24") \
-    X(225, "red/assets/bundled/themes/licenses/dracula-theme-theme-dracula.txt", 1080, "f08d0bba7f8906ed4e7a76d7e555a883968d83eb550ae298ce893a65aee15dff") \
-    X(226, "red/assets/bundled/themes/licenses/edeneast-nightfox-nvim.txt", 1070, "280a27a527db4e93e03d525a1226ee66ca96a2cbaedb3517eccfba40ac0d7a9f") \
-    X(227, "red/assets/bundled/themes/licenses/eliverlara-andromeda.txt", 1066, "2f7886f1a05cefc2c26f5e49de1a39fa4466413c1ccb06fc80960e73f5ed4b89") \
-    X(228, "red/assets/bundled/themes/licenses/enkia-tokyo-night.txt", 1080, "e3f5d0d772cda0f4f67405696f15a0f335460a2b3944eff40f00675aadacb31b") \
-    X(229, "red/assets/bundled/themes/licenses/equinusocio-vsc-community-material-theme.txt", 11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30") \
-    X(230, "red/assets/bundled/themes/licenses/fcancelinha-nordern-nvim.txt", 1074, "0bb97eb5ac3b60dfc479054276ef936baccecc85e857cb3972a6c69c49d12e1c") \
-    X(231, "red/assets/bundled/themes/licenses/fcoury-termy-nvim.txt", 1079, "ae0679277e0cbe4ed5314efd7b849fe3f9cca507d285f0fa803095e49e3680a8") \
-    X(232, "red/assets/bundled/themes/licenses/folke-tokyonight-nvim.txt", 11357, "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4") \
-    X(233, "red/assets/bundled/themes/licenses/github-github-vscode-theme.txt", 1063, "e2c871bb6effe9f6ec8d94d6596db33c4bfe4dd94969a6a9a2fb0473ebe6442e") \
-    X(234, "red/assets/bundled/themes/licenses/hiroya-w-sequoia-moonlight-nvim.txt", 1065, "db0430139b37cc5561d58826d322939a87205f92bfe0e6820b8c7c989c8793ba") \
-    X(235, "red/assets/bundled/themes/licenses/johnpapa-winteriscoming.txt", 1088, "b7a442f1cff6032e73bd3ecc502578db64fcae191fcb48e844e0f15bd3dd91f2") \
-    X(236, "red/assets/bundled/themes/licenses/maxmx03-fluoromachine-nvim.txt", 1070, "315f9aff7efa55927d884690c04f37ec9c27057a3e6dd172dfa94c099949b252") \
-    X(237, "red/assets/bundled/themes/licenses/mofiqul-vscode-nvim.txt", 1070, "c982322c2b6ef830818726a2cd07775717b9ce6344223753579f7131f3958363") \
-    X(238, "red/assets/bundled/themes/licenses/morhetz-gruvbox.txt", 195, "58566d1a78f3a7cfc08c6df698b96f8100e387e8cc918552d6e4ee4f01996792") \
-    X(239, "red/assets/bundled/themes/licenses/navarasu-onedark-nvim.txt", 1065, "cc590ee6a1f03e28ec44ad1120a0dbb592bc09f8214c851e771be10be16910eb") \
-    X(240, "red/assets/bundled/themes/licenses/nyoom-engineering-oxocarbon-nvim.txt", 1075, "e22b998dba1ee4b843284b96352f9b43f30db68549f062d98331eb705ea03139") \
-    X(241, "red/assets/bundled/themes/licenses/oskarnurm-koda-nvim.txt", 1089, "c4736a74c7af468209467c0fb5ae3a7e46bd0482f648599dd3a365201886e87f") \
-    X(242, "red/assets/bundled/themes/licenses/ramojus-mellifluous-nvim.txt", 1074, "aa03481142a88d7b6e463f8444e43d032a44daf784bcb94a9fdfd0ef261373cf") \
-    X(243, "red/assets/bundled/themes/licenses/rebelot-kanagawa-nvim.txt", 1073, "dfce81e2e5bf5b5b1b440269abc551ddf96a673be9fdf64f082d5802787a4b04") \
-    X(244, "red/assets/bundled/themes/licenses/ribru17-bamboo-nvim.txt", 1107, "28824a1d169b3cd23681278910910d06b6cac3234333b8037681ce97d1432094") \
-    X(245, "red/assets/bundled/themes/licenses/rmehri01-onenord-nvim.txt", 1067, "06de20de0797cd9990a4667be5f79521e200f06b632bf6b024b32ea2b982cf4a") \
-    X(246, "red/assets/bundled/themes/licenses/robbowen-synthwave-vscode.txt", 1066, "4f58ea71ef4a8d224c4abc85143cee79325708ea18c6c3684c14901e337129d5") \
-    X(247, "red/assets/bundled/themes/licenses/rose-pine-neovim.txt", 1067, "fb2535bcb42729f0547691eea7feee12d6870d184d704a7a929513973974d7bd") \
-    X(248, "red/assets/bundled/themes/licenses/sainnhe-edge.txt", 1068, "9c5940be37a85db6645f5db65db313011131b732358b5d1a0fc1400bc20f38ef") \
-    X(249, "red/assets/bundled/themes/licenses/sainnhe-everforest.txt", 1064, "6504b9e62794cb58b61c90ea5fe598274086119f2126b8d8245708b2bfcc0e36") \
-    X(250, "red/assets/bundled/themes/licenses/sainnhe-sonokai.txt", 1064, "1578c1d9fe713f0ee479ff822b82baddbd2dfecf1f247a3f72bbdae5e0162e7e") \
-    X(251, "red/assets/bundled/themes/licenses/scottmckendry-cyberdream-nvim.txt", 1071, "925a26606e286afdeb2ba1900391d562504254a9533388a6482f34b0bb5329ce") \
-    X(252, "red/assets/bundled/themes/licenses/sdras-night-owl.txt", 1070, "7167d2a386e197ad4bf85f9bc60653ddce195bfc1243733dc92975e77dc94968") \
-    X(253, "red/assets/bundled/themes/licenses/slugbyte-lackluster-nvim.txt", 1069, "cb3e2a5bb27858055ee732cd64009f081160fed6453aea8af0ce940c636be419") \
-    X(254, "red/assets/bundled/themes/licenses/tahayvr-matteblack-nvim.txt", 1067, "eafa5a05b62afcae3f93009268822c46c18c0f74830087e4f63acff7301fddbb") \
-    X(255, "red/assets/bundled/themes/licenses/tal7aouy-theme.txt", 1083, "193ffd4dd673a80460ae5d78b2d6572f090735d580362c3030b316cd513b4d49") \
-    X(256, "red/assets/bundled/themes/licenses/teabyii-ayu.txt", 1071, "b2c797d3cd2f1c96c609ec99485f08a5ac1dfdec80c9cffdec11d35feb37ab52") \
-    X(257, "red/assets/bundled/themes/licenses/uloco-bluloco-nvim.txt", 7651, "a5681bf9b05db14d86776930017c647ad9e6e56ff6bbcfdf21e5848288dfaf1b") \
-    X(258, "red/assets/bundled/themes/licenses/webhooked-kanso-nvim.txt", 1066, "ccff964b06222ef0335659ad63d954f586bcab9011488b8c4ee363d40e0a99b3") \
-    X(259, "red/assets/bundled/themes/licenses/wesbos-theme-cobalt2.txt", 1079, "1084ba49cd3b946df3714bf91d5c6df7e006b4efc4a779a9434486cdb9a56384") \
-    X(260, "red/assets/bundled/themes/licenses/whizkydee-material-palenight-theme.txt", 1066, "d308881a1cc1be027260f77134c2a7a9634d3962d20717b2bcbef6a1fbb5737a") \
-    X(261, "red/assets/bundled/themes/licenses/wtfox-jellybeans-nvim.txt", 11357, "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4") \
-    X(262, "red/assets/bundled/themes/licenses/zenbones-theme-zenbones-nvim.txt", 1076, "b6da6bf42bdadbc049acc8b32dfee99564e06650886a88a17a9e6f4ea1e96a97") \
-    X(263, "red/assets/bundled/themes/licenses/zhuangtongfa-material-theme.txt", 1080, "b4bdb28c670386f4fa093650b0bb8773714ce53171a2d1a9adb81756119200f1") \
-    X(264, "red/assets/bundled/themes/macchiato.json", 65045, "b648c594469ac9c4d3ac3dfc7b2e8b4fb1b4296563111dd460008f3c1e76a5fc") \
-    X(265, "red/assets/bundled/themes/matteblack.json", 4440, "0b15bc8fe11a65343b48c6ec3901ed8027a9815125d7547f1fcccc1a9752e367") \
-    X(266, "red/assets/bundled/themes/mellifluous.json", 4346, "bfc6693f3eda8e8a30f2b9e149e796127170f67c3e8272f7d10529f57e4bdd3c") \
-    X(267, "red/assets/bundled/themes/mocha.json", 65041, "68d7e26965f3c8271941266b80f13a43c187d9ab8c78c8d8a21a169201269c5c") \
-    X(268, "red/assets/bundled/themes/moonfly.json", 4375, "ec76b2bdd265ec38a3547cace34eac2abc33220ceb4851d3d54051163a5a4bb8") \
-    X(269, "red/assets/bundled/themes/neobones.json", 4581, "2b5cc6d0a7455832c71e6ea5f050e73429bc3fa812240c6aeddd4dea8828a182") \
-    X(270, "red/assets/bundled/themes/night-owl-light-no-italics.json", 44820, "62edbb251c350c66725e6547da59dcb5ac99ff95780c9c06d4be2fa1a3ac8f3a") \
-    X(271, "red/assets/bundled/themes/night-owl-light.json", 45527, "f2394385fa1b455d92447c64d06382cec2399d9a9a174941803deca99eb91210") \
-    X(272, "red/assets/bundled/themes/night-owl-no-italics.json", 48120, "8383b548ef0f4012d05fb7f5647cdf45370f050571a4085ea2c8cf0435c5fe60") \
-    X(273, "red/assets/bundled/themes/night-owl.json", 49226, "8f04483ac1a0e52f452df6ddbf0d6f0df203d4b83b890970a5c2cd65416eafc4") \
-    X(274, "red/assets/bundled/themes/nightfly.json", 4376, "58c0835a57c954ee7af9f6e73423f126c012e59c054add82f4a22ef98725d434") \
-    X(275, "red/assets/bundled/themes/nightfox.json", 47548, "62786873001d467fd546eb888a47a69b558c7af2f0266186dd24442348201746") \
-    X(276, "red/assets/bundled/themes/nord.json", 41603, "cd15e5a0c2edb2e373196ed2ab0f0d90c0eccc61f82c37131a4efc3be2ca8061") \
-    X(277, "red/assets/bundled/themes/nordbones.json", 4526, "8f3bd58d5f5b3db8e7c7b9a7fc8d272296de42352932e0c978164e1a2834671b") \
-    X(278, "red/assets/bundled/themes/nordern.json", 4164, "c4717fa4f53889b6dd2f1bde059699abb8838c343d8a9080ebf98091577b9ae2") \
-    X(279, "red/assets/bundled/themes/nordic.json", 4372, "32e10cf00c479386e43597be3835a7c4c6801dbc19580cf91264bf880abfa154") \
-    X(280, "red/assets/bundled/themes/one-dark-pro-darker.json", 58010, "ca10c74add5575f4e4bc8922cd87df50d548bb596a5eaad7943bc54390f7c08d") \
-    X(281, "red/assets/bundled/themes/one-dark-pro-flat.json", 59978, "e8eba9f2d30d321c38011bb70e7558da37d63f489c1a590d2e0eed8cb7f33d0c") \
-    X(282, "red/assets/bundled/themes/one-dark-pro-mix.json", 58856, "6d2558f0d2e316100b9312c49eb775106d36e42de3382f1d2669254a672881fa") \
-    X(283, "red/assets/bundled/themes/one-dark-pro-night-flat.json", 57992, "3980c0cb17b3e1135b807975f630006af17cfc36488c8ae88c9a3d3e4c7b3b1f") \
-    X(284, "red/assets/bundled/themes/one-dark-pro.json", 58649, "92d2655a175e24b4809c19353196b6f9ae52abd0f7eeee59b6ecbdefd3b873b8") \
-    X(285, "red/assets/bundled/themes/one-monokai.json", 14248, "4a8e184d3207a149333cbc5a04b7f35127a4aaf9bd7bb5a1ea70595490232ff1") \
-    X(286, "red/assets/bundled/themes/onedark.json", 4342, "3bc2cf893de7766fa6092783b26ead55b915fffa098e22e5fd7b71b74eabb81f") \
-    X(287, "red/assets/bundled/themes/onenord.json", 4350, "97a2b0f4497a4fc3df2d1ec5ed2d3bde0083e11f4a8f32f49450ec946f14fd6b") \
-    X(288, "red/assets/bundled/themes/oxocarbon.json", 4435, "74c864e18986dc88a76710ebdc72736c5b22b3c5a80a0ec613712a407a4fee4e") \
-    X(289, "red/assets/bundled/themes/palenight-italic.json", 43135, "73d51ba01ee03f061d651a49a8d5429c2cdfb871d11dd9a59a8739330df741be") \
-    X(290, "red/assets/bundled/themes/palenight-mild-contrast.json", 42269, "91e096fee4589b1cea4577fe0e11c0f2a583649d488e3d93f66192db36613abe") \
-    X(291, "red/assets/bundled/themes/palenight-operator.json", 44649, "dd9f212ede3f7ad03df8f0b2fac8f0573abf1330b103a57a40730abe20ad0848") \
-    X(292, "red/assets/bundled/themes/palenight-theme.json", 42245, "e9dd564da6e7947bc9e0771a75cd720edf34cac11f720d44e02e096b9234afb6") \
-    X(293, "red/assets/bundled/themes/red-light.json", 7485, "69704fc793c82528a5f13a9d7c8800f1c7b63cda8fa03c00845619ab542201cc") \
-    X(294, "red/assets/bundled/themes/red.json", 7478, "4e18d39cffa0d768489502f1ec2c1c76ce67c060d15071cbf69a15aa1527d0a2") \
-    X(295, "red/assets/bundled/themes/rose-pine-dawn.json", 4409, "72855730d264127aa72dfc75d9f37c2ecb013ffcb6eda970db64433c37b51932") \
-    X(296, "red/assets/bundled/themes/rose-pine-main.json", 4409, "5672f2cee53b55b192e7358a08697f6c0de14d364d9ae7b01a3d059c85211aeb") \
-    X(297, "red/assets/bundled/themes/rose-pine-moon.json", 4409, "7ac3524d4e7ffb089ccf53483c1c5bf1a432a4d9e1f39a6b14e6bae917b4faca") \
-    X(298, "red/assets/bundled/themes/rosebones.json", 4437, "5d8b00738c5c336961bb541c110518899f991a142bf1cf54a0518f3afc157efc") \
-    X(299, "red/assets/bundled/themes/seoulbones.json", 4496, "604d3440b5e3b5debec37e8c99d9ada1200216e3a318dd23b053e2c6093a1c03") \
-    X(300, "red/assets/bundled/themes/sequoia.json", 4575, "6eb39e044e8b67a1d9e08314f8f86623003a61a16a2aaf02d00b1fef8b65b5bb") \
-    X(301, "red/assets/bundled/themes/shades-of-purple-super-dark.json", 43273, "3eeb9560a5a33f07eb7844399553e0633c7633c5369285ac54490349995916cf") \
-    X(302, "red/assets/bundled/themes/shades-of-purple.json", 43252, "2954901e8164f20b1bc76fd5fd0da1d707067bd8af33ec6d4d0f89e04a566fb7") \
-    X(303, "red/assets/bundled/themes/solarized-osaka-day.json", 4418, "eb5c0263036839c15929dd86bdd0a1361b07d68bda33d3b24eacfba75719e038") \
-    X(304, "red/assets/bundled/themes/solarized-osaka.json", 4414, "522f40e4bb1b3131829a0e5768a690d62c3b4dd964762fc8519c9df6effc04e0") \
-    X(305, "red/assets/bundled/themes/sonokai.json", 4342, "36d11731df84305832faef706f7b2ebcd8b305509d06467da2a43a1cde08c003") \
-    X(306, "red/assets/bundled/themes/synthwave-84.json", 22773, "c78579eb71fe82a9810e3204b0bdcbe9d542f20db32e5e8716f49eeff545780e") \
-    X(307, "red/assets/bundled/themes/tal7aouy-theme.json", 56384, "23e226d21dbe12791b65edd63b027465a9aa087fb649bf37e8864cced7c2f65e") \
-    X(308, "red/assets/bundled/themes/terafox.json", 4311, "4e18175c6c2d6f49aa06830286a2fb8e4807c4414a7e6aa3f716bc4e4a0fc05f") \
-    X(309, "red/assets/bundled/themes/termy-dark.json", 4345, "38b5b2d92fa684f242aa3be8cfa082cb7b50c6a6fa8f4de0b7bdfdd5c67d0475") \
-    X(310, "red/assets/bundled/themes/theme-darker.json", 56390, "f6710652b71abe35652719a552250f7cedf2c272bdc13b871f285d5325e2fa64") \
-    X(311, "red/assets/bundled/themes/theme-flat.json", 57426, "ea489ffc8b615c5d765815d160aecd30294dd5644cff7ffba0700dfc270a20dd") \
-    X(312, "red/assets/bundled/themes/theme-mix.json", 58463, "6d7f945d186a7c74c2dd4dd7d7f65e6564480ba452c2d4d553cfd7a48c77b747") \
-    X(313, "red/assets/bundled/themes/tokyo-night-light.json", 51187, "096efb01fe743510b6d39e643a035b374ba421c1a13e4bc65faf83814e81608f") \
-    X(314, "red/assets/bundled/themes/tokyo-night-storm.json", 50566, "00df36cd77591e8e3e04e4728e17b131b8530b12a06b3eb5425f6ab260d2f483") \
-    X(315, "red/assets/bundled/themes/tokyo-night.json", 50473, "4ef4134792f0411ee6852a52716b306d24dd344c5883fc831488ad8d44b8bbfb") \
-    X(316, "red/assets/bundled/themes/tokyonight-moon.json", 4381, "83b8dd04b677fc2a7aa840c5710aafaaadb03e576077feb5f58252657e7ca425") \
-    X(317, "red/assets/bundled/themes/tokyonight-night.json", 4382, "32139d1ebc9f10d3e69a165dbf4570e8aada8d45f59b9b5131b26dcec6f2b57d") \
-    X(318, "red/assets/bundled/themes/tokyonight-storm.json", 4382, "6deb60d2776d116c5802a12c2de1252b6673c4a939db5fbfd29a04adffd6e688") \
-    X(319, "red/assets/bundled/themes/tokyonight.json", 4376, "fa9011d2cef98692d25bfeafcd5cdd61911e47253b291f8b96bc0919e56f515c") \
-    X(320, "red/assets/bundled/themes/vesper.json", 4432, "debd00f003d87e70f160bcd94ca9b257562a5ce11357e0377d3b21b31febc383") \
-    X(321, "red/assets/bundled/themes/vscode.json", 4377, "cc6eae75c59d69d5ef27bfb189996f624c9151e35d3c52397d11ec36516a8c1f") \
-    X(322, "red/assets/bundled/themes/winter-is-coming-dark-black-no-italics.json", 18592, "79099211b27ced099d17956f3a250e7a03cfeb7311a5c81dfb34b8ca54475b00") \
-    X(323, "red/assets/bundled/themes/winter-is-coming-dark-black.json", 19026, "c1db48b65c46e4cd87b65c653f366fe64933b0fde2d2552b851f06aa0dced03d") \
-    X(324, "red/assets/bundled/themes/winter-is-coming-dark-blue-no-italics.json", 18578, "b20993ccbd8b58214fdc567c6e027bff2832282cf86a097c7ba029cbb4c1e2b4") \
-    X(325, "red/assets/bundled/themes/winter-is-coming-dark-blue.json", 19026, "b148ee7c1b3be0218b1798673bed08fc0d45393ef979590dcd606b89b92462e1") \
-    X(326, "red/assets/bundled/themes/winter-is-coming-light-no-italics.json", 18096, "a9955c0646d50821c8387abf0d8ddf8c14814659b89793751a27d2de58aa5ce9") \
-    X(327, "red/assets/bundled/themes/winter-is-coming-light.json", 18544, "81f60974dd36a5318bb066dac4e371a6033530bdb13910ee3cb5b876100a64ec") \
-    X(328, "red/assets/bundled/themes/zenbones.json", 4581, "8795f036e434fe49fd3e50de448f1e77a3b223b257c038017566ce073b9716a9") \
-    X(329, "red/assets/bundled/themes/zenburned.json", 4495, "c88e348a32a3efff9564f96dd69683107b5f38732abac80b6db74caf1ae0dfa2") \
-    X(330, "red/assets/bundled/themes/zenwritten.json", 4583, "6d1e77546cc0f6d24078324be3bc5907dd4d1e700b61d9f8fadcc170c22c53ab")
+    X(165, "red/assets/bundled/themes/blood.json", 7480, "9017ec82cdc37b43325898c8fba0d424026558a7d8646262595886b6f8e7481a") \
+    X(166, "red/assets/bundled/themes/bluloco-dark.json", 4316, "0732f377274b77337c9c795b82a82bc06c75854260b9f2d854c07ae854126131") \
+    X(167, "red/assets/bundled/themes/bluloco-light.json", 4317, "e642608ad632440ccc5e5ece8d7efacf91361be5cd7b5d5c7e4b0a6d964dd06b") \
+    X(168, "red/assets/bundled/themes/cobalt2.json", 24666, "6367d0909cc341b91e8df88dc7c5f0ac691ff0378bf1721f35b5da78a830356c") \
+    X(169, "red/assets/bundled/themes/community-material-theme-darker-high-contrast.json", 25154, "5d036dd40772a6ae7fe6bfec6996cd5f956d729e2209a34683b2499597b218b8") \
+    X(170, "red/assets/bundled/themes/community-material-theme-darker.json", 25140, "2e1fbd82f5d54a90f74518d04baa3bdcbfb01b149e026d0147d7cea8db6c3f6d") \
+    X(171, "red/assets/bundled/themes/community-material-theme-high-contrast.json", 25155, "34978ea28c9a532dca2b4c61e3e207685d69b1e66e7373c46c99b2422276657d") \
+    X(172, "red/assets/bundled/themes/community-material-theme-lighter-high-contrast.json", 25158, "5c42e29c76beef0e88d379319506bf0f78c59ee7a36e5f1876353c3d3f12bea4") \
+    X(173, "red/assets/bundled/themes/community-material-theme-lighter.json", 25144, "b5276c6f3dd1f9ca594f576ca5ce9e9e0bdf3ccbd28f4cd0098dcbd0ca59c202") \
+    X(174, "red/assets/bundled/themes/community-material-theme-ocean-high-contrast.json", 25163, "b1d6dc436c62fcf6fe658660c4b5809d31f7b23e3d285af8fd590a877bc3b6a8") \
+    X(175, "red/assets/bundled/themes/community-material-theme-ocean.json", 25149, "64806655dc1ce4a0552d18fd297024890b77fcaaf0df37190b30855b945d00a7") \
+    X(176, "red/assets/bundled/themes/community-material-theme-palenight-high-contrast.json", 25299, "14a513061d83a06a201ca7837bff8be2c878ef16c3335e93caee7d1d544f0dee") \
+    X(177, "red/assets/bundled/themes/community-material-theme-palenight.json", 25143, "4f3eddff4c6e2ee94dcc62c300c0a07c3e09e574d38939fe1bed88e3667f2f03") \
+    X(178, "red/assets/bundled/themes/community-material-theme.json", 25141, "da24a95c787998351779b0350aa40ec2722311b95a62523e267b6d856f8d1442") \
+    X(179, "red/assets/bundled/themes/cyberdream.json", 4314, "d9bc876770976f3c377a9c23ce4d33451c8c5da2dde872102288b18eba545cf1") \
+    X(180, "red/assets/bundled/themes/dracula-soft.json", 39820, "4003c1709b14dc17c7e49e188a7738052bcfb47313df45f571729aebcd9ead96") \
+    X(181, "red/assets/bundled/themes/dracula.json", 39820, "ae473d11bdef6ad5d3fc3c6cf3a104e98c9fd8a195f13c5cc1699df33a2537eb") \
+    X(182, "red/assets/bundled/themes/duckbones.json", 4495, "f138fab6a0bd58dee9f2d2cc1b2783d503847bc4282e24e9c62b3b7bd9222b72") \
+    X(183, "red/assets/bundled/themes/edge.json", 4339, "2382c72e8a4946405798f963990830840f24a01c7e2c95fd19ef408038e92bf8") \
+    X(184, "red/assets/bundled/themes/everforest.json", 4345, "20d8f55b5eaa875d3215c84977bac457325658fe1d66c28da6ed69830cf7f527") \
+    X(185, "red/assets/bundled/themes/fluoromachine.json", 4636, "a5764db8ceb6b25da71af8ee20799952f27f0a7e9d82092c51aaebf4efc25dc4") \
+    X(186, "red/assets/bundled/themes/forestbones.json", 4555, "97cb112bbcef01e54a01f7fc8c679e39cde78398fe49cb77cea3a90060729310") \
+    X(187, "red/assets/bundled/themes/frappe.json", 65043, "dc276e4b6f6e3f4862a560d98d1f7e7dcd30f94477ae9f9e9baa9f7612d1bfbd") \
+    X(188, "red/assets/bundled/themes/github-dark-colorblind-beta.json", 18613, "045b24d9cfba19132ca1562f158b2905d7f96fa72780433c06d48b9324a4940c") \
+    X(189, "red/assets/bundled/themes/github-dark-default.json", 18610, "0960679de3e4e22c37c8bb542c2a7496f7c1bae6a99af89d047e4b5573eadbb1") \
+    X(190, "red/assets/bundled/themes/github-dark-dimmed.json", 18609, "3f67f81b061a91797fbe4dbab35cd0a3ccaf36176155ccb47dbad844f7323f3c") \
+    X(191, "red/assets/bundled/themes/github-dark-high-contrast.json", 18788, "105d591b3f1fafa4e18852ea49b3dbcef33fe0fc31c8d792e598acf0942ce983") \
+    X(192, "red/assets/bundled/themes/github-dark.json", 15086, "cb34830665227aced97ef86c12b0a12a1ffbf9a2b5c04cf415f1054c36c692c2") \
+    X(193, "red/assets/bundled/themes/github-light-colorblind-beta.json", 18448, "95043b6d8b06c00eea79a095950a1b706d36bb2800f0de9ae8bd99624241d42f") \
+    X(194, "red/assets/bundled/themes/github-light-default.json", 18445, "4d0cdbbfe13a750cb8f7d927ba4f6516295d9905c90b258256f04527bba27d65") \
+    X(195, "red/assets/bundled/themes/github-light-high-contrast.json", 18576, "c0f863e39d755f7912f3cc979b37b8d472d8854c04311dac0b8f865b032e1a6e") \
+    X(196, "red/assets/bundled/themes/github-light.json", 14877, "ed630fa5fb3154d3f5953cce7258101946ad1e2e88f1355f7ba3b78312ae8138") \
+    X(197, "red/assets/bundled/themes/gruvbox.json", 4464, "0177d4e5200f01805d639bf0b3343e345317be00f91c7c5b4e103dbdd82cd405") \
+    X(198, "red/assets/bundled/themes/iceberg.json", 4344, "dbc6834beb7507dc44509bf1ba148b0590b9622fa2be6aba8df48b8d8e25d8a4") \
+    X(199, "red/assets/bundled/themes/jellybeans-mono.json", 4386, "4b4ab809f20e8a1296e62836a2916ad896b528dbacb131b2c20989f0c5235288") \
+    X(200, "red/assets/bundled/themes/jellybeans-muted.json", 4444, "6f1eb0b0936b2debd68f05b67f189784d40a60097cbe96be021450af36e7c61e") \
+    X(201, "red/assets/bundled/themes/jellybeans.json", 4438, "016d78c75c5c9b5abf952769da8bfa461b8159cfd9a3ea4324cf58cb9902b052") \
+    X(202, "red/assets/bundled/themes/kanagawa-dragon.json", 4439, "28bef4c46b5b2c160718220d6b4016175bb68d9a1e1b3ccd452368394f3e1274") \
+    X(203, "red/assets/bundled/themes/kanagawa-lotus.json", 4438, "e6de925e26b95c2c9635123812df3b88dfdd25ed0f49ba9ca910c1d1c8a7a749") \
+    X(204, "red/assets/bundled/themes/kanagawa-wave.json", 4437, "504c4d37e330a43cdabe566ed1a8c79b458d0dd14f9c69f6157916f691dd209f") \
+    X(205, "red/assets/bundled/themes/kanagawa.json", 4432, "c94a9a091b0fe5b7c6baa1ef75174bcc9007fbe7bf06a49042e5477d5a47018f") \
+    X(206, "red/assets/bundled/themes/kanagawabones.json", 4586, "97bfdc40576da3eac3a398ead2a4f4200c3589d1ec404b85d36cbbba219c5ac4") \
+    X(207, "red/assets/bundled/themes/kanso.json", 8100, "106bb5d86e817f0a62047984a8d49db44cfa4553b122ca0619b19d7064f5f536") \
+    X(208, "red/assets/bundled/themes/koda.json", 4366, "dbb811c996082d6757481f21aa256926ac666a09aa4bb1c4d6486aa341881865") \
+    X(209, "red/assets/bundled/themes/lackluster-dark.json", 4319, "e8ff8ff5ed1965f587b55432afd802fa7979b53429b2ccf8962fb14368828de9") \
+    X(210, "red/assets/bundled/themes/lackluster-hack.json", 4319, "e8f0fde108d93d0c24db8735375cb0615e4fb762058a999e327dc70022e455a5") \
+    X(211, "red/assets/bundled/themes/lackluster-mint.json", 4319, "918096f330b6cb20f7855bf150c50644b04949a96addb668567509272b3cf5a2") \
+    X(212, "red/assets/bundled/themes/lackluster-night.json", 4320, "7d3818fc6f00f6d49459f380b91831b6d133b74a76d25047057b26fea120d136") \
+    X(213, "red/assets/bundled/themes/lackluster.json", 4314, "0ff7e4badcff532334548c57a5ae05a41500ef13fa1beb439ea48183c03214f0") \
+    X(214, "red/assets/bundled/themes/latte.json", 65042, "684d2a084dab4bd8b31b6ec47f815e09217b9adf2bdff3cd5789346d96db2141") \
+    X(215, "red/assets/bundled/themes/licenses/ahmadawais-shades-of-purple.txt", 1181, "13887101ed76a0be45b0ff6655d515ae81afeededa12be7230efa3813ebc618b") \
+    X(216, "red/assets/bundled/themes/licenses/akamud-vscode-theme-onedark.txt", 1079, "3ef9ebb4bf1676792b5c98efaaf27335a3f6c5861c68d952e565df2fa7524d5e") \
+    X(217, "red/assets/bundled/themes/licenses/akamud-vscode-theme-onelight.txt", 1079, "3ef9ebb4bf1676792b5c98efaaf27335a3f6c5861c68d952e565df2fa7524d5e") \
+    X(218, "red/assets/bundled/themes/licenses/alexvzyl-nordic-nvim.txt", 1074, "3cc1fa3766d75bcd4106a3096319ff45bfae9fccdb94afa117478f09dd8262de") \
+    X(219, "red/assets/bundled/themes/licenses/azemoh-one-monokai.txt", 1070, "92da655d0e8ac3ac5d1a8c4162d28b5a067be04033ee26496e1d9a99a08a233f") \
+    X(220, "red/assets/bundled/themes/licenses/baliestri-aura-theme.txt", 1075, "b5c478ca2824e1a9544810d7644e2901a5d2b9ace72104dc5bdfdc2a5312d9b9") \
+    X(221, "red/assets/bundled/themes/licenses/bluz71-vim-moonfly-colors.txt", 1091, "edd11671f979344729adb1b4beab3a2a0762a451c231d6e9179fd73c05a1a3e0") \
+    X(222, "red/assets/bundled/themes/licenses/bluz71-vim-nightfly-colors.txt", 1092, "ca68fa0657173dc526b2e1a80af13c9de6fe607f935955fd9596360b13e9908e") \
+    X(223, "red/assets/bundled/themes/licenses/cocopon-iceberg-vim.txt", 1068, "2b6d22b85919da692bc11c1a82842541e37d509966ecc6e87ba90ab958850047") \
+    X(224, "red/assets/bundled/themes/licenses/craftzdog-solarized-osaka-nvim.txt", 11346, "9d6646760f242c7797b148512f0cdaf71ecb6ba6fa9be2a0ca2dc09aec1aed7c") \
+    X(225, "red/assets/bundled/themes/licenses/datsfilipe-vesper-nvim.txt", 1067, "ef707b74afb70793e042dedd6c06468749c741d1ea80f35afe9e1afad886ad24") \
+    X(226, "red/assets/bundled/themes/licenses/dracula-theme-theme-dracula.txt", 1080, "f08d0bba7f8906ed4e7a76d7e555a883968d83eb550ae298ce893a65aee15dff") \
+    X(227, "red/assets/bundled/themes/licenses/edeneast-nightfox-nvim.txt", 1070, "280a27a527db4e93e03d525a1226ee66ca96a2cbaedb3517eccfba40ac0d7a9f") \
+    X(228, "red/assets/bundled/themes/licenses/eliverlara-andromeda.txt", 1066, "2f7886f1a05cefc2c26f5e49de1a39fa4466413c1ccb06fc80960e73f5ed4b89") \
+    X(229, "red/assets/bundled/themes/licenses/enkia-tokyo-night.txt", 1080, "e3f5d0d772cda0f4f67405696f15a0f335460a2b3944eff40f00675aadacb31b") \
+    X(230, "red/assets/bundled/themes/licenses/equinusocio-vsc-community-material-theme.txt", 11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30") \
+    X(231, "red/assets/bundled/themes/licenses/fcancelinha-nordern-nvim.txt", 1074, "0bb97eb5ac3b60dfc479054276ef936baccecc85e857cb3972a6c69c49d12e1c") \
+    X(232, "red/assets/bundled/themes/licenses/fcoury-termy-nvim.txt", 1079, "ae0679277e0cbe4ed5314efd7b849fe3f9cca507d285f0fa803095e49e3680a8") \
+    X(233, "red/assets/bundled/themes/licenses/folke-tokyonight-nvim.txt", 11357, "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4") \
+    X(234, "red/assets/bundled/themes/licenses/github-github-vscode-theme.txt", 1063, "e2c871bb6effe9f6ec8d94d6596db33c4bfe4dd94969a6a9a2fb0473ebe6442e") \
+    X(235, "red/assets/bundled/themes/licenses/hiroya-w-sequoia-moonlight-nvim.txt", 1065, "db0430139b37cc5561d58826d322939a87205f92bfe0e6820b8c7c989c8793ba") \
+    X(236, "red/assets/bundled/themes/licenses/johnpapa-winteriscoming.txt", 1088, "b7a442f1cff6032e73bd3ecc502578db64fcae191fcb48e844e0f15bd3dd91f2") \
+    X(237, "red/assets/bundled/themes/licenses/maxmx03-fluoromachine-nvim.txt", 1070, "315f9aff7efa55927d884690c04f37ec9c27057a3e6dd172dfa94c099949b252") \
+    X(238, "red/assets/bundled/themes/licenses/mofiqul-vscode-nvim.txt", 1070, "c982322c2b6ef830818726a2cd07775717b9ce6344223753579f7131f3958363") \
+    X(239, "red/assets/bundled/themes/licenses/morhetz-gruvbox.txt", 195, "58566d1a78f3a7cfc08c6df698b96f8100e387e8cc918552d6e4ee4f01996792") \
+    X(240, "red/assets/bundled/themes/licenses/navarasu-onedark-nvim.txt", 1065, "cc590ee6a1f03e28ec44ad1120a0dbb592bc09f8214c851e771be10be16910eb") \
+    X(241, "red/assets/bundled/themes/licenses/nyoom-engineering-oxocarbon-nvim.txt", 1075, "e22b998dba1ee4b843284b96352f9b43f30db68549f062d98331eb705ea03139") \
+    X(242, "red/assets/bundled/themes/licenses/oskarnurm-koda-nvim.txt", 1089, "c4736a74c7af468209467c0fb5ae3a7e46bd0482f648599dd3a365201886e87f") \
+    X(243, "red/assets/bundled/themes/licenses/ramojus-mellifluous-nvim.txt", 1074, "aa03481142a88d7b6e463f8444e43d032a44daf784bcb94a9fdfd0ef261373cf") \
+    X(244, "red/assets/bundled/themes/licenses/rebelot-kanagawa-nvim.txt", 1073, "dfce81e2e5bf5b5b1b440269abc551ddf96a673be9fdf64f082d5802787a4b04") \
+    X(245, "red/assets/bundled/themes/licenses/ribru17-bamboo-nvim.txt", 1107, "28824a1d169b3cd23681278910910d06b6cac3234333b8037681ce97d1432094") \
+    X(246, "red/assets/bundled/themes/licenses/rmehri01-onenord-nvim.txt", 1067, "06de20de0797cd9990a4667be5f79521e200f06b632bf6b024b32ea2b982cf4a") \
+    X(247, "red/assets/bundled/themes/licenses/robbowen-synthwave-vscode.txt", 1066, "4f58ea71ef4a8d224c4abc85143cee79325708ea18c6c3684c14901e337129d5") \
+    X(248, "red/assets/bundled/themes/licenses/rose-pine-neovim.txt", 1067, "fb2535bcb42729f0547691eea7feee12d6870d184d704a7a929513973974d7bd") \
+    X(249, "red/assets/bundled/themes/licenses/sainnhe-edge.txt", 1068, "9c5940be37a85db6645f5db65db313011131b732358b5d1a0fc1400bc20f38ef") \
+    X(250, "red/assets/bundled/themes/licenses/sainnhe-everforest.txt", 1064, "6504b9e62794cb58b61c90ea5fe598274086119f2126b8d8245708b2bfcc0e36") \
+    X(251, "red/assets/bundled/themes/licenses/sainnhe-sonokai.txt", 1064, "1578c1d9fe713f0ee479ff822b82baddbd2dfecf1f247a3f72bbdae5e0162e7e") \
+    X(252, "red/assets/bundled/themes/licenses/scottmckendry-cyberdream-nvim.txt", 1071, "925a26606e286afdeb2ba1900391d562504254a9533388a6482f34b0bb5329ce") \
+    X(253, "red/assets/bundled/themes/licenses/sdras-night-owl.txt", 1070, "7167d2a386e197ad4bf85f9bc60653ddce195bfc1243733dc92975e77dc94968") \
+    X(254, "red/assets/bundled/themes/licenses/slugbyte-lackluster-nvim.txt", 1069, "cb3e2a5bb27858055ee732cd64009f081160fed6453aea8af0ce940c636be419") \
+    X(255, "red/assets/bundled/themes/licenses/tahayvr-matteblack-nvim.txt", 1067, "eafa5a05b62afcae3f93009268822c46c18c0f74830087e4f63acff7301fddbb") \
+    X(256, "red/assets/bundled/themes/licenses/tal7aouy-theme.txt", 1083, "193ffd4dd673a80460ae5d78b2d6572f090735d580362c3030b316cd513b4d49") \
+    X(257, "red/assets/bundled/themes/licenses/teabyii-ayu.txt", 1071, "b2c797d3cd2f1c96c609ec99485f08a5ac1dfdec80c9cffdec11d35feb37ab52") \
+    X(258, "red/assets/bundled/themes/licenses/uloco-bluloco-nvim.txt", 7651, "a5681bf9b05db14d86776930017c647ad9e6e56ff6bbcfdf21e5848288dfaf1b") \
+    X(259, "red/assets/bundled/themes/licenses/webhooked-kanso-nvim.txt", 1066, "ccff964b06222ef0335659ad63d954f586bcab9011488b8c4ee363d40e0a99b3") \
+    X(260, "red/assets/bundled/themes/licenses/wesbos-theme-cobalt2.txt", 1079, "1084ba49cd3b946df3714bf91d5c6df7e006b4efc4a779a9434486cdb9a56384") \
+    X(261, "red/assets/bundled/themes/licenses/whizkydee-material-palenight-theme.txt", 1066, "d308881a1cc1be027260f77134c2a7a9634d3962d20717b2bcbef6a1fbb5737a") \
+    X(262, "red/assets/bundled/themes/licenses/wtfox-jellybeans-nvim.txt", 11357, "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4") \
+    X(263, "red/assets/bundled/themes/licenses/zenbones-theme-zenbones-nvim.txt", 1076, "b6da6bf42bdadbc049acc8b32dfee99564e06650886a88a17a9e6f4ea1e96a97") \
+    X(264, "red/assets/bundled/themes/licenses/zhuangtongfa-material-theme.txt", 1080, "b4bdb28c670386f4fa093650b0bb8773714ce53171a2d1a9adb81756119200f1") \
+    X(265, "red/assets/bundled/themes/macchiato.json", 65045, "b648c594469ac9c4d3ac3dfc7b2e8b4fb1b4296563111dd460008f3c1e76a5fc") \
+    X(266, "red/assets/bundled/themes/matteblack.json", 4440, "0b15bc8fe11a65343b48c6ec3901ed8027a9815125d7547f1fcccc1a9752e367") \
+    X(267, "red/assets/bundled/themes/mellifluous.json", 4346, "bfc6693f3eda8e8a30f2b9e149e796127170f67c3e8272f7d10529f57e4bdd3c") \
+    X(268, "red/assets/bundled/themes/mocha.json", 65041, "68d7e26965f3c8271941266b80f13a43c187d9ab8c78c8d8a21a169201269c5c") \
+    X(269, "red/assets/bundled/themes/moonfly.json", 4375, "ec76b2bdd265ec38a3547cace34eac2abc33220ceb4851d3d54051163a5a4bb8") \
+    X(270, "red/assets/bundled/themes/neobones.json", 4581, "2b5cc6d0a7455832c71e6ea5f050e73429bc3fa812240c6aeddd4dea8828a182") \
+    X(271, "red/assets/bundled/themes/night-owl-light-no-italics.json", 44820, "62edbb251c350c66725e6547da59dcb5ac99ff95780c9c06d4be2fa1a3ac8f3a") \
+    X(272, "red/assets/bundled/themes/night-owl-light.json", 45527, "f2394385fa1b455d92447c64d06382cec2399d9a9a174941803deca99eb91210") \
+    X(273, "red/assets/bundled/themes/night-owl-no-italics.json", 48120, "8383b548ef0f4012d05fb7f5647cdf45370f050571a4085ea2c8cf0435c5fe60") \
+    X(274, "red/assets/bundled/themes/night-owl.json", 49226, "8f04483ac1a0e52f452df6ddbf0d6f0df203d4b83b890970a5c2cd65416eafc4") \
+    X(275, "red/assets/bundled/themes/nightfly.json", 4376, "58c0835a57c954ee7af9f6e73423f126c012e59c054add82f4a22ef98725d434") \
+    X(276, "red/assets/bundled/themes/nightfox.json", 47548, "62786873001d467fd546eb888a47a69b558c7af2f0266186dd24442348201746") \
+    X(277, "red/assets/bundled/themes/nord.json", 41603, "cd15e5a0c2edb2e373196ed2ab0f0d90c0eccc61f82c37131a4efc3be2ca8061") \
+    X(278, "red/assets/bundled/themes/nordbones.json", 4526, "8f3bd58d5f5b3db8e7c7b9a7fc8d272296de42352932e0c978164e1a2834671b") \
+    X(279, "red/assets/bundled/themes/nordern.json", 4164, "c4717fa4f53889b6dd2f1bde059699abb8838c343d8a9080ebf98091577b9ae2") \
+    X(280, "red/assets/bundled/themes/nordic.json", 4372, "32e10cf00c479386e43597be3835a7c4c6801dbc19580cf91264bf880abfa154") \
+    X(281, "red/assets/bundled/themes/one-dark-pro-darker.json", 58010, "ca10c74add5575f4e4bc8922cd87df50d548bb596a5eaad7943bc54390f7c08d") \
+    X(282, "red/assets/bundled/themes/one-dark-pro-flat.json", 59978, "e8eba9f2d30d321c38011bb70e7558da37d63f489c1a590d2e0eed8cb7f33d0c") \
+    X(283, "red/assets/bundled/themes/one-dark-pro-mix.json", 58856, "6d2558f0d2e316100b9312c49eb775106d36e42de3382f1d2669254a672881fa") \
+    X(284, "red/assets/bundled/themes/one-dark-pro-night-flat.json", 57992, "3980c0cb17b3e1135b807975f630006af17cfc36488c8ae88c9a3d3e4c7b3b1f") \
+    X(285, "red/assets/bundled/themes/one-dark-pro.json", 58649, "92d2655a175e24b4809c19353196b6f9ae52abd0f7eeee59b6ecbdefd3b873b8") \
+    X(286, "red/assets/bundled/themes/one-monokai.json", 14248, "4a8e184d3207a149333cbc5a04b7f35127a4aaf9bd7bb5a1ea70595490232ff1") \
+    X(287, "red/assets/bundled/themes/onedark.json", 4342, "3bc2cf893de7766fa6092783b26ead55b915fffa098e22e5fd7b71b74eabb81f") \
+    X(288, "red/assets/bundled/themes/onenord.json", 4350, "97a2b0f4497a4fc3df2d1ec5ed2d3bde0083e11f4a8f32f49450ec946f14fd6b") \
+    X(289, "red/assets/bundled/themes/oxocarbon.json", 4435, "74c864e18986dc88a76710ebdc72736c5b22b3c5a80a0ec613712a407a4fee4e") \
+    X(290, "red/assets/bundled/themes/palenight-italic.json", 43135, "73d51ba01ee03f061d651a49a8d5429c2cdfb871d11dd9a59a8739330df741be") \
+    X(291, "red/assets/bundled/themes/palenight-mild-contrast.json", 42269, "91e096fee4589b1cea4577fe0e11c0f2a583649d488e3d93f66192db36613abe") \
+    X(292, "red/assets/bundled/themes/palenight-operator.json", 44649, "dd9f212ede3f7ad03df8f0b2fac8f0573abf1330b103a57a40730abe20ad0848") \
+    X(293, "red/assets/bundled/themes/palenight-theme.json", 42245, "e9dd564da6e7947bc9e0771a75cd720edf34cac11f720d44e02e096b9234afb6") \
+    X(294, "red/assets/bundled/themes/red-light.json", 7485, "69704fc793c82528a5f13a9d7c8800f1c7b63cda8fa03c00845619ab542201cc") \
+    X(295, "red/assets/bundled/themes/red.json", 7478, "4e18d39cffa0d768489502f1ec2c1c76ce67c060d15071cbf69a15aa1527d0a2") \
+    X(296, "red/assets/bundled/themes/rose-pine-dawn.json", 4409, "72855730d264127aa72dfc75d9f37c2ecb013ffcb6eda970db64433c37b51932") \
+    X(297, "red/assets/bundled/themes/rose-pine-main.json", 4409, "5672f2cee53b55b192e7358a08697f6c0de14d364d9ae7b01a3d059c85211aeb") \
+    X(298, "red/assets/bundled/themes/rose-pine-moon.json", 4409, "7ac3524d4e7ffb089ccf53483c1c5bf1a432a4d9e1f39a6b14e6bae917b4faca") \
+    X(299, "red/assets/bundled/themes/rosebones.json", 4437, "5d8b00738c5c336961bb541c110518899f991a142bf1cf54a0518f3afc157efc") \
+    X(300, "red/assets/bundled/themes/seoulbones.json", 4496, "604d3440b5e3b5debec37e8c99d9ada1200216e3a318dd23b053e2c6093a1c03") \
+    X(301, "red/assets/bundled/themes/sequoia.json", 4575, "6eb39e044e8b67a1d9e08314f8f86623003a61a16a2aaf02d00b1fef8b65b5bb") \
+    X(302, "red/assets/bundled/themes/shades-of-purple-super-dark.json", 43273, "3eeb9560a5a33f07eb7844399553e0633c7633c5369285ac54490349995916cf") \
+    X(303, "red/assets/bundled/themes/shades-of-purple.json", 43252, "2954901e8164f20b1bc76fd5fd0da1d707067bd8af33ec6d4d0f89e04a566fb7") \
+    X(304, "red/assets/bundled/themes/solarized-osaka-day.json", 4418, "eb5c0263036839c15929dd86bdd0a1361b07d68bda33d3b24eacfba75719e038") \
+    X(305, "red/assets/bundled/themes/solarized-osaka.json", 4414, "522f40e4bb1b3131829a0e5768a690d62c3b4dd964762fc8519c9df6effc04e0") \
+    X(306, "red/assets/bundled/themes/sonokai.json", 4342, "36d11731df84305832faef706f7b2ebcd8b305509d06467da2a43a1cde08c003") \
+    X(307, "red/assets/bundled/themes/synthwave-84.json", 22773, "c78579eb71fe82a9810e3204b0bdcbe9d542f20db32e5e8716f49eeff545780e") \
+    X(308, "red/assets/bundled/themes/tal7aouy-theme.json", 56384, "23e226d21dbe12791b65edd63b027465a9aa087fb649bf37e8864cced7c2f65e") \
+    X(309, "red/assets/bundled/themes/terafox.json", 4311, "4e18175c6c2d6f49aa06830286a2fb8e4807c4414a7e6aa3f716bc4e4a0fc05f") \
+    X(310, "red/assets/bundled/themes/termy-dark.json", 4345, "38b5b2d92fa684f242aa3be8cfa082cb7b50c6a6fa8f4de0b7bdfdd5c67d0475") \
+    X(311, "red/assets/bundled/themes/theme-darker.json", 56390, "f6710652b71abe35652719a552250f7cedf2c272bdc13b871f285d5325e2fa64") \
+    X(312, "red/assets/bundled/themes/theme-flat.json", 57426, "ea489ffc8b615c5d765815d160aecd30294dd5644cff7ffba0700dfc270a20dd") \
+    X(313, "red/assets/bundled/themes/theme-mix.json", 58463, "6d7f945d186a7c74c2dd4dd7d7f65e6564480ba452c2d4d553cfd7a48c77b747") \
+    X(314, "red/assets/bundled/themes/tokyo-night-light.json", 51187, "096efb01fe743510b6d39e643a035b374ba421c1a13e4bc65faf83814e81608f") \
+    X(315, "red/assets/bundled/themes/tokyo-night-storm.json", 50566, "00df36cd77591e8e3e04e4728e17b131b8530b12a06b3eb5425f6ab260d2f483") \
+    X(316, "red/assets/bundled/themes/tokyo-night.json", 50473, "4ef4134792f0411ee6852a52716b306d24dd344c5883fc831488ad8d44b8bbfb") \
+    X(317, "red/assets/bundled/themes/tokyonight-moon.json", 4381, "83b8dd04b677fc2a7aa840c5710aafaaadb03e576077feb5f58252657e7ca425") \
+    X(318, "red/assets/bundled/themes/tokyonight-night.json", 4382, "32139d1ebc9f10d3e69a165dbf4570e8aada8d45f59b9b5131b26dcec6f2b57d") \
+    X(319, "red/assets/bundled/themes/tokyonight-storm.json", 4382, "6deb60d2776d116c5802a12c2de1252b6673c4a939db5fbfd29a04adffd6e688") \
+    X(320, "red/assets/bundled/themes/tokyonight.json", 4376, "fa9011d2cef98692d25bfeafcd5cdd61911e47253b291f8b96bc0919e56f515c") \
+    X(321, "red/assets/bundled/themes/vesper.json", 4432, "debd00f003d87e70f160bcd94ca9b257562a5ce11357e0377d3b21b31febc383") \
+    X(322, "red/assets/bundled/themes/vscode.json", 4377, "cc6eae75c59d69d5ef27bfb189996f624c9151e35d3c52397d11ec36516a8c1f") \
+    X(323, "red/assets/bundled/themes/winter-is-coming-dark-black-no-italics.json", 18592, "79099211b27ced099d17956f3a250e7a03cfeb7311a5c81dfb34b8ca54475b00") \
+    X(324, "red/assets/bundled/themes/winter-is-coming-dark-black.json", 19026, "c1db48b65c46e4cd87b65c653f366fe64933b0fde2d2552b851f06aa0dced03d") \
+    X(325, "red/assets/bundled/themes/winter-is-coming-dark-blue-no-italics.json", 18578, "b20993ccbd8b58214fdc567c6e027bff2832282cf86a097c7ba029cbb4c1e2b4") \
+    X(326, "red/assets/bundled/themes/winter-is-coming-dark-blue.json", 19026, "b148ee7c1b3be0218b1798673bed08fc0d45393ef979590dcd606b89b92462e1") \
+    X(327, "red/assets/bundled/themes/winter-is-coming-light-no-italics.json", 18096, "a9955c0646d50821c8387abf0d8ddf8c14814659b89793751a27d2de58aa5ce9") \
+    X(328, "red/assets/bundled/themes/winter-is-coming-light.json", 18544, "81f60974dd36a5318bb066dac4e371a6033530bdb13910ee3cb5b876100a64ec") \
+    X(329, "red/assets/bundled/themes/zenbones.json", 4581, "8795f036e434fe49fd3e50de448f1e77a3b223b257c038017566ce073b9716a9") \
+    X(330, "red/assets/bundled/themes/zenburned.json", 4495, "c88e348a32a3efff9564f96dd69683107b5f38732abac80b6db74caf1ae0dfa2") \
+    X(331, "red/assets/bundled/themes/zenwritten.json", 4583, "6d1e77546cc0f6d24078324be3bc5907dd4d1e700b61d9f8fadcc170c22c53ab")
 
 #ifdef __APPLE__
 #define READ_ONLY ".section __TEXT,__const\n"
@@ -844,501 +845,504 @@ static const unsigned char red_embed_file_164[] = {
 #embed "bundled/themes/bamboo.json" suffix(,)
 0};
 static const unsigned char red_embed_file_165[] = {
-#embed "bundled/themes/bluloco-dark.json" suffix(,)
+#embed "bundled/themes/blood.json" suffix(,)
 0};
 static const unsigned char red_embed_file_166[] = {
-#embed "bundled/themes/bluloco-light.json" suffix(,)
+#embed "bundled/themes/bluloco-dark.json" suffix(,)
 0};
 static const unsigned char red_embed_file_167[] = {
-#embed "bundled/themes/cobalt2.json" suffix(,)
+#embed "bundled/themes/bluloco-light.json" suffix(,)
 0};
 static const unsigned char red_embed_file_168[] = {
-#embed "bundled/themes/community-material-theme-darker-high-contrast.json" suffix(,)
+#embed "bundled/themes/cobalt2.json" suffix(,)
 0};
 static const unsigned char red_embed_file_169[] = {
-#embed "bundled/themes/community-material-theme-darker.json" suffix(,)
+#embed "bundled/themes/community-material-theme-darker-high-contrast.json" suffix(,)
 0};
 static const unsigned char red_embed_file_170[] = {
-#embed "bundled/themes/community-material-theme-high-contrast.json" suffix(,)
+#embed "bundled/themes/community-material-theme-darker.json" suffix(,)
 0};
 static const unsigned char red_embed_file_171[] = {
-#embed "bundled/themes/community-material-theme-lighter-high-contrast.json" suffix(,)
+#embed "bundled/themes/community-material-theme-high-contrast.json" suffix(,)
 0};
 static const unsigned char red_embed_file_172[] = {
-#embed "bundled/themes/community-material-theme-lighter.json" suffix(,)
+#embed "bundled/themes/community-material-theme-lighter-high-contrast.json" suffix(,)
 0};
 static const unsigned char red_embed_file_173[] = {
-#embed "bundled/themes/community-material-theme-ocean-high-contrast.json" suffix(,)
+#embed "bundled/themes/community-material-theme-lighter.json" suffix(,)
 0};
 static const unsigned char red_embed_file_174[] = {
-#embed "bundled/themes/community-material-theme-ocean.json" suffix(,)
+#embed "bundled/themes/community-material-theme-ocean-high-contrast.json" suffix(,)
 0};
 static const unsigned char red_embed_file_175[] = {
-#embed "bundled/themes/community-material-theme-palenight-high-contrast.json" suffix(,)
+#embed "bundled/themes/community-material-theme-ocean.json" suffix(,)
 0};
 static const unsigned char red_embed_file_176[] = {
-#embed "bundled/themes/community-material-theme-palenight.json" suffix(,)
+#embed "bundled/themes/community-material-theme-palenight-high-contrast.json" suffix(,)
 0};
 static const unsigned char red_embed_file_177[] = {
-#embed "bundled/themes/community-material-theme.json" suffix(,)
+#embed "bundled/themes/community-material-theme-palenight.json" suffix(,)
 0};
 static const unsigned char red_embed_file_178[] = {
-#embed "bundled/themes/cyberdream.json" suffix(,)
+#embed "bundled/themes/community-material-theme.json" suffix(,)
 0};
 static const unsigned char red_embed_file_179[] = {
-#embed "bundled/themes/dracula-soft.json" suffix(,)
+#embed "bundled/themes/cyberdream.json" suffix(,)
 0};
 static const unsigned char red_embed_file_180[] = {
-#embed "bundled/themes/dracula.json" suffix(,)
+#embed "bundled/themes/dracula-soft.json" suffix(,)
 0};
 static const unsigned char red_embed_file_181[] = {
-#embed "bundled/themes/duckbones.json" suffix(,)
+#embed "bundled/themes/dracula.json" suffix(,)
 0};
 static const unsigned char red_embed_file_182[] = {
-#embed "bundled/themes/edge.json" suffix(,)
+#embed "bundled/themes/duckbones.json" suffix(,)
 0};
 static const unsigned char red_embed_file_183[] = {
-#embed "bundled/themes/everforest.json" suffix(,)
+#embed "bundled/themes/edge.json" suffix(,)
 0};
 static const unsigned char red_embed_file_184[] = {
-#embed "bundled/themes/fluoromachine.json" suffix(,)
+#embed "bundled/themes/everforest.json" suffix(,)
 0};
 static const unsigned char red_embed_file_185[] = {
-#embed "bundled/themes/forestbones.json" suffix(,)
+#embed "bundled/themes/fluoromachine.json" suffix(,)
 0};
 static const unsigned char red_embed_file_186[] = {
-#embed "bundled/themes/frappe.json" suffix(,)
+#embed "bundled/themes/forestbones.json" suffix(,)
 0};
 static const unsigned char red_embed_file_187[] = {
-#embed "bundled/themes/github-dark-colorblind-beta.json" suffix(,)
+#embed "bundled/themes/frappe.json" suffix(,)
 0};
 static const unsigned char red_embed_file_188[] = {
-#embed "bundled/themes/github-dark-default.json" suffix(,)
+#embed "bundled/themes/github-dark-colorblind-beta.json" suffix(,)
 0};
 static const unsigned char red_embed_file_189[] = {
-#embed "bundled/themes/github-dark-dimmed.json" suffix(,)
+#embed "bundled/themes/github-dark-default.json" suffix(,)
 0};
 static const unsigned char red_embed_file_190[] = {
-#embed "bundled/themes/github-dark-high-contrast.json" suffix(,)
+#embed "bundled/themes/github-dark-dimmed.json" suffix(,)
 0};
 static const unsigned char red_embed_file_191[] = {
-#embed "bundled/themes/github-dark.json" suffix(,)
+#embed "bundled/themes/github-dark-high-contrast.json" suffix(,)
 0};
 static const unsigned char red_embed_file_192[] = {
-#embed "bundled/themes/github-light-colorblind-beta.json" suffix(,)
+#embed "bundled/themes/github-dark.json" suffix(,)
 0};
 static const unsigned char red_embed_file_193[] = {
-#embed "bundled/themes/github-light-default.json" suffix(,)
+#embed "bundled/themes/github-light-colorblind-beta.json" suffix(,)
 0};
 static const unsigned char red_embed_file_194[] = {
-#embed "bundled/themes/github-light-high-contrast.json" suffix(,)
+#embed "bundled/themes/github-light-default.json" suffix(,)
 0};
 static const unsigned char red_embed_file_195[] = {
-#embed "bundled/themes/github-light.json" suffix(,)
+#embed "bundled/themes/github-light-high-contrast.json" suffix(,)
 0};
 static const unsigned char red_embed_file_196[] = {
-#embed "bundled/themes/gruvbox.json" suffix(,)
+#embed "bundled/themes/github-light.json" suffix(,)
 0};
 static const unsigned char red_embed_file_197[] = {
-#embed "bundled/themes/iceberg.json" suffix(,)
+#embed "bundled/themes/gruvbox.json" suffix(,)
 0};
 static const unsigned char red_embed_file_198[] = {
-#embed "bundled/themes/jellybeans-mono.json" suffix(,)
+#embed "bundled/themes/iceberg.json" suffix(,)
 0};
 static const unsigned char red_embed_file_199[] = {
-#embed "bundled/themes/jellybeans-muted.json" suffix(,)
+#embed "bundled/themes/jellybeans-mono.json" suffix(,)
 0};
 static const unsigned char red_embed_file_200[] = {
-#embed "bundled/themes/jellybeans.json" suffix(,)
+#embed "bundled/themes/jellybeans-muted.json" suffix(,)
 0};
 static const unsigned char red_embed_file_201[] = {
-#embed "bundled/themes/kanagawa-dragon.json" suffix(,)
+#embed "bundled/themes/jellybeans.json" suffix(,)
 0};
 static const unsigned char red_embed_file_202[] = {
-#embed "bundled/themes/kanagawa-lotus.json" suffix(,)
+#embed "bundled/themes/kanagawa-dragon.json" suffix(,)
 0};
 static const unsigned char red_embed_file_203[] = {
-#embed "bundled/themes/kanagawa-wave.json" suffix(,)
+#embed "bundled/themes/kanagawa-lotus.json" suffix(,)
 0};
 static const unsigned char red_embed_file_204[] = {
-#embed "bundled/themes/kanagawa.json" suffix(,)
+#embed "bundled/themes/kanagawa-wave.json" suffix(,)
 0};
 static const unsigned char red_embed_file_205[] = {
-#embed "bundled/themes/kanagawabones.json" suffix(,)
+#embed "bundled/themes/kanagawa.json" suffix(,)
 0};
 static const unsigned char red_embed_file_206[] = {
-#embed "bundled/themes/kanso.json" suffix(,)
+#embed "bundled/themes/kanagawabones.json" suffix(,)
 0};
 static const unsigned char red_embed_file_207[] = {
-#embed "bundled/themes/koda.json" suffix(,)
+#embed "bundled/themes/kanso.json" suffix(,)
 0};
 static const unsigned char red_embed_file_208[] = {
-#embed "bundled/themes/lackluster-dark.json" suffix(,)
+#embed "bundled/themes/koda.json" suffix(,)
 0};
 static const unsigned char red_embed_file_209[] = {
-#embed "bundled/themes/lackluster-hack.json" suffix(,)
+#embed "bundled/themes/lackluster-dark.json" suffix(,)
 0};
 static const unsigned char red_embed_file_210[] = {
-#embed "bundled/themes/lackluster-mint.json" suffix(,)
+#embed "bundled/themes/lackluster-hack.json" suffix(,)
 0};
 static const unsigned char red_embed_file_211[] = {
-#embed "bundled/themes/lackluster-night.json" suffix(,)
+#embed "bundled/themes/lackluster-mint.json" suffix(,)
 0};
 static const unsigned char red_embed_file_212[] = {
-#embed "bundled/themes/lackluster.json" suffix(,)
+#embed "bundled/themes/lackluster-night.json" suffix(,)
 0};
 static const unsigned char red_embed_file_213[] = {
-#embed "bundled/themes/latte.json" suffix(,)
+#embed "bundled/themes/lackluster.json" suffix(,)
 0};
 static const unsigned char red_embed_file_214[] = {
-#embed "bundled/themes/licenses/ahmadawais-shades-of-purple.txt" suffix(,)
+#embed "bundled/themes/latte.json" suffix(,)
 0};
 static const unsigned char red_embed_file_215[] = {
-#embed "bundled/themes/licenses/akamud-vscode-theme-onedark.txt" suffix(,)
+#embed "bundled/themes/licenses/ahmadawais-shades-of-purple.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_216[] = {
-#embed "bundled/themes/licenses/akamud-vscode-theme-onelight.txt" suffix(,)
+#embed "bundled/themes/licenses/akamud-vscode-theme-onedark.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_217[] = {
-#embed "bundled/themes/licenses/alexvzyl-nordic-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/akamud-vscode-theme-onelight.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_218[] = {
-#embed "bundled/themes/licenses/azemoh-one-monokai.txt" suffix(,)
+#embed "bundled/themes/licenses/alexvzyl-nordic-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_219[] = {
-#embed "bundled/themes/licenses/baliestri-aura-theme.txt" suffix(,)
+#embed "bundled/themes/licenses/azemoh-one-monokai.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_220[] = {
-#embed "bundled/themes/licenses/bluz71-vim-moonfly-colors.txt" suffix(,)
+#embed "bundled/themes/licenses/baliestri-aura-theme.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_221[] = {
-#embed "bundled/themes/licenses/bluz71-vim-nightfly-colors.txt" suffix(,)
+#embed "bundled/themes/licenses/bluz71-vim-moonfly-colors.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_222[] = {
-#embed "bundled/themes/licenses/cocopon-iceberg-vim.txt" suffix(,)
+#embed "bundled/themes/licenses/bluz71-vim-nightfly-colors.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_223[] = {
-#embed "bundled/themes/licenses/craftzdog-solarized-osaka-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/cocopon-iceberg-vim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_224[] = {
-#embed "bundled/themes/licenses/datsfilipe-vesper-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/craftzdog-solarized-osaka-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_225[] = {
-#embed "bundled/themes/licenses/dracula-theme-theme-dracula.txt" suffix(,)
+#embed "bundled/themes/licenses/datsfilipe-vesper-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_226[] = {
-#embed "bundled/themes/licenses/edeneast-nightfox-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/dracula-theme-theme-dracula.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_227[] = {
-#embed "bundled/themes/licenses/eliverlara-andromeda.txt" suffix(,)
+#embed "bundled/themes/licenses/edeneast-nightfox-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_228[] = {
-#embed "bundled/themes/licenses/enkia-tokyo-night.txt" suffix(,)
+#embed "bundled/themes/licenses/eliverlara-andromeda.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_229[] = {
-#embed "bundled/themes/licenses/equinusocio-vsc-community-material-theme.txt" suffix(,)
+#embed "bundled/themes/licenses/enkia-tokyo-night.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_230[] = {
-#embed "bundled/themes/licenses/fcancelinha-nordern-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/equinusocio-vsc-community-material-theme.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_231[] = {
-#embed "bundled/themes/licenses/fcoury-termy-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/fcancelinha-nordern-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_232[] = {
-#embed "bundled/themes/licenses/folke-tokyonight-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/fcoury-termy-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_233[] = {
-#embed "bundled/themes/licenses/github-github-vscode-theme.txt" suffix(,)
+#embed "bundled/themes/licenses/folke-tokyonight-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_234[] = {
-#embed "bundled/themes/licenses/hiroya-w-sequoia-moonlight-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/github-github-vscode-theme.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_235[] = {
-#embed "bundled/themes/licenses/johnpapa-winteriscoming.txt" suffix(,)
+#embed "bundled/themes/licenses/hiroya-w-sequoia-moonlight-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_236[] = {
-#embed "bundled/themes/licenses/maxmx03-fluoromachine-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/johnpapa-winteriscoming.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_237[] = {
-#embed "bundled/themes/licenses/mofiqul-vscode-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/maxmx03-fluoromachine-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_238[] = {
-#embed "bundled/themes/licenses/morhetz-gruvbox.txt" suffix(,)
+#embed "bundled/themes/licenses/mofiqul-vscode-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_239[] = {
-#embed "bundled/themes/licenses/navarasu-onedark-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/morhetz-gruvbox.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_240[] = {
-#embed "bundled/themes/licenses/nyoom-engineering-oxocarbon-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/navarasu-onedark-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_241[] = {
-#embed "bundled/themes/licenses/oskarnurm-koda-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/nyoom-engineering-oxocarbon-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_242[] = {
-#embed "bundled/themes/licenses/ramojus-mellifluous-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/oskarnurm-koda-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_243[] = {
-#embed "bundled/themes/licenses/rebelot-kanagawa-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/ramojus-mellifluous-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_244[] = {
-#embed "bundled/themes/licenses/ribru17-bamboo-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/rebelot-kanagawa-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_245[] = {
-#embed "bundled/themes/licenses/rmehri01-onenord-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/ribru17-bamboo-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_246[] = {
-#embed "bundled/themes/licenses/robbowen-synthwave-vscode.txt" suffix(,)
+#embed "bundled/themes/licenses/rmehri01-onenord-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_247[] = {
-#embed "bundled/themes/licenses/rose-pine-neovim.txt" suffix(,)
+#embed "bundled/themes/licenses/robbowen-synthwave-vscode.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_248[] = {
-#embed "bundled/themes/licenses/sainnhe-edge.txt" suffix(,)
+#embed "bundled/themes/licenses/rose-pine-neovim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_249[] = {
-#embed "bundled/themes/licenses/sainnhe-everforest.txt" suffix(,)
+#embed "bundled/themes/licenses/sainnhe-edge.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_250[] = {
-#embed "bundled/themes/licenses/sainnhe-sonokai.txt" suffix(,)
+#embed "bundled/themes/licenses/sainnhe-everforest.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_251[] = {
-#embed "bundled/themes/licenses/scottmckendry-cyberdream-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/sainnhe-sonokai.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_252[] = {
-#embed "bundled/themes/licenses/sdras-night-owl.txt" suffix(,)
+#embed "bundled/themes/licenses/scottmckendry-cyberdream-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_253[] = {
-#embed "bundled/themes/licenses/slugbyte-lackluster-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/sdras-night-owl.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_254[] = {
-#embed "bundled/themes/licenses/tahayvr-matteblack-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/slugbyte-lackluster-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_255[] = {
-#embed "bundled/themes/licenses/tal7aouy-theme.txt" suffix(,)
+#embed "bundled/themes/licenses/tahayvr-matteblack-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_256[] = {
-#embed "bundled/themes/licenses/teabyii-ayu.txt" suffix(,)
+#embed "bundled/themes/licenses/tal7aouy-theme.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_257[] = {
-#embed "bundled/themes/licenses/uloco-bluloco-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/teabyii-ayu.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_258[] = {
-#embed "bundled/themes/licenses/webhooked-kanso-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/uloco-bluloco-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_259[] = {
-#embed "bundled/themes/licenses/wesbos-theme-cobalt2.txt" suffix(,)
+#embed "bundled/themes/licenses/webhooked-kanso-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_260[] = {
-#embed "bundled/themes/licenses/whizkydee-material-palenight-theme.txt" suffix(,)
+#embed "bundled/themes/licenses/wesbos-theme-cobalt2.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_261[] = {
-#embed "bundled/themes/licenses/wtfox-jellybeans-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/whizkydee-material-palenight-theme.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_262[] = {
-#embed "bundled/themes/licenses/zenbones-theme-zenbones-nvim.txt" suffix(,)
+#embed "bundled/themes/licenses/wtfox-jellybeans-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_263[] = {
-#embed "bundled/themes/licenses/zhuangtongfa-material-theme.txt" suffix(,)
+#embed "bundled/themes/licenses/zenbones-theme-zenbones-nvim.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_264[] = {
-#embed "bundled/themes/macchiato.json" suffix(,)
+#embed "bundled/themes/licenses/zhuangtongfa-material-theme.txt" suffix(,)
 0};
 static const unsigned char red_embed_file_265[] = {
-#embed "bundled/themes/matteblack.json" suffix(,)
+#embed "bundled/themes/macchiato.json" suffix(,)
 0};
 static const unsigned char red_embed_file_266[] = {
-#embed "bundled/themes/mellifluous.json" suffix(,)
+#embed "bundled/themes/matteblack.json" suffix(,)
 0};
 static const unsigned char red_embed_file_267[] = {
-#embed "bundled/themes/mocha.json" suffix(,)
+#embed "bundled/themes/mellifluous.json" suffix(,)
 0};
 static const unsigned char red_embed_file_268[] = {
-#embed "bundled/themes/moonfly.json" suffix(,)
+#embed "bundled/themes/mocha.json" suffix(,)
 0};
 static const unsigned char red_embed_file_269[] = {
-#embed "bundled/themes/neobones.json" suffix(,)
+#embed "bundled/themes/moonfly.json" suffix(,)
 0};
 static const unsigned char red_embed_file_270[] = {
-#embed "bundled/themes/night-owl-light-no-italics.json" suffix(,)
+#embed "bundled/themes/neobones.json" suffix(,)
 0};
 static const unsigned char red_embed_file_271[] = {
-#embed "bundled/themes/night-owl-light.json" suffix(,)
+#embed "bundled/themes/night-owl-light-no-italics.json" suffix(,)
 0};
 static const unsigned char red_embed_file_272[] = {
-#embed "bundled/themes/night-owl-no-italics.json" suffix(,)
+#embed "bundled/themes/night-owl-light.json" suffix(,)
 0};
 static const unsigned char red_embed_file_273[] = {
-#embed "bundled/themes/night-owl.json" suffix(,)
+#embed "bundled/themes/night-owl-no-italics.json" suffix(,)
 0};
 static const unsigned char red_embed_file_274[] = {
-#embed "bundled/themes/nightfly.json" suffix(,)
+#embed "bundled/themes/night-owl.json" suffix(,)
 0};
 static const unsigned char red_embed_file_275[] = {
-#embed "bundled/themes/nightfox.json" suffix(,)
+#embed "bundled/themes/nightfly.json" suffix(,)
 0};
 static const unsigned char red_embed_file_276[] = {
-#embed "bundled/themes/nord.json" suffix(,)
+#embed "bundled/themes/nightfox.json" suffix(,)
 0};
 static const unsigned char red_embed_file_277[] = {
-#embed "bundled/themes/nordbones.json" suffix(,)
+#embed "bundled/themes/nord.json" suffix(,)
 0};
 static const unsigned char red_embed_file_278[] = {
-#embed "bundled/themes/nordern.json" suffix(,)
+#embed "bundled/themes/nordbones.json" suffix(,)
 0};
 static const unsigned char red_embed_file_279[] = {
-#embed "bundled/themes/nordic.json" suffix(,)
+#embed "bundled/themes/nordern.json" suffix(,)
 0};
 static const unsigned char red_embed_file_280[] = {
-#embed "bundled/themes/one-dark-pro-darker.json" suffix(,)
+#embed "bundled/themes/nordic.json" suffix(,)
 0};
 static const unsigned char red_embed_file_281[] = {
-#embed "bundled/themes/one-dark-pro-flat.json" suffix(,)
+#embed "bundled/themes/one-dark-pro-darker.json" suffix(,)
 0};
 static const unsigned char red_embed_file_282[] = {
-#embed "bundled/themes/one-dark-pro-mix.json" suffix(,)
+#embed "bundled/themes/one-dark-pro-flat.json" suffix(,)
 0};
 static const unsigned char red_embed_file_283[] = {
-#embed "bundled/themes/one-dark-pro-night-flat.json" suffix(,)
+#embed "bundled/themes/one-dark-pro-mix.json" suffix(,)
 0};
 static const unsigned char red_embed_file_284[] = {
-#embed "bundled/themes/one-dark-pro.json" suffix(,)
+#embed "bundled/themes/one-dark-pro-night-flat.json" suffix(,)
 0};
 static const unsigned char red_embed_file_285[] = {
-#embed "bundled/themes/one-monokai.json" suffix(,)
+#embed "bundled/themes/one-dark-pro.json" suffix(,)
 0};
 static const unsigned char red_embed_file_286[] = {
-#embed "bundled/themes/onedark.json" suffix(,)
+#embed "bundled/themes/one-monokai.json" suffix(,)
 0};
 static const unsigned char red_embed_file_287[] = {
-#embed "bundled/themes/onenord.json" suffix(,)
+#embed "bundled/themes/onedark.json" suffix(,)
 0};
 static const unsigned char red_embed_file_288[] = {
-#embed "bundled/themes/oxocarbon.json" suffix(,)
+#embed "bundled/themes/onenord.json" suffix(,)
 0};
 static const unsigned char red_embed_file_289[] = {
-#embed "bundled/themes/palenight-italic.json" suffix(,)
+#embed "bundled/themes/oxocarbon.json" suffix(,)
 0};
 static const unsigned char red_embed_file_290[] = {
-#embed "bundled/themes/palenight-mild-contrast.json" suffix(,)
+#embed "bundled/themes/palenight-italic.json" suffix(,)
 0};
 static const unsigned char red_embed_file_291[] = {
-#embed "bundled/themes/palenight-operator.json" suffix(,)
+#embed "bundled/themes/palenight-mild-contrast.json" suffix(,)
 0};
 static const unsigned char red_embed_file_292[] = {
-#embed "bundled/themes/palenight-theme.json" suffix(,)
+#embed "bundled/themes/palenight-operator.json" suffix(,)
 0};
 static const unsigned char red_embed_file_293[] = {
-#embed "bundled/themes/red-light.json" suffix(,)
+#embed "bundled/themes/palenight-theme.json" suffix(,)
 0};
 static const unsigned char red_embed_file_294[] = {
-#embed "bundled/themes/red.json" suffix(,)
+#embed "bundled/themes/red-light.json" suffix(,)
 0};
 static const unsigned char red_embed_file_295[] = {
-#embed "bundled/themes/rose-pine-dawn.json" suffix(,)
+#embed "bundled/themes/red.json" suffix(,)
 0};
 static const unsigned char red_embed_file_296[] = {
-#embed "bundled/themes/rose-pine-main.json" suffix(,)
+#embed "bundled/themes/rose-pine-dawn.json" suffix(,)
 0};
 static const unsigned char red_embed_file_297[] = {
-#embed "bundled/themes/rose-pine-moon.json" suffix(,)
+#embed "bundled/themes/rose-pine-main.json" suffix(,)
 0};
 static const unsigned char red_embed_file_298[] = {
-#embed "bundled/themes/rosebones.json" suffix(,)
+#embed "bundled/themes/rose-pine-moon.json" suffix(,)
 0};
 static const unsigned char red_embed_file_299[] = {
-#embed "bundled/themes/seoulbones.json" suffix(,)
+#embed "bundled/themes/rosebones.json" suffix(,)
 0};
 static const unsigned char red_embed_file_300[] = {
-#embed "bundled/themes/sequoia.json" suffix(,)
+#embed "bundled/themes/seoulbones.json" suffix(,)
 0};
 static const unsigned char red_embed_file_301[] = {
-#embed "bundled/themes/shades-of-purple-super-dark.json" suffix(,)
+#embed "bundled/themes/sequoia.json" suffix(,)
 0};
 static const unsigned char red_embed_file_302[] = {
-#embed "bundled/themes/shades-of-purple.json" suffix(,)
+#embed "bundled/themes/shades-of-purple-super-dark.json" suffix(,)
 0};
 static const unsigned char red_embed_file_303[] = {
-#embed "bundled/themes/solarized-osaka-day.json" suffix(,)
+#embed "bundled/themes/shades-of-purple.json" suffix(,)
 0};
 static const unsigned char red_embed_file_304[] = {
-#embed "bundled/themes/solarized-osaka.json" suffix(,)
+#embed "bundled/themes/solarized-osaka-day.json" suffix(,)
 0};
 static const unsigned char red_embed_file_305[] = {
-#embed "bundled/themes/sonokai.json" suffix(,)
+#embed "bundled/themes/solarized-osaka.json" suffix(,)
 0};
 static const unsigned char red_embed_file_306[] = {
-#embed "bundled/themes/synthwave-84.json" suffix(,)
+#embed "bundled/themes/sonokai.json" suffix(,)
 0};
 static const unsigned char red_embed_file_307[] = {
-#embed "bundled/themes/tal7aouy-theme.json" suffix(,)
+#embed "bundled/themes/synthwave-84.json" suffix(,)
 0};
 static const unsigned char red_embed_file_308[] = {
-#embed "bundled/themes/terafox.json" suffix(,)
+#embed "bundled/themes/tal7aouy-theme.json" suffix(,)
 0};
 static const unsigned char red_embed_file_309[] = {
-#embed "bundled/themes/termy-dark.json" suffix(,)
+#embed "bundled/themes/terafox.json" suffix(,)
 0};
 static const unsigned char red_embed_file_310[] = {
-#embed "bundled/themes/theme-darker.json" suffix(,)
+#embed "bundled/themes/termy-dark.json" suffix(,)
 0};
 static const unsigned char red_embed_file_311[] = {
-#embed "bundled/themes/theme-flat.json" suffix(,)
+#embed "bundled/themes/theme-darker.json" suffix(,)
 0};
 static const unsigned char red_embed_file_312[] = {
-#embed "bundled/themes/theme-mix.json" suffix(,)
+#embed "bundled/themes/theme-flat.json" suffix(,)
 0};
 static const unsigned char red_embed_file_313[] = {
-#embed "bundled/themes/tokyo-night-light.json" suffix(,)
+#embed "bundled/themes/theme-mix.json" suffix(,)
 0};
 static const unsigned char red_embed_file_314[] = {
-#embed "bundled/themes/tokyo-night-storm.json" suffix(,)
+#embed "bundled/themes/tokyo-night-light.json" suffix(,)
 0};
 static const unsigned char red_embed_file_315[] = {
-#embed "bundled/themes/tokyo-night.json" suffix(,)
+#embed "bundled/themes/tokyo-night-storm.json" suffix(,)
 0};
 static const unsigned char red_embed_file_316[] = {
-#embed "bundled/themes/tokyonight-moon.json" suffix(,)
+#embed "bundled/themes/tokyo-night.json" suffix(,)
 0};
 static const unsigned char red_embed_file_317[] = {
-#embed "bundled/themes/tokyonight-night.json" suffix(,)
+#embed "bundled/themes/tokyonight-moon.json" suffix(,)
 0};
 static const unsigned char red_embed_file_318[] = {
-#embed "bundled/themes/tokyonight-storm.json" suffix(,)
+#embed "bundled/themes/tokyonight-night.json" suffix(,)
 0};
 static const unsigned char red_embed_file_319[] = {
-#embed "bundled/themes/tokyonight.json" suffix(,)
+#embed "bundled/themes/tokyonight-storm.json" suffix(,)
 0};
 static const unsigned char red_embed_file_320[] = {
-#embed "bundled/themes/vesper.json" suffix(,)
+#embed "bundled/themes/tokyonight.json" suffix(,)
 0};
 static const unsigned char red_embed_file_321[] = {
-#embed "bundled/themes/vscode.json" suffix(,)
+#embed "bundled/themes/vesper.json" suffix(,)
 0};
 static const unsigned char red_embed_file_322[] = {
-#embed "bundled/themes/winter-is-coming-dark-black-no-italics.json" suffix(,)
+#embed "bundled/themes/vscode.json" suffix(,)
 0};
 static const unsigned char red_embed_file_323[] = {
-#embed "bundled/themes/winter-is-coming-dark-black.json" suffix(,)
+#embed "bundled/themes/winter-is-coming-dark-black-no-italics.json" suffix(,)
 0};
 static const unsigned char red_embed_file_324[] = {
-#embed "bundled/themes/winter-is-coming-dark-blue-no-italics.json" suffix(,)
+#embed "bundled/themes/winter-is-coming-dark-black.json" suffix(,)
 0};
 static const unsigned char red_embed_file_325[] = {
-#embed "bundled/themes/winter-is-coming-dark-blue.json" suffix(,)
+#embed "bundled/themes/winter-is-coming-dark-blue-no-italics.json" suffix(,)
 0};
 static const unsigned char red_embed_file_326[] = {
-#embed "bundled/themes/winter-is-coming-light-no-italics.json" suffix(,)
+#embed "bundled/themes/winter-is-coming-dark-blue.json" suffix(,)
 0};
 static const unsigned char red_embed_file_327[] = {
-#embed "bundled/themes/winter-is-coming-light.json" suffix(,)
+#embed "bundled/themes/winter-is-coming-light-no-italics.json" suffix(,)
 0};
 static const unsigned char red_embed_file_328[] = {
-#embed "bundled/themes/zenbones.json" suffix(,)
+#embed "bundled/themes/winter-is-coming-light.json" suffix(,)
 0};
 static const unsigned char red_embed_file_329[] = {
-#embed "bundled/themes/zenburned.json" suffix(,)
+#embed "bundled/themes/zenbones.json" suffix(,)
 0};
 static const unsigned char red_embed_file_330[] = {
+#embed "bundled/themes/zenburned.json" suffix(,)
+0};
+static const unsigned char red_embed_file_331[] = {
 #embed "bundled/themes/zenwritten.json" suffix(,)
 0};
 #define CHECK(i, path, size, hash) _Static_assert(sizeof(red_embed_file_##i) == size + 1, "rerun make-embed");
