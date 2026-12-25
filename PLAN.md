@@ -898,6 +898,7 @@ From phase 10, language servers for agents:
 From the pictures of 0.18:
 
 - In tmux, red finds out which terminal shows it from tmux's list and from the programs around it. For three rare cases Rust red looks further, and the port shows block characters or text instead of pictures: if the variables of the pane are gone, for example after `sudo`, if somebody attaches through ssh to the same computer, and if the terminal of a client is only known from that client's variables. `markdown_images = "kitty"` still draws them.
+- At most eight pictures are downloaded at once. Rust red has no limit.
 - What you paste while red starts stays a paste, even if the connection cuts it right after its first byte. Rust red then takes the rest for keys.
 - The owner of a detached session only looks at the variables, not at the programs that started it. It draws no pictures itself, only block characters.
 - The numbers of Kitty pictures start at a place that comes from red's process ID. Rust red picks it at random.
