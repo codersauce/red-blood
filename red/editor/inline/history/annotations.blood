@@ -1,0 +1,164 @@
+// Puts the notes of requests back into the text: after an undo, when their file opens, and in a restored session.
+// From src/editor/inline_history.rs:1058 and 1723.
+namespace red.editor
+
+/// Where one place of a turn was found.
+priv struct FoundPlace {
+    priv request: str
+    /// None for the code of the turn itself.
+    priv comment: Option<u64>
+    priv found: FoundSource
+}
+
+/// Finds all places again and shows the notes of each conversation that has none in the text. What the user has
+/// dismissed or resolved stays away.
+priv fn restore_inline_annotations(mut editor: Editor) needs { std.sys.Fs } {
+    if editor.inline.history.conversations().is_empty() { return }
+    editor.inline.history.change_turns { turn =>
+        let had = turn.change_summary.is_some()
+        turn.ensure_change_summary()
+        turn.change_summary.is_some() != had
+    }
+    let searched = SearchedTexts {}
+    restore_wider_places(mut editor, mut searched)
+    let places = found_places(editor.documents, editor.inline, mut searched)
+    for place in places { keep_found_place(mut editor.inline, editor.documents, place) }
+
+    for i in 0..editor.inline.history.conversations().len() {
+        let conversation: view red.agent.InlineConversation = editor.inline.history.conversations()[i]
+        if conversation.resolved || comment_group_count(editor.documents.comments, conversation.id) > 0 { continue }
+        let .Some(turn) = shown_turn(conversation) else { continue }
+        let notes = turn_annotations(mut editor.documents, editor.inline, mut searched, conversation.id, turn)
+        for note in move notes {
+            if note.origin is .Assist { comment_index, .. } && turn.hidden_comments.contains(comment_index) { continue }
+            editor.documents.comments.push(move note)
+        }
+    }
+    sync_change_summaries(mut editor)
+    editor.documents.comments.epoch += 1
+}
+
+priv fn restore_wider_places(mut editor: Editor, mut searched: SearchedTexts) {
+    let wider: Vec<(str, FoundSource)> = []
+    for conversation in editor.inline.history.conversations() {
+        for turn in conversation.turns {
+            if find_wider(editor.documents, editor.inline, mut searched, turn, true) is .Some(found) {
+                wider.push((turn.request_id.clone(), found))
+            }
+        }
+    }
+    for (request, found) in wider {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[found.index]
+        let place = place_in_buffer(buffer, found.range)
+        place.detached = found.state == .Detached
+        editor.inline.history.change_turn(request) { turn => turn.expanded_location = .Some(place.clone()) }
+    }
+}
+
+/// The code that a wider proposal wants to replace.
+priv fn find_wider(
+    documents: Documents, inline: Inline, mut searched: SearchedTexts, turn: red.agent.InlineHistoryTurn,
+    allow_changed: bool
+) -> Option<FoundSource> {
+    let .Some(place) = turn.expanded_location else { return .None }
+    let .Some(result) = turn.result else { return .None }
+    let .Some(wider) = result.expanded_scope else { return .None }
+    find_source(documents, mut searched, place, inline.bindings.lookup(turn.request_id), wider.before, allow_changed)
+}
+
+priv fn found_places(documents: Documents, inline: Inline, mut searched: SearchedTexts) -> Vec<FoundPlace> {
+    let places: Vec<FoundPlace> = []
+    for conversation in inline.history.conversations() {
+        for turn in conversation.turns {
+            if find_turn(documents, inline, mut searched, turn) is .Some(found) {
+                places.push(FoundPlace { request: turn.request_id.clone(), comment: .None, found })
+            }
+            for comment in 0..turn.comment_locations.len() {
+                if find_turn_comment(documents, inline, mut searched, turn, comment) is .Some(found) {
+                    places.push(FoundPlace { request: turn.request_id.clone(), comment: .Some(comment), found })
+                }
+            }
+        }
+    }
+    places
+}
+
+priv fn keep_found_place(mut inline: Inline, documents: Documents, place: FoundPlace) {
+    let buffer: view red.text.buffer.Buffer = documents.buffers[place.found.index]
+    let range = place.found.range
+    let start_char = buffer.position_to_char_idx(range.start)
+    let end_char = buffer.position_to_char_idx(range.end)
+    let detached = place.found.state == .Detached
+    inline.bindings.insert(place.request.clone(), buffer.id())
+    inline.history.change_turn(place.request) { turn =>
+        if place.comment is .Some(comment) {
+            put_place(mut turn.comment_locations[comment], range, start_char, end_char, detached)
+        } else {
+            put_place(mut turn.location, range, start_char, end_char, detached)
+        }
+    }
+}
+
+priv fn put_place(
+    mut place: red.agent.InlineLocation, range: red.text.undo.TextRange, start_char: u64, end_char: u64, detached: bool
+) {
+    place.range = range
+    place.start_char = start_char
+    place.end_char = end_char
+    place.detached = detached
+}
+
+/// The turn whose notes belong in the text: the one that the user has picked, or the latest that still counts.
+priv fn shown_turn(conversation: red.agent.InlineConversation) -> Option<view red.agent.InlineHistoryTurn> from { conversation } {
+    if conversation.visible_request is .Some(request) {
+        for i in 0..conversation.turns.len() {
+            let turn: view red.agent.InlineHistoryTurn = conversation.turns[i]
+            if turn.request_id == request && is_answered(turn) { return conversation.turns.get_view(i) }
+        }
+    }
+    let i = conversation.turns.len()
+    while i > 0 {
+        i -= 1
+        let turn: view red.agent.InlineHistoryTurn = conversation.turns[i]
+        if is_answered(turn) && turn.disposition == .Kept { return conversation.turns.get_view(i) }
+    }
+    .None
+}
+
+/// Completed by the inline agent itself, not handed over.
+priv fn is_answered(turn: red.agent.InlineHistoryTurn) -> bool {
+    turn.state == .Completed && turn.result is .Some(result) && result.needs_agent.is_none()
+}
+
+/// The notes of a turn whose lines are still there.
+priv fn turn_annotations(
+    mut documents: Documents, inline: Inline, mut searched: SearchedTexts, group: str, turn: red.agent.InlineHistoryTurn
+) -> Vec<InlineComment> {
+    let notes: Vec<InlineComment> = []
+    let .Some(result) = turn.result else { return notes }
+    for i in 0..result.comments.len() {
+        let .Some(found) = find_turn_comment(documents, inline, mut searched, turn, i) else { continue }
+        if found.state == .Detached { continue }
+        let origin = InlineCommentOrigin.Assist {
+            group_id: group.clone(), session_id: turn.session_id.clone() ?? "", request_id: turn.request_id.clone(),
+            comment_index: i
+        }
+        let id = documents.comments.new_id()
+        let note = make_inline_comment(
+            documents.buffers[found.index], id, found.range.start.line, last_line_of(found.range),
+            result.comments[i].message.clone(), move origin
+        )
+        if i < turn.comment_fingerprints.len() { note.expected_fingerprint = read_fingerprint(turn.comment_fingerprints[i]) }
+        note.stale = found.state != .Unchanged
+        notes.push(move note)
+    }
+    notes
+}
+
+priv fn read_fingerprint(saved: Option<Vec<u8>>) -> Option<[u8; 32]> {
+    let .Some(bytes) = saved else { return .None }
+    let known: [u8; 32] = [0; 32]
+    if bytes.len() != known.len() { return .None }
+    for i in 0..known.len() { known[i] = bytes[i] }
+    .Some(known)
+}

@@ -783,7 +783,7 @@ Each phase adds what it finds.
 - A read-only preview isn't there after a crash. In Rust red it comes back as an editable "[No Name]".
 - The actions `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` are left out and say so. Nothing in Rust red uses the first three, and `DoPing` only sends the language server an empty search.
 - Ctrl-C during a counted repeat such as `50000.` stops after the current round. Rust red types the first key of every round that's left.
-- Text from the shell, as in `red <(git diff)`, never counts as changed on disk, because it can be read only once. Rust red can load an empty text instead (`BUGS.md`).
+- Text from the shell, as in `red <(git diff)`, never counts as changed on disk, because it can be read only once. Rust red can load an empty text instead (`BUGS.md`). `:w` refuses to write back to where it came from, also for a terminal behind `/dev/stdin`, where Rust red hangs. That includes `red /dev/stdin < /dev/null` on Linux, which Rust red should save. `:w!` still writes, except into a pipe that red got for reading.
 - Pipes and sockets are refused, except for the shell's own, as in `red <(git diff)`. `:w!` writes into a pipe that a program is reading. The pinned Rust red waits until another program opens the pipe, and freezes until then. The next one does the same as the port (#588).
 - The current line keeps its background while suggestions or a hover preview are open. The pinned Rust red takes it away. The next one doesn't (#589).
 - Two names of the same file count as one, also if you may not read it. The pinned Rust red opens such files to compare them, so it takes them for two. The next one doesn't (#588).

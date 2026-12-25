@@ -1,0 +1,187 @@
+// What the editor keeps about inline requests besides their history. From InlineAssistSession in src/editor.rs and
+// src/editor/inline_jobs.rs.
+//
+// The turn in the history is the only record of what was asked, answered and done (improvement 26). A request here only
+// knows what the turn doesn't: which text it is about right now, and who works on it.
+namespace red.editor
+
+priv struct ConversationIds { priv sequence: std.uuid.Sequence = std.uuid.Sequence {} }
+
+impl Default for ConversationIds {
+    fn default() -> ConversationIds { ConversationIds {} }
+}
+
+@derive(Default)
+priv struct Inline {
+    priv history: red.agent.InlineHistory
+    /// The open file of each request, which has all of its places. The others find theirs by name.
+    priv bindings: Map<str, red.text.buffer.BufferId>
+    /// The one that the popup belongs to.
+    priv open: Option<InlineRequest>
+    /// The others that can go on, by their conversation.
+    priv parked: std.BTreeMap<str, ParkedRequest>
+    priv activity: InlineActivity
+    priv notice: InlineNotice
+    /// While the browser of all requests is open.
+    priv browser: Option<HistoryBrowser>
+    /// What the agent reads for a request right now.
+    priv reads: Vec<ContextRead>
+    /// Waits in the agent's pane for the user to send it.
+    priv handoff: Option<StagedHandoff>
+    /// Conversations start in the order of their IDs.
+    priv ids: ConversationIds
+    /// Undo steps that were undone (false) or redone (true) in the edit that's going on.
+    priv replayed: Vec<(str, bool)>
+    /// Prompts on their way to the agent. If its program turns out to be gone, a new one gets them.
+    priv unsent: Vec<str>
+}
+
+/// One conversation about a piece of code, from the first prompt until it's closed.
+priv struct InlineRequest {
+    /// The conversation. Its first prompt adds it to the history.
+    priv group: str
+    /// The comment that the user asked about.
+    priv parent_comment: Option<red.agent.InlineCommentContext> = .None
+    /// False for a selection: the agent must not propose to change more than that.
+    priv allow_expansion: bool
+    priv buffer: red.text.buffer.BufferId
+    priv window: red.editing.window.WindowId
+    /// A result only applies to the text that the agent has seen. None if that's gone already.
+    priv expected_revision: Option<u64>
+    priv range: red.text.undo.TextRange
+    priv expected_text: str
+    /// Tells the user what the request is about, such as "line 3".
+    priv scope: str
+    /// The latest turn. None before the first prompt.
+    priv request: Option<str> = .None
+    /// The agent's conversation, once there is one.
+    priv session: Option<str> = .None
+    /// The undo step of the latest change.
+    priv transaction: Option<str> = .None
+    /// The latest turn that got a result.
+    priv result_request: Option<str> = .None
+}
+
+/// It isn't on the screen. The user comes back to it from its marker or from the history.
+priv struct ParkedRequest {
+    priv request: InlineRequest
+    /// The prompt that the user was writing.
+    priv draft: Option<InlineDraft>
+    /// Where a draft belongs, also if the text changes meanwhile.
+    priv place: red.agent.InlineLocation
+    /// The buffer of `place`. None once it's closed.
+    priv bound: Option<red.text.buffer.BufferId>
+}
+
+@derive(Eq)
+priv struct InlineDraft {
+    priv text: str
+    /// It goes on from a result.
+    priv refining: bool
+}
+
+priv fn no_inline_requests() -> Inline { Inline.default() }
+
+/// A request about this code of the current buffer, before its first prompt.
+priv fn new_inline_request(
+    documents: Documents, group: str, window: red.editing.window.WindowId, range: red.text.undo.TextRange, scope: str,
+    allow_expansion: bool
+) -> InlineRequest {
+    let buffer: view red.text.buffer.Buffer = current_buffer(documents)
+    InlineRequest {
+        group: group.clone(), allow_expansion, buffer: buffer.id(), window, expected_revision: .Some(buffer.revision()),
+        range, expected_text: buffer.text_in_range(range), scope: scope.clone()
+    }
+}
+
+priv fn new_inline_group(mut inline: Inline) -> str needs { TransactionServices } fails { Error } {
+    let id = inline.ids.sequence.next() catch { error => fail Error { message: "Could not start the request: $error" } }
+    id.text()
+}
+
+/// The turn that a request is at. None before its first prompt.
+priv fn turn_of(inline: Inline, request: InlineRequest) -> Option<view red.agent.InlineHistoryTurn> from { inline } {
+    let .Some(id) = request.request else { return .None }
+    inline.history.turn(id)
+}
+
+priv fn turn_state(inline: Inline, request: str) -> Option<red.agent.InlineTurnState> {
+    if inline.history.turn(request) is .Some(turn) { .Some(turn.state) } else { .None }
+}
+
+priv fn turn_is_pending(inline: Inline, request: str) -> bool { turn_state(inline, request) == .Some(.Pending) }
+
+/// Changes the request that has this turn, open or parked. False if there's none.
+priv fn change_request(mut inline: Inline, request: str, change: (mut InlineRequest) -> ()) -> bool {
+    if inline.open is .Some(open) && is_at_turn(open, request) {
+        let assert .Some(changed) = inline.open.take()
+        change(mut changed)
+        inline.open = .Some(move changed)
+        return true
+    }
+    let .Some(group) = parked_group_at(inline, request) else { return false }
+    let assert .Some(parked) = inline.parked.remove(group)
+    change(mut parked.request)
+    inline.parked.insert(group.clone(), move parked)
+    true
+}
+
+priv fn is_at_turn(known: InlineRequest, request: str) -> bool { known.request is .Some(id) && id == request }
+
+priv fn parked_group_at(inline: Inline, request: str) -> Option<str> {
+    for group in inline.parked.keys_cloned() {
+        if inline.parked.get_view(group) is .Some(parked) && is_at_turn(parked.request, request) {
+            return .Some(group.clone())
+        }
+    }
+    .None
+}
+
+/// The open or parked request that has this turn.
+priv fn request_at(inline: Inline, request: str) -> Option<view InlineRequest> from { inline } {
+    if inline.open is .Some(open) && is_at_turn(open, request) { return .Some(open) }
+    let group = parked_group_at(inline, request)?
+    let .Some(parked) = inline.parked.get_view(group) else { return .None }
+    .Some(parked.request)
+}
+
+/// The turns of the open request and of all parked ones, in this order.
+priv fn requests_under_way(inline: Inline) -> Vec<str> {
+    let known: Vec<str> = []
+    if inline.open is .Some(open) && open.request is .Some(id) { known.push(id.clone()) }
+    for group in inline.parked.keys_cloned() {
+        if inline.parked.get_view(group) is .Some(parked) && parked.request.request is .Some(id) { known.push(id.clone()) }
+    }
+    known
+}
+
+priv fn change_parked(mut inline: Inline, change: (mut ParkedRequest) -> ()) {
+    for group in inline.parked.keys_cloned() {
+        let assert .Some(parked) = inline.parked.remove(group)
+        change(mut parked)
+        inline.parked.insert(group.clone(), move parked)
+    }
+}
+
+/// The conversation with this ID, once it has a turn.
+priv fn conversation_in(inline: Inline, group: str) -> Option<view red.agent.InlineConversation> from { inline } {
+    let known = inline.history.conversations()
+    for i in 0..known.len() {
+        if known[i].id == group { return .Some(known[i]) }
+    }
+    .None
+}
+
+/// The conversation that has this turn.
+priv fn conversation_with(inline: Inline, request: str) -> Option<view red.agent.InlineConversation> from { inline } {
+    let known = inline.history.conversations()
+    for i in 0..known.len() {
+        if known[i].turns.any({ turn => turn.request_id == request }) { return .Some(known[i]) }
+    }
+    .None
+}
+
+priv fn last_turn(conversation: red.agent.InlineConversation) -> Option<view red.agent.InlineHistoryTurn> from { conversation } {
+    if conversation.turns.is_empty() { return .None }
+    conversation.turns.get_view(conversation.turns.len() - 1)
+}

@@ -1,0 +1,163 @@
+// Finds the code that a request is about, after any number of edits. From src/editor/inline_history.rs.
+//
+// A place follows the edits of its buffer. If the code isn't there any more, it may have moved as a whole. It only counts
+// if it's found exactly once: red never guesses which copy was meant.
+namespace red.editor
+
+/// How sure red is about a place.
+@derive(Copy, Eq, Show)
+priv enum SourceState {
+    Unchanged
+    Changed
+    Detached
+}
+
+@derive(Copy, Eq, Show)
+priv struct FoundSource {
+    /// Which of the open buffers.
+    priv index: u64
+    priv range: red.text.undo.TextRange
+    priv state: SourceState
+}
+
+/// The texts of buffers that were searched, because one action can ask for many places.
+priv struct SearchedTexts { priv texts: Map<red.text.buffer.BufferId, str> = Map.new() }
+
+/// Nothing is searched for in a larger buffer.
+priv const MAX_SEARCHED_BYTES: u64 = 4 * 1024 * 1024
+/// So much of the text on both sides helps to find a place again.
+priv const PLACE_CONTEXT_CHARACTERS: u64 = 128
+
+priv fn source_label(state: SourceState) -> view str {
+    match state {
+        .Unchanged => "source unchanged",
+        .Changed => "source changed",
+        .Detached => "detached",
+    }
+}
+
+priv fn searched_text(
+    mut searched: SearchedTexts, buffer: red.text.buffer.Buffer
+) -> view str from { searched } {
+    let id = buffer.id()
+    if !searched.texts.contains(id) { searched.texts.insert(id, buffer.contents()) }
+    let assert .Some(text) = searched.texts.get_view(id)
+    text
+}
+
+priv fn place_in_buffer(buffer: red.text.buffer.Buffer, range: red.text.undo.TextRange) -> red.agent.InlineLocation {
+    let start_char = buffer.position_to_char_idx(range.start)
+    let end_char = buffer.position_to_char_idx(range.end)
+    let first = buffer.char_idx_to_position(start_char.saturating_sub(PLACE_CONTEXT_CHARACTERS))
+    let last = buffer.char_idx_to_position(end_char.saturating_add(PLACE_CONTEXT_CHARACTERS))
+    red.agent.InlineLocation {
+        file: buffer.file.clone() ?? "", range, start_char, end_char, detached: false,
+        context_before: buffer.text_in_range(red.text.undo.TextRange.new(first, range.start)),
+        context_after: buffer.text_in_range(red.text.undo.TextRange.new(range.end, last))
+    }
+}
+
+/// The buffer of a place. A file that's open twice is ambiguous, unless red knows which one it is.
+priv fn buffer_of_place(
+    documents: Documents, place: red.agent.InlineLocation, bound: Option<red.text.buffer.BufferId>
+) -> Option<u64> {
+    if bound is .Some(id) { return buffer_index(documents, id) }
+    let index = documents.buffers.find_index({ buffer => has_file_name(buffer, place.file) })?
+    for other in index + 1..documents.buffers.len() {
+        if has_file_name(documents.buffers[other], place.file) { return .None }
+    }
+    .Some(index)
+}
+
+priv fn has_file_name(buffer: red.text.buffer.Buffer, name: str) -> bool { buffer.file is .Some(file) && file == name }
+
+/// None if the buffer isn't open. A detached result still tells where the code was.
+priv fn find_source(
+    documents: Documents, mut searched: SearchedTexts, place: red.agent.InlineLocation,
+    bound: Option<red.text.buffer.BufferId>, expected: str, allow_changed: bool
+) -> Option<FoundSource> {
+    let index = buffer_of_place(documents, place, bound)?
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    let tracked = red.text.undo.TextRange.new(
+        buffer.char_idx_to_position(place.start_char), buffer.char_idx_to_position(place.end_char)
+    )
+    if !place.detached && !expected.is_empty() && buffer.text_in_range(tracked) == expected {
+        return .Some(FoundSource { index, range: tracked, state: .Unchanged })
+    }
+    if !expected.is_empty() && buffer.byte_len() <= MAX_SEARCHED_BYTES {
+        let text = searched_text(mut searched, buffer)
+        let around: Option<view red.agent.InlineLocation> = if place.detached { .Some(place) } else { .None }
+        match only_match(text, expected, around) {
+            .None => (),
+            .Several => return .Some(FoundSource { index, range: tracked, state: .Detached }),
+            .One(offset) => {
+                let start = text[..offset].char_count()
+                let range = red.text.undo.TextRange.new(
+                    buffer.char_idx_to_position(start), buffer.char_idx_to_position(start + expected.char_count())
+                )
+                return .Some(FoundSource { index, range, state: .Unchanged })
+            },
+        }
+    }
+    let lost = place.detached || tracked.start == tracked.end || !allow_changed
+    .Some(FoundSource { index, range: tracked, state: if lost { .Detached } else { .Changed } })
+}
+
+@derive(Copy, Eq)
+priv enum SourceMatch {
+    None
+    One(u64)
+    Several
+}
+
+/// Matches don't overlap. With `around`, only those count that have the same text on both sides.
+priv fn only_match(text: str, wanted: str, around: Option<view red.agent.InlineLocation>) -> SourceMatch {
+    let found: SourceMatch = .None
+    let from: u64 = 0
+    while (try text.find_from(wanted, from)) is .Ok(offset) {
+        from = offset + wanted.len()
+        if around is .Some(place) {
+            if !text[..offset].ends_with(place.context_before) || !text[from..].starts_with(place.context_after) { continue }
+        }
+        if !(found is .None) { return .Several }
+        found = .One(offset)
+    }
+    found
+}
+
+/// What the code of a turn should look like now.
+priv fn expected_source(turn: red.agent.InlineHistoryTurn) -> view str from { turn } {
+    if turn.state == .Completed { turn.reviewed() } else { turn.before }
+}
+
+priv fn find_turn(
+    documents: Documents, inline: Inline, mut searched: SearchedTexts, turn: red.agent.InlineHistoryTurn
+) -> Option<FoundSource> {
+    let replaces = turn.result is .Some(result) && result.replacement.is_some()
+    let allow_changed = turn.state is .Completed | .Ready || !replaces
+    find_source(
+        documents, mut searched, turn.location, inline.bindings.lookup(turn.request_id), expected_source(turn), allow_changed
+    )
+}
+
+/// None if red didn't keep the lines of the comment.
+priv fn find_turn_comment(
+    documents: Documents, inline: Inline, mut searched: SearchedTexts, turn: red.agent.InlineHistoryTurn, comment: u64
+) -> Option<FoundSource> {
+    if comment >= turn.comment_locations.len() || comment >= turn.comment_source_ids.len() { return .None }
+    let .Some(id) = turn.comment_source_ids[comment] else { return .None }
+    let .Some(source) = inline.history.source(id) else { return .None }
+    find_source(
+        documents, mut searched, turn.comment_locations[comment], inline.bindings.lookup(turn.request_id), source, true
+    )
+}
+
+/// The last line that a range has text on.
+priv fn last_line_of(range: red.text.undo.TextRange) -> u64 {
+    if range.end.character == 0 && range.end.line > range.start.line { range.end.line - 1 } else { range.end.line }
+}
+
+/// The last line as red writes it for the user, counted from 1.
+priv fn shown_last_line(range: red.text.undo.TextRange) -> u64 {
+    if range.end.character > 0 { range.end.line + 1 } else { range.end.line }
+}

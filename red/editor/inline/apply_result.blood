@@ -1,0 +1,124 @@
+// Puts the result of the open request into the text. From src/editor.rs:8399.
+namespace red.editor
+
+/// Fails without a change if the text isn't what the agent has seen, or if the result doesn't fit.
+priv fn apply_inline_result(
+    mut editor: Editor, request: str, session: str, result: red.agent.InlineAssistResult, services: Services
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    check_applicable(editor, request, session, result)?
+    let (range, expected, group) = if editor.inline.open is .Some(open) {
+        (open.range, open.expected_text.clone(), open.group.clone())
+    } else { fail Error { message: "inline request is no longer active" } }
+    let replacement = result.replacement.clone() ?? expected.clone()
+    result.validate_for_target(replacement) catch { problem => fail Error { message: problem.message } }
+
+    if result.needs_agent.is_some() {
+        finish_open_request(mut editor, request, session, result, range, .None)
+        sync_inline_activity(mut editor, now)
+        select_comment_for_group(mut editor, group)
+        show_request(mut editor, now)
+        return
+    }
+    check_comment_capacity(
+        editor.documents.comments, current_buffer(editor.documents).id(), group, result.comments.len()
+    )?
+
+    let changed = replacement != expected
+    let start = current_buffer(editor.documents).position_to_char_idx(range.start)
+    let transaction: Option<str> = .None
+    if changed { transaction = .Some(replace_target(mut editor, request, session, range, replacement)?) }
+    let end = current_buffer(editor.documents).char_idx_to_position(start.saturating_add(replacement.char_count()))
+    let result_range = red.text.undo.TextRange.new(range.start, end)
+    leave_selection(mut editor)
+    go_to_text_position(mut editor, range.start)
+    refresh_action_goal(mut editor)
+
+    let index = active_index(editor.documents)
+    let _ = replace_comment_group(
+        mut editor.documents, index, group, session, request, range.start.line, result.comments
+    )
+    let revision = current_buffer(editor.documents).revision()
+    let _ = change_request(mut editor.inline, request) { known =>
+        known.expected_revision = .Some(revision)
+        known.range = result_range
+        known.expected_text = replacement.clone()
+        if transaction is .Some(id) { known.transaction = .Some(id.clone()) }
+    }
+    finish_open_request(mut editor, request, session, result, result_range, transaction)
+    sync_inline_activity(mut editor, now)
+    if changed { notify_inline_outcome(mut editor.inline, request) }
+    select_comment_for_group(mut editor, group)
+    if changed {
+        let id = current_buffer(editor.documents).id()
+        notify_change_at(mut editor.changes, id)
+    }
+    show_request(mut editor, now)
+}
+
+priv fn check_applicable(
+    editor: Editor, request: str, session: str, result: red.agent.InlineAssistResult
+) fails { Error } {
+    let ready = turn_state(editor.inline, request) == .Some(.Ready)
+    if result.expanded_scope is .Some(wider) {
+        let approved = ready && editor.inline.history.turn(request) is .Some(turn) && turn.allow_expansion
+            && turn.before == wider.before && turn.result is .Some(kept) && kept == result
+        if !approved { fail Error { message: "wider edit requires a validated, reviewed proposal" } }
+    }
+    let .Some(open) = editor.inline.open else { fail Error { message: "inline request is no longer active" } }
+    if !is_at_turn(open, request) { fail Error { message: "inline response is stale" } }
+    if open.result_request is .Some(done) && done == request && !ready {
+        fail Error { message: "inline result was already applied" }
+    }
+    if open.session is .Some(active) && active != session {
+        fail Error { message: "inline response belongs to another session" }
+    }
+    let buffer: view red.text.buffer.Buffer = current_buffer(editor.documents)
+    if buffer.id() != open.buffer { fail Error { message: "active buffer changed while inline assist was running" } }
+    let here = editor.screen.window_manager.active_window() is .Some(pane) && pane.id == open.window
+    if !here { fail Error { message: "active window changed while inline assist was running" } }
+    if open.expected_revision != .Some(buffer.revision()) {
+        fail Error { message: "buffer changed while inline assist was running" }
+    }
+    if buffer.text_in_range(open.range) != open.expected_text {
+        fail Error { message: "inline target changed while the result was generated" }
+    }
+}
+
+/// One undo step in the agent's name. Returns its ID.
+priv fn replace_target(
+    mut editor: Editor, request: str, session: str, range: red.text.undo.TextRange, text: str
+) -> str needs { ActionServices } fails { Error } {
+    let id = current_buffer(editor.documents).id()
+    let origin = red.text.undo.EditOrigin.Agent { session_id: session.clone(), turn_id: request.clone() }
+    let index = active_index(editor.documents)
+    let transaction = with_document_edit(mut editor, id, .Siblings) { mut target =>
+        begin_transaction_with_origin(
+            mut target.documents.buffers[index], target.screen, "inline assist", origin.clone()
+        )
+        let _ = replace_range(
+            mut target.documents.buffers[index], mut target.marks, mut target.screen, range, text
+        )
+        commit_transaction_id(mut target.documents.buffers[index], target.screen)
+    }
+    let .Some(step) = move transaction else { fail Error { message: "inline transaction was not recorded" } }
+    step
+}
+
+priv fn leave_selection(mut editor: Editor) {
+    editor.input.mode = .Normal
+    editor.selection.selection = .None
+    editor.selection.selection_start = .None
+}
+
+priv fn finish_open_request(
+    mut editor: Editor, request: str, session: str, result: red.agent.InlineAssistResult,
+    range: red.text.undo.TextRange, transaction: Option<str>
+) {
+    note_result(mut editor.inline, request, session)
+    let place = place_in_buffer(current_buffer(editor.documents), range)
+    complete_inline_turn(mut editor, CompletedTurn {
+        request: request.clone(), session: session.clone(), result: result.clone(), place,
+        transaction: transaction.clone()
+    })
+}
