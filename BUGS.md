@@ -17,6 +17,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fixed in red** with 3e11bc81d (#588) and dcd769fe7 (#593), except for the next entry.
 - **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that. After that it gives the terminal back without waiting for anything, as the newer red does.
 
+### red 0.17.0: a text pattern in a plugin can freeze the editor
+
+- **Where:** `limited_state` in `src/plugin/lua/mod.rs`. The limit for plugins counts Lua's own instructions, but not the time inside `string.find`, `match`, `gmatch` and `gsub`.
+- **Test:** a plugin with `('a'):rep(3000):match(('.-'):rep(6) .. 'b')`. `red plugin check` still ran after ten seconds, when I stopped it.
+- **Fixed in red** with 2805ba88b, after 0.17.0: it ends such a pattern and names the line.
+- **The port** does the same, after about 0.1 seconds.
+
 ### red after 0.17.0 (9ca8e4c1d): closing the window can still lose the last words
 
 - **Where:** `watch` in `src/termination.rs`. It takes any second signal for "don't wait any longer". When a window closes, the system and the shell both send a hangup, right after each other. So red ends before it has written its snapshot.

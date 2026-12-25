@@ -856,6 +856,7 @@ From phase 7:
 - When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 - **Ending from outside:** after `kill`, a hangup or a closed window, red puts the terminal back, saves what's unsaved for `--resume` and stops its programs. It has five seconds, then the signal ends it. The exit status stays the signal's. Rust red ends at once (`BUGS.md`). The owner of a detached session still does that too.
 - **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
+- **Slow text patterns:** `string.find`, `match`, `gmatch` and `gsub` count towards the limit of a plugin, as in the next Rust red (2805ba88b). In the pinned one they can freeze the editor. The messages for wrong patterns stay those of Lua, with the line in front, which the next one leaves out.
 - **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`).
 
 From phase 10, language servers for agents:
