@@ -53,13 +53,13 @@ priv linear struct Document {
     priv language: langpack.Language
     priv parser: langpack.Parser
     priv tree: langpack.Tree
-    /// What the text was like at the questions that needed no parse since then, oldest first.
-    priv skipped: Vec<TextState>
+    /// The questions since then that needed no parse, oldest first.
+    priv skipped: Vec<Moment>
 }
 
-/// The text at one revision. It shares its storage with the buffer.
-priv struct TextState {
-    priv text: rope.Rope
+/// A place in the buffer's record of changes. The text at that time can be made from it.
+@derive(Copy)
+priv struct Moment {
     priv position: u64
     priv revision: u64
 }
@@ -94,10 +94,8 @@ impl langpack.TextSource for Source {
     }
 }
 
-priv fn TextState.of(buffer: red.text.buffer.Buffer) -> TextState {
-    TextState {
-        text: buffer.contents_snapshot().to_owned(), position: buffer.change_position(), revision: buffer.revision()
-    }
+priv fn Moment.now(buffer: red.text.buffer.Buffer) -> Moment {
+    Moment { position: buffer.change_position(), revision: buffer.revision() }
 }
 
 pub fn Source.from_buffer(buffer: red.text.buffer.Buffer) -> Source from { buffer } {
@@ -178,7 +176,7 @@ pub fn Documents.skip_parse(mut documents: Documents, buffer: red.text.buffer.Bu
     let .Some(index) = document_index(documents, buffer.id()) else { return false }
     let entry: view Document = documents.entries.view_linear()[index]
     if entry.language_id != id || entry.skipped.len() >= MAX_SKIPPED_TEXTS { return false }
-    if entry.revision != buffer.revision() { documents.entries[index].skipped.push(TextState.of(buffer)) }
+    if entry.revision != buffer.revision() { documents.entries[index].skipped.push(Moment.now(buffer)) }
     true
 }
 
@@ -221,7 +219,7 @@ pub fn Documents.prepare(
         else if entry.revision == buffer.revision() {
             current = true
             .Some(entry.tree.duplicate())
-        } else { edited_tree(entry, buffer, buffer.revision()) }
+        } else { edited_tree(entry, buffer, Moment.now(buffer)) }
     } else { .None }
 
     .Some(ParseJob {
@@ -302,14 +300,15 @@ pub fn input_edit(
     }
 }
 
-/// The document's tree with all edits up to a revision.
+/// The document's tree with all edits up to a moment. What came later doesn't matter for it.
 priv fn edited_tree(
     document: Document,
     buffer: red.text.buffer.Buffer,
-    until: u64
+    until: Moment
 ) -> Option<langpack.Tree> needs { langpack.Runtime } {
     // A history hold can extend the journal beyond its usual bound.
-    let .Some(changes) = buffer.changes_since(document.position) else { return .None }
+    let .Some(later) = buffer.changes_since(document.position) else { return .None }
+    let changes = later[..until.position - document.position]
     if changes.len() > red.text.buffer.MAX_RECENT_CHANGES { return .None }
     // A new transaction after undo may create a sibling without an
     // explicit branch selection.
@@ -322,7 +321,7 @@ priv fn edited_tree(
     let .Some(edits) = buffer.edits_since(document.revision) else { return .None }
     let tree = document.tree.duplicate()
     let revision = document.revision
-    while revision != until && edits.next() is .Some(edit) {
+    while revision != until.revision && edits.next() is .Some(edit) {
         if edit.revision != revision + 1 || edit.new_end.byte > std.u32.MAX || edit.old_end.byte > std.u32.MAX {
             langpack.Tree.close(move tree)
             return .None
@@ -330,7 +329,7 @@ priv fn edited_tree(
         tree.edit(input_edit(edit, 0, 0))
         revision = edit.revision
     }
-    if revision != until {
+    if revision != until.revision {
         langpack.Tree.close(move tree)
         return .None
     }
@@ -425,34 +424,71 @@ priv fn update_document(
     budget: Option<u64>
 ) needs { langpack.Runtime } fails { langpack.ParseError } {
     let skipped = std.mem.replace(mut entry.skipped, move [])
-    let now = TextState.of(buffer)
-    if parse_state(mut entry, buffer, now, budget, skipped.is_empty())? { return }
-    // What the parser makes of broken code depends on the trees before it. So here the skipped ones have to come first,
-    // except those that take too long.
-    for state in skipped { let _ = parse_state(mut entry, buffer, state, budget, true) ?? false }
-    if entry.revision != now.revision { let _ = parse_state(mut entry, buffer, now, budget, true)? }
+    let now = Moment.now(buffer)
+    if parse_at(mut entry, buffer, Source.from_buffer(buffer), now, budget, skipped.is_empty())? { return }
+    // What the parser makes of broken code depends on the trees before it. So here the skipped ones have to come first.
+    parse_skipped(mut entry, buffer, skipped, budget)
+    if entry.revision != now.revision {
+        let _ = parse_at(mut entry, buffer, Source.from_buffer(buffer), now, budget, true)?
+    }
 }
 
-/// Returns false, and keeps the old tree, if the edits lead to one with an error and `errors_are_fine` is false.
-priv fn parse_state(
+/// Goes back to the text of the first skipped question, and from there to each of the others. Leaves out a tree that
+/// takes too long.
+priv fn parse_skipped(
     mut entry: Document,
     buffer: red.text.buffer.Buffer,
-    state: TextState,
+    skipped: [Moment],
+    budget: Option<u64>
+) needs { langpack.Runtime } {
+    let .Some(changes) = buffer.changes_since(skipped[0].position) else { return }
+    let text = buffer.contents_snapshot().to_owned()
+    let next = changes.len()
+    while next > 0 {
+        next -= 1
+        if changes[next] is .Replace(edit) {
+            replace_chars(mut text, edit.start.char_index, edit.new_end.char_index, edit.removed)
+        }
+    }
+    for moment in skipped {
+        while next < changes.len() {
+            if changes[next] is .Replace(edit) {
+                if edit.revision > moment.revision { break }
+                replace_chars(mut text, edit.start.char_index, edit.old_end.char_index, edit.inserted)
+            }
+            next += 1
+        }
+        let source = Source.Rope(text.byte_slice(0, text.len_bytes()))
+        let _ = parse_at(mut entry, buffer, source, moment, budget, true) ?? false
+    }
+}
+
+priv fn replace_chars(mut text: rope.Rope, start: u64, end: u64, replacement: str) {
+    text.remove(start, end)
+    text.insert(start, replacement)
+}
+
+/// Parses the text of that moment. Returns false, and keeps the old tree, if the new one has an error and `errors_are_fine`
+/// is false.
+priv fn parse_at(
+    mut entry: Document,
+    buffer: red.text.buffer.Buffer,
+    source: Source,
+    moment: Moment,
     budget: Option<u64>,
     errors_are_fine: bool
 ) -> bool needs { langpack.Runtime } fails { langpack.ParseError } {
-    let candidate = edited_tree(entry, buffer, state.revision)
+    let candidate = edited_tree(entry, buffer, moment)
     defer close_candidate(move candidate)
-    let source = Source.Rope(state.text.byte_slice(0, state.text.len_bytes()))
     // langpack resets the parser on cancellation before releasing the input.
     let tree = entry.parser.parse(source, candidate_view(candidate), budget)?
-    if !errors_are_fine && candidate.is_some() && tree.root_node().info().has_error {
+    if !errors_are_fine && tree.root_node().info().has_error {
         langpack.Tree.close(move tree)
         return false
     }
     langpack.Tree.close(std.mem.replace(mut entry.tree, move tree))
-    entry.revision = state.revision
-    entry.position = state.position
+    entry.revision = moment.revision
+    entry.position = moment.position
     true
 }
 
