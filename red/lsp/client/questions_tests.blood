@@ -1,0 +1,136 @@
+// Questions that a server breaks off with "content modified". From the tests in src/lsp/client.rs.
+namespace red.lsp
+
+priv const PAUSES_MS: [u64; 6] = [100, 200, 400, 800, 1000, 1000]
+
+priv fn question(mut session: Session, script: Mutex<ClientScript>, method: str, uri: str) -> i64
+    needs { std.r#test.Asserts } fails { LspError, NotFound, std.Malformed, std.json.Bad } {
+    ask(mut session, method, document_params(uri, .None), false)?
+    let _ = pump(mut session, script)?
+    let count = script.with { state => state.frames.len() }
+    let sent = frame(script, count - 1)?
+    assert method_of(sent) == method
+    sent.get("id")?.as_i64().get()?
+}
+
+priv fn refuse(mut session: Session, script: Mutex<ClientScript>, id: i64, message: str)
+    needs { std.r#test.Asserts } fails { LspError } {
+    reply(mut session, script, "{\"id\":$id,\"error\":{\"code\":-32801,\"message\":\"$message\"}}")?
+}
+
+priv fn sent_count(script: Mutex<ClientScript>) -> u64 { script.with { state => state.frames.len() } }
+
+test "a_question_that_the_server_broke_off_is_asked_again" {
+    for method in ["textDocument/hover", "textDocument/completion"] {
+        check_client { session, script =>
+            let id = question(mut session, script, method, DIAGNOSTIC_URI)?
+            let asked = session.now
+            for index in 0..PAUSES_MS.len() {
+                push_event(script, .Message(try red.system.json_rpc.decode(
+                    red.system.json_rpc.LSP, "{\"id\":$id,\"error\":{\"code\":-32801,\"message\":\"Content Modified\"}}"
+                )))
+                let due = session.now + PAUSES_MS[index] * 1_000_000
+                assert pump(mut session, script)?.deadline == .Some(due)
+                session.now = due - 1
+                let _ = pump(mut session, script)?
+                assert sent_count(script) == index + 1
+                session.now = due
+                let _ = pump(mut session, script)?
+                assert frame(script, index + 1)? == frame(script, 0)?
+                // Only once.
+                let _ = pump(mut session, script)?
+                assert sent_count(script) == index + 2 && session.requests.outcomes.is_empty()
+            }
+            // All attempts share one time limit.
+            refuse(mut session, script, id, "content modified")?
+            session.now = asked + REQUEST_TIMEOUT_NS + 1
+            let _ = pump(mut session, script)?
+            assert session.requests.outcomes.len() == 1 && session.requests.table.len() == 0
+            assert session.requests.outcomes[0] is .Finished { reason: .Some(.RequestTimeout(_)), outcome: .Timeout, .. }
+        }?
+    }
+}
+
+test "the answer to a question that was asked again arrives as usual" { check_client { session, script =>
+    let id = question(mut session, script, "textDocument/hover", DIAGNOSTIC_URI)?
+    refuse(mut session, script, id, "content modified")?
+    session.now += BROKEN_OFF_PAUSE_NS
+    let _ = pump(mut session, script)?
+    reply(mut session, script, "{\"id\":$id,\"result\":null}")?
+    assert session.requests.outcomes.len() == 1
+    assert session.requests.outcomes[0] is .Finished { outcome: .Answer(_), .. }
+    session.now += LONGEST_BROKEN_OFF_PAUSE_NS
+    let _ = pump(mut session, script)?
+    assert sent_count(script) == 2
+}? }
+
+test "questions_about_several_documents_are_all_asked_again" { check_client { session, script =>
+    let first = question(mut session, script, "textDocument/documentSymbol", DIAGNOSTIC_URI)?
+    let second = question(mut session, script, "textDocument/documentSymbol", "file:///tmp/other.rs")?
+    for id in [first, second] { refuse(mut session, script, id, "content modified")? }
+    session.now += BROKEN_OFF_PAUSE_NS
+    let _ = pump(mut session, script)?
+    assert sent_count(script) == 4
+    assert frame(script, 2)? == frame(script, 0)? && frame(script, 3)? == frame(script, 1)?
+}? }
+
+test "a question waits for its turn while the server takes nothing" { check_client { session, script =>
+    let id = question(mut session, script, "textDocument/hover", DIAGNOSTIC_URI)?
+    refuse(mut session, script, id, "content modified")?
+    script.with { state => state.full = true }
+    session.now += BROKEN_OFF_PAUSE_NS
+    let _ = pump(mut session, script)?
+    assert sent_count(script) == 1
+    script.with { state => state.full = false }
+    push_event(script, .Other(.Written(1)))
+    let _ = pump(mut session, script)?
+    assert sent_count(script) == 2 && frame(script, 1)? == frame(script, 0)?
+}? }
+
+/// The document changes, as the server hears it.
+priv fn change_document(mut session: Session) fails { LspError } {
+    let document = DocumentSync { uri: DIAGNOSTIC_URI.clone(), servers: Map.new() }
+    let buffer = red.text.buffer.Buffer.embedded(session.ids, "fn changed() {}")
+    did_change(mut session.client, mut document, buffer, session.now)?
+    session.client.pending_diagnostics.clear()
+}
+
+test "an_outdated_question_is_not_asked_again" {
+    // The last value says whether it becomes outdated only during the pause.
+    for (method, reason, in_pause) in [
+        ("textDocument/hover", "change", false), ("textDocument/definition", "change", true),
+        ("textDocument/hover", "given up", true), ("textDocument/formatting", "no question", false),
+        ("textDocument/definition", "other message", false)
+    ] {
+        check_client { session, script =>
+            let id = question(mut session, script, method, DIAGNOSTIC_URI)?
+            if in_pause { refuse(mut session, script, id, "content modified")? }
+            let found: Vec<(i64, str)> = []
+            broken_off_questions(session.client, session.requests, mut found)
+            assert found.len() == if in_pause { 1 } else { 0 }
+            if reason == "given up" {
+                assert found[0] == (id, method.clone())
+                give_up_question(mut session.client, id)
+                found.clear()
+                broken_off_questions(session.client, session.requests, mut found)
+                assert found.is_empty()
+            }
+            if reason == "change" { change_document(mut session)? }
+            let _ = pump(mut session, script)?
+            let count = sent_count(script)
+            if in_pause {
+                // Nobody has to wait for one that was given up.
+                if reason == "change" { session.now += BROKEN_OFF_PAUSE_NS }
+                let _ = pump(mut session, script)?
+            } else {
+                refuse(mut session, script, id, if reason == "other message" { "no workspace" } else { "content modified" })?
+            }
+            assert session.requests.outcomes.len() == 1 && session.requests.table.len() == 0
+            assert session.requests.outcomes[0] is .Finished { id: ended, outcome: .Error(.Remote(error)), .. }
+                && ended == id && error.code == -32801 && error.id == .Some(id)
+            session.now += LONGEST_BROKEN_OFF_PAUSE_NS
+            let _ = pump(mut session, script)?
+            assert sent_count(script) == count
+        }?
+    }
+}

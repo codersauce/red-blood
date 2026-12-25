@@ -1,0 +1,112 @@
+// A server may break a question off, because its own data changed. Red asks again, a little later each time.
+// From src/lsp/client.rs.
+namespace red.lsp
+
+/// How long to wait before asking again. The pause doubles each time, up to the longest one.
+priv const BROKEN_OFF_PAUSE_NS: u64 = 100_000_000
+priv const LONGEST_BROKEN_OFF_PAUSE_NS: u64 = 1_000_000_000
+
+/// A question without an answer yet. The request itself is in Waiting.
+priv struct Question {
+    priv id: i64
+    priv uri: Option<str>
+    /// When to ask again, if the server broke it off and red hasn't done so yet.
+    priv retry_at: Option<u64> = .None
+    /// How often the server broke it off.
+    priv times: u64 = 0
+    /// The text has changed since, or nobody waits for the answer any more.
+    priv outdated: bool = false
+}
+
+priv fn note_question<C>(mut client: RealLspClient, requests: Requests<C>, request: Request) {
+    client.questions.retain { question => requests.table.get_view(question.id).is_some() }
+    if request.is_question() { client.questions.push(Question { id: request.id, uri: request_document(request) }) }
+}
+
+/// The document that a request names.
+priv fn request_document(request: Request) -> Option<str> {
+    let .Str(uri) = request.params.get_view("textDocument")?.get_view("uri")? else { return .None }
+    .Some(uri.clone())
+}
+
+priv fn note_changed_text(mut client: RealLspClient, uri: str) {
+    for question in mut client.questions {
+        if question.uri is .Some(asked) && asked == uri { question.outdated = true }
+    }
+}
+
+/// True if red asks again later. rust-analyzer breaks questions off while it loads a project, whenever its own data
+/// changes. Other servers use this code with a message about what is wrong.
+priv fn retry_broken_off(mut client: RealLspClient, id: i64, error: ResponseError, now: u64) -> bool {
+    if !error.is_content_modified() { return false }
+    for question in mut client.questions {
+        if question.id != id || question.outdated { continue }
+        let pause = std.num.min(BROKEN_OFF_PAUSE_NS << std.num.min(question.times, 8), LONGEST_BROKEN_OFF_PAUSE_NS)
+        question.retry_at = .Some(now.saturating_add(pause))
+        question.times += 1
+        return true
+    }
+    false
+}
+
+/// Asks one question again whose pause is over, or ends it. Returns when the next pause ends.
+/// The request keeps its deadline, so all attempts together end with REQUEST_TIMEOUT_NS.
+priv fn poll_questions<C>(
+    mut client: RealLspClient,
+    mut requests: Requests<C>,
+    now: u64,
+    mut turn: Turn
+) -> Option<u64> fails { LspError } {
+    let next: Option<u64> = .None
+    let due: Option<(i64, bool)> = .None
+    for question in mut client.questions {
+        let .Some(time) = question.retry_at else { continue }
+        if time > now {
+            earlier(mut next, time)
+        } else if due.is_none() {
+            question.retry_at = .None
+            due = .Some((question.id, question.outdated))
+        }
+    }
+    let .Some((id, outdated)) = due else { return next }
+    let .Some(request) = sent_request(requests, client.source, id) else {
+        turn.again = true
+        return next
+    }
+    charge(mut turn)
+    if outdated {
+        complete_request(mut requests, client.source, id, .Error(.Remote(content_modified(id))), .None)
+        return next
+    }
+    queue_pending(mut client, .Again(id), request_size(request), false)?
+    next
+}
+
+/// Questions that wait to be asked again, with their methods.
+priv fn broken_off_questions<C>(client: RealLspClient, requests: Requests<C>, mut found: Vec<(i64, str)>) {
+    for question in client.questions {
+        if question.retry_at.is_none() || question.outdated { continue }
+        if sent_request(requests, client.source, question.id) is .Some(request) {
+            found.push((question.id, request.method.clone()))
+        }
+    }
+}
+
+/// Its caller hears with the next poll that it has ended.
+priv fn give_up_question(mut client: RealLspClient, id: i64) {
+    for question in mut client.questions {
+        if question.id != id { continue }
+        question.outdated = true
+        if question.retry_at.is_some() { question.retry_at = .Some(0) }
+    }
+}
+
+/// A request that the server has got, and that has no answer yet.
+priv fn sent_request<C>(
+    requests: Requests<C>,
+    source: LspRequestSource,
+    id: i64
+) -> Option<view Request> from { requests } {
+    if !dispatched(requests, source, id) { return .None }
+    request_view(requests.table.get_view(id)?.origin.request)
+}
