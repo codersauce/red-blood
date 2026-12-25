@@ -2,32 +2,34 @@ model: ada
 effort: high
 kind: review
 
-# Review the new way preferences.json is saved
+# Review how a text editor saves its preferences
 
-Your review in `tasks/catchup-preferences-findings.md` found nine ways to lose a change. Instead of repairing them one by one, only the saver's thread writes now, and each job carries a copy of the window's whole preferences and of what the file got from this window last. Check whether the nine are gone, and look for new mistakes. Several windows of red share the file, and one of them can be Rust red.
+red is a text editor. This project translates it from Rust to Blood. Several open windows of the editor share one settings file, `preferences.json`, with the command history, panel sizes and what plugins store. This is an ordinary code review for correctness: does every change that a user makes end up in the file?
 
-The Rust is `src/preferences.rs` of a newer red than the one in `rust/red`. Its changed parts are at the end of this task and count where the two differ.
+An earlier review, `tasks/catchup-preferences-findings.md`, listed nine cases where a change got lost. Since then the code was rewritten: one background thread does all the writing, and each save carries a copy of the window's preferences and of what the file got from this window last. Please check whether the nine cases are solved, and whether the new code has mistakes of its own.
 
-The Blood:
+The Rust original is `src/preferences.rs` of a newer version than the one in `rust/red`. Its changed parts are at the end of this task and count where the two differ.
 
-- `red/onboarding/preferences/saving.blood`: the copy, the merge, and how a result is taken in. `storage.blood`, `store.blood` and `files.blood` change the window's copy, `filters_written` belongs to the pickers' filters.
-- `red/editor/prompt/saves.blood`: who asked for a save and hears how it ended, `next_job`, and the last save before quitting (`finish_preferences`, called in `red/editor/run_loop.blood`).
-- `red/preferences_writer.blood`: the host's side. `red/system/save/saver.blood` (`take_ended`, `run_and_tell`) and `settings.blood` (`update_settings`, `publish_update`).
-- `red/editor/plugins/programs.blood`: a program's `red/StorageSet` and `red/StorageDelete` get their answer once the value is in the file.
+The Blood code:
+
+- `red/onboarding/preferences/saving.blood`: the copy, the merge, and what happens with a result. `storage.blood`, `store.blood` and `files.blood` change the window's copy.
+- `red/editor/prompt/saves.blood`: who asked for a save and learns how it ended, `next_job`, and the last save before quitting (`finish_preferences`, called in `red/editor/run_loop.blood`).
+- `red/preferences_writer.blood`: the background thread's side, with `red/system/save/saver.blood` (`take_ended`, `run_and_tell`) and `settings.blood` (`update_settings`, `publish_update`).
+- `red/editor/plugins/programs.blood`: a plugin's request to store or delete a value gets its answer once the value is in the file.
 - `red/editor/plugins/{settings,session_data,panel_sizes}.blood` and `red/editor/agent/trust.blood` ask for saves.
 
-`git diff main -- red` shows all of it. Two differences from Rust red are meant: plugin values are written at the end of the turn and not inside the call, and a value restored from a session's copy never replaces a newer one in the file.
+`git diff main -- red` shows all of it. Two differences from the Rust are meant: plugin values are written at the end of the turn and not inside the call, and a value restored from a session's copy never replaces a newer one in the file.
 
-Look hardest at:
+Questions to answer:
 
-- **Quitting:** by `:q`, by a closed terminal, by a detached owner that ends, by an error, and with a save still on its way or failed. Everything that Rust red would have saved has to be in the file. Nothing may wait for ever.
-- **Changes while a save is on its way,** also a removed value and a value that's set again, and then that save fails.
-- **Reasons and answers:** each requested save gets exactly one result, also if nothing had to be written, if the worker is gone or if the program that waits has ended or was restarted.
-- **Idle windows:** the result of a save has to arrive without a key press, and nothing may keep the loop awake.
-- **The retry** when the file changed during the update, and saving without a lock.
-- **The tests:** `storage_tests.blood`, `files_tests.blood` and `red/editor/prompt/saves_tests.blood` replace older ones. Say if one proves less than before (`git show main:red/onboarding/preferences/storage_tests.blood`).
+- **Quitting:** is everything in the file after `:q`, after the terminal window closes, and when the detached editor ends? Also with a save that hasn't finished yet or that failed? Can quitting wait for ever?
+- **Changes while a save is under way,** including a removed value and a value that's set again. What if that save then fails?
+- **Results:** does each requested save get exactly one result, also if nothing had to be written, or if the plugin that waits has ended or was restarted?
+- **Idle windows:** does a result arrive without a key press, and does an idle window stay asleep?
+- **Another window** that saves at the same time, and file systems without file locks.
+- **The tests:** `storage_tests.blood`, `files_tests.blood` and `red/editor/prompt/saves_tests.blood` replace older ones. Does one of them prove less than before (`git show main:red/onboarding/preferences/storage_tests.blood`)?
 
-Prove a finding with a small test if you can. Reply with the findings, the worst first, each with the file and line in both versions, what a user would notice, and the repair. Leave out matters of taste, and don't change any files.
+A small test that shows a finding helps. Reply with the findings, the most serious first, each with the file and line in both versions, what a user would notice, and the repair. Leave out matters of taste, and don't change any files.
 
 ## The newer Rust
 
