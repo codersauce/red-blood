@@ -51,8 +51,8 @@ use `syntax_name()` so an explicit syntax hint takes precedence.
 ## Tables and measurements
 
 Ported from `rust/red/crates/red-filetype/src`. The registry and rules follow
-Neovim v0.12.6, copyright Neovim contributors. See `licenses/neovim.txt` in
-the Rust red repository. To regenerate `tables/` from the pinned Rust registry,
+Neovim v0.12.6, copyright Neovim contributors. See
+`third_party/neovim/LICENSE`. To regenerate `tables/` from the pinned Rust registry,
 run this from the worktree root.
 
 ```sh

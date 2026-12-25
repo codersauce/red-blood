@@ -22,4 +22,4 @@ red's callbacks are Lua. Here they have names: `yes` accepts, `no` declines, `la
 
 **`tables.jsonl`** has every row of red's tables, in their order. `filetype_tables.rs` writes it.
 
-The cases from red's tests come from Neovim 0.12.6. Its licence is in `licenses/neovim.txt` of red.
+The cases from red's tests come from Neovim 0.12.6. Its licence is in `third_party/neovim/LICENSE`.
