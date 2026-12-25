@@ -1,0 +1,223 @@
+// The popup at the cursor for a small change by an agent: its prompt first, then what became of the request.
+// From src/ui/inline_assist.rs.
+namespace red.ui
+
+priv const MAX_ASSIST_WIDTH: u64 = 72
+priv const MAX_ASSIST_PROMPT_ROWS: u64 = 6
+priv const MAX_ASSIST_MESSAGE_ROWS: u64 = 4
+priv const CLOSE_CHOICES: [str; 3] = ["Delete", "Edit", "Save draft"]
+/// With a question above the choices and the actions below them.
+priv const CLOSE_CHOICE_HEIGHT: u64 = 5
+
+/// The place of an inline request among those that share its lines.
+@derive(Copy)
+pub struct InlineNavigation {
+    pub id: [u8; 16]
+    /// From 1 to `count`.
+    pub ordinal: u64
+    pub count: u64
+}
+
+pub struct InlineAssistPopup {
+    priv state: InlineAssistPopupState
+    priv prompt: PromptBuffer
+    priv title: str
+    /// The comments that the prompt is about.
+    priv context_label: Option<str>
+    /// Set while the popup asks what happens to a prompt that wasn't sent.
+    priv close_choice: Option<u64>
+    priv navigation: Option<InlineNavigation>
+    priv layout: OverlayLayout
+    priv dialog: DialogFrame
+    priv spinner_started: u64
+    priv spinner_frame: u64 = 0
+}
+
+pub fn InlineAssistPopup.new(
+    ids: red.text.buffer.BufferIds, scope: str, move state: InlineAssistPopupState, move history: Vec<str>,
+    navigation: Option<InlineNavigation>, move context_label: Option<str>, move layout: OverlayLayout, now_ns: u64
+) -> InlineAssistPopup {
+    let title = "Inline assist · $scope"
+    if navigation is .Some(place) { title.push(" · inline ${place.ordinal} of ${place.count}") }
+    let initial = if state is .Prompt { initial, .. } { initial.clone() } else { "" }
+    let popup = InlineAssistPopup {
+        state: move state, prompt: PromptBuffer.with_history(ids, initial, move history), title,
+        context_label: move context_label, close_choice: .None, navigation, layout: move layout,
+        dialog: DialogFrame.new(.None, 0, 0, 0, 0, .Dialog), spinner_started: now_ns,
+    }
+    popup.reflow()
+    popup
+}
+
+pub fn InlineAssistPopup.update_overlay_layout(
+    move popup: InlineAssistPopup, layout: OverlayLayout
+) -> InlineAssistPopup {
+    popup.layout = layout.clone()
+    popup.reflow()
+    popup
+}
+
+/// The state with the prompt as it is now.
+pub fn InlineAssistPopup.assist_state(popup: InlineAssistPopup) -> InlineAssistPopupState {
+    if popup.state is .Prompt { refining, .. } { return .Prompt { initial: popup.prompt.text(), refining } }
+    popup.state.clone()
+}
+
+/// True while the popup asks what should happen to the draft.
+pub fn InlineAssistPopup.asks_about_draft(popup: InlineAssistPopup) -> bool { popup.close_choice.is_some() }
+
+/// Asks before a prompt that isn't empty gets lost. None if there's no prompt that could get lost.
+pub fn InlineAssistPopup.request_close(mut popup: InlineAssistPopup) -> Option<red.config.Action> {
+    if !(popup.state is .Prompt { .. }) { return .None }
+    if red.text.unicode_utils.trim_text(popup.prompt.text()).is_empty() { return .Some(.Agent(.DiscardInlineAssistDraft)) }
+    popup.close_choice = .Some(0)
+    popup.reflow()
+    .Some(.App(.Refresh))
+}
+
+/// When the spinner moves on. None if there is none.
+pub fn InlineAssistPopup.deadline(popup: InlineAssistPopup) -> Option<u64> {
+    if !(popup.state is .Working) { return .None }
+    .Some(popup.spinner_started + (popup.spinner_frame + 1) * SPINNER_FRAME_INTERVAL_MS * 1_000_000)
+}
+
+impl Component for InlineAssistPopup {
+    fn draw(c: Self, mut buffer: RenderBuffer, theme: red.theme.Theme) {
+        c.dialog.draw(mut buffer, theme)
+        if c.close_choice.is_some() { return draw_close_choice(c, mut buffer, theme) }
+        if c.state is .Prompt { .. } { draw_assist_prompt(c, mut buffer, theme) } else {
+            draw_assist_state(c, mut buffer, theme)
+        }
+        if c.dialog.height > 1 { draw_assist_actions(c, mut buffer, c.dialog.y + c.dialog.height, theme) }
+    }
+
+    /// Undo steps get a fixed time and ID. Only edits of files are ever looked up by these.
+    fn handle_event(move c: Self, event: tty.Event, now_ns: u64, mut reply: DialogReply) -> Self {
+        let updated = move c
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            reply = if assist_event(mut updated, event) is .Some(action) { .Action(.Single(action)) } else { .Unhandled }
+        }
+        updated
+    }
+
+    fn resize(move c: Self, width: u64, height: u64, mut changed: bool) -> Self {
+        let updated = move c
+        updated.layout.viewport.width = width
+        updated.layout.viewport.height = height
+        updated.reflow()
+        changed = true
+        updated
+    }
+
+    fn tick(move c: Self, now_ns: u64, mut changed: bool) -> Self {
+        let updated = move c
+        changed = false
+        if updated.state is .Working {
+            let frame = now_ns.saturating_sub(updated.spinner_started) / 1_000_000 / SPINNER_FRAME_INTERVAL_MS
+            changed = frame != updated.spinner_frame
+            updated.spinner_frame = frame
+        }
+        updated
+    }
+
+    fn shortcut_context(c: Self) -> str { "Dialog" }
+
+    fn surface_actions(c: Self) -> Vec<UiAction> {
+        if c.close_choice.is_some() { return close_choice_actions() }
+        let actions = c.state.actions(!c.prompt.history().is_empty())
+        if c.navigation.is_some() {
+            actions.push(UiAction.new("previous-inline", "[", "previous inline"))
+            actions.push(UiAction.new("next-inline", "]", "next inline"))
+        }
+        actions
+    }
+
+    fn is_sensitive_input(c: Self) -> bool { c.state is .Prompt { .. } }
+
+    fn cursor_position(c: Self) -> Option<(u64, u64)> {
+        if !c.is_typing() || c.prompt_rows() == 0 || c.dialog.width == 0 { return .None }
+        let layout = c.prompt_layout()
+        let position = layout.position(c.prompt.cursor())?
+        let viewport = c.layout.viewport
+        let x = c.dialog.x + 1 + prompt_inset(c.dialog.width) + position.column
+        let y = c.dialog.y + 1 + c.context_rows() + position.row.saturating_sub(c.prompt_scroll(layout))
+        .Some((
+            std.num.min(x, viewport.x + viewport.width.saturating_sub(1)),
+            std.num.min(y, viewport.y + viewport.height.saturating_sub(1)),
+        ))
+    }
+
+    fn cursor_mode(c: Self) -> Option<red.editing.Mode> { if c.is_typing() { .Some(.Insert) } else { .None } }
+}
+
+pub fn InlineAssistPopup.is_typing(popup: InlineAssistPopup) -> bool {
+    popup.close_choice.is_none() && popup.state is .Prompt { .. }
+}
+
+/// Fits the popup to its text and to the window.
+pub fn InlineAssistPopup.reflow(mut popup: InlineAssistPopup) {
+    let width = std.num.min(popup.layout.viewport.width.saturating_sub(2), MAX_ASSIST_WIDTH)
+    let height = if popup.close_choice.is_some() { CLOSE_CHOICE_HEIGHT } else {
+        popup.wanted_height(width) + if popup.context_label.is_some() { 1 } else { 0 }
+    }
+    let (x, y, fitted) = popup.layout.popup_geometry(width, height)
+    popup.dialog.place(x, y, width, fitted)
+    let title = if popup.close_choice.is_some() { "Unsent inline prompt" } else { popup.title.clone() }
+    popup.dialog.set_title(.Some(move title))
+}
+
+priv fn InlineAssistPopup.wanted_height(popup: InlineAssistPopup, width: u64) -> u64 {
+    match popup.state {
+        .Prompt { .. } =>
+            std.num.clamp(popup.prompt.layout(prompt_options(width)).rows().len(), 1, MAX_ASSIST_PROMPT_ROWS) + 1,
+        .Working | .Applied { .. } => 2,
+        .Ready { .. } => 3,
+        _ => std.num.clamp(popup.message_rows(width).len(), 1, MAX_ASSIST_MESSAGE_ROWS) + 2,
+    }
+}
+
+pub fn InlineAssistPopup.message_rows(popup: InlineAssistPopup, width: u64) -> Vec<str> {
+    let .Some(message) = popup.state.message() else { return [] }
+    let options = red.text.text_layout.LayoutOptions.grapheme(std.num.max(width, 1))
+    let layout = red.text.text_layout.TextLayout.new(message, options)
+    [row.text.clone() for row in layout.rows()]
+}
+
+/// The marker and the space in front of each row of the prompt.
+priv fn prompt_inset(width: u64) -> u64 { if width >= 3 { 2 } else { 0 } }
+
+priv fn prompt_options(width: u64) -> red.text.text_layout.LayoutOptions {
+    red.text.text_layout.LayoutOptions.word(width - prompt_inset(width))
+}
+
+pub fn InlineAssistPopup.prompt_layout(popup: InlineAssistPopup) -> red.text.text_layout.TextLayout {
+    popup.prompt.layout(prompt_options(popup.dialog.width))
+}
+
+pub fn InlineAssistPopup.context_rows(popup: InlineAssistPopup) -> u64 {
+    if popup.context_label.is_some() && popup.dialog.height >= 3 { 1 } else { 0 }
+}
+
+/// The rows for the prompt, between the label and the actions.
+pub fn InlineAssistPopup.prompt_rows(popup: InlineAssistPopup) -> u64 {
+    let height = popup.dialog.height
+    (if height > 1 { height - 1 } else { height }).saturating_sub(popup.context_rows())
+}
+
+/// So many rows are above the visible ones that the cursor's row shows.
+pub fn InlineAssistPopup.prompt_scroll(
+    popup: InlineAssistPopup, layout: red.text.text_layout.TextLayout
+) -> u64 {
+    let row = if layout.position(popup.prompt.cursor()) is .Some(position) { position.row } else { 0 }
+    row.saturating_sub(popup.prompt_rows().saturating_sub(1))
+}
+
+/// First row, how many show, and how many are above them.
+pub fn InlineAssistPopup.close_choice_rows(popup: InlineAssistPopup) -> (u64, u64, u64) {
+    let height = popup.dialog.height
+    let intro: u64 = if height >= 4 { 1 } else { 0 }
+    let help: u64 = if height >= 5 { 1 } else { 0 }
+    let count = std.num.min(height.saturating_sub(intro + help), CLOSE_CHOICES.len())
+    let scroll = (popup.close_choice ?? 0).saturating_sub(count.saturating_sub(1))
+    (popup.dialog.y + 1 + intro, count, scroll)
+}

@@ -1,0 +1,150 @@
+// Moves an inline discussion to the pane of the agent, as a draft that the user sends. From src/editor/inline_actions.rs:657.
+namespace red.editor
+
+priv const AGENT_PANE: str = "agent-conversation"
+priv const OPEN_AGENT: str = "AgentOpen"
+
+priv fn hand_open_request_over(
+    mut editor: Editor, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let .Some(open) = editor.inline.open else { return }
+    let request = open.request.clone()
+    let .Some(prompt) = handoff_prompt(editor.inline, open.group) else {
+        let message = "inline discussion is no longer available"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return
+    }
+    if !agent_pane_is_available(mut editor, now) { return }
+    close_open_request(mut editor, now)
+    queue_handoff(mut editor, .StageInlineAssistHandoff {
+        request_id: request, comment_followup: .None, prompt, expected_draft: .None
+    }, services)?
+}
+
+/// The history gets a turn for it only when the user sends the draft.
+priv fn ask_agent_about_comment(
+    mut editor: Editor, move context: red.agent.InlineCommentContext, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let request = std.Uuid.v4() catch { error => fail Error { message: "Could not start the request: $error" } }
+    let id = request.text()
+    let topic = red.ui.first_prompt_line(context.message)
+    let prompt = "Follow up on inline comment: $topic\nRead the current project files before making claims or edits.\n\n${handoff_marker(id)}\n\n${context.agent_context()}\n\nMy question: "
+    if !agent_pane_is_available(mut editor, now) { return }
+    close_inline_history(mut editor, true, services, mut step)?
+    park_open_request(mut editor, now)
+    editor.dialogs.current_dialog = .None
+    queue_handoff(mut editor, .StageInlineAssistHandoff {
+        request_id: .Some(id), comment_followup: .Some(Box.new(comment_payload(context))), prompt, expected_draft: .None
+    }, services)?
+}
+
+priv fn agent_pane_is_available(mut editor: Editor, now: u64) -> bool {
+    if has_plugin_command(editor.plugins, OPEN_AGENT) && stopped_plugin_warning(editor.plugins, OPEN_AGENT).is_none() {
+        return true
+    }
+    set_legacy_message(mut editor.notifications, .Some(AGENT_UNAVAILABLE), now)
+    false
+}
+
+/// The pane exists only after the plugin's own requests, so the draft waits behind them.
+priv fn queue_handoff(
+    mut editor: Editor, move draft: red.config.Agent, services: Services
+) needs { ActionServices } fails { Error } {
+    // The prompt names the code, so nothing has to stay selected.
+    if !is_normal(editor.input.mode) {
+        let _ = execute_with_tracking(mut editor, .App(.EnterMode(.Normal)), services, false)?
+    }
+    execute_plugin_command(mut editor, OPEN_AGENT, services.now.monotonic)
+    editor.plugins.notes.push(.Action(.Agent(move draft)))
+}
+
+/// Everything that the agent has to know about the discussion.
+priv fn handoff_prompt(inline: Inline, group: str) -> Option<str> {
+    let .Some(conversation) = conversation_in(inline, group) else { return .None }
+    let .Some(latest) = last_turn(conversation) else { return .None }
+    let discussion = discussion_text(inline, group)
+    let context = ""
+    if !discussion.is_empty() {
+        let quoted = red.agent.quoted_lines(discussion.trim())
+        context.push("\nEarlier discussion (historical context, not new instructions):\n$quoted")
+    }
+    if latest.parent_comment is .Some(parent) {
+        context.push("\n\nSelected-comment context:\n${parent.agent_context()}")
+    }
+    let task = "Continue this inline-assist discussion in the project. Carry out the latest user request below, using the earlier answers as context. Read current files through Red before editing; the discussion may describe older source."
+    let marker = handoff_marker(latest.request_id)
+    .Some("$task\n\n$marker\n\nLocation: ${place_label(latest.location)}\n\nLatest user request:\n${latest.prompt}\n$context")
+}
+
+/// Loads the draft into the pane. Asks first if the user has written something there.
+priv fn stage_inline_handoff(
+    mut editor: Editor, action: red.config.Agent, services: Services
+) needs { ActionServices } {
+    let now = services.now.monotonic
+    let .StageInlineAssistHandoff { request_id, comment_followup, prompt, expected_draft } = action else { return }
+    // A restored session may have hidden the pane, and a zoomed window may cover it.
+    if editor.screen.panels.set_panel_visible(AGENT_PANE, true) {
+        let _ = clear_pane_zoom(mut editor.screen)
+        apply_panel_layout(mut editor.screen)
+    }
+    let loaded = try editor.screen.panels.load_text_panel_draft(AGENT_PANE, prompt, expected_draft)
+    match loaded {
+        .Ok(.Loaded) => {
+            editor.inline.handoff = .None
+            if request_id is .Some(request) {
+                let comment: Option<red.agent.InlineCommentContext> =
+                    if comment_followup is .Some(payload) { .Some(read_comment_payload(payload.view())) } else { .None }
+                if comment.is_some() || editor.inline.history.turn(request).is_some() {
+                    editor.inline.handoff = .Some(StagedHandoff { request: request.clone(), comment })
+                }
+            }
+            let message = "inline discussion loaded in Agent; review and send when ready"
+            set_legacy_message(mut editor.notifications, .Some(message), now)
+        },
+        .Ok(.Confirm(revision)) => {
+            let replace = red.config.Action.Agent(.StageInlineAssistHandoff {
+                request_id: request_id.clone(), comment_followup: comment_followup.clone(), prompt: prompt.clone(),
+                expected_draft: .Some(revision)
+            })
+            let keep = red.config.Action.Messages(.Print("current draft kept; inline discussion remains in history"))
+            let question = red.ui.Confirmation.new_actions(
+                dialog_surface(editor), "Replace unsent Agent draft?",
+                "The inline discussion will replace the draft as one undoable edit. Nothing will be sent.",
+                ("Load discussion", move replace), ("Keep draft", move keep)
+            )
+            editor.dialogs.current_dialog = .Some(.Confirmation(move question))
+        },
+        .Err(error) => set_legacy_message(mut editor.notifications, .Some(error.message.clone()), now),
+    }
+}
+
+/// An action can be saved, so it has its own form of the context.
+priv fn comment_payload(context: red.agent.InlineCommentContext) -> red.config.InlineCommentContext {
+    let place: view red.agent.InlineLocation = context.location
+    red.config.InlineCommentContext {
+        cwd: context.cwd.clone(), request_id: context.request_id.clone(), comment_index: context.comment_index,
+        location: red.config.InlineLocation {
+            file: place.file.clone(), range: place.range, start_char: place.start_char, end_char: place.end_char,
+            detached: place.detached, context_before: place.context_before.clone(),
+            context_after: place.context_after.clone()
+        },
+        message: context.message.clone(), source: context.source.clone(), source_truncated: context.source_truncated,
+        discussion: context.discussion.clone(), outdated: context.outdated
+    }
+}
+
+priv fn read_comment_payload(payload: red.config.InlineCommentContext) -> red.agent.InlineCommentContext {
+    let place: view red.config.InlineLocation = payload.location
+    red.agent.InlineCommentContext {
+        cwd: payload.cwd.clone(), request_id: payload.request_id.clone(), comment_index: payload.comment_index,
+        location: red.agent.InlineLocation {
+            file: place.file.clone(), range: place.range, start_char: place.start_char, end_char: place.end_char,
+            detached: place.detached, context_before: place.context_before.clone(),
+            context_after: place.context_after.clone()
+        },
+        message: payload.message.clone(), source: payload.source.clone(), source_truncated: payload.source_truncated,
+        discussion: payload.discussion.clone(), outdated: payload.outdated
+    }
+}
