@@ -1,0 +1,323 @@
+// Loads pictures away from the drawing thread and keeps their pixels within a memory limit. From src/images/store.rs.
+//
+// The size comes from the file header at once, so the rows are there before the pixels. Sizes and errors stay known.
+// Pixels go when memory runs short and are read again the next time they are painted.
+namespace red.editor
+
+/// Memory for pictures that may be painted again soon.
+priv const IMAGE_MEMORY_BUDGET: u64 = 128 * 1024 * 1024
+/// Enough for the header of most files. A photo can have more in front of its size.
+priv const IMAGE_HEAD_BYTES: u64 = 64 * 1024
+
+/// Tells whether a file changed since it was read.
+@derive(Copy, Eq)
+priv struct FileVersion {
+    priv modified: i64
+    priv len: u64
+}
+
+/// What is known about a picture right now.
+priv enum ImageState {
+    /// Not asked for, or its pixels were dropped to save memory.
+    Idle
+    Loading
+    Ready(DecodedImage)
+    /// A short reason to show next to the picture's name.
+    Failed(str)
+}
+
+priv struct ImageEntry {
+    /// None for a download, and for a file that can't be looked at.
+    priv version: Option<FileVersion> = .None
+    priv size: Option<(u32, u32)> = .None
+    priv state: ImageState = .Idle
+    /// A download as it arrived. It stays when the pixels go, and travels with the job while they load again.
+    priv encoded: Option<Vec<u8>> = .None
+    priv encoded_len: u64 = 0
+    /// The number of its last job. An answer to an older one is ignored.
+    priv job: u64
+    /// The frame that last looked at the file. A picture can be in several windows.
+    priv checked: u64 = 0
+    priv last_used: u64 = 0
+}
+
+/// A job that no worker has yet, because their queues are short and they only start with the first picture.
+priv struct WaitingImage {
+    priv job: u64
+    priv source: ImageSource
+}
+
+priv struct ImageStore {
+    priv entries: Map<ImageSource, ImageEntry>
+    /// Counts frames. Pictures used in the current one are never dropped.
+    priv frame: u64
+    priv budget: u64
+    /// Changes whenever a size, an error or pixels become known.
+    priv epoch: u64
+    priv jobs: u64
+    priv waiting: std.VecDeque<WaitingImage>
+    /// Jobs whose answer nobody needs any more. The next `hand_over` tells the workers.
+    priv cancelled: Vec<u64>
+    /// Improvement 19: one look per file and frame.
+    priv disk_checks: u64
+}
+
+pub fn ImageStore.new(budget: u64 = IMAGE_MEMORY_BUDGET) -> ImageStore {
+    ImageStore {
+        entries: [], frame: 1, budget, epoch: 0, jobs: 0, waiting: std.VecDeque.new(), cancelled: [], disk_checks: 0
+    }
+}
+
+/// Memory it takes, or will take once it is decoded.
+priv fn ImageEntry.bytes(entry: ImageEntry) -> u64 {
+    if !(entry.state is .Loading | .Ready(_)) { return entry.encoded_len }
+    let (width, height) = entry.size ?? (0u32, 0u32)
+    width.to_u64() * height.to_u64() * 4 + entry.encoded_len
+}
+
+pub fn ImageStore.begin_frame(mut store: ImageStore) {
+    store.frame += 1
+}
+
+pub fn ImageStore.size(store: ImageStore, source: ImageSource) -> Option<(u32, u32)> {
+    if store.entries.get_view(source) is .Some(entry) { entry.size } else { .None }
+}
+
+pub fn ImageStore.pixels(store: ImageStore, source: ImageSource) -> Option<view DecodedImage> from { store } {
+    let .Some(entry) = store.entries.get_view(source) else { return .None }
+    ready_pixels(entry.state)
+}
+
+priv fn ready_pixels(state: ImageState) -> Option<view DecodedImage> from { state } {
+    match state {
+        .Ready(image) => .Some(image),
+        _ => .None,
+    }
+}
+
+/// Why a picture is not there, for its placeholder.
+pub fn ImageStore.note(store: ImageStore, source: ImageSource) -> Option<str> {
+    let .Some(entry) = store.entries.get_view(source) else { return .None }
+    match entry.state {
+        .Failed(reason) => .Some(reason.clone()),
+        .Loading => .Some("loading"),
+        .Idle | .Ready(_) => .None,
+    }
+}
+
+/// Learns the size of a picture, or why it can't be shown, without decoding it. Notices a changed file, but looks only
+/// once per frame. The size of a download stays unknown until it arrives.
+pub fn ImageStore.track(mut store: ImageStore, source: ImageSource) needs { ImageFiles } {
+    let .File(path) = source else { return }
+    let frame = store.frame
+    let checked = if store.entries.get_view(source) is .Some(entry) { entry.checked } else { 0 }
+    if checked == frame { return }
+    store.disk_checks += 1
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let version: Option<FileVersion> = if found is .Ok(stat) {
+        .Some(FileVersion { modified: stat.modified.ns, len: stat.len })
+    } else { .None }
+    let same = false
+    let _ = store.entries.modify(source) { entry =>
+        entry.checked = frame
+        same = entry.version == version
+    }
+    if same { return }
+
+    let _ = store.forget(source)
+    // A change counts as a job of its own. Otherwise a job for the old file could still answer.
+    store.jobs += 1
+    let entry = ImageEntry { version, job: store.jobs, checked: frame }
+    match try local_image_size(path, found) {
+        .Ok(size) => entry.size = .Some(size),
+        .Err(error) => entry.state = .Failed(error.message.clone()),
+    }
+    store.entries.insert(source.clone(), move entry)
+    store.epoch += 1
+}
+
+/// Loads a picture that may be needed soon, if that drops no other pixels.
+pub fn ImageStore.prefetch(mut store: ImageStore, source: ImageSource) needs { ImageFiles } {
+    store.track(source)
+    let (width, height) = store.size(source) ?? (0u32, 0u32)
+    if store.used_bytes() + width.to_u64() * height.to_u64() * 4 <= store.budget { store.load(source) }
+}
+
+/// Every picture that the coming frame shows. Marks them all first, so that loading one can't drop another.
+pub fn ImageStore.show(mut store: ImageStore, sources: [ImageSource]) {
+    let frame = store.frame
+    for source in sources { let _ = store.entries.modify(source) { entry => entry.last_used = frame } }
+    for source in sources {
+        store.load(source)
+        let _ = store.entries.modify(source) { entry => entry.last_used = frame }
+    }
+}
+
+/// Forgets a picture that no document names any more. Returns whether it was known.
+pub fn ImageStore.forget(mut store: ImageStore, source: ImageSource) -> bool {
+    let .Some(entry) = store.entries.remove(source) else { return false }
+    if entry.state is .Loading { store.cancelled.push(entry.job) }
+    true
+}
+
+/// Gives the workers what they have room for. The rest waits for the next call.
+pub fn ImageStore.hand_over(mut store: ImageStore, host: ImageHost) {
+    for job in store.cancelled { ImageHost.cancel(host, job) }
+    store.cancelled.clear()
+    let full: std.VecDeque<WaitingImage> = std.VecDeque.new()
+    while store.waiting.pop_front() is .Some(next) {
+        let waiting = move next
+        if !store.is_loading(waiting) { continue }
+        let encoded = store.take_encoded(waiting.source)
+        if ImageHost.submit(host, waiting.job, waiting.source, move encoded) is .Err(back) {
+            let _ = store.entries.modify(waiting.source) { entry => entry.encoded = back.take() }
+            full.push_back(move waiting)
+        }
+    }
+    store.waiting = move full
+}
+
+/// Whether the workers have to hear about something.
+pub fn ImageStore.has_news(store: ImageStore) -> bool {
+    !store.waiting.is_empty() || !store.cancelled.is_empty()
+}
+
+/// Takes in a finished picture. Returns whether the screen should be drawn again.
+pub fn ImageStore.finish(mut store: ImageStore, move reply: ImageReply) -> bool {
+    let ImageReply { job, source, encoded, result } = move reply
+    if !(store.entries.get_view(source) is .Some(entry) && entry.job == job) { return false }
+    let _ = store.entries.modify(source) { entry =>
+        entry.encoded_len = if encoded is .Some(bytes) { bytes.len() } else { 0 }
+        entry.encoded = encoded.take()
+        match std.mem.replace(mut result, .Err(Error { message: "" })) {
+            .Ok(image) => {
+                entry.size = .Some((image.width, image.height))
+                entry.state = .Ready(move image)
+            },
+            .Err(error) => {
+                entry.size = .None
+                entry.state = .Failed(error.message.clone())
+            },
+        }
+    }
+    store.epoch += 1
+    store.drop_unused()
+    true
+}
+
+/// Loads right here what still waits, for recordings and tests. Without workers nothing can be downloaded.
+pub fn ImageStore.finish_loading(mut store: ImageStore) -> bool needs { ImageFiles } {
+    let changed = false
+    while store.waiting.pop_front() is .Some(next) {
+        let waiting = move next
+        if !store.is_loading(waiting) { continue }
+        let encoded = store.take_encoded(waiting.source)
+        let result = if waiting.source is .Url(_) && encoded.is_none() {
+            Result.Err<DecodedImage, Error>(Error { message: "download unavailable" })
+        } else { try load_image(waiting.source, encoded) }
+        let reply = ImageReply { job: waiting.job, source: waiting.source.clone(), encoded: move encoded, result: move result }
+        changed = store.finish(move reply) || changed
+    }
+    changed
+}
+
+pub fn ImageStore.is_loading(store: ImageStore, waiting: WaitingImage) -> bool {
+    store.entries.get_view(waiting.source) is .Some(entry) && entry.job == waiting.job
+}
+
+pub fn ImageStore.take_encoded(mut store: ImageStore, source: ImageSource) -> Option<Vec<u8>> {
+    let encoded: Option<Vec<u8>> = .None
+    let _ = store.entries.modify(source) { entry => encoded = entry.encoded.take() }
+    encoded
+}
+
+pub fn ImageStore.load(mut store: ImageStore, source: ImageSource) {
+    let known = store.entries.get_view(source)
+    if known is .Some(entry) && !(entry.state is .Idle) { return }
+    let is_new = known.is_none()
+    store.jobs += 1
+    let job = store.jobs
+    if is_new { store.entries.insert(source.clone(), ImageEntry { job }) }
+    let _ = store.entries.modify(source) { entry =>
+        entry.job = job
+        entry.state = .Loading
+    }
+    store.waiting.push_back(WaitingImage { job, source: source.clone() })
+    store.drop_unused()
+}
+
+pub fn ImageStore.used_bytes(store: ImageStore) -> u64 {
+    let used: u64 = 0
+    for entry in store.entries.values_view() { used += entry.bytes() }
+    used
+}
+
+/// Drops what was painted longest ago until the rest fits the budget. Pixels go first, and a download only when that
+/// isn't enough, because fetching it again is slow.
+pub fn ImageStore.drop_unused(mut store: ImageStore) {
+    let used = store.used_bytes()
+    while used > store.budget {
+        let frame = store.frame
+        let oldest: Option<(bool, u64, ImageSource)> = .None
+        store.entries.for_each { source, entry =>
+            let ready = entry.state is .Ready(_)
+            if entry.last_used == frame || entry.state is .Loading || (!ready && entry.encoded.is_none()) { return }
+            if oldest is .Some(old) && (old.0, old.1) <= (!ready, entry.last_used) { return }
+            oldest = .Some((!ready, entry.last_used, source.clone()))
+        }
+        let .Some((_, _, source)) = move oldest else { return }
+        let _ = store.entries.modify(source) { entry =>
+            let before = entry.bytes()
+            if entry.state is .Ready(_) {
+                entry.state = .Idle
+            } else {
+                entry.encoded = .None
+                entry.encoded_len = 0
+            }
+            used -= before - entry.bytes()
+        }
+    }
+}
+
+/// Decodes a download, or reads the file first. Also counts the pixels' hash, which takes milliseconds for a large one.
+priv fn load_image(source: ImageSource, encoded: Option<Vec<u8>>) -> DecodedImage needs { ImageFiles } fails { Error } {
+    let image = match source {
+        .File(path) => decode_image_bytes(read_local_image(path)?)?,
+        .Url(_) => {
+            let assert .Some(bytes) = encoded
+            decode_image_bytes(bytes)?
+        },
+    }
+    image.content = .Some(image_content_hash(image))
+    image
+}
+
+/// The size of the picture in a file, or a short reason why there isn't one.
+priv fn local_image_size(
+    path: str,
+    found: Result<std.sys.Stat, std.sys.IoError>
+) -> (u32, u32) needs { ImageFiles } fails { Error } {
+    match found {
+        .Err(error) if error.kind == .NotFound => fail Error { message: "not found" },
+        .Err(_) => fail Error { message: "unreadable" },
+        .Ok(stat) if stat.kind != .File => fail Error { message: "not a file" },
+        .Ok(stat) if stat.len > MAX_IMAGE_BYTES => fail Error { message: "too large" },
+        .Ok(_) => (),
+    }
+    let head = read_image_head(path)?
+    if (try encoded_image_size(head)) is .Ok(size) { return size }
+    if head.len() < IMAGE_HEAD_BYTES { fail Error { message: "unsupported image" } }
+    encoded_image_size(read_local_image(path)?)?
+}
+
+priv fn read_image_head(path: str) -> Vec<u8> needs { ImageFiles } fails { Error } {
+    let head = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        while head.len() < IMAGE_HEAD_BYTES {
+            if std.sys.Fs.read_at(file, head.len(), IMAGE_HEAD_BYTES - head.len(), mut head)? == 0 { break }
+        }
+    } catch { std.sys.IoError { .. } => fail Error { message: "unreadable" } }
+    head.into_vec()
+}

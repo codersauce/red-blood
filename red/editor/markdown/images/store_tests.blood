@@ -1,0 +1,242 @@
+// Loading, changed files and the memory limit, from src/images/store.rs. Improvement 19 also forgets what no document
+// names any more.
+namespace red.editor
+
+/// A picture of one gray, so that equal sizes can have different pixels.
+priv fn gray_png(width: u32, height: u32, gray: u8) -> Vec<u8> fails { image.Error } {
+    let pixels = Vec.filled(width.to_u64() * height.to_u64() * 4, gray)
+    for i in 0..width.to_u64() * height.to_u64() { pixels[i * 4 + 3] = 255 }
+    image.png_encode(image.Image { w: width, h: height, pixels: move pixels })?
+}
+
+priv fn shown_gray(store: ImageStore, source: ImageSource) -> Option<u8> {
+    if ImageStore.pixels(store, source) is .Some(image) { .Some(image.rgba[0]) } else { .None }
+}
+
+priv fn is_idle(store: ImageStore, source: ImageSource) -> bool {
+    store.entries.get_view(source) is .Some(entry) && entry.state is .Idle
+}
+
+/// Takes the job from the queue and runs it, as a worker does, but keeps the answer.
+priv fn late_answer(mut store: ImageStore) -> ImageReply needs { ImageFiles } {
+    let assert .Some(next) = store.waiting.pop_front()
+    let waiting = move next
+    let result = try load_image(waiting.source, .None)
+    ImageReply { job: waiting.job, source: waiting.source.clone(), encoded: .None, result: move result }
+}
+
+test "markdown picture a_png_with_a_cut_off_palette_is_an_unsupported_image" {
+    provide { std.sys.MemFs } {
+        // 64 by 64 with correct checksums, whose palette ends inside its second color.
+        let png = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x40\x00\x00\x00\x40\x08\x03\x00\x00\x00\x9d\xb7\x81\xec\x00\x00\x00\x05PLTE\xff\x00\x00\x00\xff\x85\x00\xfc\x00\x00\x00\x00\x03tRNS\x00\x00\x00\xfav\xc4\xde\x00\x00\x00\x1bIDATx\xda\xed\xc1\x81\x00\x00\x00\x00\xc3\xa0\xf9S\xdf\xe0\x04U\x01\x00\x00\x00\x7c\x03\x10\x40\x00\x01\xbd\x3c\xb7\x8f\x00\x00\x00\x00IEND\xaeB\x60\x82"
+        assert (try decode_image_bytes(png)) is .Err(error) && error.message == "unsupported image"
+        std.sys.Fs.write("/damaged.png", png.to_vec())?
+        let store = ImageStore.new()
+        let source = ImageSource.File("/damaged.png")
+        ImageStore.track(mut store, source)
+        ImageStore.show(mut store, [source.clone()])
+        let _ = ImageStore.finish_loading(mut store)
+        assert ImageStore.note(store, source) == .Some("unsupported image")
+        assert ImageStore.size(store, source).is_none()
+    }
+}
+
+test "markdown picture the_size_is_known_before_the_pixels" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.png", gray_png(30, 20, 9)?)?
+        let store = ImageStore.new()
+        let source = ImageSource.File("/a.png")
+        ImageStore.track(mut store, source)
+        assert ImageStore.size(store, source) == .Some((30, 20))
+        assert is_idle(store, source)
+        ImageStore.prefetch(mut store, source)
+        assert ImageStore.note(store, source) == .Some("loading")
+        assert ImageStore.finish_loading(mut store)
+        assert ImageStore.pixels(store, source) is .Some(image) && (image.width, image.height) == (30, 20)
+        assert ImageStore.note(store, source).is_none()
+    }
+}
+
+test "markdown picture files_that_cannot_be_images_say_why" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/folder")?
+        std.sys.Fs.write("/large.png", Vec.filled<u8>(MAX_IMAGE_BYTES + 1, 0))?
+        std.sys.Fs.write("/text.png", b"not a picture".to_vec())?
+        let store = ImageStore.new()
+        for (path, reason) in [
+            ("/missing.png", "not found"), ("/folder", "not a file"),
+            ("/large.png", "too large"), ("/text.png", "unsupported image"),
+        ] {
+            let source = ImageSource.File(path.clone())
+            ImageStore.track(mut store, source)
+            assert ImageStore.note(store, source) == .Some(reason.clone())
+        }
+    }
+}
+
+test "markdown picture a size behind a long head is found too" {
+    provide { std.sys.Host } {
+        let photo = std.sys.Fs.read("red/fixtures/linked/photo.jpg")?
+        // A comment of 65,000 bytes after the start of the file, twice.
+        let long = photo[..2].to_vec()
+        for _ in 0..2 {
+            long.push_bytes(b"\xff\xfe\xfd\xea")
+            long.push_bytes(Vec.filled<u8>(65_000, ' '))
+        }
+        long.push_bytes(photo[2..])
+        assert (try encoded_image_size(long[..IMAGE_HEAD_BYTES])).is_err()
+        assert encoded_image_size(long)? == encoded_image_size(photo)?
+    }
+    provide { std.sys.MemFs } {
+        let long = Vec.filled<u8>(IMAGE_HEAD_BYTES * 2, 0)
+        std.sys.Fs.write("/zeros.png", long)?
+        let store = ImageStore.new()
+        ImageStore.track(mut store, .File("/zeros.png"))
+        assert ImageStore.note(store, .File("/zeros.png")) == .Some("unsupported image")
+    }
+}
+
+test "markdown picture a_changed_file_is_read_again_and_an_old_answer_is_ignored" {
+    provide { std.sys.MemFs } {
+        let source = ImageSource.File("/a.png")
+        let store = ImageStore.new()
+        ImageStore.track(mut store, source)
+        assert ImageStore.note(store, source) == .Some("not found")
+
+        std.sys.Fs.write("/a.png", gray_png(10, 10, 1)?)?
+        ImageStore.track(mut store, source)
+        // One look per frame.
+        assert ImageStore.note(store, source) == .Some("not found")
+        assert store.disk_checks == 1
+        ImageStore.begin_frame(mut store)
+        ImageStore.track(mut store, source)
+        ImageStore.show(mut store, [source.clone()])
+        // The first job is still on its way when the file changes again.
+        let old = late_answer(mut store)
+        std.sys.Fs.write("/a.png", gray_png(40, 10, 2)?)?
+        ImageStore.begin_frame(mut store)
+        ImageStore.track(mut store, source)
+        assert store.cancelled == [old.job]
+        ImageStore.show(mut store, [source.clone()])
+        assert !ImageStore.finish(mut store, move old)
+        assert ImageStore.finish_loading(mut store)
+        assert ImageStore.size(store, source) == .Some((40, 10))
+        assert shown_gray(store, source) == .Some(2)
+    }
+}
+
+test "markdown picture a_file_that_goes_bad_while_it_loads_does_not_show_its_old_picture" {
+    provide { std.sys.MemFs } {
+        let source = ImageSource.File("/a.png")
+        let store = ImageStore.new()
+        for (is_damaged, reason) in [(false, "not found"), (true, "unsupported image")] {
+            std.sys.Fs.write("/a.png", gray_png(10, 10, 1)?)?
+            ImageStore.begin_frame(mut store)
+            ImageStore.track(mut store, source)
+            ImageStore.show(mut store, [source.clone()])
+            let old = late_answer(mut store)
+            if is_damaged { std.sys.Fs.write("/a.png", b"damaged".to_vec())? } else { std.sys.Fs.remove("/a.png")? }
+            ImageStore.begin_frame(mut store)
+            ImageStore.track(mut store, source)
+            ImageStore.show(mut store, [source.clone()])
+            assert !ImageStore.finish(mut store, move old)
+            assert ImageStore.note(store, source) == .Some(reason.clone())
+            assert ImageStore.size(store, source).is_none()
+        }
+    }
+}
+
+test "markdown picture pixels_painted_longest_ago_make_room_and_come_back" {
+    provide { std.sys.MemFs } {
+        let sources: Vec<ImageSource> = []
+        for gray in 0u8..3 {
+            std.sys.Fs.write("/$gray.png", gray_png(10, 10, gray)?)?
+            sources.push(.File("/$gray.png"))
+        }
+        let store = ImageStore.new(2 * 10 * 10 * 4)
+        for source in sources {
+            ImageStore.begin_frame(mut store)
+            ImageStore.track(mut store, source)
+            ImageStore.show(mut store, [source.clone()])
+            let _ = ImageStore.finish_loading(mut store)
+        }
+        assert is_idle(store, sources[0])
+        assert ImageStore.pixels(store, sources[1]).is_some()
+        // Its rows stay reserved.
+        assert ImageStore.size(store, sources[0]).is_some()
+
+        // Loading ahead doesn't push out anything, so a long document settles.
+        ImageStore.prefetch(mut store, sources[0])
+        assert is_idle(store, sources[0])
+
+        ImageStore.begin_frame(mut store)
+        ImageStore.show(mut store, [sources[0].clone()])
+        let _ = ImageStore.finish_loading(mut store)
+        assert shown_gray(store, sources[0]) == .Some(0)
+        assert is_idle(store, sources[1])
+
+        // What one frame shows stays, even over the budget.
+        ImageStore.begin_frame(mut store)
+        ImageStore.show(mut store, sources)
+        let _ = ImageStore.finish_loading(mut store)
+        assert sources.all { source => ImageStore.pixels(store, source).is_some() }
+    }
+}
+
+// Rust red has this for pictures without a file. The port only knows downloads.
+test "markdown picture a download outlives its pixels until memory runs short" {
+    provide { std.sys.MemFs } {
+        let first = ImageSource.Url("https://example.invalid/1.png")
+        let second = ImageSource.Url("https://example.invalid/2.png")
+        let encoded = gray_png(10, 10, 1)?
+        let store = ImageStore.new(10 * 10 * 4 + encoded.len())
+        for source in [first.clone(), second.clone()] {
+            ImageStore.begin_frame(mut store)
+            ImageStore.show(mut store, [source.clone()])
+            let assert .Some(waiting) = store.waiting.pop_front()
+            let reply = ImageReply {
+                job: waiting.job, source: source.clone(), encoded: .Some(encoded.clone()),
+                result: try load_image(source, .Some(encoded.clone()))
+            }
+            assert ImageStore.finish(mut store, move reply)
+        }
+        // The pixels of the first went, and then its bytes too.
+        assert is_idle(store, first)
+        assert ImageStore.used_bytes(store) == 10 * 10 * 4 + encoded.len()
+
+        // The second one comes back from its bytes, without a new download.
+        store.budget = encoded.len()
+        ImageStore.begin_frame(mut store)
+        ImageStore.drop_unused(mut store)
+        assert is_idle(store, second)
+        ImageStore.show(mut store, [second.clone()])
+        assert ImageStore.finish_loading(mut store)
+        assert shown_gray(store, second) == .Some(1)
+        assert store.entries.get_view(second) is .Some(entry) && entry.encoded == .Some(encoded)
+    }
+}
+
+test "markdown picture a_download_needs_the_background_runtime" {
+    provide { std.sys.MemFs } {
+        let store = ImageStore.new()
+        let source = ImageSource.Url("https://example.invalid/a.png")
+        ImageStore.prefetch(mut store, source)
+        assert ImageStore.note(store, source) == .Some("loading")
+        let _ = ImageStore.finish_loading(mut store)
+        assert ImageStore.note(store, source) == .Some("download unavailable")
+    }
+}
+
+test "markdown picture a forgotten picture ends its job and its late answer" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.png", gray_png(10, 10, 1)?)?
+        let source = ImageSource.File("/a.png")
+        let store = ImageStore.new()
+        ImageStore.prefetch(mut store, source)
+        let late = late_answer(mut store)
+        assert ImageStore.forget(mut store, source)
+        assert store.cancelled == [late.job]
+        assert !ImageStore.finish(mut store, move late)
+        assert store.entries.is_empty() && ImageStore.used_bytes(store) == 0
+    }
+}

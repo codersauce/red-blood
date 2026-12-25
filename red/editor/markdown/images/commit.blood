@@ -1,222 +1,261 @@
-// Visible placements and image slots from src/editor/markdown_images.rs.
+// The pictures on the screen: which ones a frame shows, what covers them, and the escape sequences that turn the last
+// frame's pictures into this one's. From src/editor/image_frame.rs.
+//
+// Improvement 7. Pictures always repaint the whole surface, so a frame never keeps the pictures of a window that it
+// didn't paint, as Rust red does.
 namespace red.editor
 
-/// Record the visible source rectangle and fingerprint before overlays paint.
-pub fn ImageStage.seal_fingerprints(
-    mut stage: ImageStage,
-    images: ImageRuntime,
-    buffer: red.ui.RenderBuffer
-) {
-    if !stage.frame_open { return }
-    stage.staged.retain { image => image.decoded.is_none() || image.painted > 0 }
-    for image in mut stage.staged {
-        if image.decoded is .Some(id) {
-            let size = graphics_pixel_size(ImageRuntime.decoded(images, id), image.cols, image.total_rows, images.cell)
-            image.pixel_w = size.0
-            image.pixel_h = size.1
-            image.rows = std.num.max(image.painted, 1)
-            image.source = kitty_source_rect(size.0, size.1, image.total_rows, image.first_index, image.rows)
+/// Pixels a Kitty terminal may hold for pictures that are not visible right now.
+priv const TERMINAL_IMAGE_BUDGET: u64 = 64 * 1024 * 1024
+/// So that the color of a text cell can name it.
+priv const IMAGE_ID_MASK: u32 = 0x00ff_ffff
+
+/// What the terminal shows and holds since the last frame.
+priv struct ShownImages {
+    priv pending: Vec<PendingDraw>
+    priv count: u64
+    /// Kitty placements by image id and placement id.
+    priv placed: Map<(u32, u32), ImagePlacement>
+    priv resident: Map<ImageRaster, ResidentImage>
+    priv next_id: u32
+    priv budget: u64
+    /// iTerm2 and Sixel pictures. They live in the cells they were drawn over.
+    priv drawn: Vec<ImagePlacement>
+    /// The last output failed, so nobody knows which deletions arrived.
+    priv unsure: bool
+}
+
+pub fn ShownImages.new() -> ShownImages {
+    ShownImages {
+        pending: [], count: 0, placed: [], resident: [], next_id: 0, budget: TERMINAL_IMAGE_BUDGET, drawn: [], unsure: false
+    }
+}
+
+pub fn ImageStage.observe(mut stage: ImageStage, row: ImageRow, picture: ImageSource, raster: ImageRaster) {
+    if !stage.frame_open || row.x > std.u16.MAX || row.y > std.u16.MAX { return }
+    let (x, y) = (row.x.to_u16(), row.y.to_u16())
+    for staged in mut stage.staged {
+        if staged.slot != row.slot { continue }
+        if row.index < staged.first_index {
+            staged.x = x
+            staged.y = y
+            staged.first_index = row.index
         }
-        if image.cells.is_none() && image.painted > 0 && image.painted >= image.rows {
-            let rect = staged_rect(image)
-            rect.height = std.num.max(rect.height, 1)
-            image.cells = .Some(hash_region(buffer, rect))
+        staged.rows = staged.rows.saturating_add(1)
+        return
+    }
+    stage.staged.push(StagedImage {
+        slot: row.slot, picture: picture.clone(), x, y, cols: row.cols, total_rows: row.rows,
+        first_index: row.index, rows: 1, raster, cells: .None
+    })
+}
+
+/// Leaves out the pictures of a window that something else is drawn over.
+pub fn ImageStage.drop_window(mut stage: ImageStage, window: red.editing.window.WindowId) {
+    stage.staged.retain { image => image.slot.window != window }
+}
+
+/// Remembers the cells below finished pictures, before overlays paint.
+pub fn ImageStage.seal(mut stage: ImageStage, buffer: red.ui.RenderBuffer) {
+    for image in mut stage.staged {
+        if image.cells.is_none() && image.raster.protocol != .Kitty {
+            image.cells = .Some(hash_region(buffer, StagedImage.rect(image)))
         }
     }
 }
 
-/// Queues graphics that no overlay has covered. Returns whether that set changed.
+/// Decides which pieces are visible once everything has painted. Returns whether the cells must all be written again to
+/// erase an old picture.
 pub fn ImageRuntime.commit_visible(mut images: ImageRuntime, buffer: red.ui.RenderBuffer) -> bool {
     if !images.stage.frame_open { return false }
-    let visible: Vec<(u32, u32)> = []
     let pending: Vec<PendingDraw> = []
     for index in 0..images.stage.staged.len() {
         let image: view StagedImage = images.stage.staged[index]
-        let rect = staged_rect(image)
-        let draw = PendingDraw {
-            id: image.id, x: image.x, y: image.y, cols: image.cols, rows: image.rows,
-            signature: image.signature, protocol: image.protocol, staged_index: index,
-            source: image.source, placement_id: 1
+        if image.raster.in_text.is_some() { continue }
+        let rect = StagedImage.rect(image)
+        if image.raster.protocol == .Kitty {
+            queue_kitty_pieces(mut pending, index, image, rect, buffer.overlay_rects)
+            continue
         }
-        if image.protocol == .Kitty {
-            queue_kitty_pieces(mut pending, image, draw, rect, buffer.overlay_rects)
-        } else {
-            if image.cells is .Some(cells) && hash_region(buffer, rect) != cells { continue }
-            if !image_hidden_by_overlays(rect, buffer.overlay_rects) { pending.push(draw) }
-        }
+        let covered = (image.cells is .Some(cells) && hash_region(buffer, rect) != cells)
+            || image_hidden_by_overlays(rect, buffer.overlay_rects)
+        if !covered { pending.push(PendingDraw { staged: index, placement: image_placement(image.raster, rect, StagedImage.crop(image)) }) }
     }
-    for draw in pending { visible.push((draw.id, draw.placement_id)) }
-    images.stage.pending.append_move(move pending)
-    visible.sort()
-    let changed = visible != images.visible_ids
-    images.visible_ids = move visible
-    changed
+    let gone = images.shown.drawn.any { old => !pending.any({ draw => draw.placement == old }) }
+    images.shown.pending = move pending
+    gone
 }
 
+/// The sequences for everything that changed since the last frame. `force` sends all of it, for a screen that was
+/// written anew.
 pub fn ImageRuntime.graphics_payload(mut images: ImageRuntime, force: bool) -> str {
     if !images.stage.frame_open { return "" }
-    let (payload, next) = plan_graphics_output(mut images, force)
-    images.placed = move next
-    payload
-}
-
-// Keep the previous placements until the terminal acknowledges delivery.
-priv fn plan_graphics_output(
-    mut images: ImageRuntime,
-    force: bool
-) -> (str, Map<(u32, u32), ImagePlacement>) {
     images.stage.frame_open = false
-    let pending = std.mem.take(mut images.stage.pending)
+    images.shown.count += 1
     let out = ""
-    let next: Map<(u32, u32), ImagePlacement> = []
-    // On forced redraw the old IDs must be deleted before any new upload.
-    if force {
-        retire_placements(mut images, next, true, mut out)
-    }
-    for draw in pending {
-        let key = (draw.id, draw.placement_id)
-        let placement = ImagePlacement {
-            x: draw.x, y: draw.y, cols: draw.cols, rows: draw.rows, signature: draw.signature,
-            protocol: draw.protocol, source: draw.source, placement_id: draw.placement_id
+    if force { ImageRuntime.forget_sent(mut images, mut out) }
+    for i in 0..images.stage.staged.len() {
+        let raster = images.stage.staged[i].raster
+        let .Some((cols, rows)) = raster.in_text else { continue }
+        let (id, missing) = images.shown.use_image(raster)
+        if missing && ImageRuntime.send_pixels(images, id, i, mut out) {
+            out.push(ImageRuntime.wrap(images, kitty_place_in_text(id, cols, rows)))
         }
-        let unchanged = !force && images.placed.lookup(key) == .Some(placement)
-        emit_image_draw(mut images, draw, unchanged, mut out)
-        next.insert(key, placement)
     }
-    if !force { retire_placements(mut images, next, false, mut out) }
+
+    let placed: Map<(u32, u32), ImagePlacement> = []
+    let drawn: Vec<ImagePlacement> = []
+    let copies: Map<u32, u32> = []
+    for draw in std.mem.take(mut images.shown.pending) {
+        let placement = draw.placement
+        let move_cursor = "\x1b[${placement.y.to_u32() + 1};${placement.x.to_u32() + 1}H"
+        if placement.raster.protocol != .Kitty {
+            if !images.shown.drawn.contains(placement) {
+                let bitmap = encode_bitmap(images.store, images.stage.staged[draw.staged], placement)
+                out.push(move_cursor)
+                out.push(ImageRuntime.wrap(images, bitmap))
+            }
+            drawn.push(placement)
+            continue
+        }
+        let (id, missing) = images.shown.use_image(placement.raster)
+        if missing { let _ = ImageRuntime.send_pixels(images, id, draw.staged, mut out) }
+        let copy = (copies.lookup(id) ?? 0) + 1
+        copies.insert(id, copy)
+        if images.shown.placed.lookup((id, copy)) != .Some(placement) {
+            out.push(move_cursor)
+            out.push(ImageRuntime.wrap(images, kitty_place(id, copy, placement.cols, placement.rows, placement.source)))
+        }
+        placed.insert((id, copy), placement)
+    }
+    // Rust visits a HashMap here.
+    let old = images.shown.placed.keys()
+    old.sort()
+    for key in old {
+        if !placed.contains(key) { out.push(ImageRuntime.wrap(images, kitty_delete_placement(key.0, key.1))) }
+    }
+    images.shown.placed = move placed
+    images.shown.drawn = move drawn
+    ImageRuntime.free_terminal_memory(mut images, mut out)
     images.stage.staged.clear()
-    ImageRuntime.collect_pixels(mut images)
-    (move out, move next)
+    out
 }
 
-pub fn ImageRuntime.shutdown_sequence(images: ImageRuntime) -> str {
-    let kitty = TerminalHints.prefer_kitty(images.hints) || images.probe.kitty
-    for placed in images.placed.values_view() {
-        if placed.protocol == .Kitty { kitty = true }
+/// Deletes every picture and forgets that the terminal ever had it.
+pub fn ImageRuntime.forget_sent(mut images: ImageRuntime, mut out: str) {
+    if images.shown.unsure { out.push(ImageRuntime.wrap(images, kitty_delete_all())) }
+    images.shown.unsure = false
+    for raster in images.shown.resident.keys() {
+        let assert .Some(resident) = images.shown.resident.lookup(raster)
+        if resident.pixels != .Missing { out.push(ImageRuntime.wrap(images, kitty_delete_image(resident.id))) }
+        // Cells on the screen still name these.
+        if raster.in_text.is_some() && images.stage.staged.any({ image => image.raster == raster }) {
+            resident.pixels = .Missing
+            images.shown.resident.insert(raster, resident)
+        } else { let _ = images.shown.resident.remove(raster) }
     }
-    if kitty { wrap_protocol(images.hints.tmux, kitty_delete_all()) } else { "" }
+    images.shown.placed.clear()
+    images.shown.drawn.clear()
 }
 
-/// Reads and decodes right away, as in Rust, so that a changed picture shows with the next paint.
-pub fn ImageRuntime.ensure_local(
-    mut images: ImageRuntime,
-    path: str
-) needs { ImageFiles } {
-    if images.checked.get_cloned(path) == .Some(images.paint_number) { return }
-    images.checked.insert(path.clone(), images.paint_number)
-    images.disk_checks += 1
-    let meta = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
-    let modified: Option<(i64, u32)> = .None
-    let len: u64 = 0
-    if meta is .Ok(stat) {
-        let ns = stat.modified.ns
-        modified = .Some((ns / 1_000_000_000, (ns % 1_000_000_000).to_u32()))
-        len = stat.len
+/// Sends pictures that text cells show once more. tmux drops what a window sends while another one is in front.
+pub fn ImageRuntime.resend_in_text(mut images: ImageRuntime) {
+    images.shown.resident.for_each_mut { raster, resident =>
+        if raster.in_text.is_some() && resident.pixels == .Sent { resident.pixels = .Uncertain }
     }
-    if images.local.get_view(path) is .Some(slot) {
-        if meta.is_ok() && slot.modified == modified && slot.len == len { return }
-        if meta.is_err() && slot.result is .Some(.Err(_)) && slot.len == 0 { return }
-        images.retired = true
-    }
-    let result: Result<PixelId, str> = match meta {
-        .Err(e) if e.kind == .NotFound => .Err("not found"),
-        .Err(_) => .Err("unreadable"),
-        .Ok(stat) if stat.kind != .File => .Err("not a file"),
-        .Ok(_) if len > MAX_IMAGE_BYTES => .Err("too large"),
-        .Ok(_) => load_local_pixels(mut images, path),
-    }
-    images.local.insert(path.clone(), LocalSlot { modified, len, result: .Some(move result) })
-    images.epoch = images.epoch.wrapping_add(1)
-    ImageRuntime.collect_pixels(mut images)
 }
 
-/// Without a host, which only the main loop has, the picture fails with "download unavailable".
-pub fn ImageRuntime.ensure_remote(mut images: ImageRuntime, move url: str, host: Option<view ImageHost>) {
-    if images.remote.contains(url) || images.inflight.contains(url) { return }
-    let .Some(worker) = host else {
-        images.remote.insert(move url, .Failed("download unavailable"))
-        return
-    }
-    images.next_request += 1
-    if !ImageHost.submit(worker, images.next_request, url.clone()) {
-        images.deferred.insert(move url, true)
-        return
-    }
-    let _ = images.deferred.remove(url)
-    images.inflight.insert(url.clone(), images.next_request)
-    images.remote.insert(move url, .Loading)
-}
-
-pub fn ImageRuntime.pixels_for(
-    images: ImageRuntime,
-    source: ImageSource
-) -> (Option<PixelId>, Option<str>) {
-    match source {
-        .Local(path) => {
-            if images.local.get_view(path) is .Some(slot) {
-                if slot.result is .Some(.Ok(id)) { return (.Some(id), .None) }
-                if slot.result is .Some(.Err(note)) { return (.None, .Some(note.clone())) }
-            }
-            (.None, .Some("unreadable"))
+pub fn ImageRuntime.free_terminal_memory(mut images: ImageRuntime, mut out: str) {
+    let used: u64 = 0
+    images.shown.resident.for_each { raster, _ => used += ImageRaster.bytes(raster) }
+    while used > images.shown.budget {
+        let oldest: Option<(ImageRaster, ResidentImage)> = .None
+        images.shown.resident.for_each { raster, resident =>
+            if resident.last_used == images.shown.count { return }
+            if oldest is .Some(old) && old.1.last_used <= resident.last_used { return }
+            oldest = .Some((raster, resident))
         }
-        .Remote(url) => {
-            if images.remote.get_view(url) is .Some(slot) {
-                if slot is .Ready(id) { return (.Some(id), .None) }
-                if slot is .Failed(note) { return (.None, .Some(note.clone())) }
-            }
-            (.None, .Some("loading"))
-        }
+        let .Some((raster, resident)) = oldest else { return }
+        let _ = images.shown.resident.remove(raster)
+        out.push(ImageRuntime.wrap(images, kitty_delete_image(resident.id)))
+        used -= ImageRaster.bytes(raster)
     }
 }
 
-pub fn ImageStage.id_for(mut stage: ImageStage, buffer: red.text.buffer.BufferId, line: u64) -> u32 {
-    let key = (buffer, line)
-    if stage.ids.lookup(key) is .Some(id) { return id }
-    stage.next_id = std.num.max(stage.next_id.wrapping_add(1), 1)
-    stage.ids.insert(key, stage.next_id)
-    stage.next_id
+/// Returns whether the pixels were there. The store keeps what a frame shows, so they are.
+pub fn ImageRuntime.send_pixels(images: ImageRuntime, id: u32, staged: u64, mut out: str) -> bool {
+    let image: view StagedImage = images.stage.staged[staged]
+    let .Some(pixels) = ImageStore.pixels(images.store, image.picture) else { return false }
+    let (width, height) = (image.raster.width, image.raster.height)
+    out.push(ImageRuntime.wrap(images, kitty_transmit(id, resample_rgba(pixels, width, height), width, height)))
+    true
 }
 
-priv fn remote_slot(mut images: ImageRuntime, move result: Result<DecodedImage, Error>) -> RemoteSlot {
-    match move result {
-        .Ok(image) => .Ready(store_image_pixels(mut images, move image)),
-        .Err(error) => .Failed(error.message.clone()),
+pub fn ImageRuntime.wrap(images: ImageRuntime, sequence: str) -> str {
+    Detection.wrap(images.terminal, sequence)
+}
+
+/// Whether the terminal still shows something that only the output of pictures can remove.
+pub fn ShownImages.is_on_screen(shown: ShownImages) -> bool {
+    !shown.placed.is_empty() || !shown.drawn.is_empty() || shown.unsure
+}
+
+/// The number of a picture in the terminal, which it keeps while it is in use.
+pub fn ShownImages.image_id(mut shown: ShownImages, raster: ImageRaster) -> u32 {
+    if shown.resident.lookup(raster) is .Some(resident) { return resident.id }
+    shown.next_id = std.num.max((shown.next_id + 1) & IMAGE_ID_MASK, 1)
+    shown.resident.insert(raster, ResidentImage { id: shown.next_id, pixels: .Missing, last_used: 0 })
+    shown.next_id
+}
+
+/// The number of a picture that this frame shows, and whether its pixels have to be sent.
+pub fn ShownImages.use_image(mut shown: ShownImages, raster: ImageRaster) -> (u32, bool) {
+    let id = shown.image_id(raster)
+    let missing = false
+    let count = shown.count
+    let _ = shown.resident.modify(raster) { resident =>
+        missing = resident.pixels != .Sent
+        resident.pixels = .Sent
+        resident.last_used = count
     }
+    (id, missing)
 }
 
-priv fn load_local_pixels(mut images: ImageRuntime, path: str) -> Result<PixelId, str> needs { ImageFiles } {
-    let bytes = read_local_image(path) catch { e => return .Err(e.message.clone()) }
-    let image = decode_image_bytes(bytes) catch { e => return .Err(e.message.clone()) }
-    image.pixel_hash = .Some(image_pixel_hash(image))
-    .Ok(store_image_pixels(mut images, move image))
+pub fn ImageRaster.bytes(raster: ImageRaster) -> u64 {
+    raster.width.to_u64() * raster.height.to_u64() * 4
 }
 
-priv fn staged_rect(image: StagedImage) -> red.ui.ScreenRect {
+pub fn StagedImage.rect(image: StagedImage) -> red.ui.ScreenRect {
     .{ x: image.x.to_u64(), y: image.y.to_u64(), width: image.cols.to_u64(), height: image.rows.to_u64() }
 }
 
-// Kitty images sit above cells, so a popup has to split the placement.
+/// The part of the raster that the visible rows show.
+pub fn StagedImage.crop(image: StagedImage) -> Option<KittySourceRect> {
+    kitty_source_rect(image.raster.width, image.raster.height, image.total_rows, image.first_index, image.rows)
+}
+
+// Some terminals draw Kitty pictures above cells, so a popup can't cover them with a background color. Split the
+// placement instead.
 priv fn queue_kitty_pieces(
     mut pending: Vec<PendingDraw>,
+    staged: u64,
     image: StagedImage,
-    draw: PendingDraw,
     rect: red.ui.ScreenRect,
     overlays: [red.ui.ScreenRect]
 ) {
+    let base = StagedImage.crop(image) ?? KittySourceRect { x: 0, y: 0, w: image.raster.width, h: image.raster.height }
     let pieces = uncovered_cell_rects(rect, overlays)
     pieces.sort_by { a, b => if a.y == b.y { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
-    let full = pieces.len() == 1 && pieces[0] == rect
-    let w = if image.pixel_w == 0 { std.num.max(image.cols, 1).to_u32() } else { image.pixel_w }
-    let h = if image.pixel_h == 0 { std.num.max(image.rows, 1).to_u32() } else { image.pixel_h }
-    let base = image.source ?? KittySourceRect { x: 0, y: 0, w, h }
-    for i in 0..pieces.len() {
-        let piece = pieces[i]
-        pending.push(PendingDraw {
-            placement_id: if full { 1 } else { i.to_u32() + 2 },
-            x: placement_cell(piece.x), y: placement_cell(piece.y),
-            cols: placement_cell(piece.width), rows: placement_cell(piece.height),
-            source: source_for_piece(rect, piece, base, h), ..draw
-        })
+    for piece in pieces {
+        let source = source_for_piece(rect, piece, base, image.raster.height)
+        pending.push(PendingDraw { staged, placement: image_placement(image.raster, piece, source) })
+    }
+}
+
+priv fn image_placement(raster: ImageRaster, rect: red.ui.ScreenRect, source: Option<KittySourceRect>) -> ImagePlacement {
+    ImagePlacement {
+        raster, x: placement_cell(rect.x), y: placement_cell(rect.y),
+        cols: placement_cell(rect.width), rows: placement_cell(rect.height), source
     }
 }
 
@@ -224,45 +263,11 @@ priv fn placement_cell(value: u64) -> u16 {
     std.num.min(value, std.u16.MAX.to_u64()).to_u16()
 }
 
-priv fn emit_image_draw(mut images: ImageRuntime, draw: PendingDraw, unchanged: bool, mut out: str) {
-    let kitty = draw.protocol == .Kitty
-    let upload = kitty && images.transmitted.lookup(draw.id) != .Some(draw.signature)
-    if unchanged && !upload { return }
-    if upload {
-        out.push(encoded_draw(images, draw))
-        images.transmitted.insert(draw.id, draw.signature)
-    }
-    out.push("\x1b[${draw.y.wrapping_add(1)};${draw.x.wrapping_add(1)}H")
-    if kitty {
-        let place = kitty_place(draw.id, draw.placement_id, draw.cols, draw.rows, draw.source)
-        out.push(wrap_protocol(images.hints.tmux, place))
-    } else {
-        out.push(encoded_draw(images, draw))
-    }
-}
-
-priv fn encoded_draw(images: ImageRuntime, draw: PendingDraw) -> str {
-    let staged: view StagedImage = images.stage.staged[draw.staged_index]
-    let payload = if staged.decoded is .Some(id) {
-        StagedImage.encode_pixels(staged, ImageRuntime.decoded(images, id))
-    } else { staged.payload.clone() }
-    if images.hints.tmux { tmux_passthrough(payload) } else { move payload }
-}
-
-// Rust visits a HashMap here. Sort deletes by image and placement ID.
-priv fn retire_placements(
-    mut images: ImageRuntime,
-    next: Map<(u32, u32), ImagePlacement>,
-    force: bool,
-    mut out: str
-) {
-    let keys = images.placed.keys()
-    keys.sort()
-    for key in keys {
-        if next.contains(key) { continue }
-        let assert .Some(placed) = images.placed.lookup(key)
-        if placed.protocol != .Kitty { continue }
-        out.push(wrap_protocol(images.hints.tmux, kitty_delete_placement(key.0, key.1)))
-        if force { let _ = images.transmitted.remove(key.0) }
-    }
+/// iTerm2 and Sixel have no source rectangle, so the bitmap itself is cropped.
+priv fn encode_bitmap(store: ImageStore, image: StagedImage, placement: ImagePlacement) -> str {
+    let .Some(pixels) = ImageStore.pixels(store, image.picture) else { return "" }
+    let (width, height) = (image.raster.width, image.raster.height)
+    let (w, h, cropped) = crop_rgba(resample_rgba(pixels, width, height), width, height, placement.source)
+    if image.raster.protocol == .Iterm2 { return iterm_transmit(cropped, w, h, placement.cols, placement.rows) }
+    encode_sixel(cropped, w.to_u64(), h.to_u64())
 }

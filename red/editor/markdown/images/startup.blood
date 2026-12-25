@@ -2,95 +2,58 @@
 // Ask about pictures before the keyboard, and give what was typed meanwhile back to the reader.
 namespace red.editor
 
-/// Returns the answers together with whatever was typed or pasted meanwhile, see `typed_bytes`.
-pub fn read_graphics_probe(query: str) -> Vec<u8> needs { tty.InputServices, std.sys.Stdio } {
+/// A later answer would look like typed text, so a slow connection gets this long. Only a terminal that never answers takes
+/// all of it.
+priv const ASKING_LIMIT_MS: u64 = 500
+
+/// Returns the answers together with whatever was typed or pasted meanwhile, see `TerminalReply.typed`.
+pub fn ask_about_graphics(questions: str) -> TerminalReply needs { tty.InputServices, std.sys.Stdio } {
     // What comes through a pipe is nobody's typing, and the answers don't come there either.
-    if !(std.os.target() is .Linux | .MacOs) || !is_terminal_input() { return [] }
-    if (try std.sys.Stdio.write_out(query)).is_err() { return [] }
-    if query.ends_with(DA1_QUERY) { return read_probe_response(START_TIMEOUT_MS, { reply => has_last_answer(reply) }) }
-    read_probe_response(PROBE_TIMEOUT_MS, { _ => false })
+    if !(std.os.target() is .Linux | .MacOs) || !is_terminal_input() { return TerminalReply.default() }
+    if (try std.sys.Stdio.write_out(questions)).is_err() { return TerminalReply.default() }
+    read_reply(ASKING_LIMIT_MS)
 }
 
-/// Every terminal answers DA1, and in order, so a second one at the end shows that nothing more comes. Not all of them
-/// know the question before it. tmux may drop what's meant for the terminal around it, and then nobody answers.
-priv fn start_query(tmux: bool) -> str {
-    let query = probe_query(tmux)
-    if !tmux { query.push(DA1_QUERY) }
-    query
-}
-
-priv fn has_last_answer(reply: [u8]) -> bool {
-    let answers: u64 = 0
-    let at: u64 = 0
-    while at < reply.len() {
-        let end = probe_reply_end(reply[at..])
-        if end > 0 && reply[at..].starts_with(b"\x1b[?") { answers += 1 }
-        at += std.num.max(end, 1)
+/// What was typed, one read after the other. So Esc and a key after it don't become that key with Alt.
+pub fn TerminalReply.typed(reply: TerminalReply) -> Vec<Vec<u8>> {
+    let answered = read_answers(reply.bytes, reply.ends)
+    let reads: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for end in answered.typed_ends {
+        reads.push(answered.typed[start..end].to_vec())
+        start = end
     }
-    answers >= 2
+    if start < answered.typed.len() { reads.push(answered.typed[start..].to_vec()) }
+    reads
 }
 
 priv fn enter_picture_terminal(
     mut editor: Editor
-) needs { Terminal, std.sys.Env, std.os.Libc } fails { Error } {
+) needs { Terminal, std.sys.Env, std.sys.Fs, std.os.Libc, red.system.children.Native } fails { Error } {
+    let ancestors = red.system.children.lineage(std.os.current_pid())
+    let terminal = Detection.new(ancestors, { name => std.sys.Env.var(name) })
     if editor.settings.config.markdown_images != .Off {
-        let hints = interactive_image_hints()
-        let reply: Vec<u8> = []
-        let query = start_query(hints.tmux)
-        if Terminal.enter_graphics(query, mut reply)? is .Some(protocol) {
+        let asks = Detection.can_be_asked(terminal, std.sys.Env.var("TERM") ?? "")
+        let reply = TerminalReply.default()
+        if Terminal.enter_graphics(if asks { terminal_questions() } else { "" }, mut reply)? is .Some(protocol) {
             editor.screen.output.keyboard_protocol = protocol
             editor.screen.output.terminal_active = true
             set_terminal_appearance(mut editor.themes, mut editor.dialogs, .None)
             invalidate_terminal_render_state(mut editor.screen, mut editor.changes)
 
-            let images = ImageRuntime.new(move hints)
-            let probe = parse_probe_response(reply)
-            let fallback: Option<(u16, u16)> = if probe.cell_width == 0 || probe.cell_height == 0 { ioctl_cell_pixels() } else { .None }
-            apply_image_probe(mut images, probe, fallback)
-            images.epoch += 1
+            let images = ImageRuntime.new(move terminal)
+            let answers = read_answers(reply.bytes, []).answers
+            ImageRuntime.take_answers(mut images, answers, asks, ioctl_cell_pixels())
+            images.shown.next_id = Detection.image_ids_after(images.terminal)
+            Detection.ask_viewers(mut images.terminal)
+            images.changes += 1
             editor.markdown.images = .Some(Box.new(move images))
             return
         }
     }
+    // Pictures can be turned on later.
+    let images = ImageRuntime.new(move terminal)
+    images.shown.next_id = Detection.image_ids_after(images.terminal)
+    editor.markdown.images = .Some(Box.new(move images))
     reenter_terminal(mut editor.screen, mut editor.themes, mut editor.dialogs, mut editor.changes)?
-}
-
-priv fn interactive_image_hints() -> TerminalHints needs { std.sys.Env } {
-    let vars: Map<str, str> = []
-    for key in ["TERM", "TERM_PROGRAM", "LC_TERMINAL", "COLORTERM", "KITTY_WINDOW_ID",
-        "WEZTERM_EXECUTABLE", "GHOSTTY_RESOURCES_DIR", "KONSOLE_VERSION", "WT_SESSION",
-        "WT_PROFILE_ID", "TMUX", "HERDR_ENV", "ZELLIJ", "ZELLIJ_SESSION_NAME", "STY"] {
-        if std.sys.Env.var(key) is .Some(value) { vars.insert(key.clone(), move value) }
-    }
-    TerminalHints.from_env({ key => vars.lookup(key) })
-}
-
-/// What's left of `read_graphics_probe` without the answers.
-pub fn typed_bytes(reply: [u8]) -> Vec<u8> {
-    let typed: Vec<u8> = []
-    let at: u64 = 0
-    while at < reply.len() {
-        let end = probe_reply_end(reply[at..])
-        if end == 0 {
-            typed.push(reply[at])
-            at += 1
-        } else { at += end }
-    }
-    typed
-}
-
-// Consume only answers to our three queries. Cursor keys also start with CSI.
-priv fn probe_reply_end(bytes: [u8]) -> u64 {
-    if bytes.starts_with(b"\x1b_Gi=31;") {
-        let end = bytes.find(3, bytes.len(), b"\x1b\\")
-        if end < bytes.len() { return end + 2 }
-    }
-    let device = bytes.starts_with(b"\x1b[?")
-    if !device && !bytes.starts_with(b"\x1b[6;") { return 0 }
-    let terminator: u8 = if device { 'c' } else { 't' }
-    for i in 3..bytes.len() {
-        if bytes[i] == terminator { return i + 1 }
-        if bytes[i] != ';' && !std.text.is_ascii_digit(bytes[i]) { break }
-    }
-    0
 }
