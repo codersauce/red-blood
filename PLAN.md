@@ -217,7 +217,7 @@ red has a test that keeps its lower layers from using higher ones. In Blood, eac
 Overflow or a bad index ends a Blood program with exit status 101, and none of our clean-up code runs. Blood still puts the terminal back to normal and prints a text we registered in advance (checked).
 
 - **Journal.** Only the text buffer can change text, so its list of edits (improvement 1) has every change: each edit, each finished undo step, every undo and redo, and a switch to another branch of the undo tree. Opening, reloading, renaming, saving and closing a buffer get a record too. Previews and directory lists don't, because they hold no work.
-- **Writing it.** After each action, the editor appends the new records to a file next to the session's snapshots, readable only by you, like red's session files. A record takes about 2 µs to write and survives a crash of the editor (checked). This is new code: `red/session/journal/` with `record`, `append`, `read`, `trim` and `set_aside`, plus `red/editor/session/replay_journal`.
+- **Writing it.** After each action, the editor appends the new records to a file next to the session's snapshots, readable only by you, like red's session files. A record takes about 2 µs to write and survives a crash of the editor (checked). Whether the session's folder is still at its place gets checked at most every 0.1 seconds, because that takes much longer than writing. This is new code: `red/session/journal/` with `record`, `append`, `read`, `trim` and `set_aside`, plus `red/editor/session/replay_journal`.
 - **Snapshots** stay as they are in red: every five seconds, two generations, session schema 2. Each one notes its place in the journal, and older journal parts are removed once two good snapshots cover them. If nothing changed, none gets written (improvement 28). One thing is new: the first one gets written in the background as soon as the files are open, not after five seconds, so there's always one to go back to.
 - **Power cuts.** Forcing data to disk takes about 4 ms, too slow for every key, so it happens along with the snapshot. Losing power can cost up to five seconds of work, as in Rust red.
 - **Resuming.** `red --resume` loads the newest good snapshot and repeats the journal's records on top of it. It ignores a half-written last record. If a file changed on disk in the meantime, it warns, as red does today.
@@ -771,6 +771,8 @@ Each phase adds what it finds.
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
 - Searching for a raw byte, such as `(?-u:\xFF)`, finds nothing. Rust red shows an error.
 - The cursor treats a few characters differently (checked). Blood and Rust agree on what counts as one character, except for 57 unassigned characters, and in broken Hindi or similar text, where a vowel-killing sign has no letter before it.
+- `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
+- Quitting during `:update` also stops the update. It either hasn't touched the installed program by then or has already replaced it. In Rust red the update goes on after red has ended.
 
 From steps 3a and 3b:
 

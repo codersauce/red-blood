@@ -205,6 +205,12 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
 - **The port** notices the undo and goes on.
 
+### red 0.17.0: `--self-check` passes with an unreadable theme
+
+- **Where:** `bundled_theme_files` in `src/assets.rs:327` leaves out a built-in theme that isn't valid UTF-8, and `src/self_check.rs` only looks at the files it gets.
+- **What happens:** a release with such a file would pass its own check, and the theme would be missing. No theme is damaged today. Read in the code by Ada, not tried.
+- **The port** does the same.
+
 ### red 0.17.0: a lesson of Learn Red swallows what other parts of red still had to do
 
 Read in the code by Ada, not tried in red.
