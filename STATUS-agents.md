@@ -30,7 +30,7 @@ On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, with `main` d5
 
 The limit is 16 ms. In the last case red searches the whole text for each request after every edit, as Rust red does. Rust red isn't measured. If it ever matters, one search per pause in typing would do.
 
-**Next:** the live test with the real programs, which needs the user's OK. Until that has passed, red says "Not ported yet: agents" at the start.
+**Next:** connect Claude Code's own question about trust, then the rest of the live test. Until that has passed, red says "Not ported yet: agents" at the start.
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -73,15 +73,33 @@ Since 15:05, red's release has priority on this Mac again. No big builds, `check
    - `tools/check-sessions .blood/check-editor/red --only leave_and_return client_killed client_ended_from_outside stop owner_killed quit_ends_the_session owner_killed_and_started_again`
 3. Send Port core the commit for PR 30, and Port speed the same one for its scenarios. Port core runs both tools completely on PR 30.
 
-## Waits for the user: the live test
+## The live test with the real programs
 
-The last step of the phase (`PLAN.md`: "both real programs finish a task in a live test"). Not started. The plan:
+Approved by the user on 2026-12-25, with limits: no changes to logins or settings, low effort, a throwaway project. Run with the finished program of 7150ccc7, in a real terminal of 150 by 40.
 
-- The finished port in a new Git folder with two small files under `.blood/`, once with Codex and once with Claude Code. red gets settings and a folder for sessions of its own.
-- With each: a task in the agent pane that changes one file while the other has unsaved text, a question about it, and quitting and going on with the conversation. With Codex also an inline request, a crash with `--resume` afterwards, and a commit message. Inline requests need Codex. About ten short prompts in all.
-- **It uses the user's accounts.** Both programs run with the real home folder, because they find their logins there. I neither read nor copy those.
-- **What stays behind in `~/.codex` and `~/.claude`:** the conversations of the test, written by the programs themselves. Both may also record the test folder as trusted, Codex in its settings and Claude Code after its own question. red itself reads Claude Code's file to see whether the folder is trusted.
-- I only stop processes that the test started, by their ID, and keep nothing from the home folder in recordings.
+**Codex (0.180.0-alpha.8, default model, low effort, `native_codex = false`): finished its task.** Eight messages in the pane and two inline requests.
+
+| What | Result |
+|---|---|
+| Choose model and effort | Works, for this conversation only |
+| A question | Right answer, nothing changed |
+| An edit to a saved file | Only the one line changed, and saved |
+| An edit beside unsaved text | red asks first. "Apply, keep unsaved": the change is in the buffer, the file on disk stays the same |
+| Stopping an answer | "Stopped at your request" within a moment, the text so far stays |
+| An inline request that doesn't fit its lines | "Needs a broader edit", nothing changed |
+| An inline request that fits | Applied to the buffer, with its note |
+| `kill -9`, then `red --resume` | Unsaved text, both changes, the note and the conversation are back. No program was left behind |
+| Going on with the conversation | Codex still knew its first story |
+| `:wqa` | Clean exit, both programs ended |
+
+Not tested: native Codex, which is the default. It asks for trust, and Codex may keep that in its settings.
+
+**Claude Code (2.1.358): not finished.** `--agent-check`, the model list and the effort work. The first prompt was refused: "Claude Code has not trusted this workspace. No prompt was sent." That's right as such, but it showed a gap:
+
+- **Missing in the port:** Rust red leaves the terminal to `claude /exit` when a folder isn't trusted yet, so that Claude Code asks its own question (`start_interactive_agent` in `src/editor/agent_trust.rs`). `ClaudeLaunch.trust_command` is ported and tested, but the editor never calls it. Until that's repaired, a new folder has to be trusted by running `claude` there once.
+- **Waits for the user:** answering that question saves the test folder as trusted in Claude Code's settings.
+
+"Agents" stays in `later.blood` until both programs have finished their task.
 
 ## The split
 
