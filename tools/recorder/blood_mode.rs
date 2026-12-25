@@ -1,4 +1,4 @@
-//! What `:blood` computes, for `red/editor/blood_mode/fixtures/spills.jsonl`. `record-blood` puts this at
+//! What `:blood` computes, for `red/blood_mode/fixtures/spills.jsonl`. `record-blood` puts this at
 //! src/editor/blood_mode/recorder.rs of red 98d2961a6, where it can see the private parts.
 //!
 //! A spill grows apart after the smallest rounding difference, and math libraries round differently. So a sample holds the
@@ -54,7 +54,7 @@ fn page(width: usize, height: usize, style: &Style) -> RenderBuffer {
 fn motion(name: &str, size: (usize, usize), heart: (usize, usize), old: &Style, returning: bool) -> Value {
     let (before, mut live) = (page(size.0, size.1, old), page(size.0, size.1, &BLOOD_PAGE));
     let start = Instant::now();
-    let mut motion = Motion::new(before, *old, heart, returning, start);
+    let mut motion = Motion::new(before, old.clone(), heart, returning, start);
     let first = json!({"state": state(&motion), "absorbs": all_bits(motion.absorbs.iter().copied()),
         "heart": all_bits([motion.heart.0, motion.heart.1])});
     let kept = [ScreenRect { x: 1, y: 1, width: 2, height: 1 }];
