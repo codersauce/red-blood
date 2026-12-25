@@ -2,9 +2,13 @@
 
 On branch `phase-7-patterns` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing yet. N20, N18 and N10 are on `main` with PR 23.
+**Ready to merge: 203bb763,** W7 and W15 from `CATCHUP.md`, on top of `main` with PR 26.
 
-**What I'm on:** the rows of `CATCHUP.md` that belong to plugins. W7 (a slow text pattern gets stopped) and W15 (the Git plugin's commit message, and who may close a scratch buffer) are done and get their last checks.
+- **W7:** a slow text pattern of a plugin gets stopped after about 0.1 seconds. Before, it could freeze the editor.
+- **W15:** a plugin can only close a scratch buffer that it opened itself, and "Submit Git message" never commits the text of another file.
+- **Checked here:** `blood check` and lint, 400 tests of the touched folders (one ran into its time limit under load and passed alone), all of `tools/check-editor` and `tools/check-sessions` before the merge with PR 26. The CI hasn't run for this branch.
+
+**What I'm on:** nothing else from `CATCHUP.md` right now. The newer `lsp_symbols.lua` isn't taken over yet: whoever does it adds it to `TAKEN` in `tools/recorder/record-author` and runs that with `--newer`.
 
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
