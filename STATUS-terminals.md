@@ -7,7 +7,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 - **Linux:** the user said tomorrow morning (2026-12-26), before `merge-32`. Port core pushes `terminals-linux` (90867188) then and tells me. Don't change that branch without telling Port core the commit. Afterwards the table in section 7 of `TERMINALS.md` gets filled.
 - **Running:** `terminal-programs` by Ada, the bodies of area C. `tools/codex-job` keeps the replies in `.jobs/terminal-programs`, and the code comes on `job/terminal-programs`.
 - **Next:** review area C line by line against `session.rs`, then a second review by Ada with fresh eyes, because it ends programs. Its Linux half needs a run in the CI.
-- **Waiting for the user:** a command that a Codex rule forbids can become a question when a later check fails (`BUGS.md`). The port does the same as Rust red until the user decides.
+- **Waiting for a commit:** a line with a command that a Codex rule forbids gets refused at once, also when another check fails (the user's decision of 2026-12-25, `BUGS.md`). Rust red gets the same fix before 0.18. When the session that gave the job names the commit, take the behavior and the tests from there, and record the affected decisions again in a commit of its own that gives this reason.
 
 | Area | State |
 |---|---|
@@ -16,6 +16,11 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 | C, programs | recorded, design merged (`red/terminal/programs/README.md`), bodies running |
 | H, what may run | done: `red/terminal/approval/`. The part that talks to Codex waits for the pin |
 | D to G, I, J | wait for the pin |
+
+**Differences from Rust red that stay:**
+
+- **No `HOME`:** without it and without `CODEX_HOME`, the port counts a command as not checked against the Codex rules, so it asks or refuses. Rust red looks the home up in the system's user list. The user's decision: the port keeps this, because it's on the safe side.
+- **A folder with rules whose path isn't UTF-8:** the port counts the command as not checked here too, because Blood's functions for listing a folder take text. Rust red reads the folder. Reported on 2026-12-25, after the decision about `HOME`.
 
 **Reaching the session that gave the job:** it reads the last message in this session's tab. Messages to it get held and expire, so end with what's needed.
 
