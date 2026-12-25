@@ -30,8 +30,8 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
 |---|---|---|---|---|
 | N10 | dcd769fe7 (#593), and 3e11bc81d (#588), part on signals | Red ends in order after `kill`, a closed window or Ctrl-C from outside, also if the terminal takes no more output. The port has the thread and the five seconds (R25). **Missing:** if it ends late, the terminal stays in raw mode. SIGINT from outside isn't watched. A second signal doesn't end the wait. `tools/check-editor` accepts the first one in `ended_from_outside` ("unread"), so the check has to get stricter, too. | `red/program_signals.blood`, `tools/check-editor` | Port plugins |
 | N11 | 9521de7c8 (#589) | One folder that can't be read no longer empties the file picker. Only the root decides whether the walk works. **Missing**, in both walkers. | `red/search/walk.blood`, `red/system/workspace_paths/discover.blood` | Port core, which asks Port agents about `walk.blood` |
-| N12 | 9521de7c8 (#589) | A setting of the user's own for one plugin keeps red's defaults for it and for the others, so the pickers for symbols work. A value of the wrong kind is reported (CFG102). **Missing.** | `red/config/user_values.blood`, `red/assets/bundled/plugins/lsp_symbols.lua` | Port core |
-| N13 | 9521de7c8 (#589) | Saving the layout of the status line keeps all comments. The port still loses the ones directly above `[statusline]`. | `red/editor/state/statusline_save.blood` | this session |
+| N12 | 9521de7c8 (#589) | A setting of the user's own for one plugin keeps red's defaults for it and for the others, so the pickers for symbols work. A value of the wrong kind is reported (CFG102). The first part is done, the second is W29. | `red/config/user_values.blood`, `red/assets/bundled/plugins/lsp_symbols.lua` | Port core |
+| N13 | 9521de7c8 (#589) | Saving the layout of the status line keeps all comments. Right already, see "Done". | `red/editor/state/statusline_save.blood` | this session |
 | N14 | 9521de7c8 (#589) | The current line keeps its background while suggestions or a preview are open. **Missing.** Can change shared recordings that draw such a list. | `red/editor/rendering/{content,overlays}.blood` | this session, or it waits for the pin |
 | N15 | 9521de7c8 (#589) | An emptied list of suggestions closes at the end of the word, so the next word gets a new one (`co; co`). To check. | `red/editor/completion/` | Port syntax |
 | N16 | 9521de7c8 (#589) | Wrong arguments for `:learn` and `:tutorial` show the usage. **Missing**, the port sets a text that's never drawn. | `red/editor/onboarding/learning.blood` | Port core |
@@ -53,9 +53,17 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
   - 28 agree with the port to the end.
   - 9 in `servers.jsonl` agree until new diagnostics clear a message, which is W4.
   - 7 in `copilot.jsonl` can't be compared yet, because my recorder can't play them. The port's first difference from the old answers is a Windows line ending in each (W13).
+- **By Port core** on 2026-12-25, on `next-core`, for its next PR:
+  - **N11** (dfe527bf). Only the two walks for paths had the mistake, the search in files was right. One difference stays: the newer red logs the folder that it skips, the port doesn't.
+  - **N12, first part** (26db3830): the pickers for symbols work with incomplete settings. The second part is W29.
+  - **N16** (d52ec7c0), **N17** (5d0f188f), **N19** (c65fd247) and **N23** (29089126). Ada reviewed N17 and N23.
+  - **N25** (4e73f930). My row was too harsh: the port kept complete keys. It lost a key, a letter or a paste that the wait cut in two. An answer after more than 60 ms landed in the text, a paste during the questions could run as commands, and `printf dd | red file` ran the piped text. `typed_at_start` in `tools/check-editor` checks all that.
+- **N13** on 2026-12-25, on `markdown-motions`. The port was right already: only the four values change. The test now has the newer red's spellings, too.
 - **N2 to N9** on 2026-12-24, on this branch. `red/fixtures/next/changes.jsonl` has 52 sessions for N2, N3 and N9. N3 can't be reached with keys in the port, because every way to copy a line goes through vimlet. N4 was a real gap: with `ab` saved and `ba` unsaved, an agent could undo the change without asking.
 
 ## Waits
+
+Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared recording, such as the palette entry of W4, stays on a branch of its own until the pin.
 
 | | Commit | What changes for the user | Port | Waits for |
 |---|---|---|---|---|
@@ -81,12 +89,14 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
 | W20 | 5f3015d7f, second part | Setting the same value again counts as a change, so another window's value doesn't win. The lock is named `.preferences.lock`, the port's `.preferences.json.red-lock`. **That matters at the release,** when both share a folder. | `red/onboarding/preferences/` | first, plugins |
 | W21 | 2a3dceae6 (#576), second part | A new client can attach right after the last one left. The port turns it away until it has noticed that the old one is gone. | `red/detach/server.blood:96` | first |
 | W22 | 18949dd0c (#577), second part | After a crash, starting the session again says that `red --resume` opens the unsaved work. The port keeps the text but says nothing. | `red/startup.blood` | first |
-| W23 | c8da97b04, second part | Folders from before red 0.17 have no lock. They get deleted after 30 days without a change. The port never deletes them. | `red/session/old_sessions.blood` | first, and the user: what happens to old folders is an open question before phase 11 |
+| W23 | c8da97b04, second part | Folders from before red 0.17 have no lock. They get deleted after 30 days without a change. The port never deletes them. | `red/session/old_sessions.blood` | done, on `main` since PR 22. The user decided it |
 | W24 | 8a688f711 (#584) | Pictures stay right across splits, scrolling and zoom, and when their file changes. Large ones are decoded in the background, with limited memory. | `red/editor/markdown/images/` | the pin. Then Port core |
 | W25 | fde925bf4 (#586) | Ctrl-V, or the path of a picture, attaches it to a message for the agent. | `red/agent/`, `red/providers/`, `red/editor/agent/` | the pin, agents |
 | W26 | 9ca8e4c1d (#587) | Terminals inside of red, for the agent and for the user: `Space t`, a `[terminal]` section, `:qa` apart from `:q`. | Port agents, nobody before the pin | the pin, agents |
 | W27 | 49ded77d3 (#595) | Sixel pictures keep their proportions, have the size of their cells, and don't scroll the screen. The port writes the old form. | `red/editor/markdown/images/sixel.blood` | the pin: `pictures.jsonl` has the old bytes. Then Port core |
 | W28 | 95317fb30 (#596) | The cursor stays visible next to comments, also if a comment leaves only one row. The port has the fix of `red-comments.patch`, but not the last part. | `red/editor/selection.blood`, `red/editor/scroll/wrapped.blood` | the pin: then `red-comments.patch` goes away and the walks get recorded again. Then this session |
+| W29 | 9521de7c8 (#589), second part of N12 | A plugin's settings are merged over red's defaults, a value of the wrong kind is reported (CFG102), and `picker.icons` is a known setting. **Finished** on the branch `pin-config` (7ae9d01d). | `red/config/` | the pin: it changes three recorded answers, settings 1583, files 32 and leftovers 10 |
+| W30 | 3e11bc81d (#588), rest of R27 | "Overwrite" compares the file again under the lock (`write_over`), so not even a few milliseconds stay open. The port checks right before it writes, but not under the lock. | `red/editor/file_watch/dialog.blood`, `red/system/save/`, `red/config/action/` | the pin, because of a new action. Then this session |
 
 ## Already right in the port
 
@@ -118,7 +128,7 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
 | R24 | 4821cc381 | Jump targets of inline edits could be wrong. | The port has a diff of its own. On `phase-10`, whose owner should confirm it. |
 | R25 | dcd769fe7 (#593) | After `kill`, red hung if the terminal took no more output. | `red/program_signals.blood`: a thread of its own ends red after five seconds. `ended_from_outside` in `tools/check-editor` checks it. The rest is N10. |
 | R26 | 3e11bc81d (#588) | A named pipe froze the editor. | `red/text/buffer/disk.blood` refuses it, `red/system/utils.blood` compares files without opening them. The words differ: "is a named pipe, not a file". The rest is N24. |
-| R27 | 3e11bc81d (#588) | "Overwrite" replaced a version that nobody saw. | `red/editor/file_watch/dialog.blood` asks again with the new difference. The newer red also says "The file changed again. Nothing was written; this is the new difference." |
+| R27 | 3e11bc81d (#588) | "Overwrite" replaced a version that nobody saw. | `red/editor/file_watch/dialog.blood` asks again with the new difference. A few milliseconds stay open, see W30. The newer red also says "The file changed again. Nothing was written; this is the new difference." |
 | R28 | 3e11bc81d (#588) | `:w ~bob/x` ended red. | `red/editor/save/write_tests.blood`. The rest is N23. |
 | R29 | 9521de7c8 (#589) | A start without a terminal left an empty session. | `red/program.blood` opens the terminal first (`BUGS.md`). |
 | R30 | 9521de7c8 (#589) | The message of a problem covered the label of a Markdown alert. | `drawn_line_end` in `red/editor/diagnostics/draw.blood`. |
