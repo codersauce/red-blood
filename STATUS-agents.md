@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-editor` in `~/code/red-port.agents`, on top of `main` with phase 11. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24, 22:15.
+On branch `phase-10-editor` in `~/code/red-port.agents`, on top of `main` with phase 11. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24, 21:56.
 
-**Ready to merge:** nothing yet. Part 9 is on `main` (PR 5). Part 10 is finished with its connection to the main loop, and another model is reviewing the connection. Then it becomes a PR.
+**Ready to merge:** the PR of `phase-10-editor` to `main`: part 10 and the connection to the main loop. `check` and `lint` pass on top of `main`, with the tests of the changed files, `tools/check-editor` and `tools/check-sessions`. The complete tests run in the CI.
 
 **Part 10, "Agents in the editor, part 2":**
 
