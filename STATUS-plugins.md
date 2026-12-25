@@ -2,13 +2,17 @@
 
 On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** the PR of `phase-7-programs`, once its CI run is green. It has `main` at 2fa8a593, so its run also covers PRs 14, 15 and 16. On this Mac check, lint, the tests of the changed packages, `check-editor`, `check-sessions` and all 357 plugin sessions pass. It brings:
+**Ready to merge:** nothing.
+
+**Merged into `main`:**
+
+PR #17 (ad8ba844), CI run 51724037856, all green:
 
 - **The review of how red handles requests from program plugins,** by a Claude agent that hadn't seen the code. Of its eight findings six are repaired: two crashes from huge numbers, typing that froze while large answers came in, programs that went on after a closed window, and missing limits. One is the same in Rust red on purpose (companions get red's whole environment, improvement 3), and stored values are Port catch-up's.
 - **Red ends in order after `kill`, a hangup or a closed window,** with a second review by Ada and its repairs.
 - **101 recorded cases of programs that go wrong:** 54 calls to the companion of a package, and 47 programs that a plugin starts itself. They showed four small mistakes in the errors of the port, now repaired. Three calls to companions differ on purpose, see "Decided overnight".
 
-**Merged into `main`:**
+Before that:
 
 - **PR #12** (9cac8209): what `red --resume` gives back to plugins (B28), and the four scenes for improvement 22.
 - **PR #8** (9c435c9c): the screens of the package manager and of the language tools, what plugins ask of language servers, `:plugin-status`, and the mode and cursor that plugins hear of after `o` and `O`. All 47 + 24 + 8 new recorded sessions match Rust red, with one exception for the system's own words, see "Decided overnight".
@@ -18,10 +22,9 @@ On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session own
 
 ## Files I'm changing
 
-Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`. Everything from PR #8 is on `main`, so its files are free again.
+Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`red/editor`:** `plugins/{program_limits,program_requests,notices,lifecycle}.blood`, `run_loop.blood` (`run_with_programs`), `interactive_turns.blood` (two lines), `session/snapshot.blood` (`finish_session_writes`)
-- **Elsewhere:** `red/plugin/{companion,process,rpc,panel,workspace}`, `red/program.blood`, `red/program_signals.blood` (new), `red/program_sessions.blood`, `red/onboarding/preferences/storage.blood` (`plugin_storage_bytes`), `tools/check-editor`, `tools/recorder/red_parts/plugins`
+Nothing at the moment. Everything from PR #17 is on `main`.
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
