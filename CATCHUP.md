@@ -1,6 +1,8 @@
 # Catching up with red
 
-What changed in Rust red from the pin, `a9af0d1f`, to `77c52609b`: 41 commits, and what each means for the port. As of 2026-12-24, with `main` at 9a1c43e2.
+What changed in Rust red from the pin, `a9af0d1f`, and what each change means for the port. The first 41 commits, up to `77c52609b`, are from 2026-12-24, with the port's `main` at 9a1c43e2. The next 11, up to `9ca8e4c1d` (#583 to #590, #593, #595, #596), are from 2026-12-25, with `main` at 7f274bb0. #591 (keys in Insert mode) and #592 (pictures in the conversation) aren't merged in red yet.
+
+**The next pin is the commit of red's next release.** Until then nothing gets prepared for another one, and what changes the answers of shared recordings waits for it.
 
 Some commits hold several changes, so there's one row per change. "Checked" names where I looked in the port. I read the code for this list before I ran anything. Since then N1 to N9 are done, with recordings from the newer red, see "Done". Where a row says "right", the recordings of the newer red still have to confirm it.
 
@@ -19,6 +21,29 @@ Some commits hold several changes, so there's one row per change. "Checked" name
 | N7 | 5648a32df, second part | A color such as `#+1+2+3` is invalid. The port accepts it, as the pin does, and its message for a wrong digit differs from the new one. | `red/theme/color.blood:215` | free |
 | N8 | 91fea2248, second part | Counting Git changes doesn't take Git's lock (`GIT_OPTIONAL_LOCKS=0`), so it can't get in the way of the user's own `git`. The next count is due two seconds after the last one ended. | `red/editor/directory/git_changes.blood` | free |
 | N9 | ee5bda74f (#575), second part | In a table with a split flag, each displayed character knows its own part of the source. The port doesn't crash there, but gives the leftover half the source of the whole piece. | `red/editor/markdown/tables/parse.blood:286` | free |
+
+### From the commits of 2026-12-25
+
+Found by reading both sides, nothing is played yet. "Missing" means that I saw the gap in the port's code. "To check" means that I haven't found the answer there.
+
+| | Commit | What changes for the user | Port | Owner |
+|---|---|---|---|---|
+| N10 | dcd769fe7 (#593), and 3e11bc81d (#588), part on signals | Red ends in order after `kill`, a closed window or Ctrl-C from outside, also if the terminal takes no more output. The port has the thread and the five seconds (R25). **Missing:** if it ends late, the terminal stays in raw mode. SIGINT from outside isn't watched. A second signal doesn't end the wait. `tools/check-editor` accepts the first one in `ended_from_outside` ("unread"), so the check has to get stricter, too. | `red/program_signals.blood`, `tools/check-editor` | plugins (PR 17) |
+| N11 | 9521de7c8 (#589) | One folder that can't be read no longer empties the file picker. Only the root decides whether the walk works. **Missing**, in both walkers. | `red/search/walk.blood`, `red/system/workspace_paths/discover.blood` | first |
+| N12 | 9521de7c8 (#589) | A setting of the user's own for one plugin keeps red's defaults for it and for the others, so the pickers for symbols work. A value of the wrong kind is reported (CFG102). **Missing.** | `red/config/user_values.blood`, `red/assets/bundled/plugins/lsp_symbols.lua` | first, plugins |
+| N13 | 9521de7c8 (#589) | Saving the layout of the status line keeps all comments. The port still loses the ones directly above `[statusline]`. | `red/editor/state/statusline_save.blood` | free |
+| N14 | 9521de7c8 (#589) | The current line keeps its background while suggestions or a preview are open. **Missing.** Can change shared recordings that draw such a list. | `red/editor/rendering/{content,overlays}.blood` | first |
+| N15 | 9521de7c8 (#589) | An emptied list of suggestions closes at the end of the word, so the next word gets a new one (`co; co`). To check. | `red/editor/completion/` | syntax |
+| N16 | 9521de7c8 (#589) | Wrong arguments for `:learn` and `:tutorial` show the usage. **Missing**, the port sets a text that's never drawn. | `red/editor/onboarding/learning.blood` | first |
+| N17 | 9521de7c8 (#589) | After `red --resume`, a file that another program changed is marked as changed. If it has no edits, it's loaded again. To check, as `BUGS.md` doesn't say what the port does. | `red/editor/session/restore.blood` | first |
+| N18 | 9521de7c8 (#589) | After a crash, a value that a plugin has deleted stays deleted. The snapshot says whether values were still unsaved (`plugin_extensions_unsaved`). **Missing** (`BUGS.md`). | `red/onboarding/preferences/storage.blood`, `red/editor/plugins/session_data.blood` | first, plugins |
+| N19 | 9521de7c8 (#589) | Without a terminal, the message is "Red needs a terminal". The port shows the system's error. | `red/program.blood` | first |
+| N20 | 3e11bc81d (#588) | A damaged plugin package doesn't stop red. It's reported (CFG304), `red plugin list` shows it as `damaged`, and it can be removed. **Missing** (`BUGS.md`). | `red/plugin/package/installed.blood`, `red/startup.blood`, `red/language/language.blood`, `red/cli/` | plugins, first |
+| N21 | 3e11bc81d (#588) | An accent or a skin tone that's typed by itself doesn't move the cursor too far. To check. | `red/editor/actions/edits.blood` | free |
+| N22 | 3e11bc81d (#588) | A suggestion accepted while inserting in a block lands in every row. To check. | `red/editor/completion/apply.blood` | syntax |
+| N23 | 3e11bc81d (#588) | If the current folder is gone, the file picker and `:w NAME` say so. A language server that fails after the file was written is only worth a note. To check. The port already reports `:w ~bob/x`. | `red/editor/save/`, `red/ui/file_picker/` | first |
+| N24 | 3e11bc81d (#588) | Sockets are refused like pipes, `/dev/stdin` and `/dev/fd` still work inside the editor, and `:w!` writes into a pipe if a reader comes within a second. The port refuses named pipes (R26). The rest is to check. | `red/text/buffer/disk.blood`, `red/system/save/` | free |
+| N25 | 8af4e5f5b (#590) | What you type while red starts is kept. **Missing:** the port asks the terminal about pictures and drops every key that arrives with the answer. A key can also end up cut in two. | `red/editor/markdown/images/probe.blood`, `pkg/tty/` | first |
 
 ### Done
 
@@ -57,6 +82,11 @@ Some commits hold several changes, so there's one row per change. "Checked" name
 | W21 | 2a3dceae6 (#576), second part | A new client can attach right after the last one left. The port turns it away until it has noticed that the old one is gone. | `red/detach/server.blood:96` | first |
 | W22 | 18949dd0c (#577), second part | After a crash, starting the session again says that `red --resume` opens the unsaved work. The port keeps the text but says nothing. | `red/startup.blood` | first |
 | W23 | c8da97b04, second part | Folders from before red 0.17 have no lock. They get deleted after 30 days without a change. The port never deletes them. | `red/session/old_sessions.blood` | first, and the user: what happens to old folders is an open question before phase 11 |
+| W24 | 8a688f711 (#584) | Pictures stay right across splits, scrolling and zoom, and when their file changes. Large ones are decoded in the background, with limited memory. | `red/editor/markdown/images/` | the pin, first |
+| W25 | fde925bf4 (#586) | Ctrl-V, or the path of a picture, attaches it to a message for the agent. | `red/agent/`, `red/providers/`, `red/editor/agent/` | the pin, agents |
+| W26 | 9ca8e4c1d (#587) | Terminals inside of red, for the agent and for the user: `Space t`, a `[terminal]` section, `:qa` apart from `:q`. | Port agents, nobody before the pin | the pin, agents |
+| W27 | 49ded77d3 (#595) | Sixel pictures keep their proportions, have the size of their cells, and don't scroll the screen. The port writes the old form. | `red/editor/markdown/images/sixel.blood` | the pin: `pictures.jsonl` has the old bytes |
+| W28 | 95317fb30 (#596) | The cursor stays visible next to comments, also if a comment leaves only one row. The port has the fix of `red-comments.patch`, but not the last part. | `red/editor/selection.blood`, `red/editor/scroll/wrapped.blood` | the pin: then `red-comments.patch` goes away and the walks get recorded again |
 
 ## Already right in the port
 
@@ -86,6 +116,15 @@ Some commits hold several changes, so there's one row per change. "Checked" name
 | R22 | 2a3dceae6 (#576), third part | Language servers could outlive red. | The program service ends them (`red/system/children/README.md`). |
 | R23 | 18949dd0c (#577) | Starting a crashed session again deleted its unsaved text. | `red/startup.blood` gives each start a folder of its own. The rest is W22. |
 | R24 | 4821cc381 | Jump targets of inline edits could be wrong. | The port has a diff of its own. On `phase-10`, whose owner should confirm it. |
+| R25 | dcd769fe7 (#593) | After `kill`, red hung if the terminal took no more output. | `red/program_signals.blood`: a thread of its own ends red after five seconds. `ended_from_outside` in `tools/check-editor` checks it. The rest is N10. |
+| R26 | 3e11bc81d (#588) | A named pipe froze the editor. | `red/text/buffer/disk.blood` refuses it, `red/system/utils.blood` compares files without opening them. The words differ: "is a named pipe, not a file". The rest is N24. |
+| R27 | 3e11bc81d (#588) | "Overwrite" replaced a version that nobody saw. | `red/editor/file_watch/dialog.blood` asks again with the new difference. The newer red also says "The file changed again. Nothing was written; this is the new difference." |
+| R28 | 3e11bc81d (#588) | `:w ~bob/x` ended red. | `red/editor/save/write_tests.blood`. The rest is N23. |
+| R29 | 9521de7c8 (#589) | A start without a terminal left an empty session. | `red/program.blood` opens the terminal first (`BUGS.md`). |
+| R30 | 9521de7c8 (#589) | The message of a problem covered the label of a Markdown alert. | `drawn_line_end` in `red/editor/diagnostics/draw.blood`. |
+| R31 | 9521de7c8 (#589) | After the wheel, the status line didn't show the newly active window. | The port draws it at once (`BUGS.md`). |
+| R32 | 9521de7c8 (#589) | `red completions bash` crashed if nobody read its output. | The port ends quietly (`BUGS.md`). |
+| R33 | 95317fb30 (#596) | Red looked for Copilot's program with every key. | `COPILOT_OFFER_PAUSE_NS` in `inline/completion/copilot.blood` waits a second. |
 
 ## Nothing to do
 
@@ -95,7 +134,8 @@ Some commits hold several changes, so there's one row per change. "Checked" name
 | 87fb458b3 | A test of Rust |
 | f687c1c56 (#564) | Tests of Rust, with Lua instead of Husk |
 | f088a58bd, 7987e073a | Merges |
-| 77c52609b (#582) | CI |
+| 77c52609b (#582), 2b8b2d85d (#583) | CI |
+| 1c0e87252 (#585) | More kinds of Mermaid diagrams, also in the agent's conversation. The first release leaves Mermaid out (`PLAN.md`, "Scope and versions"), so the port shows the source. |
 | 4821cc381, third part, and 0479d2da8 (#573), fourth part | Helix mode, which the port leaves out |
 | 2a3dceae6 (#576), first part | Rust's threads can panic while red goes on. In Blood, a crash ends the program. `PLAN.md` lists that difference. |
 
@@ -124,7 +164,9 @@ Expected from the code, not measured. The real list comes from recording with th
 
 1. A second copy of the newer red and vimlet in my `.rust`, next to the pinned ones, with the recorder's patches adapted. The pin in `PLAN.md` and the shared recordings stay.
 2. N1, because most changed recordings come from it. Then N2 to N9, each with recordings from the newer red.
-3. The W rows, as their owners merge. I put what I need from them in `STATUS-catch-up.md`.
+3. The W rows, as their owners merge. I put what I need from them in `STATUS-catch-up.md`. W1 to W4 are done by Port syntax.
+4. N10 to N25 as far as they don't change shared recordings, after asking the owners. Recordings of the newer red for them go to `red/fixtures/next/`.
+5. With red's next release: the new pin, all recordings again, and the rows that wait for it.
 
 **My copy of the recorder is older than `tools/recorder`.** It can't play sessions with Copilot yet, among others, so seven recordings in `copilot.jsonl` can't be compared before the pin changes. `tools/recorder/next.patch` has to be adapted for that anyway.
 
