@@ -1,0 +1,277 @@
+// The browser of all inline requests. It previews the code of the selected one and goes back when it closes.
+// From src/editor/inline_history.rs:270.
+namespace red.editor
+
+/// A row of the list.
+@derive(Eq)
+priv enum HistoryKey {
+    Turn(str)
+    /// A prompt that was never sent, by its conversation.
+    Draft(str)
+}
+
+priv struct HistoryBrowser {
+    /// Where the user was.
+    priv origin: red.editing.window.JumpEntry
+    priv viewport: (u64, u64, u64)
+    /// The comments that the windows showed.
+    priv selections: Map<(red.editing.window.WindowId, red.text.buffer.BufferId), [u8; 16]>
+    priv file: Option<str>
+    /// All files, or only `file`.
+    priv workspace: bool = true
+    priv query: str = ""
+    priv searching: bool = false
+    priv selected: Option<HistoryKey> = .None
+    /// Conversations that show their older turns too.
+    priv expanded: Set<str> = Set.new()
+    priv view: red.ui.HistoryView = .Conversation
+    priv scroll: u64 = 0
+    priv confirm_forget: bool = false
+    /// The requests have changed since the last look at them.
+    priv dirty: bool = false
+    priv refreshed_at: u64
+    priv animation_started: u64
+}
+
+priv fn HistoryKey.request(key: HistoryKey) -> Option<view str> from { key } {
+    if key is .Turn(request) { .Some(request) } else { .None }
+}
+
+priv fn open_inline_history(
+    mut editor: Editor, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    park_open_request(mut editor, now)
+    refresh_inline_paths(mut editor)
+    complete_ready_answers(mut editor)
+    sync_inline_activity(mut editor, now)
+    if editor.inline.browser.is_none() {
+        let active = window(editor.screen)
+        editor.inline.browser = .Some(HistoryBrowser {
+            origin: current_jump_entry(editor.documents, editor.screen),
+            viewport: (active.vtop, active.vleft, active.skipcol),
+            selections: editor.documents.comments.selections.clone(),
+            file: current_buffer(editor.documents).file.clone(), refreshed_at: now, animation_started: now
+        })
+        editor.documents.comments.browsing_history = true
+    }
+    refresh_history_browser(mut editor, true, services, mut step)?
+}
+
+/// Opens the browser at an older turn.
+priv fn open_history_at(
+    mut editor: Editor, group: str, request: str, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    open_inline_history(mut editor, services, mut step)?
+    change_browser(mut editor.inline) { browser =>
+        browser.workspace = true
+        browser.query = ""
+        browser.searching = false
+        browser.expanded.insert(group.clone())
+        browser.selected = .Some(.Turn(request.clone()))
+        browser.scroll = 0
+    }
+    refresh_history_browser(mut editor, true, services, mut step)?
+}
+
+priv fn change_browser(mut inline: Inline, change: (mut HistoryBrowser) -> ()) {
+    let .Some(browser) = inline.browser.take() else { return }
+    change(mut browser)
+    inline.browser = .Some(move browser)
+}
+
+/// Without `jump`, the user is back where the browser was opened.
+priv fn close_inline_history(
+    mut editor: Editor, jump: bool, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let .Some(browser) = editor.inline.browser.take() else { return }
+    editor.documents.comments.browsing_history = false
+    clear_history_preview(mut editor.documents.comments)
+    editor.dialogs.current_dialog = .None
+    editor.documents.comments.selections = std.mem.take(mut browser.selections)
+    if jump { return }
+    jump_to_entry(mut editor, browser.origin, services, mut step)?
+    let line = buffer_line(editor.screen)
+    window_mut(mut editor.screen) { mut active =>
+        active.vtop = std.num.min(browser.viewport.0, line)
+        active.cy = line - active.vtop
+        active.vleft = browser.viewport.1
+        active.skipcol = browser.viewport.2
+    }
+}
+
+priv fn clear_history_preview(mut comments: InlineComments) {
+    comments.items.retain { comment => !(comment.origin is .HistoryPreview { .. }) }
+    comments.epoch += 1
+}
+
+/// The browser catches up with running requests, as often as a spinner turns.
+priv fn refresh_live_history(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let due = history_refresh_due(editor)
+    if !(due is .Some(at) && now >= at) { return }
+    let step = begin_action(editor, .App(.Refresh), false)
+    refresh_history_browser(mut editor, false, services, mut step)?
+    note_change(mut editor.changes, .Everything)
+}
+
+/// None if the browser shows the requests as they are.
+priv fn history_refresh_due(editor: Editor) -> Option<u64> {
+    let .Some(browser) = editor.inline.browser else { return .None }
+    if !browser.dirty || !(editor.dialogs.current_dialog is .Some(.InlineHistory(_))) { return .None }
+    .Some(browser.refreshed_at + red.ui.SPINNER_FRAME_INTERVAL_MS * 1_000_000)
+}
+
+/// What the selected row is about.
+priv struct HistorySelection {
+    priv detail: red.ui.HistoryDetail
+    /// Its notes can go into the text.
+    priv can_restore: bool = false
+}
+
+/// Shows the requests as they are now. With `preview`, the window behind goes to the code of the selected one.
+priv fn refresh_history_browser(
+    mut editor: Editor, preview: bool, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    clear_history_preview(mut editor.documents.comments)
+    let rows = history_rows(editor)
+    let selected = selected_history_row(editor.inline, rows)
+    let key: Option<HistoryKey> = if selected < rows.len() { .Some(rows[selected].key.clone()) } else { .None }
+    change_browser(mut editor.inline) { browser => browser.selected = key.clone() }
+
+    let selection = match key {
+        .Some(.Turn(request)) => select_history_turn(mut editor, request, preview, services, mut step)?,
+        .Some(.Draft(group)) => select_history_draft(mut editor, group, preview, services, mut step)?,
+        .None => HistorySelection { detail: nothing_asked_yet() },
+    }
+    let .Some(browser) = editor.inline.browser.take() else { return }
+    browser.dirty = false
+    browser.refreshed_at = now
+    let place = if browser.workspace { "workspace" } else { "current file" }
+    let content = red.ui.InlineHistoryContent {
+        title: "Inline history · $place · ${browser.view.label()}",
+        rows: [red.ui.InlineHistoryRow { text: row.label.clone(), running: row.running } for row in rows],
+        selected, detail: move selection.detail, searching: browser.searching, query: browser.query.clone(),
+        confirm_forget: browser.confirm_forget, can_restore: selection.can_restore
+    }
+    let size = history_surface(editor.screen)
+    let panel = if editor.dialogs.current_dialog.take() is .Some(.InlineHistory(open)) {
+        let shown = move open
+        shown.show(size, move content, browser.scroll, now)
+        move shown
+    } else { red.ui.InlineHistoryPanel.new(size, move content, browser.scroll, browser.animation_started, now) }
+    browser.scroll = panel.scroll()
+    editor.inline.browser = .Some(move browser)
+    editor.dialogs.current_dialog = .Some(.InlineHistory(move panel))
+}
+
+/// All but the last two rows of the terminal.
+priv fn history_surface(screen: Screen) -> red.ui.SurfaceView {
+    red.ui.SurfaceView { width: screen.size.0.to_u64(), height: screen.size.1.to_u64().saturating_sub(2) }
+}
+
+/// The first row if the selected one is gone.
+priv fn selected_history_row(inline: Inline, rows: Vec<HistoryRow>) -> u64 {
+    let .Some(browser) = inline.browser else { return 0 }
+    let .Some(key) = browser.selected else { return 0 }
+    rows.find_index({ row => row.key == key }) ?? 0
+}
+
+priv fn nothing_asked_yet() -> red.ui.HistoryDetail {
+    red.ui.HistoryDetail { blocks: [.Plain("No inline conversations here yet. Use Space i to ask a question.")] }
+}
+
+priv fn select_history_turn(
+    mut editor: Editor, request: str, preview: bool, services: Services, mut step: ActionStep
+) -> HistorySelection needs { ActionServices } fails { Error } {
+    let .Some(known) = editor.inline.history.turn(request) else {
+        return HistorySelection { detail: nothing_asked_yet() }
+    }
+    let turn = known.to_owned()
+    if preview { open_previewed_file(mut editor, turn.location.file, services)? }
+    let searched = SearchedTexts {}
+    let found = find_turn(editor.documents, editor.inline, mut searched, turn)
+    let state: SourceState = if found is .Some(source) { source.state } else { .Detached }
+    let shown = if state == .Detached { first_found_comment(editor, mut searched, turn) } else { found }
+    if shown is .Some(source) {
+        if preview { preview_history_source(mut editor, source, mut step) }
+        if source.index == active_index(editor.documents) { preview_history_notes(mut editor, mut searched, turn) }
+    }
+    HistorySelection {
+        detail: history_turn_detail(editor, mut searched, turn, state), can_restore: has_annotations(turn)
+    }
+}
+
+priv fn select_history_draft(
+    mut editor: Editor, group: str, preview: bool, services: Services, mut step: ActionStep
+) -> HistorySelection needs { ActionServices } fails { Error } {
+    let .Some(parked) = editor.inline.parked.get_view(group) else {
+        return HistorySelection { detail: nothing_asked_yet() }
+    }
+    let (place, bound, expected) = (parked.place.clone(), parked.bound, parked.request.expected_text.clone())
+    let prompt = if parked.draft is .Some(draft) { draft.text.clone() } else { "" }
+    if preview { open_previewed_file(mut editor, place.file, services)? }
+    let searched = SearchedTexts {}
+    let found = find_source(editor.documents, mut searched, place, bound, expected, true)
+    let state: SourceState = if found is .Some(source) { source.state } else { .Detached }
+    if preview && found is .Some(source) && state != .Detached { preview_history_source(mut editor, source, mut step) }
+    let workspace = red.system.utils.get_workspace_path().to_str_lossy()
+    HistorySelection {
+        detail: red.ui.HistoryDetail {
+            location: .Some(relative_place(place, workspace)), can_jump: state != .Detached, cwd: workspace,
+            statuses: [red.ui.HistoryStatus { text: "Draft", tone: .Muted }, source_status(state)],
+            blocks: [.Request(prompt)], open_label: "edit draft"
+        }
+    }
+}
+
+priv fn open_previewed_file(mut editor: Editor, file: str, services: Services) needs { ActionServices } fails { Error } {
+    if !file.is_empty() { open_source_file(mut editor, file, .None, services)? }
+}
+
+/// The code of a turn may be gone while some of its notes still have theirs.
+priv fn first_found_comment(
+    editor: Editor, mut searched: SearchedTexts, turn: red.agent.InlineHistoryTurn
+) -> Option<FoundSource> {
+    for i in 0..turn.comment_locations.len() {
+        let found = find_turn_comment(editor.documents, editor.inline, mut searched, turn, i)
+        if found is .Some(source) && source.state != .Detached { return found }
+    }
+    .None
+}
+
+priv fn preview_history_source(
+    mut editor: Editor, source: FoundSource, mut step: ActionStep
+) needs { red.filetype.Callback } {
+    if active_index(editor.documents) != source.index { set_current_buffer(mut editor, source.index, mut step) }
+    go_to_text_position(mut editor, source.range.start)
+    let line = source.range.start.line
+    window_mut(mut editor.screen) { mut active =>
+        active.vtop = line.saturating_sub(1)
+        active.cy = line - active.vtop
+        active.skipcol = 0
+    }
+}
+
+/// The notes of the selected turn, only while the browser is open.
+priv fn preview_history_notes(mut editor: Editor, mut searched: SearchedTexts, turn: red.agent.InlineHistoryTurn) {
+    let .Some(result) = turn.result else { return }
+    let index = active_index(editor.documents)
+    let first: Option<[u8; 16]> = .None
+    for i in 0..result.comments.len() {
+        let found = find_turn_comment(editor.documents, editor.inline, mut searched, turn, i)
+        let .Some(source) = found else { continue }
+        if source.index != index || source.state == .Detached { continue }
+        let id = editor.documents.comments.new_id()
+        let note = make_inline_comment(
+            editor.documents.buffers[index], id, source.range.start.line, last_line_of(source.range),
+            result.comments[i].message.clone(),
+            .HistoryPreview { request_id: turn.request_id.clone(), comment_index: i }
+        )
+        note.stale = source.state == .Changed
+        editor.documents.comments.push(move note)
+        if first.is_none() { first = .Some(id) }
+    }
+    set_active_inline_comment(mut editor.documents, editor.screen, first)
+}

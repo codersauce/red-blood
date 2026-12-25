@@ -1,0 +1,156 @@
+// The writer may skip validation only for bytes that it has already validated.
+namespace red.session
+
+priv fn check_file(
+    path: str,
+    mut known: Vec<CheckedGeneration>
+) -> CheckedGeneration needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = open_snapshot(std.path.OsPath.from_str(path))?
+    defer std.sys.Fs.close_quiet(move file)
+    check_generation(file, mut known, .Stamp)?
+}
+
+test "a copy of a validated generation is recognized, and a changed one is validated again" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let first = dir.join("first")?
+        let copy = dir.join("copy")?
+        let snapshot = folder_snapshot("some text")
+        snapshot.generation = 7
+        let bytes = encode_snapshot(snapshot)?
+        std.sys.Fs.write(first, bytes)?
+        std.sys.Fs.write(copy, bytes)?
+
+        let known: Vec<CheckedGeneration> = []
+        assert check_file(first, mut known)?.generation == 7
+        assert check_file(first, mut known)?.generation == 7
+        assert known.len() == 1
+        let copied = check_file(copy, mut known)?
+        assert copied.generation == 7 && copied.stamp != known[0].stamp
+        assert known.len() == 2
+
+        // The same length, and the older facts stay behind.
+        let text = std.text.from_utf8(bytes)?.replace("\"generation\":7", "\"generation\":8")
+        assert text.len() == bytes.len()
+        std.sys.Fs.write(copy, std.bytes.of_str(text))?
+        assert check_file(copy, mut known)?.generation == 8
+        bytes.truncate(bytes.len() - 1)
+        std.sys.Fs.write(copy, bytes)?
+        assert (try check_file(copy, mut known)) is .Err(.Invalid(_))
+        assert known.len() == 3
+    }
+}
+
+test "a generation that was damaged after its validation never replaces the good one" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let revisions = store_revisions()
+        for text in ["first", "second"] {
+            let snapshot = folder_snapshot(text)
+            revisions.parts.insert(.Buffer(0), text.len())
+            publish_capture(mut writer, claim.directory, mut snapshot, revisions, .Quit, { _ => () })?
+            let _ = writer.coverage()?
+        }
+        // Both are known now, so only the stamp can show the damage.
+        assert writer.known.len() == 2
+        std.sys.Fs.write_os(store.latest_path(), b"not a snapshot")?
+
+        let third = folder_snapshot("third")
+        revisions.parts.insert(.Buffer(0), 3)
+        publish_capture(mut writer, claim.directory, mut third, revisions, .Quit, { _ => () })?
+        assert third.generation == 2
+        assert read_generation(claim.directory, LATEST, .Recover)?.buffers[0].contents == "third"
+        assert read_generation(claim.directory, PREVIOUS, .Recover)?.buffers[0].contents == "first"
+        let _ = writer.coverage()?
+        assert writer.known.len() == 2
+    }
+}
+
+// A clock that was set back can give a changed file the stamp that it had before. A test can't set the time of the
+// last change, so the writer gets the new stamp instead.
+priv fn damage_unnoticed(
+    path: std.path.OsPath,
+    mut writer: SnapshotWriter
+) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let before = red.system.file_io.FileFingerprint.from_metadata(std.sys.Fs.stat_os(path)?)
+    let i = writer.known.find_index({ seen => seen.stamp == before }) ?? fail NotFound {}
+    let bytes = std.sys.Fs.read_os(path)?
+    bytes[bytes.len() / 2] = 0
+    std.sys.Fs.write_os(path, bytes)?
+    writer.known[i].stamp = red.system.file_io.FileFingerprint.from_metadata(std.sys.Fs.stat_os(path)?)
+}
+
+test "damage that the stamp doesn't show never replaces the good generation" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let revisions = store_revisions()
+        for text in ["first", "second"] {
+            let snapshot = folder_snapshot(text)
+            revisions.parts.insert(.Buffer(0), text.len())
+            publish_capture(mut writer, claim.directory, mut snapshot, revisions, .Quit, { _ => () })?
+            let _ = writer.coverage()?
+        }
+        damage_unnoticed(store.latest_path(), mut writer)?
+
+        let third = folder_snapshot("third")
+        revisions.parts.insert(.Buffer(0), 3)
+        publish_capture(mut writer, claim.directory, mut third, revisions, .Quit, { _ => () })?
+        assert third.generation == 2
+        assert read_generation(claim.directory, LATEST, .Recover)?.buffers[0].contents == "third"
+        assert read_generation(claim.directory, PREVIOUS, .Recover)?.buffers[0].contents == "first"
+        let _ = writer.coverage()?
+
+        // With both damaged, nothing good is left to replace. The trim reads them too, before the journal gets shorter.
+        damage_unnoticed(store.directory().join_str(PREVIOUS), mut writer)?
+        assert (try writer.coverage()) is .Err(.Invalid(_))
+        damage_unnoticed(store.latest_path(), mut writer)?
+        let fourth = folder_snapshot("fourth")
+        revisions.parts.insert(.Buffer(0), 4)
+        assert (try publish_capture(mut writer, claim.directory, mut fourth, revisions, .Quit, { _ => () })) is .Err(.Invalid(_))
+    }
+}
+
+test "the journal opens with the writer's facts, but not after the snapshot changed" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let snapshot = journal_snapshot(0)
+        save_journal_snapshot(claim, mut snapshot)?
+        let known: Vec<CheckedGeneration> = []
+        let checked = check_file(dir.join(LATEST)?, mut known)?
+        assert checked.unsaved_work && checked.journal.is_some()
+
+        // Wrong facts with the right stamp show that the file isn't read again.
+        let trusted = CheckedGeneration { journal: .None, ..checked.clone() }
+        assert journal_base(claim.directory, .Some(checked.clone()))?.unsaved_work
+        assert !(journal_base(claim.directory, .Some(CheckedGeneration { unsaved_work: false, ..checked.clone() }))?.unsaved_work)
+        assert journal_base(claim.directory, .Some(trusted))?.is_latest
+
+        let writer = JournalWriter.open(claim, test_binding(snapshot), { _ => () }, .Some(checked.clone()))?
+        JournalWriter.close(move writer)?
+
+        // The file has to be the checked one still when it's synced.
+        let base = journal_base(claim.directory, .Some(checked.clone()))?
+        let _ = sync_base(claim.directory, base)?
+        std.sys.Fs.write_os(store.latest_path(), b"not a snapshot")?
+        assert (try sync_base(claim.directory, base)) is .Err(.Journal(_))
+        assert (try journal_base(claim.directory, .Some(checked))).is_err()
+    }
+}
