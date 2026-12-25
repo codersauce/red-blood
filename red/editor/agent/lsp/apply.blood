@@ -1,0 +1,159 @@
+// Applies a rename that the agent has seen, or nothing at all. From apply_agent_lsp_plan in src/editor/agent_lsp.rs:940.
+//
+// Between the preview and here, the user, other programs and other agents can have changed everything. So the plan goes
+// through three checks: the editor's texts when the call starts, the files on disk by a worker, and then the texts again,
+// right before the first change. Nothing gets saved, and each file is one undo step.
+namespace red.editor
+
+/// The agent gets one try: once the worker starts, the plan is gone, whatever comes of it. If a check fails before that,
+/// the next turn drops the plans that don't hold any more (`service_server_queries`).
+priv fn start_rename_plan(
+    mut editor: Editor, provider: red.providers.AgentProvider, query: ServerQuery, plan_id: str,
+    services: Services
+) -> QueryStart needs { ActionServices } fails { Error } {
+    let .Some(at) = editor.agents.servers.plans.find_index({ plan => plan.id == plan_id }) else {
+        fail Error { message: "unknown or expired LSP plan; request a new preview" }
+    }
+    let plan: view RenamePlan = editor.agents.servers.plans[at]
+    if plan.context.session != query.call.request.session.raw {
+        fail Error { message: "LSP plan belongs to another session" }
+    }
+    if services.now.monotonic >= plan.expires { fail Error { message: "LSP plan expired; request a new preview" } }
+    check_query_context(editor, provider, plan.context, plan.documents)?
+    let assert .Ok(RenamePlan { context, documents, files, .. }) = try editor.agents.servers.plans.remove(at)
+    let work = EditWork.Verify {
+        query: query.number, uris: [document.uri.clone() for document in documents], files: move files,
+        root: context.root.clone(),
+        allow_sensitive_paths: context.allow_sensitive_paths
+    }
+    do_edit_work(mut editor, move work, services)
+    .Wait { stage: .Verifying(move documents), context: .Some(move context), time: QUERY_TIME_NS }
+}
+
+/// Goes on once the worker is done with the query. None as long as it isn't.
+priv fn finish_edit_work(
+    mut editor: Editor, provider: red.providers.AgentProvider, query: ServerQuery, mut findings: Vec<EditFinding>,
+    services: Services
+) -> Option<std.json.Value> needs { ActionServices, std.sys.Random } fails { Error } {
+    let at = findings.find_index({ finding => finding.query == query.number })?
+    let assert .Ok(EditFinding { outcome, .. }) = try findings.remove(at)
+    let .Some(context) = query.context else { return .None }
+    match move outcome {
+        .Err(message) => fail Error { message: move message },
+        .Ok(.Previewed(rename)) => {
+            check_query_context(editor, provider, context, rename.documents)?
+            .Some(keep_rename_plan(mut editor.agents.servers, context, move rename, services.now.monotonic)?)
+        },
+        .Ok(.Verified) => {
+            let .Verifying(documents) = query.stage else { return .None }
+            check_query_context(editor, provider, context, documents)?
+            .Some(apply_rename(mut editor, provider, context, documents, services)?)
+        },
+    }
+}
+
+priv fn keep_rename_plan(
+    mut servers: AgentServers, context: QueryContext, move rename: PreparedRename, now: u64
+) -> std.json.Value needs { std.sys.Random } fails { Error } {
+    if servers.plans.len() >= MAX_RENAME_PLANS {
+        fail Error { message: "too many retained LSP previews; apply one or wait for expiry" }
+    }
+    let .Ok(uuid) = try std.Uuid.v4() else { fail Error { message: "red could not keep the preview" } }
+    let id = uuid.text()
+    let PreparedRename { documents, files, names, diff, truncated } = move rename
+    servers.plans.push(RenamePlan {
+        id: id.clone(), context: context.clone(), documents: move documents, files: move files,
+        expires: now.saturating_add(PLAN_TIME_NS)
+    })
+    plugin_object([
+        ("applied", .Bool(false)), ("diff", .Str(move diff)), ("diff_truncated", .Bool(truncated)),
+        ("expires_in_seconds", plugin_number(PLAN_TIME_NS / 1_000_000_000)), ("files", plugin_list(move names)),
+        ("ok", .Bool(true)), ("plan_id", .Str(move id)), ("saved", .Bool(false)),
+    ])
+}
+
+/// Fails before the first change, or changes all files.
+priv fn apply_rename(
+    mut editor: Editor, provider: red.providers.AgentProvider, context: QueryContext,
+    documents: [red.lsp.PreparedWorkspaceDocument], services: Services
+) -> std.json.Value needs { ActionServices } fails { Error } {
+    let texts = [(document.original_contents.to_str(), document.contents.to_str()) for document in documents]
+    check_outcome_capacity(mut editor.inline, context.session, texts)?
+    let targets = [rename_target(editor.documents, document)? for document in documents]
+    let origin = red.text.undo.EditOrigin.Agent {
+        session_id: context.session.clone(), turn_id: if context.turn is .Some(turn) { turn.text() } else { "unattributed" }
+    }
+    let changed: Vec<red.text.buffer.BufferId> = []
+    let changes: Vec<FileChange> = []
+    for i in 0..documents.len() {
+        let document: view red.lsp.PreparedWorkspaceDocument = documents[i]
+        if !document.text_changed { continue }
+        let (path, open) = targets[i]
+        let before = document.original_contents.to_str()
+        let index = open ?? editor.documents.buffers.len()
+        if open.is_none() {
+            // It starts with the text from before the rename, so that undoing goes back to it.
+            let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .Some(path.to_str_lossy()), before.clone())
+            push_buffer(mut editor.documents, move buffer)
+            // Known problems have to follow the change.
+            learn_document_uris(editor.documents, mut editor.servers)
+        }
+        let last = last_edit_id(editor.documents.buffers[index])
+        edit_prepared_document(mut editor, index, document, "LSP rename", origin.clone())
+        let edit = agent_edit(move before, document.contents.to_str())
+        changes.push(file_change(context.root, path, false, false, edit, editor.documents.buffers[index]))
+        let step = last_edit_id(editor.documents.buffers[index])
+        if step != last && step is .Some(id) {
+            insert_edit_preview(mut editor.changes.edit_previews, id.clone(), move edit.preview)
+            let receipt = red.agent.InlineAgentEdit.new(texts[i].0, texts[i].1, id, false)
+            record_outcome_edit(mut editor.inline, context.session, path.to_str_lossy(), false, move receipt)
+        }
+        changed.push(editor.documents.buffers[index].id())
+    }
+    report_agent_changes(mut editor.plugins, provider, .{ raw: context.session.clone() }, changes)
+    let errors: Vec<std.json.Value> = []
+    if (try flush_edit_batch_changes(mut editor, services)) is .Err(error) {
+        errors.push(.Str(bounded_text(error.message, 1024)))
+    }
+    sync_change_summaries(mut editor)
+    settle_agent_view(mut editor)
+    note_change(mut editor.changes, .Everything)
+    let files = [renamed_file(editor.documents, id, context.root) for id in changed]
+    let ok = errors.is_empty()
+    plugin_object([
+        ("applied", .Bool(true)), ("errors", plugin_list(move errors)), ("files", plugin_list(move files)),
+        ("message", .Str("Rename applied to buffers. Files remain unsaved; undo is per file.")), ("ok", .Bool(ok)),
+        ("saved", .Bool(false)),
+    ])
+}
+
+priv fn last_edit_id(buffer: red.text.buffer.Buffer) -> Option<str> {
+    if buffer.undo_history().latest_transaction() is .Some(step) { .Some(step.id.clone()) } else { .None }
+}
+
+/// The file, and its buffer if it's open. The text must be the one from the preview.
+priv fn rename_target(
+    documents: Documents, document: red.lsp.PreparedWorkspaceDocument
+) -> (std.path.OsPath, Option<u64>) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.OsPath.from_str(red.lsp.file_path(document.uri) catch { error => fail server_error(error) })
+    let index = if document.origin is .Some(origin) {
+        let open = buffer_index(documents, origin.buffer)
+        if open.is_none() { fail Error { message: "rename target closed since preview" } }
+        open
+    } else { file_buffer_index(documents, path) }
+    if index is .Some(at) && documents.buffers[at].contents_snapshot() != document.original_contents {
+        fail Error { message: "rename target changed since preview" }
+    }
+    (move path, index)
+}
+
+priv fn renamed_file(
+    documents: Documents, id: red.text.buffer.BufferId, root: std.path.OsPath
+) -> std.json.Value {
+    let .Some(index) = buffer_index(documents, id) else { return .Null }
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    let name: Option<str> = if buffer.file is .Some(file) { statusline_strip_prefix(file, root) } else { .None }
+    plugin_object([
+        ("dirty", .Bool(buffer.is_dirty())), ("path", optional_text(name)), ("revision", plugin_number(buffer.revision())),
+    ])
+}

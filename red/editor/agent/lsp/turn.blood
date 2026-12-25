@@ -1,0 +1,98 @@
+// The queries of agents once per turn of the main loop. From service_agent_lsp_impl and handle_agent_lsp_message in
+// src/editor/agent_lsp.rs:783 and 616. All answers leave from here or from `start_server_query`.
+namespace red.editor
+
+/// Runs before the next call of an agent starts, also while a question to the user is open.
+priv fn service_server_queries(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, services: Services
+) needs { ActionServices, std.sys.Random } {
+    let findings = take_edit_findings(mut editor, services)
+    if !has_server_work(editor.agents.servers) { return }
+    for query in move std.mem.take(mut editor.agents.servers.queries) {
+        if continue_server_query(mut editor, mut provider, move query, mut findings, services) is .Some(waiting) {
+            editor.agents.servers.queries.push(waiting)
+        }
+    }
+    let now = services.now.monotonic
+    let plans = std.mem.take(mut editor.agents.servers.plans)
+    plans.retain { plan =>
+        now < plan.expires && (try check_query_context(editor, provider, plan.context, plan.documents)).is_ok()
+    }
+    editor.agents.servers.plans = move plans
+}
+
+/// None once the call has its answer.
+priv fn continue_server_query(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, move waiting: ServerQuery,
+    mut findings: Vec<EditFinding>, services: Services
+) -> Option<ServerQuery> needs { ActionServices, std.sys.Random } {
+    let query = move waiting
+    let is_late = services.now.monotonic >= query.deadline
+    if !provider.is_tool_live(query.call.ticket, query.call.request) {
+        cancel_query_request(mut editor, query.stage)
+        let reason = CALL_IS_OVER.clone()
+        if query.context is .Some(context)
+            && (try check_query_context(editor, provider, context, [])) is .Err(error) { reason = error.message.clone() }
+        provider.answer_tool(query.call.ticket, .Err(move reason))
+        return .None
+    }
+    if query.stage is .Discovering { .. } && !is_late {
+        return begin_server_query(mut editor, mut provider, move query, services)
+    }
+    let result: Result<Option<std.json.Value>, Error> = if query.stage is .Preparing | .Verifying(_) {
+        if is_late { .Ok(.Some(query_status("timeout", "LSP edit preparation expired without applying changes"))) }
+        else { try finish_edit_work(mut editor, provider, query, mut findings, services) }
+    } else { try finish_question(mut editor, provider, mut query, is_late, services) }
+    match move result {
+        .Ok(.None) => return .Some(move query),
+        .Ok(.Some(value)) => provider.answer_tool(query.call.ticket, .Ok(move value)),
+        .Err(Error { message, .. }) => provider.answer_tool(query.call.ticket, .Err(move message)),
+    }
+    cancel_query_request(mut editor, query.stage)
+    .None
+}
+
+/// None as long as the server hasn't answered, and while a worker goes on with its answer.
+priv fn finish_question(
+    mut editor: Editor, provider: red.providers.AgentProvider, mut query: ServerQuery, is_late: bool, services: Services
+) -> Option<std.json.Value> needs { ActionServices } fails { Error } {
+    if query.stage is .Located(found) && query.call.request.call is .LspStatus { path }
+        && editor.agents.root is .Some(root) {
+        return .Some(server_status(editor, root, agent_tool_path(editor, root, path)?.to_str_lossy(), found))
+    }
+    if query.context is .Some(context) { check_query_context(editor, provider, context, [])? }
+    if query.stage is .Answered(answer) {
+        if is_late { fail Error { message: "LSP request timed out" } }
+        let value = match answer {
+            .Ok(value) => value.clone(),
+            .Err(message) => fail Error { message: message.clone() },
+        }
+        let assert .Some(context) = query.context.clone()
+        return match query.call.request.call {
+            .LspPreviewRename { .. } => {
+                if value.is_null() { return .Some(query_status("no_changes", "server returned no rename edits")) }
+                query.stage = .Preparing
+                do_edit_work(mut editor, .Preview { query: query.number, edit: move value, context: move context }, services)
+                .None
+            },
+            .LspDiagnostics(asked) => .Some(take_pulled_problems(mut editor, context, asked, value, services)?),
+            _ => .Some(rename_place(value, context)?),
+        }
+    }
+    if query.call.request.call is .LspDiagnostics(asked) && query.context is .Some(context) {
+        if query.stage is .Listening(last)
+            && report_stamp(editor.servers.reports, context.uri, context.source.key) is .Some(stamp)
+            && stamp.number > last {
+            return .Some(known_problems(editor, context.root, asked, "received")?)
+        }
+        if is_late { return .Some(known_problems(editor, context.root, asked, "timeout")?) }
+    }
+    if !is_late { return .None }
+    let message = "no fresh LSP result arrived before the deadline; this is not a clean diagnostic report"
+    .Some(query_status("timeout", message))
+}
+
+priv fn cancel_query_request(mut editor: Editor, stage: QueryStage) {
+    // If the server can't hear of it, it's gone anyway.
+    if stage is .Asked(id) { let _ = (try editor.servers.manager.cancel_request(id)).ok() }
+}

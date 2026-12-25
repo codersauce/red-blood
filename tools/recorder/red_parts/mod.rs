@@ -32,7 +32,7 @@ use std::path::Path;
 /// RED_ONLY=cache about reported problems that red keeps for its next start,
 /// RED_ONLY=plugins about plugins, RED_ONLY=rendered about Markdown, code and diffs in panels,
 /// RED_ONLY=agents about the agent layer and what the editor makes of it, RED_ONLY=requests about its inline requests alone,
-/// RED_ONLY=providers about Codex and Claude Code,
+/// RED_ONLY=agent-servers about language servers for agents, RED_ONLY=providers about Codex and Claude Code,
 /// RED_ONLY=pictures about pictures and formulas in Markdown, RED_ONLY=ipc about detached sessions, and
 /// RED_ONLY=onboarding about lessons and release notes, RED_ONLY=everyday about comments, reflow, selections and project paths.
 pub fn run(root: &Path) -> anyhow::Result<()> {
@@ -82,6 +82,9 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "requests") {
         return crate::editor::recorder::agents::run_requests(&root.join("red/editor/fixtures"));
+    }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "agent-servers") {
+        return crate::editor::recorder::agents::run_servers(&root.join("red/editor/fixtures"));
     }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "providers") {
         return providers::run(root);

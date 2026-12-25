@@ -41,6 +41,16 @@ const PLAIN: &[&str] = &[
 ];
 const NOTES: [&str; 5] = ["Looks right.", "Two\nlines", "This longer note has to wrap in most of the windows here, since it goes on for quite a while.", "日本語 é", "Rename it."];
 
+/// What the walks hardly reach. A step has keys, or in brackets what the agent says.
+const TOLD: &[&[&str]] = &[
+    // An older turn's notes are on the screen while the popup shows the newest turn. Undoing hides both.
+    &[
+        "3 G", "Space i", "w h y Enter", r#"["created", 0, "s0"]"#, r#"["result", 0, "s0", {"comments": [{"start_line": 1, "message": "Older."}]}]"#,
+        "r", "a g a i n Enter", r#"["result", 1, "s0", {"comments": [{"start_line": 1, "message": "Newer."}]}]"#, "Enter",
+        "Space H", "l", "k", "p", "Esc", "Space H", "G", "Enter", "u", "g g", "x", "u", "Ctrl-r",
+    ],
+];
+
 /// The recorder leaves the main thread alone, so the walks have a thread of their own.
 pub fn walks() -> anyhow::Result<Vec<Value>> {
     let walking = std::thread::Builder::new().name("requests".into()).stack_size(64 << 20).spawn(|| {
@@ -50,6 +60,13 @@ pub fn walks() -> anyhow::Result<Vec<Value>> {
             for number in 0..WALKS {
                 let mut walk = Walk::new(number)?;
                 for _ in 0..STEPS { walk.step().await?; }
+                rows.push(walk.finish()?);
+            }
+            for (at, steps) in TOLD.iter().enumerate() {
+                let mut walk = Walk::new(WALKS + at)?;
+                for step in *steps {
+                    if step.starts_with('[') && step.len() > 3 { walk.say(serde_json::from_str(step)?).await? } else { walk.keys(step).await? }
+                }
                 rows.push(walk.finish()?);
             }
             anyhow::Ok(rows)
@@ -187,6 +204,10 @@ impl Walk {
             _ if self.random.below(4) == 0 => json!(["lose", "the agent stopped"]),
             _ => json!(["failed", request, session, "two\nlines of an error"]),
         };
+        self.say(step).await
+    }
+
+    async fn say(&mut self, step: Value) -> anyhow::Result<()> {
         let recorded = self.editor.record_before(|| Recorded::Set(json!({"agent": step})));
         let result = self.hear(&step).await;
         self.editor.record_after(recorded, result.as_ref().err().map(|error| format!("error: {error}")));

@@ -43,27 +43,61 @@ priv fn save_action(
     }
     if save_scratch_buffer(mut editor, id, target, services)? { return false }
 
-    let original: Option<SaveIdentity> = if target is .Some(path) {
-        if !check_save_destination(
-            editor.documents, mut editor.notifications, id, path, services.now.monotonic
-        ) { return false }
-        let index = held_buffer_index(editor.documents, id)
-        let file = editor.documents.buffers[index].file.clone()
-        .Some(SaveIdentity { uri_to_sync: save_uri(file)?, rollback_file: move file })
-    } else { .None }
+    let original: Option<SaveIdentity> = .None
+    if target is .Some(path) {
+        // The name can be one that red can't resolve, or the current folder is gone.
+        let named = try save_identity(editor.documents, mut editor.notifications, id, path, services.now.monotonic)
+        match move named {
+            .Ok(.Some(identity)) => original = .Some(move identity),
+            .Ok(.None) => return false,
+            .Err(error) => {
+                abandon_save(mut editor, id, move error.message, services.now)
+                return false
+            },
+        }
+    }
 
     let index = held_buffer_index(editor.documents, id)
     let written = if transaction_active(editor.documents.buffers[index]) {
         // Pausing and resuming record history even if no text changes.
-        with_document_edit(mut editor, id, .Siblings) { mut source =>
+        try with_document_edit(mut editor, id, .Siblings) { mut source =>
             write_document(mut source, id, target, force, services, mut step)?
-        }?
+        }
     } else {
-        write_document(mut editor, id, target, force, services, mut step)?
+        try write_document(mut editor, id, target, force, services, mut step)
     }
-    let .Some((result, plan)) = move written else { return false }
-    finish_save(mut editor, id, move result, move original, move plan, services, mut step)?
+    if written is .Err(error) {
+        abandon_save(mut editor, id, error.message.clone(), services.now)
+        return false
+    }
+    let .Ok(.Some((result, plan))) = move written else { return false }
+    finish_save(mut editor, id, move result, move original, move plan, services, mut step)
     true
+}
+
+/// Reports a save that failed before anything was written. From the newer Rust red (#588).
+priv fn abandon_save(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    move message: str,
+    now: red.config.NotificationTime
+) {
+    let index = held_buffer_index(editor.documents, id)
+    report_save_failure(mut editor.notifications, editor.documents.buffers[index], move message, now)
+    finish_deferred_quit(editor.documents, mut editor.saves, mut editor.notifications, id, false, now)
+}
+
+/// None if the destination is open already, which has its own message.
+priv fn save_identity(
+    documents: Documents,
+    mut notifications: Notifications,
+    id: red.text.buffer.BufferId,
+    path: str,
+    now: u64
+) -> Option<SaveIdentity> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if !check_save_destination(documents, mut notifications, id, path, now)? { return .None }
+    let file = documents.buffers[held_buffer_index(documents, id)].file.clone()
+    .Some(SaveIdentity { uri_to_sync: save_uri(file)?, rollback_file: move file })
 }
 
 priv fn save_scratch_buffer(
@@ -107,26 +141,29 @@ priv fn write_document(
     defer resume_insert_transaction(mut editor.documents.buffers[index], editor.screen, editor.input.mode, resume)
     let .Some(plan) = prepare_save(mut editor, id, target, force, services, mut step)? else { return .None }
     let result = try editor.documents.buffers[index].write(target, force)
-    if result is .Ok(_) { journal_document_event(mut editor.documents, index, .Save) }
+    journal_write(mut editor.documents, index, result.is_ok())
     .Some((move result, move plan))
 }
 
+/// After a save that broke the file, the journal needs the buffer without its saved text.
+priv fn journal_write(mut documents: Documents, index: u64, written: bool) {
+    if written {
+        journal_document_event(mut documents, index, .Save)
+    } else if documents.buffers[index].has_damaged_file() {
+        journal_document_event(mut documents, index, .Reload)
+    }
+}
+
 /// Exclude the target ID and scratch buffers. Use normalized_file_path and
-/// same_file_path. A bang never bypasses an open destination. A path that can't
-/// be read, such as ~bob/x, only gets a message. Rust red ends on it, also with unsaved text.
+/// same_file_path. A bang never bypasses an open destination.
 priv fn check_save_destination(
     documents: Documents,
     mut notifications: Notifications,
     id: red.text.buffer.BufferId,
     new_file_name: str,
     now: u64
-) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let destination = document_path(new_file_name) catch {
-        Error { message } => {
-            set_legacy_message(mut notifications, .Some(move message), now)
-            return false
-        },
-    }
+) -> bool needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let destination = document_path(new_file_name)?
     for buffer in documents.buffers {
         if buffer.id() == id || is_scratch_document(documents, buffer.id()) { continue }
         let .Some(path) = buffer.file else { continue }
@@ -177,15 +214,19 @@ priv fn finish_save(
     move plan: SavePlan,
     services: Services,
     mut step: ActionStep
-) needs { ActionServices } fails { Error } {
+) needs { ActionServices } {
     let now = services.now
     let index = held_buffer_index(editor.documents, id)
     let message = match move result {
         .Ok(message) => move message,
         .Err(error) => {
-            if plan.using_lsp && original is .Some(identity)
-                && save_uri(editor.documents.buffers[index].file)? is .Some(uri) {
-                restore_lsp_format_save_identity(mut editor, id, uri, identity.rollback_file)
+            if plan.using_lsp && original is .Some(identity) {
+                // Without the current folder, a relative name has no URI any more. The old name comes back anyway.
+                match (try learn_uri(mut editor.servers, editor.documents.buffers[index])) {
+                    .Ok(.Some(uri)) => restore_lsp_format_save_identity(mut editor, id, uri, identity.rollback_file),
+                    .Ok(.None) => (),
+                    .Err(_) => editor.documents.buffers[index].file = identity.rollback_file.clone(),
+                }
             }
             report_save_failure(mut editor.notifications, editor.documents.buffers[index], move error.message, now)
             finish_deferred_quit(
@@ -208,8 +249,10 @@ priv fn finish_save(
     step.damage = .Everything
     if original is .Some(identity)
         && (try sync_server_identity(mut editor, identity.uri_to_sync, index)) is .Err(error) {
-        if !plan.using_lsp { fail Error { message: error.message.clone() } }
-        set_legacy_message(mut editor.notifications, .Some(format_fallback(error.message)), now.monotonic)
+        // The file is written, so a language server that failed is only worth a note.
+        if plan.using_lsp && error.no_formatter {
+            set_legacy_message(mut editor.notifications, .Some(format_fallback(error.message)), now.monotonic)
+        } else { report_server_error(mut editor.notifications, error.message, now.monotonic) }
     }
     notify_server_saved(mut editor, index, now.monotonic)
     note_plugin_saved(mut editor.plugins, editor.documents, index)

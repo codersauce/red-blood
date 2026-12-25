@@ -858,6 +858,16 @@ From phase 7:
 - **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
 - **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`).
 
+From phase 10, language servers for agents:
+
+- **Finding a server:** a worker looks for the servers of a file, so the first question about a file waits for that, at most 20 seconds. Rust red looks while the editor stands still. If red has several files open, their servers can hear of them in another order.
+- **Plans:** a previewed rename remembers which folder and files it was made for, and a worker compares them before red applies it. Rust red keeps the folder open for up to two minutes. The worker prepares and compares one rename after the other, so with several huge ones at once, one can run out of its 20 seconds. Then nothing changes and the agent has to ask again.
+- Once a turn of Claude is over, its open questions get no answer. Rust red still sends "agent turn changed" to nobody.
+- **Two names for one file:** if a file is open under one name and the agent uses the other one of a hard link, the server hears the name of the open file. Rust red asks it about a file that it doesn't know, and then refuses the rename.
+- If red can't tell a server about several files that a rename has changed, the agent hears of the first one only. Rust red lists all.
+- When an agent's question gets cancelled before red has written it to the server, the server never hears of it.
+- **Still to port, together with the history of inline requests:** `check_inline_agent_receipts_capacity`, `record_inline_agent_edit` and `sync_inline_change_summaries` in `apply_rename`.
+
 ## Which Blood files each big Rust file becomes
 
 These are the 99 biggest Rust files. The 229 smaller ones keep their names and are listed at the end.
@@ -1123,7 +1133,7 @@ The files are inside `red/editor/`. This table goes by function and type, becaus
 |---|---|---|---|---|---|
 | `editor/agent_continuity.rs` | 509 | `red/editor/agent/continuity/` | `store`\* 1, `conversations` 278 | 10 | 4, 28 |
 | `editor/agent_events.rs` | 731 | `red/editor/agent/events/` | `inline` 1, `turns` 377 | 10 | 26, 27 |
-| `editor/agent_lsp.rs` | 1,369 | `red/editor/agent/lsp/` | `types` 1, `start` and `queries` 227, `messages` 616, `plan`\* 925, `rename`\* 1236 | 10 | 2, 16 |
+| `editor/agent_lsp.rs` | 1,369 | `red/editor/agent/lsp/` | `types` 1, `context` 616, `start` 164, `turn` 679, `apply`\* 925, `problems` 1029, `rename` 1236, `preview`\* 1274 | 10 | 2, 16 |
 | `editor/agent_pane.rs` | 896 | `red/editor/agent/pane/` | `types` 1, `lifecycle` 194, `restore` 564 | 10 | 27 |
 | `editor/display_layout.rs` | 1,425 | `red/editor/display_layout/` | `inline_comments` 1 (phase 10), `options` 99, `images` 171 and 930, `concealment` 221, `segment` 372, `layout` 678, `lines` 984, `wrap` 1160 | 3 | 8 |
 | `editor/explore_ui.rs` | 1,478 | `red/editor/explore_ui/` | `commands` 64, `view` 159 and 637, `sync` 216, `worker`, `index` 399, `paint` 670, 969 and 1249, `palette` 835, `rows` 1077 | 5 | 15 |
