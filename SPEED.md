@@ -69,6 +69,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | **Markdown: move the rows of unchanged tables over** instead of laying out every table after each key | 1.5 or better, as that was 41% of a key | Typing in Markdown 1.74, and 1.94 against Rust red. Everything else the same | yes |
 | **Quitting: save the preferences once** instead of twice | 8 ms less waiting for the disk | The first try still saved twice by mistake. Corrected: 8 syncs instead of 10. The time isn't known yet: the same build took 55 and 94 ms on a busy Mac | yes, for the syncs |
 | **Repairs after the review by Ada and Port core.** Before a snapshot replaces the last one, red compares its SHA-256, and not only the file's stamp | Costs a hash of the whole file for each snapshot | Saving twice with 60 MB: 1.17 → 0.98 against Rust red, so it's just below 1 now. Without this, damaged bytes could have replaced the last good snapshot | yes, for safety |
+| **Snapshots with less memory.** Equal texts are encoded and kept once, the file is written in pieces, the texts go once they're written, and the finished file is compared in windows of 1 MB instead of being read as a whole | 260 MB at the start with 60 MB, from adding up what's held | 518 → 271 MB. Start with 60 MB: 1,670 → 1,210 million instructions, Rust red 840. No scenario needs more instructions than before | yes, waiting for its review |
 | **Color only what an edit changed** | At most 14% of a key in Rust | Not built. A color can depend on neighbors outside the changed part, so it could differ from Rust red | no |
 | **A faster hash than SHA-256** to recognize a snapshot that was copied | 30 ms less for each 60 MB | Trial: 43 → 13 ms, but only 4% fewer instructions, and all of it in the background. Not worth a weaker check | no |
 
@@ -80,11 +81,24 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 ## Where the memory goes
 
-Measured with the build of 4777b546, one run each.
+The highest amount in each scenario, in MB, from two runs each on 2026-12-25. "Before" is 42876950, "now" is e8d461fc on `speed-memory`:
 
-- **60 MB of text:** 519 MB in the port, 458 in Rust red, once both have written their first snapshot. The board shows 516 against 210, because Rust red writes its first snapshot after about five seconds, when the scenario is already over. Both numbers are true, so both stay here.
-- **What the port holds then:** the text and its saved state (128 MB), the same two again for the snapshot (134), their finished JSON (126), and while writing, that JSON once more as a whole (126). The last two steps aren't needed: the JSON can go to the file in parts, and the texts can go once it's written. In an unchanged file, both texts are the same, so one is enough.
-- **2 MB of Rust:** 46 MB in the port, 38 in Rust red after the start. Half pages take the port to 95 and Rust red to 29. The cursor is saved with the buffer, so the port copies and encodes all of it again after scrolling, and freed blocks stay with the program.
+| Scenario | Rust red | Before | Now |
+|---|---|---|---|
+| Start with 60 MB of text | 209 | 518 | 271 |
+| Jump around in 60 MB of text | 459 | 889 | 460 |
+| Save the session twice with 60 MB of text | 767 | 1,014 | 647 |
+| Half pages through 2 MB of Rust | 41 to 64 | 76 to 113 | 49 to 61 |
+| Search in 2 MB of Rust | 42 to 66 | 69 to 94 | 45 to 52 |
+| Delete, undo and redo in 2 MB of Rust | 26 to 41 | 44 to 46 | 32 to 35 |
+
+- **What it was:** besides the text and its saved state, the port held both again for the snapshot, their finished JSON, that JSON once more while writing, and the whole file once more while checking it.
+- **Starting with 60 MB** still takes more than in Rust red, which writes its first snapshot only after five seconds. Then it's at 459.
+- **Freed memory still counts.** macOS keeps big blocks that a program has freed and goes on counting them. At rest, Rust red has 84 MB in use and 439 counted. So only a lower peak helps.
+
+## Not tried yet
+
+- **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
 
 ## Ideas that would also help Rust red
 
