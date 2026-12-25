@@ -124,6 +124,14 @@ class Editor:
             if select.select([self.terminal], [], [], left)[0] and not self.read():
                 raise SystemExit(f"{self.binary} ended while nobody typed")
 
+    def settle(self):
+        """Waits until the editor has finished what it does in the background."""
+        busy = True
+        while busy:
+            before = self.count()
+            self.rest(0.5)
+            busy = (self.count() - before).processor_ms > 25
+
     def quit(self, keys):
         """Ends the editor. The time counts until the process is gone."""
         self.began = time.perf_counter()

@@ -36,15 +36,17 @@ pub linear struct JournalWriter {
 /// For an existing one require verified EOF here. Remove only a proven torn
 /// tail under lock and sync before appending. Never recreate a missing suffix.
 /// No input is acknowledged before the first snapshot and anchor are durable.
+/// `known` saves reading the snapshot again, if its file is still the one that was checked.
 pub fn JournalWriter.open(
     claim: EditorClaim,
     checkpoint: JournalCheckpoint,
-    observe: Step -> ()
+    observe: Step -> (),
+    known: Option<CheckedGeneration> = .None
 ) -> JournalWriter needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     let lock = journal_lock(claim)?
     let writer = {
         errdefer { let _ = try release_journal_lock(move lock) }
-        open_writer(claim, lock, checkpoint, observe)?
+        open_writer(claim, lock, checkpoint, known, observe)?
     }
     errdefer { let _ = try JournalWriter.close(move writer) }
     release_journal_lock(move lock)?
@@ -168,20 +170,20 @@ priv fn open_writer(
     claim: EditorClaim,
     lock: red.system.private_storage.WorkspaceLock,
     checkpoint: JournalCheckpoint,
+    known: Option<CheckedGeneration>,
     observe: Step -> ()
 ) -> JournalWriter needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     let directory: view SnapshotWriteDirectory = claim.directory
     require_unmarked(directory)?
-    let .Some(base) = select(.Rotate, directory)? else { fail .Journal("missing snapshot") }
-    let .Some(binding) = checked_checkpoint(base.snapshot)? else { fail .Journal("unbound snapshot") }
-    if binding != checkpoint { fail .Journal("snapshot does not acknowledge this position") }
+    let base = journal_base(directory, known)?
+    if base.checkpoint != checkpoint { fail .Journal("snapshot does not acknowledge this position") }
     let slot = if base.is_latest { LATEST } else { PREVIOUS }
     let saved = sync_slot(directory, slot)?
     sync_directory(directory)?
 
     if entry_metadata(directory, JOURNAL_NAME)?.is_none() {
         if checkpoint.position.sequence != 0 { fail .Journal("missing journal") }
-        publish_anchor(claim, checkpoint.position, has_unsaved_work(base.snapshot), observe)?
+        publish_anchor(claim, checkpoint.position, base.unsaved_work, observe)?
     }
     let file = open_append_file(directory)?
     errdefer std.sys.Fs.close_quiet(move file)
@@ -208,6 +210,23 @@ priv fn open_writer(
     JournalWriter {
         file: move file, parent, identity, position: end.position, length: end.valid_bytes,
         scratch: std.bytes.Bytes.new(), state: .Ready
+    }
+}
+
+priv struct JournalBase { priv checkpoint: JournalCheckpoint, priv is_latest: bool, priv unsaved_work: bool }
+
+priv fn journal_base(
+    directory: SnapshotWriteDirectory,
+    known: Option<CheckedGeneration>
+) -> JournalBase needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if known is .Some(CheckedGeneration { stamp, journal: .Some(checkpoint), unsaved_work, .. })
+        && entry_stamp(directory, LATEST)? == .Some(stamp) {
+        return JournalBase { checkpoint: checkpoint.clone(), is_latest: true, unsaved_work }
+    }
+    let .Some(base) = select(.Rotate, directory)? else { fail .Journal("missing snapshot") }
+    let .Some(checkpoint) = checked_checkpoint(base.snapshot)? else { fail .Journal("unbound snapshot") }
+    JournalBase {
+        checkpoint: checkpoint.to_owned(), is_latest: base.is_latest, unsaved_work: has_unsaved_work(base.snapshot)
     }
 }
 

@@ -12,13 +12,12 @@ priv enum Access { Recover, Rotate }
 
 priv struct Generation { priv snapshot: SessionSnapshot, priv is_latest: bool }
 
-// Only fields without Serde defaults. The outer pass reads optional and flattened fields.
+// The small fields without Serde defaults. `read_snapshot` reads all others.
 @derive(std.Json)
 priv struct SnapshotCore {
     priv version: u32
     priv cwd: str
     priv saved_at_ms: u64
-    priv buffers: Vec<SessionBufferSnapshot>
     priv current_buffer_index: u64
     priv window_layout: red.editing.window.WindowManagerSnapshot
 }
@@ -348,13 +347,12 @@ priv fn validate_snapshot(move snapshot: SessionSnapshot) -> SessionSnapshot fai
     move snapshot
 }
 
+// The texts can take 100 MB, so this goes over them only once.
 priv fn read_snapshot(bytes: [u8]) -> SessionSnapshot fails { std.json.Bad } {
-    let core = std.json.decode_bytes<SnapshotCore>(bytes)?
-    let snapshot = SessionSnapshot.editor_view(
-        move core.cwd, core.saved_at_ms, move core.buffers, core.current_buffer_index,
-        move core.window_layout, .None
-    )
-    snapshot.version = core.version
+    let core = std.json.Writer.new()
+    core.begin_object()
+    let buffers: Vec<SessionBufferSnapshot> = []
+    let others: Vec<(str, u64, u64)> = []
     let seen = std.BTreeSet.new<str>()
     let input = std.json.Pull.with_surrogates(bytes, .Reject)
     input.enter_object()?
@@ -363,9 +361,75 @@ priv fn read_snapshot(bytes: [u8]) -> SessionSnapshot fails { std.json.Bad } {
         if !seen.insert(name.clone()) {
             fail std.json.Bad { at: input.offset(), expected: "unique snapshot field $name", found: .Str }
         }
-        read_snapshot_field(mut snapshot, name, mut input)?
+        match name {
+            "version" | "cwd" | "saved_at_ms" | "current_buffer_index" | "window_layout" =>
+                copy_field(mut core, name, mut input)?,
+            "buffers" => {
+                input.enter_array()?
+                while input.next_elem_kind()?.is_some() { buffers.push(read_buffer(mut input)?) }
+            },
+            _ => {
+                let start = input.offset()
+                input.skip_value()?
+                others.push((name, start, input.offset()))
+            },
+        }
+    }
+    if !input.at_end() { fail std.json.Bad { at: input.offset(), expected: "end of snapshot", found: .Other } }
+    if !seen.contains("buffers") { fail std.json.Bad { at: input.offset(), expected: "buffers", found: .Close } }
+    let SnapshotCore { version, cwd, saved_at_ms, current_buffer_index, window_layout } = small_fields<SnapshotCore>(move core)?
+    let snapshot = SessionSnapshot.editor_view(
+        move cwd, saved_at_ms, move buffers, current_buffer_index, move window_layout, .None
+    )
+    snapshot.version = version
+    for (name, start, end) in others {
+        let value = std.json.Pull.with_surrogates(bytes[start..end], .Reject)
+        read_snapshot_field(mut snapshot, name, mut value)?
     }
     move snapshot
+}
+
+priv fn copy_field(mut out: std.json.Writer, name: str, mut input: std.json.Pull) fails { std.json.Bad } {
+    let raw = input.read_raw()?
+    let value = std.bytes.to_str(raw) catch {
+        _ => fail std.json.Bad { at: 0, expected: "UTF-8 text", found: .Str }
+    }
+    out.field_raw(name, value)?
+}
+
+/// The derived reader takes what is left of a record without its big fields.
+priv fn small_fields<T: std.Json>(move json: std.json.Writer) -> T fails { std.json.Bad } {
+    json.end_object()
+    std.json.decode_bytes<T>(json.finish_bytes())?
+}
+
+priv fn read_buffer(mut input: std.json.Pull) -> SessionBufferSnapshot fails { std.json.Bad } {
+    let small = std.json.Writer.new()
+    small.begin_object()
+    let texts = std.BTreeMap.new<str, Option<str>>()
+    input.enter_object()?
+    while input.next_field_key()? is .Some(raw) {
+        let name = std.json.key_str(raw)?
+        match name {
+            "contents" | "saved_contents" | "disk_contents" => {
+                if texts.contains(name) {
+                    fail std.json.Bad { at: input.offset(), expected: "unique buffer field $name", found: .Str }
+                }
+                let text: Option<str> = if input.peek_kind()? is .Null { input.read_null()?; .None } else { .Some(input.read_str()?) }
+                texts.insert(name, move text)
+            },
+            _ => copy_field(mut small, name, mut input)?,
+        }
+    }
+    let .Some(.Some(contents)) = texts.remove("contents") else {
+        fail std.json.Bad { at: input.offset(), expected: "contents", found: .Close }
+    }
+    small.field_str("contents", "")
+    let buffer = small_fields<SessionBufferSnapshot>(move small)?
+    buffer.contents = move contents
+    if texts.remove("saved_contents") is .Some(saved) { buffer.saved_contents = move saved }
+    if texts.remove("disk_contents") is .Some(disk) { buffer.disk_contents = move disk }
+    move buffer
 }
 
 // A newer writer may add fields without changing the shape of the known ones.
