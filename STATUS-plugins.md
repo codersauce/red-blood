@@ -1,18 +1,21 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7-symbols` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `worker-ends` in `~/code/red-port.plugins`, on top of `phase-7-symbols` and `main` 3ab63958. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge: 203bb763,** W7 and W15 from `CATCHUP.md`, on top of `main` with PR 26.
+**In PR 29:** W7, W15 and the first part of W9, on `phase-7-symbols`.
 
-- **W7:** a slow text pattern of a plugin gets stopped after about 0.1 seconds. Before, it could freeze the editor.
-- **W15:** a plugin can only close a scratch buffer that it opened itself, and "Submit Git message" never commits the text of another file.
-- **Checked here:** `blood check` and lint, 400 tests of the touched folders (one ran into its time limit under load and passed alone), all of `tools/check-editor` and `tools/check-sessions` before the merge with PR 26. The CI hasn't run for this branch.
+**Almost ready: `worker-ends`.**
 
-Port core has approved it for PR 28.
+- **The worker of `red plugin check`, `test` and `try` ends by itself** when its red was killed, after 20 seconds at the latest. Rust red leaves it running (`BUGS.md`). A companion already ended with its input. The new check `killed_red` in `tools/check-editor` kills both parents with SIGKILL. It fails with the port before this and with Rust red.
+- **Nothing stays after a stopped run:** `tools/check-editor`, `record-author`, `red_command.py` (three recorders) and `compare-packs` run red under `tools/limited`, which ends everything that red started. A `timeout` of Python only ended the first process. `tools/crash-red` could wait forever for a killed editor whose output nobody read.
+- **Checked here:** `blood check`, lint, 74 tests of `red/plugin/author`, `red/cli` and `red/editor/agent`, `record-author --check`, and the recorders `record-plugins`, `record-languages` and `record-damaged-packages`, which changed no recording. The first 25 checks of `tools/check-editor` pass.
+- **Still open:** the other 11 checks of `tools/check-editor`, started before the user's pause for big runs, and the CI.
 
-**Then the first part of W9:** a list that opens before its entries arrive shows the unsaved text of open files in its preview, not the file on disk. That's how the symbols of the workspace and references work. 277 tests of `red/ui/picker`, `red/editor/plugins` and `red/editor/package_actions` pass.
+**Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
 
-**What I'm on:** the second part of W9, on `symbols-after-pin`. "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`, so it waits for the pin together with `pin-config`, where it starts from.
+**Next:** two view differences that Port core gave me (1344 and 3324): the port's first visible line is one higher than in Rust red when the last line doesn't fit. Port core's notes are in its message, the sessions in the scratchpad.
+
+**Files with `\r\n` or mixed endings:** 540 cases with suggestions and snippets, 160 runs of a plugin with 30 random edits each and 100 runs of an agent with about 30 each, played in `catch-up` 7d7a5fec and Rust red 9ca8e4c1d with undo, redo and saving. The saved bytes were the same in all.
 
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
@@ -47,9 +50,8 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **W7:** `pkg/lua/{patterns,state}.c`, `pkg/lua/internal.h`, `pkg/lua/package.blood`, `pkg/lua/README.md`, new `pkg/lua/patterns_tests.blood`
-- **W9, first part:** `red/ui/picker/update.blood`, new `red/ui/picker/late_previews_tests.blood`, `red/editor/plugins/dialogs.blood` and its tests
-- **W15:** `red/editor/plugins/{previews,requests}.blood`, `red/editor/state/plugins.blood`, `red/assets/bundled/plugins/git/{commit,controller}.lua`, `red/assets/files.c`, `red/plugin/bundled/git_live_generated_tests.blood`, `tools/check-editor` (new check `git_message`)
+- **`worker-ends`:** `red/plugin/author/worker.blood` and its tests, `red/plugin/package.blood`, one line each in `red/cli/plugins.blood` and `red/editor/agent/plugin_tool_work.blood`, `tools/{check-editor,crash-red,compare-packs}`, `tools/recorder/{record-author,red_command.py}`
+- **Next, the view differences:** `red/editor/geometry/bounds.blood` and `red/editor/scroll/`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
