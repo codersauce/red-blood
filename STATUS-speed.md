@@ -52,6 +52,7 @@ Tried out for the point about linked folders: the settings folder moved while re
 3. Then a full board with `--save`, which also replaces the old table in `SPEED.md`, and the spare scenarios.
 4. The next ideas from the profile of typing in text: telling the plugins about each key (20%), and system calls in many places (24%).
 5. Port agents' `leave_out_damaged_history` in `red/session_writer.blood` (branch `phase-10-inline-sessions`): read. Run the scenarios for saving, quitting and `--resume` on it after PR 29.
+6. A scenario for keys in a long wrapped file, with the cursor in the middle of the window. On `catch-up` (573470fa, red #596), `ensure_cursor_visible` in `red/editor/selection.blood` looks through the window's rows several times per key. Rust red caches the layout there. Nobody has measured it. Compare `catch-up` with the state before, and with Rust red at the new pin.
 
 **Not mine:** the first frame of a Rust file (Port syntax, `red/editor/languages/startup_colors.blood`), and until its next PR `red/plugin/runtime/{timing,host,reload,companions}`, `red/plugin/registry/{events,commands}` and `red/editor/plugins/background.blood` (Port plugins).
 
