@@ -71,6 +71,8 @@ fn rare(backend: &str) -> Vec<Vec<Value>> {
         vec![json!(["block"]), start(0, "one"), say(0, "one", "t0"), save(0, false), save(0, true), resume(1, "two"),
             json!(["unblock"]), save(0, false), wait(0), save(0, false), json!(["quit", 0]), start(0, "link")],
         // The same folder by two names, and one that's gone.
+        vec![start(0, "two"), say(0, "link/gone", "t0"), save(0, true), json!(["quit", 0]),
+            json!(["start", 1, backend, "two", saved(backend, "link/gone", 2), null]), save(1, true), json!(["quit", 1])],
         vec![start(0, "one"), say(0, "one", "t0"), save(0, true), say(0, "link", "t1"), save(0, true), say(0, "gone", "t2"),
             save(0, true), json!(["quit", 0]), start(1, "link"), json!(["start", 2, backend, "two", saved(backend, "gone", 2), null])],
         // Who comes second stays second, even when the first one is gone.

@@ -42,7 +42,33 @@ pub async fn walks() -> anyhow::Result<Vec<Value>> {
     for others in [0, 20] {
         rows.push(full(others).await?);
     }
+    rows.push(twins().await?);
     Ok(rows)
+}
+
+/// A damaged conversation with two notes of one ID, in two files and in the same one. Later the first of them is gone.
+async fn twins() -> anyhow::Result<Value> {
+    let mut walk = Walk::new(WALKS + 40).await?;
+    let id = "11111111-1111-4111-8111-111111111111";
+    let note = |file: &str, line: usize, message: &str| json!({
+        "id": id, "session_id": "s", "turn_id": "u", "path": file, "start_line": line, "end_line": line, "message": message,
+        "expected_fingerprint": null,
+    });
+    let delete = |line: usize| json!(["call", {"tool": "apply_edits", "path": "a.rs", "expected_revision": "now", "edits": [
+        {"start": {"line": line, "character": 0}, "end": {"line": line + 1, "character": 0}, "new_text": ""}]}]);
+    let dismiss = json!(["call", {"tool": "dismiss_annotations", "annotation_ids": ["#0"]}]);
+    for second in [("b.md", 2), ("a.rs", 4)] {
+        for step in [
+            json!(["file", "b.md"]), json!(["file", "a.rs"]),
+            json!(["records", [note("a.rs", 1, "first"), note(second.0, second.1, "second")]]),
+            json!(["open", "#0"]), json!(["file", "b.md"]), json!(["open", "#0"]), json!(["file", "a.rs"]), delete(1),
+            json!(["open", "#0"]), json!(["go to", 0]), json!(["open", "#0"]), json!(["sync"]), dismiss.clone(),
+            json!(["open", "#0"]), json!(["sync"]),
+        ] {
+            walk.take(step).await?;
+        }
+    }
+    walk.finish()
 }
 
 /// What the agent hears of comments that it didn't write.
