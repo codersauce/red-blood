@@ -1,0 +1,428 @@
+// A latest.json that no longer says where its journal goes on.
+namespace red.session
+
+/// Two snapshots and a journal that leads on from the first. The second one covers `covered` actions of `actions`.
+priv fn two_snapshots(
+    claim: EditorClaim, covered: u64, actions: u64
+) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    let writer = start_test_journal(claim)?
+    defer JournalWriter.close(move writer)?
+    for i in 1..=actions { test_append(mut writer, claim, i)? }
+    let second = journal_snapshot(covered)
+    save_journal_snapshot(claim, mut second)?
+    assert second.generation == 2
+}
+
+/// Change the journal block of latest.json.
+priv fn change_latest(claim: EditorClaim, from: str, to: str) -> Vec<u8> needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let path = claim.store.latest_path()
+    let text = std.sys.Fs.read_text_os(path)?
+    let assert .Ok(at) = try text.find("\"$JOURNAL_FIELD\":")
+    let block = text[at..].clone().replace(from, to)
+    let changed = "${text[..at]}$block"
+    assert changed != text
+    std.sys.Fs.write_os(path, text_bytes(changed))?
+    text_bytes(changed)
+}
+
+priv fn damage_latest(claim: EditorClaim) -> Vec<u8> needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    change_latest(claim, "\"generation\":2", "\"generation\":7")?
+}
+
+priv fn both_snapshots(claim: EditorClaim) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    (std.sys.Fs.read_os(claim.store.latest_path())?, std.sys.Fs.read_os(claim.store.directory.join_str(PREVIOUS))?)
+}
+
+priv fn chosen(claim: EditorClaim) -> SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(found) = select(.Recover, claim.directory)? else { fail .Invalid("no snapshot") }
+    move found.snapshot
+}
+
+test "after damage in its journal block, the previous snapshot and the journal bring everything back" {
+    provide { red.system.file_io.TestFiles } {
+        // The journal can also end where the previous snapshot stands.
+        for (covered, actions) in [(1u64, 3u64), (0, 0)] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            two_snapshots(claim, covered, actions)?
+            let _ = damage_latest(claim)?
+
+            let base = chosen(claim)?
+            assert base.generation == 1
+            let marker = test_marker(claim, base)?
+            let end = read_test_actions(claim, marker)?
+            assert end.position.sequence == actions
+
+            let replayed = journal_snapshot(actions)
+            save_journal_snapshot(claim, mut replayed)?
+            finish_replay(claim, marker, end, replayed.generation, { _ => () })?
+            let latest = chosen(claim)?
+            assert latest.generation == replayed.generation && test_binding(latest).position.sequence == actions
+            // The previous one is still the one that the replay started from.
+            assert read_generation(claim.directory, PREVIOUS, .Recover)?.generation == 1
+            let writer = JournalWriter.open(claim, test_binding(latest), { _ => () })?
+            JournalWriter.close(move writer)?
+        }
+    }
+}
+
+test "without a complete way back, a damaged journal block still stops everything" {
+    provide { red.system.file_io.TestFiles } {
+        for case in ["no previous", "previous of Rust red", "no journal", "damaged journal", "too short a journal"] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            two_snapshots(claim, 1, 3)?
+            let _ = damage_latest(claim)?
+            let previous = claim.store.directory.join_str(PREVIOUS)
+            let journal = claim.store.directory.join_str(JOURNAL_NAME)
+            match case {
+                "no previous" => std.sys.Fs.remove_os(previous)?,
+                "previous of Rust red" => {
+                    let theirs = folder_snapshot("older text")
+                    theirs.generation = 1
+                    std.sys.Fs.write_os(previous, encode_snapshot(theirs)?)?
+                },
+                "no journal" => std.sys.Fs.remove_os(journal)?,
+                "damaged journal" => patch_journal(claim, b"\xff", FRAME_BYTES + FRAME_HEADER_BYTES)?,
+                _ => {
+                    // With a wrong checksum, this number could be the damaged one. A block from before the checksum has none.
+                    let latest = decode_snapshot(std.sys.Fs.read_os(claim.store.latest_path())?)?
+                    let assert .Some(block) = latest.journal.take()
+                    block.generation = 2
+                    let crc = checkpoint_crc(block)
+                    let _ = change_latest(claim, ",\"crc\":$crc", "")?
+                    let _ = change_latest(claim, "\"sequence\":1", "\"sequence\":4")?
+                },
+            }
+            let before = std.sys.Fs.read_os(claim.store.latest_path())?
+            let latest = chosen(claim)?
+            assert latest.generation == 2
+            assert (try begin_replay(claim, latest, { _ => () })) is .Err(.Journal(_))
+            let next = journal_snapshot(3)
+            assert (try save_journal_snapshot(claim, mut next)).is_err()
+            assert std.sys.Fs.read_os(claim.store.latest_path())? == before
+        }
+    }
+}
+
+/// Every place of a digit in the journal block of latest.json.
+priv fn digits_of_block(text: str) -> Vec<u64> fails { std.NotFound } {
+    let places: Vec<u64> = []
+    let at = text.find("\"$JOURNAL_FIELD\":")?
+    for i in at..text.len() { if std.text.is_ascii_digit(text.byte(i)) { places.push(i) } }
+    places
+}
+
+test "one wrong digit anywhere in the journal block never costs an action" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 3)?
+        let path = claim.store.latest_path()
+        let good = std.sys.Fs.read_text_os(path)?
+        let places = digits_of_block(good)?
+        // At least the numbers of the format, both generations, the stream, the last action and the checksum.
+        assert places.len() > 12
+        let went_back: u64 = 0
+        let refused: u64 = 0
+        let unreadable: u64 = 0
+        for at in places {
+            for digit in ["0", "3", "9"] {
+                if good[at..at + 1] == digit { continue }
+                let changed = "${good[..at]}$digit${good[at + 1..]}"
+                std.sys.Fs.write_os(path, text_bytes(changed))?
+                if (try decode_snapshot(std.bytes.of_str(changed))) is .Err(_) { unreadable += 1 }
+                let base = chosen(claim)?
+                if base.generation == 1 {
+                    assert replay_test_actions(claim, base)?.position.sequence == 3
+                    std.sys.Fs.remove_os(claim.store.directory.join_str(REPLAY_MARKER))?
+                    went_back += 1
+                    continue
+                }
+                // The number of the format. It can be from a newer red.
+                assert (try checked_checkpoint(base)) is .Err(.Unsupported(_))
+                refused += 1
+            }
+        }
+        // JSON has no numbers with a leading zero. Then the whole file is unreadable, and red goes back as well.
+        assert went_back > 2 * places.len() && refused <= 3 && unreadable == 1
+    }
+}
+
+test "one wrong letter in the name of the journal block never costs an action" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 3)?
+        let path = claim.store.latest_path()
+        let good = std.sys.Fs.read_text_os(path)?
+        let start = good.find("\"$JOURNAL_FIELD\":")? + 1
+        for at in start..start + JOURNAL_FIELD.len() {
+            std.sys.Fs.write_os(path, text_bytes("${good[..at]}x${good[at + 1..]}"))?
+            let base = chosen(claim)?
+            assert base.generation == 1
+            assert replay_test_actions(claim, base)?.position.sequence == 3
+            std.sys.Fs.remove_os(claim.store.directory.join_str(REPLAY_MARKER))?
+        }
+    }
+}
+
+test "a journal block without a checksum still counts" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 3)?
+        let latest = chosen(claim)?
+        let crc = checkpoint_crc(test_binding(latest))
+        let _ = change_latest(claim, ",\"crc\":$crc", "")?
+        assert chosen(claim)?.generation == 2 && !has_damaged_checkpoint(chosen(claim)?)
+        assert replay_test_actions(claim, chosen(claim)?)?.position.sequence == 3
+    }
+}
+
+test "nobody goes back behind the journal block of a newer red" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 3)?
+        let _ = change_latest(claim, "\"version\":$JOURNAL_VERSION", "\"version\":${JOURNAL_VERSION + 1}")?
+        let before = both_snapshots(claim)?
+        let latest = chosen(claim)?
+        assert latest.generation == 2
+        assert (try begin_replay(claim, latest, { _ => () })) is .Err(.Unsupported(_))
+        let next = journal_snapshot(3)
+        assert (try save_journal_snapshot(claim, mut next)) is .Err(.Unsupported(_))
+        assert both_snapshots(claim)? == before
+    }
+}
+
+test "without a replay, no snapshot passes over a damaged journal block" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 3)?
+        let _ = damage_latest(claim)?
+        let before = both_snapshots(claim)?
+        let next = journal_snapshot(3)
+        assert (try save_journal_snapshot(claim, mut next)) is .Err(.Journal(_))
+        // And one that doesn't have everything from the journal doesn't pass over it during the replay either.
+        let _ = test_marker(claim, chosen(claim)?)?
+        let short = journal_snapshot(2)
+        assert (try save_journal_snapshot(claim, mut short)) is .Err(.Journal(_))
+        assert both_snapshots(claim)? == before
+    }
+}
+
+/// What `--resume` does until the first snapshot is there. Every step can stop it.
+priv fn resume_over_damage(claim: EditorClaim, mut stop: JournalStop) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    two_snapshots(claim, 1, 3)?
+    let _ = damage_latest(claim) catch { _ => fail .Invalid("damaged test file") }
+    let result = try finish_resume(claim, false, { _ => interrupt_journal(mut stop) })
+    check_interruption(stop, result.is_err())
+}
+
+/// The replay itself can fail too. Then the user gets the text of the base.
+priv fn finish_resume(claim: EditorClaim, fails_to_replay: bool, observe: Step -> ()) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    let config = claim.store.directory.join_str("config")
+    let _ = keep_damaged_snapshot(claim, config, observe)?
+    let set_aside_from: Option<ReplayMarker> = .None
+    match begin_replay(claim, chosen(claim)?, observe)? {
+        .SnapshotOnly => return,
+        .SetAside(marker) => set_aside_from = .Some(marker.clone()),
+        .Replay(marker) => if fails_to_replay { set_aside_from = .Some(marker.clone()) } else {
+            let end = read_test_actions(claim, marker)?
+            let replayed = journal_snapshot(end.position.sequence)
+            publish_snapshot(claim.directory, mut replayed, { s => try encode_snapshot(s) }, .None, observe)?
+            finish_replay(claim, marker, end, replayed.generation, observe)?
+        },
+    }
+    let .Some(marker) = set_aside_from else { return }
+    let failed = set_aside(claim, config, marker, observe)?
+    let fresh = journal_snapshot(0)
+    let checkpoint: JournalCheckpoint = test_binding(fresh).to_owned()
+    checkpoint.position.stream = JournalStream { high: 3, low: 4, base_generation: 0 }
+    fresh.journal = .Some(move checkpoint)
+    publish_snapshot(claim.directory, mut fresh, { s => try encode_snapshot(s) }, .None, observe)?
+    finish_set_aside(claim, failed.marker, fresh.generation, observe)?
+}
+
+/// After whatever happened before, the next resume works, and there's one copy of the damaged file.
+priv fn check_next_resume(claim: EditorClaim) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    finish_resume(claim, false, { _ => () })?
+    assert entry_metadata(claim.directory, REPLAY_MARKER)?.is_none()
+    let latest = chosen(claim)?
+    assert latest.generation > 1 && !has_damaged_checkpoint(latest)
+    assert kept_copies(claim)?.len() == 1
+}
+
+priv fn kept_copies(claim: EditorClaim) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let folder = claim.store.directory.join_str("config").join_str(FAILED_JOURNALS)
+    let copies: Vec<Vec<u8>> = []
+    for entry in std.sys.Fs.list(folder.to_str_lossy()) catch { io => fail .Io(io) } {
+        if !entry.name.starts_with("damaged-") { continue }
+        copies.push(std.sys.Fs.read_os(folder.join_str(entry.name)) catch { io => fail .Io(io) })
+    }
+    copies
+}
+
+test "a resume that goes back to the previous snapshot can stop at every step" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        sweep_journal_steps({ claim, stop => try resume_over_damage(claim, mut stop) }, { claim => try check_next_resume(claim) })?
+    }
+}
+
+priv fn fail_over_damage(claim: EditorClaim, mut stop: JournalStop) needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error } {
+    two_snapshots(claim, 1, 3)?
+    let _ = damage_latest(claim) catch { _ => fail .Invalid("damaged test file") }
+    let result = try finish_resume(claim, true, { _ => interrupt_journal(mut stop) })
+    check_interruption(stop, result.is_err())
+}
+
+test "a replay from the previous snapshot can fail and stop at every step" {
+    provide { red.system.file_io.TestFiles, std.r#test.TrapChild } {
+        sweep_journal_steps({ claim, stop => try fail_over_damage(claim, mut stop) }, { claim => try check_next_resume(claim) })?
+    }
+}
+
+test "the text of the damaged snapshot is still there afterwards" {
+    provide { red.system.file_io.TestFiles } {
+        for fails_to_replay in [false, true] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            two_snapshots(claim, 1, 1)?
+            // The journal had lost track, so only the snapshot has this text, at the same position.
+            let _ = change_text(claim, "exact base", "only in here")?
+            let damaged = damage_latest(claim)?
+            assert rank_if_any(claim.store)? is .Some(session) && session.rank.unsaved
+            finish_resume(claim, fails_to_replay, { _ => () })?
+            assert !std.sys.Fs.read_text_os(claim.store.latest_path())?.contains("only in here")
+            assert kept_copies(claim)? == [damaged]
+        }
+    }
+}
+
+priv fn change_text(claim: EditorClaim, from: str, to: str) -> str needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let path = claim.store.latest_path()
+    let text = std.sys.Fs.read_text_os(path)?
+    let changed = text.replace(from, to)
+    assert changed != text
+    std.sys.Fs.write_os(path, text_bytes(changed))?
+    changed
+}
+
+test "a marker from an earlier resume doesn't block a snapshot that was damaged later" {
+    provide { red.system.file_io.TestFiles } {
+        // The earlier resume ended during its replay, after the archive, or right before the archive's journal went.
+        for case in 0u64..3 {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            two_snapshots(claim, 1, 3)?
+            let journal = claim.store.directory.join_str(JOURNAL_NAME)
+            let bytes = std.sys.Fs.read_os(journal)?
+            let marker = test_marker(claim, chosen(claim)?)?
+            if case > 0 { let _ = set_aside(claim, claim.store.directory.join_str("config"), marker, { _ => () })? }
+            if case == 2 {
+                let file = create(claim.directory, JOURNAL_NAME, .Temporary)?
+                defer std.sys.Fs.close_quiet(move file)
+                std.sys.Fs.write_all(file, bytes)?
+            }
+            let _ = damage_latest(claim)?
+            check_next_resume(claim)?
+            // And the one after it has nothing left to do.
+            finish_resume(claim, false, { _ => () })?
+        }
+    }
+}
+
+test "a damaged journal block in the previous snapshot doesn't stop the next one" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 1)?
+        let previous = claim.store.directory.join_str(PREVIOUS)
+        let good = std.sys.Fs.read_text_os(previous)?
+        let at = good.find("\"$JOURNAL_FIELD\":")?
+        let block = good[at..].clone()
+        for (from, to, passes) in [("\"generation\":1", "\"generation\":8", true), ("\"version\":1", "\"version\":2", false)] {
+            let changed = block.replace(from, to)
+            assert changed != block
+            std.sys.Fs.write_os(previous, text_bytes("${good[..at]}$changed"))?
+            let next = journal_snapshot(1)
+            assert (try save_journal_snapshot(claim, mut next)).is_ok() == passes
+            if passes {
+                let writer = JournalWriter.open(claim, test_binding(next), { _ => () })?
+                JournalWriter.close(move writer)?
+            }
+        }
+    }
+}
+
+test "a copy that someone has changed stays as it is and stops nothing" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 3)?
+        let damaged = damage_latest(claim)?
+        let config = claim.store.directory.join_str("config")
+        let assert .Some(first) = keep_damaged_snapshot(claim, config, { _ => () })?
+        std.sys.Fs.write_os(first, text_bytes("edited"))?
+        for _ in 0..2 {
+            let assert .Some(second) = keep_damaged_snapshot(claim, config, { _ => () })?
+            assert second != first && std.sys.Fs.read_os(second)? == damaged
+        }
+        assert std.sys.Fs.read_os(first)? == text_bytes("edited") && kept_copies(claim)?.len() == 2
+        finish_resume(claim, false, { _ => () })?
+        assert chosen(claim)?.generation == 2
+    }
+}
+
+test "a folder that can't take the copy is named, and nothing else changes" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 3)?
+        let _ = damage_latest(claim)?
+        let before = both_snapshots(claim)?
+        let config = claim.store.directory.join_str("config")
+        let archives = config.join_str(FAILED_JOURNALS)
+        // Everybody can read it, or it isn't a folder at all.
+        std.sys.Fs.make_dir_all(archives.to_str_lossy())?
+        for is_folder in [true, false] {
+            if !is_folder {
+                std.sys.Fs.rename_os(archives, config.join_str("elsewhere"))?
+                std.sys.Fs.write_os(archives, text_bytes("a file"))?
+            }
+            let shown = match try keep_damaged_snapshot(claim, config, { _ => () }) {
+                .Err(.Journal(reason)) | .Err(.Invalid(reason)) => reason.clone(),
+                .Err(.Io(error)) => error.path.clone(),
+                _ => "",
+            }
+            assert shown.contains(archives.to_str_lossy())
+        }
+        assert both_snapshots(claim)? == before && entry_metadata(claim.directory, REPLAY_MARKER)?.is_none()
+    }
+}
