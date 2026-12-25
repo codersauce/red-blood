@@ -29,7 +29,10 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **`shell-reads` is in PR 29** (cd6b813c), reviewed by Port core: `:e!` and `:diffdisk` no longer freeze red after `red /dev/stdin` in a terminal, and red reads and writes through the descriptor that it got, so on Linux nothing should wait there. The CI runs the test for `red >(command)` on Linux for the first time. Left for later: after `red /dev/stdin < notes.txt`, `:e!` could read the file again on Linux.
 
-**W28 and N22 are done** on `catch-up` (573470fa) and wait for the pin.
+**W28 and N22 are done** on `catch-up` (573470fa) and wait for the pin. Port plugins reviewed them by reading. It found one mistake in N22, repaired in 9b6b3e71: an arrow key revived a block insertion that had ended, and a later snippet became plain text. W28 matches the Rust. Two points are open:
+
+- **Copilot's grey text over several rows** at the end of a file: Rust red counts those rows when it scrolls. Nobody has checked whether the port does. That's older than W28.
+- **Speed:** in a wrapped file, `ensure_cursor_visible` now looks through the window's rows more often per key when the cursor isn't on the top line. Not measured yet.
 
 **Windows files compared with red 9ca8e4c1d** on 2026-12-25: about 550 sessions with `\r\n` on disk and in the buffers. One difference depends on the line endings: a mapped `Paste` action keeps `\r\n` in the port and writes `\n` in Rust red (`test_yank_line_key_sequence_pastes_linewise-2`, belongs to improvement 9). Eight sessions ran into the player's five seconds and weren't repeated. Edits by agents aren't covered.
 
