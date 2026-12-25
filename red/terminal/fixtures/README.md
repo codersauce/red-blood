@@ -6,6 +6,7 @@
 - **`keys.jsonl`:** what each key sends. `modes` is what the program wrote before, and `keys` holds modifiers, key and the bytes sent.
 - **`sgr.jsonl`:** colored text from Ghostty, and the plain text and styles that red makes of it. Color `n` of the palette is `#nn0001`.
 - **`programs.jsonl`:** what happens to real programs. How they start and end, a resize while one prints, who is left when a terminal closes or red gets killed, and Ctrl-C for a program that never reads. These are facts without times, so a busy computer gives the same ones.
+- **`approvals.jsonl`:** whether an agent may run a command in a terminal. There are four kinds of lines. With `script`: how red splits a command line, whether it can delete something, and why it gets refused before anything runs (`check` for a command, `typed` for text sent to a running program, `name` for the same text as a terminal's name). With `thread`: Codex's settings, and for each command and answer of the rules whether red runs it, asks or refuses. With `directory`: how the question names the folder. With `declined`: the answer when the user says no.
 
 How to read a case in `screens.jsonl`:
 
