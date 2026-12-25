@@ -775,6 +775,7 @@ Each phase adds what it finds.
 - red refuses to start if its output goes into a pipe or a file ("stdout must be a terminal"). Rust red writes the screen into it.
 - A read-only preview isn't there after a crash. In Rust red it comes back as an editable "[No Name]".
 - The actions `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` are left out and say so. Nothing in Rust red uses the first three, and `DoPing` only sends the language server an empty search.
+- Ctrl-C during a counted repeat such as `50000.` stops at once. Rust red types the first key of every round that's left.
 - A named pipe is refused while the editor runs. Rust red waits until another program opens it, and freezes until then.
 - "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
