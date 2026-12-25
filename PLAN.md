@@ -771,6 +771,8 @@ Each phase adds what it finds.
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
 - Searching for a raw byte, such as `(?-u:\xFF)`, finds nothing. Rust red shows an error.
 - The cursor treats a few characters differently (checked). Blood and Rust agree on what counts as one character, except for 57 unassigned characters, and in broken Hindi or similar text, where a vowel-killing sign has no letter before it.
+- A named pipe is refused while the editor runs. Rust red waits until another program opens it, and freezes until then.
+- "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
 - Quitting during `:update` also stops the update. It either hasn't touched the installed program by then or has already replaced it. In Rust red the update goes on after red has ended.
 

@@ -119,6 +119,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`:update` never installs a release of Rust red over the port.** It says "This version of Red has no releases to update from yet.", and nothing looks for updates once a day. Where the port's own releases will come from is a question for you, below. Commits dbc795bf and bf1e384e.
 - **A damaged note about the last daily check counts as expired.** Rust red never checks again after one. Commit bf1e384e.
 - **`--self-check` leaves the settings alone.** The port copies Rust red's settings on its first start, but not for this check, because an update runs it in a program that isn't installed yet. Commit 855bb925.
+- **Named pipes and "Overwrite" work differently from Rust red,** because copying it would freeze the editor or lose somebody's text (`BUGS.md`). The port refuses a named pipe while it runs, for opening, reloading and saving, also with `:w!`. And if a file changed again while `:diffdisk` was open, "Overwrite" shows the new difference and asks once more.
 
 ## New bugs in your installed red
 
