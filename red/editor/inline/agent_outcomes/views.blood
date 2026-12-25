@@ -1,0 +1,233 @@
+// How the agent's work on a request shows: marks in the text, parts of the history, and the review of its changes.
+// From src/editor/inline_agent_outcomes.rs:50 and 360.
+namespace red.editor
+
+/// One mark for each file that the last agent has changed.
+priv fn agent_markers(documents: Documents, inline: Inline) -> Vec<HistoryMarker> needs { std.sys.Fs } {
+    let markers: Vec<HistoryMarker> = []
+    for conversation in inline.history.conversations() {
+        if conversation.resolved { continue }
+        for turn in conversation.turns {
+            if turn.agent_outcomes.is_empty() { continue }
+            let outcome: view red.agent.InlineAgentOutcome = turn.agent_outcomes[turn.agent_outcomes.len() - 1]
+            for file in outcome.files {
+                if file.hidden || file.edits.is_empty() { continue }
+                if agent_marker(documents, turn, outcome, file) is .Some(marker) { markers.push(move marker) }
+            }
+        }
+    }
+    markers
+}
+
+/// None if the text has changed and no mark was there before.
+priv fn agent_marker(
+    documents: Documents, turn: red.agent.InlineHistoryTurn, outcome: red.agent.InlineAgentOutcome,
+    file: red.agent.InlineAgentFile
+) -> Option<HistoryMarker> needs { std.sys.Fs } {
+    let index = file_buffer_index(documents, std.path.OsPath.from_str(file.path))?
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    let edit: view red.agent.InlineAgentEdit = file.edits[file.edits.len() - 1]
+    let origin = InlineCommentOrigin.AgentOutcome { request_id: turn.request_id.clone(), file: file.path.clone() }
+    let unchanged = buffer.contents() == edit.after
+    let line: u64 = 0
+    if unchanged {
+        line = std.num.min(edit.review_offsets()[0], buffer.last_navigable_line())
+    } else {
+        let known = documents.comments.items.find_index({ comment =>
+            comment.origin == origin && comment.anchor.buffer_id == buffer.id() && !comment.detached
+        })?
+        line = documents.comments.items[known].lines(buffer).0
+    }
+    let icon = match outcome.state {
+        .Running => "↗",
+        .Completed => "✓",
+        .Failed | .Cancelled => "!",
+    }
+    let status = open_file_status(buffer, unchanged).text
+    let prompt = red.ui.first_prompt_line(turn.prompt)
+    let message = "$icon ${outcome.state.label()} · $status · ${outcome.files.len()} file(s)\n$prompt · Space v changes · Space H"
+    .Some(HistoryMarker { origin, index, line, message })
+}
+
+priv fn open_file_status(buffer: red.text.buffer.Buffer, unchanged: bool) -> red.ui.HistoryStatus {
+    let dirty = buffer.is_dirty()
+    if !unchanged {
+        let text = if dirty { "Changed since Agent · unsaved" } else { "Changed since Agent · saved" }
+        return red.ui.HistoryStatus { text, tone: .Warning }
+    }
+    if dirty { red.ui.HistoryStatus { text: "Unsaved", tone: .Warning } }
+    else { red.ui.HistoryStatus { text: "Saved", tone: .Success } }
+}
+
+/// A file as the agent left it, or not anymore.
+priv struct AgentFileState {
+    priv status: red.ui.HistoryStatus
+    priv unchanged: bool
+}
+
+priv fn agent_file_state(
+    documents: Documents, file: red.agent.InlineAgentFile
+) -> AgentFileState needs { std.sys.Fs } {
+    if file.edits.is_empty() {
+        return AgentFileState { status: red.ui.HistoryStatus { text: "No edits", tone: .Muted }, unchanged: false }
+    }
+    let after: view str = file.edits[file.edits.len() - 1].after
+    let path = std.path.OsPath.from_str(file.path)
+    if file_buffer_index(documents, path) is .Some(index) {
+        let unchanged = documents.buffers[index].contents() == after
+        return AgentFileState { status: open_file_status(documents.buffers[index], unchanged), unchanged }
+    }
+    let readable = (try std.sys.Fs.stat_follow_os(path)) is .Ok(stat) && stat.kind is .File
+        && stat.len <= red.agent.MAX_AGENT_IMAGE_BYTES
+    if !readable {
+        let status = red.ui.HistoryStatus { text: "Source unavailable", tone: .Warning }
+        return AgentFileState { status, unchanged: false }
+    }
+    let saved: Option<str> = try std.sys.Fs.read_text(file.path)
+    if saved == .Some(after.to_owned()) {
+        return AgentFileState { status: red.ui.HistoryStatus { text: "Saved", tone: .Success }, unchanged: true }
+    }
+    let status = red.ui.HistoryStatus { text: "Changed on disk since Agent", tone: .Warning }
+    AgentFileState { status, unchanged: false }
+}
+
+priv fn agent_blocks(
+    documents: Documents, turn: red.agent.InlineHistoryTurn, with_changes: bool, cwd: str
+) -> Vec<red.ui.HistoryBlock> needs { std.sys.Fs } {
+    let blocks: Vec<red.ui.HistoryBlock> = []
+    for outcome in turn.agent_outcomes {
+        blocks.push(.Plain(outcome_summary(outcome)))
+        if outcome.error is .Some(error) { blocks.push(.Plain(error.clone())) }
+        if outcome.files.is_empty() {
+            let text = if outcome.state == .Running { "No editor writes yet." } else { "No editor writes were applied." }
+            blocks.push(.Plain(text))
+        }
+        for file in outcome.files {
+            let line: u64 = 1
+            if !file.edits.is_empty() {
+                let edit: view red.agent.InlineAgentEdit = file.edits[file.edits.len() - 1]
+                line = edit.review_line(edit.review_offsets()[0]) + 1
+            }
+            let label = statusline_strip_prefix(file.path, std.path.OsPath.from_str(cwd)) ?? file.path.clone()
+            blocks.push(.FileLink { text: "$label:$line", path: file.path.clone(), line })
+            let state = agent_file_state(documents, file).status
+            let kind = if file.created { "Created" } else { "Modified" }
+            let text = "$kind · ${state.text} · ${file.edits.len()} edit step(s)"
+            blocks.push(.Status(red.ui.HistoryStatus { text, tone: state.tone }))
+            if !with_changes { continue }
+            for edit in file.edits { blocks.push(diff_block(file.path, (edit.before, edit.after), "after Agent edit")) }
+        }
+        if !with_changes && !outcome.answer.is_empty() { blocks.push(.Markdown(outcome.answer.clone())) }
+    }
+    blocks
+}
+
+priv fn outcome_summary(outcome: red.agent.InlineAgentOutcome) -> str {
+    "${outcome.state.label()} · ${outcome.files.len()} file(s) · ${outcome.change_count()} changed location(s)"
+}
+
+/// A changed place in the work of an agent.
+@derive(Copy)
+priv struct ChangedPlace {
+    priv file: u64
+    priv edit: u64
+    priv offset: u64
+}
+
+priv fn changed_places(outcome: red.agent.InlineAgentOutcome) -> Vec<ChangedPlace> {
+    let places: Vec<ChangedPlace> = []
+    for f in 0..outcome.files.len() {
+        for e in 0..outcome.files[f].edits.len() {
+            for offset in outcome.files[f].edits[e].review_offsets() {
+                places.push(ChangedPlace { file: f, edit: e, offset })
+            }
+        }
+    }
+    places
+}
+
+/// The newest work of an agent on the request, at the first change of this file.
+priv fn agent_file_place(inline: Inline, request: str, path: str) -> Option<(u64, u64)> {
+    let .Some(turn) = inline.history.turn(request) else { return .None }
+    if turn.agent_outcomes.is_empty() { return .None }
+    let last = turn.agent_outcomes.len() - 1
+    let outcome: view red.agent.InlineAgentOutcome = turn.agent_outcomes[last]
+    let file = outcome.files.find_index({ known => known.path == path })?
+    // A file without edits has no place of its own, so the next one's counts.
+    .Some((last, changed_places(outcome).count({ place => place.file < file })))
+}
+
+/// Shows one change of the agent, with its file behind it. Changes nothing.
+priv fn view_agent_changes(
+    mut editor: Editor, request: str, outcome_index: u64, change: u64, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let .Some(turn) = editor.inline.history.turn(request) else { return }
+    if outcome_index >= turn.agent_outcomes.len() { return }
+    let outcome = turn.agent_outcomes[outcome_index].clone()
+    let text = "${outcome_summary(outcome)}\n\nRequest: ${turn.prompt}"
+    if outcome.error is .Some(error) { text.push("\n\n$error") }
+    park_open_request(mut editor, services.now.monotonic)
+    if editor.inline.browser.is_some() { close_inline_history(mut editor, true, services, mut step)? }
+    leave_selection(mut editor)
+    editor.screen.panels.focus_editor()
+
+    let places = changed_places(outcome)
+    let selected = std.num.min(change, places.len().saturating_sub(1))
+    if selected < places.len() {
+        let place = places[selected]
+        let file: view red.agent.InlineAgentFile = outcome.files[place.file]
+        let line = file.edits[place.edit].review_line(place.offset)
+        let state = agent_file_state(editor.documents, file)
+        show_changed_file(mut editor, file.path, if state.unchanged { line } else { 0 }, services)?
+        text.push("\n\nFile ${place.file + 1} of ${outcome.files.len()} · ${state.status.text}\n${file.path}:${line + 1}")
+        text.push("\nChange ${selected + 1} of ${places.len()}")
+        if !state.unchanged { text.push("\nHistorical diff; the current file differs or is unavailable.") }
+    } else { text.push("\n\nNo editor writes were applied.") }
+    if !outcome.answer.is_empty() { text.push("\n\n${outcome.answer}") }
+
+    let popup = red.ui.HoverInfo.for_view(anchored_view(mut editor), move text, .Markdown, [], .None)
+        .with_label("Agent changes").with_shortcut(std.text.Char('H'), "history", .Agent(.OpenInlineHistory))
+    if selected < places.len() {
+        popup = with_agent_change(move popup, outcome, places, selected) { next =>
+            .Agent(.ViewInlineAgentChanges { request_id: request.clone(), outcome: outcome_index, change: next })
+        }
+    }
+    editor.dialogs.current_dialog = .Some(.Hover(move popup))
+}
+
+priv fn show_changed_file(
+    mut editor: Editor, path: str, line: u64, services: Services
+) needs { ActionServices } fails { Error } {
+    let name = std.path.OsPath.from_str(path)
+    if !red.system.utils.is_file(name) && file_buffer_index(editor.documents, name).is_none() { return }
+    let place = red.config.PluginLocation { path: path.clone(), line, column: 0, column_encoding: .Utf8Byte }
+    let _ = execute_with_tracking(mut editor, .Files(.OpenLocation(move place, .Current)), services, false)?
+    editor.screen.panels.focus_editor()
+}
+
+/// The diff of the change, and keys that go to the next one and to the next file.
+priv fn with_agent_change(
+    move popup: red.ui.HoverInfo, outcome: red.agent.InlineAgentOutcome, places: Vec<ChangedPlace>, selected: u64,
+    go_to: (u64) -> red.config.Action
+) -> red.ui.HoverInfo {
+    let place = places[selected]
+    let file: view red.agent.InlineAgentFile = outcome.files[place.file]
+    let edit: view red.agent.InlineAgentEdit = file.edits[place.edit]
+    let shown = (move popup).with_diff(red.ui.HoverDiff {
+        file: file.path.clone(), before: edit.before.clone(), after: edit.after.clone(), after_label: "after Agent edit"
+    })
+    let count = places.len()
+    if count > 1 {
+        shown = (move shown).with_shortcut(std.text.Char('['), "previous change", go_to((selected + count - 1) % count))
+            .with_shortcut(std.text.Char(']'), "next change", go_to((selected + 1) % count))
+    }
+    let files = outcome.files.len()
+    let previous_file = (place.file + files - 1) % files
+    let next_file = (place.file + 1) % files
+    if files > 1 && places.find_index({ other => other.file == previous_file }) is .Some(previous)
+        && places.find_index({ other => other.file == next_file }) is .Some(next) {
+        shown = (move shown).with_shortcut(std.text.Char('F'), "previous file", go_to(previous))
+            .with_shortcut(std.text.Char('f'), "next file", go_to(next))
+    }
+    move shown
+}

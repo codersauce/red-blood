@@ -1,0 +1,303 @@
+// The states of inline requests, and how they wait while the user does something else. From src/editor/inline_jobs.rs.
+namespace red.editor
+
+priv const NEW_REQUEST_NEEDED: str = "source is detached; select the intended code and start a new inline request"
+
+/// Whether the agent's result still fits: nothing has changed in the buffer since the agent got its text.
+priv fn target_matches(documents: Documents, request: InlineRequest) -> bool {
+    let .Some(index) = buffer_index(documents, request.buffer) else { return false }
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    request.expected_revision == .Some(buffer.revision()) && buffer.text_in_range(request.range) == request.expected_text
+}
+
+/// Where a new turn of the open request applies. It may look at changed code again, but only if red is sure of its
+/// place. It never makes an old result fit again.
+priv fn submission_target(editor: Editor) -> red.text.undo.TextRange fails { Error } {
+    let .Some(open) = editor.inline.open else { fail Error { message: "inline assist is no longer active" } }
+    let active = active_index(editor.documents)
+    let .Some(turn) = turn_of(editor.inline, open) else {
+        if current_buffer(editor.documents).id() != open.buffer || !target_matches(editor.documents, open) {
+            fail Error { message: "inline target changed; reopen the saved draft from Space H" }
+        }
+        return open.range
+    }
+    if turn.state == .Pending { fail Error { message: "inline request is still running" } }
+    let searched = SearchedTexts {}
+    let bound = editor.inline.bindings.lookup(turn.request_id)
+    let found = find_source(editor.documents, mut searched, turn.location, bound, open.expected_text, true)
+    let .Some(source) = found else { fail Error { message: "inline source is no longer available" } }
+    if source.index != active || source.state == .Detached { fail Error { message: NEW_REQUEST_NEEDED } }
+    source.range
+}
+
+/// What the popup shows about a request.
+priv fn request_state(editor: Editor, request: InlineRequest) -> red.ui.InlineAssistPopupState {
+    if turn_of(editor.inline, request) is .Some(turn) && unfinished_state(editor, request, turn) is .Some(state) {
+        return state
+    }
+    if request.result_request.is_none() { return .Prompt { initial: "", refining: false } }
+    .Applied {
+        edited: request.transaction.is_some(), comments: comment_group_count(editor.documents.comments, request.group)
+    }
+}
+
+/// None once the result is in the text.
+priv fn unfinished_state(
+    editor: Editor, request: InlineRequest, turn: red.agent.InlineHistoryTurn
+) -> Option<red.ui.InlineAssistPopupState> {
+    match turn.state {
+        .Pending => .Some(.Working),
+        .Ready => .Some(ready_state(editor, request, turn)),
+        .Declined => .Some(.Declined("The proposal remains in InlineHistory.")),
+        .Failed | .Rejected | .Cancelled => .Some(.Failed(turn.error.clone() ?? "Request cancelled")),
+        .Completed => {
+            let .Some(result) = turn.result else { return .None }
+            if result.needs_agent is .Some(reason) { .Some(.NeedsAgent(reason.clone())) } else { .None }
+        },
+    }
+}
+
+priv fn ready_state(
+    editor: Editor, request: InlineRequest, turn: red.agent.InlineHistoryTurn
+) -> red.ui.InlineAssistPopupState {
+    if turn.result is .Some(result) {
+        if result.expanded_scope is .Some(wider) {
+            let place = try pending_wider_range(editor, request)
+            let (start, end) = if place is .Ok(range) { (range.start.line + 1, shown_last_line(range)) } else {
+                (wider.start_line, wider.end_line)
+            }
+            return .WiderReady {
+                stale: place.is_err(), summary: "Wider edit · lines $start–$end\n${wider.reason}"
+            }
+        }
+        if result.needs_agent is .Some(reason) { return .NeedsAgent(reason.clone()) }
+        if !result.changes_text(turn.before) {
+            return .AnswerRetained(
+                turn.error.clone() ?? "Answer received · source changed; read the retained answer or recheck"
+            )
+        }
+    }
+    .Ready { stale: !target_matches(editor.documents, request) }
+}
+
+/// The popup of the open request, if it's on the screen.
+priv fn shown_assist(editor: Editor) -> Option<red.ui.InlineAssistPopupState> {
+    if editor.dialogs.current_dialog is .Some(.InlineAssist(popup)) { .Some(popup.assist_state()) } else { .None }
+}
+
+/// Puts the open request aside. An empty prompt is no loss, so its conversation ends if there's nothing else in it.
+priv fn park_open_request(mut editor: Editor, now: u64) needs { std.sys.Fs } {
+    let .Some(request) = editor.inline.open.take() else { return }
+    let shown = shown_assist(editor)
+    let draft: Option<InlineDraft> = .None
+    if shown is .Some(.Prompt { initial, refining })
+        && !red.text.unicode_utils.trim_text(initial).is_empty() {
+        draft = .Some(InlineDraft { text: initial.clone(), refining })
+    }
+    if draft.is_none() && request_state(editor, request) is .Prompt { .. } {
+        if request.session is .Some(session) { close_inline_session(mut editor, session) }
+        if shown.is_some() { editor.dialogs.current_dialog = .None }
+        sync_inline_activity(mut editor, now)
+        return
+    }
+    let place = request_place(editor, request)
+    let .Some((location, bound)) = move place else {
+        editor.inline.open = .Some(move request)
+        return
+    }
+    let group = request.group.clone()
+    editor.inline.parked.insert(move group, ParkedRequest {
+        request: move request, draft: move draft, place: move location, bound
+    })
+    if shown.is_some() { editor.dialogs.current_dialog = .None }
+    sync_inline_activity(mut editor, now)
+}
+
+/// Where a request belongs: at the place of its latest turn, or where the prompt was opened.
+priv fn request_place(
+    editor: Editor, request: InlineRequest
+) -> Option<(red.agent.InlineLocation, Option<red.text.buffer.BufferId>)> {
+    if turn_of(editor.inline, request) is .Some(turn) {
+        return .Some((turn.location.clone(), editor.inline.bindings.lookup(turn.request_id)))
+    }
+    let index = buffer_index(editor.documents, request.buffer)?
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let place = red.agent.InlineLocation {
+        file: buffer.file.clone() ?? "", range: request.range,
+        start_char: buffer.position_to_char_idx(request.range.start),
+        end_char: buffer.position_to_char_idx(request.range.end),
+        detached: false, context_before: "", context_after: ""
+    }
+    .Some((move place, .Some(buffer.id())))
+}
+
+/// Ends the open request. The history keeps it, and one that still runs counts as cancelled.
+priv fn close_open_request(mut editor: Editor, now: u64) needs { std.sys.Fs } {
+    if editor.inline.open.take() is .Some(request) {
+        if request.request is .Some(id) && turn_is_pending(editor.inline, id) {
+            editor.inline.history.finish(id, .Cancelled, .Some("Request closed before completion."))
+        }
+        if request.session is .Some(session) { close_inline_session(mut editor, session) }
+    }
+    editor.dialogs.current_dialog = .None
+    sync_inline_activity(mut editor, now)
+}
+
+/// The agent forgets this conversation as soon as the editor can reach it.
+priv fn close_inline_session(mut editor: Editor, session: str) {
+    editor.agents.errands.push(.CloseInline(session.clone()))
+}
+
+/// The result of a request that isn't on the screen, or whose edit the user wants to see first. It never moves the
+/// cursor and never changes code.
+priv fn stage_inline_result(
+    mut editor: Editor, request: str, session: str, result: red.agent.InlineAssistResult, now: u64
+) needs { std.sys.Fs } {
+    if !turn_is_pending(editor.inline, request) { return }
+    let .Some(known) = request_at(editor.inline, request) else { return }
+    if known.session is .Some(id) && id != session { return }
+    if result.expanded_scope.is_some() {
+        stage_wider_result(mut editor, request, session, result)
+    } else {
+        let target = known.expected_text.clone()
+        let checked = try result.validate_for_target(result.replacement ?? target)
+        note_result(mut editor.inline, request, session)
+        editor.inline.history.change_turn(request) { turn =>
+            turn.session_id = .Some(session.clone())
+            if checked is .Err(problem) {
+                turn.state = .Failed
+                turn.error = .Some(problem.message.clone())
+            } else {
+                turn.state = .Ready
+                turn.result = .Some(result.clone())
+            }
+        }
+        complete_ready_answer(mut editor, request)
+    }
+    sync_inline_activity(mut editor, now)
+    notify_inline_completion(mut editor, request)
+}
+
+priv fn note_result(mut inline: Inline, request: str, session: str) {
+    let _ = change_request(mut inline, request) { known =>
+        known.session = .Some(session.clone())
+        known.result_request = .Some(request.clone())
+    }
+}
+
+/// An answer without an edit needs no approval. Its notes go into the text if that's exactly what the agent has seen.
+priv fn complete_ready_answer(mut editor: Editor, request: str) {
+    let .Some(conversation) = conversation_with(editor.inline, request) else { return }
+    let .Some(latest) = last_turn(conversation) else { return }
+    if latest.request_id != request || latest.state != .Ready { return }
+    let group = conversation.id.clone()
+    let turn = latest.to_owned()
+    let .Some(result) = turn.result else { return }
+    if result.expanded_scope.is_some() || result.changes_text(turn.before) { return }
+    if (try result.validate_for_target(turn.before)).is_err() { return }
+
+    let searched = SearchedTexts {}
+    let bound = editor.inline.bindings.lookup(request)
+    let found = find_source(editor.documents, mut searched, turn.location, bound, turn.before, false)
+    let exact = if found is .Some(source) && source.state == .Unchanged { found } else { Option<FoundSource>.None }
+    let place = turn.location.clone()
+    let session = turn.session_id.clone() ?? ""
+    if result.needs_agent.is_none() {
+        if exact is .Some(source) {
+            let buffer = editor.documents.buffers[source.index].id()
+            let room = try check_comment_capacity(editor.documents.comments, buffer, group, result.comments.len())
+            if room is .Err(Error { message }) {
+                let _ = editor.inline.history.change_turn(request) { changed =>
+                    changed.error = .Some("Answer retained · $message")
+                }
+                return
+            }
+            place = place_in_buffer(editor.documents.buffers[source.index], source.range)
+            let _ = replace_comment_group(
+                mut editor.documents, source.index, group, session, request, source.range.start.line, result.comments
+            )
+        } else if !result.comments.is_empty() {
+            // Never put notes on changed code. They stay with the answer in case the code comes back.
+            return
+        } else {
+            remove_comment_group(mut editor.documents.comments, group)
+        }
+    }
+    complete_inline_turn(mut editor, CompletedTurn {
+        request: request.clone(), session, result: result.clone(), place, transaction: .None
+    })
+    let target: Option<(red.text.buffer.BufferId, u64, red.text.undo.TextRange)> = .None
+    if exact is .Some(source) {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[source.index]
+        target = .Some((buffer.id(), buffer.revision(), source.range))
+    }
+    let _ = change_request(mut editor.inline, request) { known =>
+        known.result_request = .Some(request.clone())
+        if target is .Some((buffer, revision, range)) {
+            known.buffer = buffer
+            known.expected_revision = .Some(revision)
+            known.range = range
+            known.expected_text = turn.before.clone()
+        }
+    }
+}
+
+/// Answers whose code has come back get their notes now.
+priv fn complete_ready_answers(mut editor: Editor) {
+    let waiting: Vec<str> = []
+    for conversation in editor.inline.history.conversations() {
+        let .Some(turn) = last_turn(conversation) else { continue }
+        if turn.state == .Ready && turn.result is .Some(result) && !result.changes_text(turn.before) {
+            waiting.push(turn.request_id.clone())
+        }
+    }
+    for request in waiting { complete_ready_answer(mut editor, request) }
+}
+
+priv fn record_inline_failure(mut editor: Editor, request: str, message: str, now: u64) needs { std.sys.Fs } {
+    if !turn_is_pending(editor.inline, request) { return }
+    editor.inline.history.finish(request, .Failed, .Some(message.clone()))
+    let _ = change_request(mut editor.inline, request) { known => known.session = .None }
+    sync_inline_activity(mut editor, now)
+    notify_inline_completion(mut editor, request)
+}
+
+/// The turn that this conversation of the agent is at.
+priv fn request_of_session(inline: Inline, session: str) -> Option<str> {
+    if inline.open is .Some(open) && open.session is .Some(id) && id == session { return open.request.clone() }
+    for group in inline.parked.keys_cloned() {
+        if inline.parked.get_view(group) is .Some(parked) && parked.request.session is .Some(id) && id == session {
+            return parked.request.request.clone()
+        }
+    }
+    .None
+}
+
+/// The agent's program is gone, and with it all of its conversations. Prompts that still wait for a program stay.
+priv fn fail_running_requests(mut editor: Editor, message: str, now: u64) needs { std.sys.Fs } {
+    for request in requests_under_way(editor.inline) {
+        if editor.inline.unsent.contains(request) { continue }
+        record_inline_failure(mut editor, request, message, now)
+    }
+    if editor.inline.open.take() is .Some(open) {
+        open.session = .None
+        editor.inline.open = .Some(move open)
+    }
+    for group in editor.inline.parked.keys_cloned() {
+        let assert .Some(parked) = editor.inline.parked.remove(group)
+        parked.request.session = .None
+        editor.inline.parked.insert(group.clone(), move parked)
+    }
+}
+
+priv fn has_parked_draft(inline: Inline, group: str) -> bool {
+    inline.parked.get_view(group) is .Some(parked) && parked.draft.is_some()
+}
+
+/// The history doesn't need this request any more.
+priv fn release_parked_request(mut editor: Editor, group: str, now: u64) needs { std.sys.Fs } {
+    if editor.inline.parked.remove(group) is .Some(parked) && parked.request.session is .Some(session) {
+        close_inline_session(mut editor, session)
+    }
+    sync_inline_activity(mut editor, now)
+}
