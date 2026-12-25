@@ -126,6 +126,8 @@ These compile, but behave differently from the Rust they resemble.
 - **Run `blood check` first.** `blood test` shows only what the chosen tests reach, and says it for each test again.
 - **`blood check` also sees the helpers of tests.** Code that calls one passes the check and fails in the real build. After writing code for the editor, run `blood build red.main` or play a recording.
 - **A worker can't read the live environment.** Give it `std.sys.Env.Snapshot`, the copy from the start (`red/editor/state/children.blood`).
+- **A `fork` takes along every service that its function `needs`,** also those that it never uses there. If one of them can't go to a worker, only `blood build red.main` says so, as `worker_violation`. Give the worker a function of its own that needs less.
+- **A binding with several actions** can also end what the user was typing. Before you treat a change as one of a kind, look at the mode in which it started, as `record_semantic_change_event` does.
 - **One build per folder.** A second `blood build` or `blood test` there, or an edit to a `.blood` file, cancels the first one ("superseded").
 - **A method for another file is `pub fn Type.name`.** With `priv` the type seems to have no such method, also in the same package. For the element of a `for x in mut list`, use a plain function instead: `advance(mut x)`.
 - **A `fork` only reads what it captures.** Pass state that both sides change in a `Mutex`, and hand over a linear value in a `Mutex<Option<T>>`.

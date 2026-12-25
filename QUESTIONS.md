@@ -5,6 +5,11 @@
 
 ## Decided
 
+On 2026-12-25:
+
+- **`:s foo` stays as it is,** in Rust red and in the port. It saves the text to a new file named `foo`.
+- **Old recovery folders without a lock:** the port deletes them as Rust red does, with exactly its conditions: from before 0.17, more than 30 days old, and no unsaved work. In doubt, a folder stays. Only in the port's own folder, never in the one that Rust red uses. Port catch-up does it (W23 of `CATCHUP.md`).
+
 On 2026-12-24:
 
 - **Four recordings for `later.tsv`:** yes to all. Two drew Markdown tables and pass by now, so they never got in. `comment_templates_follow_the_active_language-6` opens a Husk file, which the port leaves out, and in `damaged_reports` Rust red keeps reading a language server that it says has stopped. Both are listed as "never".
