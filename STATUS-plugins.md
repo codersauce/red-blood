@@ -2,13 +2,28 @@
 
 On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** the PR of `phase-7-programs`, once its CI run is green. It has `main` at 2fa8a593, so its run also covers PRs 14, 15 and 16. On this Mac check, lint, the tests of the changed packages, `check-editor`, `check-sessions` and all 357 plugin sessions pass. It brings:
+**Ready to merge:** nothing yet. The next PR of `phase-7-programs` has the last checks of phase 7.
+
+**What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
+
+- **The 12 bundled plugins of this phase run,** and all 124 calls and 28 events that don't belong to agents have a recording from Rust red, or a check that also passes with Rust red. The last 17 calls and one event came with `rare.jsonl` (16 sessions) and `plugin_programs` in `tools/check-editor`.
+- **Session files with plugins turned on:** 22 of 24 random sessions leave the same files (`tools/compare-sessions --plugins`). Seeds 9 and 17 differ in the `>` mark after `U`, `~` or `r` over a selection, also without plugins. That's a known, deliberate difference (263d06e5, `gv` in BUGS.md).
+- **`RED_PERF` shows what plugins cost,** with the labels of Rust red. Before, red's own benchmark for the Git screen couldn't run with the port. The time for drawing panels is a part of `render:prepare`.
+- **Speed, measured with a load of 20 to 40, both editors in turns:**
+  - A callback after moving the cursor takes at most 1.0 ms for 95 of 100 (Rust red: 1.2). The limit is 4 ms. In red's benchmark for the Git screen it's 0.15 ms (Rust red: 0.47).
+  - Starting with all plugins takes 86 ms with a text file (Rust red: 77). That's 11% more, and the limit is 25%. Loading the plugins takes 26 ms of that (Rust red: 14), because Rust red loads them side by side and the port one after the other. A Lua state must stay on its thread here, so changing that would be a new design.
+  - **With a Rust file the start is over the limit:** 100 to 109 ms (Rust red: 77 to 79), because `render:prepare` of the first frame takes 15 to 20 ms. With a text file it takes 0.1 ms, so it's probably the highlighting. That's not phase 7. The second session knows.
+- **Still to do:** the calls and events of agents, which belong to phase 10.
+
+**Merged into `main`:**
+
+PR #17 (ad8ba844), CI run 51724037856, all green:
 
 - **The review of how red handles requests from program plugins,** by a Claude agent that hadn't seen the code. Of its eight findings six are repaired: two crashes from huge numbers, typing that froze while large answers came in, programs that went on after a closed window, and missing limits. One is the same in Rust red on purpose (companions get red's whole environment, improvement 3), and stored values are Port catch-up's.
 - **Red ends in order after `kill`, a hangup or a closed window,** with a second review by Ada and its repairs.
 - **101 recorded cases of programs that go wrong:** 54 calls to the companion of a package, and 47 programs that a plugin starts itself. They showed four small mistakes in the errors of the port, now repaired. Three calls to companions differ on purpose, see "Decided overnight".
 
-**Merged into `main`:**
+Before that:
 
 - **PR #12** (9cac8209): what `red --resume` gives back to plugins (B28), and the four scenes for improvement 22.
 - **PR #8** (9c435c9c): the screens of the package manager and of the language tools, what plugins ask of language servers, `:plugin-status`, and the mode and cursor that plugins hear of after `o` and `O`. All 47 + 24 + 8 new recorded sessions match Rust red, with one exception for the system's own words, see "Decided overnight".
@@ -18,10 +33,11 @@ On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session own
 
 ## Files I'm changing
 
-Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`. Everything from PR #8 is on `main`, so its files are free again.
+Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`red/editor`:** `plugins/{program_limits,program_requests,notices,lifecycle}.blood`, `run_loop.blood` (`run_with_programs`), `interactive_turns.blood` (two lines), `session/snapshot.blood` (`finish_session_writes`)
-- **Elsewhere:** `red/plugin/{companion,process,rpc,panel,workspace}`, `red/program.blood`, `red/program_signals.blood` (new), `red/program_sessions.blood`, `red/onboarding/preferences/storage.blood` (`plugin_storage_bytes`), `tools/check-editor`, `tools/recorder/red_parts/plugins`
+- `red/plugin`: `runtime/{timing,host,reload,companions}`, `registry/{events,commands}`
+- `red/editor`: `plugins/background.blood`, `plugin_recordings/`, and one line in `run_loop.blood` that lends the plugins red's timer
+- `tools/{check-editor,compare-sessions,time-plugins}`, `tools/recorder/record-editor-plugins`, `red/fixtures/plugins/{rare,configs}`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
@@ -110,7 +126,6 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - `RED_ONLY=plugins tools/recorder/record-parts` records all seven fixtures again. A run with the release build and two with the quick one gave the same files.
 - Full checks on a05ddaf, on top of `main` at fa739a3, on macOS and Linux: check, lint and build pass, and 2,870 of 2,876 tests in `red` (one more only runs on Linux). In `red/plugin` 668 of 672 pass. The other four run `red plugin test` or `try` and need the editor without a screen. In `red/editor` two tests count the recordings and don't know the new ones of dialogs and the prompt yet. The same recordings stop `tools/play-recordings` at 41 of 348, on `main` as well, because their code is being written. All other packages pass.
-- **What the editor has to do for panels:** measure the time of `panel:paint` around drawing, as `editor.rs` does with the others. The panels have no access to its trace.
 - **Not recorded:** a plugin whose state can't be exported after it changed its own tables, and copied files' times and attributes. Folders with names that aren't UTF-8 can't be deleted with their contents, and modules behind links with such names are refused.
 
 ## The split
