@@ -12,7 +12,28 @@ priv struct Record {
 priv const LOCK_RETRIES: u64 = 100
 priv const LOCK_DELAY_MS: i32 = 10
 
+// Another red sets the permissions of a private record when it starts, without the lock. That's a change, too.
+priv const CHANGE_RETRIES: u64 = 5
+priv const CHANGED: str = "changed during the update, try again"
+
+/// Rust red's lock for preferences.json. Under another name, the two wouldn't wait for each other.
+pub const PREFERENCES_LOCK: str = ".preferences.lock"
+
 priv fn update_settings<C: Change>(
+    path: std.path.OsPath,
+    settings: Settings,
+    change: C
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let retries = if settings == .Config { 0u64 } else { CHANGE_RETRIES }
+    for _ in 0..retries {
+        let .Err(error) = try update_once(path, settings, change) else { return }
+        if !(error.cause is .Rejected(reason) && reason == CHANGED) { fail error }
+    }
+    update_once(path, settings, change)?
+}
+
+/// Reads the record again each time, so a second try starts from what's there now.
+priv fn update_once<C: Change>(
     path: std.path.OsPath,
     settings: Settings,
     change: C
@@ -25,15 +46,37 @@ priv fn update_settings<C: Change>(
     defer std.sys.Fs.close_quiet(move dir)
     require_directory(dir, path)?
 
-    let name = lock_name(leaf)
+    let name = lock_name(leaf, settings)
     let lock = red.system.file_io.open_at(.Some(dir), name, .Claim) catch {
-        std.os.Errno { code } => fail errno_error(path, .Lock, code)
+        std.os.Errno { code } => {
+            if settings == .Config { fail errno_error(path, .Lock, code) }
+            // As in Rust red, a private record gets saved without a lock if there can't be one.
+            publish_update(dir, path, target, leaf, settings, change, .None)?
+            return
+        }
     }
     defer std.sys.Fs.close_quiet(move lock)
-    let identity = regular_metadata(lock, path, .Lock)?
-    acquire_lock(lock, path, settings)?
+    let identity: Option<std.sys.Stat> = match (try regular_metadata(lock, path, .Lock)) {
+        .Ok(metadata) => .Some(metadata),
+        .Err(error) => {
+            if settings == .Config { fail error }
+            .None
+        },
+    }
+    if identity.is_some() { acquire_lock(lock, path, settings)? }
     defer { let _ = try std.sys.Fs.lock(lock, .Unlock) }
+    publish_update(dir, path, target, leaf, settings, change, identity)?
+}
 
+priv fn publish_update<C: Change>(
+    dir: std.os.Fd,
+    path: std.path.OsPath,
+    target: std.path.OsPath,
+    leaf: std.path.OsPath,
+    settings: Settings,
+    change: C,
+    identity: Option<std.sys.Stat>
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     let record = read_record(dir, leaf, path)?
     let updated = merge_record(path, record, settings, change)?
     if settings == .Config && unchanged(record, updated) { return }
@@ -49,7 +92,7 @@ priv fn resolve_settings(
     path: std.path.OsPath,
     settings: Settings
 ) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
-    if settings == .Preferences { return path.clone() }
+    if settings != .Config { return path.clone() }
     let entry = std.sys.Fs.stat_os(path) catch {
         std.sys.IoError { kind, .. } => {
             if kind == .NotFound { return path.clone() }
@@ -97,8 +140,12 @@ priv fn ensure_parent(path: std.path.OsPath) needs { std.sys.Fs } fails { Error 
     }
 }
 
-priv fn lock_name(leaf: std.path.OsPath) -> std.bytes.Bytes {
+priv fn lock_name(leaf: std.path.OsPath, settings: Settings) -> std.bytes.Bytes {
     let name = std.bytes.Bytes.new()
+    if settings == .Preferences {
+        name.push_str(PREFERENCES_LOCK)
+        return name
+    }
     name.push_byte('.')
     name.push_bytes(leaf.view_of())
     name.push_str(".red-lock")
@@ -113,7 +160,10 @@ priv fn acquire_lock(
     let retries = if settings == .Config { 0u64 } else { LOCK_RETRIES }
     for attempt in 0..=retries {
         let .Err(error) = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking) else { return }
-        if error.kind != .WouldBlock || attempt == retries { fail io_error(path, .Lock, error.kind) }
+        // Some file systems have no locks. Private records get saved there all the same, as in Rust red.
+        let busy = error.kind == .WouldBlock || error.kind == .Other { code: std.os.EINTR }
+        if !busy && settings != .Config { return }
+        if !busy || attempt == retries { fail io_error(path, .Lock, error.kind) }
         // Poll ignores negative descriptors and yields the worker until timeout.
         let status = std.os.term_poll(-1, 0, LOCK_DELAY_MS)
         if status < 0 && status != -std.os.EINTR { fail errno_error(path, .Lock, -status) }
@@ -200,7 +250,7 @@ priv fn unchanged(record: Record, updated: Vec<u8>) -> bool {
 }
 
 priv fn record_options(settings: Settings, record: Record) -> Options {
-    let permissions: Permissions = if settings == .Preferences {
+    let permissions: Permissions = if settings != .Config {
         .Exact(0o600)
     } else if record.metadata is .Some(metadata) {
         .Exact(metadata.mode.to_u32() & 0o7777)
@@ -219,7 +269,7 @@ priv fn verify_record(
     leaf: std.path.OsPath,
     settings: Settings,
     record: Record,
-    lock: std.sys.Stat
+    lock: Option<std.sys.Stat>
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let parent = std.os.DirFd.from_raw(dir.borrow().raw_fd())
     defer { let _ = std.os.DirFd.into_raw(move parent) }
@@ -236,10 +286,11 @@ priv fn verify_record(
         std.sys.IoError { kind, .. } => fail io_error(path, .Validate, kind)
     }
     if pinned.file_id().is_none() || pinned.file_id() != directory.file_id() { fail changed(path) }
-    let entry = parent.fstatat_bytes(lock_name(leaf), std.os.AT_SYMLINK_NOFOLLOW) catch {
+    let .Some(held) = lock else { return }
+    let entry = parent.fstatat_bytes(lock_name(leaf, settings), std.os.AT_SYMLINK_NOFOLLOW) catch {
         std.os.Errno { code } => fail errno_error(path, .Validate, code)
     }
-    if lock.file_id().is_none() || lock.file_id() != std.sys.stat_meta(entry).file_id() { fail changed(path) }
+    if held.file_id().is_none() || held.file_id() != std.sys.stat_meta(entry).file_id() { fail changed(path) }
 }
 
 priv fn check_writable(
@@ -257,5 +308,5 @@ priv fn check_writable(
 }
 
 priv fn changed(path: std.path.OsPath) -> Error {
-    Error { path: path.clone(), step: .Validate, cause: .Rejected("changed during the update, try again") }
+    Error { path: path.clone(), step: .Validate, cause: .Rejected(CHANGED) }
 }

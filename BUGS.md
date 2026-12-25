@@ -267,7 +267,9 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Where:** there's no handler for it in `src/`.
 - **What happens:** after `kill PID`, a closed session or Ctrl-C from outside, the shell stays in raw mode on the editor's screen. The same goes for `kill -TSTP` while red is paused. `reset` helps.
-- **Status:** confirmed by the same session. The port puts the terminal back.
+- **What gets lost:** what you typed since the last snapshot, also when you close the terminal's window. Type a few words, wait two seconds, close the window: `red --resume` shows the text without them. A plugin's program that ignores its closed input goes on running after `kill`.
+- **Status:** confirmed by the same session, and with the installed red for the lost words.
+- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that.
 
 ### red 0.17.0: one folder without read permission breaks the file picker
 
@@ -352,6 +354,15 @@ Read in the code by Ada, not tried in red.
 - **Shortest test:** a window of 30 by 9 with `scrolloff = 99` and a file that starts with a few long lines, and the keys `o`, Escape, `312a)`, Escape, `O`. red keeps a `skipcol` of 130.
 - **Status:** confirmed with red's own code in the recorder, not in a terminal.
 - **The port** starts the line at its beginning. Found by `tools/compare-keys --edit`, seeds 70216 and 70283.
+
+### red 0.17.0: a comment above a long last line hides the cursor
+
+- **Where:** `reveal_last_wrapped_line` in `src/editor.rs:28465`. It scrolls down row by row until the end of the file's last line is in view. A comment above that line goes together with the line's first row, and the cursor can be in that row.
+- **What happens:** the last line wraps, has a comment above it, and both don't fit into the window. With the cursor at the start of the line, red scrolls it out of view, scrolls back at the next step, and so on. The cursor is drawn on a wrong row.
+- **Test:** a window of 30 by 9 with `wrap`, and a file that ends with a line of 109 characters and an empty line. Put a comment of two lines on the empty line and delete it with `d G`, so the comment moves to the long line.
+- **Status:** confirmed with red's own code in the recorder (walk 93 of `red/editor/fixtures/inline_comments.jsonl`), not in a terminal.
+- **Fix:** `tools/recorder/red-comments.patch`: the line's first row stays when the cursor is in it. Only that one walk of 120 changed.
+- **The port** does the same as the patched red.
 
 ### red 0.17.0: `dd` can delete two lines at a form feed
 
@@ -608,6 +619,8 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/window_bar.rs:332,351` | In a window that's too narrow for a wide character, the bar above it skips that character and shows the text after it. Read in the code. The port does the same. |
 | `src/plugin/workspace.rs:1889` | In the Git status with two columns, a click on the preview without a document can select a file in the same screen row. A click below a diff can select its hidden last line. Read in the code. The port does the same. |
 | `src/plugin/companion.rs`, `process.rs` | If a plugin gets reloaded while its program is still sending, the new version can receive the old one's last output. Read in the code. The port drops that output, because it belongs to improvement 3. |
+| `src/plugin/companion.rs:225` | What a plugin's companion says without being asked, red takes as the answer to the next call. A companion that closed its output fails the next call instead of starting again. Recorded in `red/plugin/fixtures/companions.jsonl`. The port starts it again in both cases. |
+| `src/plugin/companion.rs:225`, `src/editor.rs` (`rpc_host_request`, `publish_plugin_issue`) | Nothing limits what a broken plugin can pile up: a companion's progress reports, documents without a name, stored values (the whole settings file is written for each) and messages, where one plugin can push out all others. Read in the code and tried with the port. The port has a limit for each. |
 | `src/plugin/filesystem.rs` | Between the check of a path and the change itself, another program could swap a folder for a link that leads out of the project. Read in the code, and only something hostile would do it. The port keeps the same order of checks. |
 | `src/plugin/runtime.rs` (reload) | When a plugin's reload fails, red goes back to the old version. What the old version's `state_export` changed in its own memory stays changed. Read in the code. The port does the same. |
 | `src/plugin/runtime.rs:1085` | A timer that a plugin starts while it exports its state for a reload still fires afterwards, although nobody owns it any more. Reported by a worker, read in the code. The port does the same. |

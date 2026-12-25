@@ -355,6 +355,9 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - If you type on right after `:w`, before red has found out that a new file has no server, what you typed is saved, too.
 - `V}gq` that ends on an empty line leaves the cursor one line lower than in Rust red, as Neovim does.
 - Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red, and in the status line also the project folder of a file outside of Git.
+- What a plugin stores gets into `preferences.json` at the end of the turn, all values at once, and not inside each call. A plugin that's a program of its own still gets its answer after the write.
+- If a save of `preferences.json` fails, its message comes a moment later. The next change tries again, and so does quitting.
+- After a crash, a session's copy of a plugin's value doesn't replace a newer one that another window has stored. In Rust red it does, if this window never saw the newer one.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.
 
 ### What stays as it is
@@ -848,6 +851,9 @@ From phase 7:
 - **Packages:** if another red replaces a package while you decide about it, the port asks again or refuses. Rust red removes or approves whatever is there by then (`BUGS.md`).
 - With `wrap = false`, plugins hear when the window scrolls sideways. Rust red doesn't tell them (`BUGS.md`).
 - When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
+- **Ending from outside:** after `kill`, a hangup or a closed window, red puts the terminal back, saves what's unsaved for `--resume` and stops its programs. It has five seconds, then the signal ends it. The exit status stays the signal's. Rust red ends at once (`BUGS.md`). The owner of a detached session still does that too.
+- **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
+- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`).
 
 ## Which Blood files each big Rust file becomes
 

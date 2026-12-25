@@ -16,6 +16,8 @@ priv enum Damage {
 priv struct Changes {
     priv pending: Damage = .None
     priv replay: ReplayState = .Idle
+    /// While a key runs motions, which Rust draws after the last one.
+    priv defers_motion: bool = false
     /// Leaving the primary row reenters the block action before changing mode.
     priv pending_select_action: Option<ActionOnSelection> = .None
     /// Only actions after the primary insertion are needed for row replay.
@@ -42,8 +44,10 @@ priv struct ActionStep {
     priv preserve_cursor_goal: Option<bool> = .None
     /// The action shows another document or has finished an edit, so its servers may be asked.
     priv wants_diagnostics: bool = false
-    /// The action itself opens a line, so its end tells plugins about it.
-    priv opens_line: bool = false
+    /// The action itself opens a line, comments or formats, so its end tells plugins about it.
+    priv tells_plugins: bool = false
+    /// A dot without a count. Rust runs it as one batch, which draws at its end.
+    priv plain_dot: bool = false
     /// The action has pasted something that the servers may format.
     priv paste_format: Option<PasteFormat> = .None
 }
@@ -78,6 +82,7 @@ priv fn finish(
     move outcome: Result<ActionOutcome, Error>,
     services: Services
 ) -> bool needs { LanguageLookup } fails { Error } {
+    let put_off = draws_later(editor.changes, step) && outcome is .Ok(.Continue)
     if step.preserve_cursor_goal.take() is .Some(false) { refresh_action_goal(mut editor) }
     if step.unported_message.take() is .Some(message) {
         report_unported(mut editor.notifications, move message, services.now.monotonic)
@@ -88,8 +93,10 @@ priv fn finish(
     }
     // Rust red draws once per batch, so between two steps the view doesn't follow the cursor.
     // It still checks the bounds after each step that didn't return early.
+    // Where it draws later, the bounds come before the view follows the cursor, which matters in small windows.
     let geometry_changed = if !step.nested {
-        settle_editor_view(mut editor)
+        let bounded = put_off && check_editor_bounds(mut editor)
+        settle_editor_view(mut editor) || bounded
     } else {
         outcome is .Ok(.Continue) && check_editor_bounds(mut editor)
     }
@@ -104,8 +111,10 @@ priv fn finish(
 
     if step.facts.refresh_cursor_goal { refresh_action_goal(mut editor) }
     // Rust's motion frame also refreshes a visual selection after the wheel clamps the cursor.
-    let wheel = action is .Scrolling(.ScrollUp) | .Scrolling(.ScrollDown)
-    if is_visual(editor.input.mode) && (step.facts.selection_motion || wheel) {
+    // And so do the frames of all that moves between comments.
+    let moved = action is .Scrolling(.ScrollUp) | .Scrolling(.ScrollDown)
+        || (action is .Agent(comment) && is_comment_action(comment))
+    if is_visual(editor.input.mode) && (step.facts.selection_motion || moved) {
         update_action_selection(mut editor, false)
         note_change(mut editor.changes, .Layout)
     }
@@ -135,6 +144,13 @@ priv fn finish(
     false
 }
 
+/// Whether Rust draws the action only once its batch or its key is over. Most motions settle the view even then.
+priv fn draws_later(changes: Changes, step: ActionStep) -> bool {
+    if step.preserve_cursor_goal.is_some() { return false }
+    if step.facts.navigation { return changes.defers_motion }
+    step.facts.batch_local && !step.facts.keeps_primary_frame
+}
+
 /// Settle the view that the steps of a batch left alone (src/editor/edit_batch.rs:221).
 priv fn settle_batch(mut editor: Editor) needs { LanguageLookup } {
     let changed = settle_editor_view(mut editor)
@@ -156,33 +172,41 @@ priv fn settle_editor_view(mut editor: Editor) -> bool needs { LanguageLookup } 
             editor.documents, editor.screen, editor.input.mode, editor.selection.mouse_selection
         ),
         documents: editor.documents, settings: editor.settings, mode: editor.input.mode, break_indent: options,
-        markdown: active_markdown(editor.markdown, editor.screen), inline_comments: false,
+        markdown: active_markdown(editor.markdown, editor.screen),
         expanded_markdown: expanded_markdown_active(editor), tables_or_blocks: false
     }
     fix_cursor_pos(context, mut editor.layout.line_rows, mut editor.screen)
     let changed = check_editor_bounds(mut editor)
+    let _ = follow_comment_dialog(mut editor)
     changed || before != rendered_viewport(editor.documents, editor.screen)
 }
 
-/// Keep the cursor on its line and in view, with the rows that Markdown draws.
+/// Keep the cursor on its line and in view, with the rows that Markdown and comments take.
 /// Also works before the first frame, when no rows are prepared yet.
 priv fn check_editor_bounds(mut editor: Editor) -> bool needs { red.filetype.Callback } {
+    // In the middle of an edit too, or a comment would push the cursor away from where it no longer is.
+    settle_comments(mut editor.documents, mut editor.marks)
     prepare_active_markdown(mut editor)
     let before = bounds_position(editor.screen)
     let line = buffer_line(editor.screen)
     let expanded = expanded_markdown_active(editor)
+    let more_rows = expanded || active_has_comments(editor)
     check_bounds(
         editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout,
-        editor.selection, mut editor.screen, active_markdown(editor.markdown, editor.screen), expanded
+        editor.selection, mut editor.screen, active_markdown(editor.markdown, editor.screen), more_rows
     )
-    if expanded {
+    if more_rows {
         // The cursor's place decides which source shows, and with it how many rows the line has.
         if window(editor.screen).cx != before.0 || buffer_line(editor.screen) != line {
             prepare_active_markdown(mut editor)
         }
         let options = action_break_indent(editor.documents, editor.settings, mut editor.syntax)
-        let context = travel_context(editor.documents, editor.settings, editor.markdown, editor.input.mode, options)
-        check_markdown_visibility(context, mut editor.layout.line_rows, mut editor.screen)
+        let context = MotionContext {
+            markdown: active_markdown(editor.markdown, editor.screen), documents: editor.documents,
+            settings: editor.settings, mode: editor.input.mode, break_indent: options, expanded_markdown: expanded,
+            tables_or_blocks: markdown_tables_or_blocks_active(editor)
+        }
+        ensure_cursor_row_visible(context, mut editor.layout.line_rows, mut editor.screen)
     }
     before != bounds_position(editor.screen)
 }
@@ -252,7 +276,6 @@ priv fn update_action_selection(mut editor: Editor, start: bool) needs { red.fil
     let context = MotionContext {
         markdown: active_markdown(editor.markdown, editor.screen),
         documents: editor.documents, settings: editor.settings, mode: editor.input.mode, break_indent: options,
-        inline_comments: has_inline_comments(editor, current_buffer(editor.documents).id()),
         expanded_markdown: expanded_markdown_active(editor),
         tables_or_blocks: markdown_tables_or_blocks_active(editor)
     }
