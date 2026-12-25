@@ -7,7 +7,7 @@ On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session own
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
 - **The 12 bundled plugins of this phase run,** and all 124 calls and 28 events that don't belong to agents have a recording from Rust red, or a check that also passes with Rust red. The last 17 calls and one event came with `rare.jsonl` (16 sessions) and `plugin_programs` in `tools/check-editor`.
-- **Session files with plugins turned on:** 22 of 24 random sessions leave the same files (`tools/compare-sessions --plugins`). Seeds 9 and 17 differ in the end of the `>` mark by one character, also without plugins.
+- **Session files with plugins turned on:** 22 of 24 random sessions leave the same files (`tools/compare-sessions --plugins`). Seeds 9 and 17 differ in the `>` mark after `U`, `~` or `r` over a selection, also without plugins. That's a known, deliberate difference (263d06e5, `gv` in BUGS.md).
 - **`RED_PERF` shows what plugins cost,** with the labels of Rust red. Before, red's own benchmark for the Git screen couldn't run with the port. The time for drawing panels is a part of `render:prepare`.
 - **Speed, measured with a load of 20 to 40, both editors in turns:**
   - A callback after moving the cursor takes at most 1.0 ms for 95 of 100 (Rust red: 1.2). The limit is 4 ms. In red's benchmark for the Git screen it's 0.15 ms (Rust red: 0.47).
