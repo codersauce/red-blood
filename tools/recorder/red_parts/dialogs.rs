@@ -47,6 +47,8 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("shortcuts.jsonl"), lines((0..60).map(|seed| shortcuts(seed, &themes))))?;
     std::fs::write(folder.join("diagnostic_infos.jsonl"), lines((0..90).map(|seed| diagnostic_info(seed, &themes))))?;
     std::fs::write(folder.join("composers.jsonl"), lines((0..150).map(|seed| composer(seed, &themes))))?;
+    std::fs::write(folder.join("inline_assists.jsonl"), lines((0..300).map(|seed| inline_assist(seed, &themes))))?;
+    std::fs::write(folder.join("inline_histories.jsonl"), lines((0..240).map(|seed| inline_history(seed, &themes))))?;
     std::fs::write(folder.join("completions.jsonl"), lines((0..170).map(|seed| completion(seed, &themes))))?;
     std::fs::write(folder.join("hover_infos.jsonl"), lines((0..200).map(|seed| hover_info(seed, &themes))))?;
     std::fs::write(folder.join("signature_helps.jsonl"), lines((0..400).map(|seed| signature_help(seed, &themes))))?;
@@ -428,6 +430,156 @@ fn composer(seed: u64, themes: &[Theme; 2]) -> Value {
     let letters: Vec<char> = "ihlwbexdcyra0$^GgjkvVpPuoOA /n 世\u{301}".chars().collect();
     let played = session(random, &mut composer, size, themes, &letters, |_, _| None);
     json!({"with": with, "size": [size.0, size.1], "played": played})
+}
+
+fn inline_state(random: &mut Random) -> (Value, InlineAssistPopupState) {
+    use InlineAssistPopupState::*;
+    let texts = [
+        "", "no agent", "first line\nsecond line", "世界 and 👨‍👩‍👧 family", "one\n\ntwo\nthree\nfour\nfive\nsix",
+        "a message that is a good deal longer than the popup is wide, so that it needs more than one row, and then it still goes on and on until all of its rows are full and the rest of it doesn't show, whatever the size of the window",
+    ];
+    let prompts = [
+        "", "", "  ", "rename this", "first\nsecond", "世界 e\u{301}x 👨‍👩‍👧",
+        "a prompt that is longer than the popup is wide, so its words go on in the next row, and in the one after it, and in many more rows than the popup shows at once, because somebody has a lot to say about a few lines of code and doesn't stop before everything is said, not even when the popup has been full for a long time",
+    ];
+    let (text, stale) = (texts[random.below(texts.len())].to_string(), random.below(2) == 0);
+    match random.below(14) {
+        0..=5 => {
+            let prompt = prompts[random.below(prompts.len())];
+            (json!(["prompt", prompt, stale]), Prompt { initial: prompt.into(), refining: stale })
+        }
+        6 => (json!(["working"]), Working),
+        7 => (json!(["ready", stale]), Ready { stale }),
+        8 => (json!(["wider", text, stale]), WiderReady { stale, summary: text }),
+        9 => (json!(["retained", text]), AnswerRetained(text)),
+        10 => {
+            let comments = random.below(3);
+            (json!(["applied", stale, comments]), Applied { edited: stale, comments })
+        }
+        11 => (json!(["needs agent", text]), NeedsAgent(text)),
+        12 => (json!(["declined", text]), Declined(text)),
+        _ => (json!(["failed", text]), Failed(text)),
+    }
+}
+
+/// Mostly a window with room, and sometimes one with only a few cells.
+fn inline_layout(random: &mut Random, size: (usize, usize)) -> (Value, OverlayLayout) {
+    let (x, y) = (random.below(size.0 / 3 + 1), random.below(size.1 / 3 + 1));
+    let (mut width, mut height) = (size.0 - x, size.1 - y);
+    if random.below(4) == 0 {
+        (width, height) = (random.below(width + 1), random.below(height + 1));
+    }
+    let anchor = (x + random.below(width + 2), y + random.below(height + 2));
+    let mut rows = |one_in| some(random, one_in, |r| { let from = y + r.below(height + 1); (from, from + r.below(6)) });
+    let (avoid_rows, protected_rows) = (rows(2), rows(3));
+    let told = json!([x, y, width, height, anchor.0, anchor.1, avoid_rows, protected_rows]);
+    (told, OverlayLayout { viewport: ScreenRect { x, y, width, height }, anchor, avoid_rows, protected_rows })
+}
+
+/// The popup for a small change by an agent. The editor also moves it, and asks it before it closes an unsent prompt.
+fn inline_assist(seed: u64, themes: &[Theme; 2]) -> Value {
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let (told, state) = inline_state(random);
+    let is_prompt = matches!(state, InlineAssistPopupState::Prompt { .. });
+    let history: Vec<String> = ["fix the test", "explain this\nin two lines", "世界"].into_iter().take(random.below(4)).map(String::from).collect();
+    let navigation = if is_prompt { None } else { some(random, 2, |r| (uuid::Uuid::from_u128(7 + r.below(3) as u128), 1 + r.below(3), 3)) };
+    let label = if is_prompt { some(random, 3, |r| ["1 comment", "About 2 comments of an agent and a label that doesn't fit into a narrow window at all"][r.below(2)].to_string()) } else { None };
+    let scope = ["line 1", "lines 3–12", "世界"][random.below(3)];
+    let (place, layout) = inline_layout(random, size);
+    let with = json!({"state": told, "history": history, "navigation": navigation.map(|(id, at, count)| json!([id.to_string(), at, count])), "label": label, "scope": scope, "place": place});
+    let mut popup = InlineAssistPopup::for_layout(&themes[0], history, navigation, label, scope, state, layout);
+    let letters: Vec<char> = "hl[]cdesvrApukHq iaw世x".chars().collect();
+    let other = |random: &mut Random, dialog: &mut dyn Component| {
+        if random.below(3) == 0 {
+            let (told, layout) = inline_layout(random, size);
+            dialog.update_overlay_layout(layout);
+            return Some(json!(["place", told]));
+        }
+        let answer = dialog.request_inline_assist_close();
+        let typed = match dialog.inline_assist_state() {
+            Some(InlineAssistPopupState::Prompt { initial, refining }) => json!([initial, refining]),
+            _ => Value::Null,
+        };
+        Some(json!(["close", answer, dialog.is_inline_draft_confirmation(), typed, dialog.is_sensitive_input()]))
+    };
+    let played = session(random, &mut popup, size, themes, &letters, other);
+    json!({"with": with, "size": [size.0, size.1], "played": played})
+}
+
+/// One block of a conversation. The port gets it as its name and its parts.
+fn history_block(random: &mut Random) -> (Value, HistoryBlock) {
+    let texts = [
+        "Explain this", "", "What does this do,\nand why is it so long that it can't fit into one line of a narrow panel, or even of a wide one?",
+        "Context read:\nRead c/main.c:125–183 · editor revision 0\nsee https://example.com/a?b=c", "世界 naïve 👨\u{200d}👩\u{200d}👧 /abs/file.rs:3",
+        "**Useful answer** with [another file](src/other.rs:7:2), `code` and [a page](https://example.com).\n\n- one\n- two\n\n```rust\nfn demo() -> u32 { return 1; }\n```\n\n---\n\nThe end.",
+    ];
+    let text = texts[random.below(texts.len())].to_string();
+    let files = ["main.rs", "a/notes.md", "x.unknown"];
+    let file = files[random.below(files.len())].to_string();
+    let sources = ["fn demo() { return 1; }\n", "", "// 世界\nlet name = \"a\";\n\tif name.len() > 1 {\n\t\tpanic!(\"a line that goes on and on, further than any panel here is wide, so it has to be wrapped somewhere\");\n\t}\n", "# Notes\n\nold\n1\n2\n3\n4\n5\n6\n7\n8\n9\nlast"];
+    let source = sources[random.below(sources.len())].to_string();
+    match random.below(9) {
+        0 => (json!(["request", text]), HistoryBlock::Request(text)),
+        1 => (json!(["plain", text]), HistoryBlock::Plain(text)),
+        2 | 3 => (json!(["markdown", text]), HistoryBlock::Markdown(text)),
+        4 => {
+            let (told, status) = history_status(random);
+            (json!(["status", told]), HistoryBlock::Status(status))
+        }
+        5 => {
+            let (path, line) = (["src/a.rs", "/abs/b.rs", "c d.txt"][random.below(3)].to_string(), 1 + random.below(200));
+            let text = format!("Open {path} at line {line}");
+            (json!(["link", text, path, line]), HistoryBlock::FileLink { text, path, line })
+        }
+        6 => (json!(["code", file, source]), HistoryBlock::Code { file, source }),
+        _ => {
+            let after = if random.below(4) == 0 { source.clone() } else { source.replace("return 1", "return 2").replace("old", "new").replace("name", "title") + ["", "one more\n"][random.below(2)] };
+            let label = ["after", "saved", "proposed"][random.below(3)].to_string();
+            (json!(["diff", file, source, after, label]), HistoryBlock::Diff { file, before: source, after, label })
+        }
+    }
+}
+
+fn history_status(random: &mut Random) -> (Value, HistoryStatus) {
+    let tones = [HistoryTone::Muted, HistoryTone::Info, HistoryTone::Success, HistoryTone::Warning, HistoryTone::Error];
+    let (at, text) = (random.below(5), ["✓ Applied", "Unsaved", "source unchanged", "a state that takes many words, so that it gets a line or more for itself"][random.below(4)]);
+    (json!([text, at]), HistoryStatus::new(text, tones[at]))
+}
+
+/// The browser for inline conversations. Its keys only become actions, so most of a session is what it shows.
+fn inline_history(seed: u64, themes: &[Theme; 2]) -> Value {
+    use crate::inline_history::HistoryView;
+    let random = &mut Random(seed + 1);
+    let size = size(random);
+    let count = random.below(9);
+    let rows: Vec<(String, bool)> = (0..count).map(|_| {
+        let text = ["Explain this\nfile.c:1 · running", "Only one line", "", "界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界\n👋👋👋 wide.rs:3 · kept", "Rename it, and tell me where else this name is used in the whole project, please\nsrc/a/very/long/path/to/some/file.rs:120–180 · applied · unsaved"][random.below(5)];
+        (text.to_string(), random.below(4) == 0)
+    }).collect();
+    let selected = random.below(count.max(1));
+    let location = some(random, 2, |r| ["src/main.rs:10–12", "a/path/that/is/much/too/long/for/the/narrow/panels/and/for/most/of/the/wide/ones/as/well/main.rs:10"][r.below(2)].to_string());
+    let (told_statuses, statuses): (Vec<Value>, Vec<HistoryStatus>) = (0..random.below(4)).map(|_| history_status(random)).unzip();
+    let (told_blocks, blocks): (Vec<Value>, Vec<HistoryBlock>) = (0..random.below(6)).map(|_| history_block(random)).unzip();
+    let views = [HistoryView::Conversation, HistoryView::Reviewed, HistoryView::Before, HistoryView::Compare, HistoryView::Changes];
+    let (view, can_jump, open_label) = (random.below(5), random.below(3) > 0, ["open", "review changes"][random.below(2)]);
+    let cwd = ["/workspace", "/workspace/a b", ""][random.below(3)];
+    let (searching, confirm_forget, can_restore) = (random.below(5) == 0, random.below(6) == 0, random.below(2) == 0);
+    let (query, title, scroll) = (["", "two words", "世"][random.below(3)], ["Inline history", "Inline history · all workspaces"][random.below(2)], random.below(3) * random.below(12));
+    let with = json!({"rows": rows, "selected": selected, "location": location, "can_jump": can_jump, "cwd": cwd, "statuses": told_statuses, "blocks": told_blocks, "view": view,
+        "open_label": open_label, "scroll": scroll, "searching": searching, "query": query, "confirm_forget": confirm_forget, "title": title, "can_restore": can_restore});
+    let detail = HistoryDetail { location, can_jump, cwd: cwd.into(), statuses, blocks, view: views[view], open_label };
+    let rows = rows.into_iter().map(|(text, running)| InlineHistoryRow { text, running }).collect();
+    let surface = SurfaceView { theme: &themes[0], width: size.0, height: size.1 };
+    let mut panel = InlineHistoryPanel::for_view(surface, REGISTRY.clone(), rows, selected, detail, scroll, searching, query.into(), confirm_forget, title.into(), can_restore, std::time::Instant::now(), Default::default());
+    let start = panel.scroll();
+    let letters: Vec<char> = "jkGlhw/vgpsqrRdDyn x世".chars().collect();
+    let other = |random: &mut Random, dialog: &mut dyn Component| {
+        let delta = random.below(13) as isize - 6;
+        Some(json!(["scroll", delta, dialog.scroll_inline_history(delta)]))
+    };
+    let played = session(random, &mut panel, size, themes, &letters, other);
+    json!({"with": with, "starts": start, "size": [size.0, size.1], "played": played})
 }
 
 fn key_hints(seed: u64, themes: &[Theme; 2]) -> Value {
