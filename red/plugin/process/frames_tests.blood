@@ -1,0 +1,63 @@
+// Large messages of program plugins, decoded by the shared worker.
+namespace red.plugin
+
+priv const FRAMES_WAIT_NS: u64 = 5_000_000_000
+
+test "a large message is decoded elsewhere and keeps its place" {
+    // The first is larger than what the editor decodes itself, and the last one isn't JSON.
+    let script = """
+    big=$(printf '%5000s' '' | tr ' ' x)
+    printf '{"jsonrpc":"2.0","method":"first","params":{"text":"%s"}}\\n' "$$big"
+    printf '{"jsonrpc":"2.0","method":"second"}\\n'
+    printf '%s\\n' "$$big"
+    """
+    provide { LivePrograms } {
+        let decoder = red.system.json_rpc.Decoder.new()
+        defer red.system.json_rpc.Decoder.close(move decoder)
+        with_plugin_service({ children, wake =>
+            scope {
+                let worker = fork { decoder.serve({ => { let _ = wake.try_send(true) } }) }
+                defer std.tasks.Task.join_ok(move worker)
+                defer decoder.shutdown()
+                check_frame_order(children, decoder, wake, script)?
+            }
+        })?
+    }
+}
+
+priv fn check_frame_order(
+    children: red.system.children.Service,
+    decoder: view red.system.json_rpc.Decoder,
+    wake: std.sync.Channel<bool>,
+    script: str
+) needs { std.sys.Clock, std.sys.Fs, std.r#test.Asserts } fails { red.system.children.Error } {
+    provide { PluginPrograms.Live(children, .Some(decoder)) } {
+        let argv = [std.bytes.Bytes.from_vec(std.bytes.of_str(part)) for part in ["/bin/sh", "-c", script.clone()]]
+        let spec = rpc_program_spec(move red.system.children.Spec { argv: move argv })
+        let program = PluginPrograms.start(move spec)?
+        defer PluginPrograms.release(program)
+
+        let first = next_plugin_frame(program, wake)?
+        assert first is .Decoded { answer: .Ok(.Some(.Notification { method: "first", .. })), bytes } && bytes > 5000
+        let second = next_plugin_frame(program, wake)?
+        assert second is .Event(.Output { message, .. }) && std.text.from_utf8_lossy(message.bytes).contains("second")
+        let third = next_plugin_frame(program, wake)?
+        assert third is .Decoded { answer: .Err(.InvalidJson { .. }), .. }
+    }
+}
+
+/// The next message, whoever decoded it.
+priv fn next_plugin_frame(
+    program: PluginProgram,
+    wake: std.sync.Channel<bool>
+) -> PluginFrame needs { PluginPrograms, std.sys.Clock, std.r#test.Asserts } fails { red.system.children.Error } {
+    let end = std.sys.Clock.now() + FRAMES_WAIT_NS
+    loop {
+        if PluginPrograms.next_frame(program)? is .Some(frame) {
+            if frame is .Decoded { .. } | .Event(.Output { stream: .Stdout, .. }) { return move frame }
+            continue
+        }
+        assert std.sys.Clock.now() < end
+        let _ = wake.recv_timeout(100_000_000)
+    }
+}

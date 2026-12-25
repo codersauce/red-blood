@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -331,7 +332,7 @@ version = "0.1.0"
 red_api = "^0.19.0"
 [rpc]
 command = "sh"
-args = ["-c", "trap '' TERM; echo > started; while :; do sleep 1; done"]
+args = ["-c", "trap '' TERM; echo $$ > started; while :; do sleep 1; done"]
 """,
     # A program that starts with its command, asks for something first, and says goodbye.
     "helper/red-plugin.toml": """schema_version = 1
@@ -504,6 +505,118 @@ def few_file_handles():
     assert failed and started, f"{failed} limits stopped the start and {started} didn't, so this checked only one of both"
 
 
+ENDINGS = [("term", signal.SIGTERM), ("hangup", signal.SIGHUP), ("window", signal.SIGHUP), ("macro", signal.SIGTERM),
+           ("unread", signal.SIGTERM)]
+
+
+def ended_from_outside():
+    """A signal or a closed window ends red with its programs, also one that doesn't want to, and the text comes back."""
+    for name, sign in ENDINGS:
+        lines = "".join(f"{i} " + "x" * 120 + "\n" for i in range(2000))
+        editor = Editor(str(BINARY[0]), f"ended_{name}", text=lines, settings=PLUGINS)
+        started = editor.config.parent / "plugins/silent/started"
+        editor.until(lambda: started.exists() and started.read_text(), "the program of a plugin starts")
+        program = started.read_text().strip()
+        # The signal comes while red is still in Insert mode.
+        editor.type("iunsaved words ")
+        editor.until(lambda: b"\x1b[2;22H\x1b[?25h" in editor.seen, "the cursor stands behind the words")
+        if name == "macro":
+            editor.type(crash_red.SENT["Escape"] + "qaVG~ggq1500@a")
+            editor.read(0.5)
+            busy = processor_time(editor.pid)
+            editor.read(1)
+            assert processor_time(editor.pid) - busy > 0.2, "the macro isn't running"
+        if name == "unread":
+            # Nobody reads the terminal, as after a lost connection, so red waits in the middle of a frame.
+            os.write(editor.terminal, crash_red.SENT["Escape"].encode())
+            for key in b"\x04\x06" * 30:
+                os.write(editor.terminal, bytes([key]))
+                time.sleep(0.02)
+        before = time.time()
+        if name == "window":
+            os.close(editor.terminal)
+            status = None
+            while status is None:
+                assert time.time() - before < 8, "goes on without its window"
+                time.sleep(0.02)
+                pid, ended = os.waitpid(editor.pid, os.WNOHANG)
+                status = ended if pid else None
+        else:
+            os.kill(editor.pid, sign)
+            if name == "unread":
+                time.sleep(6)
+            status = editor.end(None)
+        took = time.time() - before
+        assert status is not None and os.WIFSIGNALED(status) and os.WTERMSIG(status) == sign, f"{name}: ended with status {status}"
+        # Five seconds are the limit after which red ends without a goodbye.
+        assert took < (8 if name == "unread" else 4.5), f"{name}: took {took:.1f} seconds"
+        assert name in ("unread", "window") or left_screen(editor), f"{name}: the terminal stays as it was"
+        left = subprocess.run(["ps", "-p", program], capture_output=True).returncode == 0
+        if left:
+            os.kill(int(program), signal.SIGKILL)
+        # Red had no chance to stop it if it was stuck itself.
+        assert name == "unread" or not left, f"{name}: the program of a plugin goes on"
+        back = crash_red.Window(str(BINARY[0]), editor.home, "--resume")
+        assert back.wait_for(rb"NORMAL"), f"{name}: red --resume doesn't start"
+        back.read(0.2)
+        copy = editor.home / "resumed"
+        back.type(f"{crash_red.SENT['Escape']}:w! {copy}\r")
+        end = time.time() + 10
+        while not (copy.exists() and copy.stat().st_size >= len(lines)) and time.time() < end:
+            back.read(0.05)
+        # The macro changes capital letters.
+        assert copy.exists() and copy.read_text().lower() == "unsaved words " + lines, f"{name}: the text is lost"
+        back.end()
+
+
+def stuck_save():
+    """A signal ends red in time even if the settings can't be saved, and the text is safe before that. A copy of the
+    editor has a saver that never gets done, as on a disk that doesn't answer."""
+    copy = WORK / "red-stuck"
+    crash_red.build_changed(copy, "red/preferences_writer.blood", "        worker.run_and_tell(",
+                            "        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.seconds(600)) }\n        worker.run_and_tell(")
+    editor = Editor(str(copy), "stuck_save")
+    editor.command("set number")  # Something to save.
+    editor.type("ggiunsaved words ")
+    editor.read(0.5)
+    before = time.time()
+    os.kill(editor.pid, signal.SIGTERM)
+    status = editor.end(None)
+    took = time.time() - before
+    assert status is not None and os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, f"ended with status {status}"
+    assert 4 < took < 7, f"took {took:.1f} seconds instead of 5, so this checked something else"
+    back = crash_red.Window(str(BINARY[0]), editor.home, "--resume")
+    assert back.wait_for(rb"NORMAL"), "red --resume doesn't start"
+    back.read(0.3)
+    saved = editor.home / "resumed"
+    back.type(f"{crash_red.SENT['Escape']}:w! {saved}\r")
+    end = time.time() + 10
+    while not (saved.exists() and saved.stat().st_size) and time.time() < end:
+        back.read(0.05)
+    assert saved.exists() and saved.read_text() == "unsaved words b\nc\na\n", "the text is lost"
+    back.end()
+
+
+def ignored_hangup():
+    """`nohup red` goes on after a hangup, and other signals still end it."""
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        editor = Editor(str(BINARY[0]), "ignored_hangup")
+    finally:
+        signal.signal(signal.SIGHUP, before)
+    os.kill(editor.pid, signal.SIGHUP)
+    editor.read(0.5)
+    editor.type("ihello")
+    editor.until(lambda: b"hello" in editor.seen, "red goes on")
+    os.kill(editor.pid, signal.SIGTERM)
+    status = editor.end(None)
+    assert status is not None and os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM, f"ended with status {status}"
+
+
+def left_screen(editor):
+    return editor.seen.rfind(b"\x1b[?1049l") > editor.seen.rfind(b"\x1b[?1049h")
+
+
 def failed_start():
     """An error right after the first threads started. A copy of the editor always fails there."""
     copy = WORK / "red-failing"
@@ -595,7 +708,9 @@ def own_folder():
     while "latte.json" not in (own / "config.toml").read_text():
         assert time.time() < end, "the theme isn't saved in the new folder"
         window.read(0.05)
-    for keys in ("\x1b", "\x1b", "ihello", "\x1b", ":wq\r"):
+    # On a busy machine a bare Escape could arrive together with the next key, and count as Alt.
+    escape = crash_red.SENT["Escape"]
+    for keys in (escape, escape, "ihello", escape, ":wq\r"):
         window.type(keys)
         window.read(0.3)
     assert window.end(None) == 0, "doesn't quit"
@@ -620,9 +735,9 @@ def no_room_for_recovery():
         window.read(1)
         window.type(":messages\r")
         assert window.wait_for(warning), f"doesn't warn: {window.seen[-300:]!r}"
-        window.type("\x1b")
+        window.type(crash_red.SENT["Escape"])
         window.read(0.5)
-        for keys in ("ihello", "\x1b", ":w!\r"):
+        for keys in ("ihello", crash_red.SENT["Escape"], ":w!\r"):
             window.type(keys)
             window.read(0.5)
         end = time.time() + 20
@@ -669,7 +784,8 @@ SETTINGS = {
 CHECKS = [
     shell_command, filter_lines, cancel_command, quit_with_command, file_picker, choose_theme, language_server,
     copilot, watched_files, last_session, plugins, progress, agent, languages_reload, rests, update,
-    few_file_handles, first_start, new_notes, own_folder, no_room_for_recovery, failed_start
+    few_file_handles, first_start, new_notes, own_folder, no_room_for_recovery, ended_from_outside, ignored_hangup,
+    stuck_save, failed_start
 ]
 
 
@@ -688,7 +804,8 @@ def main():
         name = check.__name__.replace("_", " ")
         editor = None
         try:
-            if check in (few_file_handles, first_start, new_notes, own_folder, no_room_for_recovery, failed_start):
+            if check in (few_file_handles, first_start, new_notes, own_folder, no_room_for_recovery,
+                         ended_from_outside, ignored_hangup, stuck_save, failed_start):
                 check()
             else:
                 editor = Editor(str(binary), check.__name__, settings=SETTINGS.get(check, ""))
