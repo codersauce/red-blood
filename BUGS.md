@@ -8,6 +8,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
+
+- **Where:** there's no handler for it in `src/`.
+- **What happens:** after `kill PID`, a closed session or Ctrl-C from outside, the shell stays in raw mode on the editor's screen. The same goes for `kill -TSTP` while red is paused. `reset` helps.
+- **What gets lost:** what you typed since the last snapshot, also when you close the terminal's window. Type a few words, wait two seconds, close the window: `red --resume` shows the text without them. A plugin's program that ignores its closed input goes on running after `kill`.
+- **Status:** confirmed by the session that audited the port, and the lost words by Port plugins with the installed red.
+- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that.
+
 ### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 
 - **Where:** `Action::GoToDefinition` in `src/editor.rs:20293` and `completed_definition` in `:10045`. Without a server that knows definitions, the request gets the number 0, and red waits for its answer forever. If a server answers with an error, red never forgets the request either.
@@ -41,7 +49,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `src/editor.rs:15595` and `src/command.rs:135`. With a space after it, `s` counts as the short form of `saveas`.
 - **What happens:** in Vim, `:s foo` is a mistyped substitution. Red writes the whole text to a new file `foo`, and the buffer is called `foo` from then on, so the next `:w` doesn't reach the file you opened.
 - **Status:** confirmed in both editors by the same session. A file that exists isn't overwritten.
-- **The port** does the same, until you decide otherwise.
+- **The port** does the same. You decided on 2026-12-25 that it stays in both.
 
 ### red 0.17.0: Ctrl-C during a long repeat types stray letters
 
@@ -262,14 +270,6 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `src/editor.rs:17123`.
 - **What happens:** `Ctrl-w`, `Ctrl-u` and `Ctrl-r` type "w", "u" and "r". In Vim they delete a word, delete the line and insert a register. `Ctrl-c` types "c" and doesn't leave Insert mode. The docs don't mention it, and anyone used to Vim runs into it within minutes.
 - **Status:** confirmed in both editors by the session that audited the port. The port does the same. Whether red should follow Vim here is a decision for you.
-
-### red 0.17.0: ending red from outside leaves the terminal broken
-
-- **Where:** there's no handler for it in `src/`.
-- **What happens:** after `kill PID`, a closed session or Ctrl-C from outside, the shell stays in raw mode on the editor's screen. The same goes for `kill -TSTP` while red is paused. `reset` helps.
-- **What gets lost:** what you typed since the last snapshot, also when you close the terminal's window. Type a few words, wait two seconds, close the window: `red --resume` shows the text without them. A plugin's program that ignores its closed input goes on running after `kill`.
-- **Status:** confirmed by the same session, and with the installed red for the lost words.
-- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that.
 
 ### red 0.17.0: one folder without read permission breaks the file picker
 

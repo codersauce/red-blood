@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-25, at a quarter to one in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-25, at half past two in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -14,10 +14,10 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 15 are merged (14 and 15 only on the local `main` so far, they go up with the next push). Next is what's left of phase 9 and the merge queue |
-| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. PR 13 is merged. Next PRs: `audit-core-7` (B1, B24, the rest of B32, `:file`), then `audit-core-4` (W20 and W5). After that W21 and W22 from `CATCHUP.md` |
-| Port plugins | `phase-7-packages` and B28 are merged. Next: red ends in order after a hangup or `kill` |
-| Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so is Copilot in the editor |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 18 are merged. Next is what's left of phase 9 and the merge queue |
+| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. Next is W23, which you decided on 2026-12-25: the port deletes old recovery folders under Rust red's conditions, only in its own folder |
+| Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for |
+| Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so are Copilot in the editor and five mistakes that random keys found (PR 18) |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
@@ -44,6 +44,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **`tools/recorder/setup` works again,** also since `phase-11`. Before that it stopped at a change that two patches made.
 - **Playing recordings goes much faster with a built player:** `blood build red.editor.recordings.play --dev -o FILE` once, then `tools/limited --gb 8 --seconds 200 -- FILE [--plugins] --file NAME --all`. That takes seconds, while `blood run` compiles every time and can reach the memory limit with that alone.
 - **`blood test --dev` isn't faster everywhere.** Port catch-up measured 34 seconds instead of 4.5 minutes for 16 tests. For 109 tests of `red/editor/{session,agent,input}` it made no difference: 344 and 312 seconds of processor time with it, 314 without. Try both for the files you work on. The last run before a hand-over is always without it.
+- **The Mac crashed on 2026-12-25 at 02:19** because of an error in the firmware for the external display, not because of our work. Nothing in this repository was lost, and the usual rules for builds and tests hold.
 - **`tools/check-editor` needs 26 GB,** so start it with `tools/limited --gb 26 --seconds 580`. Without `failed_start`, 16 GB are enough. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
 - **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
 - **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
@@ -121,8 +122,14 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`:update` never installs a release of Rust red over the port.** It says "This version of Red has no releases to update from yet.", and nothing looks for updates once a day. Where the port's own releases will come from is a question for you, below. Commits dbc795bf and bf1e384e.
 - **A damaged note about the last daily check counts as expired.** Rust red never checks again after one. Commit bf1e384e.
 - **`--self-check` leaves the settings alone.** The port copies Rust red's settings on its first start, but not for this check, because an update runs it in a program that isn't installed yet. Commit 855bb925.
-- **Ctrl-C during a counted repeat such as `50000.` stops at once** and keeps the finished rounds. Before, the port didn't react at all. Rust red does, but then types the first key of every round that's left, 48,341 stray letters in my test (`BUGS.md`). The terminal's layer now answers whether Ctrl-C was pressed (`Interrupts` in `red/editor/state/services.blood`), and keeps every other key for later. Commit 5351c952.
+- **Ctrl-C during a counted repeat such as `50000.` stops after the current round** and keeps the finished rounds. Before, the port didn't react at all. Rust red does, but then types the first key of every round that's left, 48,341 stray letters in my test (`BUGS.md`). The terminal's layer now answers whether Ctrl-C was pressed (`Interrupts` in `red/editor/state/services.blood`), and keeps every other key for later. It asks after 512 steps or 16 ms, as Rust red does, so a Ctrl-C right behind a short `.` doesn't cancel it. Commits 5351c952 and 824be6f0.
 - **Named pipes and "Overwrite" work differently from Rust red,** because copying it would freeze the editor or lose somebody's text (`BUGS.md`). The port refuses a named pipe while it runs, for opening, reloading and saving, also with `:w!`. And if a file changed again while `:diffdisk` was open, "Overwrite" shows the new difference and asks once more. That also holds for a played macro and a repeat. Commits 42eeade0 and 7ee58376. Ada's review was stopped by OpenAI's security filter, so a separate Claude that didn't know my reasoning reviewed it, together with Ctrl-C. It found two more places that opened a pipe (a plugin that restores its files, and an agent that reads one), and that a Ctrl-C right behind a short `.` cancelled it. Both are repaired.
+- **`main` doesn't repeat a run that a PR has just had.** When a PR already contains `main`, the merge has exactly the files that its run tested. Then only my status changes come on top, and that commit says `[skip ci]`, which saves half a dollar. You agreed on 2026-12-25, if the two trees (`git rev-parse COMMIT^{tree}`) differ in nothing but status files. The first time was with Port plugins' PR for the signals, whose run also covered PRs 14 to 16.
+
+- **A signal or a closed window ends the port in order** (Port plugins, from `phase-7-programs`). I asked for a limit of 5 seconds, after which red ends as before, and that unsaved text comes back with `--resume` in both cases. The text gets written before the settings, because a slow disk could hold those up. `check-editor` tests both, also with a save that never ends.
+- **The recordings' player only saves preferences that the editor asked to save.** It used to ask itself after every step. That hid that the editor never asked to save Copilot's hint, so after a crash the hint would have come again. No recording changed, the check is stricter. Commits c23d48c1 and 2fa8a593.
+
+- **The tests play all recordings now** (PR 18). Before, they left out all of `markdown` and `pictures`, parts of `dialogs`, and much of the older files. In `editing.jsonl`, the test for the file played 83 of 598 sessions, and other tests only some more by name. The rest passed when somebody played them by hand, but nobody did that for each merge. So a turn of the wheel in Markdown broke on `main` with PR 15, and a green run didn't show it. Port catch-up found it, and I added the older files. `markdown` and `pictures` were my own omission from phase 8. Everything passes except the sessions with Helix mode, which the port leaves out, and two that wait for other parts. A new test fails if no test plays a file. No recording changed.
 
 ## New bugs in your installed red
 
@@ -130,7 +137,8 @@ All of them are at the top of `BUGS.md`. The third session lists more in `STATUS
 
 - **A named pipe freezes the editor.** `:e PIPE`, or an open file that somebody replaces by a pipe, waits until another program opens it. `echo > PIPE` in another terminal frees it.
 - **"Overwrite" in `:diffdisk` can replace a version that you never saw,** if the file changed again while the dialog was open.
-- **`:s foo` saves the text to a new file named `foo`**, although it is a mistyped substitution in Vim.
+- **Closing the terminal's window, or `kill`, loses what you typed since the last snapshot.** `red --resume` shows the text without the last words. Port plugins confirmed it with the installed red. Save before you close the window. The port keeps every word.
+- **`:s foo` saves the text to a new file named `foo`**, although it is a mistyped substitution in Vim. You decided on 2026-12-25 that this stays, so the port does the same.
 - **Ctrl-C during a repeat such as `50000.` types stray letters,** one for every round that's left. `u` takes them back.
 - **Starting a detached session again after a crash deletes its unsaved text.** `red --detach` starts over in the same folder, and your second edit removes the old snapshot. Until it's fixed, run `red --resume` first.
 - **The guided tour of `:tutorial` stays at "press u to undo".** `:tutorial next` goes on.
