@@ -30,7 +30,7 @@ On branch `phase-10-claude-trust` in `~/code/red-port.agents`, with `main` ad405
 
 The limit is 16 ms. In the last case red searches the whole text for each request after every edit, as Rust red does. Rust red isn't measured. If it ever matters, one search per pause in typing would do.
 
-**Next:** the rest of the live test with Claude Code. Until that has passed, red says "Not ported yet: agents" at the start.
+**Next:** Claude's real question in a terminal, shown and cancelled. Both programs have finished their task in the live test, so red no longer says "Not ported yet: agents" at the start.
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -68,8 +68,8 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
 1. Part 20: all of `check-editor` and `check-sessions` on the second Mac, then a PR to `main`, and tell Port core.
-2. The live test with Claude Code: see the questions below.
-3. Then "Agents" leaves `red/config/later.blood`, in a commit of its own.
+2. Copy the program from the second Mac (`port/big/.jobs/red-claude-trust`), show Claude's question in `.blood/live-agents/project`, and cancel it. Never answer yes.
+3. `red/config/later.blood` is gone, because "Agents" was the last entry.
 4. Measure keys with drawing in a file with many notes (`ssh m3pro port/run --alone`). For every key red computes the lines of all notes several times, as Rust red does. The walk 61 needs 0.9 seconds of CPU for that, the others 0.1 to 0.4.
 5. From `CATCHUP.md`:
    - **W19:** the check is on `phase-10-claude-trust` (3d31afe4). The corrected jump targets wait for the pin on the branch `agents-after-pin` (26834718), because they change a recorded change summary, `["b\né\r\nc\rend", …]`. It has to be recorded again with the pin.
@@ -96,12 +96,25 @@ Approved by the user on 2026-12-25, with limits: no changes to logins or setting
 
 Not tested: native Codex, which is the default. It asks for trust, and Codex may keep that in its settings.
 
-**Claude Code (2.1.358): not finished.** `--agent-check`, the model list and the effort work. The first prompt was refused: "Claude Code has not trusted this workspace. No prompt was sent." That's right as such, but it showed a gap:
+**Claude Code (2.1.358, default model, low effort): finished its task too.** Six messages, in the main checkout, because the user has trusted that folder. The files were in a throwaway folder below `.blood/`, which is gone again.
 
-- **It was missing in the port, and is part 20 now:** Rust red leaves the terminal to `claude /exit` when a folder isn't trusted yet, so that Claude Code asks its own question (`start_interactive_agent` in `src/editor/agent_trust.rs`). The port had the command, but the editor never ran it.
-- **In this worktree red refuses as well,** although Claude Code itself runs here. Its record isn't read by hand, so this is a guess: Claude may keep the trust of a worktree under the main repository. red looks from the folder up to the first `.git`, which in a worktree is the worktree itself. Rust red has the same rule (`workspace_trusted` in `src/claude/launch.rs`). If the guess is right, Claude never asks in such a worktree, and red refuses anyway, in both versions.
+| What | Result |
+|---|---|
+| Choose model and effort | Works, for this conversation only |
+| A question | Right answer after 3 seconds, nothing changed |
+| An edit to a file that Git ignores | red's tools refuse it, as in Rust red. Claude said so and asked before it used its own tool |
+| An edit with Claude's own tool | Done on disk, and red showed the new text at once. No question from red: the user's own settings of Claude Code decide that, as in Rust red |
+| An edit beside unsaved text | red asks first. "Apply, keep unsaved": the change is in the buffer, the file on disk stays the same |
+| Stopping an answer | "Stopped at your request" within a moment, the text so far stays |
+| `kill -9`, then `red --resume` | Unsaved text, the change and the conversation are back. No program was left behind |
+| Going on with the conversation | Claude still knew its story and the line it had changed |
+| `:wqa` | Clean exit, all programs ended |
 
-"Agents" stays in `later.blood` until both programs have finished their task.
+Inline requests go to Codex with this setting too, so they weren't tried again.
+
+**In a folder that isn't trusted:** red refused the first prompt, and nothing was sent. Rust red lets Claude Code ask its own question there. That was missing in the port, and is part 20 now. Still to do with the real program: show the question and cancel it. The user alone answers it with yes.
+
+**In a worktree red refuses as well,** although Claude Code itself runs there without asking. Claude has an entry for the main checkout only (the adviser looked), and red looks from the folder up to the first `.git`, which is the worktree itself. Rust red has the same rule (`workspace_trusted` in `src/claude/launch.rs`), and its bug session knows. The port keeps the rule until that's decided.
 
 ## The split
 
@@ -224,8 +237,7 @@ In the two agent programs:
 
 ## Questions
 
-- **Where can the live test with Claude Code run?** Nobody but the user answers Claude's question about trust, also for a test folder (told on 2026-12-25). In this worktree red refuses too, and nothing was sent. It needs a folder that the user has trusted themselves.
-- **One build of red on this Mac?** Showing and cancelling the real question needs a program with part 20. The one here is older.
+- **Does the user want to answer Claude's question with yes once, by hand?** The adviser asks. Until then only a stand-in has shown that the conversation goes on after a yes (`claude_setup` in `tools/check-editor`).
 
 ## Who wrote what
 
