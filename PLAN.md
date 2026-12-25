@@ -34,6 +34,20 @@ Sections: Strategy, Decisions, Scope and versions, How we know it's right, How a
 | Is Husk ever ported? | No |
 | May the port improve red's design? | Yes, as long as no feature gets lost |
 
+### The finish line
+
+You decided this on 2026-12-25:
+
+1. **Beta.** Everything of red 0.17 and the newer changes, but without terminals inside of red (#587 and what followed) and without Flare (#599). Red says at the start that these two are missing. From then on you use it.
+2. **Done.** Both are ported, all checks pass on macOS arm64, Linux x86-64 and Linux arm64, and you trust red for your own work.
+3. **Twice as fast** comes after that. Until then, only what's slower than in Rust red gets faster, and what's already written gets merged.
+
+What that means for the port:
+
+- **The pin moves once more, to a commit on red's `main`** that you name, with the last pieces of 0.18. It doesn't wait for the release. What red gets after that is a short list of its own.
+- **Rust red without terminals is the reference for the beta.** They are a build option, `terminal`, that is off by default and on in red's releases. So the recordings for the new pin come from a build without it, and nothing has to be left out of them by hand. Flare is in every build. Its command, its key and its settings go on the list of what's left out until it's ported.
+- **Flare can be ported beside the terminals.** Red builds it without them too, and it only uses two small functions of theirs (read in the code of 4c391cf55, not tried).
+
 ### Five proposals, all decided
 
 These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a change. What you said about the jail settled 3.
@@ -685,6 +699,7 @@ Codex and Claude Code, the agent pane, inline assist, comments, history, reviews
 
 Updates, welcome, tutorial, lessons, what's new, self-check and the commands for red's built-in files. Then we catch up with red a second time, package the three platforms, and take over red's name and folder.
 
+- **The beta comes first,** see "The finish line". For it, `later.blood` may still have the terminals and Flare, and red gets built on your Mac instead of being packaged.
 - **Done when** `later.blood` is empty and nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
 
 ## Astra and Ada
@@ -733,7 +748,7 @@ Improvements: none.
 
 ## Keeping up with red and Blood
 
-- **red.** After each phase, a script lists the commits since the pin, grouped by area. At a catch-up, the pin moves for everything at once: I run `tools/codex-job setup` with the new commits, so the jail gets the same code, and record the new version. You approve the changed recordings, and workers port the differences from the Rust diff.
+- **red.** After each phase, a script lists the commits since the pin, grouped by area. The next one goes to a commit on `main` that the user names, not to a release ("The finish line"). At a catch-up, the pin moves for everything at once: I run `tools/codex-job setup` with the new commits, so the jail gets the same code, and record the new version. You approve the changed recordings, and workers port the differences from the Rust diff.
 - **Blood.** A new version gets installed next to the old one. All recordings, tests and speed checks have to pass on it before the pin moves. Between upgrades we stay on the pinned version, even if a newer one has something we want.
 - **Blood bugs.** We work around them, note the workaround and its issue number in `PORTING.md`, and try to remove it at the next upgrade.
 

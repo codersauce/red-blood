@@ -2,6 +2,28 @@
 
 For a session that starts fresh. Last updated 2026-12-25, at a quarter past seven in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
+## The finish line, and who does what
+
+The user decided on 2026-12-25 how the port gets finished: first a beta without terminals and Flare, then both of them, then speed. `PLAN.md` has it under "The finish line". Once PRs 30 and 31 are merged, there are four areas:
+
+| Area | Who | What |
+|---|---|---|
+| Merges, pin, beta | Port core | The merge queue, the new pin, and the beta |
+| Terminals | Port syntax, in a new conversation, after `phase-10-markdown-colors` | #587 and what followed (W26, W36, W37). It needs an answer to question 5 first |
+| Flare | Port catch-up, after the pin | #599 (W34) |
+| Finishing | Port agents and Port plugins | The live test with the real Codex and Claude Code, which the user has approved, the rest of `CATCHUP.md`, and packaging |
+
+- **Port speed** finishes `speed-typing`, and then only runs the comparisons on the second Mac.
+- **Codex workers write most of the terminals and Flare:** small tasks, each with a check, side by side.
+- **The second Mac, `m3pro`** (M3 Max, 16 cores, 48 GB), gets all big runs: `check-editor`, `check-sessions`, `crash-red`, release builds and measurements. On the first Mac there are only `check`, `lint` and tests of single files, at least until red 0.18 is out.
+  - **How:** push the branch with `tools/push BRANCH` (without a PR that starts no CI), then `ssh m3pro port/run BRANCH COMMAND`. It queues. `--side` is for small runs beside a big one (up to 12 GB), `--alone` for measurements, and `--list` shows what runs. The limit is 90 minutes.
+  - **Build and check in one command,** because all sessions share the checkout: `ssh m3pro port/run BRANCH sh -c "'blood build red.main --release --lto thin -o .jobs/red && tools/limited --gb 26 --seconds 900 tools/check-editor .jobs/red'"`.
+  - **Only `~/port` is ours there.** No logins, settings or installs without asking. Rust red and the recorder aren't there yet: `tools/recorder/setup` in a lane.
+  - **Speed numbers** say which Mac they come from.
+- **The CI's test of the editor** gets split over two machines, with small parts bundled (branch `ci-parts`, for PR 31).
+
+**Ready for the pin:** `catch-up`, `syntax-after-pin`, `pin-config` and `symbols-after-pin` are merged on `next-pin`. What's left once the commit is known is in `CATCHUP.md`, "When the pin moves".
+
 ## Files I'm changing
 
 Current at every start of an area. The other sessions read this first, and I read theirs before I start one.
@@ -182,6 +204,8 @@ They also wait in `QUESTIONS.md`.
 1. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 2. **Releases of the port:** where should they come from, and who signs them? `:update` is ready, but it needs an address and a public key. The repository is private, so its releases can't be downloaded without an account. This can wait until the port gets packaged at the end of phase 11.
 3. **Should Escape cancel a count that you've started?** After `2`, Escape, `dd`, both versions delete two lines, Vim deletes one. I recommend following Vim in both.
+4. **May the port get red's `LICENSE` (MIT) in its root?** I recommend yes. It's needed before a release, not for the beta.
+5. **May the terminals use the same library as Rust red?** That's `libghostty-vt`. I recommend yes. Port syntax needs the answer before it starts.
 
 ## In short
 
