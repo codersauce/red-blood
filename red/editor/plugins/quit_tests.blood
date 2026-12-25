@@ -1,0 +1,77 @@
+// The last snapshot and the last values of plugins. Rust red saves both one after the other, and each value at once.
+namespace red.editor
+
+priv struct LastSaves {
+    /// Doesn't end in time, but it does end.
+    priv slow: bool
+    priv waiting: Vec<PreferencesResult> = []
+}
+
+priv layer TimedSaves(saves: view Shared<Mutex<LastSaves>>): PreferencesWriter {
+    fn submit(move request: PreferencesJob) {
+        let part = move request.part
+        saves.with_mutex { state => state.waiting.push(PreferencesResult { part: move part, error: .None }) }
+    }
+    fn ended(wait: red.system.save.Wait) -> Vec<PreferencesResult> {
+        saves.with_mutex { state => if state.slow && !(wait is .ForAll) { [] } else { std.mem.take(mut state.waiting) } }
+    }
+}
+
+/// Red quits, and a plugin stores a value in before_exit.
+priv fn quit_with_last_value(
+    host: SessionHost,
+    config: std.path.OsPath,
+    slow: bool,
+    hurried: bool
+) needs { DetachedHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let editor = fresh_editor(services, config)?
+    editor.prompt.preferences.store = store_with_file() catch { error => fail Error { message: "$error" } }
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    host.start_writer()?
+    let saves = Shared.new_mutex(LastSaves { slow })
+    defer Shared.release_mutex(move saves)
+    scope {
+        let writer = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move writer)
+        defer requests.close()
+        start_session_after_draw(mut editor, services)
+        // The writer of these tests leaves out unchanged texts, and the last snapshot needs one to be valid.
+        insert_as_action(mut editor, services, "two ")
+        let runtime = create_plugin_runtime(editor)?
+        defer red.plugin.Runtime.close(move runtime)
+        runtime.initialize() catch { error => fail Error { message: error.message } }
+        runtime.load_lua_at("words", "words.lua", """
+            local red = require("red")
+            red.lifecycle("before_exit", function() red.storage.set("count", 3) end)
+            """) catch { error => fail Error { message: error.message } }
+        provide { TimedSaves(saves) } { shutdown_with_plugins(mut editor, mut runtime, services, .None, hurried) }
+    }
+}
+
+test "the last snapshot is written once if the values of plugins are saved in time" {
+    provide { DetachedHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        // Two generations are the first snapshot and the last one. In a third, the values aren't unsaved any more.
+        for (slow, hurried, generation) in [(false, false, 2u64), (true, false, 3), (false, true, 3)] {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(dir.path())
+            let host = SessionHost.new()
+            let ended = try quit_with_last_value(host, config, slow, hurried)
+            SessionHost.close(move host)?
+            (move ended)?
+            let folder = config.join_str("sessions/editor-twice")
+            let latest = std.sys.Fs.read_text(folder.join_str("latest.json").to_str()?)?
+            assert latest.contains("\"generation\":$generation,") && !latest.contains(UNSAVED)
+            assert latest.contains("\"plugin_extensions\":{\"words:count\":3}")
+            let previous = std.sys.Fs.read_text(folder.join_str("previous.json").to_str()?)?
+            assert previous.contains(UNSAVED) == (generation == 3)
+        }
+    }
+}
+
+priv const UNSAVED: str = "\"plugin_extensions_unsaved\":true"
