@@ -17,7 +17,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 | This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files. Next is what's left of phase 9 and the merge queue |
 | Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. W20 and the outdated start message are in review. Next are B27, B22, B30, B31, A8, B1, B24, half of B23 and B32 |
 | Port plugins | B28, after `phase-7-packages` |
-| Port syntax | Done: B5. Next are A5, A6 with A1, and `:explore` with its keys and clicks (phase 5) |
+| Port syntax | Done: B5, A5, A6 with A1. Next are `red language` and `:explore` with its keys and clicks (phase 5) |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
