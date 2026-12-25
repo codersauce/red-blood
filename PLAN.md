@@ -354,6 +354,9 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - `:wqa` doesn't quit if a file couldn't be written, also if the buffer looks saved again without the spaces at its line ends.
 - If you type on right after `:w`, before red has found out that a new file has no server, what you typed is saved, too.
 - Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red.
+- What a plugin stores gets into `preferences.json` at the end of the turn, all values at once, and not inside each call. A plugin that's a program of its own still gets its answer after the write.
+- If a save of `preferences.json` fails, its message comes a moment later. The next change tries again, and so does quitting.
+- After a crash, a session's copy of a plugin's value doesn't replace a newer one that another window has stored. In Rust red it does, if this window never saw the newer one.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.
 
 ### What stays as it is

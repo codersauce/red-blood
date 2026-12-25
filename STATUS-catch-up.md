@@ -69,6 +69,8 @@ The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session c
 - **`vimlet-lines.patch` is no longer needed, and `red-lines.patch` is a lot shorter.** I first thought that the newer red has all of improvement 32. The recordings showed that it still drops a lone `\r` at the end of a file.
 - **New answers go into a `next` folder next to the shared ones**, as whole files. A test that asks for changed behavior reads that file, so it still checks every row.
 
+- **One writer for `preferences.json`** (`audit-core-4`). Ada found nine ways to lose a change. Instead of repairing each, every save now hands over a copy of the window's preferences and of what the file got last, as in red's own fix 5f3015d7f. Only the saver's thread writes, one save at a time, and a failed one is part of the next.
+
 ## For the user
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
