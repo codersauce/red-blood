@@ -33,6 +33,8 @@ When the user names the commit:
 2. **Port catch-up:** the recorder's patches, all recordings again from a build of red without the option `terminal`, and a list of what changed and why. `CATCHUP.md`, "When the pin moves", has the ones outside of the shared recordings.
 3. **Port core:** the merge into `main`, with the complete checks.
 
+**Also with the pin: Escape cancels a count.** The user decided it, and Rust red does it from 0.18 on. Port core takes the behavior and the tests from the pin's commit. Recordings that change because of this rule, and only those, get a commit of their own.
+
 **What the beta still needs after that,** from `CATCHUP.md`. None of it needs the terminals, and it can go side by side:
 
 | Rows | What | Who |
@@ -221,8 +223,6 @@ They also wait in `QUESTIONS.md`.
 
 1. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 2. **Releases of the port:** where should they come from, and who signs them? `:update` is ready, but it needs an address and a public key. The repository is private, so its releases can't be downloaded without an account. This can wait until the port gets packaged at the end of phase 11.
-3. **Should Escape cancel a count that you've started?** After `2`, Escape, `dd`, both versions delete two lines, Vim deletes one. I recommend following Vim in both.
-4. **May the port get red's `LICENSE` (MIT) in its root?** I recommend yes. It's needed before a release, not for the beta.
 
 ## In short
 
