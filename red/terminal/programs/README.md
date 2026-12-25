@@ -7,7 +7,7 @@ numbers. The numbers in the traps count from the first line of its session.rs ex
 
 ## Two lifetimes
 
-Open one Service with red's version and agent pager table. Pass the raw environment
+Open one Service with red's version. Pass the raw environment
 through Setup once. Fork `serve` in the editor's scope, with its existing wake callback.
 Only the worker reads, writes, launches and waits for children. Keep the mailbox lock
 short. Never hold it across spawn, poll, file lookup, notification or a wait for exit.
