@@ -34,6 +34,20 @@ Sections: Strategy, Decisions, Scope and versions, How we know it's right, How a
 | Is Husk ever ported? | No |
 | May the port improve red's design? | Yes, as long as no feature gets lost |
 
+### The finish line
+
+You decided this on 2026-12-25:
+
+1. **Beta.** Everything of red 0.17 and the newer changes, but without terminals inside of red (#587 and what followed) and without Flare (#599). Red says at the start that these two are missing. From then on you use it.
+2. **Done.** Both are ported, all checks pass on macOS arm64, Linux x86-64 and Linux arm64, and you trust red for your own work.
+3. **Twice as fast** comes after that. Until then, only what's slower than in Rust red gets faster, and what's already written gets merged.
+
+What that means for the port:
+
+- **The pin moves once more, to a commit on red's `main`** that you name, with the last pieces of 0.18. It doesn't wait for the release. What red gets after that is a short list of its own.
+- **Rust red without terminals is the reference for the beta.** They are a build option, `terminal`, that is off by default and on in red's releases. So the recordings for the new pin come from a build without it, and nothing has to be left out of them by hand. Flare is in every build. Its command, its key and its settings go on the list of what's left out until it's ported.
+- **Flare can be ported beside the terminals.** Red builds it without them too, and it only uses two small functions of theirs (read in the code of 4c391cf55, not tried).
+
 ### Five proposals, all decided
 
 These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a change. What you said about the jail settled 3.
@@ -225,6 +239,7 @@ Overflow or a bad index ends a Blood program with exit status 101, and none of o
   - **A record doesn't fit.** The same `--resume` opens the snapshot without the journal.
   - **red crashes or hangs.** The next `--resume` opens the snapshot without the journal. It knows because the first one left a marker in the session's folder before it began. That marker only goes away once the screen is drawn and a new snapshot is saved, so it also helps when the restored text crashes the drawing.
   - **The journal is kept either way.** It moves to `failed-journals/` in red's own folder, along with a copy of the snapshot it builds on, because it can't be repeated without that. red never deletes anything there. A message that stays until you close it says which snapshot you see, that later edits are missing, and where the journal is.
+- **If the newest snapshot no longer says where its journal goes on,** because that part of the file is damaged, `--resume` goes back to the snapshot before it. It only does that if the journal has everything since then, and otherwise refuses. A checksum over that part finds every wrong digit, because one in the number of the last action could make red skip edits without noticing. It first copies the damaged file to `failed-journals/`, because its text can be newer than the journal, and a message says where the copy is. If that copy can't be made, for example on a full disk, `--resume` stops and changes nothing. It never goes back behind a file from a newer red.
 - **If the first snapshot can't be written,** because the disk is full, red's folder can't be written to, or the text is too large, red opens the files all the same and warns, as Rust red does:
   - It tries again after 5 seconds, then 10, up to every 5 minutes. Text that's too large only gets another attempt once it's shorter. Until one works there is no journal either, because it would have no snapshot to start from.
   - After `--resume` with edits from the journal, it doesn't try again. The old snapshot and journal stay as they are, and the next `--resume` finds the same edits. Rust red would go on trying, but it has no journal to protect.
@@ -684,6 +699,7 @@ Codex and Claude Code, the agent pane, inline assist, comments, history, reviews
 
 Updates, welcome, tutorial, lessons, what's new, self-check and the commands for red's built-in files. Then we catch up with red a second time, package the three platforms, and take over red's name and folder.
 
+- **The beta comes first,** see "The finish line". For it, `later.blood` may still have the terminals and Flare, and red gets built on your Mac instead of being packaged.
 - **Done when** `later.blood` is empty and nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
 
 ## Astra and Ada
@@ -732,7 +748,7 @@ Improvements: none.
 
 ## Keeping up with red and Blood
 
-- **red.** After each phase, a script lists the commits since the pin, grouped by area. At a catch-up, the pin moves for everything at once: I run `tools/codex-job setup` with the new commits, so the jail gets the same code, and record the new version. You approve the changed recordings, and workers port the differences from the Rust diff.
+- **red.** After each phase, a script lists the commits since the pin, grouped by area. The next one goes to a commit on `main` that the user names, not to a release ("The finish line"). At a catch-up, the pin moves for everything at once: I run `tools/codex-job setup` with the new commits, so the jail gets the same code, and record the new version. You approve the changed recordings, and workers port the differences from the Rust diff.
 - **Blood.** A new version gets installed next to the old one. All recordings, tests and speed checks have to pass on it before the pin moves. Between upgrades we stay on the pinned version, even if a newer one has something we want.
 - **Blood bugs.** We work around them, note the workaround and its issue number in `PORTING.md`, and try to remove it at the next upgrade.
 
