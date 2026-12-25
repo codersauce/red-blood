@@ -1,0 +1,125 @@
+// Claude Code asks its own questions on the real terminal before a conversation starts. From src/editor/agent_trust.rs:66.
+namespace red.editor
+
+@derive(Copy, Eq)
+priv enum SetupAnswer {
+    Trust
+    Cancel
+    /// Claude ends well, but the user hasn't trusted the folder.
+    Leave
+}
+
+/// Notes in which order the terminal changes hands, and answers for the user.
+priv layer LentTerminal(answer: SetupAnswer, record: str, trusted: str, seen: Mutex<Vec<str>>): Terminal, InputSource, JobControl
+    needs { std.sys.Fs } {
+    fn size() -> (u16, u16) { (80, 24) }
+    fn enter() -> red.editing.keyboard.KeyboardProtocol {
+        seen.with { steps => steps.push("enter") }
+        red.editing.keyboard.KeyboardProtocol.default()
+    }
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) { seen.with { steps => steps.push("leave") } }
+    fn write(bytes: [u8]) {}
+    fn now() -> red.config.NotificationTime {
+        red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+    fn read(timeout_ns: u64) -> Option<tty.Event> { .None }
+    fn suspend() { assert false }
+    fn run_in_front(command: red.system.children.Spec) -> bool {
+        seen.with { steps => steps.push("run ${std.text.from_utf8_lossy(command.argv[1])}") }
+        if answer == .Trust { assert (try std.sys.write_text(record, trusted)).is_ok() }
+        answer != .Cancel
+    }
+}
+
+/// What happens when plugins ask for `starts` conversations in a folder that Claude doesn't know yet: the steps of the
+/// terminal, what plugins hear as errors, and how often a program started.
+priv fn set_up_claude(
+    answer: SetupAnswer, on_terminal: bool, starts: u64
+) -> (str, Vec<str>, bool) needs { ServiceTestHost, std.r#test.Asserts } fails {
+    Error, red.plugin.Error, std.Malformed, std.sys.IoError
+} {
+    let script = Mutex.new(AgentScript {})
+    defer { let _ = Mutex.into_inner(move script) }
+    let seen = Mutex.new<Vec<str>>([])
+    defer { let _ = Mutex.into_inner(move seen) }
+    let heard = ask_for_conversations(answer, on_terminal, starts, script, seen)?
+    let started = script.with { state => state.words.len() > 0 }
+    (std.text.join(seen.with { steps => steps.clone() }, ", "), move heard, started)
+}
+
+priv fn ask_for_conversations(
+    answer: SetupAnswer, on_terminal: bool, starts: u64, script: Mutex<AgentScript>, seen: Mutex<Vec<str>>
+) -> Vec<str> needs { ServiceTestHost, std.r#test.Asserts } fails {
+    Error, red.plugin.Error, std.Malformed, std.sys.IoError
+} {
+    let folder = detached_test_folder()?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let home = std.sys.Fs.resolve(folder.path())?
+    let work = std.path.join(home, "work")
+    let settings = std.path.join(home, "claude")
+    std.sys.Fs.make_dir_all(work)?
+    std.sys.Fs.make_dir_all(settings)?
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", settings)
+    let trusted = plugin_object([(work.clone(), plugin_object([("hasTrustDialogAccepted", .Bool(true))]))])
+    let record = std.path.join(settings, ".claude.json")
+    provide {
+        ScriptedAgent(script), red.providers.AgentFiles.None,
+        LentTerminal(answer, record, plugin_object([("projects", move trusted)]).encode(), seen)
+    } {
+        let services = save_test_services()
+        let editor = detached_test_editor(services, "")?
+        let runtime = picker_event_runtime(mut editor, "agent:error", "function(_, e) red.ui.message(e.message) end")?
+        defer red.plugin.Runtime.close(move runtime)
+        let trace = new_trace(move red.system.logger.Logger.disabled())
+        defer close_trace(move trace)
+        editor.screen.output.terminal_active = on_terminal
+        editor.settings.config.agent.backend = .Claude
+        editor.settings.config.agent.claude_command = .Some("/bin/sh")
+        let agents = agent_provider_of(editor)
+        for _ in 0..starts {
+            open_agent_session(mut editor, mut agents, std.path.OsPath.from_str(work), .New, 0)
+        }
+        // Nothing starts before the terminal is free.
+        if on_terminal { assert editor.agents.setups.len() == starts && !agents.is_running() }
+        set_up_agents(mut editor, mut runtime, mut agents, mut services, mut trace)?
+        assert editor.agents.setups.is_empty()
+        assert editor.screen.output.terminal_active == on_terminal
+        printed_by_plugins(mut runtime, mut editor.plugins)?
+    }
+}
+
+test "Claude asks on the real terminal, and the conversation starts after a yes" {
+    provide { ServiceTestHost } {
+        let (steps, heard, started) = set_up_claude(.Trust, true, 1)?
+        assert steps == "leave, run /exit, enter"
+        assert heard.is_empty() && started
+    }
+}
+
+test "one yes is enough for all conversations that wait" {
+    provide { ServiceTestHost } {
+        assert set_up_claude(.Trust, true, 2)?.0 == "leave, run /exit, enter"
+    }
+}
+
+test "without a yes nothing starts, and red says so" {
+    provide { ServiceTestHost } {
+        let (steps, heard, started) = set_up_claude(.Cancel, true, 1)?
+        assert steps == "leave, run /exit, enter"
+        assert heard.len() == 1 && heard[0] == "Claude Code setup cancelled. No prompt was sent."
+        assert !started
+
+        // Claude's word isn't enough, red looks at its record again.
+        let (_, heard, started) = set_up_claude(.Leave, true, 1)?
+        assert heard.len() == 1 && heard[0].contains("Claude Code has not trusted this workspace. No prompt was sent.")
+        assert !started
+    }
+}
+
+test "a detached session has no terminal to lend, so Claude's backend refuses" {
+    provide { ServiceTestHost } {
+        let (steps, heard, started) = set_up_claude(.Trust, false, 1)?
+        assert steps == "" && !started
+        assert heard.len() == 1 && heard[0].contains("Claude Code has not trusted this workspace. No prompt was sent.")
+    }
+}

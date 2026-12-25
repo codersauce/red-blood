@@ -17,6 +17,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fixed in red** with 3e11bc81d (#588) and dcd769fe7 (#593), except for the next entry.
 - **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that. After that it gives the terminal back without waiting for anything, as the newer red does.
 
+### red after 0.17.0 (61a8e0b51, #617): two ways around the check for repositories on another computer
+
+#617 keeps red from reading a repository on a network share by itself. Two cases still do. Only Windows has such paths, so there it matters.
+
+- **A folder that's opened through a link.** `git_stays_local` in `src/utils.rs` checks the folders above the path as it's written. Git and the crate `ignore` start from the real place. If `link` leads to `checkout/src`, nobody checks `checkout/.git`, which can name a share.
+- **A `.git` file with a relative path.** red's check resolves it from the checkout, but `resolve_git_commondir` in `ignore` 0.4.26 does it from the working directory. With `sub/.git` naming `decoy`, red looks at `sub/decoy` and the crate reads `decoy/commondir` in the project's folder. That one can name a share.
+- **Status:** confirmed on macOS with red's own functions from 61a8e0b51 and `ignore` 0.4.26, where `//tmp/x` stands for a share. In both cases the exclude list "on the share" was read and hid a file. Not tried on Windows. Git itself wasn't tried either, only the walk.
+- **Fix:** also check the ancestors of the canonical path, and make the crate's reading of `.git` files unnecessary: switch `git_exclude` off when a `.git` file has a relative path, or add the checked list by hand.
+- **The port** checks both places, and all three walks get the path of the exclude list from the check (`git_exclude_list`).
+
 ### red after 0.17.0 (9ca8e4c1d): closing the window can still lose the last words
 
 - **Where:** `watch` in `src/termination.rs`. It takes any second signal for "don't wait any longer". When a window closes, the system and the shell both send a hangup, right after each other. So red ends before it has written its snapshot.
