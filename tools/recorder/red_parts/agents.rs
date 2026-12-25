@@ -1,5 +1,6 @@
 //! What red's agent layer answers without the editor and without a real agent, for `red/agent/fixtures`.
 mod history;
+mod ignored;
 mod ledger;
 mod project;
 mod tools;
@@ -22,6 +23,7 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("typed_prompts.jsonl"), super::lines(history::typed_prompts()))?;
     let runtime = tokio::runtime::Runtime::new()?;
     std::fs::write(folder.join("pane_calls.jsonl"), super::lines(runtime.block_on(project::pane_calls())))?;
+    std::fs::write(folder.join("ignored_paths.jsonl"), super::lines(ignored::ignored()?))?;
     std::fs::write(folder.join("projects.jsonl"), super::lines(runtime.block_on(project::projects())))?;
     Ok(())
 }
