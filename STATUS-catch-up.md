@@ -2,14 +2,25 @@
 
 On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25. What each change of red means for the port is in `CATCHUP.md`, and what's done has its evidence there. Older notes are in this file's history.
 
-**Ready to merge into `next-pin`:** nothing new. W30 is merged (1de23d07). `insert-keys` (W32, 9f6ee998) is written and reviewed, and its recordings are compared (`CATCHUP.md`, "When the pin moves"). The tests of `red/editor` have never run as a whole with it. Port core's run on `escape-count`, which contains it, covers them, and W32 waits for that. On `catch-up` there are only notes.
+**Ready to merge into `next-pin`** (each is one commit, `check` and `lint` are clean):
+
+| Branch | What | Checked with |
+|---|---|---|
+| `flare-traces` e4f0a266 | One buffer number is skipped, and `guide_greeted` stays in the file. **Together with the new recordings.** | `requests` 77 of 77, `explores` 35 of 36. `a_review` still has to run on the second Mac. |
+| `reload-answers` bce43357 | A question that a reload cuts off gets red's new message (R2, red a44e93699). | 45 tests of `red/lsp/manager`, `a_question_on_the_way` against red 119a2d73e |
+| `bars-and-cursor` 03d650c8 | The view follows the cursor when a plugin's bar takes a row. | 12 of 13 sessions in `bundled` against red 119a2d73e. The last one is explained in `CATCHUP.md`. |
+| `careful-questions` b0babffe | W45: questions ignore keys that come too early, and scroll. **Not ready:** its test waits for the new `confirmations.jsonl`. | 11 tests |
+
+`insert-keys` (W32, 9f6ee998) and `block-columns` (d98b8af7) are in Port core's `pin-trial`, whose editor tests are still to run. On `catch-up` there are only notes.
 
 **Reviews:** GPT-Ada has read the line endings (N26, N28, N29). Two findings were right and are repaired in 9f6ee998 on `insert-keys`: an arrow key that couldn't move changed where redo puts the cursor, and leftover indentation stayed if no undo step was open. The other two are fine: one follows from improvement 9, and the newer red already repaired the other. So nothing on `catch-up` waits for a review.
 
 ## What runs on the second Mac
 
-1. Nothing at the moment. The comparison with red 119a2d73e is done, see `CATCHUP.md`, "When the pin moves". `trial-pin-2` and the folder `tools/next-recorder` get deleted when the open points there are explained.
-2. **Waits for Port core:** all recordings with the pin 881ac1915, `apart` in the side lane first, then `together` in the big one. The rehearsal with 1fee481a7 found that `record-red lib` didn't compile (repaired) and that `editing` would lose `command_history_recalls_previous_commands_with_up_and_down` (not explained yet).
+1. **`apart` is recorded** with the pin 881ac1915: 20:19 to 20:37 on 2026-12-25, no errors, and no recording is gone. Most changed rows differ only in the config, which has new options. The others get grouped now.
+2. **`together` waits for the big lane.** Port speed has both lanes alone at 22:30. `record-as-keys` comes last.
+
+**No difference from red 119a2d73e is left without a reason,** see the table in `CATCHUP.md`. What the recordings with the pin add comes on top.
 
 ## Next
 

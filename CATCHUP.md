@@ -250,8 +250,11 @@ Expected from the code, not measured. The real list comes from recording with th
 | `surfaces`, `rare` | W16 to W18, on `panel-copies`. Red 119a2d73e shows the three screens in `surfaces` that Port plugins expects. `composer` in `rare` (`F1 +3`) isn't checked with the branch. |
 | `pictures` | W24, W27, and the recorder at that time didn't wait for pictures. |
 | `completions`, `servers`, `reloads`: one each | Waiting texts (W38). The port has the rule, red 119a2d73e doesn't yet. |
-| `reloads`, `a_question_on_the_way` | Another message after a reload. **Not explained yet,** probably W38. |
-| `markdown`, `random_10`, and `bundled`, `barbecue_javascript_js` and `indent_guides_dashboard_lua` | **Not explained yet:** the color of a typed `*`, and a view that's one line higher than red's. |
+| `reloads`, `a_question_on_the_way` | Another message after a reload, from red a44e93699 (the rest of R2). **Done** on `reload-answers`. |
+| `servers`, `closing_files` | No change in red. It forgets the signs of a file that's opened again, Neovim doesn't, and `record-servers` corrects that step. The comparison didn't. |
+| `bundled`, `barbecue_javascript_js` | Splits keep their place in the newer red (W4), so the plugin's bar now takes a row from a window whose cursor is at the bottom. Red follows the cursor when it draws only that window, and the port didn't. **Done** on `bars-and-cursor`. |
+| `bundled`, `indent_guides_dashboard_lua` | Also reached through the splits: red's known disagreement between `scrolloff` and a last line taller than the window (`BUGS.md`, and `PLAN.md` under the differences). Both show the same rows, but red keeps another first row after drawing. Keeps the port's answer. |
+| `markdown`, `random_10` | The colors of a typed `=*=**`. Red shows the port's colors when it opens the same line as a file, but not after typing it, because tree-sitter starts from the old tree. The port colors as if from scratch (improvement 14). Keeps the port's answer. |
 
 - **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
