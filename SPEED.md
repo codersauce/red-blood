@@ -23,33 +23,34 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 <!-- The table, written by tools/time-red -->
 
-- **Instructions: 1.05 times as fast as Rust red** over all scenarios. Slower in 7 of them: Start with 60 MB of text, Jump around in 60 MB of text, Quit, Type in a text file, Type in a Rust file, Paste 1 MB, undo and redo it, Move and scroll in a detached session.
+- **Instructions: 1.32 times as fast as Rust red** over all scenarios. Slower in 4 of them: Start with 60 MB of text, Type in a text file, Type in a Rust file, Save the session twice with 60 MB of text.
 - **Time:** not measured yet, this needs a quiet Mac.
 
 | Scenario | Instructions | Time | Rust red, p50 and p95 | Port, p50 and p95 | Memory, MB | Output, KB | Commit, date, load |
 |---|---|---|---|---|---|---|---|
-| Start without a file | 1.04 (1.03 to 1.05) | - | - | - | 16 → 15 | 5 → 5 | 6fa4cda9-dirty, 2026-12-25, 185 to 195 |
-| Start with a text file | 1.08 (1.05 to 1.11) | - | - | - | 18 → 20 | 12 → 12 | 6fa4cda9-dirty, 2026-12-25, 185 to 195 |
-| Start with a Rust file | 1.09 (1.06 to 1.10) | - | - | - | 19 → 20 | 19 → 19 | 6fa4cda9-dirty, 2026-12-25, 185 to 195 |
-| Start with a Rust file, no plugins | 1.05 (1.03 to 1.06) | - | - | - | 13 → 14 | 10 → 10 | 6fa4cda9-dirty, 2026-12-25, 184 to 195 |
-| Start with 60 MB of text | **0.36 (0.35 to 0.39)** | - | - | - | 210 → 516 | 13 → 6 | 6fa4cda9-dirty, 2026-12-25, 184 to 195 |
-| Type in a text file | **0.62 (0.56 to 0.67)** | - | - | - | 19 → 21 | 25 → 25 | 6fa4cda9-dirty, 2026-12-25, 190 to 198 |
-| Type in a Rust file | **0.70 (0.69 to 0.72)** | - | - | - | 27 → 27 | 34 → 34 | 6fa4cda9-dirty, 2026-12-25, 191 to 199 |
-| Type in a Markdown file | 1.07 (1.06 to 1.07) | - | - | - | 38 → 36 | 25 → 25 | 6fa4cda9-dirty, 2026-12-25, 194 to 209 |
-| Search in a Rust file | 1.03 (1.01 to 1.06) | - | - | - | 21 → 21 | 55 → 53 | 6fa4cda9-dirty, 2026-12-25, 193 to 198 |
-| Search in 2 MB of Rust | 1.40 (1.39 to 1.40) | - | - | - | 43 → 94 | 308 → 302 | 6fa4cda9-dirty, 2026-12-25, 191 to 198 |
-| Find a file by its name | 1.22 (1.15 to 1.44) | - | - | - | 23 → 21 | 94 → 108 | 6fa4cda9-dirty, 2026-12-25, 194 to 199 |
-| Scroll a Rust file with j | 1.27 (1.15 to 1.30) | - | - | - | 22 → 23 | 1177 → 1177 | 6fa4cda9-dirty, 2026-12-25, 193 to 202 |
-| Scroll Markdown with the wheel | 1.38 (1.28 to 1.47) | - | - | - | 30 → 32 | 685 → 685 | 6fa4cda9-dirty, 2026-12-25, 193 to 202 |
-| Half pages through 2 MB of Rust | 1.59 (1.21 to 1.66) | - | - | - | 40 → 96 | 837 → 797 | 6fa4cda9-dirty, 2026-12-25, 197 to 203 |
-| Jump around in 60 MB of text | **0.44 (0.37 to 0.49)** | - | - | - | 210 → 640 | 168 → 170 | 6fa4cda9-dirty, 2026-12-25, 196 to 202 |
-| Delete, undo and redo in 2 MB of Rust | 1.08 (0.85 to 1.13) | - | - | - | 41 → 50 | 231 → 226 | 6fa4cda9-dirty, 2026-12-25, 197 to 202 |
-| Paste 1 MB, undo and redo it | **0.94 (0.94 to 0.96)** | - | - | - | 31 → 35 | 31 → 31 | 6fa4cda9-dirty, 2026-12-25, 197 to 203 |
-| Open the Git screen and move in it | 1.30 (1.11 to 1.52) | - | - | - | 22 → 22 | 35 → 33 | 6fa4cda9-dirty, 2026-12-25, 197 to 209 |
-| Move and scroll in a detached session | **0.96 (0.96 to 0.98)** | - | - | - | 21 → 21 | 770 → 770 | 6fa4cda9-dirty, 2026-12-25, 198 to 209 |
-| Four seconds without a key | 3.64 (3.44 to 4.22) | - | - | - | 20 → 20 | 0 → 0 | 6fa4cda9-dirty, 2026-12-25, 197 to 209 |
-| The same in a detached session | 2.23 (2.06 to 2.29) | - | - | - | 20 → 22 | 0 → 10 | 6fa4cda9-dirty, 2026-12-25, 198 to 209 |
-| Quit | **0.62 (0.53 to 0.62)** | - | - | - | 20 → 20 | 0 → 0 | 6fa4cda9-dirty, 2026-12-25, 203 to 209 |
+| Start without a file | 1.06 (1.04 to 1.08) | - | - | - | 16 → 15 | 5 → 5 | 42876950, 2026-12-25, 56 to 65 |
+| Start with a text file | 1.15 (1.12 to 1.17) | - | - | - | 18 → 19 | 12 → 12 | 42876950, 2026-12-25, 56 to 65 |
+| Start with a Rust file | 1.11 (1.07 to 1.12) | - | - | - | 19 → 20 | 19 → 19 | 42876950, 2026-12-25, 56 to 65 |
+| Start with a Rust file, no plugins | 1.08 (1.04 to 1.09) | - | - | - | 13 → 13 | 10 → 10 | 42876950, 2026-12-25, 60 to 71 |
+| Start with 60 MB of text | **0.51 (0.49 to 0.74)** | - | - | - | 209 → 517 | 13 → 13 | 42876950, 2026-12-25, 60 to 63 |
+| Type in a text file | **0.83 (0.81 to 1.00)** | - | - | - | 19 → 20 | 25 → 25 | 42876950, 2026-12-25, 60 to 80 |
+| Type in a Rust file | **0.94 (0.87 to 1.02)** | - | - | - | 27 → 27 | 34 → 34 | 42876950, 2026-12-25, 71 to 80 |
+| Type in a Markdown file | 1.87 (1.85 to 1.89) | - | - | - | 37 → 38 | 25 → 25 | 42876950, 2026-12-25, 61 to 77 |
+| Search in a Rust file | 1.16 (1.01 to 1.21) | - | - | - | 21 → 21 | 55 → 53 | 42876950, 2026-12-25, 61 to 73 |
+| Search in 2 MB of Rust | 2.27 (2.19 to 2.30) | - | - | - | 42 → 72 | 308 → 302 | 42876950, 2026-12-25, 52 to 69 |
+| Find a file by its name | 1.41 (1.36 to 1.44) | - | - | - | 22 → 21 | 96 → 108 | 42876950, 2026-12-25, 52 to 57 |
+| Scroll a Rust file with j | 1.41 (1.34 to 1.44) | - | - | - | 22 → 22 | 1177 → 1177 | 42876950, 2026-12-25, 46 to 55 |
+| Scroll Markdown with the wheel | 1.56 (1.49 to 1.62) | - | - | - | 30 → 30 | 685 → 685 | 42876950, 2026-12-25, 46 to 52 |
+| Half pages through 2 MB of Rust | 1.93 (1.93 to 2.00) | - | - | - | 30 → 74 | 837 → 797 | 42876950, 2026-12-25, 45 to 52 |
+| Jump around in 60 MB of text | 2.55 (2.25 to 2.75) | - | - | - | 459 → 889 | 112 → 108 | 42876950, 2026-12-25, 47 to 70 |
+| Save the session twice with 60 MB of text | **0.98 (0.96 to 0.98)** | - | - | - | 768 → 1013 | 2 → 9 | 42876950, 2026-12-25, 57 to 69 |
+| Delete, undo and redo in 2 MB of Rust | 1.14 (1.12 to 1.23) | - | - | - | 40 → 65 | 231 → 227 | 42876950, 2026-12-25, 57 to 70 |
+| Paste 1 MB, undo and redo it | 1.04 (0.70 to 1.38) | - | - | - | 30 → 35 | 31 → 31 | 42876950, 2026-12-25, 55 to 62 |
+| Open the Git screen and move in it | 1.31 (0.85 to 1.53) | - | - | - | 23 → 22 | 38 → 40 | 42876950, 2026-12-25, 55 to 64 |
+| Move and scroll in a detached session | 1.26 (1.19 to 1.31) | - | - | - | 22 → 22 | 770 → 780 | 42876950, 2026-12-25, 52 to 60 |
+| Four seconds without a key | 3.45 (1.75 to 3.65) | - | - | - | 20 → 20 | 0 → 0 | 42876950, 2026-12-25, 49 to 63 |
+| The same in a detached session | 2.21 (1.37 to 2.58) | - | - | - | 20 → 22 | 0 → 10 | 42876950, 2026-12-25, 49 to 60 |
+| Quit | 1.01 (1.01 to 1.07) | - | - | - | 20 → 20 | 0 → 0 | 42876950, 2026-12-25, 49 to 57 |
 
 <!-- End of the table -->
 
@@ -67,6 +68,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | **Look up one line per screen row** instead of two, and check the session's folder with one lookup instead of opening each folder on its path | 5 to 7% while typing | Typing 1.28 in text and 1.11 in Rust, scrolling 1.04, quitting 1.40, five runs each | yes |
 | **Markdown: move the rows of unchanged tables over** instead of laying out every table after each key | 1.5 or better, as that was 41% of a key | Typing in Markdown 1.74, and 1.94 against Rust red. Everything else the same | yes |
 | **Quitting: save the preferences once** instead of twice | 8 ms less waiting for the disk | The first try still saved twice by mistake. Corrected: 8 syncs instead of 10. The time isn't known yet: the same build took 55 and 94 ms on a busy Mac | yes, for the syncs |
+| **Repairs after the review by Ada and Port core.** Before a snapshot replaces the last one, red compares its SHA-256, and not only the file's stamp | Costs a hash of the whole file for each snapshot | Saving twice with 60 MB: 1.17 → 0.98 against Rust red, so it's just below 1 now. Without this, damaged bytes could have replaced the last good snapshot | yes, for safety |
 | **Color only what an edit changed** | At most 14% of a key in Rust | Not built. A color can depend on neighbors outside the changed part, so it could differ from Rust red | no |
 | **A faster hash than SHA-256** to recognize a snapshot that was copied | 30 ms less for each 60 MB | Trial: 43 → 13 ms, but only 4% fewer instructions, and all of it in the background. Not worth a weaker check | no |
 
