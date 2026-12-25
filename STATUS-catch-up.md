@@ -12,14 +12,16 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **W6 is on `companion-stops`,** which starts from `current-line`: a plugin's companion ends with its plugin, and `$cancel` ends a running call at once. The recorded calls all give the same answers. Port plugins left W6 and W10 to me, and compared W6 with the Rust. It found that a plugin's last calls could start the companion again, which is repaired and has a test.
 
-**What was checked on `companion-stops`:** a release build passes `named_pipes`, `watched_files`, `plugins`, `plugin_programs`, `stuck_save`, `no_room_for_recovery`, `last_session`, `filter_lines`, `file_picker`, `ended_from_outside` and `copilot` in `tools/check-editor`. 15 recorded files that it could affect play without a difference, 870 sessions. An independent review of N24 found eight points. Repaired: files that report a huge size, writes above 2 GiB on macOS, a linked file and a saved one that turn into a pipe, a reader that leaves, and three weak spots in the tests. N14 had no review by anyone else. Port core read N24 with its repairs and asked two questions that led to two more, which nobody else has read yet:
+**What was checked on `companion-stops`:** a release build passes `named_pipes`, `watched_files`, `plugins`, `plugin_programs`, `stuck_save`, `no_room_for_recovery`, `last_session`, `filter_lines`, `file_picker`, `ended_from_outside` and `copilot` in `tools/check-editor`. 15 recorded files that it could affect play without a difference, 870 sessions. An independent review of N24 found eight points. Repaired: files that report a huge size, writes above 2 GiB on macOS, a linked file and a saved one that turn into a pipe, a reader that leaves, and three weak spots in the tests. N14 had no review by anyone else. Port core read N24 with its repairs and asked two questions that led to two more, which it has read as well:
 
 - **Text from the shell** (`red <(command)`, `red /dev/stdin`) disappeared after a refused `:w` and an undo. It's also in Rust red, see the top part of `BUGS.md`.
 - **`:w! PIPE` could hang** if the reader took a few bytes and then stopped. Both have a test and a live check that fail with the version before. `stuck_save` ran with the build before these two, all other checks with the last one.
 
-**W10 waits for the pin,** because `status/a_command_fails` runs a stopped command. It will be on `catch-up`. Port speed's `speed-registry` goes first in `red/plugin/registry/`.
+**W10 is on `catch-up`** and waits for the pin, because `status/a_command_fails` runs a stopped command: a key whose plugin is missing or stopped opens a notice that takes the keys until Escape. Port speed's `speed-registry` goes first in `red/plugin/registry/`.
 
 **Done on `catch-up` on 2026-12-25:** W8, W12 (panels leave room for the text), W13 (Windows line endings) and W14 (registers). They change what the pin's recordings expect, so they wait here for the pin. The evidence is in `CATCHUP.md`, "Done".
+
+**Before `syntax-after-pin` gets merged:** W4 has to be finished there (Port syntax writes), and its change of `publish_resize` (d85ec17b) reverted, because that line is on `catch-up` with W10. N15 is Port syntax's, too.
 
 **The pin** will be the commit of the next red release (the user, through the adviser, on 2026-12-25), so nothing gets prepared for 77c52609b. **W1 to W4 went to Port syntax.**
 
