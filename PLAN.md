@@ -122,7 +122,7 @@ The port covers 201,625 lines of red and 6,688 of vimlet. Left out:
 - **A journal record that doesn't fit.** The first `--resume` already has to do the same, without crashing.
 - **Old sessions that have to stay.** One session is open, another is detached and running. Both are saved, and older than the newest 20. The clean-up has to leave them alone, and may only delete them after they've ended. A third one has ended, but has unsaved edits in its journal, so it has to stay as well.
 
-`tools/crash-red` does the killing with random keys, and `tools/check-recovery` runs the three tests, except for the detached session of phase 9. `tools/compare-sessions` types the same random keys into both editors and compares the session files they leave behind. `tools/time-letters` measures typing in a big file while snapshots are written.
+`tools/crash-red` does the killing with random keys, and `tools/check-recovery` runs the three tests, except for the detached session of phase 9. `tools/compare-sessions` types the same random keys into both editors and compares the session files they leave behind. `tools/time-letters` measures typing in a big file while snapshots are written. A random key can open the agent pane, so the homes that `crash-red` and `check-editor` make always use a stand-in for Codex, and a path without a program for Claude. They never start the real ones.
 
 **Fixed problems.** `probes/redproblems/run.py` shows eight problems in Rust red (checked). Each phase runs it on the port for the features it has, and none may show up.
 

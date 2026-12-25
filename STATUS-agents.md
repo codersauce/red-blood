@@ -118,6 +118,10 @@ All small, and found by the review of the tools:
 - The texts of three errors: a number like `-0` or `1e2` where a whole one belongs, a path with a NUL, and a folder that can't be read.
 - An entry whose kind the file system doesn't tell, and that's gone when red asks, ends the listing of its folder for an inline request. Rust red only leaves out the entry.
 
+In the main loop:
+
+- In a session without a terminal, a macro plays within its key, so agents and plugins wait until it ends. Rust red lets both go on between its steps. That's how the detached editor plays macros since phase 9.
+
 In the two agent programs:
 
 - A program that only closes its input is reported after 250 ms, with "Broken pipe (os error 32)".
@@ -143,4 +147,4 @@ The first four areas overlap: I worked on them side by side.
 | 8. The front and the check | 310 | 12-24, 14:11 to 14:30 | me | Three small ones: a call without a turn counted although its conversation had one, a version followed by a special space, and the order of two events: the review by another Claude model |
 | 9. The editor's memory, questions, context and the agent prompt | 3,200 | 12-24, 16:20 to 18:35 | me | None yet. The questions and what's kept from agents are part of the review of area 10 |
 | 10. Tool calls, the pane, commands and events | 4,900 | 12-24, 18:35 to 20:15 | me | The cursor stayed outside the text after an agent's write, and the selection wasn't updated: the recording. Three found by the review of another Claude model: I had red stop the turn of an archived or forgotten conversation, so the pane kept saying "stopping" and waiting prompts got stuck. Tools that aren't ported would have ended red. A plugin's scratch buffer counted as a file. The recordings hadn't covered the first, and do now |
-| 11. The main loop | 300 | 12-24, 19:30 to 22:15 | me | A first test that never ended, because its stand-in ignored that red quits: only the test was wrong. The review is running |
+| 11. The main loop | 300 | 12-24, 19:30 to 22:15 | me | A first test that never ended, because its stand-in ignored that red quits: only the test was wrong. Seven found by the review of another Claude model: agents went on while red saved and quit, they stood still during a long macro, a plugin's question could hide the last words of a lost agent, three cases where a waiting call or question didn't wake red, requests behind one for the agent waited 10 ms each, Codex's notes never reached the log, and one turn could handle too many requests. The first two and the last words matter most. Three new tests cover the order, the macro, the last words and the log |

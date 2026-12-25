@@ -59,36 +59,56 @@ priv fn service_plugins_and_agents(
     service_agents(mut editor, mut runtime, mut provider, services)?
 }
 
+/// In the order of Rust red: the user's answers, one tool call, the events, and then what plugins and the pane want.
 priv fn service_agents(
     mut editor: Editor, mut runtime: red.plugin.Runtime, mut provider: red.providers.AgentProvider, services: Services
 ) needs { PluginTurn, red.providers.ProviderNeeds } fails { Error } {
     let now = services.now.monotonic
     let more = provider.advance(now)
-    run_agent_errands(mut editor, mut runtime, mut provider, services)?
-    let called = service_agent_tools(mut editor, mut provider, services)
+    let _ = run_agent_errands(mut editor, mut runtime, mut provider, services, true)?
+    service_agent_tools(mut editor, mut provider, services)
     service_agent_events(mut editor, mut provider, now)?
     deliver_plugin_notes(mut editor, mut runtime, services)?
-    // What plugins and the pane want after that, and what waited behind an errand.
-    for _ in 0..PLUGIN_REQUESTS_PER_TICK {
-        let sent = drain_agent_pane(mut editor, mut runtime, provider.kind)
-        deliver_plugin_notes(mut editor, mut runtime, services)?
-        // The loss comes first, in the next turn.
-        if provider.has_ended() || (!sent && !agent_errand_waits(editor)) { break }
-        run_agent_errands(mut editor, mut runtime, mut provider, services)?
-        drain_plugin_requests(mut editor, mut runtime, services)?
-    }
+    serve_agent_requests(mut editor, mut runtime, mut provider, services)?
     let finished = provider.work() != .Some(.Running)
     let follows = poll_follow(mut editor.agents.follow, now, finished) && editor.settings.config.agent.follow_tool_calls
     if note_agent_work(mut editor.agents, provider) || follows { note_change(mut editor.changes, .Everything) }
-    editor.agents.more = provider.advance(now) || more || called
+    editor.agents.more = provider.advance(now) || more
+    log_agent_notes(editor.settings, mut provider, services.now)
 }
 
-priv fn run_agent_errands(
+/// What plugins and the pane want from the agent, together with the requests that waited behind that.
+priv fn serve_agent_requests(
     mut editor: Editor, mut runtime: red.plugin.Runtime, mut provider: red.providers.AgentProvider, services: Services
 ) needs { PluginTurn, red.providers.ProviderNeeds } fails { Error } {
+    let left = PLUGIN_REQUESTS_PER_TICK
+    for _ in 0..PLUGIN_REQUESTS_PER_TICK {
+        let told = drain_agent_pane(mut editor, mut runtime, provider.kind)
+        deliver_plugin_notes(mut editor, mut runtime, services)?
+        // The editor has to read first that the program is gone, or it would answer from a state that's over.
+        if provider.has_ended() { return }
+        let ran = run_agent_errands(mut editor, mut runtime, mut provider, services, false)?
+        let taken = drain_plugin_requests(mut editor, mut runtime, services, left)?
+        left -= taken
+        if !told && !ran && taken == 0 { return }
+    }
+}
+
+/// Plugins' calls stay behind if only the user's answers may run, or if the program is gone. True if anything ran.
+priv fn run_agent_errands(
+    mut editor: Editor, mut runtime: red.plugin.Runtime, mut provider: red.providers.AgentProvider, services: Services,
+    only_answers: bool
+) -> bool needs { PluginTurn, red.providers.ProviderNeeds } fails { Error } {
     let now = services.now.monotonic
+    let ran = false
+    let kept: Vec<AgentErrand> = []
     for errand in move std.mem.take(mut editor.agents.errands) {
-        match errand {
+        if errand is .Call { .. } && (only_answers || provider.has_ended()) {
+            kept.push(move errand)
+            continue
+        }
+        ran = true
+        match move errand {
             .Call { call, reply } => apply_agent_request(mut editor, mut provider, call, reply, services)?,
             .UnsavedEdit(choice) => decide_agent_edit(mut editor, mut provider, choice, services),
             .Approval { id, accept } => answer_approval(mut editor.agents.decisions, mut provider, id, accept),
@@ -99,29 +119,48 @@ priv fn run_agent_errands(
         note_change(mut editor.changes, .Everything)
         deliver_plugin_notes(mut editor, mut runtime, services)?
     }
+    editor.agents.errands = move kept
+    ran
+}
+
+/// Some messages of the agents send the user to this log.
+priv fn log_agent_notes(
+    settings: Settings, mut provider: red.providers.AgentProvider, now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    while provider.next_note() is .Some(line) { lines.push(move line) }
+    if !lines.is_empty() { write_log_lines(settings, now, lines) }
 }
 
 /// When the agent needs a turn, even if nobody types and no program says anything.
 priv fn agent_deadline(editor: Editor, provider: red.providers.AgentProvider, now: u64) -> u64 {
     if editor.agents.more || agent_errand_waits(editor) || provider.has_events() { return now }
     let next = std.num.min(provider.deadline() ?? std.u64.MAX, follow_deadline(editor.agents.follow, now))
-    // A question waits until the user stops typing.
     let decisions: view EditDecisions = editor.agents.decisions
-    if is_waiting_for_user(decisions) && editor.dialogs.current_dialog.is_none() && decisions.last_input is .Some(at) {
-        let pause = at.saturating_add(TYPING_PAUSE)
-        if pause > now { next = std.num.min(next, pause) }
-    }
-    next
+    if !is_waiting_for_user(decisions) { return if provider.has_tools() { now } else { next } }
+    if editor.dialogs.current_dialog.is_some() { return next }
+    // The question opens as soon as the user stops typing.
+    let pause = if decisions.last_input is .Some(at) { at.saturating_add(TYPING_PAUSE) } else { now }
+    std.num.min(next, std.num.max(pause, now))
 }
 
-/// The terminal belongs to the shell again, and the session is saved.
-priv fn end_agents(mut provider: red.providers.AgentProvider) needs { red.providers.ProviderNeeds } {
-    let started = std.sys.Clock.now()
-    provider.finish(started)
-    while !provider.is_finished() {
+/// red quits. The agents stop changing files now, while red still saves. Codex may finish what it's writing, so
+/// `end_agents` waits for it when everything else is done. Returns the time.
+priv fn dismiss_agents(mut provider: red.providers.AgentProvider) -> u64 needs { red.providers.ProviderNeeds } {
+    let now = std.sys.Clock.now()
+    provider.finish(now)
+    now
+}
+
+priv fn end_agents(
+    mut provider: red.providers.AgentProvider, settings: Settings, services: Services, dismissed: u64
+) needs { red.providers.ProviderNeeds } {
+    loop {
         let now = std.sys.Clock.now()
-        if now.saturating_sub(started) >= AGENT_GOODBYE_NS { break }
-        if !provider.advance(now) { std.sys.Clock.sleep(std.time.nanos(AGENT_GOODBYE_TICK_NS)) }
+        let more = provider.advance(now)
+        if provider.is_finished() || now.saturating_sub(dismissed) >= AGENT_GOODBYE_NS { break }
+        if !more { std.sys.Clock.sleep(std.time.nanos(AGENT_GOODBYE_TICK_NS)) }
     }
     provider.shutdown()
+    log_agent_notes(settings, mut provider, services.now)
 }

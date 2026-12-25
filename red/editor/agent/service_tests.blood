@@ -2,18 +2,16 @@
 // program is a script.
 namespace red.editor
 
-test "a plugin's requests reach the agent in their order, and its turn shows in the status line" {
-    let script = Mutex.new(AgentScript { leaves: true })
-    defer { let _ = Mutex.into_inner(move script) }
-    let files = red.providers.AgentFileQueue.new()
-    defer files.close()
-    provide { ServiceTestHost } {
-        let home = detached_test_folder()?
-        defer std.r#test.TempDir.close_quiet(move home)
-        check_agent_in_main_loop(script, files)?
-        // red has asked the program to end, and has read that it did.
-        assert script.with { state => state.left && state.words.is_empty() }
-    }
+test "what waits behind a request for the agent follows in the same turn, and the turn shows in the status line" {
+    provide { ServiceTestHost } { play_agent_case(.Requests)? }
+}
+
+test "the agent goes on while a long macro plays" {
+    provide { ServiceTestHost } { play_agent_case(.Macro)? }
+}
+
+test "red reads the last words of a lost agent before it asks again" {
+    provide { ServiceTestHost } { play_agent_case(.Loss)? }
 }
 
 priv bundle ServiceTestHost = {
@@ -22,8 +20,32 @@ priv bundle ServiceTestHost = {
     std.sys.FsSys, NoServerPrograms, std.os.Libc
 }
 
-priv fn check_agent_in_main_loop(
-    script: Mutex<AgentScript>, files: red.providers.AgentFileQueue
+priv bundle AgentCaseNeeds = { ServiceTestHost, red.providers.ProviderNeeds, std.r#test.Asserts }
+
+@derive(Copy)
+priv enum AgentCase {
+    Requests
+    Macro
+    Loss
+}
+
+priv fn play_agent_case(
+    case: AgentCase
+) needs { ServiceTestHost, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let script = Mutex.new(AgentScript { leaves: true })
+    defer { let _ = Mutex.into_inner(move script) }
+    let files = red.providers.AgentFileQueue.new()
+    defer files.close()
+    let home = detached_test_folder()?
+    defer std.r#test.TempDir.close_quiet(move home)
+    talk_in_main_loop(case, script, files)?
+    // red has asked the program to end, and has read that it did.
+    assert script.with { state => state.left && state.words.is_empty() }
+}
+
+/// The editor has a conversation "t", which a plugin has started.
+priv fn talk_in_main_loop(
+    case: AgentCase, script: Mutex<AgentScript>, files: red.providers.AgentFileQueue
 ) needs { ServiceTestHost, std.r#test.Asserts } fails { Error } {
     provide { ScriptedAgent(script), red.providers.AgentFiles.Queue(files) } {
         let services = save_test_services()
@@ -33,43 +55,117 @@ priv fn check_agent_in_main_loop(
         editor.settings.config.agent.native_codex = false
         let core = DetachedEditorCore.new(move editor, mut services)?
         defer DetachedEditorCore.shutdown(move core, services)
-        core.runtime.send_request(.Call {
-            owner: "", call: .AgentNewSession(red.system.utils.get_workspace_path()), reply: .None
-        })
-        // Waits behind the request for the agent.
-        core.runtime.send_request(.Action(.Messages(.Print("later"))))
-        service_plugin_background(mut core.editor, mut core.runtime, services)?
-        assert agent_errand_waits(core.editor)
-        assert agent_deadline(core.editor, core.agents, 7) == 7
-        assert core.runtime.try_recv_request() is .Some(.Action(.Messages(.Print("later"))))
+        start_talk(mut core, mut services, script)?
+        match case {
+            .Requests => check_waiting_requests(mut core, mut services, script)?,
+            .Macro => check_agent_in_macro(mut core, mut services, script)?,
+            .Loss => check_last_words(mut core, mut services, script)?,
+        }
+    }
+}
 
-        core.service_background(mut services)?
-        assert !agent_errand_waits(core.editor)
-        agent_says(script, "{'id':'red-initialize','result':{}}")
-        agent_says(script, "{'id':'red-account','result':{'account':{}}}")
-        core.service_background(mut services)?
-        agent_says(script, "{'id':'red-1','result':{'config':{'mcp_servers':{}}}}")
-        agent_says(script, "{'id':'red-2','result':{'requirements':null}}")
-        core.service_background(mut services)?
-        agent_says(script, "{'id':'red-3','result':{'thread':{'id':'t'}}}")
-        core.service_background(mut services)?
-        assert statusline_agent_activity(core.editor).is_none()
+priv fn check_waiting_requests(
+    mut core: DetachedEditorCore, mut services: Services, script: Mutex<AgentScript>
+) needs { AgentCaseNeeds } fails { Error } {
+    core.runtime.send_request(.Call {
+        owner: "", call: .AgentPrompt { session_id: "t", text: "fix it" }, reply: .None
+    })
+    core.runtime.send_request(.Action(.Messages(.Print("later"))))
+    service_plugin_background(mut core.editor, mut core.runtime, services)?
+    assert agent_errand_waits(core.editor)
+    assert agent_deadline(core.editor, core.agents, 7) == 7
+    service_agents(mut core.editor, mut core.runtime, mut core.agents, services)?
+    assert !agent_errand_waits(core.editor)
+    assert core.runtime.try_recv_request().is_none()
 
+    assert statusline_agent_activity(core.editor) == .Some("agent working")
+    answer_turn_start(script, "u")
+    agent_says(script,
+        "{'method':'turn/completed','params':{'threadId':'t','turn':{'id':'u','status':'completed'}}}")
+    core.service_background(mut services)?
+    assert statusline_agent_activity(core.editor).is_none()
+}
+
+priv fn check_agent_in_macro(
+    mut core: DetachedEditorCore, mut services: Services, script: Mutex<AgentScript>
+) needs { AgentCaseNeeds } fails { Error } {
+    provide { MacroTerminal(true) } {
+        set_macro_register(mut core.editor, std.text.Char('a'), "00000000", 0)
+        core.editor.input.live_macro_input = true
+        type_macro_keys(mut core.editor, "@a", services)?
         core.runtime.send_request(.Call {
             owner: "", call: .AgentPrompt { session_id: "t", text: "fix it" }, reply: .None
         })
-        core.service_background(mut services)?
-        assert statusline_agent_activity(core.editor) == .Some("agent working")
-        core.service_background(mut services)?
-        // The plugin of the agent pane has asked for the models by itself, so the number depends on that.
-        let id = request_of(script, "turn/start")
-        assert id != ""
-        agent_says(script, "{'id':'$id','result':{'turn':{'id':'u'}}}")
-        agent_says(script,
-            "{'method':'turn/completed','params':{'threadId':'t','turn':{'id':'u','status':'completed'}}}")
-        core.service_background(mut services)?
-        assert statusline_agent_activity(core.editor).is_none()
+        let trace = new_trace(move red.system.logger.Logger.disabled())
+        defer close_trace(move trace)
+        let frame = Frame.new(services.now)
+        let painter = Painter.new(80, 24)
+        let pending = std.VecDeque.new<tty.Event>()
+        assert !replay_macro_turn(
+            mut core.editor, mut core.runtime, mut core.agents, mut pending, mut services, mut frame, mut painter,
+            mut trace
+        )?
+        assert core.editor.input.macro_playback.is_some()
+        assert request_of(script, "turn/start") != ""
     }
+}
+
+priv fn check_last_words(
+    mut core: DetachedEditorCore, mut services: Services, script: Mutex<AgentScript>
+) needs { AgentCaseNeeds } fails { Error } {
+    core.runtime.send_request(.Call {
+        owner: "", call: .AgentPrompt { session_id: "t", text: "fix it" }, reply: .None
+    })
+    core.service_background(mut services)?
+    answer_turn_start(script, "u")
+    core.service_background(mut services)?
+    agent_says(script,
+        "{'method':'item/agentMessage/delta','params':{'threadId':'t','turnId':'u','itemId':'i','delta':'last words'}}")
+    let log = std.path.join(std.sys.Env.var("HOME") ?? "", "red.log")
+    core.editor.settings.config.log_file = .Some(log.clone())
+    agent_ends(script, 1, "the last complaint")
+    core.runtime.send_request(.Call {
+        owner: "", call: .AgentListModels, reply: .Result(red.plugin.RequestId.from_raw(99))
+    })
+    core.service_background(mut services)?
+    let assert .Some(conversation) = core.editor.agents.conversation
+    assert conversation.items.any { item => item.text == "last words" }
+    let lines: Option<str> = try std.sys.Fs.read_text(log)
+    assert (lines ?? "").contains("the last complaint")
+    // The question has started the program again.
+    greet_red(mut core, mut services, script)?
+}
+
+priv fn start_talk(
+    mut core: DetachedEditorCore, mut services: Services, script: Mutex<AgentScript>
+) needs { AgentCaseNeeds } fails { Error } {
+    core.runtime.send_request(.Call {
+        owner: "", call: .AgentNewSession(red.system.utils.get_workspace_path()), reply: .None
+    })
+    core.service_background(mut services)?
+    greet_red(mut core, mut services, script)?
+    agent_says(script, "{'id':'red-1','result':{'config':{'mcp_servers':{}}}}")
+    agent_says(script, "{'id':'red-2','result':{'requirements':null}}")
+    core.service_background(mut services)?
+    agent_says(script, "{'id':'red-3','result':{'thread':{'id':'t'}}}")
+    core.service_background(mut services)?
+    assert core.editor.agents.conversation is .Some(conversation) && conversation.thread_id == "t"
+    assert statusline_agent_activity(core.editor).is_none()
+}
+
+priv fn greet_red(
+    mut core: DetachedEditorCore, mut services: Services, script: Mutex<AgentScript>
+) needs { AgentCaseNeeds } fails { Error } {
+    agent_says(script, "{'id':'red-initialize','result':{}}")
+    agent_says(script, "{'id':'red-account','result':{'account':{}}}")
+    core.service_background(mut services)?
+}
+
+/// The plugin of the agent pane asks for the models by itself, so the request's number depends on that.
+priv fn answer_turn_start(script: Mutex<AgentScript>, turn: str) needs { std.r#test.Asserts } {
+    let id = request_of(script, "turn/start")
+    assert id != ""
+    agent_says(script, "{'id':'$id','result':{'turn':{'id':'$turn'}}}")
 }
 
 /// The ID of red's last request of this kind.
