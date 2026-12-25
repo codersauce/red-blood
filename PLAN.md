@@ -1208,6 +1208,7 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 | 3 | `red/lsp/` | `config` |
 | 3 | `red/onboarding/` | `splash` |
 | 3 | `red/session/` | `generation`\*, `workspace`\* |
+| next pin | `red/local_paths/` | `local_paths` (with the Git functions of `utils.rs`), a package of its own, because `red.search` needs it too |
 | 3 | `red/system/` | `clipboard`, `file_io`\*, `framing`, `logger`, `perf`, `private_storage`\*, `publication`\*, `utils`, `workspace_access`\* |
 | 3 | `red/system/clipboard/` | `transport` |
 | 3 | `red/text/` | `indent`, `tab_stops`, `text_layout`, `text_position`, `unicode_utils` |
