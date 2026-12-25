@@ -25,6 +25,7 @@ test "one_of_two_servers_restarts_and_waits_for_its_old_process" {
         assert [route.name.clone() for route in routes] == ["alpha", "beta"]
         assert manager.server_names_for_file("never-opened.ts") == ["alpha", "beta"]
 
+        let old = manager.clients.get_view(routes[0].key).get()?.source.clone()
         let lookups = manager.restart([routes[0].key.clone()])
         assert manager.launch_of(routes[0].key) == .Waiting && manager.launch_of(routes[1].key) == .Started
         // The new one gets the file and what changes from now on, although it hasn't started.
@@ -35,7 +36,14 @@ test "one_of_two_servers_restarts_and_waits_for_its_old_process" {
         assert server_methods(script, 1) == ["textDocument/didOpen", "textDocument/hover"]
 
         for lookup in lookups { answer_test_lookup(mut manager, lookup)? }
-        let _ = settle(mut manager, script)
+        // Whoever watches the files hears of the new server before its files.
+        let watched: Vec<str> = []
+        for event in settle(mut manager, script) {
+            let .Watch { source, change } = event else { continue }
+            assert source != old
+            watched.push(match change { .Start { .. } => "start", .Document(_) => "file", _ => "other" })
+        }
+        assert watched == ["start", "file"]
         assert manager.launch_of(routes[0].key) == .Waiting
         assert script.with({ state => state.programs.len() }) == 2
         assert server_methods(script, 0) == ["textDocument/didOpen", "shutdown"]
@@ -115,6 +123,55 @@ test "requests_that_wait_for_a_starting_server_end_with_it" {
             }
             assert ended == 1 && manager.pending(id).is_none()
         }
+    }
+}
+
+test "what waits for a server goes on to the one that its file has in another folder" {
+    provide { ManagerTest } {
+        let manager = test_manager(manager_pair("typescript", "ts"))?
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        begin_test_servers(mut manager, script, RESTART_FILE, [r#"{"hoverProvider":true}"#, r#"{"hoverProvider":true}"#])?
+        manager.did_open(RESTART_FILE, manager_buffer("one\n"))?
+        let old = [route.key.clone() for route in manager.servers_for_file(RESTART_FILE)]
+        let lookups = manager.restart(old)
+        manager.did_open(RESTART_FILE, manager_buffer("one\n"))?
+        let id = hover_request(mut manager, RESTART_FILE)?
+        let launches = resolve_for_test(lookups[0].config, lookups[0].file)?
+        for launch in mut launches { launch.document.workspace_root = std.path.OsPath.from_str("/elsewhere") }
+        assert manager.attach(lookups[0].file, lookups[0].ticket, .Ok(move launches))
+        manager.did_open(RESTART_FILE, manager_buffer("one\n"))?
+        assert finished_events(settle(mut manager, script)).is_empty()
+        for key in old { assert manager.launch_of(key) == .Missing }
+        // The old ones have another folder, so nobody waits for them.
+        assert script.with({ state => state.programs.len() }) == 4
+        server_ready(script, 2, r#"{"hoverProvider":true}"#)?
+        server_ready(script, 3, r#"{"hoverProvider":true}"#)?
+        let _ = settle(mut manager, script)
+        assert manager.pending(id).is_some()
+        let methods = server_methods(script, 2)
+        methods.append_move(server_methods(script, 3))
+        assert [method.clone() for method in methods if method == "textDocument/hover"].len() == 1
+    }
+}
+
+test "a new process with too much waiting for it fails at once" {
+    provide { ManagerTest } {
+        let script = Mutex.new(Mailboxes {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let manager = restart_pair(script)?
+        let key = manager.servers_for_file(RESTART_FILE)[0].key.clone()
+        let _ = manager.restart([key.clone()])
+        let buffer = manager_buffer("one\n")
+        manager.did_open(RESTART_FILE, buffer)?
+        for edit in 0..MAX_PENDING_LSP_MESSAGES + 1 {
+            replace_all(mut buffer, "edit $edit")
+            let _ = (try manager.did_change(RESTART_FILE, buffer)).ok()
+        }
+        let messages = [message.message() for event in settle(mut manager, script)
+            if event is .Message { message: .ClientFailure { error: message, .. }, .. }]
+        std.r#test.assert_msg(messages.len() == 1 && messages[0].contains("pending queue"), "$messages")
+        assert manager.launch_of(key) == .Ended
     }
 }
 
