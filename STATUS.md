@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-24, at 8 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-24, at half past 9 in the evening. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -14,14 +14,17 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 is half done. Next are the rest of B19 and `:update` (phase 11) |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files. Next is what's left of phase 9 and the merge queue |
 | Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. W20 and the outdated start message are in review. Next are B27, B22, B30, B31, A8, B1, B24, half of B23 and B32 |
 | Port plugins | B28, after `phase-7-packages` |
-| Port syntax | Done: B5. Next are A5, A6 with A1, and `:explore` with its keys and clicks (phase 5) |
+| Port syntax | Done: B5, A5, A6 with A1. Next are `red language` and `:explore` with its keys and clicks (phase 5) |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
-**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". Only `:update` is missing.
+**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". `:update` came after it, with `red update`, `--self-check`, `--agent-check`, `--runtime-files` and `--eject`. Ada reviewed `:update`. Only `--no-typecheck` still says "not ported yet".
+
+- `red/update/` (new), `red/editor/{red_update,self_check}.blood` (new), `red/assets/{runtime_files,lua_bundle}.blood` (new), `red/cli/runtime_files.blood` (new), `red/{cli,utilities,program,program_sessions}.blood`
+- `red/session/journal/append.blood`, `red/editor/session/journal.blood` and `red/editor/service_background.blood` for B19
 
 - `red/onboarding/`, `red/ui/onboarding/`, `red/editor/onboarding/` (new), `red/ui/{dialogs,ui}.blood` and `red/ui/markdown/renderer.blood`
 - A few lines each in `red/editor`: `construct`, `interactive_turns`, `run_loop`, `service_background`, `state/{editor,screen,services}`, `actions/{dispatch,execute,pickers}`, `edit/blocks`, `input/modes`, `panes/layout`, `prompt/{commands,ex_commands}`, `rendering/{frame,motion,splash}`, `session/snapshot`, `detached/core`
@@ -112,6 +115,10 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **`tools/check-sessions` waits until the text is on the screen before it closes the terminal.** It used to wait a second, which was too short on a full Mac. It also lets the next client try again for up to 5 seconds, because both versions refuse one until they have read that the last one is gone. The rest of the check is the same, and it kept every line of 80 closed terminals. Commit 654184c0.
 - **After `--resume` on a full disk, the port doesn't try to save for a crash later on.** Rust red does. In the port, the old snapshot and journal stay instead, so the next `--resume` finds the same edits. What's typed in between isn't protected, and the warning says so. Everywhere else the port tries again, too (B6 of the audit). Commits 4d761db4 and 52a9f1ab.
 - **When Rust red went on with a session of the port, its snapshot counts, not the port's older journal** (B7 of the audit). The journal and the snapshot it belongs to move to `failed-journals/`, so nothing gets deleted. Commits 852a00c7 and 52a9f1ab.
+- **A record of the journal may go into a folder that was just moved away, for up to 0.1 seconds.** Checking the whole path of the session's folder after every key made a macro with 3,000 changes take 1.2 to 1.8 seconds of processor time, against 0.6 in Rust red. Now it's 0.7. The path is checked at most every 0.1 seconds, and once more when you stop typing. So `--resume` can only miss something if someone moves red's session folder while you type and red also crashes in the same tenth of a second. Even then, the text is in the moved folder. In Rust red, up to five seconds are at risk. Ada named this as the price. Commits 121b3045 and 5930ecff.
+- **`:update` never installs a release of Rust red over the port.** It says "This version of Red has no releases to update from yet.", and nothing looks for updates once a day. Where the port's own releases will come from is a question for you, below. Commits dbc795bf and bf1e384e.
+- **A damaged note about the last daily check counts as expired.** Rust red never checks again after one. Commit bf1e384e.
+- **`--self-check` leaves the settings alone.** The port copies Rust red's settings on its first start, but not for this check, because an update runs it in a program that isn't installed yet. Commit 855bb925.
 
 ## New bugs in your installed red
 
@@ -128,6 +135,7 @@ All of them are at the top of `BUGS.md`. The third session lists more in `STATUS
 They also wait in `QUESTIONS.md`.
 
 1. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
+2. **Releases of the port:** where should they come from, and who signs them? `:update` is ready, but it needs an address and a public key. The repository is private, so its releases can't be downloaded without an account. This can wait until the port gets packaged at the end of phase 11.
 
 ## In short
 

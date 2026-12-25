@@ -1,0 +1,113 @@
+// Installation ownership and the shared detached-session lock from src/update.rs.
+namespace red.update
+
+priv const RECEIPT_NAME: str = ".red-install.toml"
+priv const LOCK_NAME: str = ".red-update.lock"
+priv const INVALID_RECEIPT: str = "the standalone installation receipt is invalid"
+
+pub linear struct ManagedSessionGuard {
+    priv lock: std.os.Fd
+}
+
+/// Holds a shared installation lock for a managed detached owner's lifetime.
+pub fn managed_session_guard() -> Option<ManagedSessionGuard>
+    needs { std.sys.Fs, red.system.executable.Native, red.system.children.Programs, std.sys.Clock }
+    fails { Error } {
+    session_guard(canonical_executable()?, running_version()?)?
+}
+
+pub fn ManagedSessionGuard.release(move guard: ManagedSessionGuard) needs { std.sys.Fs } {
+    let ManagedSessionGuard { lock } = move guard
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn session_guard(
+    executable: std.path.OsPath,
+    running: semver.Version
+) -> Option<ManagedSessionGuard> needs { std.sys.Fs, Validation } fails { Error } {
+    let parent = installation_directory(executable)?
+    if (try std.sys.Fs.stat_follow_os(parent.join_str(RECEIPT_NAME))).is_err() { return .None }
+    validate_receipt(executable)?
+    let lock = open_lock(parent, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .SharedNonBlocking) catch {
+        error => {
+            if error.kind == .WouldBlock {
+                fail problem("Red is being updated; retry detached startup when it finishes")
+            }
+            fail problem("could not lock the managed Red installation")
+        }
+    }
+    if executable_version(executable)? != running {
+        fail problem("Red changed on disk after this process started; relaunch before detaching")
+    }
+    .Some(ManagedSessionGuard { lock: move lock })
+}
+
+/// The program file behind this process, without links.
+pub fn canonical_executable() -> std.path.OsPath needs { red.system.executable.Native, std.sys.Fs } fails { Error } {
+    let path = red.system.executable.path() catch { error => fail io_error(error) }
+    let resolved = try {
+        let _ = std.sys.Fs.stat_follow_os(path)?
+        std.sys.Fs.resolve(path.to_str()?)?
+    } catch { _ => fail problem("could not resolve the running Red executable") }
+    std.path.OsPath.from_str(resolved)
+}
+
+priv fn installation_directory(executable: std.path.OsPath) -> std.path.OsPath fails { Error } {
+    let .Some(parent) = executable.parent() else { fail problem("Red executable has no installation directory") }
+    std.path.OsPath.from_bytes(parent)
+}
+
+priv fn validate_receipt(executable: std.path.OsPath) needs { std.sys.Fs } fails { Error } {
+    let parent = installation_directory(executable)?
+    let path = parent.join_str(RECEIPT_NAME)
+    if (try std.sys.Fs.stat_follow_os(path)).is_err() {
+        if executable.to_str_lossy().split("/").contains("Cellar") {
+            fail problem("this Red installation is managed by Homebrew; run `brew upgrade codersauce/tap/red`")
+        }
+        fail problem("this Red installation is not managed by the standalone updater; rerun the official installer with RED_INSTALL_DIR=${parent.to_str_lossy()} once")
+    }
+    ensure_regular_file(path, "installation receipt")?
+    let text = try {
+        let file = red.system.private_storage.open_regular(path, "installation receipt")?
+        defer std.sys.Fs.close_quiet(move file)
+        red.system.file_io.read_bounded_text(file, 0, std.u64.MAX)?
+    } catch { _ => fail problem("could not read ${path.to_str_lossy()}") }
+    let .Some(contents) = text else { fail problem(INVALID_RECEIPT) }
+    parse_receipt(contents)?
+}
+
+priv fn parse_receipt(text: str) fails { Error } {
+    let doc = toml.parse_with(text, .V1_0) catch { _ => fail problem(INVALID_RECEIPT) }
+    // Exactly these three typed fields, as with serde(deny_unknown_fields).
+    if !(doc is .Table(entries) && entries.len() == 3) { fail problem(INVALID_RECEIPT) }
+    let .Some(schema) = doc.get_int("schema_version") else { fail problem(INVALID_RECEIPT) }
+    let .Some(source) = doc.get_str("source") else { fail problem(INVALID_RECEIPT) }
+    let .Some(target) = doc.get_str("target") else { fail problem(INVALID_RECEIPT) }
+    if schema < 0 || schema > std.u32.MAX.to_i64() { fail problem(INVALID_RECEIPT) }
+    if schema != 1 { fail problem("unsupported installation receipt") }
+    if source != "standalone" { fail problem("this Red installation is not owned by the standalone updater") }
+    let expected = release_target()?
+    if target != expected { fail problem("installation target $target does not match this build ($expected)") }
+}
+
+priv fn ensure_regular_file(path: std.path.OsPath, label: str) needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat_os(path) catch { _ => fail problem("missing $label: ${path.to_str_lossy()}") }
+    if stat.kind != .File { fail problem("$label must be a regular file: ${path.to_str_lossy()}") }
+}
+
+priv fn open_lock(
+    parent: std.path.OsPath,
+    how: std.sys.OpenHow
+) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let path = parent.join_str(LOCK_NAME)
+    ensure_regular_file(path, "update lock")?
+    let file = std.sys.Fs.open_os(path, how) catch { _ => fail problem("could not open update lock ${path.to_str_lossy()}") }
+    errdefer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file) catch { error => fail io_error(error) }
+    if stat.kind != .File { fail problem("update lock must be a regular file: ${path.to_str_lossy()}") }
+    move file
+}
+
+priv fn io_error(error: std.sys.IoError) -> Error { problem(red.system.utils.io_message(error.kind)) }

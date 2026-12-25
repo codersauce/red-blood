@@ -1,0 +1,94 @@
+// Formatters in recordings are small shell scripts, and they really run. They work in the folder that stands for the
+// disk (disk.blood), so its place gets added to the folder they start in, and taken out of what they print.
+namespace red.editor
+
+/// Only these recordings need a worker that starts programs.
+priv fn records_formatters(shared: std.json.Value, recording: Recording) -> bool {
+    let .Some(name) = recording.config else { return false }
+    let .Some(config) = shared.get_view(name) else { return false }
+    let .Some(languages) = config.get_view("languages") else { return false }
+    let .Object { values, .. } = languages else { return false }
+    for i in 0..values.len() {
+        if values[i].get_view("formatter").is_some() { return true }
+    }
+    false
+}
+
+priv fn play_with_formatters(
+    disk: PlayedDisk,
+    recording: Recording,
+    shared: std.json.Value,
+    setup: Option<red.lsp.Initialization>
+) needs { ReplayHost, std.tasks.Tasks, std.sys.Process, red.system.children.Native } fails { Error } {
+    // Rust red finds the shell on the disk of the Mac that recorded it.
+    let shell = disk.place("/bin/sh")
+    try {
+        std.sys.Fs.make_dir_all("${disk.root}/bin")?
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(shell), .ReadWriteCreateNew, 0o755)?)
+    } catch { std.sys.IoError { path, kind } => fail Error { message: "$path ${kind.message()}" } }
+    // The programs take real time, unlike the rest of a recording.
+    provide {
+        std.sys.Clock.Live, std.sys.Poll.Live, std.sys.ProcSys, std.os.KqueueSys
+    } {
+        let children = ChildHost.open() catch { error => fail Error { message: "formatters $error" } }
+        scope {
+            let formatting = fork {
+                provide { DiskInFolder(disk) } { run_formatters_in_folder(children, disk) }
+            }
+            defer std.tasks.Task.join_ok(move formatting)
+            defer children.shutdown()
+            provide { DiskInFolder(disk), RunningClock } { report_recording(recording, shared, setup, .Some(children)) }
+        }
+        if (try ChildHost.close(move children)) is .Err(error) { fail Error { message: "formatters $error" } }
+    }
+}
+
+/// Goes on by itself, but this Mac's time zone doesn't count, as in every recording.
+priv layer RunningClock: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(time: std.time.Timestamp) -> i64 { 0 }
+    ..
+}
+
+priv fn run_formatters_in_folder(children: ChildHost, disk: PlayedDisk) needs {
+    red.syntax.formatter.Discovery, red.system.children.Host
+} {
+    provide { red.system.children.Programs.Alone(children.service) } {
+        provide { ProgramsInFolder(disk) } { children.serve_formatters() }
+    }
+}
+
+priv layer ProgramsInFolder(disk: PlayedDisk): red.system.children.Programs needs { red.system.children.Programs } {
+    fn run(
+        move spec: red.system.children.Spec,
+        input: [u8],
+        deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        // An empty folder has to fail as it does in red.
+        if spec.cwd is .Some(folder) && folder.is_absolute() { spec.cwd = .Some(disk.place_os(folder)) }
+        // A path can be cut between two pieces, so they get put together first.
+        let printed = std.bytes.Bytes.new()
+        let errors = std.bytes.Bytes.new()
+        let report = red.system.children.Programs.run(move spec, input, { stream, bytes =>
+            if stream == .Stdout { printed.push_bytes(bytes) } else { errors.push_bytes(bytes) }
+            true
+        })?
+        let _ = deliver(.Stdout, disk.without_root(printed)) && deliver(.Stderr, disk.without_root(errors))
+        report
+    }
+}
+
+/// What a program says about its files, as if the folder were the whole disk.
+priv fn PlayedDisk.without_root(disk: PlayedDisk, text: [u8]) -> Vec<u8> {
+    let root = std.bytes.of_str(disk.root)
+    let kept: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at..].starts_with(root) {
+            at += root.len()
+        } else {
+            kept.push(text[at])
+            at += 1
+        }
+    }
+    kept
+}
