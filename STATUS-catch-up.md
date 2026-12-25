@@ -2,7 +2,7 @@
 
 On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** `audit-core-6`, as soon as its PR is green. `catch-up` isn't: N1 needs the new pin at the same time, see "Before the merge".
+**Ready to merge:** `audit-core-6` (PR 13), as soon as it's green. Its release build is right in a real terminal. `audit-core-7` comes after it. `catch-up` isn't: N1 needs the new pin at the same time, see "Before the merge".
 
 **Now: the audit's open entries** (`AUDIT.md` in `~/code/red-port.audit`), in the user's order. They come before the rest of `CATCHUP.md`, where N1 to N9 are done on `catch-up`.
 
@@ -13,14 +13,14 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 | 3 | B30, false warning about crash recovery | this session, agreed with the first one | on `audit-core-6`, reviewed by Ada |
 | 4 | B31, the view jumps in Markdown | this session | on `audit-core-6`, reviewed by Ada. Jumps, `gv`, undo and searches came after that, and had a second review (`tasks/catchup-jumps-review.md`) |
 | 5 | A8, server and formatter in the status line | this session | on `audit-core-6` |
-| | A8, "agent working" | Port agents write `statusline_agent_activity`, this session shows it | next, on `audit-core-7` |
+| | A8, "agent working" | Port agents write `statusline_agent_activity`, this session shows it | on `audit-core-7` |
 | 6 | B25, B26, and B33's line in `PLAN.md` | this session | on `audit-core-6` |
 | | B23 | this session, told Port syntax | on `audit-core-6` |
-| | B1, B24, rest of B32 | this session, told Port plugins | next, on `audit-core-7` |
+| | B1, B24, rest of B32 | this session, told Port plugins | on `audit-core-7`, with 42 new sessions of Rust red (`plugins/noticed.jsonl`) |
 | | B28 | Port plugins, on `phase-7-rest` | written there |
 | | B3, B8 to B11, B18 to B21, B29 | the first session | on `main` |
 
-**`audit-core-6` is the next PR.** It starts at `main` and has all the fixes of `audit-core-5`, which nobody needs any more.
+**Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
 
 **Left over from B31:** a few motions still count the raw rows in Markdown: `%`, moving by one character across lines, `H`/`M`/`L`, sentences and paragraphs, and `selection.blood`. In a narrow window they may scroll differently than Rust red. I do them on a branch of their own.
 
@@ -52,6 +52,7 @@ The pin in `PLAN.md` and the shared recordings stay as they are. They change in 
 Before each area I read the same list in the other four status files.
 
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
+- **On `audit-core-7`:** `red/editor/buffer/actions.blood`, `red/editor/plugins/snapshots.blood`, `red/editor/file_vim/{apply,commands}.blood`, `red/editor/events/finish.blood`, `tools/recorder/record-editor-plugins`
 - **For the audit:** `red/plugin/runtime/reload.blood`, `red/editor/completion/request.blood`, `red/editor/rendering/statusline/`, `red/editor/{languages/objects,motions/named_mark,actions/edits,search/substitute,multi_cursor/rendering,diagnostics/draw}.blood`
 - `red/onboarding/preferences/`, `red/system/save/`, `red/config/later.blood`
 - `vimlet/engine/`, `vimlet/motion/`, `pkg/vimlet_host/` (N1)
