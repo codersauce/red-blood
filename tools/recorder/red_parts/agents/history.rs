@@ -193,7 +193,7 @@ fn item(random: &mut Random) -> (RestoredItem, Value) {
     match random.below(5) {
         0 => {
             let text = (random.below(4) > 0).then(|| text(random));
-            (RestoredItem::User { id: id.clone(), text: text.clone() }, json!(["user", id, text]))
+            (RestoredItem::User { id: id.clone(), text: text.clone(), images: Vec::new() }, json!(["user", id, text]))
         }
         1 | 2 => {
             let text = text(random);

@@ -15,6 +15,7 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     let work = tempfile::Builder::new().prefix("red-providers").tempdir()?;
     let work = work.path().canonicalize()?;
     codex::folders(&work)?;
+    super::agents::images::write(&work)?;
     // `RED_PROVIDER=claude`, `codex` or `facade` records only that part.
     let only = std::env::var("RED_PROVIDER").unwrap_or_default();
     let wants = |part: &str| only.is_empty() || only == part;

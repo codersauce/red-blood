@@ -1,6 +1,7 @@
 //! What red's agent layer answers without the editor and without a real agent, for `red/agent/fixtures`.
 mod history;
 mod ignored;
+pub mod images;
 mod ledger;
 mod project;
 mod tools;
@@ -24,6 +25,12 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     std::fs::write(folder.join("pane_calls.jsonl"), super::lines(runtime.block_on(project::pane_calls())))?;
     std::fs::write(folder.join("ignored_paths.jsonl"), super::lines(ignored::ignored()?))?;
+    let work = tempfile::Builder::new().prefix("red-images").tempdir()?;
+    let work = work.path().canonicalize()?;
+    images::write(&work)?;
+    std::fs::write(folder.join("image_files.json"), serde_json::to_string_pretty(&images::files(&work))? + "\n")?;
+    std::fs::write(folder.join("image_texts.jsonl"), super::lines(images::texts()))?;
+    std::fs::write(folder.join("image_paths.jsonl"), super::lines(images::paths(&work)?))?;
     std::fs::write(folder.join("projects.jsonl"), super::lines(runtime.block_on(project::projects())))?;
     Ok(())
 }

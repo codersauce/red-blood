@@ -236,7 +236,7 @@ impl Session {
         while let Ok(call) = self.requests.try_recv() {
             self.asked += 1;
             let asked = match &call.request.call {
-                EditorToolCall::ApproveNative { message } => json!({"approve": message}),
+                EditorToolCall::ApproveNative { message, command, lasting } => json!({"approve": message, "command": command, "lasting": lasting}),
                 call => json!(call),
             };
             let turn = call.request.turn;
