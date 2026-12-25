@@ -296,7 +296,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** 20 paragraphs of 749 letters and a dot, with empty lines between them, then `21GA` and a few letters. In Markdown with links it already happens after `A`, because the links show in full there.
 - **Status:** confirmed with the installed red in an empty home: plain text with 750, 900 and 1,200 letters, Markdown from 600 letters on.
 - **In the newest red** (9ca8e4c1d), #596 repairs it for typing. **What's left:** right after `A` in a Markdown paragraph with links (tried with 1,200 and 1,500 letters), the cursor's row is still hidden until you type a letter.
-- **Fix for the rest:** `buffer_line_visible_from` should look for the row with the cursor (`segment.contains_cursor_col`), not for any row of the line. Not tried in Rust.
+- **Repaired completely** on red's `main` in 119a2d73e (#616): the check now looks for the row with the cursor, not for any row of the line. Read in its code, not tried in the real program.
 - **The port** on `main` has it too. On `catch-up` it's repaired, also right after `A` (`red/editor/scroll/wrapped_tests.blood`), and gets to `main` with the new pin.
 
 ### red 0.17.0: a line number of another file shows below an agent's edit
