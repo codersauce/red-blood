@@ -3,7 +3,9 @@ namespace red.lsp
 
 /// Limits apply independently to initialization and ready queues.
 priv const MAX_PENDING_LSP_MESSAGES: u64 = 512
-priv const MAX_PENDING_LSP_BYTES: u64 = 16 * 1024 * 1024
+/// Room for a server that is busy while somebody types in a file of a few MB, as a server may want the full text with
+/// every change.
+priv const MAX_PENDING_LSP_BYTES: u64 = 64 * 1024 * 1024
 
 /// How long a running server may take no message while more than that is waiting. Rust red waits for one second, but
 /// stops the editor meanwhile. Here nothing waits for the server, so a slow one gets more time.
@@ -212,13 +214,30 @@ priv fn queue_pending(
 ) fails { LspError } {
     if client.state is .Failed(reason) { fail .ProtocolError("language server unavailable: $reason") }
     if client.state is .Closed | .Closing(_) { fail .NotInitialized }
+    let bytes = backlog_size(bytes)
     if client.state is .Ready {
+        if client.blocked && message is .Wire(outbound) && is_full_text_change(outbound) {
+            let replaced = if queue_empty(client.pending) { replaced_change(client.outgoing, outbound) }
+                else { replaced_change(client.pending, outbound) }
+            if replaced is .Some(index) {
+                if queue_empty(client.pending) { replace_message(mut client.outgoing, index, move message, bytes) }
+                else { replace_message(mut client.pending, index, move message, bytes) }
+                return
+            }
+        }
         // Whatever it still has to get, a running server gets everything in order. `stall_deadline` watches the amount.
         if queue_empty(client.pending) { append_message(mut client.outgoing, move message, bytes) }
         else { append_message(mut client.pending, move message, bytes) }
         return
     }
     let defer_message = !force
+    if defer_message && message is .Wire(outbound) && replaced_change(client.pending, outbound) is .Some(index) {
+        let total = client.pending.bytes - message_bytes(client.pending, index) + bytes
+        if total <= MAX_PENDING_LSP_BYTES {
+            replace_message(mut client.pending, index, move message, bytes)
+            return
+        }
+    }
     let accepted = if defer_message {
         admit_message(mut client.pending, move message, bytes)
     } else {
@@ -252,11 +271,61 @@ priv fn stall_deadline(mut client: RealLspClient, now: u64) -> Option<u64> fails
     .Some(due)
 }
 
-/// A single message may have any size.
 priv fn backlog_is_full(client: RealLspClient) -> bool {
     let count = client.pending.len() + client.outgoing.len()
     let bytes = client.pending.bytes.saturating_add(client.outgoing.bytes)
-    count > MAX_PENDING_LSP_MESSAGES || (count > 1 && bytes > MAX_PENDING_LSP_BYTES)
+    count > MAX_PENDING_LSP_MESSAGES || bytes > MAX_PENDING_LSP_BYTES
+}
+
+/// What a message counts in the backlog. One above the limit counts a quarter of it, so that a large document gets
+/// through and leaves room for the messages after it.
+priv fn backlog_size(bytes: u64) -> u64 {
+    if bytes > MAX_PENDING_LSP_BYTES { MAX_PENDING_LSP_BYTES / 4 } else { bytes }
+}
+
+/// The document that a notification names.
+priv fn notified_document(message: OutboundMessage) -> Option<str> {
+    let .Notification(notification) = message else { return .None }
+    let document = notification.params.get_view("textDocument")?
+    let .Str(uri) = document.get_view("uri")? else { return .None }
+    .Some(uri.clone())
+}
+
+/// Whether this change replaces the whole text of its document.
+priv fn is_full_text_change(message: OutboundMessage) -> bool {
+    let .Notification(notification) = message else { return false }
+    if notification.method != "textDocument/didChange" { return false }
+    let .Some(.List(changes)) = notification.params.get_view("contentChanges") else { return false }
+    changes.len() > 0 && changes[0].get_view("range") is .None | .Some(.Null)
+}
+
+/// The waiting change that a new full text makes unnecessary. Only notifications about other documents may wait after
+/// it. A save needs the text before it, and so does any request, as its answer can depend on more than its own document.
+priv fn replaced_change(queue: MessageQueue, message: OutboundMessage) -> Option<u64> {
+    if !is_full_text_change(message) { return .None }
+    let uri = notified_document(message)?
+    // The program service may have refused the first message already, and red keeps it encoded.
+    let first = if queue.encoded.is_some() { queue.head + 1 } else { queue.head }
+    let index = queue.messages.len()
+    while index > first {
+        index -= 1
+        let .Some(waiting) = queue.messages.get_view(index) else { return .None }
+        let .Some(item) = waiting else { return .None }
+        let .Wire(outbound) = item.0 else { return .None }
+        if notified_document(outbound) is .Some(other) && other != uri { continue }
+        return if is_full_text_change(outbound) { .Some(index) } else { .None }
+    }
+    .None
+}
+
+priv fn message_bytes(queue: MessageQueue, index: u64) -> u64 {
+    let .Some(.Some(item)) = queue.messages.get_view(index) else { return 0 }
+    item.1
+}
+
+priv fn replace_message(mut queue: MessageQueue, index: u64, move message: QueuedMessage, bytes: u64) {
+    queue.bytes = queue.bytes - message_bytes(queue, index) + bytes
+    queue.messages[index] = .Some((move message, bytes))
 }
 
 /// Preserve starting, ready and failed.
