@@ -13,6 +13,14 @@
     return 0;
 }
 
+- (NSData *)dataForType:(NSPasteboardType)type {
+    for (NSPasteboardItem *item in self.pasteboardItems) {
+        NSData *data = [item dataForType:type];
+        if (data) return data;
+    }
+    return nil;
+}
+
 - (BOOL)writeObjects:(NSArray *)objects {
     NSMutableArray *items = [NSMutableArray array];
     for (id object in objects) {
@@ -47,6 +55,24 @@ void red_pasteboard_release_unique(uintptr_t handle) {
     @autoreleasepool {
         NSPasteboard *board = (__bridge NSPasteboard *)(void *)handle;
         [board releaseGlobally];
+    }
+}
+
+// Two pixels: an opaque one and one that is half transparent. Or bytes that are no TIFF.
+int red_pasteboard_picture(uintptr_t handle, int damaged) {
+    @autoreleasepool {
+        NSPasteboard *board = (__bridge NSPasteboard *)(void *)handle;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:2 pixelsHigh:1 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+            isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+            bytesPerRow:8 bitsPerPixel:32];
+        const uint8_t pixels[8] = {10, 20, 30, 255, 200, 100, 0, 128};
+        memcpy(rep.bitmapData, pixels, sizeof pixels);
+        NSData *data = damaged ? [@"no picture" dataUsingEncoding:NSUTF8StringEncoding] : rep.TIFFRepresentation;
+        NSPasteboardItem *item = [NSPasteboardItem new];
+        if (!data || ![item setData:data forType:NSPasteboardTypeTIFF]) return 0;
+        [board clearContents];
+        return [board writeObjects:@[item]];
     }
 }
 

@@ -1,6 +1,6 @@
 # clipboard
 
-Red's native clipboard handles UTF-8 text. Call it outside the editor's main
+Red's native clipboard handles UTF-8 text, and reads pictures. Call it outside the editor's main
 loop. Reads may wait for another application, and a write can block while
 the helper takes ownership.
 
@@ -30,6 +30,11 @@ primary operations fail. Keep the board open to reuse it across operations.
 On macOS the first item offering plain text wins, even for an empty string.
 No text item gives `.None`. A missing pasteboard or failed read gives
 `clipboard.Error`.
+
+`board.get_picture()?` gives the picture on the clipboard, or `.None` if it
+holds something else. macOS delivers pixels with 8 bits per channel. On
+Linux it is a PNG file as another program made it, so check it like any
+file from outside. `xsel` can't deliver pictures. A picture has ten seconds.
 
 On Linux, `open` checks display variables and executable paths. With
 `WAYLAND_DISPLAY` set it prefers the pair `wl-copy` and `wl-paste`. If the

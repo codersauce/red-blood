@@ -43,6 +43,44 @@ void red_pasteboard_take(uintptr_t snapshot, void *out, size_t length) {
     }
 }
 
+// Return 1 for a snapshot of RGBA pixels, 0 for no picture, -1 for a damaged one.
+int red_pasteboard_read_picture(uintptr_t handle, uintptr_t *snapshot, uint32_t *width, uint32_t *height) {
+    @autoreleasepool {
+        NSPasteboard *board = (__bridge NSPasteboard *)(void *)handle;
+        // Every program that copies a picture offers TIFF, or the system converts it.
+        NSData *tiff = [board dataForType:NSPasteboardTypeTIFF];
+        if (!tiff) return 0;
+        CGImageRef image = [NSBitmapImageRep imageRepWithData:tiff].CGImage;
+        size_t w = image ? CGImageGetWidth(image) : 0, h = image ? CGImageGetHeight(image) : 0;
+        if (!w || !h || w > UINT32_MAX || h > UINT32_MAX || w > SIZE_MAX / 4 / h) return -1;
+
+        // arboard keeps the samples as they are, so convert only what isn't RGB.
+        CGColorSpaceRef space = CGImageGetColorSpace(image);
+        BOOL is_rgb = space && CGColorSpaceGetModel(space) == kCGColorSpaceModelRGB && CGColorSpaceSupportsOutput(space);
+        space = is_rgb ? CGColorSpaceRetain(space) : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        NSMutableData *pixels = [NSMutableData dataWithLength:w * h * 4];
+        CGContextRef context = !pixels ? NULL : CGBitmapContextCreate(
+            pixels.mutableBytes, w, h, 8, w * 4, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(space);
+        if (!context) return -1;
+        CGContextSetBlendMode(context, kCGBlendModeCopy);
+        CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+        CGContextRelease(context);
+
+        // A PNG has the full color also where a pixel is partly transparent.
+        uint8_t *pixel = pixels.mutableBytes;
+        for (uint8_t *end = pixel + w * h * 4; pixel < end; pixel += 4) {
+            unsigned alpha = pixel[3];
+            if (alpha == 0 || alpha == 255) continue;
+            for (int i = 0; i < 3; i++) pixel[i] = (uint8_t)MIN(255u, (pixel[i] * 255u + alpha / 2) / alpha);
+        }
+        *width = (uint32_t)w;
+        *height = (uint32_t)h;
+        *snapshot = (uintptr_t)CFBridgingRetain(pixels);
+        return 1;
+    }
+}
+
 int red_pasteboard_write(uintptr_t handle, const void *bytes, size_t length) {
     @autoreleasepool {
         NSPasteboard *board = (__bridge NSPasteboard *)(void *)handle;
