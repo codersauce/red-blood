@@ -2,9 +2,9 @@
 
 On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing new. `audit-core-8` is in PR 18. W23 is on `cleanup-unlocked` and waits for Ada's review. `catch-up` isn't ready: N1, W13 and W14 need the new pin at the same time, see "Before the merge".
+**Ready to merge:** nothing new. `audit-core-8` is in PR 18. W23 is reviewed and in the first session's `train`. `catch-up` isn't ready: N1, W8, W13 and W14 need the new pin at the same time, see "Before the merge".
 
-**Now, agreed with the owners on 2026-12-25:** W13 (Windows line endings) and W14 (registers) on `catch-up`, because they change what the pin's recordings expect. Then W12, W1 to W4, and W6 and W10 once the plugin session's next PR is on `main`.
+**Now, agreed with the owners on 2026-12-25:** W8, W13 (Windows line endings) and W14 (registers) are done on `catch-up`, because they change what the pin's recordings expect. The evidence is in `CATCHUP.md`, "Done". Next: W12, W1 to W4 on a branch from `main`, and W6 and W10 once the plugin session's next PR is on `main`.
 
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
@@ -36,7 +36,7 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 - Known: the indentation that goes away after `o` and `Up` (`BUGS.md`), in 9035, 9062, 9107, 9143, and probably in 9096 and 30421 too. 9085 is probably `gv` after changing a word, which `PLAN.md` lists.
 - Not looked into, view or cursor in Markdown: 20559, 20923, 20947, 20962, 21062, 21071, 30522, 30769.
-- **For Port syntax,** not looked into, only colors: 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit), 20621 and 20822 (Markdown). All five are on `main` too.
+- Only colors: 9020 (YAML), 9056 and 9116 (`main.rs`) are explained by Port syntax, with nothing to change in the port (`PLAN.md` on `phase-6-rest`). 20621 and 20822 (Markdown) are open. All five are on `main` too.
 
 **On `main` (PR 16): W20 and W5.** `preferences.json` has the lock of Rust red, and only the saver's thread writes it. Each save carries a copy of the window's preferences and of what the file got last, so a failed one is part of the next. `red/StorageSet` and `red/StorageDelete` get their answer after the write. In a real terminal, a `kill -9` right after the answer lost nothing. As in the newer Rust red, values of other windows that a save finds in the file don't get into this window's copy.
 
@@ -47,7 +47,7 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 - **The wheel in Markdown,** broken since PR 14 or 15, and nobody noticed, because no test played `markdown.jsonl`. `suite_tests.blood` plays it now, and also `pictures`, `found`, `prompt` and `dialogs`.
 - **Reviewed twice by Ada.** I left three of the last seven points: a client that's attached doesn't always hear it when another one stops the session, and unsure recovery data counts as unsaved. Both are as in Rust red. And a session that's itself called `NAME-UUID` can show the message of `NAME`.
 
-**W23** is written on `cleanup-unlocked`, with its own notes in the status file there.
+**W23** is done, with its notes in the status file on `cleanup-unlocked`. For the release: a candidate that stays for good counts towards the 20 folders that one start may delete, so 20 of those would block the rest.
 
 **Merged:** PR 4, PR 6, PR 7, PR 13 and PR 16.
 
@@ -82,15 +82,15 @@ Before each area I read the same list in the other four status files.
 - **The pin changes together with N1.** `next.patch` holds everything that changes in `tools/recorder`, and the `next` folders under `fixtures` hold the newer answers. At the change, the patch gets applied, the files in `next` replace the older ones, and `setup-next`, `next.patch` and `vimlet-lines.patch` go. The new `red-lines.patch` is in `next.patch`. `changes_tests.blood` then needs no replacement for `copy_on_select`, if W16 is in.
 - **Until then, one test fails here on purpose:** "random sequences agree with the Rust recordings", only for `random 44`. vimlet 0.2.2 gives the port's answer there.
 - **Replayed on 2026-12-24, after merging `main`:** `multi_cursor` and `markdown` pass completely. `lib` only fails for Helix mode, Mermaid and inline comments. In `structure` and `editing`, two recordings each expect the older red's cursor after a paste (`paste_over_a_block`, `samples_yaml_yaml`, `rust_paste_rebases_existing_clipboard_indentation`, `rust_whole_file_paste_dedents_code…`). Recorded with the newer red, 81 of the 86 in `structure` pass, both of these among them. The other five wait for W8.
-- **W8 belongs to N1.** When red indents pasted lines again, it also has to move the cursor. That's in `red/editor/file_vim/apply.blood`, which the plugin session lists.
+- **W8 is done,** in `red/editor/file_vim/apply.blood`: when red indents pasted lines again, the cursor moves with its letter.
+- **The shared recordings that fail here until then** (played on 2026-12-25): 33 with the cursor after a paste (N1, W8), 8 with a line ending in a `\r\n` file (7 in `copilot`, 1 in `server_edits`), 3 that type `"` (`hints_7`, `hints_random_1`, `registers_in_order`), and the ones of `lib` above. `CATCHUP.md`, "Done", says what the newer red answers.
+- **Tests that fail here until then:** the ones that play these files, such as "what random keys once found, and commands about registers and undo".
 
 ## What I need from the others
 
 The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session can do its rows itself, or tell me when its files are free.
 
-- **First session:** W20 to W23. W20 matters before the release: the port and Rust red lock the shared settings with files of different names, so they don't see each other's lock. W10 and W14 also need lines in `red/ui/dialogs.blood` and the editor's state.
-- **Syntax:** W1 to W4, and its half of W9.
-- **Plugins:** W5 to W10 and W12 to W17. In W6, a comment in `companions.blood` on `phase-7` says that programs keep running when their plugin loads again, "as in Rust red". The newer red stops them.
+- **First session, Syntax and Plugins:** nothing at the moment. They gave me W1 to W4, W6, W8, W10, W12 to W14 and W20 to W23.
 - **Agents:** W11 and W16 to W19. Please also confirm R24, the jump targets of inline edits.
 
 ## Decided on the way

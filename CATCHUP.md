@@ -23,6 +23,10 @@ Some commits hold several changes, so there's one row per change. "Checked" name
 ### Done
 
 - **N1** in 23121bff. It has to land together with the pin and W8.
+- **W13, W14 and W8** on 2026-12-25, on this branch, with 233 new sessions of the newer red in `red/fixtures/next/changes.jsonl`. All of them play the same in the port. Three deliberate mistakes in W13 and W14 were noticed, and so was W8 while it was missing. In the shared recordings, 44 sessions get another answer now, together with N1. I let the newer red play the same 44:
+  - 28 agree with the port to the end.
+  - 9 in `servers.jsonl` agree until new diagnostics clear a message, which is W4.
+  - 7 in `copilot.jsonl` can't be compared yet, because my recorder can't play them. The port's first difference from the old answers is a Windows line ending in each (W13).
 - **N2 to N9** on 2026-12-24, on this branch. `red/fixtures/next/changes.jsonl` has 52 sessions for N2, N3 and N9. N3 can't be reached with keys in the port, because every way to copy a line goes through vimlet. N4 was a real gap: with `ab` saved and `ba` unsaved, an agent could undo the change without asking.
 
 ## Waits
@@ -32,7 +36,7 @@ Some commits hold several changes, so there's one row per change. "Checked" name
 | W1 | 8e2330177, second part | A server that stops reading is named: "… stopped reading messages". The port says that it "did not initialize", also for one that did. **Also to check:** the port refuses a single message above 16 MiB to a running server, and gives the server up. The newer red sends it. | `red/lsp/client/state.blood` | syntax |
 | W2 | 89f750067, second part | `gd` without a server says "no language server is available for this file". | `red/editor/lookups/definition.blood` | syntax, hover |
 | W3 | 80d78e105 (#567) | Colors for tmux configuration files, by a small scanner of red's own. | new `red/syntax/highlighter/tmux.blood`, a few lines in the highlighter | syntax, or its OK for a new file there |
-| W4 | 17a2279de (#580) | `:LspRestart`, with completion and a palette entry. A notice when a server writes the same problem after every edit. | `red/lsp/{manager,client}/`, new `red/editor/language_servers/restart.blood`, `red/commands/`, `prompt/ex_commands.blood` | syntax, `phase-6-reload` |
+| W4 | 17a2279de (#580) | `:LspRestart`, with completion and a palette entry. A notice when a server writes the same problem after every edit. **Also in this commit:** new diagnostics leave the message on the last row alone (`execute_lsp_action`). The port still clears it, as the pin does. | `red/lsp/{manager,client}/`, new `red/editor/language_servers/restart.blood`, `red/commands/`, `prompt/ex_commands.blood` | syntax, `phase-6-reload` |
 | W5 | 6576451bb | If a plugin's data can't be saved, a message names the plugin and says what to check. The port has no such message. | `red/editor/plugins/` | plugins |
 | W6 | 03064d0e2 | A plugin's companion stops with its plugin. The port can do it (`shutdown_plugin`), but on `phase-7` nobody calls it, and a comment there says that it's as in Rust red. | `red/plugin/runtime/companions.blood` | plugins |
 | W7 | 2805ba88b | A text pattern of a plugin that takes too long gets stopped. The port has the old limit, so it can still freeze. | `pkg/lua` | plugins |
@@ -120,5 +124,7 @@ Expected from the code, not measured. The real list comes from recording with th
 1. A second copy of the newer red and vimlet in my `.rust`, next to the pinned ones, with the recorder's patches adapted. The pin in `PLAN.md` and the shared recordings stay.
 2. N1, because most changed recordings come from it. Then N2 to N9, each with recordings from the newer red.
 3. The W rows, as their owners merge. I put what I need from them in `STATUS-catch-up.md`.
+
+**My copy of the recorder is older than `tools/recorder`.** It can't play sessions with Copilot yet, among others, so seven recordings in `copilot.jsonl` can't be compared before the pin changes. `tools/recorder/next.patch` has to be adapted for that anyway.
 
 **A consequence of the order:** as long as the pin stays, some shared recordings expect the old answers of N1 and N3. On my branch they fail, and I list each one with its reason. They change together with the pin.
