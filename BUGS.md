@@ -277,6 +277,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: what you type at the end of a long paragraph isn't visible
+
+- **Where:** `ensure_cursor_visible`, `check_bounds` and `buffer_line_visible_from` in `src/editor.rs`. To follow the cursor, red is content if any row of its line is visible. The margin of three lines (`scrolloff`) then moves the window up, also if the cursor's own row leaves it.
+- **What happens:** with red's default settings in a window of 80 x 24, a paragraph is one long line that takes about ten rows or more. At its end, press `A` and type. Once the text starts a new row, it lands below the window, and nothing shows. The text itself is right.
+- **Shortest test:** 20 paragraphs of 749 letters and a dot, with empty lines between them, then `21GA` and a few letters. In Markdown with links it already happens after `A`, because the links show in full there.
+- **Status:** confirmed with the installed red in an empty home: plain text with 750, 900 and 1,200 letters, Markdown from 600 letters on.
+- **In the newest red** (9ca8e4c1d), #596 repairs it for typing. **What's left:** right after `A` in a Markdown paragraph with links (tried with 1,200 and 1,500 letters), the cursor's row is still hidden until you type a letter.
+- **Fix for the rest:** `buffer_line_visible_from` should look for the row with the cursor (`segment.contains_cursor_col`), not for any row of the line. Not tried in Rust.
+- **The port** on `main` has it too. On `catch-up` it's repaired, also right after `A` (`red/editor/scroll/wrapped_tests.blood`), and gets to `main` with the new pin.
+
 ### red 0.17.0: a line number of another file shows below an agent's edit
 
 - **Where:** `paint_agent_preview` in `src/editor/rendering.rs:2288`. If the window has no bar at the top, red makes room for the title and lowers the height by one. Then it clears the area from the old first row with the new height, so it misses the last row.
