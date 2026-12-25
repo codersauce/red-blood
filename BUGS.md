@@ -435,8 +435,8 @@ Read in the code by Ada, not tried in red.
 - **What happens:** a plugin deletes a value with `red/StorageDelete`. That's in `preferences.json` at once, but the snapshot is up to five seconds older, or more if nothing on the screen has changed since. If red crashes before the next one, `red --resume` puts the deleted value back, also on disk. Only plugins that are programs of their own can delete values, the ones in Lua have no call for it.
 - **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
 - **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
-- **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
-- **The port** does the same. Found by Ada in the review `plugins-review-session-data`.
+- **Fixed in red** with 9521de7c8 (#589): the snapshot says whether saving the values had failed. If not, and if `preferences.json` can be read, `--resume` leaves the values alone.
+- **The port** does the same as the newer red. Its preferences are saved by a thread of their own, so its snapshot also calls a value unsaved while that's still going on. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: an empty preview can be edited
 
