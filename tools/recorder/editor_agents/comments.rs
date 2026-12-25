@@ -4,23 +4,27 @@
 //! Each line is `[settings, recording, comments]`. `recording` is one of `tools/recorder/red.rs`. A step that belongs to
 //! comments has the input `{"set": {"comments": [...]}}`. `comments` tells after each step what red knows about them, and
 //! null stands for "as before". A comment has the number in which it appeared.
+//!
+//! From walk 90 on they go through small terminals and Markdown with formulas, and also jump and search.
 use std::path::PathBuf;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{pick, Action, Buffer, Config, Editor, Random, Theme};
+use super::{pick, Action, Buffer, Config, Editor, Random, TextPosition, Theme};
 use crate::{
     editor::{
         display_layout::{inline_comment_block, InlineCommentContent},
         inline_comments::InlineCommentOrigin,
         recorder::Input,
+        RenderBuffer,
     },
     inline_assist::InlineCommentInput,
 };
 
 const WALKS: usize = 90;
+const SMALL_WALKS: usize = 30;
 const STEPS: usize = 32;
 const NOTES: [&str; 9] = [
     "Short.", "Consider handling the empty case here.", "two\nlines", "日本語 and é, a wide note",
@@ -35,6 +39,7 @@ const PLAIN: &[&str] = &[
 ];
 const ABOUT_COMMENTS: &[&str] = &["] i", "[ i", "Space v", "Space x", "Space X", "Space v", "] i"];
 const WINDOWS: &[&str] = &["Ctrl-w s", "Ctrl-w v", "Ctrl-w w", "Ctrl-w c", "Ctrl-w w", "g W"];
+const JUMPS: &[&str] = &["m a", "m b", "' a", "` b", "Ctrl-o", "/ v a l u e Enter", "/ e n d Enter", "n", "N", "*", "u"];
 /// Without `i` and `A`, which ask an agent.
 const IN_DIALOGS: &[&str] = &["Esc", "Esc", "h", "l", "j", "k", "Enter", "v", "x", "c", "r", "d", "[", "]", "Down", "Up", "q"];
 
@@ -63,7 +68,7 @@ pub fn walks() -> anyhow::Result<Vec<Value>> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
             let mut rows = Vec::new();
-            for number in 0..WALKS {
+            for number in 0..WALKS + SMALL_WALKS {
                 let mut walk = Walk::new(number)?;
                 for _ in 0..STEPS { walk.step().await?; }
                 rows.push(walk.finish());
@@ -72,6 +77,44 @@ pub fn walks() -> anyhow::Result<Vec<Value>> {
         })
     })?;
     walking.join().expect("the walks don't panic")
+}
+
+/// `[width, splits, rows of the screen]`: a folder with a comment, in ever smaller windows.
+pub fn folders() -> anyhow::Result<Vec<Value>> {
+    let walking = std::thread::Builder::new().name("folders".into()).stack_size(64 << 20).spawn(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let folder = tempfile::tempdir()?;
+            for name in ["a.txt", "b.txt"] { std::fs::write(folder.path().join(name), "")?; }
+            let mut rows = Vec::new();
+            for width in [80, 40, 30, 20, 8, 6, 5, 4, 3, 2, 1] {
+                for splits in [0, 1, 5] {
+                    if width < 20 && splits > 0 { continue }
+                    rows.push(json!([width, splits, folder_screen(folder.path(), width, splits).await?]));
+                }
+            }
+            anyhow::Ok(rows)
+        })
+    })?;
+    walking.join().expect("the folders don't panic")
+}
+
+async fn folder_screen(folder: &std::path::Path, width: usize, splits: usize) -> anyhow::Result<Vec<String>> {
+    let mut config: Config = toml::from_str(include_str!("../../../../default_config.toml"))?;
+    config.lsp.enabled = false;
+    config.clipboard.enabled = false;
+    let mut buffer = Buffer::from_directory(folder)?;
+    // Its real name is another one each time.
+    buffer.directory.as_mut().expect("it is a folder").path = "/files".into();
+    let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+    let mut editor = Editor::with_size(lsp, width, 14, config, Theme::default(), vec![buffer])?;
+    editor.test_disable_terminal_output();
+    editor.set_inline_comment("Short.");
+    for _ in 0..splits { editor.test_execute_production_action(Action::SplitVertical).await?; }
+    let mut frame = RenderBuffer::new(width, 14, &crate::theme::Style::default());
+    editor.render(&mut frame)?;
+    // The last two rows are the status line and the messages.
+    Ok(frame.cells.chunks(width).take(12).map(|row| row.iter().map(|cell| cell.text.as_str()).collect()).collect())
 }
 
 struct Walk {
@@ -83,10 +126,12 @@ struct Walk {
     known: Vec<Value>,
     last: Value,
     groups: usize,
+    small: bool,
 }
 
 impl Walk {
     fn new(number: usize) -> anyhow::Result<Self> {
+        let small = number >= WALKS;
         let mut random = Random(9000 + number as u64);
         let mut config: Config = toml::from_str(include_str!("../../../../default_config.toml"))?;
         config.lsp.enabled = false;
@@ -98,15 +143,15 @@ impl Walk {
         config.relative_line_numbers = Some(random.below(4) == 0);
         let settings = json!({"wrap": config.wrap, "scrolloff": config.scrolloff, "window_borders_ascii": config.window_borders_ascii,
             "relative_line_numbers": config.relative_line_numbers});
-        let size: (usize, usize) = pick(&mut random, &[(80, 24), (80, 24), (60, 16), (40, 12), (24, 9), (100, 40)]);
+        let size: (usize, usize) = pick(&mut random, if small { &[(30, 9), (20, 8), (14, 7), (9, 6), (60, 8)] } else { &[(80, 24), (80, 24), (60, 16), (40, 12), (24, 9), (100, 40)] });
         let markdown = number % 6 == 5;
-        let buffer = if markdown { Buffer::new(Some("notes.md".into()), markdown_text()) } else { Buffer::new(None, source(&mut random)) };
+        let buffer = if small && number % 2 == 1 { Buffer::new(Some("notes.md".into()), formulas()) } else if markdown { Buffer::new(Some("notes.md".into()), markdown_text()) } else { Buffer::new(None, source(&mut random)) };
         let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
         let mut editor = Editor::with_size(lsp, size.0, size.1, config, Theme::default(), vec![buffer])?;
         editor.test_disable_terminal_output();
         // It only has to be there. `finish` takes the recording before anything gets written.
         editor.recorder.folder = Some(PathBuf::from("/nowhere"));
-        Ok(Self { random, editor, settings, ids: vec![], known: vec![], last: Value::Null, groups: 0 })
+        Ok(Self { random, editor, settings, ids: vec![], known: vec![], last: Value::Null, groups: 0, small })
     }
 
     fn finish(mut self) -> Value {
@@ -123,6 +168,15 @@ impl Walk {
         if self.editor.current_dialog.is_some() && self.random.below(8) > 0 {
             let keys = pick(&mut self.random, IN_DIALOGS);
             return self.keys(keys).await;
+        }
+        if self.small && self.random.below(5) == 0 {
+            if self.random.below(2) == 0 {
+                let keys = pick(&mut self.random, JUMPS);
+                return self.keys(keys).await;
+            }
+            let line = self.random.below(self.editor.current_buffer().len() + 1);
+            let character = self.random.below(120);
+            return self.comment(json!(["go to", line, character])).await;
         }
         match self.random.below(100) {
             0..=11 => {
@@ -269,6 +323,10 @@ impl Walk {
                 editor.layout_cache.borrow_mut().clear();
                 return Ok(());
             }
+            "go to" => {
+                editor.move_to_text_position(TextPosition::new(number(1), number(2)));
+                return Ok(());
+            }
             "dismiss group" => {
                 editor.dismiss_inline_comment_group(text(1));
                 return Ok(());
@@ -323,6 +381,16 @@ fn source(random: &mut Random) -> String {
     let mut text: String = (0..count).map(|_| format!("{}\n", pieces[random.below(pieces.len())])).collect();
     if random.below(4) == 0 { text.pop(); }
     text
+}
+
+/// Nothing in it takes rows of its own, but formulas get drawn in place.
+fn formulas() -> String {
+    (0..14).map(|number| match number % 4 {
+        0 => format!("Line {number} has the value $x^2 + \\alpha_{number}$ and then goes on, far enough for the end of a small window: $y_1$ end\n"),
+        1 => "\n".into(),
+        2 => format!("- item {number} with `code`, $\\beta \\leq 3$ and **bold** words\n"),
+        _ => "Plain words without a value.\n".into(),
+    }).collect()
 }
 
 fn markdown_text() -> String {
