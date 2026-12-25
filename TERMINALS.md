@@ -121,9 +121,13 @@ Real programs depend on the clock, the system and the shell's version. So most c
 
 **To look at early,** because such code usually goes wrong there:
 
-1. A resize while a program prints
-2. Closing a window whose program ignores the hangup
-3. What happens to a terminal when red itself crashes
+Rust red's answers are recorded in `red/terminal/fixtures/programs.jsonl`, with real programs, and area C has to give the same ones:
+
+1. **A resize while a program prints:** after 200 changes of size during 20,000 lines, the program knows the last size, and its exit code arrives. `screens.jsonl` also has a resize in the middle of a word, a color and a title.
+2. **Closing a window whose program ignores the hangup:** it gets 500 ms, then red kills it. So it is with the program in front of a shell. What the user left in the background there, and what ignores the hangup, stays. What an agent's command left behind ends.
+3. **Red itself crashes:** the system hangs up for red, so ordinary programs end. One that ignores the hangup stays, because nobody is left to kill it. The port does the same.
+
+For the third point, **no other program may hold red's side of the terminal.** Otherwise the system sees no hangup, and even ordinary programs stay. So it's closed for every program that red starts, from the moment it's opened. Area C gets a test for that, with a language server started at the same time.
 
 ## 7. The Linux library
 

@@ -1,7 +1,7 @@
 //! Records what red's terminals show and answer, from red's own files. `record-terminals` runs it.
 //!
-//! The program behind a terminal is always a `RemoteProcess`, which red also has. So the recorder decides which bytes
-//! arrive together, sees everything that would go to the program, and starts nothing.
+//! Except in `programs`, the program behind a terminal is a `RemoteProcess`, which red also has. So the recorder decides
+//! which bytes arrive together, sees everything that would go to the program, and starts nothing.
 #![allow(dead_code, unused_imports)] // red's files are complete, and this asks only a part of them
 
 mod cases;
@@ -10,6 +10,7 @@ mod embedded_terminal;
 mod key_cases;
 mod keyboard;
 mod player;
+mod programs;
 mod random;
 mod tab_stops;
 mod theme;
@@ -27,7 +28,9 @@ fn main() {
         ["screens"] => cases::all().iter().for_each(|case| println!("{}", player::play(case))),
         ["keys"] => key_cases::record(),
         ["sgr"] => embedded_terminal::recorder::sgr(),
+        ["programs"] => programs::record(),
+        ["hold", kind] => programs::hold(kind),
         ["check", file] => player::check(file),
-        _ => panic!("screens, keys, sgr or check FILE"),
+        _ => panic!("screens, keys, sgr, programs or check FILE"),
     }
 }
