@@ -2,7 +2,7 @@
 
 On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing yet. The next PR of `phase-7-programs` has the last checks of phase 7.
+**Ready to merge:** PR #19 (`phase-7-programs`), as soon as its CI run is green. It contains `main` at 7f274bb0. On this Mac, `explores.jsonl` sometimes runs out of time under load, with `main` as well. After this PR I plan no more changes in `red/plugin`: Port speed and Port catch-up go on there.
 
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
