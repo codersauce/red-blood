@@ -35,7 +35,7 @@ pub fn tools(root: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("tool_recipes.jsonl"), lines(recorder::recipes()?))?;
     std::fs::write(folder.join("tool_versions.jsonl"), lines(recorder::versions()))?;
     std::fs::write(folder.join("tool_hashes.json"), format!("{}\n", recorder::hashes()?))?;
-    std::fs::write(folder.join("tool_sessions.jsonl"), lines(recorder::sessions()?))?;
+    std::fs::write(folder.join("tool_sessions.jsonl"), lines(recorder::sessions(false)?))?;
     Ok(())
 }
 
