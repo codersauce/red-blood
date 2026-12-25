@@ -1,8 +1,29 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `agents-next` in `~/code/red-port.agents`, on top of `next-pin` de9aa1df. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branches `agents-next` and `agent-pictures` in `~/code/red-port.agents`, on top of `next-pin` 9e4fecad (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing. The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
+**Ready to merge:** nothing yet.
+
+- **W19, second half (`agents-next`, 8cb83c9c):** the jump targets of the inline history. All tests of `red/agent` and `red/editing` pass except one recorded answer, `change_summaries`, where three rows change with the pin. It waits for the new recordings.
+- **W25 and the providers' half of W33 (`agent-pictures`), in progress:** see "Pictures" below.
+- The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
+
+## Pictures (W25 and W33)
+
+| Part | State |
+|---|---|
+| Numbers and files behind `[Image #1]`, also for restored messages | done |
+| Codex gets the files, restored conversations name them, pictures that agents read or made, transcripts without image data | done |
+| Claude gets the image data, scaled down where needed | waits for `red/images`, see below |
+| The text field and the first prompt | done |
+| Reading a picture from the clipboard (macOS and Linux) | done in `pkg/clipboard` |
+| The draft in the text panel, on top of `panel-copies` | in progress |
+| Ctrl-V in the editor, waiting input, small pictures above the draft | open, after `pictures-next` |
+| Pictures in the conversation (W33) | open, after `pictures-next` |
+
+- **`red/images` (agreed with Port syntax):** once `pictures-next` is in `next-pin`, I move `decode`, `wide_png`, `resample` and `DecodedImage` out of `red.editor` into a package of their own, because the providers need them.
+- **Not done yet, and it must not get lost:** `ClaudeSession.start_turn` ignores `Prompt.images`. Nothing fills them so far.
+- **Recordings that change:** four walks of `codex_sessions` (each restored message lists its pictures) and `composers` (one more entry in F1). With the old form, and without the entry, all of them pass.
 
 **What it has:**
 
@@ -41,6 +62,7 @@ The limit is 16 ms. In the last case red searches the whole text for each reques
 Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `STATUS-plugins.md`.
 
 - `red/agent/` and `red/providers/`
+- **For W25:** `red/ui/{draft_images,agent_composer}.blood`, `red/ui/prompt_buffer/buffer.blood` and `red/editing/textarea/area.blood` (two functions each), `pkg/clipboard`, `red/plugin/panel/` (the draft, on top of `panel-copies`), later `red/images` (new)
 - `red/search/`: `ignore`, `walk`, `global_ignore` (new) and `ignore_lines` (new). `red/text/{unicode_utils,indent}.blood`: Rust's `trim` and `lines` for everybody
 - `red/system/{workspace_access,utils}.blood` and `red/system/workspace_paths/agent_files.blood` (new)
 - `red/editing/printed_diff.blood` (new), `red/session/disk.blood`, `red/config/schema/features.blood`: moved a diff and a type to where everybody can use them
