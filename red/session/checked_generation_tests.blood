@@ -123,6 +123,160 @@ test "damage that the stamp doesn't show never replaces the good generation" {
     }
 }
 
+/// A store with two snapshots of the same writer, "first" and "second".
+priv fn write_two(
+    claim: EditorClaim,
+    mut writer: SnapshotWriter,
+    mut revisions: Revisions
+) needs { red.system.file_io.TestFiles } fails { Error } {
+    for text in ["first", "second"] { write_text(claim, mut writer, mut revisions, text, .Periodic)? }
+}
+
+/// While quitting, nobody reads the snapshot back.
+priv fn write_text(
+    claim: EditorClaim,
+    mut writer: SnapshotWriter,
+    mut revisions: Revisions,
+    text: str,
+    reason: Capture
+) needs { red.system.file_io.TestFiles } fails { Error } {
+    let snapshot = folder_snapshot(text)
+    revisions.parts.insert(.Buffer(0), (revisions.parts.get_cloned(.Buffer(0)) ?? 0) + 1)
+    publish_capture(mut writer, claim.directory, mut snapshot, revisions, reason, { _ => () })?
+    if reason != .Quit { let _ = writer.coverage()? }
+}
+
+/// Another letter in the text, so the file has the same length and is still a valid snapshot.
+priv fn change_letter(path: std.path.OsPath, text: str, changed: str) needs {
+    std.sys.Fs, std.r#test.Asserts
+} fails { std.sys.IoError, std.Malformed, Error } {
+    let old = std.text.from_utf8(std.sys.Fs.read_os(path)?)?
+    let new = old.replace(text, changed)
+    assert new.len() == old.len() && new != old
+    assert decode_snapshot(std.bytes.of_str(new))?.buffers[0].contents == changed
+    std.sys.Fs.write_os(path, std.bytes.of_str(new))?
+}
+
+priv fn text_in(claim: EditorClaim, name: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    read_generation(claim.directory, name, .Recover)?.buffers[0].contents.clone()
+}
+
+test "a snapshot that isn't what was written counts as failed, even if it's valid" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let revisions = store_revisions()
+        write_two(claim, mut writer, mut revisions)?
+        write_text(claim, mut writer, mut revisions, "third", .Quit)?
+        change_letter(store.latest_path(), "third", "thisd")?
+
+        assert (try writer.coverage()) is .Err(.Invalid(_))
+        assert !writer.has_snapshot()
+        // It also doesn't get accepted with a second try.
+        assert writer.coverage()?.is_none()
+
+        // The next one has everything, and the damaged one is gone.
+        write_text(claim, mut writer, mut revisions, "fourth", .Periodic)?
+        assert writer.has_snapshot()
+        assert text_in(claim, LATEST)? == "fourth" && text_in(claim, PREVIOUS)? == "second"
+    }
+}
+
+test "a valid snapshot that was damaged later never replaces the previous one" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let revisions = store_revisions()
+        write_two(claim, mut writer, mut revisions)?
+        change_letter(store.latest_path(), "second", "secand")?
+        write_text(claim, mut writer, mut revisions, "third", .Periodic)?
+        assert text_in(claim, LATEST)? == "third" && text_in(claim, PREVIOUS)? == "first"
+
+        // The same, but nobody has read it back before.
+        write_text(claim, mut writer, mut revisions, "fourth", .Quit)?
+        change_letter(store.latest_path(), "fourth", "faurth")?
+        write_text(claim, mut writer, mut revisions, "fifth", .Quit)?
+        assert text_in(claim, LATEST)? == "fifth" && text_in(claim, PREVIOUS)? == "third"
+    }
+}
+
+test "two snapshots in a row while quitting keep the first one as the previous one" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let revisions = store_revisions()
+        write_two(claim, mut writer, mut revisions)?
+        write_text(claim, mut writer, mut revisions, "third", .Quit)?
+        write_text(claim, mut writer, mut revisions, "fourth", .Quit)?
+        assert text_in(claim, LATEST)? == "fourth" && text_in(claim, PREVIOUS)? == "third"
+    }
+}
+
+test "the journal isn't trimmed because of a previous snapshot that was damaged but is valid" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let revisions = store_revisions()
+        write_two(claim, mut writer, mut revisions)?
+        change_letter(store.directory().join_str(PREVIOUS), "first", "fifst")?
+        assert (try writer.coverage()) is .Err(.Invalid(_))
+        // The latest one is good, so this isn't a failed snapshot, and the next one replaces the damaged one.
+        assert writer.has_snapshot()
+        write_text(claim, mut writer, mut revisions, "third", .Periodic)?
+        assert text_in(claim, LATEST)? == "third" && text_in(claim, PREVIOUS)? == "second"
+    }
+}
+
+// After an error behind the rename, latest.json is good, but the writer doesn't know it. On disk that's the same as a
+// good snapshot from somebody else.
+test "a good snapshot that was never confirmed is only passed over for a confirmed one" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = SessionStore.new(std.path.OsPath.from_str(dir.path()))
+        std.sys.Fs.write(dir.join(EDITOR_LOCK)?, [])?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let revisions = store_revisions()
+        write_two(claim, mut writer, mut revisions)?
+        let unknown = folder_snapshot("unknown")
+        unknown.generation = 3
+        std.sys.Fs.write_os(store.latest_path(), encode_snapshot(unknown)?)?
+        write_text(claim, mut writer, mut revisions, "third", .Periodic)?
+        assert text_in(claim, LATEST)? == "third" && text_in(claim, PREVIOUS)? == "first"
+
+        std.sys.Fs.write_os(store.latest_path(), encode_snapshot(unknown)?)?
+        change_letter(store.directory().join_str(PREVIOUS), "first", "fifst")?
+        write_text(claim, mut writer, mut revisions, "fourth", .Quit)?
+        assert text_in(claim, LATEST)? == "fourth" && text_in(claim, PREVIOUS)? == "unknown"
+        // Nobody knows how good that one is, so the journal keeps everything until the next snapshot.
+        assert (try writer.coverage()) is .Err(.Invalid(_)) && writer.has_snapshot()
+        write_text(claim, mut writer, mut revisions, "fifth", .Periodic)?
+        assert text_in(claim, PREVIOUS)? == "fourth"
+    }
+}
+
 test "the journal opens with the writer's facts, but not after the snapshot changed" {
     provide { red.system.file_io.TestFiles } {
         let dir = session_temp()?
