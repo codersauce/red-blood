@@ -78,12 +78,15 @@ priv fn delete_unlocked_session(
     observe(.Claimed)
 
     let path = config_dir.join_str(RETIRED_SESSIONS)
+    let config = open_read_directory(SessionStore.new(config_dir.clone()))?
+    defer close_directory(move config)
     let retired = open_write_directory(SessionStore.new(path.clone()), true)?
     defer close_directory(move retired)
-    let sessions = open_read_directory(SessionStore.new(root.clone()))?
+    let sessions = open_read_directory(SessionStore.new(move root))?
     defer close_directory(move sessions)
     observe(.DirectoryOpened)
-    if shares_folder([config_dir.clone(), move root, move path], rules.rust_folders)? { return false }
+    let ours = [folder_chain(config.directory)?, folder_chain(retired.directory)?, folder_chain(sessions.directory)?]
+    if shares_folder(ours, rules.rust_folders)? { return false }
     if !is_unchanged(directory, candidate, rules.now)? { return false }
     let name = owner.to_str_lossy()
     require_directory_id(sessions, name, candidate.directory_id)?
@@ -91,15 +94,17 @@ priv fn delete_unlocked_session(
     let leaf = "session-$pid-$seed"
     retire_directory(sessions, name, retired, leaf)?
     observe(.Renamed)
-    let moved = config_dir.join_str(RETIRED_SESSIONS).join_str(leaf)
+    let moved = path.join_str(leaf)
     if !((try is_unchanged(directory, candidate, rules.now)) is .Ok(true)) {
         retire_directory(retired, leaf, sessions, name) catch { error => fail retirement_error(moved, error) }
         return false
     }
-    finish_retirement(sessions, retired, leaf, directory, candidate, observe) catch {
-        error => fail retirement_error(moved, error)
-    }
-    true
+    let finished = try finish_retirement(sessions, retired, leaf, directory, candidate, observe)
+    let .Err(error) = finished else { return true }
+    // The latest snapshot goes last of the two, so while there is one, `--resume` can still open the folder.
+    let whole = (try entry_metadata(directory, LATEST)) is .Ok(.Some(_))
+    if whole && (try retire_directory(retired, leaf, sessions, name)).is_ok() { fail error }
+    fail retirement_error(moved, error)
 }
 
 /// While it's held, nobody replaces a snapshot. An old folder may have no file for it.
@@ -119,41 +124,53 @@ priv fn is_unchanged(
     inspect_unlocked_session(directory, candidate.store, now)? is .Some(current) && same_session(candidate, current)
 }
 
-/// Whether one of our folders is one of Rust red's, or lies inside one, or the other way round. Links count as what
-/// they lead to. Folders are compared by identity, because one folder can have several paths.
+/// Whether one of our folders is one of Rust red's, or lies inside one, or the other way round. Ours are the open
+/// folders that get changed, because a path can lead somewhere else a moment later.
 priv fn shares_folder(
-    ours: [std.path.OsPath],
+    ours: [Vec<std.sys.FileId>],
     rust_folders: [std.path.OsPath]
 ) -> bool needs { std.sys.Fs } fails { Error } {
-    let theirs: Vec<std.path.OsPath> = []
+    let paths: Vec<std.path.OsPath> = []
     for folder in rust_folders {
-        theirs.push(folder.clone())
-        theirs.push(folder.join_str("sessions"))
+        paths.push(folder.clone())
+        paths.push(folder.join_str("sessions"))
     }
-    for path in theirs {
+    for path in paths {
         // Only a folder that isn't there at all is no problem. A link that leads nowhere is unclear.
         let found = try std.sys.Fs.stat_os(path)
         if found is .Err(error) && error.kind == .NotFound { continue }
-        let their_chain = folder_chain(path)?
+        let theirs = folder_chain_at(path)?
         for own in ours {
-            let own_chain = folder_chain(own)?
-            if own_chain.contains(their_chain[0]) || their_chain.contains(own_chain[0]) { return true }
+            if own.contains(theirs[0]) || theirs.contains(own[0]) { return true }
         }
     }
     false
 }
 
-/// The folder itself, and then each one above it.
-priv fn folder_chain(path: std.path.OsPath) -> Vec<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
-    let .Ok(text) = try path.to_str() else { fail .Invalid("a folder of red isn't UTF-8") }
-    let folder = std.sys.Fs.resolve(text) catch { error => fail .Io(error) }
+/// The folder that a path leads to, and then each one above that. The system follows links before it goes up.
+priv fn folder_chain_at(path: std.path.OsPath) -> Vec<std.sys.FileId> needs { std.sys.Fs } fails { Error } {
     let chain: Vec<std.sys.FileId> = []
+    let current = path.clone()
     loop {
-        let found = std.sys.Fs.stat(folder) catch { error => fail .Io(error) }
+        let found = std.sys.Fs.stat_follow_os(current) catch { error => fail .Io(error) }
         let .Some(id) = found.file_id() else { fail .Unsupported("unknown file identity") }
+        if !chain.is_empty() && chain[chain.len() - 1] == id { return move chain }
         chain.push(id)
-        let .Ok(parent) = try std.path.parent(folder) else { return move chain }
-        if parent == folder || parent.is_empty() { return move chain }
-        folder = move parent
+        current = current.join_str("..")
+    }
+}
+
+/// The same for an open folder. The root is its own parent.
+priv fn folder_chain(folder: std.os.Fd) -> Vec<std.sys.FileId> needs { std.os.Libc } fails { Error } {
+    let dir = std.os.DirFd.from_raw(folder.borrow().raw_fd())
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    let chain: Vec<std.sys.FileId> = []
+    let path = "."
+    loop {
+        let st = dir.fstatat_bytes(path, 0) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, path)) }
+        let .Some(id) = std.sys.stat_meta(st).file_id() else { fail .Unsupported("unknown file identity") }
+        if !chain.is_empty() && chain[chain.len() - 1] == id { return move chain }
+        chain.push(id)
+        path.push("/..")
     }
 }
