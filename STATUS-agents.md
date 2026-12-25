@@ -11,7 +11,9 @@ On branch `phase-10-rest` in `~/code/red-port.agents`, on top of `train` (824be6
 - **On this Mac:** `check`, `lint` and the tests of the changed files. The recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26` now, because its last check compiles the whole editor.
 - **`blood test --dev`** made no difference for a single small file: 63 seconds, and 62 for the optimized build. I'll measure it again with bigger ones.
 
-**Next:** a check of ignore rules with braces, which Port syntax found `walk` reads differently. Then the annotations, saving and restoring conversations, language servers for agents, the preview of what an agent looks at, and the rest of `red/editor/inline`.
+**Prepared for the next PR, on `phase-10-ignore-rules`:** ignore files keep the same files from agents as in Rust red. Port syntax found that Blood's `walk` reads some rules differently, such as braces with a slash, `private\/` or a broken `[`. A new recording has 1,647 projects and 22 paths each. The port differed for 3,225 of 36,234 answers, 2,892 of them showing a file that Rust red hides. Now none does. The matcher is Port syntax's, moved to `red/search/exclusions.blood`. Once PR 14 is on `main`, Copilot uses it from there, and its tests move along.
+
+**Next:** the annotations, saving and restoring conversations, language servers for agents, the preview of what an agent looks at, and the rest of `red/editor/inline`.
 
 **Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Each push to an open PR starts a run that costs money, so I collect commits and plan with three runs a day. `gitleaks` checks the new commits before every push, and no push is forced.
 
@@ -112,6 +114,8 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 ## Differences from Rust red that stay
 
 All small, and found by the review of the tools:
+
+- Project search, the file picker and an agent's `list_files` and `search_files` still read ignore files with `walk`. It only matters for rules that Git doesn't know either, such as braces.
 
 - An ignore file over 4 MiB is left out. Rust red reads it.
 - A JSON object in a tool's answer has its fields in the order they're written. Rust red sorts them.
