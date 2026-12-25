@@ -115,6 +115,7 @@ The other sessions may keep working in `red/editor`. I resolve the conflicts whe
 
 ## Decided overnight
 
+- **Exclude lists and Git are checked more strictly than in Rust red** (f47b5bf4): the real place of a folder counts too, and a relative path in a `.git` file always starts at the checkout. Following Rust would copy two gaps in a safety rule, see `BUGS.md`.
 On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
 
 - **After `O` or Enter below a partly scrolled line, the port shows the first line from its start.** Rust red keeps the old offset and starts the first line in its middle (`BUGS.md`). Following it would copy a drawing bug. Text and cursor are the same. The port has done this since 3b, so there is no commit of its own.
