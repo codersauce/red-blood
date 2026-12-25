@@ -30,8 +30,11 @@ priv enum TranscriptProblem {
     Other(str)
 }
 
+/// How much of a conversation red reads, without its image data.
 priv const MAX_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024
-priv const TRANSCRIPT_CHUNK_BYTES: u64 = 64 * 1024
+/// How much of a file red looks at to find that.
+priv const MAX_TRANSCRIPT_FILE: u64 = 64 * 1024 * 1024
+priv const TRANSCRIPT_CHUNK_BYTES: u64 = 256 * 1024
 /// Claude cuts longer names of project folders, and adds something of its own.
 priv const MAX_PROJECT_KEY: u64 = 200
 
@@ -135,14 +138,17 @@ priv fn first_prompt(
 ) -> str needs { std.sys.Fs } fails { TranscriptProblem } {
     let bytes = std.bytes.Bytes.new()
     let start: u64 = 0
+    // A picture makes a line long, so don't look through its beginning again for every chunk.
+    let searched: u64 = 0
     let at_end = false
     while !at_end {
-        let room = std.num.min(TRANSCRIPT_CHUNK_BYTES, MAX_TRANSCRIPT_BYTES - bytes.len())
+        let room = std.num.min(TRANSCRIPT_CHUNK_BYTES, MAX_TRANSCRIPT_FILE - bytes.len())
         let count = std.sys.Fs.read_at(file, bytes.len(), room, mut bytes) catch { error => fail unreadable(error) }
         at_end = count == 0
-        while next_line_end(bytes, start, at_end) is .Some(end) {
+        while next_line_end(bytes, searched, at_end) is .Some(end) {
             let line = bytes.view_of()[start..end]
             start = end + 1
+            searched = start
             let .Ok(entry) = try std.json.Value.parse_bytes(line) else { continue }
             if text_at(entry, "type") != .Some("user") || is_aside(entry) { continue }
             if !belongs_to(entry, root, id) {
@@ -151,6 +157,7 @@ priv fn first_prompt(
             let prompt = message_text(value_or_null(entry, "message/content"))
             return red.agent.plain_label(red.agent.typed_prompt(prompt), 100)
         }
+        searched = bytes.len()
     }
     fail .Other("Claude transcript has no user turn")
 }
@@ -172,18 +179,6 @@ priv fn belongs_to(entry: std.json.Value, root: std.path.OsPath, id: str) -> boo
         && text_at(entry, "cwd") is .Some(cwd) && red.system.utils.same_path(std.path.OsPath.from_str(cwd), root)
 }
 
-/// The text of a message, without what Claude attached to it.
-priv fn message_text(content: std.json.Value) -> str {
-    if content.as_str() is .Some(text) { return text }
-    let parts: Vec<str> = []
-    if content is .List(blocks) {
-        for block in blocks.view_of() {
-            if text_at(block, "type") == .Some("text") && text_at(block, "text") is .Some(text) { parts.push(text) }
-        }
-    }
-    std.text.join(parts, "\n")
-}
-
 /// What the user and Claude said in a conversation. Only the end of a long one.
 priv fn read_transcript(
     place: TranscriptPlace
@@ -197,64 +192,104 @@ priv fn read_transcript(
 priv fn read_turns(
     file: std.os.Fd, root: std.path.OsPath, id: str
 ) -> red.agent.RestoredHistory needs { std.sys.Fs } fails { TranscriptProblem } {
-    let size = (std.sys.Fs.stat_fd(file) catch { error => fail unreadable(error) }).len
-    let history = red.agent.RestoredHistory { truncated: size > MAX_TRANSCRIPT_BYTES }
-    let bytes = read_from(file, size.saturating_sub(MAX_TRANSCRIPT_BYTES))?
+    let (bytes, truncated) = read_end(file)?
+    let history = red.agent.RestoredHistory { truncated }
+    let asked: Map<str, red.agent.RestoredItem> = Map.new()
     let start: u64 = 0
     // The first line of a cut transcript is only a part.
-    if history.truncated { start = (next_line_end(bytes, 0, true) ?? 0) + 1 }
+    if truncated { start = (next_line_end(bytes, 0, true) ?? 0) + 1 }
     while next_line_end(bytes, start, true) is .Some(end) {
         let line = bytes.view_of()[start..end]
         start = end + 1
         if line.is_empty() { continue }
         match (try std.json.Value.parse_bytes(line)) {
-            .Ok(entry) => add_entry(mut history, entry, root, id)?,
+            .Ok(entry) => add_entry(mut history, mut asked, entry, root, id)?,
             .Err(_) => history.truncated = true,
         }
     }
     history
 }
 
-/// Up to the limit from this place.
-priv fn read_from(
-    file: std.os.Fd, start: u64
-) -> std.bytes.Bytes needs { std.sys.Fs } fails { TranscriptProblem } {
+/// The end of a transcript without image data, and whether its start is missing.
+priv fn read_end(
+    file: std.os.Fd
+) -> (std.bytes.Bytes, bool) needs { std.sys.Fs } fails { TranscriptProblem } {
+    let size = (std.sys.Fs.stat_fd(file) catch { error => fail unreadable(error) }).len
+    let truncated = size > MAX_TRANSCRIPT_FILE
+    let from = size.saturating_sub(MAX_TRANSCRIPT_FILE)
+    let read: u64 = 0
+    let filter = WithoutImageData.default()
     let bytes = std.bytes.Bytes.new()
-    while bytes.len() < MAX_TRANSCRIPT_BYTES {
-        let room = std.num.min(TRANSCRIPT_CHUNK_BYTES, MAX_TRANSCRIPT_BYTES - bytes.len())
-        let count = std.sys.Fs.read_at(file, start + bytes.len(), room, mut bytes) catch {
-            error => fail unreadable(error)
-        }
+    let chunk = std.bytes.Bytes.new()
+    while read < MAX_TRANSCRIPT_FILE {
+        chunk.clear()
+        let room = std.num.min(TRANSCRIPT_CHUNK_BYTES, MAX_TRANSCRIPT_FILE - read)
+        let count = std.sys.Fs.read_at(file, from + read, room, mut chunk) catch { error => fail unreadable(error) }
         if count == 0 { break }
+        read += count
+        copy_without_images(mut filter, chunk.view_of(), mut bytes)
+        // Cut rarely, so that moving the rest to the front stays cheap.
+        if bytes.len() > 2 * MAX_TRANSCRIPT_BYTES {
+            bytes = last_bytes(bytes, MAX_TRANSCRIPT_BYTES)
+            truncated = true
+        }
     }
-    bytes
+    if bytes.len() > MAX_TRANSCRIPT_BYTES { return (last_bytes(bytes, MAX_TRANSCRIPT_BYTES), true) }
+    (bytes, truncated)
 }
 
+priv fn last_bytes(bytes: std.bytes.Bytes, count: u64) -> std.bytes.Bytes {
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(bytes.view_of()[bytes.len() - count..])
+    kept
+}
+
+/// `asked` has the pictures that Claude wanted to read, until the result says that it could.
 priv fn add_entry(
-    mut history: red.agent.RestoredHistory, entry: std.json.Value, root: std.path.OsPath, id: str
+    mut history: red.agent.RestoredHistory, mut asked: Map<str, red.agent.RestoredItem>, entry: std.json.Value,
+    root: std.path.OsPath, id: str
 ) fails { TranscriptProblem } {
     let kind = text_at(entry, "type") ?? ""
     if !(kind is "user" | "assistant") || is_aside(entry) { return }
     if !belongs_to(entry, root, id) { fail .Other("Claude transcript contains another conversation") }
     let content = value_or_null(entry, "message/content")
     let name = text_at(entry, "uuid")
-    let text = message_text(content)
     if kind == "assistant" {
-        if text.is_empty() || history.turns.is_empty() { return }
-        history.turns[history.turns.len() - 1].items.push(.Agent { id: name, text })
+        if !history.turns.is_empty() { add_answer(mut history, mut asked, name, content) }
         return
     }
-    if has_tool_result(content) || text.starts_with("[Request interrupted by user") { return }
+    let results = blocks_of(content, "tool_result")
+    if !results.is_empty() { return add_read_pictures(mut history, mut asked, results) }
+    let text = message_text(content)
+    if text.starts_with("[Request interrupted by user") { return }
     let typed = red.agent.typed_prompt(text)
     history.turns.push(red.agent.RestoredTurn {
-        id: name.clone(), items: [.User { id: name, text: .Some(move typed) }]
+        id: name.clone(), items: [.User { id: name, text: .Some(move typed), images: image_files(content) }]
     })
 }
 
-priv fn has_tool_result(content: std.json.Value) -> bool {
-    let .List(blocks) = content else { return false }
-    for block in blocks.view_of() { if text_at(block, "type") == .Some("tool_result") { return true } }
-    false
+priv fn add_answer(
+    mut history: red.agent.RestoredHistory, mut asked: Map<str, red.agent.RestoredItem>, name: Option<str>,
+    content: std.json.Value
+) {
+    for call in blocks_of(content, "tool_use") {
+        if text_at(call, "name") != .Some("Read") { continue }
+        let .Some(call_id) = text_at(call, "id") else { continue }
+        let .Some(path) = picture_read(value_or_null(call, "input")) else { continue }
+        asked.insert(call_id, .Agent { id: name.clone(), text: red.agent.image_markdown(path) })
+    }
+    let text = message_text(content)
+    if !text.is_empty() { history.turns[history.turns.len() - 1].items.push(.Agent { id: name.clone(), text }) }
+}
+
+priv fn add_read_pictures(
+    mut history: red.agent.RestoredHistory, mut asked: Map<str, red.agent.RestoredItem>, results: [std.json.Value]
+) {
+    for result in results {
+        let picture = asked.remove(text_at(result, "tool_use_id") ?? "")
+        if flag_at(result, "is_error") == .Some(true) || history.turns.is_empty() { continue }
+        if move picture is .Some(item) { history.turns[history.turns.len() - 1].items.push(item.clone()) }
+    }
 }
 
 /// The last turn, for the session picker.

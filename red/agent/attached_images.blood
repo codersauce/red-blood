@@ -1,0 +1,255 @@
+// Images in a message to an agent. From src/agent_images.rs.
+//
+// The text of a message is the only truth: it names an image as `[Image #1]`, and the number leads to a file. Drafts,
+// queued messages and messages that come back after an agent was lost therefore keep their images as plain text.
+namespace red.agent
+
+priv const IMAGE_PREFIX: str = "[Image #"
+/// How many numbers a restored conversation may skip at once.
+priv const MAX_IMAGE_GAP: u64 = 100
+
+/// The files behind the image numbers. A number never changes its file, so a message that waits in a queue can't end up
+/// with another picture.
+@derive(Default, Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct AttachedImages {
+    /// Image 1 comes first. A number without a file stays without one.
+    priv files: Vec<Option<str>>
+}
+
+@derive(Eq, Show)
+pub struct AttachedImage {
+    pub number: u64
+    pub file: str
+}
+
+/// Bytes of a text.
+@derive(Copy, Eq, Show)
+pub struct ImageSpan {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy)
+priv struct ImageReference {
+    priv number: u64
+    priv span: ImageSpan
+}
+
+priv fn image_name(number: u64) -> str { "$IMAGE_PREFIX$number]" }
+
+/// Returns the reference to put into the text. A file that is already attached keeps its number.
+pub fn AttachedImages.attach(mut images: AttachedImages, file: str) -> str {
+    for i in 0..images.files.len() {
+        if is_file(images.files[i], file) { return image_name(i + 1) }
+    }
+    images.files.push(.Some(file.clone()))
+    image_name(images.files.len())
+}
+
+/// The images that `text` refers to, each once, in the order of the text.
+pub fn AttachedImages.in_text(images: AttachedImages, text: str) -> Vec<AttachedImage> {
+    let found: Vec<AttachedImage> = []
+    for reference in image_references(text) {
+        let .Some(file) = images.file(reference.number) else { continue }
+        if (found.any { image => image.number == reference.number }) { continue }
+        found.push(AttachedImage { number: reference.number, file: file.clone() })
+    }
+    found
+}
+
+/// The reference around the character at `span`, which goes as a whole.
+pub fn AttachedImages.reference_at(images: AttachedImages, text: str, span: ImageSpan) -> Option<ImageSpan> {
+    for found in images.known_references(text) {
+        if overlaps(found, span) { return .Some(found) }
+    }
+    .None
+}
+
+/// What is left of references that an edit deleted only in part, as a part of `after`.
+pub fn AttachedImages.leftovers(images: AttachedImages, before: str, after: str) -> Option<ImageSpan> {
+    let first: Option<ImageSpan> = .None
+    let known = images.known_references(before)
+    // Between two references that begin alike, one text can come from several deletions. If one of them deletes only
+    // whole references, that is what the user did.
+    for deleted in deleted_spans(before, after) {
+        let left = ImageSpan { start: deleted.start, end: deleted.start }
+        for found in known {
+            if !overlaps(found, deleted) { continue }
+            left.start = std.num.min(left.start, found.start)
+            left.end += found.end.saturating_sub(deleted.end)
+        }
+        if left.start == left.end { return .None }
+        if first.is_none() { first = .Some(left) }
+    }
+    first
+}
+
+priv fn overlaps(one: ImageSpan, other: ImageSpan) -> bool { one.start < other.end && other.start < one.end }
+
+priv fn AttachedImages.known_references(images: AttachedImages, text: str) -> Vec<ImageSpan> {
+    [reference.span for reference in image_references(text) if images.file(reference.number).is_some()]
+}
+
+pub fn AttachedImages.is_empty(images: AttachedImages) -> bool { images.files.is_empty() }
+
+pub fn AttachedImages.has_file(images: AttachedImages, file: str) -> bool {
+    images.files.any { known => is_file(known, file) }
+}
+
+priv fn is_file(known: Option<str>, file: str) -> bool { known is .Some(path) && path == file }
+
+priv fn AttachedImages.file(images: AttachedImages, number: u64) -> Option<str> {
+    if number == 0 { return .None }
+    images.files.get_cloned(number - 1) ?? .None
+}
+
+/// Takes in the files of a message from an earlier session and returns its text. Its images keep their numbers, unless
+/// those already mean another file. `files` are in the order in which the text names them.
+pub fn AttachedImages.adopt(mut images: AttachedImages, text: str, files: [str]) -> str {
+    let references = image_references(text)
+    let numbers: Vec<u64> = []
+    for reference in references {
+        if !numbers.contains(reference.number) { numbers.push(reference.number) }
+    }
+    // With fewer files than names, nobody can tell which names had one.
+    let named: u64 = if files.len() >= numbers.len() { numbers.len() } else { 0 }
+    let order: Vec<(u64, u64)> = [(numbers[i], i) for i in 0..numbers.len()]
+    // From low to high, so that each finds its own number free.
+    order.sort()
+    let names: Map<u64, str> = Map.new()
+    for (number, i) in order {
+        let name = if i < named { images.adopt_as(number, files[i]) } else { images.adopt_without_file(number) }
+        names.insert(number, name)
+    }
+
+    let adopted = ""
+    let copied: u64 = 0
+    for reference in references {
+        adopted.push(text[copied..reference.span.start])
+        adopted.push(names.get_cloned(reference.number) ?? "")
+        copied = reference.span.end
+    }
+    adopted.push(text[copied..])
+    // Other programs send images that the text doesn't name.
+    for file in files[named..] {
+        if !adopted.is_empty() { adopted.push(" ") }
+        adopted.push(images.attach(file))
+    }
+    adopted
+}
+
+/// Keeps the numbers that a sent message names without a file away from later images.
+pub fn AttachedImages.settle(mut images: AttachedImages, text: str) {
+    for reference in image_references(text) {
+        if images.is_unused(reference.number) { images.fill_up_to(reference.number) }
+    }
+}
+
+priv fn AttachedImages.adopt_as(mut images: AttachedImages, number: u64, file: str) -> str {
+    if is_file(images.file(number), file) { return image_name(number) }
+    if images.is_unused(number) && !images.has_file(file) {
+        images.fill_up_to(number)
+        images.files[number - 1] = .Some(file.clone())
+        return image_name(number)
+    }
+    images.attach(file)
+}
+
+/// A name that finds no picture, now or later.
+priv fn AttachedImages.adopt_without_file(mut images: AttachedImages, number: u64) -> str {
+    if images.is_unused(number) {
+        images.fill_up_to(number)
+    } else if images.file(number).is_some() {
+        images.files.push(.None)
+        return image_name(images.files.len())
+    }
+    image_name(number)
+}
+
+priv fn AttachedImages.fill_up_to(mut images: AttachedImages, number: u64) {
+    for _ in images.files.len()..number { images.files.push(.None) }
+}
+
+/// Whether `number` is beyond the others, which may belong to a name without a file. One that someone typed can be far
+/// beyond any real one.
+priv fn AttachedImages.is_unused(images: AttachedImages, number: u64) -> bool {
+    let beyond = number.saturating_sub(images.files.len())
+    beyond >= 1 && beyond <= MAX_IMAGE_GAP
+}
+
+/// The parts of `before` that can be missing in `after`, if nothing else changed.
+priv fn deleted_spans(before: str, after: str) -> Vec<ImageSpan> {
+    if before.len() <= after.len() { return [] }
+    let length = before.len() - after.len()
+    let same_start: u64 = 0
+    while same_start < after.len() && before.byte(same_start) == after.byte(same_start) { same_start += 1 }
+    let same_end: u64 = 0
+    while same_end < after.len()
+        && before.byte(before.len() - 1 - same_end) == after.byte(after.len() - 1 - same_end) { same_end += 1 }
+    [
+        ImageSpan { start, end: start + length } for start in after.len() - same_end..same_start + 1
+        if before.is_char_boundary(start) && before.is_char_boundary(start + length)
+    ]
+}
+
+priv fn image_references(text: str) -> Vec<ImageReference> {
+    let found: Vec<ImageReference> = []
+    let from: u64 = 0
+    while (try text.find_from(IMAGE_PREFIX, from)) is .Ok(start) {
+        from = start + IMAGE_PREFIX.len()
+        let .Ok(end) = try text.find_from("]", from) else { break }
+        let .Some(number) = image_number(text[from..end]) else { continue }
+        found.push(ImageReference { number, span: ImageSpan { start, end: end + 1 } })
+    }
+    found
+}
+
+priv fn image_number(digits: str) -> Option<u64> {
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { return .None }
+    }
+    .Some(std.num.parse_u64(digits) ?? return .None)
+}
+
+/// Whether red can show a file, by its name.
+pub fn is_image_name(path: str) -> bool {
+    let .Some(extension) = std.path.OsPath.from_str(path).extension() else { return false }
+    let known = std.text.ascii_lower_str(std.text.from_utf8_lossy(extension))
+    known == "png" || known == "jpg" || known == "jpeg" || known == "gif"
+}
+
+priv const HEX_DIGITS: str = "0123456789ABCDEF"
+
+/// Markdown that shows an image file in a conversation.
+pub fn image_markdown(path: str) -> str {
+    let words = ""
+    for c in file_name(path).chars() {
+        let character = one_character(if is_control(c) { ' ' } else { c })
+        if "\\`*_~[]<&!".contains(character) { words.push("\\") }
+        words.push(character)
+    }
+    let target = ""
+    for c in path.chars() {
+        let character = one_character(c)
+        if !is_control(c) && !"%<>\\&".contains(character) {
+            target.push(character)
+            continue
+        }
+        for i in 0..character.len() {
+            let byte = character.byte(i).to_u64()
+            target.push("%${HEX_DIGITS[byte / 16..byte / 16 + 1]}${HEX_DIGITS[byte % 16..byte % 16 + 1]}")
+        }
+    }
+    "![$words](<$target>)"
+}
+
+priv fn file_name(path: str) -> str {
+    if std.path.OsPath.from_str(path).file_name() is .Some(name) { std.text.from_utf8_lossy(name) } else { "" }
+}
+
+priv fn one_character(c: u32) -> str {
+    let text = ""
+    text.push_char(std.text.Char(c))
+    text
+}
