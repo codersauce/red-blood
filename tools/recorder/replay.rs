@@ -108,6 +108,7 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         // Reading a config adds the built-in servers again, also those that the test left out.
         config.lsp.servers.retain(|name, _| servers.contains_key(name));
     }
+    config.package_language_ids.extend(start.package_languages.iter().cloned());
     let theme = match &start.theme {
         Some(theme) if theme.get("tokenColors").is_some() => red::theme::recorder::parse(&theme.to_string())?,
         Some(theme) => serde_json::from_value(theme.clone())?,

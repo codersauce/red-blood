@@ -70,7 +70,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 
 ## What I need from others
 
-- **`red --agent-check` needs a hook-up in files of the first session.** The command is finished in `red/cli/agent_check.blood`. `red/cli.blood` has to accept `--agent-check` and `--strict` (which needs the first) and take the first out of `deferred_flag`. `red/utilities.blood` then calls `red.cli.agent_check.run(config, strict)` with the user's own config, and refuses one with problems: "configuration validation failed:" and a line for each. That's `src/main.rs:221`. A closed pipe comes back as `IoError`, for the same message as in `write_stdout`. The four tests in `.rust/red/tests/agent_check.rs` can run then.
+- **`red --agent-check` is connected (4e2e5ad1, by the first session).** Of its four tests in Rust, the ones for Claude and for a missing theme aren't compared yet. They start the finished program, so I add all four to `tools/check-editor` later.
 - **`red/session/generation.blood` has its own copy of the inline history's types,** only to check them. Its comment says it waits for `red/agent`. Once part 5 is merged, those types can go.
 - **`red/plugin/host/agent.blood` has the queries for models and sessions.** They belong to `red/agent`, and `red/plugin` can use them from there.
 

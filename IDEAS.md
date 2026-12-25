@@ -76,6 +76,15 @@ You want this one, later, as a change of its own in red.
 - **Effort:** small. The program service already knows both.
 - **My advice:** yes, it helps whoever writes such a plugin.
 
+## Type on while a formatter outside of red works
+
+- **Where:** `red/editor/save/formatter.blood`
+- **Today:** a save waits for Prettier and the like, as in Rust red. Until the program ends, red shows nothing and takes no keys, for up to 30 seconds if it hangs.
+- **Simpler:** nothing gets simpler. The save could wait in the background, as it already does for language servers.
+- **Could break:** macros and `:wqa` go on with the formatted text, and that's recorded. They'd still have to wait.
+- **Effort:** medium.
+- **My advice:** yes, but after the port.
+
 ## Small helpers that exist several times
 
 - **Where:** `red/lsp`, `red/plugin/rpc`, `red/editor/shell_command`, `red/syntax/formatter`, `red/language/language_tools/store`, `red/theme/vscode/decode`
