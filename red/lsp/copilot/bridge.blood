@@ -99,14 +99,19 @@ priv const BRIDGE_CAPACITY: u64 = 32
 /// Allow one maximum LSP body plus its header in the child mailbox.
 priv const PROVIDER_QUEUE_BYTES: u64 = 16 * 1024 * 1024 + 16 * 1024
 
-// walk/glob.blood leaves oversized brace expansions literal. A literal
-// fallback could silently admit a document that the glob would exclude.
-priv const MAX_BRACE_PASSES: u64 = 32
-priv const MAX_BRACE_VARIANTS: u64 = 256
-priv const MAX_BRACE_BYTES: u64 = 65_536
+/// What the first look at the bridge needs to start the provider.
+priv struct Launch {
+    priv config: Config
+    priv root: std.path.OsPath
+    priv root_uri: str
+    priv process_id: u64
+    priv version: str
+}
 
 /// A dirty empty desired slot cancels the previous completion.
 pub struct Bridge {
+    /// Gone once the provider runs.
+    priv launch: Option<Launch>
     priv protocol: Protocol
     priv desired: Option<CompletionRequest>
     priv dirty: bool
@@ -148,28 +153,23 @@ pub fn Config.allows(
     let canonical = existing_directory(root) ?? return false
     let lexical_root = normalized_document_path(root) ?? return false
     let lexical_path = normalized_document_path(path) ?? return false
-    let rules = walk.Ignore.empty()
-    for pattern in config.excluded_patterns {
-        let line: view str = if pattern.ends_with("\\ ") { pattern } else { pattern.trim_end_view() }
-        if !valid_exclusion(line) { return false }
-        rules.add("", line)
-    }
-    if !allowed_name(rules, lexical_root, lexical_path) { return false }
+    let exclusions = parse_exclusions(config.excluded_patterns) ?? return false
+    if !allowed_name(exclusions, lexical_root, lexical_path) { return false }
 
     // A harmless-looking link must not bypass confinement or exclusions.
     let resolved = resolved_document_path(path) ?? return false
-    allowed_name(rules, canonical, resolved)
+    allowed_name(exclusions, canonical, resolved)
 }
 
-/// Reserve a child mailbox. Spawn and initialize failures arrive as Stopped.
-pub fn Bridge.start(
-    config: Config,
-    root: std.path.OsPath,
+/// Starts nothing yet. Requests and controls can wait here until the first poll.
+pub fn Bridge.new(
+    move config: Config,
+    move root: std.path.OsPath,
     root_uri: str,
     process_id: u64,
     version: str
-) -> Bridge needs { red.lsp.ServerPrograms, std.sys.Clock } {
-    let bridge = Bridge {
+) -> Bridge {
+    Bridge {
         protocol: Protocol {
             program: .None, sequence: red.system.json_rpc.Sequence.new(),
             pending: red.system.json_rpc.Waiting.new(), completion: .None, document: .None,
@@ -178,19 +178,22 @@ pub fn Bridge.start(
         },
         desired: .None, dirty: false, controls: [], deferred_controls: [], events: [],
         command: config.command.clone(), initialized: false, stopped: false,
+        launch: .Some(Launch { config: move config, root: move root, root_uri: root_uri.clone(), process_id, version: version.clone() }),
     }
-    let spec = provider_spec(config, root)
+}
+
+/// Reserve a child mailbox. Spawn and initialize failures arrive as Stopped.
+priv fn open(mut bridge: Bridge, launch: Launch, now: u64) needs { red.lsp.ServerPrograms } {
+    let spec = provider_spec(launch.config, launch.root)
     match (try red.lsp.ServerPrograms.start(move spec, red.system.json_rpc.COPILOT)) {
-        .Err(error) => stopped(mut bridge, launch_error(config.command, error)),
+        .Err(error) => stopped(mut bridge, launch_error(launch.config.command, error)),
         .Ok(program) => {
             bridge.protocol.program = .Some(program)
-            let now = std.sys.Clock.now()
-            initialize(mut bridge.protocol, root, root_uri, process_id, version, now) catch {
+            initialize(mut bridge.protocol, launch.root, launch.root_uri, launch.process_id, launch.version, now) catch {
                 error => stopped(mut bridge, move error)
             }
         },
     }
-    move bridge
 }
 
 /// Replace one local slot after the privacy check. Never write to stdin.
@@ -220,6 +223,7 @@ pub fn Bridge.poll(
     mut turn: red.lsp.Turn
 ) -> Option<Event> needs { red.lsp.ServerPrograms, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    if bridge.launch.take() is .Some(launch) { open(mut bridge, launch, now) }
     while turn.remaining > 0 && !bridge.stopped && bridge.events.len() < BRIDGE_CAPACITY {
         // Reserve the last credit for an editor outcome, even on busy pipes.
         if turn.remaining == 1 && !bridge.events.is_empty() { break }
@@ -244,6 +248,9 @@ pub fn Bridge.poll(
     if turn.remaining == 0 || bridge.events.len() > 1 { turn.again = true }
     (try bridge.events.remove(0)).ok()
 }
+
+/// None before the first poll, and once the provider has ended.
+pub fn Bridge.program(bridge: Bridge) -> Option<red.lsp.Program> { bridge.protocol.program }
 
 /// Release the child mailbox. The program service stops the group without a join.
 pub fn Bridge.stop(move bridge: Bridge) needs { red.lsp.ServerPrograms } {
@@ -396,8 +403,7 @@ priv fn resolved_document_path(path: std.path.OsPath) -> Option<std.path.OsPath>
     .Some(std.path.OsPath.from_str(std.sys.Fs.resolve(name) ?? return .None))
 }
 
-// The first explicit match wins while walking up, even a negated rule.
-priv fn allowed_name(rules: walk.Ignore, root: std.path.OsPath, path: std.path.OsPath) -> bool {
+priv fn allowed_name(exclusions: Exclusions, root: std.path.OsPath, path: std.path.OsPath) -> bool {
     let bytes = path.view_of()
     if !bytes.starts_with(root.view_of()) { return false }
     let start = root.len()
@@ -405,67 +411,7 @@ priv fn allowed_name(rules: walk.Ignore, root: std.path.OsPath, path: std.path.O
         if bytes[start] != '/' { return false }
         start += 1
     }
-    let relative = bytes[start..]
-    let end = relative.len()
-    let kind = walk.EntryKind.File
-    loop {
-        if rules.verdict_bytes(relative[..end], kind) is .Some(ignored) { return !ignored }
-        let .Some(slash) = std.bytes.rfind_byte(relative[..end], '/') else { return true }
-        end = slash
-        kind = .Dir
-    }
-}
-
-// walk accepts unfinished classes as literals and skips dangling escapes.
-// GitignoreBuilder rejects the entire set if any one glob fails to compile.
-priv fn valid_exclusion(pattern: str) -> bool {
-    if pattern.contains("\n") { return false }
-    if pattern.starts_with("#") { return true }
-    let groups: Vec<u64> = []
-    let passes: u64 = 0
-    let variants: u64 = 1
-    let chars = pattern.chars()
-    while chars.next() is .Some(c) {
-        match c {
-            '\\' => if chars.next().is_none() { return false },
-            '[' => if !valid_class(mut chars) { return false },
-            '{' => {
-                passes += 1
-                if passes > MAX_BRACE_PASSES { return false }
-                groups.push(1)
-            },
-            ',' => if !groups.is_empty() {
-                let last = groups.len() - 1
-                groups[last] += 1
-            },
-            '}' => {
-                let alternatives = groups.pop() ?? return false
-                // Bound every expansion pass, including nested alternatives.
-                variants = variants.saturating_mul(alternatives)
-                if variants > MAX_BRACE_VARIANTS || pattern.len() > MAX_BRACE_BYTES / variants {
-                    return false
-                }
-            },
-            _ => (),
-        }
-    }
-    groups.is_empty()
-}
-
-// A leading ']' is literal, including after the optional negation.
-priv fn valid_class(mut chars: std.text.Chars) -> bool {
-    let .Some(first) = chars.next() else { return false }
-    let start = if first is '!' | '^' { chars.next() ?? return false } else { first }
-    while chars.next() is .Some(c) {
-        if c == ']' { return true }
-        if c == '-' {
-            let .Some(end) = chars.next() else { return false }
-            if end == ']' { return true }
-            if end < start { return false }
-            start = end
-        } else { start = c }
-    }
-    false
+    !excludes(exclusions, bytes[start..])
 }
 
 // Share the client's OS diagnostics, including platform-specific signal names.

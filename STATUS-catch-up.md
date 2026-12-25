@@ -2,7 +2,7 @@
 
 On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing yet. `audit-core-4` holds `audit-core-7` as well, so both come in one PR once Ada has reviewed how `preferences.json` is saved. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
+**Ready to merge:** `audit-core-4`, with `audit-core-7` in it and `main` (410e94ae) merged. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
 
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
@@ -38,7 +38,7 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **On `audit-core-4`: W20 and W5.** `preferences.json` has the lock of Rust red, and only the saver's thread writes it. Each save carries a copy of the window's preferences and of what the file got last, so a failed one is part of the next. `red/StorageSet` and `red/StorageDelete` get their answer after the write. In a real terminal, a `kill -9` right after the answer lost nothing. As in the newer Rust red, values of other windows that a save finds in the file don't get into this window's copy.
 
-**On `audit-core-8`: W21,** a new client gets the detached editor right after the last one has left. It still needs `tools/check-sessions` and Ada's review. Then W22, agreed with the first session.
+**On `audit-core-8`: W21,** a new client gets the detached editor right after the last one has left. `tools/check-sessions` passes. Ada's review found three cases that I'm repairing: two clients that wait and one of them leaves, a client that comes while the editor quits, and the limit of connections. Then W22, agreed with the first session.
 
 **Merged:** PR 4, PR 6, PR 7 and PR 13.
 
