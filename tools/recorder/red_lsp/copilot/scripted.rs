@@ -32,7 +32,7 @@ pub(in crate::copilot) fn start(config: &CopilotConfig, root: &std::path::Path) 
     let (events_tx, events) = mpsc::channel(32);
     if config.command.starts_with("/missing/") {
         let missing = std::io::Error::from_raw_os_error(2);
-        let _ = events_tx.try_send(Event::Stopped(format!("Copilot: {:#}", not_started(Err(missing), config).unwrap_err())));
+        let _ = events_tx.try_send(Event::Stopped(format!("Copilot: {:#}", not_started::<()>(Err(missing), config).unwrap_err())));
     } else {
         let mut protocol = Protocol { writer: Vec::new(), next_id: 0, pending: HashMap::new(), completion: None, document: None };
         now(protocol.request("initialize", first_message(root).expect("a folder"), Pending::Initialize)).expect("a Vec takes everything");
