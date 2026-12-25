@@ -415,7 +415,7 @@ Read in the code by Ada, not tried in red.
 - **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
 - **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
 - **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
-- **The port** will do the same once `phase-7-rest` is on `main`. Until then it doesn't bring plugin data back at all. Found by Ada in the review `plugins-review-session-data`.
+- **The port** does the same. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: an empty preview can be edited
 
