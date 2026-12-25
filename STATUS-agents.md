@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-annotations` in `~/code/red-port.agents`, on top of `main` with PR 18 (7f274bb0). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 04:00.
+On branch `phase-10-plugins` (on top of `phase-10-annotations`) in `~/code/red-port.agents`, on top of `main` with PR 18 (7f274bb0). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 04:30.
 
-**Ready to merge:** the last commit of `phase-10-annotations`, once the run of its PR to `main` is green. The PR is called "Agent notes and saved conversations (phase 10)". On this Mac, `check`, `lint` and the 34 tests of the changed files pass on top of 7f274bb0. PR 15 (part 12) is on `main`.
+**Ready to merge:** PR 20, the last commit of `phase-10-annotations`. Its run is green (both jobs, 51743661030). Port core has it in `train`. PR 15 (part 12) is on `main`.
 
 **What this PR has:**
 
@@ -13,7 +13,7 @@ On branch `phase-10-annotations` in `~/code/red-port.agents`, on top of `main` w
 
 - **A review of both parts by another Claude model** found six differences, all from reading only. Five are repaired: at quit, moved or dismissed notes could come back at their old place if the session made no last snapshot. Saves on a slow disk could follow each other without a pause. With two notes of one ID, red could open the hidden one. A session file with a damaged conversation opened without it, where Rust red takes the file before. And a folder that's gone, behind a link, got another record than in Rust red. The sixth is harmless: a start that fails keeps its lock until the process ends right after.
 
-**Now:** what agents do with plugins (`plugin_help`, `plugin_check`, `plugin_command`). **Then:** language servers for agents, the preview of what an agent looks at, and the rest of `red/editor/inline`.
+**Now:** what agents do with plugins (`plugin_help`, `plugin_check`, `plugin_command`). **Then:** the preview of what an agent looks at, and the rest of `red/editor/inline`. Port syntax ports the language servers for agents (`src/editor/agent_lsp.rs`, new files `red/editor/agent/lsp*.blood`).
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -67,7 +67,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | `red/editor/agent/pane`, `red/ui/agent_composer`, `rendering/agent` | Panels of plugins in the editor |
 | `red/editor/agent/{plugins,callbacks,events}`, the 25 calls and 22 events of the plugin host | The plugin runtime in the editor's loop, and its queue of calls |
 | `red/editor/agent/{changes,edit_decision,trust}` and the dialogs of `red/editor/inline` | Dialogs that plugins open |
-| `red/editor/agent/lsp` | Phase 6, whose language servers are in the editor already |
+| `red/editor/agent/lsp*` | Port syntax, since 2026-12-25 |
 | `red/editor/agent/continuity`, the inline history in a saved session | `red/session`, once it takes its types from `red/agent` |
 
 ## What I need from others
@@ -112,6 +112,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | A comment that follows an edit is found by its place first, then by its ID | A damaged conversation can have two notes with one ID. | this PR |
 | A folder in the place of a saved conversation stays | Blood's `remove` also takes an empty folder, and Rust's doesn't. Found by the recording. | this PR |
 | The agents' part of a session is frozen when the conversation, a comment or a stored value has changed | Rust red writes everything each time. | this PR |
+| Two workers run the agents' plugin calls, next to the ones for plugins | Improvement 3. Rust red starts a task for each call. Checking a plugin runs its code, and the editor never waits for it. | next PR |
 
 ## Rules for the editor's part
 
@@ -169,3 +170,4 @@ The first four areas overlap: I worked on them side by side.
 | 12. Comments between the lines | 1,500 and their part of the drawing | 12-24, 21:56 to 24:00 | me | Four found by the recorded walks: old layouts after a new comment, scrolling in Markdown, comments that hadn't followed an edit yet, and the order of bounds and view. Three found by the review of another Claude model: a crash in a folder window of 3 cells or less, a jump in Markdown without `wrap`, and a label of special spaces. The new walks for those found the bug in Rust red |
 | 13. Notes of agents, and ignore files | 750 | 12-25, 00:00 to 01:35 | me | The recording found that two notes with one ID moved to wrong lines. My recorder had two faults: all its calls were refused, and it made up summaries without their history. The review found that notes could stay old at quit, and that the hidden one of two twins could open |
 | 14. Going on with a conversation | 700 with the session's part | 12-25, 01:05 to 02:10 | me | One found by the recording: an empty folder in the place of a record got deleted. Three found by the review: no pause after a slow save, a damaged conversation in a session, and a folder that's gone behind a link |
+| 15. What agents do with plugins | 272 | 12-25, 02:10 to 05:00 | me | The edit history didn't get the changed lines of an agent's write (part 10): found while answering Port syntax. My recorder's first plugin was refused by Rust red, so 111 checks showed nothing |

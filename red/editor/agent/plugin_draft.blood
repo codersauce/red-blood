@@ -1,0 +1,203 @@
+// A copy of a plugin for `plugin_check`, with the changes that the user hasn't saved yet. From src/editor/agent_plugins.rs.
+//
+// The copy is made by a worker. It only gets Lua files and manifests that the agent may read, and never follows a link.
+namespace red.editor
+
+priv const PLUGIN_MANIFEST: str = "red-plugin.toml"
+/// Of all copied files together, and before that of all open ones.
+priv const MAX_DRAFT_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_DRAFT_ENTRIES: u64 = 2048
+priv const MAX_DRAFT_SOURCES: u64 = 256
+
+priv struct PluginDraft {
+    priv root: std.path.OsPath
+    /// The package, or a script with its modules in a folder of the same name.
+    priv source: std.path.OsPath
+    priv allow_sensitive_paths: bool
+    /// The open files by their path.
+    priv open: Map<str, OpenSource> = Map.new()
+}
+
+priv struct OpenSource {
+    priv revision: u64
+    priv text: str
+}
+
+/// `folder` has to be removed after the check.
+priv struct DraftCopy {
+    priv folder: str
+    /// What to check in there.
+    priv target: str
+    priv revisions: std.BTreeMap<str, u64> = std.BTreeMap.new()
+}
+
+priv bundle DraftFiles = { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Random }
+
+/// The file or folder that the agent named, or the package around it.
+priv fn plugin_draft(
+    editor: Editor, root: std.path.OsPath, named: str
+) -> PluginDraft needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let is_folder = is_plugin_folder(root.join_path(std.path.OsPath.from_str(named)))
+    let resolved = checked_agent_path(editor, root, named, if is_folder { .Directory } else { .File })?
+    let is_package = is_plugin_folder(resolved)
+    if !is_package && !is_plugin_source(resolved) { fail Error { message: "expected a Lua file or package directory" } }
+    let folder = if is_package { resolved.clone() } else { parent_folder(resolved) ?? fail Error { message: "missing plugin root" } }
+    let draft = PluginDraft {
+        root: root.clone(), source: package_around(root, folder) ?? move resolved,
+        allow_sensitive_paths: editor.settings.config.agent.allow_sensitive_paths
+    }
+    let budget = MAX_DRAFT_BYTES
+    for buffer in editor.documents.buffers {
+        let .Some(file) = buffer.file else { continue }
+        let path = document_path(file)?
+        if !is_plugin_source(path) || !draft.contains(path) || (try draft.check(path, .File)) is .Err(_) { continue }
+        let text = buffer.contents()
+        if text.len() > budget { fail Error { message: "draft exceeds 4 MiB" } }
+        budget -= text.len()
+        draft.open.insert(path.to_str_lossy(), OpenSource { revision: buffer.revision(), text: move text })
+    }
+    move draft
+}
+
+/// The closest folder with a manifest, up to the workspace.
+priv fn package_around(
+    root: std.path.OsPath, folder: std.path.OsPath
+) -> Option<std.path.OsPath> needs { std.sys.Fs } {
+    let candidate = folder.clone()
+    while red.system.workspace_access.relative_to(candidate, root).is_some() {
+        if is_regular_file(candidate.join_str(PLUGIN_MANIFEST)) { return .Some(move candidate) }
+        candidate = parent_folder(candidate)?
+    }
+    .None
+}
+
+priv fn parent_folder(path: std.path.OsPath) -> Option<std.path.OsPath> {
+    .Some(std.path.OsPath.from_bytes(path.parent()?))
+}
+
+priv fn is_plugin_folder(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(found) && found.kind == .Dir
+}
+
+priv fn is_regular_file(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(found) && found.kind == .File
+}
+
+priv fn is_plugin_source(path: std.path.OsPath) -> bool {
+    if path.file_name() is .Some(name) && name.eq(PLUGIN_MANIFEST) { return true }
+    path.extension() is .Some(ending) && ending.eq("lua")
+}
+
+/// The folder that `require` looks into for a script's modules.
+priv fn module_folder(draft: PluginDraft) -> std.path.OsPath {
+    draft.source.with_extension_str("") ?? draft.source.clone()
+}
+
+pub fn PluginDraft.contains(draft: PluginDraft, path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    red.system.workspace_access.relative_to(path, draft.source).is_some()
+        || (!is_plugin_folder(draft.source)
+            && red.system.workspace_access.relative_to(path, module_folder(draft)).is_some())
+}
+
+/// Whether the agent may read this.
+pub fn PluginDraft.check(
+    draft: PluginDraft, path: std.path.OsPath, kind: red.system.workspace_access.PathKind
+) needs { std.sys.Fs } fails { Error } {
+    let name = path.to_str() catch { std.Malformed { .. } => fail Error { message: "invalid source path" } }
+    let _ = red.system.workspace_access.resolve_agent_tool_path_kind(
+        draft.root, name, kind, draft.allow_sensitive_paths
+    ) catch { error => fail Error { message: error.message() } }
+}
+
+/// The sources on the disk and the open ones, folder by folder.
+priv fn draft_files(draft: PluginDraft) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let files: Vec<str> = []
+    draft.open.for_each { path, _ => files.push(path.clone()) }
+    let waiting: Vec<std.path.OsPath> = [draft.source.clone()]
+    if !is_plugin_folder(draft.source) && is_plugin_folder(module_folder(draft)) { waiting.push(module_folder(draft)) }
+    let scanned: u64 = 0
+    while (try waiting.pop()) is .Ok(path) {
+        let is_folder = is_plugin_folder(path)
+        if (try draft.check(path, if is_folder { .Directory } else { .File })) is .Err(_) { continue }
+        if !is_folder {
+            let name = path.to_str_lossy()
+            if is_plugin_source(path) && !draft.open.contains(name) { files.push(move name) }
+            continue
+        }
+        let listing = std.sys.Fs.list_lossless(path.to_str_lossy()) catch {
+            std.sys.IoError { kind, .. } => fail Error { message: document_io_message(kind) }
+        }
+        scanned += listing.entries.len() + listing.invalid.len()
+        if scanned > MAX_DRAFT_ENTRIES {
+            fail Error { message: "too many plugin files: select a smaller source directory" }
+        }
+        for entry in listing.entries {
+            if entry.name.starts_with(".") { continue }
+            let item = path.join_str(entry.name)
+            if is_plugin_source(item) || is_plugin_folder(item) { waiting.push(move item) }
+        }
+    }
+    if files.len() > MAX_DRAFT_SOURCES { fail Error { message: "too many plugin sources" } }
+    // As Rust sorts paths, so that the same file is the first to be refused.
+    files.sort_by { left, right => left.replace("/", "\0").cmp(right.replace("/", "\0")) }
+    move files
+}
+
+/// Writes the copy into a new folder of its own. If that fails, nothing stays behind.
+priv fn copy_draft(draft: PluginDraft) -> DraftCopy needs { DraftFiles } fails { Error } {
+    let relative = red.system.workspace_access.relative_to(draft.source, draft.root)
+        ?? fail Error { message: "prefix not found" }
+    let folder = new_draft_folder()?
+    errdefer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let copy = DraftCopy { folder: folder.clone(), target: std.path.join(folder, relative.to_str_lossy()) }
+    let budget = MAX_DRAFT_BYTES
+    for file in draft_files(draft)? {
+        let path = std.path.OsPath.from_str(file)
+        draft.check(path, .File)?
+        let name = (red.system.workspace_access.relative_to(path, draft.root)
+            ?? fail Error { message: "prefix not found" }).to_str_lossy()
+        let (revision, text) = draft_source(draft, file, name, budget)?
+        if text.len() > budget { fail Error { message: "plugin draft exceeds 4 MiB" } }
+        budget -= text.len()
+        copy.revisions.insert(name.clone(), revision)
+        write_draft_file(std.path.join(folder, name), text)?
+    }
+    move copy
+}
+
+priv fn draft_source(
+    draft: PluginDraft, file: str, name: str, budget: u64
+) -> (u64, str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if draft.open.get_view(file) is .Some(open) { return (open.revision, open.text.clone()) }
+    let read = red.system.workspace_access.read_workspace_source(draft.root, name, budget) catch {
+        error => fail Error { message: error.message() }
+    }
+    let .Some(text) = move read else { fail Error { message: "plugin draft exceeds 4 MiB" } }
+    let revision = agent_disk_revision(text)
+    (revision, move text)
+}
+
+priv fn write_draft_file(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let folder = std.path.parent(path) catch { NotFound {} => fail Error { message: "missing plugin root" } }
+    let result = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(path, text)?
+    }
+    if result is .Err(std.sys.IoError { kind, .. }) { fail Error { message: document_io_message(kind) } }
+}
+
+/// Only for this user, and with a name as short as Rust's. Lua cuts long paths in its messages.
+priv fn new_draft_folder() -> str needs { DraftFiles } fails { Error } {
+    for _ in 0..16 {
+        let random = std.sys.Random.bytes(3) catch {
+            std.os.Errno { .. } => fail Error { message: "red could not name a new folder" }
+        }
+        let folder = std.path.join(std.sys.temp_dir(), ".tmp${std.enc.hex_str(random)}")
+        match try std.sys.Fs.create_dir_mode(folder, 0o700) {
+            .Ok(_) => return move folder,
+            .Err(std.sys.IoError { kind: .Exists, .. }) => {},
+            .Err(std.sys.IoError { kind, .. }) => fail Error { message: document_io_message(kind) },
+        }
+    }
+    fail Error { message: "red could not name a new folder" }
+}

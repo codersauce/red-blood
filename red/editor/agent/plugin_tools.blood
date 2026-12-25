@@ -1,0 +1,140 @@
+// What an agent can do with plugins: read how red's functions work, check a plugin that it writes, and run the commands
+// that the user has granted. From src/editor/agent_plugins.rs.
+//
+// Commands and checks run in a program of their own and can take seconds. So a worker waits for them, and the answer goes
+// out in a later turn of the main loop.
+namespace red.editor
+
+priv const MAX_HELP_QUERY_BYTES: u64 = 128
+/// Of arguments, lists and reports.
+priv const MAX_PLUGIN_TOOL_BYTES: u64 = 64 * 1024
+/// Of open files that a command gets to see.
+priv const MAX_SNAPSHOT_BUFFERS: u64 = 500
+
+/// What the agent hears at once, or what a worker has to do first.
+priv enum PreparedPluginTool {
+    Answer(std.json.Value)
+    Task(PluginToolTask)
+}
+
+/// A call whose answer is still to come.
+priv struct PendingPluginTool {
+    priv number: u64
+    priv ticket: red.providers.ToolTicket
+    priv request: red.agent.EditorToolRequest
+}
+
+priv fn is_plugin_tool(call: red.agent.EditorToolCall) -> bool {
+    call is .PluginCommand { .. } | .PluginHelp { .. } | .PluginCheck { .. }
+}
+
+priv fn start_plugin_tool(
+    mut editor: Editor, mut runtime: red.plugin.Runtime, mut provider: red.providers.AgentProvider, call: AgentCall,
+    services: Services
+) needs { std.sys.Fs, std.sys.Env, red.assets.Data } {
+    match try prepare_plugin_tool(editor, mut runtime, provider, call) {
+        .Err(Error { message }) => provider.answer_tool(call.ticket, .Err(move message)),
+        .Ok(.Answer(value)) => provider.answer_tool(call.ticket, .Ok(move value)),
+        .Ok(.Task(task)) => send_plugin_task(mut editor, mut provider, call, move task, services),
+    }
+}
+
+/// The answer comes in a later turn.
+priv fn send_plugin_task(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, call: AgentCall, move task: PluginToolTask,
+    services: Services
+) {
+    let .Some(work) = services.plugin_work else {
+        provider.answer_tool(call.ticket, .Err("red has no workers for plugins here"))
+        return
+    }
+    let number = submit_plugin_tool(work.agent_tools, move task, editor.plugins.program)
+    editor.agents.plugin_tools.push(PendingPluginTool { number, ticket: call.ticket, request: call.request.clone() })
+}
+
+priv fn prepare_plugin_tool(
+    editor: Editor, mut runtime: red.plugin.Runtime, provider: red.providers.AgentProvider, call: AgentCall
+) -> PreparedPluginTool needs { std.sys.Fs, std.sys.Env, red.assets.Data } fails { Error } {
+    if !provider.is_tool_live(call.ticket, call.request) { fail Error { message: "inactive agent session" } }
+    let .Some(root) = editor.agents.root else { fail Error { message: "missing agent root" } }
+    prepare_plugin_call(editor, mut runtime, root, call.request.call)?
+}
+
+priv fn prepare_plugin_call(
+    editor: Editor, mut runtime: red.plugin.Runtime, root: std.path.OsPath, call: red.agent.EditorToolCall
+) -> PreparedPluginTool needs { std.sys.Fs, std.sys.Env, red.assets.Data } fails { Error } {
+    let grants = editor.settings.config.agent.plugin_commands.view_of()
+    match call {
+        .PluginHelp { query } => {
+            if query.len() > MAX_HELP_QUERY_BYTES { fail Error { message: "query too long" } }
+            .Answer(runtime.author_help(query))
+        },
+        .PluginCommand { owner: .None, command: .None, args: .None } => {
+            let commands = runtime.agent_commands(grants)
+            check_tool_size(commands, "command descriptions exceed limit")?
+            .Answer(move commands)
+        },
+        .PluginCommand { owner: .Some(owner), command: .Some(command), args } => {
+            let given = args.clone() ?? std.json.object().finish()
+            if !given.is_object() { fail Error { message: "expected a bounded argument object" } }
+            check_tool_size(given, "expected a bounded argument object")?
+            let info = visible_editor_info(editor, root)?
+            let invocation = runtime.agent_invocation(grants, owner, command, given, move info) catch {
+                red.plugin.Error { message } => fail Error { message: move message }
+            }
+            .Task(.Command { root: root.to_str_lossy(), invocation: move invocation })
+        },
+        .PluginCheck { path, tests } => .Task(.Check { draft: plugin_draft(editor, root, path)?, tests }),
+        _ => fail Error { message: "supply both owner and command, or omit all fields to list commands" },
+    }
+}
+
+priv fn check_tool_size(value: std.json.Value, problem: str) fails { Error } {
+    if value.encode().len() > MAX_PLUGIN_TOOL_BYTES { fail Error { message: problem.clone() } }
+}
+
+/// Without the files that the agent may not read.
+priv fn visible_editor_info(
+    editor: Editor, root: std.path.OsPath
+) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let info = plugin_editor_info(editor, plugin_string_view(editor.plugins.cwd))
+    let allowed = editor.settings.config.agent.allow_sensitive_paths
+    info.state.buffers.retain { buffer =>
+        let .Some(path) = buffer.path else { return true }
+        (try red.system.workspace_access.resolve_agent_tool_path_kind(root, path, .File, allowed)).is_ok()
+    }
+    info.state.buffers.truncate(MAX_SNAPSHOT_BUFFERS)
+    plugin_info_payload(info)?
+}
+
+/// Hands out what the workers have finished, and stops the work that no agent waits for anymore.
+priv fn finish_plugin_tools(
+    mut editor: Editor, runtime: red.plugin.Runtime, mut provider: red.providers.AgentProvider, services: Services
+) {
+    let .Some(work) = services.plugin_work else { return }
+    let waiting: Vec<PendingPluginTool> = []
+    for tool in move std.mem.take(mut editor.agents.plugin_tools) {
+        if provider.is_tool_live(tool.ticket, tool.request) {
+            waiting.push(move tool)
+        } else {
+            cancel_plugin_tool(work.agent_tools, tool.number)
+        }
+    }
+    while work.agent_tools.answers.try_recv() is .Ok(answer) {
+        let .Some(index) = waiting.find_index({ tool => tool.number == answer.number }) else { continue }
+        provider.answer_tool(waiting[index].ticket, plugin_tool_result(runtime, waiting[index].request.call, answer.result))
+        let _ = waiting.try_remove(index)
+    }
+    editor.agents.plugin_tools = move waiting
+}
+
+/// The answer of a plugin that was loaded again meanwhile doesn't count.
+priv fn plugin_tool_result(
+    runtime: red.plugin.Runtime, call: red.agent.EditorToolCall, result: Result<std.json.Value, str>
+) -> Result<std.json.Value, str> {
+    if result is .Ok(report) && call is .PluginCommand { owner: .Some(owner), .. } {
+        let generation = (try report.get("generation")).ok().and_then({ move value => value.as_u64() }) ?? 0
+        if !runtime.is_active_generation(owner, generation) { return .Err("plugin changed during agent invocation") }
+    }
+    result.clone()
+}
