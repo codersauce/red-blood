@@ -9,13 +9,14 @@ use super::super::{agent_changes, agent_disk_revision, agent_pane, agent_file_pa
 use crate::agent_backend::events::*;
 use crate::agent_backend::ids::{BackendKind, SessionId, TurnId};
 use crate::agent_backend::types::{Activity, ModelInfo, RestoredHistory, ToolActivity, ToolKind, ToolStatus};
-use super::super::{Editor, Mode, Rect};
+use super::super::{Action, Editor, Mode, Rect};
 use crate::buffer::Buffer;
 use crate::config::Config;
 use crate::theme::Theme;
 use crate::undo::{TextPosition, TextRange};
 use crate::recorder::{lines, Random};
 
+mod comments;
 mod talks;
 pub use talks::hear;
 
@@ -28,6 +29,9 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_commits.jsonl"), lines(commits()))?;
     std::fs::write(folder.join("agent_context.jsonl"), lines(contexts()?))?;
     std::fs::write(folder.join("agent_panes.jsonl"), lines(panes()))?;
+    std::fs::write(folder.join("inline_comment_blocks.jsonl"), lines(comments::blocks()))?;
+    std::fs::write(folder.join("inline_comments.jsonl"), lines(comments::walks()?))?;
+    std::fs::write(folder.join("inline_comment_folders.jsonl"), lines(comments::folders()?))?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     std::fs::write(folder.join("agent_calls.jsonl"), lines(runtime.block_on(calls())?))?;
     // The wire to the program needs a thread that may wait.
