@@ -5,10 +5,13 @@ namespace red.program
 
 /// From the signal to the end. After that the signal does what it always did.
 priv const ENDING_TIME_NS: u64 = 5_000_000_000
+/// How much of that red gets even if somebody doesn't want to wait.
+priv const SAVING_TIME_NS: u64 = 1_000_000_000
 /// How long red may then still try to give the screen back.
 priv const RESTORE_TIME_NS: u64 = 1_000_000_000
 
 pub struct Ending {
+    priv start: Start
     /// Zero until a signal asks red to end.
     priv signal: Atomic<i32> = Atomic.new(0)
     /// NOT_TAKEN, LEFT, or TAKEN and the keyboard's mode.
@@ -18,6 +21,16 @@ pub struct Ending {
 priv const NOT_TAKEN: i32 = 0
 priv const LEFT: i32 = 1
 priv const TAKEN: i32 = 2
+
+/// What red does before it takes the terminal, and so what a signal interrupts there.
+priv enum Start {
+    Reads
+    /// After --resume. If red doesn't get to the end of the journal, the next --resume puts the journal aside, and the
+    /// edits in it are missing from the text.
+    RepeatsEdits
+    /// Asks a detached session, which goes on by itself.
+    Attaches
+}
 
 /// What red shows in the terminal.
 priv enum Shown {
@@ -47,7 +60,11 @@ priv fn run_with_signals(move reader: tty.Reader, shown: Shown) needs { Host } f
         close_reader(move Mutex.new(move reader))
         fail terminal_error(error)
     } }
-    let ending = Ending {}
+    let start: Start = match shown {
+        .Editor(args) => if args.resume { .RepeatsEdits } else { .Reads },
+        .Session(_) => .Attaches,
+    }
+    let ending = Ending { start }
     let result = try run_until_asked(move reader, shown, waker, ending, saved)
     if ending.asked() { end_by_signal(ending) }
     (move result)?
@@ -158,12 +175,11 @@ priv fn watch_for_end(
         return
     }
     let late = wait_for_end(mut poller, watcher, ending, waker, ready)
+    // Before the watcher closes, because on macOS the next signal ends red right after that.
+    if late { give_terminal_back(ending, saved) }
     // Red ends next, whether or not this one closes.
     let _ = (try std.sys.SignalWatcher.close(move watcher)).is_ok()
-    if late {
-        give_terminal_back(ending, saved)
-        end_by_signal(ending)
-    }
+    if late { end_by_signal(ending) }
 }
 
 /// Whoever uses the terminal may be stuck, so this waits for nobody.
@@ -202,14 +218,14 @@ priv fn wait_for_end(
         if events.any({ event => event.token == ENDED_TOKEN }) { return false }
         if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(signal)) {
             ending.signal.store(signal.number(), .Release)
-            // Red still reads its files, perhaps for long. There's nothing to save or to give back yet.
-            if signal == .Int && ending.terminal.load(.Acquire) == NOT_TAKEN { return true }
+            if interrupts_start(ending, signal) { return true }
             waker.wake()
         }
     }
-    let deadline = std.sys.Clock.now().saturating_add(ENDING_TIME_NS)
+    let asked = std.sys.Clock.now()
+    let deadline = asked.saturating_add(ENDING_TIME_NS)
     loop {
-        if asked_again(watcher, ending) { return true }
+        if asked_again(watcher, ending) { deadline = asked.saturating_add(SAVING_TIME_NS) }
         let now = std.sys.Clock.now()
         if now >= deadline { return true }
         events.clear()
@@ -220,12 +236,24 @@ priv fn wait_for_end(
     }
 }
 
+/// Red may still read its files, or wait for a session, perhaps for long. There's nothing to save or to give back yet.
+priv fn interrupts_start(ending: Ending, signal: std.sys.Signal) -> bool {
+    if ending.terminal.load(.Acquire) != NOT_TAKEN { return false }
+    match ending.start {
+        .Reads => signal == .Int,
+        .RepeatsEdits => false,
+        .Attaches => true,
+    }
+}
+
 /// A second request doesn't want to wait. A second hangup is none: when a window closes, both the system and the shell
-/// send one, and red needs its time to save. Rust red counts it too, and loses what was typed last (BUGS.md).
+/// send one. Bash even sends a hangup and a `kill` right after each other to a paused red, so red gets time to save in
+/// any case. Rust red counts every second signal, and loses what was typed last (BUGS.md).
 priv fn asked_again(watcher: std.sys.SignalWatcher, ending: Ending) -> bool needs { std.sys.Signals } {
     while (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(signal)) {
         if signal == .Hup { continue }
         ending.signal.store(signal.number(), .Release)
+        if ending.start is .RepeatsEdits && ending.terminal.load(.Acquire) == NOT_TAKEN { continue }
         return true
     }
     false
