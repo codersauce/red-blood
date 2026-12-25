@@ -1,0 +1,101 @@
+// What the agent says about inline requests. From src/editor/agent_events.rs:172.
+namespace red.editor
+
+/// More would only fill the history.
+priv const MAX_CONTEXT_READS: u64 = 12
+
+priv fn hear_inline_event(
+    mut editor: Editor, event: red.agent.InlineEvent, services: Services
+) needs { ActionServices } {
+    let now = services.now.monotonic
+    match event {
+        .SessionCreated { request, session } => {
+            let known = turn_is_pending(editor.inline, request) && change_request(mut editor.inline, request) { open =>
+                open.session = .Some(session.raw.clone())
+            }
+            if known {
+                editor.inline.history.change_turn(request) { turn => turn.session_id = .Some(session.raw.clone()) }
+            } else { close_inline_session(mut editor, session.raw) }
+        },
+        .ContextRead { request, description } => {
+            editor.inline.history.change_turn(request) { turn =>
+                if turn.context_reads.len() < MAX_CONTEXT_READS && !turn.context_reads.contains(description) {
+                    turn.context_reads.push(description.clone())
+                }
+            }
+            mark_history_dirty(mut editor.inline)
+        },
+        .AnswerDelta { request, text } => {
+            editor.inline.history.append_answer(request, text)
+            mark_history_dirty(mut editor.inline)
+        },
+        .Result { request, session, result } => hear_inline_result(mut editor, request, session.raw, result, services),
+        .Failed { request, session, message } => {
+            let known: Option<str> = if request is .Some(id) { .Some(id.clone()) } else if session is .Some(id) {
+                request_of_session(editor.inline, id.raw)
+            } else { .None }
+            if known is .Some(id) { hear_inline_failure(mut editor, id, message, now) }
+        },
+    }
+}
+
+/// The result goes into the text if the user looks at the request, and an edit only if the settings allow that.
+priv fn hear_inline_result(
+    mut editor: Editor, request: str, session: str, result: red.agent.InlineAssistResult, services: Services
+) needs { ActionServices } {
+    let now = services.now.monotonic
+    // The same result may come twice, or after its request is over.
+    let .Some(turn) = editor.inline.history.turn(request) else { return }
+    if turn.state != .Pending { return }
+    let foreground = is_foreground(editor, request)
+    let changes_text = result.changes_text(turn.before)
+    let wider = result.expanded_scope.is_some()
+    if foreground && changes_text && !wider && editor.settings.config.agent.auto_apply_inline_edits
+        && (try apply_inline_result(mut editor, request, session, result, services)).is_ok() { return }
+    if wider || changes_text {
+        stage_inline_result(mut editor, request, session, result, now)
+        if foreground { show_request(mut editor, now) }
+        return
+    }
+    if !foreground {
+        if editor.inline.open is .Some(open) && is_at_turn(open, request) { park_open_request(mut editor, now) }
+        stage_inline_result(mut editor, request, session, result, now)
+        return
+    }
+    let applied = try apply_inline_result(mut editor, request, session, result, services)
+    let .Err(Error { message }) = applied else { return }
+    if turn_state(editor.inline, request) is .Some(.Pending | .Ready) {
+        editor.inline.history.change_turn(request) { failed =>
+            failed.result = .Some(result.clone())
+            failed.session_id = .Some(session.clone())
+        }
+    }
+    reject_result(mut editor, request, message, now)
+}
+
+priv fn hear_inline_failure(mut editor: Editor, request: str, message: str, now: u64) needs { red.filetype.Callback, std.sys.Env, std.sys.Fs } {
+    if !turn_is_pending(editor.inline, request) { return }
+    let foreground = is_foreground(editor, request)
+    record_inline_failure(mut editor, request, message, now)
+    if foreground { show_request_as(mut editor, .Failed(message.clone()), now) }
+}
+
+/// The turn of an agent that works on a handed over request is over.
+priv fn end_agent_outcome(mut editor: Editor, session: str, end: red.agent.TurnEnd, now: u64) needs { std.sys.Fs } {
+    match end {
+        .Completed(.EndTurn) => finish_agent_outcome(mut editor, session, .Completed, .None, now),
+        .Stopped => {
+            let message = "Agent turn cancelled. Any completed writes remain applied."
+            finish_agent_outcome(mut editor, session, .Cancelled, .Some(message), now)
+        },
+        .Completed(.Other(reason)) => finish_agent_outcome(mut editor, session, .Failed, .Some(reason.clone()), now),
+        .Failed(failure) => finish_agent_outcome(mut editor, session, .Failed, .Some(failure.message.clone()), now),
+    }
+}
+
+/// When a spinner turns, a notice fades, or the browser catches up.
+priv fn inline_deadline(editor: Editor) -> u64 {
+    let next = inline_activity_deadline(editor.inline) ?? std.u64.MAX
+    if editor.inline.notice.until is .Some(until) { next = std.num.min(next, until) }
+    std.num.min(next, history_refresh_due(editor) ?? std.u64.MAX)
+}

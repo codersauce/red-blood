@@ -1,0 +1,165 @@
+// What an agent did about an inline request that the user handed over. From src/editor/inline_agent_outcomes.rs.
+namespace red.editor
+
+/// What a change needs in the saved history besides its two texts.
+priv const RECEIPT_BYTES: u64 = 4096
+priv const MAX_ERROR_BYTES: u64 = 4096
+
+/// A discussion that waits as a draft in the agent's pane.
+priv struct StagedHandoff {
+    priv request: str
+    /// For a question about a comment. Its turn is new, so the history doesn't have it yet.
+    priv comment: Option<red.agent.InlineCommentContext>
+}
+
+/// The prompt has this line, so red knows which request it belongs to even after the user has edited the draft.
+priv fn handoff_marker(request: str) -> str { "Red inline history reference: $request" }
+
+/// A prompt goes out. If it's the draft of a handed over request, the agent's work belongs to that request.
+priv fn begin_agent_outcome(
+    mut editor: Editor, session: str, agent_turn: str, prompt: str, now: u64
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    let .Some(staged) = editor.inline.handoff.take() else { return }
+    let marker = handoff_marker(staged.request)
+    if !prompt.lines().any({ line => line == marker }) { return }
+    let .Some(root) = editor.agents.root else { return }
+    let cwd: view str = if staged.comment is .Some(context) { context.cwd }
+        else if conversation_with(editor.inline, staged.request) is .Some(conversation) { conversation.cwd }
+        else { return }
+    if !red.system.utils.same_file_path(std.path.OsPath.from_str(cwd), root) { return }
+    if editor.inline.history.saved_bytes().saturating_add(red.agent.MAX_ANSWER_BYTES) >= red.agent.MAX_HISTORY_BYTES {
+        fail Error {
+            message: "inline history is full; export or forget old conversations before continuing in Agent"
+        }
+    }
+    if staged.comment is .Some(context) { add_comment_conversation(mut editor.inline, staged.request, context, prompt)? }
+    editor.inline.history.change_turn(staged.request) { turn =>
+        turn.agent_outcomes.push(red.agent.InlineAgentOutcome.new(session, agent_turn))
+    }
+    sync_inline_activity(mut editor, now)
+}
+
+priv fn add_comment_conversation(
+    mut inline: Inline, request: str, context: red.agent.InlineCommentContext, prompt: str
+) needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    let checked = try {
+        context.validate()?
+        inline.history.check_capacity(prompt, context.source)?
+    }
+    if checked is .Err(red.agent.HistoryError { message }) { fail Error { message: message.clone() } }
+    if inline.history.turn(request).is_some() { fail Error { message: "inline follow-up already exists" } }
+    let place = context.location.clone()
+    // The code may have changed since the user opened the draft, so it has to be found again.
+    place.detached = true
+    let before = if context.source_truncated { "" } else { context.source.clone() }
+    let created = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+    let turn = red.agent.InlineHistoryTurn.new(request, prompt, before, move place, created)
+    turn.parent_comment = .Some(context.clone())
+    turn.state = .Completed
+    turn.answer = "Continued in Agent."
+    let file = turn.location.file.clone()
+    let group = new_inline_group(mut inline)?
+    inline.history.add_conversation(red.agent.InlineConversation {
+        id: move group, cwd: context.cwd.clone(), file: move file, turns: [move turn], resolved: false,
+        visible_request: .Some(request.clone())
+    })
+}
+
+/// The request that this conversation of the agent works on, and which of its outcomes.
+priv fn running_outcome(inline: Inline, session: str) -> Option<(str, u64)> {
+    for conversation in inline.history.conversations() {
+        for turn in conversation.turns {
+            for i in 0..turn.agent_outcomes.len() {
+                let outcome: view red.agent.InlineAgentOutcome = turn.agent_outcomes[i]
+                if outcome.session_id == session && outcome.state == .Running {
+                    return .Some((turn.request_id.clone(), i))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Before the first of these changes, so that an edit of several files happens whole or not at all.
+priv fn check_outcome_capacity(
+    mut inline: Inline, session: str, changes: [(str, str)]
+) fails { Error } {
+    if running_outcome(inline, session).is_none() { return }
+    let added: u64 = 0
+    for i in 0..changes.len() {
+        let before: view str = changes[i].0
+        let after: view str = changes[i].1
+        if before == after { continue }
+        if before.len() > red.agent.MAX_AGENT_IMAGE_BYTES || after.len() > red.agent.MAX_AGENT_IMAGE_BYTES {
+            fail Error { message: "file is too large for a retained inline-to-Agent review" }
+        }
+        // As the saved list of both, with its brackets and the comma.
+        added += std.json.encode(before).len() + std.json.encode(after).len() + 3 + RECEIPT_BYTES
+    }
+    if added > 0 && inline.history.saved_bytes() + added + red.agent.MAX_ANSWER_BYTES > red.agent.MAX_HISTORY_BYTES {
+        fail Error {
+            message: "inline history is full; export or forget old conversations before editing more files"
+        }
+    }
+}
+
+priv fn record_outcome_edit(
+    mut inline: Inline, session: str, path: str, created: bool, move edit: red.agent.InlineAgentEdit
+) {
+    let .Some((request, index)) = running_outcome(inline, session) else { return }
+    let recorded: Option<red.agent.InlineAgentEdit> = .Some(move edit)
+    inline.history.change_turn(request) { turn =>
+        if recorded.take() is .Some(known) { turn.agent_outcomes[index].record(path, created, move known) }
+    }
+    mark_history_dirty(mut inline)
+}
+
+/// The agent's turn is over. Its words become the answer.
+priv fn finish_agent_outcome(
+    mut editor: Editor, session: str, state: red.agent.InlineAgentState, error: Option<str>, now: u64
+) needs { std.sys.Fs } {
+    let .Some((request, index)) = running_outcome(editor.inline, session) else { return }
+    let assert .Some(turn) = editor.inline.history.turn(request)
+    let answer = words_of_turn(editor.agents, turn.agent_outcomes[index].turn_id)
+    editor.inline.history.change_turn(request) { changed =>
+        changed.agent_outcomes[index].state = state
+        changed.agent_outcomes[index].answer = bounded_text(answer, red.agent.MAX_ANSWER_BYTES).to_owned()
+        changed.agent_outcomes[index].error = if error is .Some(reason) {
+            .Some(bounded_text(reason, MAX_ERROR_BYTES).to_owned())
+        } else { .None }
+    }
+    sync_inline_activity(mut editor, now)
+    notify_inline_outcome(mut editor.inline, request)
+}
+
+/// All that the agent said in this turn.
+priv fn words_of_turn(agents: Agents, agent_turn: str) -> str {
+    let .Some(conversation) = agents.conversation else { return "" }
+    let parts: Vec<str> = []
+    for item in conversation.items {
+        if item.role == .Agent && item.turn_id is .Some(turn) && turn == agent_turn { parts.push(item.text.clone()) }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// The agent's program is gone.
+priv fn stop_agent_outcomes(mut editor: Editor, reason: str, now: u64) needs { std.sys.Fs } {
+    let sessions: Vec<str> = []
+    for conversation in editor.inline.history.conversations() {
+        for turn in conversation.turns {
+            for outcome in turn.agent_outcomes {
+                if outcome.state == .Running { sessions.push(outcome.session_id.clone()) }
+            }
+        }
+    }
+    for session in sessions { finish_agent_outcome(mut editor, session, .Failed, .Some(reason.clone()), now) }
+}
+
+priv fn hide_agent_file(mut inline: Inline, request: str, path: str) {
+    inline.history.change_turn(request) { turn =>
+        for outcome in mut turn.agent_outcomes {
+            for file in mut outcome.files { if file.path == path { file.hidden = true } }
+        }
+    }
+    mark_history_dirty(mut inline)
+}

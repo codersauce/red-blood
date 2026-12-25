@@ -1,0 +1,272 @@
+// The actions on inline requests, from src/editor/inline_actions.rs.
+namespace red.editor
+
+/// Those on comments are in `is_comment_action`.
+priv fn is_request_action(action: red.config.Agent) -> bool {
+    action is .InlineAssist | .SubmitInlineAssist(_) | .HideInlineAssist | .SaveInlineAssistDraft
+        | .DiscardInlineAssistDraft | .RestoreInlineAssistAnnotations | .OpenInlineJob(_) | .OpenLatestInlineCompletion
+        | .OpenInlineCompletion(_) | .ApplyPendingInlineAssist | .ApplyReviewedInlineAssist(_) | .ViewInlineChanges { .. }
+        | .ViewInlineAgentChanges { .. } | .UndoInlineChange(_) | .RejectPendingInlineAssist | .CancelInlineAssist
+        | .CancelInlineAssistRefine | .KeepInlineAssist | .UndoInlineAssist | .RefineInlineAssist
+        | .ViewInlineAssistAnswer | .EscalateInlineAssist | .StageInlineAssistHandoff { .. } | .OpenInlineHistory
+        | .OpenInlineActivity | .InlineHistoryAction(_)
+}
+
+priv fn execute_request_action(
+    mut editor: Editor, action: red.config.Agent, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    step.damage = .Everything
+    match action {
+        .InlineAssist => {
+            start_inline_assist(mut editor, services) catch { error => tell_inline_problem(mut editor, error, now) }
+        },
+        .SubmitInlineAssist(prompt) => {
+            submit_inline_prompt(mut editor, prompt, services) catch {
+                error => tell_inline_problem(mut editor, error, now)
+            }
+        },
+        .HideInlineAssist => hide_inline_assist(mut editor, now),
+        .SaveInlineAssistDraft => if shown_assist(editor) is .Some(.Prompt { .. }) { park_open_request(mut editor, now) },
+        .DiscardInlineAssistDraft => {
+            if shown_assist(editor) is .Some(.Prompt { .. }) { close_open_request(mut editor, now) }
+        },
+        .OpenInlineJob(group) => open_inline_request(mut editor, group, services, mut step)?,
+        .OpenLatestInlineCompletion => open_latest_completion(mut editor, services, mut step)?,
+        .OpenInlineCompletion(request) => open_inline_completion(mut editor, request, services, mut step)?,
+        .ApplyPendingInlineAssist => apply_ready_result(mut editor, .None, services, mut step)?,
+        .ApplyReviewedInlineAssist(request) => apply_ready_result(mut editor, .Some(request.clone()), services, mut step)?,
+        .ViewInlineChanges { request_id, hunk } => view_inline_changes(mut editor, request_id, hunk, services, mut step)?,
+        .ViewInlineAgentChanges { request_id, outcome, change } =>
+            view_agent_changes(mut editor, request_id, outcome, change, services, mut step)?,
+        .UndoInlineChange(request) => undo_inline_change(mut editor, request, services, mut step)?,
+        .RejectPendingInlineAssist => decline_ready_result(mut editor, now),
+        .CancelInlineAssist => close_open_request(mut editor, now),
+        .CancelInlineAssistRefine => {
+            if editor.inline.open.is_some() { show_request(mut editor, now) } else { editor.dialogs.current_dialog = .None }
+        },
+        .KeepInlineAssist => keep_inline_result(mut editor, now),
+        .UndoInlineAssist => undo_open_request(mut editor, services),
+        .RefineInlineAssist => {
+            refine_open_request(mut editor, now) catch { error => tell_inline_problem(mut editor, error, now) }
+        },
+        .ViewInlineAssistAnswer => view_inline_answer(mut editor, services, mut step)?,
+        .EscalateInlineAssist => hand_open_request_over(mut editor, services, mut step)?,
+        .StageInlineAssistHandoff { .. } => stage_inline_handoff(mut editor, action, services),
+        .OpenInlineHistory | .OpenInlineActivity => {
+            step.add_to_history = false
+            open_inline_history(mut editor, services, mut step)?
+        },
+        .InlineHistoryAction(key) => {
+            if !(key is .FollowFile { .. } | .Jump | .ShowAnnotations) { step.add_to_history = false }
+            execute_history_action(mut editor, key, services, mut step)?
+        },
+        .RestoreInlineAssistAnnotations => {
+            step.add_to_history = false
+            restore_open_annotations(mut editor, services)?
+        },
+        _ => assert false,
+    }
+}
+
+priv fn tell_inline_problem(mut editor: Editor, error: Error, now: u64) {
+    set_legacy_message(mut editor.notifications, .Some(error.message.clone()), now)
+}
+
+priv fn start_inline_assist(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let (range, scope) = inline_assist_target(mut editor)?
+    let .Some(pane) = editor.screen.window_manager.active_window() else {
+        fail Error { message: "inline assist requires an active editor window" }
+    }
+    let window_id = pane.id
+    let allow_expansion = !is_visual(editor.input.mode)
+    park_open_request(mut editor, now)
+    let group = new_inline_group(mut editor.inline)?
+    editor.inline.open = .Some(new_inline_request(editor.documents, group, window_id, range, scope, allow_expansion))
+    show_request_as(mut editor, .Prompt { initial: "", refining: false }, now)
+}
+
+/// Asks first if the user has written a prompt.
+priv fn hide_inline_assist(mut editor: Editor, now: u64) needs { std.sys.Fs } {
+    let close: Option<red.config.Action> = .None
+    if editor.dialogs.current_dialog is .Some(.InlineAssist(_)) {
+        let assert .Some(.InlineAssist(open)) = editor.dialogs.current_dialog.take()
+        let popup = move open
+        close = popup.request_close()
+        editor.dialogs.current_dialog = .Some(.InlineAssist(move popup))
+    }
+    match close {
+        .None => park_open_request(mut editor, now),
+        .Some(.Agent(.DiscardInlineAssistDraft)) => close_open_request(mut editor, now),
+        .Some(_) => {},
+    }
+}
+
+/// With `reviewed`, the user has seen this very proposal. A wider one needs that.
+priv fn apply_ready_result(
+    mut editor: Editor, reviewed: Option<str>, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let .Some(open) = editor.inline.open else { return }
+    let .Some(turn) = turn_of(editor.inline, open) else { return }
+    if turn.state != .Ready { return }
+    let .Some(session) = turn.session_id else { return }
+    let .Some(result) = turn.result else { return }
+    let (request, provider, proposal) = (turn.request_id.clone(), session.clone(), result.clone())
+    if reviewed is .Some(seen) {
+        if seen != request {
+            let message = "inline edit review is no longer current"
+            set_legacy_message(mut editor.notifications, .Some(message), now)
+            return
+        }
+    } else if proposal.expanded_scope.is_some() {
+        view_inline_answer(mut editor, services, mut step)?
+        return
+    }
+    let applied = try {
+        if proposal.expanded_scope.is_some() { accept_wider_target(mut editor, request)? }
+        apply_inline_result(mut editor, request, provider, proposal, services)?
+    }
+    if applied is .Err(Error { message }) { reject_result(mut editor, request, message, now) }
+}
+
+/// The result doesn't fit. The history keeps it with the reason.
+priv fn reject_result(mut editor: Editor, request: str, message: str, now: u64) needs { red.filetype.Callback, std.sys.Fs, std.sys.Env } {
+    editor.inline.history.finish(request, .Rejected, .Some(message.clone()))
+    sync_inline_activity(mut editor, now)
+    show_request_as(mut editor, .Failed(message.clone()), now)
+}
+
+priv fn decline_ready_result(mut editor: Editor, now: u64) needs { std.sys.Fs } {
+    let .Some(open) = editor.inline.open else { return }
+    let .Some(turn) = turn_of(editor.inline, open) else { return }
+    if turn.state != .Ready || !(turn.result is .Some(result) && result.changes_text(turn.before)) { return }
+    let request = turn.request_id.clone()
+    editor.inline.history.finish(request, .Declined, .Some("Inline edit declined; source unchanged."))
+    close_open_request(mut editor, now)
+    notify_inline_outcome(mut editor.inline, request)
+    let message = "inline edit declined · source unchanged · retained in InlineHistory"
+    set_legacy_message(mut editor.notifications, .Some(message), now)
+}
+
+priv fn keep_inline_result(mut editor: Editor, now: u64) needs { std.sys.Fs } {
+    let state = red.ui.InlineAssistPopupState.Applied { edited: false, comments: 0 }
+    let request: Option<str> = .None
+    if editor.inline.open is .Some(open) {
+        state = request_state(editor, open)
+        request = open.result_request.clone()
+    }
+    close_open_request(mut editor, now)
+    if state is .Applied { edited: true, .. } {
+        set_legacy_message(mut editor.notifications, .None, now)
+        if request is .Some(id) { notify_inline_outcome(mut editor.inline, id) }
+        return
+    }
+    let message = match state {
+        .Applied { comments, .. } => "kept $comments inline comment(s) · Space v view · Space x dismiss",
+        .NeedsAgent(_) => "discussion kept · Space H to continue from history",
+        _ => "inline assist closed",
+    }
+    set_legacy_message(mut editor.notifications, .Some(move message), now)
+}
+
+/// Takes the change back if it's the latest one of the buffer. The notes go in any case.
+priv fn undo_open_request(mut editor: Editor, services: Services) needs { ActionServices } {
+    let now = services.now.monotonic
+    let transaction: Option<str> = .None
+    let result: Option<str> = .None
+    let group: Option<str> = .None
+    if editor.inline.open is .Some(open) {
+        transaction = open.transaction.clone()
+        result = open.result_request.clone()
+        group = .Some(open.group.clone())
+    }
+    let is_latest = transaction is .Some(step) && is_latest_step(current_buffer(editor.documents), step)
+    if result is .Some(request) {
+        editor.inline.history.change_turn(request) { turn =>
+            if is_latest || transaction.is_none() { turn.disposition = .Undone }
+            if turn.result is .Some(known) { turn.hidden_comments = [i for i in 0..known.comments.len()] }
+        }
+    }
+    if group is .Some(id) { remove_comment_group(mut editor.documents.comments, id) }
+    close_open_request(mut editor, now)
+    if is_latest {
+        undo_latest_step(mut editor, services)
+        return
+    }
+    let message: view str = if transaction.is_some() { NOT_THE_LATEST_CHANGE } else { "dismissed inline comments" }
+    set_legacy_message(mut editor.notifications, .Some(message.to_owned()), now)
+}
+
+/// Asks for a new prompt. One about a result that waits asks to look at it again.
+priv fn refine_open_request(mut editor: Editor, now: u64) needs { red.filetype.Callback, std.sys.Env, std.sys.Fs } fails { Error } {
+    let _ = submission_target(editor)?
+    let assert .Some(open) = editor.inline.open
+    let initial = ""
+    if turn_of(editor.inline, open) is .Some(turn) && turn.state == .Ready {
+        initial = "Recheck this request against the current code: ${turn.prompt}"
+    }
+    let refining = open.result_request.is_some()
+    show_request_as(mut editor, .Prompt { initial, refining }, now)
+}
+
+/// The whole answer. A proposal shows its diff, and the user can decide there.
+priv fn view_inline_answer(
+    mut editor: Editor, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let .Some(open) = editor.inline.open else { return }
+    let latest = if open.request.is_some() { open.request.clone() } else { open.result_request.clone() }
+    let .Some(id) = latest else { return }
+    let .Some(known) = editor.inline.history.turn(id) else { return }
+    let turn = known.to_owned()
+    if turn.has_code_change() {
+        view_inline_changes(mut editor, turn.request_id, 0, services, mut step)?
+        return
+    }
+    let wider: Option<red.text.undo.TextRange> = .None
+    if (try pending_wider_range(editor, open)) is .Ok(range) { wider = .Some(range) }
+    let fits = target_matches(editor.documents, open)
+    let text = if turn.proposed_edit().is_some() { turn.proposal_description() } else { turn.answer_text() }
+    if wider is .Some(range) {
+        let place = "${turn.location.file}:${range.start.line + 1}–${shown_last_line(range)}"
+        text = "Current proposed range: $place\n\n$text"
+    }
+    let popup = red.ui.HoverInfo.for_view(anchored_view(mut editor), move text, .Markdown, [], .None)
+        .with_label("Inline answer").with_close_action(.Agent(.CancelInlineAssistRefine))
+    if turn.proposed_edit() is .Some((before, after)) {
+        popup = (move popup).with_diff(red.ui.HoverDiff {
+            file: turn.location.file.clone(), before: before.to_owned(), after: after.to_owned(), after_label: "proposed"
+        })
+    }
+    let is_wider = turn.result is .Some(result) && result.expanded_scope.is_some()
+    let is_edit = turn.result is .Some(result) && result.changes_text(turn.before)
+    let apply = red.config.Action.Agent(.ApplyReviewedInlineAssist(turn.request_id.clone()))
+    let decline = red.config.Action.Agent(.RejectPendingInlineAssist)
+    if turn.state == .Ready && is_wider {
+        popup = (move popup).with_label("Review wider edit · not applied")
+        if wider.is_some() { popup = (move popup).with_shortcut(std.text.Char('a'), "apply wider edit", move apply) }
+        popup = (move popup).with_shortcut(std.text.Char('d'), "decline", move decline)
+    } else if turn.state == .Ready && is_edit {
+        popup = (move popup).with_label("Review inline edit · not applied")
+            .with_shortcut(std.text.Char('d'), "decline", move decline)
+        if fits { popup = (move popup).with_shortcut(std.text.Char('a'), "apply edit", move apply) }
+    } else if current_inline_navigation(editor.documents, editor.screen) is .Some((comment, ordinal, count)) {
+        popup = (move popup).with_label("Inline answer · inline $ordinal of $count").with_inline_navigation(comment)
+    }
+    editor.dialogs.current_dialog = .Some(.Hover(move popup))
+}
+
+priv fn restore_open_annotations(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
+    let request: Option<str> = .None
+    if editor.inline.open is .Some(open) {
+        request = annotated_request(editor.inline, open.group, open.result_request)
+    }
+    let .Some(id) = move request else {
+        let message = "no retained annotations for this inline discussion"
+        set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+        return
+    }
+    let _ = show_annotations(mut editor, id, services)?
+    if editor.inline.open.is_some() { show_request(mut editor, services.now.monotonic) }
+}

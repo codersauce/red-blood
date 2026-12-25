@@ -1,0 +1,195 @@
+// Asks about one comment of an answer, in a discussion of its own. From src/editor/inline_comment_followup.rs.
+namespace red.editor
+
+priv const AGENT_UNAVAILABLE: str = "Agent is unavailable; the inline discussion remains in history"
+priv const EARLIER_TURNS: u64 = 3
+
+/// The comment as it is now, and its lines if they are in the current buffer.
+priv struct SelectedComment {
+    priv context: red.agent.InlineCommentContext
+    priv range: Option<red.text.undo.TextRange>
+}
+
+/// The conversation and the request that a comment belongs to.
+priv fn comment_discussion(editor: Editor, id: [u8; 16]) -> Option<(str, str)> {
+    let index = editor.documents.comments.index_of(id)?
+    let (request, _) = comment_request(editor.documents.comments.items[index])?
+    let .Some(conversation) = conversation_with(editor.inline, request) else { return .None }
+    .Some((conversation.id.clone(), request))
+}
+
+priv fn comment_request(comment: InlineComment) -> Option<(str, u64)> {
+    match comment.origin {
+        .Assist { request_id, comment_index, .. } | .HistoryPreview { request_id, comment_index } =>
+            .Some((request_id.clone(), comment_index)),
+        _ => .None,
+    }
+}
+
+priv fn selected_comment(
+    editor: Editor, id: [u8; 16]
+) -> SelectedComment needs { std.sys.Fs } fails { Error } {
+    let .Some(at) = editor.documents.comments.index_of(id) else {
+        fail Error { message: "inline comment is no longer available" }
+    }
+    let comment: view InlineComment = editor.documents.comments.items[at]
+    let .Some((request, index)) = comment_request(comment) else {
+        fail Error { message: "this item is not a retained inline comment" }
+    }
+    let .Some(conversation) = conversation_with(editor.inline, request) else {
+        fail Error { message: "inline discussion is no longer available" }
+    }
+    let workspace = red.system.utils.get_workspace_path()
+    if !red.system.utils.same_file_path(std.path.OsPath.from_str(conversation.cwd), workspace) {
+        fail Error { message: "open the comment's workspace before starting a follow-up" }
+    }
+    let assert .Some(position) = conversation.turns.find_index({ turn => turn.request_id == request })
+    let turn: view red.agent.InlineHistoryTurn = conversation.turns[position]
+    if index >= turn.comment_locations.len() {
+        fail Error { message: "comment source location is no longer available" }
+    }
+    let source = ""
+    if index < turn.comment_source_ids.len() && turn.comment_source_ids[index] is .Some(known)
+        && editor.inline.history.source(known) is .Some(text) {
+        source = text.to_owned()
+    }
+    let searched = SearchedTexts {}
+    let found = find_turn_comment(editor.documents, editor.inline, mut searched, turn, index)
+    let range: Option<red.text.undo.TextRange> = .None
+    if found is .Some(place) && place.index == active_index(editor.documents) && place.state != .Detached {
+        range = .Some(place.range)
+    }
+    let unchanged = found is .Some(place) && place.state == .Unchanged
+    let context = red.agent.InlineCommentContext {
+        cwd: conversation.cwd.clone(), request_id: request, comment_index: index,
+        location: turn.comment_locations[index].clone(), message: comment.message.clone(),
+        source: bounded_text(source, red.agent.MAX_CONTEXT_SOURCE_BYTES).to_owned(),
+        source_truncated: source.len() > red.agent.MAX_CONTEXT_SOURCE_BYTES,
+        discussion: discussion_until(conversation, position), outdated: comment.stale || comment.detached || !unchanged
+    }
+    context.validate() catch { red.agent.HistoryError { message } => fail Error { message } }
+    SelectedComment { context: move context, range }
+}
+
+priv fn bounded_text(text: str, limit: u64) -> view str from { text } {
+    text[..text.floor_char_boundary(std.num.min(limit, text.len()))]
+}
+
+/// It stops at the turn of the comment. Later turns can't change what "this comment" means.
+priv fn discussion_until(conversation: red.agent.InlineConversation, position: u64) -> str {
+    let limit = red.agent.MAX_CONTEXT_DISCUSSION_BYTES
+    let turn: view red.agent.InlineHistoryTurn = conversation.turns[position]
+    let whole = "You: ${turn.prompt}\nAssistant: ${turn.answer_text()}"
+    let selected = bounded_text(whole, limit * 3 / 4)
+    let remaining = limit - selected.len()
+    let earlier: Vec<str> = []
+    let i = position
+    while i > 0 && earlier.len() < EARLIER_TURNS {
+        i -= 1
+        let previous: view red.agent.InlineHistoryTurn = conversation.turns[i]
+        if previous.state == .Pending { continue }
+        let told = "Earlier user: ${previous.prompt}\nEarlier assistant: ${previous.answer_text()}\n\n"
+        let text = bounded_text(told, remaining).to_owned()
+        remaining -= text.len()
+        earlier.push(move text)
+    }
+    earlier.reverse()
+    let discussion = std.text.join(earlier, "")
+    discussion.push(selected)
+    if turn.parent_comment is .Some(parent) {
+        let told = "\nEarlier selected comment: ${parent.message}"
+        discussion.push(bounded_text(told, limit.saturating_sub(discussion.len())))
+    }
+    discussion
+}
+
+/// Starts a new discussion about the comment, here or in the pane of the agent.
+priv fn ask_about_comment(
+    mut editor: Editor, id: [u8; 16], in_agent: bool, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let selected = selected_comment(editor, id) catch {
+        Error { message } => {
+            set_legacy_message(mut editor.notifications, .Some(message), now)
+            return
+        }
+    }
+    if in_agent {
+        ask_agent_about_comment(mut editor, move selected.context, services, mut step)?
+        return
+    }
+    let .Some(range) = selected.range else {
+        let text = "This comment's source is detached. Start in Agent to locate and verify the current code; no editable range has been guessed."
+        let popup = red.ui.HoverInfo.for_view(anchored_view(mut editor), move text, .Plaintext, [], .None)
+            .with_label("Comment source detached")
+            .with_shortcut(std.text.Char('A'), "ask Agent", .Agent(.AskInlineComment { id, in_agent: true }))
+        editor.dialogs.current_dialog = .Some(.Hover(move popup))
+        return
+    }
+    // The user shouldn't write a prompt that red can't send.
+    if (try inline_assist_context(mut editor, range)) is .Err(Error { message }) {
+        set_legacy_message(mut editor.notifications, .Some(message.clone()), now)
+        return
+    }
+    let .Some(pane) = editor.screen.window_manager.active_window() else { return }
+    let window_id = pane.id
+    let changed = if selected.context.outdated { " · source changed" } else { "" }
+    let scope = "comment · lines ${range.start.line + 1}–${shown_last_line(range)}$changed"
+    close_inline_history(mut editor, true, services, mut step)?
+    park_open_request(mut editor, now)
+    let group = new_inline_group(mut editor.inline)?
+    let request = new_inline_request(editor.documents, group, window_id, range, scope, false)
+    request.parent_comment = .Some(move selected.context)
+    editor.inline.open = .Some(move request)
+    show_request_as(mut editor, .Prompt { initial: "", refining: false }, now)
+}
+
+/// Goes on with the discussion that the comment is from.
+priv fn refine_inline_comment(
+    mut editor: Editor, id: [u8; 16], services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let .Some((group, request)) = comment_discussion(editor, id) else { return }
+    let selected = selected_comment(editor, id) catch {
+        Error { message } => {
+            set_legacy_message(mut editor.notifications, .Some(message), now)
+            return
+        }
+    }
+    open_history_at(mut editor, group, request, services, mut step)?
+    let unfinished = conversation_in(editor.inline, group) is .Some(conversation)
+        && last_turn(conversation) is .Some(latest) && latest.state is .Pending | .Ready
+    let goes_on = unfinished || has_parked_draft(editor.inline, group)
+    execute_history_action(mut editor, .Continue, services, mut step)?
+    if goes_on { return }
+    let is_new = editor.inline.open is .Some(open) && open.group == group && open.request.is_none()
+    if !is_new { return }
+    let assert .Some(open) = editor.inline.open.take()
+    open.parent_comment = .Some(move selected.context)
+    editor.inline.open = .Some(move open)
+    show_request_as(mut editor, .Prompt { initial: "", refining: false }, now)
+}
+
+/// Hides the whole discussion that the comment is from.
+priv fn resolve_inline_comment(mut editor: Editor, id: [u8; 16], now: u64) needs { red.filetype.Callback, std.sys.Fs } {
+    let .Some((group, _)) = comment_discussion(editor, id) else { return }
+    if !select_comment_by_id(mut editor, id, now) { return }
+    let next: Option<[u8; 16]> = .None
+    if comment_group_with(editor.documents, editor.screen, id) is .Some(view) {
+        let comments: view InlineComments = editor.documents.comments
+        let others = [comments.items[i].id for i in view.members if !comments.items[i].belongs_to(group)]
+        next = others.get_cloned(0)
+    }
+    editor.inline.history.change_conversation(group) { conversation =>
+        conversation.resolved = true
+        true
+    }
+    remove_comment_group(mut editor.documents.comments, group)
+    restore_inline_annotations(mut editor)
+    sync_inline_activity(mut editor, now)
+    set_active_inline_comment(mut editor.documents, editor.screen, next)
+    if next is .Some(other) { let _ = select_comment_by_id(mut editor, other, now) }
+    editor.dialogs.current_dialog = .None
+    let message = "inline discussion resolved · Space H to restore"
+    set_legacy_message(mut editor.notifications, .Some(message), now)
+}

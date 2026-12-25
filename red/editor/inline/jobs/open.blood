@@ -1,0 +1,186 @@
+// Brings a request back to the screen, from its mark or from the history. From src/editor/inline_jobs.rs:743.
+namespace red.editor
+
+/// Goes to the code of the request and shows how it stands. A file that isn't open gets opened.
+priv fn open_inline_request(
+    mut editor: Editor, group: str, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    park_open_request(mut editor, now)
+    if editor.inline.browser.is_some() { close_inline_history(mut editor, true, services, mut step)? }
+    complete_ready_answers(mut editor)
+    sync_inline_activity(mut editor, now)
+
+    let request: Option<str> = .None
+    let file: Option<str> = .None
+    if conversation_in(editor.inline, group) is .Some(conversation) && last_turn(conversation) is .Some(turn) {
+        request = .Some(turn.request_id.clone())
+        file = .Some(turn.location.file.clone())
+    } else if editor.inline.parked.get_view(group) is .Some(parked) { file = .Some(parked.place.file.clone()) }
+    let .Some(name) = move file else {
+        set_legacy_message(mut editor.notifications, .Some("inline item is no longer available"), now)
+        return
+    }
+    let bound: Option<red.text.buffer.BufferId> = if request is .Some(id) { editor.inline.bindings.lookup(id) } else {
+        if editor.inline.parked.get_view(group) is .Some(parked) { parked.bound } else { .None }
+    }
+    open_source_file(mut editor, name, bound, services)?
+    if request is .Some(id) { complete_ready_answer(mut editor, id) }
+
+    let .Some(found) = find_request(editor, group, request) else {
+        let text = "The source buffer is no longer available. The draft remains in InlineHistory."
+        if request is .Some(id) && editor.inline.history.turn(id) is .Some(turn) { text = turn.answer_text() }
+        show_retained(mut editor, move text, "Inline result · source unavailable")
+        return
+    }
+    if active_index(editor.documents) != found.index { set_current_buffer(mut editor, found.index, mut step) }
+    let .Some(window) = editor.screen.window_manager.active_window() else { return }
+    let window_id = window.id
+    resume_request(mut editor, group, request, found, window_id, now)
+}
+
+/// Unless a buffer has it already.
+priv fn open_source_file(
+    mut editor: Editor, file: str, bound: Option<red.text.buffer.BufferId>, services: Services
+) needs { ActionServices } fails { Error } {
+    let is_open = editor.documents.buffers.any { buffer =>
+        bound == .Some(buffer.id()) || (!file.is_empty() && has_file_name(buffer, file))
+    }
+    if is_open || !red.system.utils.is_file(std.path.OsPath.from_str(file)) { return }
+    let _ = execute_with_tracking(mut editor, .Files(.OpenFile(file.clone())), services, false)?
+}
+
+priv fn find_request(editor: Editor, group: str, request: Option<str>) -> Option<FoundSource> {
+    let searched = SearchedTexts {}
+    let turn: Option<view red.agent.InlineHistoryTurn> =
+        if request is .Some(id) { editor.inline.history.turn(id) } else { .None }
+    let .Some(parked) = editor.inline.parked.get_view(group) else {
+        let .Some(known) = turn else { return .None }
+        return find_turn(editor.documents, editor.inline, mut searched, known)
+    }
+    let expected: view str = parked.request.expected_text
+    if turn is .Some(known) {
+        let bound = editor.inline.bindings.lookup(known.request_id)
+        return find_source(editor.documents, mut searched, known.location, bound, expected, true)
+    }
+    find_source(editor.documents, mut searched, parked.place, parked.bound, expected, true)
+}
+
+/// The code is on the screen now.
+priv fn resume_request(
+    mut editor: Editor, group: str, turn: Option<str>, found: FoundSource, window: red.editing.window.WindowId, now: u64
+) needs { red.filetype.Callback, std.sys.Fs, std.sys.Env } {
+    let saved = editor.inline.parked.remove(group)
+    let draft: Option<InlineDraft> = .None
+    let place: Option<(red.agent.InlineLocation, Option<red.text.buffer.BufferId>)> = .None
+    let request = if move saved is .Some(parked) {
+        let ParkedRequest { request: known, draft: text, place: location, bound } = move parked
+        draft = move text
+        place = .Some((move location, bound))
+        move known
+    } else {
+        let assert .Some(id) = turn
+        reopened_request(editor, group, id, found, window)
+    }
+    request.window = window
+    // A draft may follow its code to another place. A result can't, because it was made for that very text.
+    if draft.is_some() && found.state == .Unchanged {
+        let buffer: view red.text.buffer.Buffer = current_buffer(editor.documents)
+        request.range = found.range
+        request.buffer = buffer.id()
+        request.expected_revision = .Some(buffer.revision())
+    }
+    go_to_text_position(mut editor, found.range.start)
+    refresh_action_goal(mut editor)
+
+    if draft is .Some(kept) && !target_matches(editor.documents, request) {
+        let text = "The draft target changed. Select the intended source before starting another request.\n\nSaved draft:\n${kept.text}"
+        let assert .Some((location, bound)) = move place
+        editor.inline.parked.insert(group.clone(), ParkedRequest {
+            request: move request, draft: move draft, place: move location, bound
+        })
+        show_retained(mut editor, move text, "Inline draft retained")
+        return
+    }
+    editor.inline.open = .Some(move request)
+    sync_inline_activity(mut editor, now)
+    select_comment_for_group(mut editor, group)
+    if move draft is .Some(kept) {
+        show_request_as(mut editor, .Prompt { initial: kept.text, refining: kept.refining }, now)
+    } else { show_request(mut editor, now) }
+}
+
+/// A request that only the history still knows.
+priv fn reopened_request(
+    editor: Editor, group: str, id: str, found: FoundSource, window: red.editing.window.WindowId
+) -> InlineRequest {
+    let assert .Some(turn) = editor.inline.history.turn(id)
+    let expected = expected_source(turn).to_owned()
+    let buffer: view red.text.buffer.Buffer = current_buffer(editor.documents)
+    let exact = found.state == .Unchanged && buffer.text_in_range(found.range) == expected
+    InlineRequest {
+        group: group.clone(), parent_comment: turn.parent_comment.clone(), allow_expansion: turn.allow_expansion,
+        buffer: buffer.id(), window, expected_revision: if exact { .Some(buffer.revision()) } else { .None },
+        range: found.range, expected_text: expected,
+        scope: "lines ${found.range.start.line + 1}–${shown_last_line(found.range)} · reopened",
+        request: .Some(id.clone()), transaction: turn.transaction_id.clone(),
+        result_request: if turn.result.is_some() { .Some(id.clone()) } else { .None }
+    }
+}
+
+/// What red still has of a request whose code it can't show. Closing it goes to the history.
+priv fn show_retained(mut editor: Editor, move text: str, label: str) needs { red.filetype.Callback } {
+    let popup = red.ui.HoverInfo.for_view(anchored_view(mut editor), move text, .Plaintext, [], .None)
+        .with_label(label.clone()).with_close_action(.Agent(.OpenInlineHistory))
+    editor.dialogs.current_dialog = .Some(.Hover(move popup))
+}
+
+/// The request that the last notice was about.
+priv fn open_latest_completion(
+    mut editor: Editor, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    if editor.inline.notice.latest is .Some(request) {
+        let id = request.clone()
+        open_inline_completion(mut editor, id, services, mut step)?
+        return
+    }
+    let message = "no background inline completion yet · Space H opens history"
+    set_legacy_message(mut editor.notifications, .Some(message), services.now.monotonic)
+}
+
+priv fn open_inline_completion(
+    mut editor: Editor, request: str, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let .Some(conversation) = conversation_with(editor.inline, request) else {
+        let message = "inline result is no longer available · Space H opens history"
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return
+    }
+    let group = conversation.id.clone()
+    let is_latest = last_turn(conversation) is .Some(latest) && latest.request_id == request
+    if editor.inline.notice.request is .Some(shown) && shown == request {
+        editor.inline.notice.request = .None
+        editor.inline.notice.until = .None
+    }
+    editor.input.waiting_key_action = .None
+    editor.input.waiting_command = .None
+    clear_keymap_hints(mut editor.input)
+    editor.input.repeater = .None
+    park_open_request(mut editor, now)
+    if !is_normal(editor.input.mode) {
+        let _ = execute_with_tracking(mut editor, .App(.EnterMode(.Normal)), services, false)?
+    }
+    editor.screen.panels.focus_editor()
+    let assert .Some(turn) = editor.inline.history.turn(request)
+    if !turn.agent_outcomes.is_empty() {
+        let latest = turn.agent_outcomes.len() - 1
+        view_agent_changes(mut editor, request, latest, 0, services, mut step)?
+    } else if turn.has_code_change() {
+        view_inline_changes(mut editor, request, 0, services, mut step)?
+    } else if is_latest {
+        open_inline_request(mut editor, group, services, mut step)?
+    } else {
+        open_history_at(mut editor, group, request, services, mut step)?
+    }
+}

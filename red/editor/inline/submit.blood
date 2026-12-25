@@ -1,0 +1,115 @@
+// Sends the prompt of the open request. From src/editor/inline_actions.rs:155.
+//
+// The editor can't reach the agent's program itself. So the action writes the turn into the history and shows that the
+// agent works on it, and `send_inline_prompt` starts it in the same turn of the main loop.
+namespace red.editor
+
+/// A prompt on its way to the agent.
+priv struct InlinePrompt {
+    priv request: str
+    priv cwd: std.path.OsPath
+    priv text: str
+    priv context: str
+    /// The earlier discussion, for an agent that doesn't know it.
+    priv recovered: str
+}
+
+priv const DISCUSSION_TURNS: u64 = 4
+priv const MAX_DISCUSSION_TEXT: u64 = 16 * 1024
+
+/// Fails with what the user should know. Then nothing has changed.
+priv fn submit_inline_prompt(
+    mut editor: Editor, prompt: str, services: Services
+) needs { ActionServices } fails { Error } {
+    let range = submission_target(editor)?
+    let assert .Some(open) = editor.inline.open.take()
+    // The agent knows the old text, so it starts over.
+    if (range != open.range || !target_matches(editor.documents, open)) && open.session.take() is .Some(session) {
+        close_inline_session(mut editor, session)
+    }
+    let group = open.group.clone()
+    editor.inline.open = .Some(move open)
+    let context = inline_assist_context(mut editor, range)?
+    let recovered = recovered_discussion(editor.inline, group)
+    let request = std.Uuid.v4() catch { error => fail Error { message: "Could not start the request: $error" } }
+    let id = request.text()
+    begin_inline_turn(mut editor, id, prompt, range, services.now)?
+
+    let assert .Some(sent) = editor.inline.open.take()
+    let buffer: view red.text.buffer.Buffer = current_buffer(editor.documents)
+    sent.buffer = buffer.id()
+    sent.range = range
+    sent.expected_revision = .Some(buffer.revision())
+    sent.expected_text = buffer.text_in_range(range)
+    sent.request = .Some(id.clone())
+    editor.inline.open = .Some(move sent)
+    editor.inline.unsent.push(id.clone())
+    editor.agents.errands.push(.SubmitInline(InlinePrompt {
+        request: move id, cwd: red.system.utils.get_workspace_path(), text: prompt.clone(), context, recovered
+    }))
+    show_request_as(mut editor, .Working, services.now.monotonic)
+    sync_inline_activity(mut editor, services.now.monotonic)
+}
+
+/// Starts the agent if it doesn't run. If that fails, the request does too.
+priv fn send_inline_prompt(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, prompt: InlinePrompt, now: u64
+) needs { red.filetype.Callback, red.providers.ProviderNeeds } {
+    // A program that's gone takes the older requests with it, but not this one.
+    settle_agent_loss(mut editor, mut provider, "unexpectedly", .NewSession { always: false }, now)
+    let .Some(command) = inline_command(mut editor.inline, prompt) else { return }
+    let sent = try {
+        ensure_agent(mut editor, mut provider, prompt.cwd, now)?
+        provider.run(move command, now) catch { error => fail Error { message: agent_error_text(error) } }
+    }
+    let .Err(Error { message }) = move sent else { return }
+    let foreground = is_foreground(editor, prompt.request)
+    editor.inline.history.finish(prompt.request, .Failed, .Some(message.clone()))
+    let _ = change_request(mut editor.inline, prompt.request) { known => known.session = .None }
+    if foreground { show_request_as(mut editor, .Failed(move message), now) }
+    sync_inline_activity(mut editor, now)
+}
+
+/// None if the user has closed the request meanwhile.
+priv fn inline_command(mut inline: Inline, prompt: InlinePrompt) -> Option<red.agent.Command> {
+    inline.unsent.retain { waiting => waiting != prompt.request }
+    if !turn_is_pending(inline, prompt.request) { return .None }
+    let session: Option<str> = .None
+    if request_at(inline, prompt.request) is .Some(known) { session = known.session.clone() }
+    let (request, text) = (prompt.request.clone(), prompt.text.clone())
+    if session is .Some(id) {
+        return .Some(.InlineFollowup {
+            request, session: red.agent.SessionId { raw: id.clone() }, prompt: text, context: prompt.context.clone()
+        })
+    }
+    .Some(.InlineStart {
+        request, cwd: prompt.cwd.clone(), prompt: text, context: "${prompt.context}${prompt.recovered}"
+    })
+}
+
+/// An agent that doesn't run has already forgotten it.
+priv fn end_inline_session(
+    mut provider: red.providers.AgentProvider, session: str, now: u64
+) needs { red.providers.ProviderNeeds } {
+    if !provider.is_running() { return }
+    let _ = (try provider.run(.Close { session: red.agent.SessionId { raw: session.clone() } }, now)).is_ok()
+}
+
+priv fn recovered_discussion(inline: Inline, group: str) -> str {
+    let discussion = discussion_text(inline, group)
+    if discussion.is_empty() { return discussion }
+    "\n\n<recovered_inline_history>\nEarlier discussion, not current source. Re-evaluate against the current target.\n$discussion</recovered_inline_history>"
+}
+
+/// The last turns of a conversation. One that's too long is left out.
+priv fn discussion_text(inline: Inline, group: str) -> str {
+    let .Some(conversation) = conversation_in(inline, group) else { return "" }
+    let ended = [i for i in 0..conversation.turns.len() if conversation.turns[i].state != .Pending]
+    let text = ""
+    for i in ended[ended.len().saturating_sub(DISCUSSION_TURNS)..] {
+        let turn: view red.agent.InlineHistoryTurn = conversation.turns[i]
+        let part = "\nYou: ${turn.prompt}\nAssistant: ${turn.answer_text()}\nOutcome: ${turn.status()}\n"
+        if text.len() + part.len() <= MAX_DISCUSSION_TEXT { text.push(part) }
+    }
+    text
+}

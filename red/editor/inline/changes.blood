@@ -1,0 +1,177 @@
+// What an applied edit left in the text: a mark at its first change, and where its code is now.
+// From src/editor/inline_changes.rs.
+namespace red.editor
+
+/// A mark that the history wants to have in the text.
+priv struct HistoryMarker {
+    priv origin: InlineCommentOrigin
+    /// Which of the open buffers.
+    priv index: u64
+    priv line: u64
+    priv message: str
+}
+
+/// Deleted code leaves nothing to search for. Its place is where the text around it meets.
+priv fn find_change(
+    documents: Documents, inline: Inline, mut searched: SearchedTexts, turn: red.agent.InlineHistoryTurn
+) -> Option<FoundSource> {
+    let expected: view str = if turn.disposition == .Undone { turn.before } else { turn.reviewed() }
+    let bound = inline.bindings.lookup(turn.request_id)
+    if !expected.is_empty() { return find_source(documents, mut searched, turn.location, bound, expected, true) }
+    let index = if bound is .Some(id) { buffer_index(documents, id)? } else {
+        documents.buffers.find_index({ buffer => has_file_name(buffer, turn.location.file) })?
+    }
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    if buffer.byte_len() > MAX_SEARCHED_BYTES { return .None }
+    let text = searched_text(mut searched, buffer)
+    let offset = find_deletion(text, turn.location)?
+    let position = buffer.char_idx_to_position(text[..offset].char_count())
+    .Some(FoundSource { index, range: red.text.undo.TextRange.insertion(position), state: .Unchanged })
+}
+
+priv fn find_deletion(text: str, place: red.agent.InlineLocation) -> Option<u64> {
+    let tracked = character_offset(text, place.start_char)
+    if !place.detached && is_between(text, tracked, place) { return .Some(tracked) }
+    let around = "${place.context_before}${place.context_after}"
+    if around.is_empty() { return if text.is_empty() { .Some(0) } else { .None } }
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while (try text.find_from(around, from)) is .Ok(start) {
+        from = start + around.len()
+        let offset = start + place.context_before.len()
+        if !is_between(text, offset, place) { continue }
+        if found.is_some() { return .None }
+        found = .Some(offset)
+    }
+    found
+}
+
+/// Without a text on one side, that side is the start or the end of the file.
+priv fn is_between(text: str, offset: u64, place: red.agent.InlineLocation) -> bool {
+    let follows = if place.context_before.is_empty() { offset == 0 } else { text[..offset].ends_with(place.context_before) }
+    let leads = if place.context_after.is_empty() { offset == text.len() } else {
+        text[offset..].starts_with(place.context_after)
+    }
+    follows && leads
+}
+
+/// The byte where this character starts, or the end of the text.
+priv fn character_offset(text: str, character: u64) -> u64 {
+    let left = character
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if left == 0 { return i }
+        left -= 1
+    }
+    text.len()
+}
+
+priv fn change_status(documents: Documents, found: FoundSource, turn: red.agent.InlineHistoryTurn) -> view str {
+    if turn.disposition == .Undone { return "Undone" }
+    if found.state != .Unchanged { return "Applied · source changed" }
+    if documents.buffers[found.index].is_dirty() { "Applied · buffer unsaved" } else { "Applied · buffer saved" }
+}
+
+priv fn change_label(editor: Editor, turn: red.agent.InlineHistoryTurn, found: Option<FoundSource>) -> view str {
+    if turn.disposition == .Undone { return "Undone" }
+    let .Some(source) = found else { return "Applied · source unavailable" }
+    change_status(editor.documents, source, turn)
+}
+
+/// Where a change starts in the text, or the whole code if that has changed since.
+priv fn change_position(
+    buffer: red.text.buffer.Buffer, turn: red.agent.InlineHistoryTurn, found: FoundSource,
+    hunk: Option<red.agent.InlineChangeHunk>
+) -> red.text.undo.TextPosition {
+    if found.state != .Unchanged || turn.disposition == .Undone { return found.range.start }
+    let within: u64 = if hunk is .Some(change) { change.start_char } else { 0 }
+    buffer.char_idx_to_position(buffer.position_to_char_idx(found.range.start).saturating_add(within))
+}
+
+/// Keeps one mark for each conversation that has changed code. They outlive the agent's conversation.
+priv fn sync_change_summaries(mut editor: Editor) needs { std.sys.Fs } {
+    let markers = agent_markers(editor.documents, editor.inline)
+    let searched = SearchedTexts {}
+    for conversation in editor.inline.history.conversations() {
+        if conversation.resolved { continue }
+        let .Some(turn) = summarized_turn(conversation) else { continue }
+        if change_marker(editor.documents, editor.inline, mut searched, turn) is .Some(marker) { markers.push(marker) }
+    }
+    place_markers(mut editor.documents, markers)
+}
+
+/// The turn that the user has picked, or the latest with a summary.
+priv fn summarized_turn(
+    conversation: red.agent.InlineConversation
+) -> Option<view red.agent.InlineHistoryTurn> from { conversation } {
+    let latest: Option<u64> = .None
+    for i in 0..conversation.turns.len() {
+        if conversation.turns[i].change_summary.is_none() { continue }
+        latest = .Some(i)
+        if conversation.visible_request is .Some(request) && conversation.turns[i].request_id == request { break }
+    }
+    let at = latest?
+    conversation.turns.get_view(at)
+}
+
+priv fn change_marker(
+    documents: Documents, inline: Inline, mut searched: SearchedTexts, turn: red.agent.InlineHistoryTurn
+) -> Option<HistoryMarker> {
+    let .Some(summary) = turn.change_summary else { return .None }
+    if summary.hidden || !turn.has_code_change() { return .None }
+    let found = find_change(documents, inline, mut searched, turn)?
+    if found.state == .Detached { return .None }
+    let first: Option<red.agent.InlineChangeHunk> = if summary.hunks.is_empty() { .None } else { .Some(summary.hunks[0]) }
+    let position = change_position(documents.buffers[found.index], turn, found, first)
+    let status = change_status(documents, found, turn)
+    let prompt = red.text.unicode_utils.first_prompt_line(turn.prompt)
+    .Some(HistoryMarker {
+        origin: .ChangeSummary { request_id: turn.request_id.clone() }, index: found.index, line: position.line,
+        message: "✓ $status · ${summary.hunks.len()} location(s)\n$prompt · Space v changes · Space H"
+    })
+}
+
+/// Marks that are right already stay as they are, so that nothing has to be drawn again.
+priv fn place_markers(mut documents: Documents, markers: Vec<HistoryMarker>) {
+    let placed: Vec<bool> = Vec.filled(markers.len(), false)
+    let i: u64 = 0
+    while i < documents.comments.items.len() {
+        if !(documents.comments.items[i].origin is .ChangeSummary { .. } | .AgentOutcome { .. }) {
+            i += 1
+            continue
+        }
+        let wanted = markers.find_index { marker => marker.origin == documents.comments.items[i].origin }
+        let .Some(at) = wanted else {
+            let _ = documents.comments.items.try_remove(i)
+            documents.comments.epoch += 1
+            continue
+        }
+        placed[at] = true
+        if !is_placed(documents, documents.comments.items[i], markers[at]) {
+            let id = documents.comments.items[i].id
+            documents.comments.items[i] = marker_comment(documents, markers[at], id)
+            documents.comments.epoch += 1
+        }
+        i += 1
+    }
+    for at in 0..markers.len() {
+        if placed[at] { continue }
+        let id = documents.comments.new_id()
+        let comment = marker_comment(documents, markers[at], id)
+        documents.comments.push(move comment)
+    }
+}
+
+priv fn is_placed(documents: Documents, comment: InlineComment, marker: HistoryMarker) -> bool {
+    let buffer: view red.text.buffer.Buffer = documents.buffers[marker.index]
+    let line = std.num.min(marker.line, buffer.navigable_line_count().saturating_sub(1))
+    let character = buffer.position_to_char_idx(red.text.undo.TextPosition.new(line, 0))
+    !comment.detached && comment.message == marker.message && comment.anchor.buffer_id == buffer.id()
+        && comment.anchor.char_index == character && comment.end_anchor.char_index == character
+}
+
+priv fn marker_comment(documents: Documents, marker: HistoryMarker, id: [u8; 16]) -> InlineComment {
+    make_marker(
+        documents.buffers[marker.index], id, marker.line, marker.line, marker.message.clone(), marker.origin.clone()
+    )
+}
