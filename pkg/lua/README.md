@@ -89,8 +89,10 @@ modules because they cannot yield to the host.
   limit of zero disables that ceiling. Host buffers are outside the Lua heap.
 - Every 500 Lua instructions the hook checks whether the previous count
   reached 2,000,000. Call `begin_turn` when starting a new host turn.
-  Immediate resumes share the budget. Work inside C functions, including
-  Lua pattern matching, can run longer than the instruction limit suggests.
+  Immediate resumes share the budget. `string.find`, `match`, `gmatch` and
+  `gsub` pay for their work too, 16 steps as one instruction
+  ([patterns.c](patterns.c)). Other C functions are free, and only the
+  memory limit bounds them.
 - Filetype rules use 1 MiB and 50,000 instructions.
 - Each data read has a separate 64 MiB allowance, charging 88 bytes per
   visited value plus string and key bytes. Shared subtrees count each time.
@@ -108,6 +110,9 @@ at successive calls, both once and through Lua’s emergency retry.
 Run `tools/limited --gb 4 --seconds 60 -- blood test pkg/lua/bench.blood --release --show-output`
 for the best time per operation over ten rounds. The test drives Blood’s
 `std.perf.Bencher` because `blood bench` cannot provide the VM service.
+
+`patterns.c` is a copy of the matcher in `vendor/lstrlib.c` that counts its
+steps. `diff` shows the lines that are ours.
 
 The bridge replaces mlua in red’s `src/plugin/lua`. The unmodified
 [Lua 5.5.1 sources](vendor/) are © 1994–2026 Lua.org, PUC-Rio, under the

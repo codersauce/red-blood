@@ -55,6 +55,35 @@ pub struct Error {
     pub cause: Cause
 }
 
+/// The contents of a file, which may lie in several places, in the file's order.
+pub trait Pieces {
+    fn count(all: view Self) -> u64
+    fn piece(all: view Self, i: u64) -> [u8] from { all }
+}
+
+impl Pieces for [u8] {
+    fn count(_all: view [u8]) -> u64 { 1 }
+    fn piece(all: view [u8], _i: u64) -> [u8] { all }
+}
+
+priv fn length_of<S: Pieces>(contents: S) -> u64 {
+    let length: u64 = 0
+    for i in 0..contents.count() { length += contents.piece(i).len() }
+    length
+}
+
+/// Whether `bytes` are the whole contents.
+pub fn same_bytes<S: Pieces>(bytes: [u8], contents: S) -> bool {
+    if bytes.len() != length_of(contents) { return false }
+    let at: u64 = 0
+    for i in 0..contents.count() {
+        let piece = contents.piece(i)
+        if !bytes[at..at + piece.len()].eq(piece) { return false }
+        at += piece.len()
+    }
+    true
+}
+
 /// Improvement 4. A failed folder sync leaves a visible replacement.
 /// Journal it before rollback and advance the snapshot generation even on this error.
 pub fn Error.published(error: Error) -> bool {
@@ -104,8 +133,22 @@ pub fn write_observed(
     before_publish: std.os.Fd -> Result<(), Error>,
     checkpoint: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    if options.max_bytes is .Some(limit) && contents.len() > limit {
-        fail Error { path: path.clone(), step: .Validate, cause: .TooLarge { size: contents.len(), limit } }
+    write_pieces(parent, path, contents, options, { dir => before_publish(dir) }, { step => checkpoint(step) })?
+}
+
+/// `write_observed` for contents that nobody has joined.
+@inline
+pub fn write_pieces<S: Pieces>(
+    parent: Option<view std.os.Fd>,
+    path: std.path.OsPath,
+    contents: S,
+    options: Options,
+    before_publish: std.os.Fd -> Result<(), Error>,
+    checkpoint: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let size = length_of(contents)
+    if options.max_bytes is .Some(limit) && size > limit {
+        fail Error { path: path.clone(), step: .Validate, cause: .TooLarge { size, limit } }
     }
     let leaf = destination_leaf(path, parent.is_some())?
     with_parent(parent, path, { dir =>
@@ -167,11 +210,11 @@ priv fn require_directory(
     if metadata.kind != .Dir { fail io_error(path, .OpenDirectory, .NotDir) }
 }
 
-priv fn publish_in(
+priv fn publish_in<S: Pieces>(
     parent: std.os.Fd,
     path: std.path.OsPath,
     leaf: [u8],
-    contents: [u8],
+    contents: S,
     options: Options,
     before_publish: std.os.Fd -> Result<(), Error>,
     checkpoint: Step -> ()
@@ -263,25 +306,29 @@ priv fn same_temporary(
     result is .Ok(metadata) && std.sys.stat_meta(metadata).file_id() == .Some(identity)
 }
 
-priv fn stage(
+priv fn stage<S: Pieces>(
     move file: std.os.Fd,
     path: std.path.OsPath,
-    contents: [u8],
+    contents: S,
     permissions: Permissions,
     checkpoint: Step -> ()
 ) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let metadata = {
         errdefer std.sys.Fs.close_quiet(move file)
         let offset: u64 = 0
-        while offset < contents.len() {
-            let count = file.pwrite(contents[offset..], offset) catch {
-                std.os.Errno { code } => fail errno_error(path, .Write, code)
+        for i in 0..contents.count() {
+            let piece = contents.piece(i)
+            let end = offset + piece.len()
+            while offset < end {
+                let count = file.pwrite(piece[piece.len() - (end - offset)..], offset) catch {
+                    std.os.Errno { code } => fail errno_error(path, .Write, code)
+                }
+                if count == 0 { fail errno_error(path, .Write, std.os.EIO) }
+                offset += count
+                checkpoint(.Write)
             }
-            if count == 0 { fail errno_error(path, .Write, std.os.EIO) }
-            offset += count
-            checkpoint(.Write)
         }
-        if contents.len() == 0 { checkpoint(.Write) }
+        if offset == 0 { checkpoint(.Write) }
         if permissions is .Exact(mode) {
             std.sys.set_file_mode(file, mode) catch {
                 std.sys.IoError { kind, .. } => fail io_error(path, .SetPermissions, kind)
@@ -290,7 +337,7 @@ priv fn stage(
         checkpoint(.SetPermissions)
         sync_all(file, path, .SyncFile)?
         let synced = temporary_metadata(file, path, .SyncFile)?
-        if synced.len != contents.len() { fail errno_error(path, .SyncFile, std.os.EIO) }
+        if synced.len != offset { fail errno_error(path, .SyncFile, std.os.EIO) }
         checkpoint(.SyncFile)
         synced
     }
