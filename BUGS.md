@@ -318,6 +318,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
 - **The port** notices the undo and goes on.
 
+### red 0.17.0: the cursor can be shown on the wrong row at the end of a file
+
+- **Where:** `render` in `src/editor/rendering.rs:1410`. It follows the cursor, checks the bounds, paints, and then `render_diff` calls `draw_cursor`, which follows the cursor once more. With a last line taller than the window and a `scrolloff`, the bounds check and following the cursor disagree, so the view moves after the paint.
+- **What happens:** the screen shows the line before the last at the top, but the cursor stands on the first row, on text that isn't its own. The next key moves the view back.
+- **Test:** a window of 60x14 with `scrolloff = 3` and `breakindent`, two lines in `a.py`, the second one longer than the window once it's indented. Press `G`, `d`, `d`, `p`. The cursor is on line 2, which starts on the sixth row, and red puts it on the first.
+- **Status:** confirmed with the recorder in the pinned red and in 9ca8e4c1d, and the order of the calls with a debugger. Rare, and the text is right.
+- **The port** paints the same view and has the cursor on its line.
+
 ### red 0.17.0: Escape doesn't cancel a count
 
 - **Where:** `event_to_key_action` in `src/editor.rs:25885`. The count is only cleared once a key has an action. Escape has none in Normal mode, and neither do unknown keys such as `gp`.

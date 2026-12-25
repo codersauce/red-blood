@@ -9,11 +9,12 @@ On branch `worker-ends` in `~/code/red-port.plugins`, on top of `phase-7-symbols
 - **The worker of `red plugin check`, `test` and `try` ends by itself** when its red was killed, after 20 seconds at the latest. Rust red leaves it running (`BUGS.md`). A companion already ended with its input. The new check `killed_red` in `tools/check-editor` kills both parents with SIGKILL. It fails with the port before this and with Rust red.
 - **Nothing stays after a stopped run:** `tools/check-editor`, `record-author`, `red_command.py` (three recorders) and `compare-packs` run red under `tools/limited`, which ends everything that red started. A `timeout` of Python only ended the first process. `tools/crash-red` could wait forever for a killed editor whose output nobody read.
 - **Checked here:** `blood check`, lint, 74 tests of `red/plugin/author`, `red/cli` and `red/editor/agent`, `record-author --check`, and the recorders `record-plugins`, `record-languages` and `record-damaged-packages`, which changed no recording. The first 25 checks of `tools/check-editor` pass.
-- **Still open:** the other 11 checks of `tools/check-editor`, started before the user's pause for big runs, and the CI.
+- **All 36 checks of `tools/check-editor` pass,** in two parts, because the first run stopped at a memory limit of 16 GB that was too low for the three checks that compile. It's 40 now.
+- **Still open:** merging `main` with PR 29, and the CI (PR 30).
 
 **Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
 
-**Next:** two view differences that Port core gave me (1344 and 3324): the port's first visible line is one higher than in Rust red when the last line doesn't fit. Port core's notes are in its message, the sessions in the scratchpad.
+**The view differences 1344 and 3324** stay, and are in `PLAN.md`: in 3324 Rust red puts the cursor on a wrong row (`BUGS.md`), and in 1344 it moves another window after an edit that changes nothing. 2102 and 2312 match.
 
 **Files with `\r\n` or mixed endings:** 540 cases with suggestions and snippets, 160 runs of a plugin with 30 random edits each and 100 runs of an agent with about 30 each, played in `catch-up` 7d7a5fec and Rust red 9ca8e4c1d with undo, redo and saving. The saved bytes were the same in all.
 
@@ -51,7 +52,6 @@ Before that:
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
 - **`worker-ends`:** `red/plugin/author/worker.blood` and its tests, `red/plugin/package.blood`, one line each in `red/cli/plugins.blood` and `red/editor/agent/plugin_tool_work.blood`, `tools/{check-editor,crash-red,compare-packs}`, `tools/recorder/{record-author,red_command.py}`
-- **Next, the view differences:** `red/editor/geometry/bounds.blood` and `red/editor/scroll/`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
