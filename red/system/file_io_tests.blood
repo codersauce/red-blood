@@ -17,3 +17,81 @@ pub fn set_test_mode(
     defer std.sys.Fs.close_quiet(move file)
     std.sys.set_file_mode(file, mode)?
 }
+
+pub fn make_pipe(path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("mkfifo")
+    command.args = [path.clone()]
+    command.timeout_ns = 5_000_000_000
+    assert std.sys.run_bytes(command, 4096)?.status == .Code(0)
+}
+
+test "a named pipe or a socket is refused instead of waiting for another program" {
+    provide { TestFiles, std.sys.SystemProcess } {
+        let folder = test_directory("pipe")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        make_pipe(folder.join("pipe")?)?
+        let listener = std.os.unix_listen(folder.join("socket")?, 1)?
+        defer std.sys.Fs.close_quiet(move listener)
+        for name in ["pipe", "socket"] {
+            let path = std.path.OsPath.from_str(folder.join(name)?)
+            assert is_pipe(path)
+            let refused = try {
+                let _ = read_file(path)?
+                false
+            } catch {
+                NotAFile {} => true,
+                std.sys.IoError { .. } => false,
+            }
+            assert refused
+        }
+        let file = folder.join("file")?
+        std.sys.write_text(file, "text")?
+        assert !is_pipe(std.path.OsPath.from_str(file))
+        assert read_file(std.path.OsPath.from_str(file))? == std.bytes.of_str("text")
+    }
+}
+
+test "writing to a named pipe needs a reader" {
+    provide { TestFiles, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let folder = test_directory("written-pipe")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let name = folder.join("pipe")?
+        make_pipe(name)?
+        let path = std.path.OsPath.from_str(name)
+        assert (try write_pipe(path, b"text")) is .Err(_)
+
+        // More than a pipe holds, so the write has to go on while the reader reads.
+        let text = std.bytes.of_str("0123456789".repeat(100_000))
+        let reader = std.sys.Fs.open(name, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move reader)
+        let received = std.bytes.Bytes.new()
+        scope {
+            let writer = fork { try write_pipe(path, text) }
+            let until = std.sys.Clock.now() + 20_000_000_000
+            while received.len() < text.len() && std.sys.Clock.now() < until {
+                let waiting = std.os.poll_batch(reader.borrow().raw_fd(), std.os.POLLIN)
+                let _ = std.os.Libc.poll(mut waiting, std.ffi.CNfds.from_u64(1), 100) catch { std.os.Errno { .. } => 0 }
+                let _ = std.sys.Fs.read_some(reader, mut received) catch { std.sys.IoError { .. } => 0 }
+            }
+            assert std.tasks.Task.join_ok(move writer).is_ok()
+        }
+        assert received.view_of() == text.view_of()
+
+        // Nobody takes anything out, so it gives up after a second.
+        assert (try write_pipe(path, text)) is .Err(error) && error.code == std.os.EAGAIN
+    }
+}
+
+test "a pipe from the shell is read to its end" {
+    provide { TestFiles, std.sys.SystemProcess, std.sys.ProcSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        std.sys.ProcSys.pipe(mut pair)?
+        std.os.write_raw_all(pair.write, b"from a command")?
+        std.os.close(std.os.from_raw(pair.write))?
+        let reader = std.os.from_raw(pair.read)
+        defer std.sys.Fs.close_quiet(move reader)
+        let path = std.path.OsPath.from_str("/dev/fd/${pair.read}")
+        assert !is_pipe(path)
+        assert read_file(path)? == std.bytes.of_str("from a command")
+    }
+}

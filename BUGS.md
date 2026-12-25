@@ -35,7 +35,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** after `:e pipe`, or when another program replaces your open file with a pipe, no key works any more, also with unsaved text.
 - **Shortest test:** `mkfifo pipe`, then `:e pipe`. To get out, run `echo > pipe` in another terminal.
 - **Status:** confirmed in both editors by the session that audited the port. `red --resume` works after a `kill`.
-- **The port** says "is a named pipe, not a file" and goes on. Only as an argument, as in `red <(git diff)`, it still reads one.
+- **Fixed** in red 3e11bc81d (#588), which isn't released yet.
+- **The port** does the same as that version: it says "is a pipe or socket, not a file" and goes on, also for a pipe that you name when you start it. `red <(git diff)` still works. `:w! PIPE` writes into a pipe if a program is reading it, and waits a second at most.
 
 ### red 0.17.0: "Overwrite" can replace a version that you never saw
 
