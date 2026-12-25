@@ -1,0 +1,178 @@
+// Edits inside an insertion that are more than typed text, from src/editor/insert_keys.rs. Dot makes them again at the
+// new place.
+namespace red.editor
+
+@derive(Eq)
+priv enum InsertEdit {
+    Delete(Backwards)
+    /// Takes back this many typed characters at once.
+    TakeBack(u64)
+    /// Whole lines, which go above the line of the cursor.
+    Lines(str)
+    /// The rows of a block, which go to the column of the cursor.
+    Block(str)
+}
+
+/// Makes the edit at the cursor. Call it inside `with_document_edit`.
+priv fn apply_insert_edit(
+    mut editor: Editor,
+    edit: InsertEdit,
+    copies: u64
+) needs { red.filetype.Callback } {
+    let from = cursor_text_position(editor.documents, editor.screen)
+    // As in Neovim, whole lines and blocks don't count as typing for the stop.
+    if edit is .Delete(_) | .TakeBack(_) {
+        insertion_edit_starts(editor.documents, editor.screen, mut editor.input)
+    }
+    match edit {
+        .Delete(kind) => {
+            let stop = stop_of_insertion(editor.input)
+            let .Some(target) = backwards_target(current_buffer(editor.documents), kind, from, stop) else { return }
+            editor.input.generated_indent = .None
+            delete_back_to(mut editor, target, from)
+        },
+        .TakeBack(characters) => {
+            let buffer = current_buffer(editor.documents)
+            let start = buffer.position_to_char_idx(from).saturating_sub(characters)
+            delete_back_to(mut editor, buffer.char_idx_to_position(start), from)
+        },
+        .Lines(text) => {
+            insert_lines_above(mut editor, text, copies)
+            editor.input.insert_entry_cursor = .Some(cursor_snapshot(editor.screen))
+        },
+        .Block(text) => {
+            for _ in 0..std.num.max(copies, 1) { insert_block_rows(mut editor, text) }
+            editor.input.insert_entry_cursor = .Some(cursor_snapshot(editor.screen))
+        },
+    }
+    insertion_edited(editor.documents, editor.screen, mut editor.input, from)
+}
+
+/// The outcome of `apply_insert_edit` for an insertion that vimlet records.
+priv fn apply_recorded_insert_edit(
+    mut editor: Editor,
+    op: vimlet.HostOperation,
+    recorded: RecordedInsertEdit,
+    mut step: ActionStep
+) -> vimlet.HostOutcome needs { red.filetype.Callback } {
+    if current_buffer(editor.documents).is_read_only() { return .Rejected }
+    let index = active_index(editor.documents)
+    let hold = editor.documents.buffers[index].hold_changes()
+    defer editor.documents.buffers[index].release_changes(move hold)
+    apply_insert_edit(mut editor, recorded.edit, recorded.copies)
+    step.damage = .Everything
+    acknowledge_file_edit(editor, op, hold, [], false)
+}
+
+priv fn replace_at_cursor(mut editor: Editor, range: red.text.undo.TextRange, text: str) {
+    let index = active_index(editor.documents)
+    let _ = replace_range(mut editor.documents.buffers[index], mut editor.marks, mut editor.screen, range, text)
+}
+
+priv fn delete_back_to(
+    mut editor: Editor,
+    target: red.text.undo.TextPosition,
+    cursor: red.text.undo.TextPosition
+) needs { red.filetype.Callback } {
+    replace_at_cursor(mut editor, red.text.undo.TextRange.new(target, cursor), "")
+    go_to_text_position(mut editor, target, true)
+}
+
+priv fn insert_lines_above(mut editor: Editor, text: str, copies: u64) needs { red.filetype.Callback } {
+    let line = buffer_line(editor.screen)
+    let ending = line_ending_near(current_buffer(editor.documents), line)
+    let lines = with_line_ending(text, ending).into_str()
+    let all = ""
+    for _ in 0..std.num.max(copies, 1) { all.push(lines) }
+    let start = red.text.undo.TextPosition.new(line, 0)
+    let end = current_buffer(editor.documents).range_for_text(start, all).end
+    replace_at_cursor(mut editor, red.text.undo.TextRange.insertion(start), all)
+    go_to_text_position(mut editor, red.text.undo.TextPosition.new(end.line, 0), true)
+}
+
+/// Puts each row into its own line at the cursor's column, and the cursor behind the last.
+priv fn insert_block_rows(mut editor: Editor, text: str) needs { red.filetype.Callback } {
+    let stops = active_tab_stops(editor.documents, editor.settings, mut editor.syntax).clone()
+    let end = cursor_text_position(editor.documents, editor.screen)
+    let first = end.line
+    let contents = current_buffer(editor.documents).get(first) ?? ""
+    let before = red.text.unicode_utils.char_prefix(contents, end.character)
+    let column = red.text.unicode_utils.display_width_with_tabs(before, stops)
+    let single = red.text.tab_stops.TabStops.from_width(1)
+    let ending = line_ending_near(current_buffer(editor.documents), first)
+    let rows = text.split("\n")
+    let width: u64 = 0
+    for row in rows { width = std.num.max(width, red.text.unicode_utils.display_width_with_tabs(row, single)) }
+    for i in 0..rows.len() {
+        let line = first + i
+        if line > last_navigable_line(editor.documents) {
+            let last = red.text.undo.TextPosition.new(line - 1, line_character_len(editor.documents, line - 1))
+            replace_at_cursor(mut editor, red.text.undo.TextRange.insertion(last), ending)
+        }
+        let padding = width - red.text.unicode_utils.display_width_with_tabs(rows[i], single)
+        end = insert_block_row(mut editor, line, column, rows[i], padding, stops)
+    }
+    go_to_text_position(mut editor, end, true)
+}
+
+/// Returns the place behind the row. The padding only goes before other text.
+priv fn insert_block_row(
+    mut editor: Editor,
+    line: u64,
+    column: u64,
+    row: str,
+    padding: u64,
+    stops: red.text.tab_stops.TabStops
+) -> red.text.undo.TextPosition {
+    let source = current_buffer(editor.documents).get(line) ?? ""
+    let contents = red.text.unicode_utils.trim_line_ending(source)
+    let place = block_row_place(contents, column, stops)
+    let inserted = ""
+    push_spaces(mut inserted, place.spaces)
+    inserted.push(row)
+    let character = place.start + place.spaces + row.char_count()
+    if place.splits_tab || place.start < contents.char_count() { push_spaces(mut inserted, padding) }
+    let end = place.start
+    if place.splits_tab {
+        // The other half of the tab.
+        let start = column - place.spaces
+        push_spaces(mut inserted, stops.advance(start).saturating_sub(place.spaces))
+        end += 1
+    }
+    replace_at_cursor(mut editor, line_scalar_range(line, place.start, end), inserted)
+    red.text.undo.TextPosition.new(line, character)
+}
+
+@derive(Copy)
+priv struct BlockRowPlace {
+    /// The character that the row goes before.
+    priv start: u64
+    /// The spaces between it and the column.
+    priv spaces: u64
+    /// The column is inside a tab, which starts at `start`.
+    priv splits_tab: bool = false
+}
+
+/// Where text has to go so that it starts at `column`.
+priv fn block_row_place(line: str, column: u64, stops: red.text.tab_stops.TabStops) -> BlockRowPlace {
+    let width: u64 = 0
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < line.len() && width < column {
+        let end = line.next_grapheme(at)
+        let grapheme: view str = line[at..end]
+        let tab = grapheme == "\t"
+        let next = width + if tab { stops.advance(width) } else {
+            std.num.max(red.text.unicode_utils.display_width(grapheme), 1)
+        }
+        if tab && next > column { return BlockRowPlace { start, spaces: column - width, splits_tab: true } }
+        width = next
+        start += grapheme.char_count()
+        at = end
+    }
+    BlockRowPlace { start, spaces: column.saturating_sub(width) }
+}
+
+priv fn push_spaces(mut text: str, count: u64) {
+    for _ in 0..count { text.push(" ") }
+}
