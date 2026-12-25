@@ -125,12 +125,21 @@ priv fn run_edit_command(
         .Range { operator, .. } => operator is .Comment | .Format,
         _ => false,
     }
-    let shift = visual_line_shift(editor, command)
     let join = command is .JoinRange { .. } || (command is .Command(c) && c.action is .Join(_))
+    // A mapping that is only a join goes to vimlet as its key. `gJ`, `:join` and joins in a sequence stay red's own.
+    let typed = editor.input.pending_semantic_change.is_some() || editor.input.macro_playback.is_some()
+    if (join && typed) || (step.tells_plugins && is_visual(editor.input.mode)) { step.repeats = .Keys }
+    let repeated = editor.input.file_vim.session.last_change()
+    let range = editor.input.file_vim.action_range
+    let shift = visual_line_shift(editor, command)
     let id = current_buffer(editor.documents).id()
     with_document_edit(mut editor, id, .Siblings) { mut target =>
         dispatch_edit_command(mut target, command, services, mut step)?
     }?
+    if step.repeats is .Keys {
+        editor.input.file_vim.session.restore_last_change(move repeated)
+        editor.input.file_vim.action_range = range
+    }
     if shift is .Some(recipe) && file_version(editor.documents) != before {
         record_visual_line_shift(mut editor.input, move recipe)
     }
@@ -178,7 +187,11 @@ priv fn dispatch_edit_command(
     mut step: ActionStep
 ) needs { ActionServices } fails { Error } {
     match command {
-        .Command(mapped) => run_file_vim_command(mut editor, std.text.Char('\0'), mapped, services, mut step)?,
+        .Command(mapped) => {
+            if step.nested && drawn_block_is_gone(editor, mapped) { return }
+            if step.nested || mapped.action is .Join(_) { step.drawn = drawn_selection(editor, mapped) }
+            run_file_vim_command(mut editor, std.text.Char('\0'), mapped, services, mut step)?
+        },
         .Prefix { operator, count, prefix } =>
             start_file_operator(editor.documents, mut editor.input, operator, count, prefix),
         .Number { delta, progressive } => adjust_number(mut editor, delta, progressive, services, mut step)?,
@@ -213,6 +226,65 @@ priv fn dispatch_edit_command(
             drive_range_command(mut editor, join, .Some(selection), services, mut step)?
         },
     }
+}
+
+@derive(Copy)
+priv struct DrawnSelection {
+    priv mode: red.editing.Mode
+    priv anchor: vimlet.ByteOffset
+    priv cursor: vimlet.ByteOffset
+    /// Rust cuts these columns out of each row by itself, also if one with a corner has become too short.
+    priv block: Option<Rect>
+}
+
+/// Within a batch, red's own actions take the selection as it was drawn last, also if the cursor has moved since.
+/// Comments, formats and joins take whole lines, and a join at least two. Some others in a block are vimlet's in Rust
+/// too, and go by the cursor.
+priv fn drawn_selection(editor: Editor, command: vimlet.Command) -> Option<DrawnSelection> {
+    let mode = editor.input.mode
+    if !is_visual(mode) { return .None }
+    let lines = false
+    match command.action {
+        .Operate { operator: .Comment | .Format, target: .Selection } => { lines = true },
+        .Operate { operator: .Delete | .Change | .Yank, target: .Selection } if mode is .VisualBlock => return .None,
+        .Join(_) => { lines = true },
+        .Operate { target: .Selection, .. } | .ReplaceChar(_) | .Paste(_) => {},
+        _ => return .None,
+    }
+    let drawn = editor.selection.selection?
+    if command.action is .Join(_) { drawn.y1 = std.num.max(drawn.y1, drawn.y0 + 1) }
+    // A paste needs the block's columns on the screen, so it goes by the corners.
+    let last = last_navigable_line(editor.documents)
+    let block = mode is .VisualBlock && !lines && !(command.action is .Paste(_)) && drawn.y0 <= last
+    if block {
+        drawn = Rect {
+            x0: std.num.min(drawn.x0, drawn.x1), x1: std.num.max(drawn.x0, drawn.x1),
+            y0: drawn.y0, y1: std.num.min(drawn.y1, last)
+        }
+    }
+    .Some(DrawnSelection {
+        mode: if lines { .VisualLine } else { mode },
+        anchor: drawn_end(editor.documents, drawn.x0, drawn.y0, lines),
+        cursor: drawn_end(editor.documents, drawn.x1, drawn.y1, lines),
+        block: if block { .Some(drawn) } else { .None }
+    })
+}
+
+/// An earlier action of the batch has removed all rows. Then Rust changes nothing, not even the cursor or dot.
+priv fn drawn_block_is_gone(editor: Editor, command: vimlet.Command) -> bool {
+    let changes_rows = command.action is .ReplaceChar(_)
+        | .Operate { operator: .Uppercase | .Lowercase | .ToggleCase | .Indent | .Outdent, target: .Selection }
+    editor.input.mode is .VisualBlock && changes_rows
+        && editor.selection.selection is .Some(drawn) && drawn.y0 > last_navigable_line(editor.documents)
+}
+
+/// The text may have become shorter since it was drawn. Then the selection ends with it.
+priv fn drawn_end(documents: Documents, x: u64, y: u64, lines: bool) -> vimlet.ByteOffset {
+    let buffer = current_buffer(documents)
+    let last = last_navigable_line(documents)
+    if y > last && !lines { return vimlet.ByteOffset { value: buffer.contents_snapshot().len_bytes() } }
+    let point = red.editing.window.Point.new(x, std.num.min(y, last))
+    vimlet.ByteOffset { value: buffer.position_to_byte_idx(text_position_for_point(documents, point)) }
 }
 
 // Only the planning view sees the synthetic selection. Resume always sees
