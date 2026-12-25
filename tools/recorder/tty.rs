@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::{Parser, ESCAPE_TIMEOUT};
-use crate::event::{sys::unix::parse::parse_event, Event, InternalEvent, KeyCode, KeyEvent};
+use crate::event::{sys::parse::parse_event, Event, InternalEvent, KeyCode, KeyEvent};
 
 /// What terminals send, and some that look like it.
 const KNOWN: [&[u8]; 62] = [
