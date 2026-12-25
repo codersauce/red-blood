@@ -1,0 +1,123 @@
+"""What gets timed. Each scenario plays the same keys in both editors, and `measure` says from where on it counts."""
+import dataclasses
+import typing
+
+from .files import BIG_RUST, BIG_TEXT, LUA, MARKDOWN, RUST, TEXT
+
+LETTERS = "let total = count + first_line(window) * 2; // the rest of it "
+WHEEL_DOWN = "\x1b[<65;40;20M"
+ESCAPE = "\x1b"
+
+
+@dataclasses.dataclass
+class Scenario:
+    title: str
+    play: typing.Callable
+    runs: int = 1  # how often one round plays it, for those with a single key to time
+    spare: bool = False  # only with --spare, to see whether gains also hold where nobody looked
+    timed: bool = True  # False if there's no key whose time could be measured
+
+
+def start(*arguments, plugins=True):
+    def play(editor):
+        editor.measure()
+        editor.open(*arguments, plugins=plugins)
+    return play
+
+
+def keys(file, before, presses, plugins=True):
+    """Opens a file, presses some keys that don't count, and then times each of the others."""
+    def play(editor):
+        editor.open(file, plugins=plugins)
+        for each in before:
+            editor.press(each, quiet=0.2)
+        editor.measure()
+        for each in presses:
+            editor.press(each)
+        editor.rest(0.2)
+    return play
+
+
+def paste(editor):
+    editor.open(TEXT)
+    text = "one more line of text to paste, with a word or two\r" * 20_000  # 1 MB
+    editor.press("Go", quiet=0.2)
+    editor.measure()
+    editor.press(f"\x1b[200~{text}\x1b[201~", quiet=0.3)
+    editor.press(ESCAPE, quiet=0.2)
+    for each in ("u", "U", "u"):
+        editor.press(each, quiet=0.2)
+
+
+def idle(editor):
+    editor.open(RUST)
+    editor.rest(1)
+    editor.measure()
+    editor.rest(4)
+
+
+def quit_editor(editor):
+    editor.open(RUST)
+    editor.press(":qa!", quiet=0.2)
+    editor.measure()
+    editor.quit("\r")
+
+
+def git_screen(editor):
+    editor.open(RUST)
+    editor.measure()
+    editor.press(":GitDashboard\r", quiet=0.5)
+    for key in "j" * 25 + "k" * 15:  # the list has 30 files, and the selected one's changes load a moment later
+        editor.press(key)
+    editor.press("j", quiet=0.5)
+
+
+def detached(presses, rest=0.0):
+    def play(editor):
+        editor.open("--detach=s", RUST, wait=0.6)
+        editor.find_owner("s")
+        editor.press("20G", quiet=0.2)
+        if rest:
+            editor.rest(1)
+        editor.measure()
+        for each in presses:
+            editor.press(each)
+        editor.rest(rest)
+    return play
+
+
+def search(word, times):
+    """Types a search letter by letter, and takes it back. The matches change with every key."""
+    return ["/", *(list(word) + ["\x7f"] * (len(word) - 1) + list(word[1:]) + ["\r", "n", "n", "N"] + ["/"]) * times][:-1]
+
+
+SCENARIOS = {
+    "start-empty": Scenario("Start without a file", start(), runs=3),
+    "start-text": Scenario("Start with a text file", start(TEXT), runs=3),
+    "start-rust": Scenario("Start with a Rust file", start(RUST), runs=3),
+    "start-bare": Scenario("Start with a Rust file, no plugins", start(RUST, plugins=False), runs=3),
+    "start-big": Scenario("Start with 60 MB of text", start(BIG_TEXT), runs=2),
+    "type-text": Scenario("Type in a text file", keys(TEXT, ["100G", "o"], LETTERS * 2)),
+    "type-rust": Scenario("Type in a Rust file", keys(RUST, ["100G", "o"], LETTERS * 2)),
+    "type-markdown": Scenario("Type in a Markdown file", keys(MARKDOWN, ["100G", "o"], LETTERS * 2)),
+    "search-rust": Scenario("Search in a Rust file", keys(RUST, ["gg"], search("window", 3))),
+    "search-big": Scenario("Search in 2 MB of Rust", keys(BIG_RUST, ["gg"], search("self", 3))),
+    "picker": Scenario("Find a file by its name", keys(RUST, [], ["\x10", *"srceditor", *["\x7f"] * 4, *"dit", "\x0e", "\x0e", "\x10", ESCAPE])),
+    "scroll-rust": Scenario("Scroll a Rust file with j", keys(RUST, ["60G"], ["j"] * 150)),
+    "scroll-markdown": Scenario("Scroll Markdown with the wheel", keys(MARKDOWN, ["100G"], [WHEEL_DOWN] * 100)),
+    "pages": Scenario("Half pages through 2 MB of Rust", keys(BIG_RUST, ["gg"], ["\x04"] * 60 + ["\x15"] * 20)),
+    "jump-big": Scenario("Jump around in 60 MB of text", keys(BIG_TEXT, [], ["G", "gg", "50%", "gg", "300000G", "G", "1G"] * 3)),
+    "undo": Scenario("Delete, undo and redo in 2 MB of Rust", keys(BIG_RUST, ["2000G"], ["dd"] * 25 + ["u"] * 25 + ["U"] * 25)),
+    "paste": Scenario("Paste 1 MB, undo and redo it", paste),
+    "git-screen": Scenario("Open the Git screen and move in it", git_screen),
+    "detached": Scenario("Move and scroll in a detached session", detached(["j"] * 80 + ["\x04", "\x15"] * 10)),
+    "idle": Scenario("Four seconds without a key", idle, timed=False),
+    "idle-detached": Scenario("The same in a detached session", detached([], rest=4), timed=False),
+    "quit": Scenario("Quit", quit_editor, runs=3),
+    "spare-start-lua": Scenario("Start with a Lua file", start(LUA), runs=3, spare=True),
+    "spare-type-lua": Scenario("Type in a Lua file", keys(LUA, ["50G", "o"], "local name = other.value "), spare=True),
+    "spare-select": Scenario("Select lines and words", keys(RUST, ["300G"], ["v", *"wwwwjjjjjjjjbbbb", ESCAPE, "V", *"jjjjjjjjjjkkkk", ESCAPE]), spare=True),
+    "spare-macro": Scenario("Repeat a macro", keys(RUST, ["300G", "qa", "A;", ESCAPE, "jq"], ["40@a", "u", "10@a", "."]), spare=True),
+    "spare-replace": Scenario("Replace in the whole file", keys(RUST, ["gg"], [":%s/window/frame/g\r", "u", ":%s/self/this/g\r", "u"]), spare=True),
+    "spare-split": Scenario("Scroll in one of two windows", keys(RUST, [":vsplit\r", "60G"], ["j"] * 60 + ["\x04"] * 10), spare=True),
+}
