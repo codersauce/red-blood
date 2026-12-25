@@ -5,11 +5,12 @@ On branch `blood-mode` in `~/code/red-port.plugins`, from `next-pin`. The first 
 **In work, belongs to the pin: `:blood`** (W42, red #619, 98d2961a6):
 
 - **The spill** is in a package of its own, `red/blood_mode`. All 20,481 recorded cells have Rust's text and colors. The recording has a sample every 23 steps, and each sample starts from Rust's own state, because Blood and Rust round `exp`, `sin` and `pow` differently in the last bit.
-- **The command,** its palette entry, the theme and the drawing are connected. Rust's tests are ported.
+- **The command,** its palette entry, the theme and the drawing are connected. Rust's tests are ported, also pictures in Kitty inside tmux.
+- **Still open:** the run in a real terminal (`blood_mode` in `tools/check-editor`) on the second Mac.
 - **Left out:** the line in `guide/undo.rs`, which belongs to Flare.
 - **Changes with the pin:** the lists of themes, actions, commands and palette entries in the recordings.
 
-**On their own branches:** `plugin-purge` (merged into `merge-32`), and `panel-copies` (W16 to W18, being checked).
+**On their own branches:** `plugin-purge` (merged into `merge-32`), and `panel-copies` (W16 to W18, ready for the pin).
 
 **Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
 
