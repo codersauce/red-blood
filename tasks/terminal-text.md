@@ -18,6 +18,21 @@ Improvements: none.
 
 If a test looks wrong, or the Rust does something you think is a mistake, port it as it is and say so in your reply.
 
+## Sources (the rule of this project, for you too)
+
+Work from these only:
+
+- `~/code/red` and `~/code/vimlet`, including their docs and tests. Both keep moving, so once `PLAN.md` pins a commit, read from a worktree at that commit.
+- Blood: the `blood` skill, `blood guide`, the signature lists in `~/.blood/default/share/skill/`, and github.com/anomalyco/blood.
+- Public docs and articles.
+
+Don't open, search or list anything else in `~/code`, and don't read earlier Claude sessions. The user wants this design to come from red itself, not from other attempts at it. That rules out `~/code/red-k1` (an earlier port to another language), the public github.com/fcoury/red-k1, `~/code/blood-is-red`, the `~/code/red.*` worktrees, and the `red-k1-pilot-reference` branch in red's own repo.
+
+Two habits prevent accidents:
+
+- Search with explicit paths, such as `rg PATTERN ~/code/red/src`. Never search from `~/code`.
+- Copy this section into every subagent's prompt, because subagents start without it.
+
 ## src/embedded_terminal/sgr.rs
 
 ```rust
