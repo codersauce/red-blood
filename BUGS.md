@@ -715,6 +715,12 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:9837`, `src/plugin/registry.rs:1716`, `src/plugin/rpc_commands.rs:86` | A JSON-RPC plugin starts a command in file A, and you switch to file B, which has the same revision number. If the plugin's edit without a target and the command's result arrive together, B can get the edit. Read in the code, not tried. The port keeps the order. |
 | `src/file_io.rs:191` | On macOS, `openat` can answer "No such file" if somebody else creates the same file at that moment. red opens the locks of session folders that way, without a second attempt, so a red that shares such a folder could fail to start its snapshots. It's unlikely, because every editor has a folder of its own. In a C program with two threads it happened in 97% of the rounds. The port tries again. |
 
+### red: pasting through the terminal mixes line endings in a Windows file
+
+- **Where:** `Action::InsertPastedText` in `src/editor.rs`. The text gets plain line breaks (`normalize_newlines`), and nothing turns them into the file's own.
+- **What happens:** in a file with `\r\n`, press `o` and paste two lines with the terminal's own paste. The new lines end with `\n`.
+- **Status:** read in the code of 9ca8e4c1d, not tried there. Port plugins saw it in the port, which does the same.
+
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
 - **Where:** `o!` on the first line of `x\r\ny`. The text becomes `x\n!\r\ny`, so the first line loses its `\r`.

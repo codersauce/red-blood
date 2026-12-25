@@ -27,7 +27,13 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **Reviewed by Port plugins on 2026-12-25, without a mistake found:** W8, W13 and W14 (f584a266), W12 (10c912cb), N21 (2c66d0b9) and N1 (23121bff), read against red 9ca8e4c1d and vimlet 0.2.2. It also played 1,460 random sessions in files with Windows or mixed line endings, and 12 real files gave the same bytes. Not covered: snippets, suggestions with several lines, and edits by plugins and agents in such files.
 
-**Next: `shell-reads`,** a branch from `main` once PR 27 is merged. `:e!` and `:diffdisk` freeze red after `red /dev/stdin` in a terminal. After that some waits on Linux: `red >(command)`, a named pipe behind `/dev/stdin`, and `:w! /dev/fd/N` into a named pipe whose reader has gone.
+**`shell-reads` is in PR 29** (cd6b813c), reviewed by Port core: `:e!` and `:diffdisk` no longer freeze red after `red /dev/stdin` in a terminal, and red reads and writes through the descriptor that it got, so on Linux nothing should wait there. The CI runs the test for `red >(command)` on Linux for the first time. Left for later: after `red /dev/stdin < notes.txt`, `:e!` could read the file again on Linux.
+
+**W28 and N22 are done** on `catch-up` (573470fa) and wait for the pin.
+
+**Windows files compared with red 9ca8e4c1d** on 2026-12-25: about 550 sessions with `\r\n` on disk and in the buffers. One difference depends on the line endings: a mapped `Paste` action keeps `\r\n` in the port and writes `\n` in Rust red (`test_yank_line_key_sequence_pastes_linewise-2`, belongs to improvement 9). Eight sessions ran into the player's five seconds and weren't repeated. Edits by agents aren't covered.
+
+**Waiting until Flare is ready:** the user's order of 2026-12-25, no big builds and no full test runs on this Mac meanwhile. To continue: the comparison named under "Done" in `CATCHUP.md`, W28 and N22, with a fresh `red.editor.recordings.play`.
 
 **The pin** will be the commit of the next red release (the user, through the adviser, on 2026-12-25), so nothing gets prepared for 77c52609b. **W1 to W4 went to Port syntax.**
 
