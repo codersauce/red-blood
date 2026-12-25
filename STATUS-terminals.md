@@ -4,8 +4,17 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 
 **Now:** the plan is approved (section 6 of `TERMINALS.md` has the answers and what may happen before the pin).
 
-- **Waits for Port core:** `tools/push terminals-linux`. That starts one run of `.github/workflows/terminal-library.yml` and no other check. No PR is needed.
-- **Next:** the signatures and areas A, B, C and H.
+- **Linux:** the user said tomorrow morning (2026-12-26), before `merge-32`. Port core pushes `terminals-linux` (90867188) then and tells me. Don't change that branch without telling Port core the commit. Afterwards the table in section 7 of `TERMINALS.md` gets filled.
+- **Running:** two jobs by Ada, `terminal-approval` (bodies of area H's deciding part) and `terminal-programs-signatures` (design of area C). Their logs are only in the session's scratchpad, their results on `job/NAME`.
+- **Next:** review both line by line. Then the bodies of area C by Ada, with a second review by Ada, because it ends programs.
+
+| Area | State |
+|---|---|
+| A, library | done, except Linux |
+| B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` |
+| C, programs | recorded, design running |
+| H, what may run | recorded, bodies running. The part that talks to Codex waits for the pin |
+| D to G, I, J | wait for the pin |
 
 **Reaching the session that gave the job:** it reads the last message in this session's tab. Messages to it get held and expire, so end with what's needed.
 

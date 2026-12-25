@@ -61,6 +61,10 @@ About 9,500 lines of Rust in files of their own, 1,800 in other files (with some
 | I | **Terminals shared with the agent,** with W36 | 938 | 664 | C, E, G | Ada |
 | J | **The end:** `--self-check` and licences (W37), whole-program checks, speed | 150 | – | all | Port terminals |
 
+**Where the code goes.** `red/terminal` needs no library: types, colors, the input queue, the programs (C) and what may run (H, in `approval/`). `red/emulator` needs `pkg/ghostty`: keys and the screen (D). `red` depends on neither before the beta.
+
+**H in two parts.** What decides is pure, and is done now. What talks to Codex and Claude Code (`Gate.call`, `start`, `control`, `output`, `ended`) belongs into `red/providers`, so it waits for the pin.
+
 **Order:**
 
 1. **Before any area:** the trial on Linux (question 1). It's the biggest unknown.
@@ -80,6 +84,7 @@ E, G and I touch files that other sessions use: `run_loop`, `actions/windows`, `
 | Check | What it compares | State |
 |---|---|---|
 | **Screens** (new recorder part) | Bytes in, then rows, colors, cursor, title, answers, text with colors, and what each key sends. Fixed cases and random bytes, cut at random places. From Rust red | **done:** `red/terminal/fixtures/`, 438 cases, 46,800 key encodings, 1,500 colored texts. A wrong recording is noticed for each of the 25 kinds of answers |
+| **What may run** (area H) | 4,098 command lines and 720 combinations of settings, rules and commands: split, checked, asked, refused, with the same words. From Rust red's own functions | **done:** `red/terminal/fixtures/approvals.jsonl` |
 | **Translated tests** | The 4,800 lines of tests, before the code they check | to do |
 | **Recorded sessions with terminals** (new inputs in the recorder) | The whole editor after every key: windows, focus, text, messages, titles | to build |
 | `tools/compare-keys --terminals` | Random keys with terminals open, in both versions | new option |
