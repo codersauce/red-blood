@@ -28,6 +28,8 @@ priv struct AgentServers {
 priv struct ServerQuery {
     priv number: u64
     priv call: AgentCall
+    /// The generation of the known problems when the agent called.
+    priv generation: u64
     /// For which state of the editor. None as long as nobody knows the servers of the file.
     priv context: Option<QueryContext> = .None
     /// In monotonic nanoseconds.
@@ -36,8 +38,8 @@ priv struct ServerQuery {
 }
 
 priv enum QueryStage {
-    /// A worker looks for the servers of the files. The call starts again afterwards.
-    Discovering
+    /// A worker looks for the servers of the files, together with this many lookups. The call starts again afterwards.
+    Discovering { lookups: u64 }
     /// A worker looks for the servers of a file that isn't open. The lookup's ticket.
     Locating(u64)
     /// It has found these. None if red couldn't start one of them.
@@ -54,23 +56,6 @@ priv enum QueryStage {
     Verifying(Vec<red.lsp.PreparedWorkspaceDocument>)
 }
 
-/// The agent and the texts that an answer is for. If any of this changes, the answer is worth nothing.
-priv struct QueryContext {
-    priv session: str
-    priv turn: Option<red.agent.TurnId>
-    priv root: std.path.OsPath
-    /// The server may only edit in here.
-    priv server_root: std.path.OsPath
-    priv file: str
-    priv uri: str
-    priv source: red.lsp.LspRequestSource
-    /// The buffer of `file`.
-    priv buffer: red.text.buffer.BufferId
-    /// Every open document that the agent may see.
-    priv documents: Vec<red.lsp.OpenWorkspaceDocument>
-    priv allow_sensitive_paths: bool
-}
-
 /// A rename that the agent has seen. It can apply it once.
 priv struct RenamePlan {
     priv id: str
@@ -84,15 +69,34 @@ priv struct RenamePlan {
 priv fn has_server_work(servers: AgentServers) -> bool { !servers.queries.is_empty() || !servers.plans.is_empty() }
 
 /// When the queries need a turn, even if nothing else happens. A worker wakes the editor by itself.
-priv fn server_query_deadline(servers: AgentServers, now: u64) -> u64 {
+priv fn server_query_deadline(editor: Editor, now: u64) -> u64 {
+    let servers: view AgentServers = editor.agents.servers
     if !servers.findings.is_empty() { return now }
     let next: u64 = std.u64.MAX
     for query in servers.queries {
-        if query.stage is .Answered(_) | .Located(_) { return now }
+        if has_news(editor, query) { return now }
         next = std.num.min(next, query.deadline)
     }
-    for plan in servers.plans { next = std.num.min(next, plan.expires) }
+    for plan in servers.plans {
+        if is_outdated(editor, plan.context, plan.documents) { return now }
+        next = std.num.min(next, plan.expires)
+    }
     next
+}
+
+/// Whether the query can go on at once, or has become pointless. Agents get their turn before the servers and the user's
+/// files do, so the next turn must not wait for something else to happen.
+priv fn has_news(editor: Editor, query: ServerQuery) -> bool {
+    if query.stage is .Asked(_) | .Listening(_) && query.context is .Some(context) && is_outdated(editor, context, []) {
+        return true
+    }
+    match query.stage {
+        .Answered(_) | .Located(_) => true,
+        .Discovering { lookups } => lookups != editor.servers.manager.lookups(),
+        .Listening(last) => query.context is .Some(context)
+            && report_stamp(editor.servers.reports, context.uri, context.source.key) is .Some(stamp) && stamp.number > last,
+        .Asked(_) | .Locating(_) | .Preparing | .Verifying(_) => false,
+    }
 }
 
 /// Called while the servers are polled. The next turn of the main loop goes on with the answer.
@@ -103,7 +107,7 @@ priv fn note_server_answer(
         .Answer(value) => .Ok(value.clone()),
         .Error(failure) => .Err(bounded_text(failure.message(), 4096)),
         .Timeout => .Err("LSP request timed out"),
-        // The next turn sees by itself that the server is gone.
+        // The next turn sees by itself that the server is gone (`has_news`).
         .LostServer | .Cancelled => return,
     }
     for query in mut servers.queries {
@@ -137,50 +141,6 @@ priv fn reading_problem(error: red.lsp.LspError) -> str {
 
 /// Relative to the workspace, if it's in there.
 priv fn workspace_name(file: str, root: std.path.OsPath) -> str { statusline_strip_prefix(file, root) ?? file.clone() }
-
-/// Fails unless everything is as it was when the server got the question. `targets` are the files that a rename changes.
-priv fn check_query_context(
-    editor: Editor, provider: red.providers.AgentProvider, context: QueryContext,
-    targets: [red.lsp.PreparedWorkspaceDocument]
-) needs { std.sys.Fs } fails { Error } {
-    let running = if provider.turn(red.agent.SessionId { raw: context.session.clone() }) is .Some(turn) {
-        Option<red.agent.TurnId>.Some(turn.id)
-    } else { Option<red.agent.TurnId>.None }
-    if running != context.turn { fail Error { message: "agent turn changed" } }
-    if editor.agents.root != .Some(context.root.clone()) { fail Error { message: "agent workspace changed" } }
-    if editor.settings.config.agent.allow_sensitive_paths != context.allow_sensitive_paths {
-        fail Error { message: "agent access policy changed" }
-    }
-    if !editor.servers.manager.request_source_is_current(context.source) {
-        fail Error { message: "language server changed or stopped; request a new preview" }
-    }
-    for seen in context.documents {
-        if seen.buffer != context.buffer && !targets.any({ target => target.uri == seen.uri }) { continue }
-        if !is_document_unchanged(editor.documents, seen) {
-            fail Error { message: "stale LSP result: an affected buffer changed or closed; request a new preview" }
-        }
-    }
-    for target in targets {
-        if context.documents.any({ seen => seen.uri == target.uri }) { continue }
-        // Not by the known URIs: a file can be open before any server hears of it.
-        if file_buffer_index(editor.documents, std.path.OsPath.from_str(server_file(target.uri))).is_some() {
-            fail Error { message: OPENED_SINCE }
-        }
-    }
-}
-
-/// The preview was made for the text on disk.
-priv const OPENED_SINCE: str = "LSP target opened after preview; request a new preview"
-
-priv fn is_document_unchanged(
-    documents: Documents, seen: red.lsp.OpenWorkspaceDocument
-) -> bool needs { std.sys.Fs } {
-    let .Some(index) = buffer_index(documents, seen.buffer) else { return false }
-    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
-    buffer.revision() == seen.revision && buffer.file is .Some(file) && red.system.utils.same_file_path(
-        std.path.OsPath.from_str(file), std.path.OsPath.from_str(server_file(seen.uri))
-    )
-}
 
 /// At most this many bytes, without control characters other than tabs and line breaks. Servers may send anything.
 priv fn bounded_text(text: str, bytes: u64) -> str {
