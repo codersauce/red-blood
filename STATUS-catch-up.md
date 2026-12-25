@@ -10,15 +10,15 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 |---|---|---|---|
 | 1 | B27, a second window comes up empty | this session | on `audit-core-6` |
 | 2 | B22, suggestions in Markdown | this session | on `audit-core-6` |
-| 3 | B30, false warning about crash recovery | this session, agreed with the first one | on `audit-core-6`, Ada reviews it |
-| 4 | B31, the view jumps in Markdown | this session | on `audit-core-6`, Ada reviews it |
+| 3 | B30, false warning about crash recovery | this session, agreed with the first one | on `audit-core-6`, reviewed by Ada |
+| 4 | B31, the view jumps in Markdown | this session | on `audit-core-6`, reviewed by Ada. Jumps, `gv`, undo and searches came after that, and get a second review (`tasks/catchup-jumps-review.md`) |
 | 5 | A8, server and formatter in the status line | this session | on `audit-core-6` |
 | | A8, "agent working" | Port agents write `statusline_agent_activity`, this session shows it | waits for Port agents |
 | 6 | B25, B26, and B33's line in `PLAN.md` | this session | on `audit-core-6` |
-| | B23 | this session, told Port syntax | next |
+| | B23 | this session, told Port syntax | on `audit-core-6` |
 | | B1, B24, rest of B32 | this session, told Port plugins | after PR 8 is on `main` |
 | | B28 | Port plugins, on `phase-7-rest` | written there |
-| | B3, B8 to B11, B18, B20, B21, B29, and B19 in part | the first session | on `main` |
+| | B3, B8 to B11, B18 to B21, B29 | the first session | on `main` |
 
 **`audit-core-6` is the next PR.** It starts at `main` and has all the fixes of `audit-core-5`, which nobody needs any more.
 
