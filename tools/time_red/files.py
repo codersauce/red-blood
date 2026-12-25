@@ -1,0 +1,52 @@
+"""The files that both editors open: a copy of red's own source as a Git repository, and three generated ones."""
+import random
+import subprocess
+from pathlib import Path
+
+RED = Path(__file__).resolve().parents[2] / ".rust/red-plain"
+if not RED.exists():  # a worktree uses the copy of the main one
+    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=Path(__file__).parent,
+                            capture_output=True, text=True, check=True).stdout.strip()
+    RED = Path(common).parent / ".rust/red-plain"
+
+RUST = "src/window.rs"  # 2,644 lines
+BIG_RUST = "src/editor.rs"  # 51,558 lines, 2 MB
+LUA = "plugins/git/dashboard.lua"
+MARKDOWN = "guide.md"  # 6,000 lines, with tables, lists and code
+TEXT = "notes.txt"  # 5,000 lines
+BIG_TEXT = "big.txt"  # 60 MB
+WORDS = ("the editor keeps every line of your text safe while you type and draws only what has changed on screen since "
+         "the last key so that long files feel as quick as short ones").split()
+
+
+def prepare(folder):
+    """Fills an empty folder with the project. `cp -c` shares the blocks with the original, so it takes no space."""
+    for name in ("src", "docs", "plugins", "tests", "crates", "README.md", "Cargo.toml"):
+        subprocess.run(["/bin/cp", "-cR", str(RED / name), str(folder / name)], check=True)
+    chance = random.Random(1)
+    (folder / TEXT).write_text("".join(prose(chance) for _ in range(5000)))
+    (folder / MARKDOWN).write_text("".join(chapter(chance, number) for number in range(200)))
+    with (folder / BIG_TEXT).open("w") as big:
+        part = "".join(prose(chance) for _ in range(20_000))
+        while big.tell() < 60e6:
+            big.write(part)
+    (folder / ".gitignore").write_text(BIG_TEXT + "\n")
+    git = ["/usr/bin/git", "-c", "user.name=Speed", "-c", "user.email=speed@example.com", "-c", "core.fsmonitor=false"]
+    for command in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "All files"]):
+        subprocess.run([*git, *command], cwd=folder, check=True)
+    for path in sorted((folder / "docs").glob("*.md"))[:30]:  # something for the Git screen to show
+        path.write_text(path.read_text().replace("\n", "\nOne more line.\n", 3))
+
+
+def prose(chance):
+    return " ".join(chance.choices(WORDS, k=chance.randint(4, 16))).capitalize() + ".\n"
+
+
+def chapter(chance, number):
+    """30 lines."""
+    row = lambda: f"| {chance.choice(WORDS)} | `{chance.choice(WORDS)}` | {chance.randint(1, 900)} |\n"
+    return (f"## Chapter {number}\n\n" + "".join(prose(chance) for _ in range(5))
+            + f"\nSee [the {chance.choice(WORDS)}](https://example.com/{number}) and **{chance.choice(WORDS)}**.\n\n"
+            + "| Name | Code | Count |\n|---|---|---:|\n" + "".join(row() for _ in range(5))
+            + "\n- [ ] " + prose(chance) + "- [x] " + prose(chance) + "\n```rust\n"
+            + f"fn chapter_{number}(count: usize) -> usize {{\n    count + {number}\n}}\n```\n\n" + prose(chance) + "\n\n")

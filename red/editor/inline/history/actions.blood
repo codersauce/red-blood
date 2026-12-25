@@ -1,0 +1,273 @@
+// The keys of the history browser. From src/editor/inline_history.rs:671.
+namespace red.editor
+
+priv const HISTORY_SCROLL_ROWS: i64 = 4
+priv const MAX_HISTORY_QUERY_BYTES: u64 = 1024
+
+priv fn execute_history_action(
+    mut editor: Editor, action: red.config.HistoryAction, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    if action is .ScrollDown | .ScrollUp && scroll_history(mut editor, action is .ScrollDown) { return }
+    match action {
+        .FollowFile { path, line, column } => {
+            follow_history_file(mut editor, path, line, column, services, mut step)?
+            return
+        },
+        .Export(path) => {
+            let message = export_inline_history(editor.inline, path)
+            set_legacy_message(mut editor.notifications, .Some(move message), now)
+            return
+        },
+        _ => {},
+    }
+    if editor.inline.browser.is_none() { return }
+    let rows = history_rows(editor)
+    let selected = selected_history_row(editor.inline, rows)
+    let row: Option<view HistoryRow> = rows.get_view(selected)
+    match action {
+        .Open => {
+            if row is .Some(chosen) { open_history_row(mut editor, chosen, services, mut step)? }
+        },
+        .ShowAnnotations => {
+            let shown = false
+            let request: Option<str> = .None
+            if row is .Some(chosen) && chosen.key is .Turn(id) { request = .Some(id.clone()) }
+            if request is .Some(id) {
+                shown = show_annotations(mut editor, id, services)?
+            } else {
+                set_legacy_message(mut editor.notifications, .Some("this item has no completed annotations"), now)
+            }
+            if shown { close_inline_history(mut editor, true, services, mut step)? } else {
+                refresh_history_browser(mut editor, false, services, mut step)?
+            }
+        },
+        .Close | .Jump => close_inline_history(mut editor, action is .Jump, services, mut step)?,
+        .Continue | .Recheck => {
+            if row is .Some(chosen) {
+                continue_history_row(mut editor, chosen, action is .Recheck, services, mut step)?
+            } else { set_legacy_message(mut editor.notifications, .Some(NEW_REQUEST_NEEDED), now) }
+        },
+        _ => {
+            if is_same_history_view(editor.inline, action, rows, selected) { return }
+            change_history_view(mut editor, action, rows, selected, now)
+            refresh_history_browser(mut editor, moves_history_preview(action), services, mut step)?
+        },
+    }
+}
+
+/// Only the text moves, so nothing has to be looked up again. False if the requests have changed.
+priv fn scroll_history(mut editor: Editor, down: bool) -> bool {
+    if !(editor.inline.browser is .Some(browser) && !browser.dirty) { return false }
+    let .Some(dialog) = editor.dialogs.current_dialog.take() else { return false }
+    let scroll: Option<u64> = .None
+    editor.dialogs.current_dialog = .Some(match move dialog {
+        .InlineHistory(open) => {
+            let panel = move open
+            scroll = .Some(panel.scroll_by(if down { HISTORY_SCROLL_ROWS } else { -HISTORY_SCROLL_ROWS }))
+            .InlineHistory(move panel)
+        },
+        other => move other,
+    })
+    let .Some(place) = scroll else { return false }
+    change_browser(mut editor.inline) { browser => browser.scroll = place }
+    true
+}
+
+priv fn follow_history_file(
+    mut editor: Editor, path: str, line: Option<u64>, column: Option<u64>, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let location: Option<red.ui.text_link.TextPanelFileLocation> = .None
+    if line is .Some(at) { location = .Some(red.ui.text_link.TextPanelFileLocation { line: at, column: column ?? 1 }) }
+    let followed = follow_text_panel_link(
+        editor.documents, mut editor.screen, mut editor.notifications, .File { path: path.clone(), location },
+        services.now.monotonic
+    )
+    let .Single(action) = move followed else { return }
+    if action is .App(.Refresh) { return }
+    close_inline_history(mut editor, true, services, mut step)?
+    let _ = execute_with_tracking(mut editor, action, services, false)?
+}
+
+/// Only for the user, and never over another file. Returns what to tell them.
+priv fn export_inline_history(inline: Inline, path: str) -> str needs { std.sys.Fs } {
+    let assert .Ok(text) = try std.json.format_pretty(inline.history.encode())
+    let written = try {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close(move file)?
+        std.sys.Fs.write_all(file, text)?
+    }
+    if written is .Err(error) { return "could not export inline history: ${red.system.utils.io_message(error.kind)}" }
+    "exported inline history to $path"
+}
+
+/// Goes to the changes, shows an old answer, or brings the request back.
+priv fn open_history_row(
+    mut editor: Editor, row: HistoryRow, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    if row.key is .Turn(request) && editor.inline.history.turn(request) is .Some(turn) {
+        if !turn.agent_outcomes.is_empty() {
+            let latest = turn.agent_outcomes.len() - 1
+            view_agent_changes(mut editor, request, latest, 0, services, mut step)?
+            return
+        }
+        if turn.has_code_change() {
+            view_inline_changes(mut editor, request, 0, services, mut step)?
+            return
+        }
+        let is_latest = conversation_in(editor.inline, row.group) is .Some(conversation)
+            && last_turn(conversation) is .Some(latest) && latest.request_id == request
+        if !is_latest {
+            let popup = red.ui.HoverInfo.for_view(
+                anchored_view(mut editor), turn.answer_text(), .Markdown, [], .None
+            ).with_label("Historical inline answer").with_close_action(.Agent(.OpenInlineHistory))
+            editor.dialogs.current_dialog = .Some(.Hover(move popup))
+            return
+        }
+    }
+    open_inline_request(mut editor, row.group, services, mut step)?
+}
+
+/// Asks more about the code of an old turn, in the same conversation.
+priv fn continue_history_row(
+    mut editor: Editor, row: HistoryRow, recheck: bool, services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    let unfinished = conversation_in(editor.inline, row.group) is .Some(conversation)
+        && last_turn(conversation) is .Some(latest) && latest.state is .Pending | .Ready
+    let request: Option<str> = if row.key is .Turn(id) { .Some(id.clone()) } else { .None }
+    let .Some(id) = request else {
+        open_inline_request(mut editor, row.group, services, mut step)?
+        return
+    }
+    if unfinished || has_parked_draft(editor.inline, row.group) {
+        open_inline_request(mut editor, row.group, services, mut step)?
+        return
+    }
+    let turn: Option<red.agent.InlineHistoryTurn> =
+        if editor.inline.history.turn(id) is .Some(known) { .Some(known.to_owned()) } else { .None }
+    let searched = SearchedTexts {}
+    let found: Option<FoundSource> = .None
+    if turn is .Some(known) { found = find_turn(editor.documents, editor.inline, mut searched, known) }
+    if !(found is .Some(source) && source.state != .Detached) {
+        set_legacy_message(mut editor.notifications, .Some(NEW_REQUEST_NEEDED), now)
+        return
+    }
+    let assert .Some(known) = turn
+    let assert .Some(place) = found
+    close_inline_history(mut editor, true, services, mut step)?
+    release_parked_request(mut editor, row.group, now)
+    if active_index(editor.documents) != place.index { set_current_buffer(mut editor, place.index, mut step) }
+    let .Some(pane) = editor.screen.window_manager.active_window() else { return }
+    let window_id = pane.id
+    let scope = "lines ${place.range.start.line + 1}–${shown_last_line(place.range)} · continued"
+    let next = new_inline_request(editor.documents, row.group, window_id, place.range, scope, known.allow_expansion)
+    next.parent_comment = known.parent_comment.clone()
+    editor.inline.open = .Some(move next)
+    let initial = if recheck { "Recheck this earlier request against the current code: ${known.prompt}" } else { "" }
+    show_request_as(mut editor, .Prompt { initial, refining: false }, now)
+}
+
+priv fn is_same_history_view(
+    inline: Inline, action: red.config.HistoryAction, rows: Vec<HistoryRow>, selected: u64
+) -> bool {
+    let .Some(browser) = inline.browser else { return true }
+    if browser.dirty { return false }
+    match action {
+        .Next | .Previous => rows.len() <= 1,
+        .Select(index) => index == selected || index >= rows.len(),
+        .Expand => selected >= rows.len() || browser.expanded.contains(rows[selected].group),
+        .Collapse => selected >= rows.len() || !browser.expanded.contains(rows[selected].group),
+        _ => false,
+    }
+}
+
+/// Whether the window behind goes to the code of what's selected now.
+priv fn moves_history_preview(action: red.config.HistoryAction) -> bool {
+    action is .Next | .Previous | .Select(_) | .ToggleWorkspace | .Query(_) | .Backspace | .ClearSearch | .Expand
+        | .Collapse
+}
+
+priv fn change_history_view(
+    mut editor: Editor, action: red.config.HistoryAction, rows: Vec<HistoryRow>, selected: u64, now: u64
+) needs { std.sys.Fs } {
+    let group: Option<str> = if selected < rows.len() { .Some(rows[selected].group.clone()) } else { .None }
+    match action {
+        .ConfirmForget => if group is .Some(id) { forget_inline_conversation(mut editor, id, now) },
+        .Resolve => if group is .Some(id) { toggle_resolved(mut editor, id, now) },
+        _ => {},
+    }
+    change_browser(mut editor.inline) { browser =>
+        match action {
+            .Next | .Previous => if !rows.is_empty() {
+                let next = if action is .Next { selected + 1 } else { selected + rows.len() - 1 }
+                select_history_key(mut browser, rows[next % rows.len()].key)
+            },
+            .Select(index) => if index < rows.len() { select_history_key(mut browser, rows[index].key) },
+            .Expand => if group is .Some(id) { let _ = browser.expanded.insert(id.clone()) },
+            .Collapse => if group is .Some(id) { let _ = browser.expanded.remove(id) },
+            .ToggleWorkspace => {
+                browser.workspace = !browser.workspace
+                browser.selected = .None
+            },
+            .Search => browser.searching = true,
+            .EndSearch => browser.searching = false,
+            .Query(_) | .Backspace | .DeletePreviousWord | .ClearSearch => change_history_query(mut browser, action),
+            .ScrollDown => browser.scroll += HISTORY_SCROLL_ROWS.to_u64(),
+            .ScrollUp => browser.scroll = browser.scroll.saturating_sub(HISTORY_SCROLL_ROWS.to_u64()),
+            .CycleView => {
+                browser.view = browser.view.next()
+                browser.scroll = 0
+            },
+            .Forget => browser.confirm_forget = !browser.confirm_forget,
+            .ConfirmForget => browser.confirm_forget = false,
+            _ => {},
+        }
+    }
+}
+
+priv fn select_history_key(mut browser: HistoryBrowser, key: HistoryKey) {
+    browser.selected = .Some(key.clone())
+    browser.scroll = 0
+}
+
+priv fn change_history_query(mut browser: HistoryBrowser, action: red.config.HistoryAction) {
+    browser.selected = .None
+    match action {
+        .Query(text) => if browser.query.len() + text.len() <= MAX_HISTORY_QUERY_BYTES {
+            for c in text.chars() {
+                if !red.text.unicode_utils.is_control(c) { browser.query.push_char(std.text.Char(c)) }
+            }
+        },
+        .Backspace => {
+            let end = browser.query.len()
+            while end > 0 {
+                end -= 1
+                if browser.query.is_char_boundary(end) { break }
+            }
+            browser.query = browser.query[..end].clone()
+        },
+        .DeletePreviousWord => red.text.unicode_utils.delete_last_word(mut browser.query),
+        _ => {
+            browser.searching = false
+            browser.query = ""
+        },
+    }
+}
+
+priv fn forget_inline_conversation(mut editor: Editor, group: str, now: u64) needs { std.sys.Fs } {
+    editor.inline.history.change_conversation(group, { _ => false })
+    editor.inline.history.remove_unused_sources()
+    remove_comment_group(mut editor.documents.comments, group)
+    release_parked_request(mut editor, group, now)
+}
+
+priv fn toggle_resolved(mut editor: Editor, group: str, now: u64) needs { std.sys.Fs } {
+    editor.inline.history.change_conversation(group) { conversation =>
+        conversation.resolved = !conversation.resolved
+        true
+    }
+    remove_comment_group(mut editor.documents.comments, group)
+    restore_inline_annotations(mut editor)
+    sync_inline_activity(mut editor, now)
+}

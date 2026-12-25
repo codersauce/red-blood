@@ -74,7 +74,7 @@ test "resume prefers older dirty work and reuses its owner until clean" {
 }
 
 test "resume skips an open session only for other unsaved work" {
-    provide { red.system.file_io.TestFiles } {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Live } {
         let dir = session_temp()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.path.OsPath.from_str(dir.path())
@@ -94,10 +94,68 @@ test "resume skips an open session only for other unsaved work" {
     }
 }
 
+test "resume waits for a lock that its red is just letting go" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.OsPath.from_str(dir.path())
+        let store = test_owner(root, "editor-one", folder_snapshot("live"))?
+        let held = test_claim(store)?
+        defer EditorClaim.release(move held)?
+        let waits = Shared.new_mutex(Waits {})
+        defer Shared.release_mutex(move waits)
+        provide { LetsGo(waits.share(), held.lock.file().borrow().raw_fd()) } {
+            let (claim, work) = SessionStore.resume_for_editor(root)?
+            defer EditorClaim.release(move claim)?
+            assert work.buffers[0].contents == "live"
+        }
+        assert waits.with_mutex { state => state.count } == LAST_WAIT
+
+        // Anything else than a held lock fails at once.
+        std.sys.Fs.remove_os(store.directory.join_str(EDITOR_LOCK))?
+        std.sys.Fs.create_dir_os(store.directory.join_str(EDITOR_LOCK))?
+        provide { CountedWaits(waits.share()) } {
+            match move (try SessionStore.resume_for_editor(root)) {
+                .Ok(pair) => { EditorClaim.release(move pair.0)?; assert false },
+                .Err(error) => assert !(error is .Busy(_)),
+            }
+        }
+        assert waits.with_mutex { state => state.count } == LAST_WAIT
+    }
+}
+
+priv const LAST_WAIT: u64 = 3
+
+@derive(Copy)
+priv struct Waits { priv count: u64 = 0 }
+
+priv layer CountedWaits(move waits: Shared<Mutex<Waits>>): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) { waits.with_mutex { state => state.count += 1 } }
+}
+
+/// The owner lets go during the third wait.
+priv layer LetsGo(move waits: Shared<Mutex<Waits>>, held: i32): std.sys.Clock needs { std.os.Libc } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {
+        let count = waits.with_mutex { state => { state.count += 1; state.count } }
+        if count == LAST_WAIT { let _ = try std.os.Libc.flock(held, std.os.flock_flags(.Unlock)) }
+    }
+}
+
 priv fn assert_already_open(
     root: std.path.OsPath
 ) needs { std.sys.Fs, std.os.Libc, std.r#test.Asserts } fails { Error } {
-    match move (try SessionStore.resume_for_editor(root)) {
+    let waits = Shared.new_mutex(Waits {})
+    defer Shared.release_mutex(move waits)
+    let result = provide { CountedWaits(waits.share()) } { try SessionStore.resume_for_editor(root) }
+    // It has really waited, and for each busy session only once.
+    assert waits.with_mutex { state => state.count } == RESUME_TRIES
+    match move result {
         .Ok(pair) => {
             EditorClaim.release(move pair.0)?
             assert false
@@ -119,7 +177,7 @@ priv fn store_revisions() -> Revisions {
 }
 
 test "a running editor keeps others out until its last writer finishes" {
-    provide { red.system.file_io.TestFiles } {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Live } {
         let dir = session_temp()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.path.OsPath.from_str(dir.path())

@@ -38,13 +38,22 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the installed red in an empty home. `red --resume` brought the text back.
 - **The port** shows the message and stays open.
 
+### red 0.17.0: text from the shell disappears after a refused `:w` and an undo
+
+- **Where:** `Buffer::write` and `read_disk_contents` in `src/buffer.rs`, and `service_open_file_changes` in `src/editor/file_watch.rs`. After a refused save, red compares the file with what it loaded. What came through `/dev/fd/N` or `/dev/stdin` can be read only once, so this time it's empty, and red calls that a change on disk.
+- **What happens:** the undo makes the text clean again. A clean text with a change on disk gets loaded again, so the window is empty. red calls it saved, and `:q` ends without a question.
+- **Shortest test:** `red <(printf 'one\ntwo\n')`, then `ix`, Escape, `:w`, `u`. The same with `printf 'one\ntwo\n' | red /dev/stdin`. Another `u` brings the text back.
+- **Status:** confirmed with the installed red in an empty home, and with 9ca8e4c1d. Port core had the suspicion.
+- **The port** doesn't look for changes in such a file. `text_from_the_shell` in `tools/check-editor` tries it.
+
 ### red 0.17.0: a named pipe freezes the editor
 
 - **Where:** `read_disk_contents` in `src/buffer.rs:741`, and the reads for `:e` and `:diffdisk`. Opening a named pipe waits until another program opens it too.
 - **What happens:** after `:e pipe`, or when another program replaces your open file with a pipe, no key works any more, also with unsaved text.
 - **Shortest test:** `mkfifo pipe`, then `:e pipe`. To get out, run `echo > pipe` in another terminal.
 - **Status:** confirmed in both editors by the session that audited the port. `red --resume` works after a `kill`.
-- **The port** says "is a named pipe, not a file" and goes on. Only as an argument, as in `red <(git diff)`, it still reads one.
+- **Fixed** in red 3e11bc81d (#588), which isn't released yet.
+- **The port** does the same as that version: it says "is a pipe or socket, not a file" and goes on, also for a pipe that you name when you start it. `red <(git diff)` still works. `:w! PIPE` writes into a pipe if a program is reading it, and waits a second at most.
 
 ### red 0.17.0: "Overwrite" can replace a version that you never saw
 
@@ -269,6 +278,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `paint_agent_preview` in `src/editor/rendering.rs:2288`. If the window has no bar at the top, red makes room for the title and lowers the height by one. Then it clears the area from the old first row with the new height, so it misses the last row.
 - **What happens:** with Follow on, an agent changes a file that's shorter than the window. The last row of the preview still has the line number of the file underneath.
 - **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_preview.jsonl`, walk 4).
+- **The port** does the same.
+
+### red 0.17.0: an inline request about the last line leaves out its end if the line has emoji families or accents
+
+- **Where:** `current_line_range` in `src/editor.rs:26958`. For a last line without a line break it takes `length_for_line`, which counts what the user sees as one character, as the number of code points.
+- **What happens:** the cursor is on the last line, `日本語 wide 👩‍👩‍👧 line é`, and you press `Space i`. The agent gets the line without its last four characters. If it proposes an edit, the new text replaces only that part, and `ne é` stays behind it. Undo brings the old line back.
+- **Shortest test:** a file with only that line and no line break at its end. A line break, or a selection with `V`, avoids it.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/inline_requests.jsonl`, walk 34).
+- **The port** does the same.
+
+### red 0.17.0: "Inline answer" opens on top of the comment that it belongs to
+
+- **Where:** `anchored_view` in `src/editor/surfaces.rs`. While another popup is open, there's no cursor on the screen, so red takes the cursor's place inside its window. That misses the window's own place and the rows of comments above the line.
+- **What happens:** ask something with `Space i`, wait for the answer, and press `v` in its popup. The answer covers the rows of the comment instead of opening below the line.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/inline_requests.jsonl`).
 - **The port** does the same.
 
 ### red 0.17.0: on a Mac, an agent that checks a plugin gets cut-off paths of a folder that's already gone
@@ -1056,3 +1080,11 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
 - **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
 - **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.
+
+### Looking at a big struct copies it several times
+
+- **Where:** the compiler, in release builds too
+- **What happens:** `for item in items` copies each element about 5 times, and `let .Some(item) = slot` about 13 times inside a loop, although both only read it. That isn't wrong, only slow: the 4,680 bytes of a plugin record were copied so often that it took 12% of the time while typing. `let item: view Item = items[i]` copies nothing.
+- **Shortest test:** none yet. Small structs with the same kinds of fields aren't copied. It shows with `red.plugin.PluginRecord` before the commit "Plugins: read records in place": count the calls to `memmove` in `red.plugin.find_command`.
+- **Status:** confirmed in 0.0.22, by reading the machine code. No issue filed.
+- **The port** works around it where it matters (`PORTING.md`).

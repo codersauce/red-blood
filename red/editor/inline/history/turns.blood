@@ -1,0 +1,181 @@
+// Adds requests to the history and completes them. From src/editor/inline_history.rs.
+namespace red.editor
+
+/// Keeps the prompt before it's sent. Fails if the history has no room for it, so that nothing old gets lost.
+priv fn begin_inline_turn(
+    mut editor: Editor, request: str, prompt: str, range: red.text.undo.TextRange, now: red.config.NotificationTime
+) needs { std.sys.Fs } fails { Error } {
+    let .Some(open) = editor.inline.open else { fail Error { message: "inline assist is no longer active" } }
+    let buffer: view red.text.buffer.Buffer = current_buffer(editor.documents)
+    let before = buffer.text_in_range(range)
+    editor.inline.history.check_capacity(prompt, before) catch {
+        red.agent.HistoryError { message } => fail Error { message }
+    }
+    let created_at_ms = std.num.max(now.wall.ns, 0).to_u64() / 1_000_000
+    let turn = red.agent.InlineHistoryTurn.new(request, prompt, before, place_in_buffer(buffer, range), created_at_ms)
+    turn.allow_expansion = open.allow_expansion
+    turn.parent_comment = open.parent_comment.clone()
+    editor.inline.bindings.insert(request.clone(), buffer.id())
+    let group = open.group.clone()
+    if conversation_in(editor.inline, group).is_some() {
+        editor.inline.history.change_conversation(group) { conversation =>
+            conversation.turns.push(turn.clone())
+            conversation.resolved = false
+            true
+        }
+        return
+    }
+    let file = turn.location.file.clone()
+    editor.inline.history.add_conversation(red.agent.InlineConversation {
+        id: move group, cwd: red.system.utils.get_workspace_path().to_str_lossy(), file, turns: [move turn],
+        resolved: false, visible_request: .None
+    })
+}
+
+/// The answer to a request, with all that red keeps of it.
+priv struct CompletedTurn {
+    priv request: str
+    priv session: str
+    priv result: red.agent.InlineAssistResult
+    /// Where the code of the answer is now.
+    priv place: red.agent.InlineLocation
+    /// The undo step, if it has changed the text.
+    priv transaction: Option<str>
+}
+
+/// Call this when the notes of the request are in the text, because the history keeps their places.
+priv fn complete_inline_turn(mut editor: Editor, done: CompletedTurn) {
+    let fingerprints: Vec<Option<Vec<u8>>> = []
+    let places: Vec<red.agent.InlineLocation> = []
+    let sources: Vec<Option<str>> = []
+    for comment in editor.documents.comments.items {
+        if !(comment.origin is .Assist { request_id, .. } && request_id == done.request) { continue }
+        fingerprints.push(if comment.expected_fingerprint is .Some(known) { .Some([byte for byte in known]) } else { .None })
+        let .Some(index) = buffer_index(editor.documents, comment.anchor.buffer_id) else { continue }
+        let (place, source) = commented_lines(editor.documents.buffers[index], comment)
+        places.push(move place)
+        sources.push(if source is .Some(text) { editor.inline.history.retain_source(text) } else { .None })
+    }
+    let .Some(known) = conversation_with(editor.inline, done.request) else { return }
+    let group = known.id.clone()
+    let for_agent = done.result.needs_agent.is_some()
+    editor.inline.history.change_conversation(group) { conversation =>
+        if !for_agent { conversation.visible_request = .None }
+        for turn in mut conversation.turns {
+            if turn.request_id == done.request {
+                complete_turn(mut turn, done)
+                turn.comment_fingerprints = fingerprints.clone()
+                turn.comment_locations = places.clone()
+                turn.comment_source_ids = sources.clone()
+                turn.ensure_change_summary()
+            } else if !for_agent && turn.state == .Completed && turn.disposition == .Kept {
+                turn.disposition = .Superseded
+            }
+        }
+        true
+    }
+}
+
+priv fn complete_turn(mut turn: red.agent.InlineHistoryTurn, done: CompletedTurn) {
+    let changes_code = done.result.replacement is .Some(text) && text != turn.before
+    turn.location = done.place.clone()
+    turn.state = .Completed
+    turn.expanded_location = .None
+    turn.error = .None
+    turn.result = .Some(done.result.clone())
+    turn.session_id = .Some(done.session.clone())
+    turn.transaction_id = if changes_code { done.transaction.clone() } else { .None }
+}
+
+/// The place of a comment and its lines, unless those are too long to keep.
+priv fn commented_lines(buffer: red.text.buffer.Buffer, comment: InlineComment) -> (red.agent.InlineLocation, Option<str>) {
+    let (start, end) = comment.lines(buffer)
+    let after = end.saturating_add(1)
+    let range = red.text.undo.TextRange.new(
+        red.text.undo.TextPosition.new(start, 0), red.text.undo.TextPosition.new(after, 0)
+    )
+    let fits = buffer.line_range_byte_len(start, after) <= MAX_FINGERPRINT_BYTES
+    (place_in_buffer(buffer, range), if fits { .Some(buffer.line_range_contents(start, after)) } else { .None })
+}
+
+/// Undo and redo say so in the history. Edits happen while a document is held, so this waits until it's released.
+priv fn settle_replayed_requests(mut editor: Editor) needs { std.sys.Fs } {
+    if editor.inline.replayed.is_empty() { return }
+    for (transaction, applied) in move std.mem.take(mut editor.inline.replayed) {
+        mark_replayed_turns(mut editor.inline.history, transaction, applied)
+    }
+    restore_inline_annotations(mut editor)
+}
+
+priv fn mark_replayed_turns(mut history: red.agent.InlineHistory, transaction: str, applied: bool) {
+    let groups = [
+        known.id.clone() for known in history.conversations()
+        if known.turns.any({ turn => turn.transaction_id is .Some(id) && id == transaction })
+    ]
+    for group in groups {
+        history.change_conversation(group) { conversation =>
+            let latest: Option<u64> = .None
+            for i in 0..conversation.turns.len() { if conversation.turns[i].state == .Completed { latest = .Some(i) } }
+            for i in 0..conversation.turns.len() {
+                if !(conversation.turns[i].transaction_id is .Some(id) && id == transaction) { continue }
+                conversation.turns[i].disposition =
+                    if !applied { .Undone } else if latest == .Some(i) { .Kept } else { .Superseded }
+            }
+            true
+        }
+    }
+}
+
+/// A file that has been saved under another name takes its requests along.
+priv fn refresh_inline_paths(mut editor: Editor) {
+    let files: Map<red.text.buffer.BufferId, str> = Map.new()
+    for buffer in editor.documents.buffers {
+        if buffer.file is .Some(file) { files.insert(buffer.id(), file.clone()) }
+    }
+    change_parked(mut editor.inline) { mut parked =>
+        if parked.bound is .Some(id) && files.get_view(id) is .Some(file) { parked.place.file = file.to_owned() }
+    }
+    let bindings: view Map<str, red.text.buffer.BufferId> = editor.inline.bindings
+    editor.inline.history.change_turns { turn =>
+        let changed = false
+        if bindings.lookup(turn.request_id) is .Some(id) && files.get_view(id) is .Some(file) {
+            turn.change_locations { place =>
+                if place.file != file {
+                    place.file = file.to_owned()
+                    changed = true
+                }
+            }
+        }
+        changed
+    }
+    let renamed: Vec<(str, str)> = []
+    for known in editor.inline.history.conversations() {
+        if last_turn(known) is .Some(turn) && turn.location.file != known.file {
+            renamed.push((known.id.clone(), turn.location.file.clone()))
+        }
+    }
+    for (group, file) in renamed {
+        editor.inline.history.change_conversation(group) { conversation =>
+            conversation.file = file.clone()
+            true
+        }
+    }
+}
+
+/// A closed buffer. Its requests find their file again by name.
+priv fn unbind_inline_buffer(mut inline: Inline, buffer: red.text.buffer.BufferId) {
+    inline.bindings.retain { _, id => id != buffer }
+    change_parked(mut inline) { mut parked => if parked.bound == .Some(buffer) { parked.bound = .None } }
+}
+
+/// A file has opened. Its requests get their notes back.
+priv fn bind_inline_file(mut editor: Editor, index: u64) needs { std.sys.Fs } {
+    let .Some(file) = editor.documents.buffers[index].file else { return }
+    for conversation in editor.inline.history.conversations() {
+        for turn in conversation.turns {
+            if turn.location.file != file || editor.inline.bindings.contains(turn.request_id) { continue }
+            restore_inline_annotations(mut editor)
+            return
+        }
+    }
+}

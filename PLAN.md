@@ -783,7 +783,10 @@ Each phase adds what it finds.
 - A read-only preview isn't there after a crash. In Rust red it comes back as an editable "[No Name]".
 - The actions `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` are left out and say so. Nothing in Rust red uses the first three, and `DoPing` only sends the language server an empty search.
 - Ctrl-C during a counted repeat such as `50000.` stops after the current round. Rust red types the first key of every round that's left.
-- A named pipe is refused while the editor runs. Rust red waits until another program opens it, and freezes until then.
+- Text from the shell, as in `red <(git diff)`, never counts as changed on disk, because it can be read only once. Rust red can load an empty text instead (`BUGS.md`). `:w` refuses to write back to where it came from, also for a terminal behind `/dev/stdin`, where Rust red hangs. That includes `red /dev/stdin < /dev/null` on Linux, which Rust red should save. `:w!` still writes, except into a pipe that red got for reading.
+- Pipes and sockets are refused, except for the shell's own, as in `red <(git diff)`. `:w!` writes into a pipe that a program is reading. The pinned Rust red waits until another program opens the pipe, and freezes until then. The next one does the same as the port (#588).
+- The current line keeps its background while suggestions or a hover preview are open. The pinned Rust red takes it away. The next one doesn't (#589).
+- Two names of the same file count as one, also if you may not read it. The pinned Rust red opens such files to compare them, so it takes them for two. The next one doesn't (#588).
 - "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
 - Quitting during `:update` also stops the update. It either hasn't touched the installed program by then or has already replaced it. In Rust red the update goes on after red has ended.
@@ -859,7 +862,7 @@ From phase 7:
 - **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
 - **Slow text patterns:** `string.find`, `match`, `gmatch` and `gsub` count towards the limit of a plugin, as in the next Rust red (2805ba88b). In the pinned one they can freeze the editor. The messages for wrong patterns stay those of Lua, with the line in front, which the next one leaves out.
 - **Closing a scratch buffer:** a plugin can only close one that it opened itself, and the Git commands for a commit message only take the message, as in the next Rust red (ee5bda74f). The pinned one commits the text of whatever file is open.
-- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`).
+- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`). A companion ends with its plugin, also when the plugin loads again, and `$cancel` ends a running call at once. In the pinned Rust red it goes on, and `$cancel` waits its turn. The next one does the same as the port (03064d0e2).
 
 From phase 10, language servers for agents:
 
