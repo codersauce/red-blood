@@ -1,0 +1,128 @@
+--- a/src/copilot.rs
++++ b/src/copilot.rs
+@@ -278,6 +278,9 @@
+         )
+     }
+     pub fn start(config: CopilotConfig, root: PathBuf) -> Self {
++        if let Some(bridge) = recorder::scripted::start(&config, &root) {
++            return bridge;
++        }
+         let (desired, requests) = watch::channel(None);
+         let (controls, commands) = mpsc::channel(32);
+         let (events_tx, events) = mpsc::channel(32);
+@@ -483,6 +486,19 @@
+         line,
+         character: tail.encode_utf16().count(),
+     }
++}
++
++fn first_message(root: &Path) -> Result<Value> {
++    Ok(json!({
++        "processId":std::process::id(),"rootUri":file_uri(root)?,
++        "workspaceFolders":[{"uri":file_uri(root)?,"name":root.file_name().unwrap_or_default().to_string_lossy()}],
++        "capabilities":{"workspace":{"workspaceFolders":true,"configuration":true}},
++        "initializationOptions":{"editorInfo":{"name":"Red","version":env!("CARGO_PKG_VERSION")},"editorPluginInfo":{"name":"Red Copilot","version":env!("CARGO_PKG_VERSION")}}
++    }))
++}
++
++fn not_started<T>(started: std::io::Result<T>, config: &CopilotConfig) -> Result<T> {
++    started.with_context(|| format!("could not start {}; install @github/copilot-language-server or configure [copilot].command", config.command))
+ }
+ 
+ async fn run(
+@@ -492,9 +508,10 @@
+     mut controls: mpsc::Receiver<Control>,
+     events: mpsc::Sender<Event>,
+ ) -> Result<()> {
+-    let mut child = Command::new(&config.command).args(&config.args).current_dir(&root)
++    let child = Command::new(&config.command).args(&config.args).current_dir(&root)
+         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true)
+-        .spawn().with_context(|| format!("could not start {}; install @github/copilot-language-server or configure [copilot].command", config.command))?;
++        .spawn();
++    let mut child = not_started(child, &config)?;
+     let stdout = child.stdout.take().context("missing Copilot stdout")?;
+     let writer = child.stdin.take().context("missing Copilot stdin")?;
+     let (messages_tx, mut messages) = mpsc::channel(32);
+@@ -521,12 +538,7 @@
+         completion: None,
+         document: None,
+     };
+-    protocol.request("initialize",json!({
+-        "processId":std::process::id(),"rootUri":file_uri(&root)?,
+-        "workspaceFolders":[{"uri":file_uri(&root)?,"name":root.file_name().unwrap_or_default().to_string_lossy()}],
+-        "capabilities":{"workspace":{"workspaceFolders":true,"configuration":true}},
+-        "initializationOptions":{"editorInfo":{"name":"Red","version":env!("CARGO_PKG_VERSION")},"editorPluginInfo":{"name":"Red Copilot","version":env!("CARGO_PKG_VERSION")}}
+-    }),Pending::Initialize).await?;
++    protocol.request("initialize",first_message(&root)?,Pending::Initialize).await?;
+     let mut initialized = false;
+     let mut deferred_controls = Vec::new();
+     let initialize_deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+--- a/src/editor/inline_completion.rs
++++ b/src/editor/inline_completion.rs
+@@ -628,7 +628,7 @@
+         if self.copilot_enabled() && self.inline_editor_focused() {
+             if let Some(snapshot) = self.inline_snapshot() {
+                 self.inline_completion.scheduled = Some((
+-                    Instant::now() + Duration::from_millis(self.config.copilot.debounce_ms),
++                    recorder::plugins::clock() + Duration::from_millis(self.config.copilot.debounce_ms),
+                     snapshot,
+                 ));
+             }
+@@ -747,7 +747,7 @@
+         if let Some((deadline, snapshot)) = self.inline_completion.scheduled.clone() {
+             if !self.inline_snapshot_current(&snapshot) {
+                 self.inline_completion.scheduled = None;
+-            } else if Instant::now() >= deadline && !self.inline_completion_obscured() {
++            } else if recorder::plugins::clock() >= deadline && !self.inline_completion_obscured() {
+                 self.inline_completion.scheduled = None;
+                 self.request_inline_completion(true);
+             }
+--- a/src/ui/copilot_signin.rs
++++ b/src/ui/copilot_signin.rs
+@@ -65,7 +65,7 @@
+                 model.phase,
+                 CopilotSignInPhase::Waiting | CopilotSignInPhase::Requesting
+             )
+-            .then(Instant::now)
++            .then(crate::editor::recorder::plugins::clock)
+         });
+         Self {
+             layout: Self::layout(view.width, view.height, &snapshot),
+@@ -124,7 +124,7 @@
+         let action = match model.phase {
+             CopilotSignInPhase::Ready => {
+                 model.phase = CopilotSignInPhase::Waiting;
+-                self.spinner_started = Some(Instant::now());
++                self.spinner_started = Some(crate::editor::recorder::plugins::clock());
+                 self.spinner_frame = 0;
+                 Some(KeyAction::Single(Action::CopilotFinishSignIn(
+                     model.command.clone(),
+@@ -136,7 +136,7 @@
+             CopilotSignInPhase::Requesting => None,
+             CopilotSignInPhase::Failed(_) => {
+                 model.phase = CopilotSignInPhase::Requesting;
+-                self.spinner_started = Some(Instant::now());
++                self.spinner_started = Some(crate::editor::recorder::plugins::clock());
+                 self.spinner_frame = 0;
+                 Some(KeyAction::Single(Action::CopilotRetrySignIn))
+             }
+@@ -201,7 +201,7 @@
+         let model = self.snapshot();
+         let spinner = self
+             .spinner_started
+-            .map(|started| spinner_frame(started.elapsed().as_millis() as u64))
++            .map(|started| spinner_frame((crate::editor::recorder::plugins::clock() - started).as_millis() as u64))
+             .unwrap_or_default();
+         let message = Self::message(&model, spinner);
+         self.layout.draw(
+@@ -259,8 +259,8 @@
+             self.spinner_frame = 0;
+             return Ok(size_changed);
+         }
+-        let started = self.spinner_started.get_or_insert_with(Instant::now);
+-        let frame = started.elapsed().as_millis() as u64 / SPINNER_FRAME_INTERVAL_MS;
++        let started = self.spinner_started.get_or_insert_with(crate::editor::recorder::plugins::clock);
++        let frame = (crate::editor::recorder::plugins::clock() - *started).as_millis() as u64 / SPINNER_FRAME_INTERVAL_MS;
+         if frame == self.spinner_frame {
+             return Ok(size_changed);
+         }

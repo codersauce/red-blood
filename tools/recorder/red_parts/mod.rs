@@ -89,6 +89,9 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         ipc::run(root)?;
         return detach::run(root);
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "lsp") {
+        return lsp::run(root);
+    }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "palette") {
         return palette::run(root);
     }
