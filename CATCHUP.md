@@ -243,8 +243,8 @@ Expected from the code, not measured. The real list comes from recording with th
 | `dialogs`, two in `editing` and `lib` | The palette and the lists of keys: 121 commands instead of 112, 27 keys instead of 23. Not counted yet which ones are missing. |
 | `lib` | Sessions with Helix, which the port leaves out, and one with Mermaid. |
 | `found`, 9 | A block that a mapping changes with `TransformSelection` or `ReplaceSelection`. Red goes by the columns on the screen now (3d23e0d85, #572). **Done** on `block-columns`, 8 of the 9. The last one differs only in where the last selection began, after a dot that changes nothing. The tests in `red/editor/file_vim` haven't run with it. |
-| `explores`, `noticed`, `requests`, `typed`: 8 or so | Buffer numbers are one higher, because Flare's question box takes one when red starts (W34). **For the pin:** the port has to skip one number at the start. |
-| `copilot`, 3 | `guide_greeted` in `preferences.json`, from Flare (W34). The port has to write it too, or these stay as they are until W34. |
+| `explores`, `noticed`, `requests`, `typed`: 8 or so | Buffer numbers are one higher, because Flare's question box takes one when red starts (W34). **For the pin:** the port skips one number at the start, with a comment that Flare's box takes its place later (agreed with Port core). |
+| `copilot`, 3 | `guide_greeted` in `preferences.json`, from Flare (W34). A known difference until Flare: red sets it once Flare has greeted the user, so the port doesn't write it. **But the port loses it today:** `Preferences` in `red/onboarding/preferences/types.blood` doesn't have the field, so a save drops it from the file. **For the pin:** add it as an optional value that's left out if it's missing, with a test that a save keeps it. |
 | `packages`, `install_fails` | Host API 0.25.0 (W33, on `agents-after-pin`). The other 31 in `packages` end without the question whether to install. **Not explained yet,** it may be the same reason. |
 | `surfaces`, `rare` | W16 to W18, on `panel-copies`. |
 | `pictures` | W24, W27, and the recorder at that time didn't wait for pictures. |
