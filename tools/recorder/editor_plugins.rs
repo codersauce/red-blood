@@ -42,6 +42,11 @@ pub fn wanted(recording: &Recording) -> bool {
     recording.steps.first().is_some_and(|step| matches!(step.input, Input::Plugins))
 }
 
+/// Red loads the files of such a recording from its folder, and stand-in servers look after them.
+pub fn wants_servers(recording: &Recording) -> bool {
+    recording.steps.iter().any(|step| matches!(step.input, Input::Server { .. } | Input::ServerFails { .. }))
+}
+
 pub async fn play(mut editor: Editor, recording: &Recording, folder: &Path) -> anyhow::Result<()> {
     if editor.config.log_file.is_none() {
         // Red opens its log on the first message, as red.log in the current folder. Here a recording lists that folder.
@@ -59,8 +64,10 @@ pub async fn play(mut editor: Editor, recording: &Recording, folder: &Path) -> a
     core.editor.record_after(started, None);
     for step in &recording.steps[1..] {
         let input = step.input.clone();
+        core.editor.forget_idle_time();
         let recorded = core.editor.record_before(|| input.clone());
         let result = core.play_one(input).await;
+        core.editor.recorder.done = Some(Instant::now());
         core.editor.record_after(recorded, result.unwrap_or_else(|error| Some(format!("error: {error}"))));
     }
     core.runtime.deactivate_all().await
@@ -133,11 +140,25 @@ impl DetachedEditorCore {
                 editor.take_deferred_quit()
             }
             Input::Wait(milliseconds) => {
+                if let Some(manager) = editor.scripted_manager() {
+                    crate::lsp::manager::recorder::postpone(manager, Duration::from_millis(milliseconds), false);
+                }
                 wait(milliseconds);
                 editor.service_background(screen, runtime).await?;
                 editor.take_deferred_quit()
             }
-            Input::Plugins | Input::Lookup(_) | Input::Set(_) | Input::Server { .. } | Input::ServerFails { .. } | Input::Write(_) | Input::Explored => anyhow::bail!("this input doesn't work with plugins"),
+            Input::Server { server, to, message } => {
+                let to = to.map(|to| if to == 0 { scripted::asked(server) } else { to });
+                scripted::say(server, message, to).await;
+                editor.service_background(screen, runtime).await?;
+                editor.take_deferred_quit()
+            }
+            Input::ServerFails { server, reason } => {
+                scripted::fail(server, reason).await;
+                editor.service_background(screen, runtime).await?;
+                editor.take_deferred_quit()
+            }
+            Input::Plugins | Input::Lookup(_) | Input::Set(_) | Input::Write(_) | Input::Explored => anyhow::bail!("this input doesn't work with plugins"),
         };
         Ok(quit.then(|| "quit".to_string()))
     }

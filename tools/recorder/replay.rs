@@ -110,8 +110,9 @@ async fn replay(text: &str) -> anyhow::Result<()> {
     if start.repository {
         commit(folder.path())?;
     }
-    let stand_ins = start.folder.is_some() && !plugins::wanted(&recording);
-    plugins::begin(stand_ins || plugins::wanted(&recording));
+    let with_plugins = plugins::wanted(&recording);
+    let stand_ins = start.folder.is_some() && (!with_plugins || plugins::wants_servers(&recording));
+    plugins::begin(stand_ins || with_plugins);
     red::buffer::NEXT_BUFFER_ID.store(1, std::sync::atomic::Ordering::Relaxed);
     let buffers = if stand_ins {
         // Like a user who starts red with these files. The recordings of one process are played one after the other.

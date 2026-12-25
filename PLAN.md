@@ -814,7 +814,7 @@ From phase 5:
 - `red language` names the general usage after a mistake in the arguments. Rust red leaves out the options that don't matter for it.
 - `red language` refuses arguments that aren't UTF-8, as every other command does. Rust red takes them as file names.
 - On a Mac, a language server hears the folder of a project as it was typed, such as `~/CODE/red`. Rust red takes upper and lower case from the disk.
-- Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
+- Packages with Husk are refused.
 
 From phase 6:
 
@@ -832,6 +832,12 @@ From phase 6:
 - When a detached session ends, its language servers are told. Rust red just kills them.
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
+
+From phase 7:
+
+- **Packages:** if another red replaces a package while you decide about it, the port asks again or refuses. Rust red removes or approves whatever is there by then (`BUGS.md`).
+- With `wrap = false`, plugins hear when the window scrolls sideways. Rust red doesn't tell them (`BUGS.md`).
+- When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 
 ## Which Blood files each big Rust file becomes
 
