@@ -1,5 +1,6 @@
 // Starts servers again on request. From end_clients and restart in src/lsp/manager.rs of the newer Rust red (17a2279de).
-// Rust waits here until the old processes have ended. The port goes on, and only the new processes wait for them.
+// Rust waits here until the old processes have ended. The port goes on, and only the new processes wait for them. Until
+// then a new server is one that hasn't started yet: files, changes and requests queue up for it as usual.
 namespace red.lsp
 
 /// More work in progress than that isn't worth remembering.
@@ -25,8 +26,10 @@ pub struct ServerRoute {
 pub enum Launch {
     /// It hasn't started yet, for example because the old one still has to end.
     Waiting
-    /// It started. That doesn't say how it's doing since.
     Started
+    /// It started, but broke since.
+    Ended
+    /// It couldn't start.
     Failed
     /// Red has no such server.
     Missing
@@ -59,14 +62,24 @@ pub fn LspManager.server_name<C>(manager: LspManager<C>, key: str) -> str {
 
 pub fn LspManager.launch_of<C>(manager: LspManager<C>, key: str) -> Launch {
     let failed = manager.failed_clients.contains(key)
-    let .Some(client) = manager.clients.get_view(key) else { return if failed { .Failed } else { .Missing } }
+    let .Some(client) = manager.clients.get_view(key) else {
+        return if failed { .Failed } else if waits_for_settings(manager, key) { .Waiting } else { .Missing }
+    }
     if client.launch_failed { return .Failed }
-    // A failure after that is another matter.
-    if failed || client.monitor is .Some(monitor) && monitor.started { .Started } else { .Waiting }
+    if failed || client.state is .Failed(_) { return .Ended }
+    if client.monitor is .Some(monitor) && monitor.started { .Started } else { .Waiting }
 }
 
-/// Forgets everything about these servers. Requests they haven't answered fail. The files that used them need a worker
-/// to look again, and its answer starts the new processes. Other servers of these files don't notice.
+/// The servers that red has, also if they're broken or couldn't start.
+pub fn LspManager.known_servers<C>(manager: LspManager<C>) -> Vec<str> {
+    let keys = manager.clients.keys_view().to_vec()
+    for key in manager.failed_clients.items_view() { if !keys.contains(key) { keys.push(key.clone()) } }
+    keys
+}
+
+/// Replaces these servers. Requests they haven't answered fail, and other servers don't notice. The caller opens the
+/// files again. For each file, a worker has to look whether its settings have changed, and only then a new process
+/// starts.
 pub fn LspManager.restart<C>(
     mut manager: LspManager<C>,
     keys: [str]
@@ -76,11 +89,13 @@ pub fn LspManager.restart<C>(
     let named: Set<str> = [key.clone() for key in keys]
     keep_requests_of_others(mut manager, named)
     for key in keys {
+        let launch = same_launch(manager, key)
         if manager.clients.get_view(key) is .Some(client) {
             let source = client.source.clone()
             retire_source(mut manager, source, .Some(.ServerRestarted), now)
         }
         manager.failed_clients.remove(key)
+        if move launch is .Some(known) { admit_client(mut manager, key, move known, true) }
     }
     end_progress(mut manager, named)
     drop_startup_failures(mut manager.requests.outcomes, named)
@@ -92,14 +107,50 @@ pub fn LspManager.restart<C>(
         let candidates = candidate_keys_for_file(manager.documents, file)
         if !candidates.any({ key => named.contains(key) }) { continue }
         update_failed_document(mut manager, file)
-        manager.generation += 1
-        let ticket = manager.generation
-        let _ = manager.documents.rechecking.remove(file)
-        manager.documents.discovering.insert(file.clone(), ticket)
-        lookups.push(Discovery { ticket, file: file.clone(), config: manager.config.clone() })
+        if manager.recheck(file) is .Some(lookup) { lookups.push(move lookup) }
     }
     if !manager.pending.is_empty() { reconsider_requests(mut manager) }
     move lookups
+}
+
+/// How the present server was started. None if it never got that far, and then the worker's answer brings it back.
+priv fn same_launch<C>(manager: LspManager<C>, key: str) -> Option<ServerLaunch> {
+    let client = manager.clients.get_view(key)?
+    for file in manager.documents.routes.keys_cloned() {
+        for route in manager.resolve_documents(file) {
+            if client_key(route) != key { continue }
+            return .Some(ServerLaunch {
+                document: route.clone(), config: client.config.clone(),
+                workspace_uri: client.workspace_uri.clone(), spec: client.spec.clone()
+            })
+        }
+    }
+    .None
+}
+
+priv fn renew_settings(mut client: RealLspClient, move launch: ServerLaunch) {
+    client.config = move launch.config
+    client.workspace_root = move launch.document.workspace_root
+    client.workspace_uri = move launch.workspace_uri
+    client.notes = move launch.notes
+    client.launch = .Some(launch.spec.clone())
+    client.spec = move launch.spec
+}
+
+priv fn waits_for_settings<C>(manager: LspManager<C>, key: str) -> bool {
+    manager.documents.rechecking.keys_cloned().any { file =>
+        candidate_keys_for_file(manager.documents, file).contains(key)
+    }
+}
+
+/// The worker has failed, or its answer doesn't count any more. The settings from before are still good, unless no file
+/// uses the server now.
+priv fn release_held<C>(mut manager: LspManager<C>, key: str, now: u64) {
+    if waits_for_settings(manager, key) { return }
+    if same_launch(manager, key).is_some() { return begin_client(mut manager, key, now) }
+    let assert .Some(client) = manager.clients.get_view(key)
+    let source = client.source.clone()
+    retire_source(mut manager, source, .Some(.ServerRestarted), now)
 }
 
 /// A request that waits for any server of its file can still get an answer from one that stays.

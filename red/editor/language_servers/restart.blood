@@ -8,6 +8,11 @@ priv struct ServerRestart {
     /// Files whose servers restart. The current one, or all that use the server with this name.
     priv files: Vec<str>
     priv name: Option<str>
+    /// All servers that red had at the time. One that a worker finds later has to restart too if it's one of these.
+    priv before: Vec<str>
+    priv done: Vec<str> = []
+    /// What the message row says meanwhile.
+    priv announced: str = ""
     /// Servers that couldn't start since, by key, and why.
     priv failures: Vec<(str, str)> = []
     /// Why the worker couldn't find the servers of a file.
@@ -64,16 +69,13 @@ priv fn restart_language_server(
             return
         },
     }
-    let restart = ServerRestart { files: files.clone(), name: name.clone() }
-    let keys = [route.key.clone() for route in restarting_servers(editor.servers, restart)]
-    for key in keys {
-        forget_server_reports(mut editor.servers, key)
-        editor.servers.hints.remove(key)
-        resolve_issues_below(mut editor.notifications, "lsp:$key")
+    let restart = ServerRestart {
+        files: files.clone(), name: name.clone(), before: editor.servers.manager.known_servers()
     }
-    editor.servers.answers.retain { held => !(held_server(held) is .Some(source) && keys.contains(source.key)) }
-    editor.servers.lookups.append_move(editor.servers.manager.restart(keys))
+    let keys = [route.key.clone() for route in restarting_servers(editor.servers, restart)]
+    restart.done = keys.clone()
     editor.servers.restart = .Some(move restart)
+    replace_servers(mut editor, keys)
 
     // Files that were never shown have no server yet. They stay as they are, unless the user names a server that they use.
     for index in 0..editor.documents.buffers.len() {
@@ -85,10 +87,36 @@ priv fn restart_language_server(
             error => { let _ = note_restart_trouble(mut editor.servers, server_file(uri), error) }
         }
     }
-    let names = restarting_names(editor.servers)
-    set_notification_message(
-        mut editor.notifications, .Info, .Some("Restarting ${describe_servers(names)}"), services.now.monotonic
-    )
+    let message = "Restarting ${describe_servers(restarting_names(editor.servers))}"
+    if move editor.servers.restart.take() is .Some(started) {
+        let started = move started
+        started.announced = message.clone()
+        editor.servers.restart = .Some(move started)
+    }
+    set_notification_message(mut editor.notifications, .Info, .Some(move message), services.now.monotonic)
+    note_change(mut editor.changes, .Everything)
+}
+
+/// Nothing of the old processes counts any more. The new ones get every open file that the old ones had, with its
+/// present text.
+priv fn replace_servers(mut editor: Editor, keys: [str]) needs { std.sys.Clock } {
+    for key in keys {
+        forget_server_reports(mut editor.servers, key)
+        editor.servers.hints.remove(key)
+        resolve_issues_below(mut editor.notifications, "lsp:$key")
+    }
+    editor.servers.answers.retain { held => !(held_server(held) is .Some(source) && keys.any({ key => key == source.key })) }
+    editor.servers.lookups.append_move(editor.servers.manager.restart(keys))
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        let .Some(uri) = known_uri(editor.servers, buffer) else { continue }
+        let uri = uri.to_owned()
+        if !editor.servers.opened.contains(uri) { continue }
+        // Servers that already have it don't get it again.
+        editor.servers.manager.did_open(server_file(uri), buffer) catch {
+            error => { let _ = note_restart_trouble(mut editor.servers, server_file(uri), error) }
+        }
+    }
     note_change(mut editor.changes, .Everything)
 }
 
@@ -138,11 +166,23 @@ priv fn note_restart_trouble(mut servers: LanguageServers, file: str, error: red
 }
 
 /// Tells how the restart went, once each of its servers has started or failed.
-priv fn finish_server_restart(mut editor: Editor, now: u64) {
+priv fn finish_server_restart(mut editor: Editor, now: u64) needs { std.sys.Clock } {
     let .Some(restart) = editor.servers.restart else { return }
     if restart.files.any({ file => editor.servers.manager.is_discovering(file) }) { return }
     let routes = restarting_servers(editor.servers, restart)
+    let late = [route.key.clone() for route in routes
+        if restart.before.contains(route.key) && !restart.done.contains(route.key)]
+    if !late.is_empty() {
+        // The worker has only now found that these files use them.
+        if editor.servers.restart.take() is .Some(going) {
+            let going = move going
+            for key in late { going.done.push(key.clone()) }
+            editor.servers.restart = .Some(move going)
+        }
+        return replace_servers(mut editor, late)
+    }
     let started: Vec<str> = []
+    let broken = false
     let failed: Option<(str, str)> = .None
     for route in routes {
         let reason: Option<str> = .None
@@ -158,6 +198,11 @@ priv fn finish_server_restart(mut editor: Editor, now: u64) {
                 started.push(route.name.clone())
                 continue
             },
+            // Its own message says so.
+            .Ended => {
+                broken = true
+                continue
+            },
             .Missing => reason = restart.trouble.clone(),
         }
         if failed.is_none() { failed = .Some((route.name.clone(), reason ?? "its settings are gone")) }
@@ -166,17 +211,21 @@ priv fn finish_server_restart(mut editor: Editor, now: u64) {
     if failed.is_none() && restart.trouble is .Some(trouble) {
         failed = .Some((restarting_names(editor.servers)[0].clone(), trouble.clone()))
     }
+    // Something newer on the row counts more than a success.
+    let shown = editor.notifications.last_error
+    let ours = shown.is_none() || shown is .Some(text) && text == restart.announced
     editor.servers.restart = .None
 
     if failed is .Some((name, reason)) {
+        started.retain { other => other != name }
         let done = if started.is_empty() { "" } else { "Restarted ${describe_servers(started)}. " }
         let short: view str = if reason.starts_with("$name ") { reason[name.len() + 1..] } else { reason }
         let message = "${done}Could not restart $name lsp: $short"
         set_notification_message(mut editor.notifications, .Error, .Some(move message), now)
-    } else if !started.is_empty() {
+    } else if ours && !started.is_empty() && !broken {
         let message = "Restarted ${describe_servers(started)}"
         set_notification_message(mut editor.notifications, .Success, .Some(move message), now)
-    }
+    } else if ours && shown.is_some() { set_legacy_message(mut editor.notifications, .None, now) }
     note_change(mut editor.changes, .Cursor)
     // Inlay hints and the like come from the old process until they are requested again.
     let place = event_snapshot(editor.documents, editor.screen, editor.input.mode)
