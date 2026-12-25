@@ -2,7 +2,7 @@
 
 On branch `phase-10-claude-trust` in `~/code/red-port.agents`, with `main` ad4052f6 (PR 30) merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing right now. Parts 1 to 19 are on `main` (PR 30). Part 20, Claude Code's own question about trust, is written and in its checks.
+**Ready to merge:** PR 32 (1e9e020f), once its CI run passes: part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
 **What it has:**
 
@@ -30,7 +30,7 @@ On branch `phase-10-claude-trust` in `~/code/red-port.agents`, with `main` ad405
 
 The limit is 16 ms. In the last case red searches the whole text for each request after every edit, as Rust red does. Rust red isn't measured. If it ever matters, one search per pause in typing would do.
 
-**Next:** the PR for part 20. Both programs have finished their task in the live test, so red no longer says "Not ported yet: agents" at the start.
+**Next:** PR 32. Both programs have finished their task in the live test, so red no longer says "Not ported yet: agents" at the start.
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -67,7 +67,7 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 
 The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
-1. Part 20: all of `check-editor` and `check-sessions` on the second Mac, then a PR to `main`, and tell Port core.
+1. PR 32: look at the CI run. `pictures` in `check-sessions` sometimes fails on the second Mac, also without this change (2 of 4 runs). Port core knows.
 2. Claude's real question was shown and cancelled. Never answer it with yes. For another try, take a new repository outside of the port's folders, send one key at a time, and look before Enter.
 3. `red/config/later.blood` is gone, because "Agents" was the last entry.
 4. Measure keys with drawing in a file with many notes (`ssh m3pro port/run --alone`). For every key red computes the lines of all notes several times, as Rust red does. The walk 61 needs 0.9 seconds of CPU for that, the others 0.1 to 0.4.
@@ -268,4 +268,4 @@ The first four areas overlap: I worked on them side by side.
 | 17. The two windows of inline requests | 1,420 without tests | 12-25, 06:55 to 07:44 | me | None yet |
 | 18. Inline requests in the editor | 5,400 with some tests | 12-25, 07:00 to 10:30 | me | The first run of the 90 walks showed 36 differences: the selection after a request, a missing line in a popup, the popup's place under a dialog, and the length of a last line. The check of the whole project found a worker without the user's environment. The review of another Claude model found one: undoing from the popup could bring back notes of an older turn |
 | 19. The history of inline requests in a saved session | 60, with the 230 of the copied checks gone | 12-25, 11:40 to 12:55 | me | No bug. A damaged history could have kept unsaved text out of a snapshot, and four tests were too weak: the review by another Claude model |
-| 20. Claude Code's own question about trust | 110 | 12-25, afternoon | me | None yet. That the port never asked it: the live test |
+| 20. Claude Code's own question about trust | 110 | 12-25, afternoon | me | None in the port. That it never asked: the live test. The new check took red's lookup of the models for a conversation: the second Mac |
