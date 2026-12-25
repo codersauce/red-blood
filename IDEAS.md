@@ -129,3 +129,13 @@ You want this one, later, as a change of its own in red.
 - **Could break:** each lookup gets a little slower.
 - **Effort:** medium.
 - **My advice:** not now.
+
+## Save the preferences and the last snapshot at the same time while quitting
+
+- **Where:** the port
+- **Today:** quitting takes about 50 ms, and 21 to 25 in Rust red. The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. Nearly all of the time is waiting for the disk: the port has it write everything down 10 times, for 39 to 46 ms, and Rust red twice, for 13 to 16 ms. Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it. The other six are for the session. (M5 Max, a 95 KB file, 2026-12-25)
+- **Better:** the preferences and the session are different files, so both could be written at the same time. Every sync stays.
+- **Saves:** up to 10 ms, estimated. The second save of the preferences takes about 9 ms, and the snapshot could be written meanwhile. The first one has to end before the plugins get their last word.
+- **Could break:** the order is there on purpose. One slow disk could hold up both, and an error in one must not hide one in the other.
+- **Effort:** medium, because it touches crash safety: a review by Ada, and `crash-red`.
+- **My advice:** after the beta at the earliest.

@@ -109,7 +109,7 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 
 ## Not tried yet
 
-- **Quitting: save the preferences and the last snapshot at the same time.** They're different files, so no sync would be lost, and up to 10 of the 50 ms could go. But the order is there on purpose, because a slow disk could hold up one of them. That needs Ada's review and Port core's reading first.
+- **Quitting: save the preferences and the last snapshot at the same time.** See `IDEAS.md`.
 - **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
 
 ## Ideas that would also help Rust red
