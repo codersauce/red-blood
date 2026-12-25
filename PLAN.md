@@ -761,6 +761,7 @@ Each phase adds what it finds.
 - Old session folders get deleted (proposal 5).
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
+- If only the panes in a session file are damaged, `red --resume` leaves them out and still brings back the text. Rust red takes the snapshot before that.
 - Downloads need `curl`.
 - At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).
 - A file type rule with a pattern of more than 4,096 bytes, or with something repeated more than 4,096 times, is refused, and with it all of `[filetypes]` (B18).
@@ -772,6 +773,11 @@ Each phase adds what it finds.
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
 - Searching for a raw byte, such as `(?-u:\xFF)`, finds nothing. Rust red shows an error.
 - The cursor treats a few characters differently (checked). Blood and Rust agree on what counts as one character, except for 57 unassigned characters, and in broken Hindi or similar text, where a vowel-killing sign has no letter before it.
+- `red husk` and `--no-typecheck` say that this version only runs Lua plugins. Both are only for Husk.
+- red refuses to start if its output goes into a pipe or a file ("stdout must be a terminal"). Rust red writes the screen into it.
+- A read-only preview isn't there after a crash. In Rust red it comes back as an editable "[No Name]".
+- The actions `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` are left out and say so. Nothing in Rust red uses the first three, and `DoPing` only sends the language server an empty search.
+- Ctrl-C during a counted repeat such as `50000.` stops after the current round. Rust red types the first key of every round that's left.
 - A named pipe is refused while the editor runs. Rust red waits until another program opens it, and freezes until then.
 - "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.

@@ -49,14 +49,22 @@ priv layer Workers.Live(
     }
 }
 
+priv const KEYS_PER_LOOK: u64 = 64
+
+priv struct TypedEarly {
+    priv events: std.VecDeque<tty.Event> = std.VecDeque.new()
+}
+
 /// Improvement 7. One reader serves input, keyboard negotiation and cleanup.
 /// Utility commands never open this layer. Keep the wake handle for workers
 /// before moving the reader in. Join them before dropping the layer.
-pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.Terminal, red.editor.InputSource, red.editor.JobControl
+pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl
     needs { tty.InputServices, std.os.ExitCleanup, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
     // Layer operations borrow their state. Only this layer locks the reader.
     let input: Mutex<tty.Reader> = Mutex.new(move reader)
     defer close_reader(move input)
+    // What came while the editor was busy. Newer keys wait behind it.
+    let early: Mutex<TypedEarly> = Mutex.new(TypedEarly {})
 
     /// Improvement 7. Check the tty descriptors for hangup when reconciling size.
     fn size() -> (u16, u16) fails { red.editor.Error } {
@@ -115,8 +123,22 @@ pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.
     /// Improvement 7. Poll the reader once. Read only on true. On false
     /// return None so the loop can service wakes as well as timeouts.
     fn read(timeout_ns: u64) -> Option<tty.Event> fails { red.editor.Error } {
+        if early.with({ typed => typed.events.pop_front() }) is .Some(event) { return .Some(move event) }
         let result = input.with { source => try poll_input(mut source, timeout_ns) }
         (move result)?
+    }
+
+    fn pressed() -> bool {
+        early.with { typed =>
+            for _ in 0..KEYS_PER_LOOK {
+                // Without a terminal nobody waits for the rest. The main loop reports it at its next read.
+                let .Ok(next) = input.with({ source => try poll_input(mut source, 0) }) else { return true }
+                let .Some(event) = move next else { return false }
+                if red.editor.is_interrupt(event) { return true }
+                typed.events.push_back(move event)
+            }
+            false
+        }
     }
 
     /// Improvement 7. Stop only after a successful leave.
@@ -232,7 +254,7 @@ priv fn run_editor(args: red.cli.Args) needs { Host } fails { red.editor.Error }
 priv fn run_editor_inner(
     args: red.cli.Args,
     waker: tty.Waker
-) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl } fails { red.editor.Error } {
+) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl } fails { red.editor.Error } {
     let host = red.editor.SessionHost.new()
     let result = try run_prepared_editor(args, waker, host, .None)
     if (try red.editor.SessionHost.close(move host)) is .Err(error) { print_error(error) }
@@ -246,7 +268,7 @@ priv fn run_prepared_editor(
     waker: tty.Waker,
     host: red.editor.SessionHost,
     sleeper: Option<view tty.Sleeper>
-) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl } fails { red.editor.Error } {
+) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl } fails { red.editor.Error } {
     let services = red.editor.Services {
         session: .Some(host),
         buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
@@ -374,7 +396,7 @@ priv fn run_with_workers(
     session: Option<red.session.ipc.BoundSession>,
     sleeper: Option<view tty.Sleeper>
 ) needs {
-    Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl, red.syntax.Trees
+    Host, red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl, red.syntax.Trees
 } fails { red.editor.Error } {
     let requests = std.sync.Channel.unbounded<DetectionJob>()
     let replies = std.sync.Channel.unbounded<red.editor.FiletypeReply>()
