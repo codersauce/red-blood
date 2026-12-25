@@ -43,6 +43,8 @@ Tried out for the point about linked folders: the settings folder moved while re
 - **A `latest.json` that can't be read** because of an error of the disk (`.Io`) fails the snapshot, as on `main`. Such errors can be temporary, the editor tries again, and the user is warned. An idea: if `previous.json` is known by its digest, an unreadable `latest.json` could be passed over.
 - **A `latest.json` from a program without the lock,** such as a sync program or a backup, is overwritten if `previous.json` is known. Before, it became `previous.json`. The running editor has the newer text.
 
+**`speed-quit`: one last snapshot instead of two.** Port plugins and Port core have read it. `save_last_values` in `red/editor/prompt/saves.blood` saves what plugins store in `before_exit` and waits for that, for 100 ms at most. If that isn't enough, the second snapshot corrects the first, as before. If a signal or a closed terminal ends red, it doesn't wait. A signal that arrives while red is already quitting doesn't shorten the wait.
+
 **Not mine:** the first frame of a Rust file (Port syntax, `red/editor/languages/startup_colors.blood`), and until its next PR `red/plugin/runtime/{timing,host,reload,companions}`, `red/plugin/registry/{events,commands}` and `red/editor/plugins/background.blood` (Port plugins).
 
 **Build it:** `BLOOD_PKG_CACHE=$PWD/third_party/blood-packages blood build red.main --release --lto thin -o FILE`. Without the variable it asks for `blood pkg fetch`. `--symbols` adds the function names that `sample` needs.
