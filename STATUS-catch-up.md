@@ -1,29 +1,46 @@
 # The fifth port session: catching up with red
 
-On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
+On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing yet. N1 needs the new pin at the same time, see "Before the merge".
+**Ready to merge:** nothing yet. `audit-core-4` holds `audit-core-7` as well, so both come in one PR once Ada has reviewed how `preferences.json` is saved. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
 
-**Now: the audit's open entries** (`AUDIT.md` in `~/code/red-port.audit`), in the user's order. They come before the rest of `CATCHUP.md`, where N1 to N9 are done on `catch-up`.
+**The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
 | | Entry | Who | State |
 |---|---|---|---|
-| 1 | B27, a second window comes up empty | this session, told Port plugins | now, on `audit-core-5` |
-| 2 | B22, suggestions in Markdown | this session, told Port syntax | |
-| 3 | B30, false warning about crash recovery | asked the first session, who works on the snapshots | waits for the answer and the push to `main` |
-| 4 | B31, the view jumps in Markdown | this session | |
-| 5 | A8, server and formatter in the status line | this session, told Port syntax | |
-| | A8, "agent working" | asked Port agents which type to read | |
-| 6 | B1, B24, B28, rest of B32 | this session, told Port plugins | B1, B24 and B32 after `phase-7-packages` is on `main` |
-| | B23, B25 | this session, told Port syntax | |
-| | B26, and a line in `PLAN.md` for B33 | this session | |
-| | B3, B8 to B11, B18, B20, B21, B29, and B19 in part | the first session, on `audit-small` | written |
+| 1 | B27, a second window comes up empty | this session | on `audit-core-6`. The title row of the panes was missing there as well, because restoring threw away the bars of plugins |
+| 2 | B22, suggestions in Markdown | this session | on `audit-core-6` |
+| 3 | B30, false warning about crash recovery | this session, agreed with the first one | on `audit-core-6`, reviewed by Ada |
+| 4 | B31, the view jumps in Markdown | this session | on `audit-core-6`, reviewed by Ada. Jumps, `gv`, undo and searches came after that, and had a second review (`tasks/catchup-jumps-review.md`) |
+| 5 | A8, server and formatter in the status line | this session | on `audit-core-6` |
+| | A8, "agent working" | Port agents write `statusline_agent_activity`, this session shows it | on `audit-core-7` |
+| 6 | B25, B26, and B33's line in `PLAN.md` | this session | on `audit-core-6` |
+| | B23 | this session, told Port syntax | on `audit-core-6` |
+| | B1, B24, rest of B32 | this session, told Port plugins | on `audit-core-7`, with 42 new sessions of Rust red (`plugins/noticed.jsonl`) |
+| | B28 | Port plugins, on `phase-7-rest` | written there |
+| | B3, B8 to B11, B18 to B21, B29 | the first session | on `main` |
 
-**On `audit-core-4`, for the next PR:** the lock of `preferences.json` has Rust red's name (W20), and the start message names what is really missing.
+**Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
 
-**Together with B28: `preferences.json` can lose changes.** Ada's review of the lock found it, and most of it was there before (`tasks/catchup-preferences-findings.md`). Two writers change the file, the saver's thread and the direct writes for plugins. A failed save drops its changes, direct writes can overtake waiting ones, and after damage only the last changes are written instead of everything the window knows. The plan is one queue for both.
+**Left over from B31:** a few motions still count the raw rows in Markdown: `%`, moving by one character across lines, `H`/`M`/`L`, sentences and paragraphs, and `selection.blood`. In a narrow window they may scroll differently than Rust red. I do them on a branch of their own.
 
-**Merged or waiting for the push to `main`:** PR 4, PR 6 and PR 7.
+**Random keys against Rust red on 2026-12-24** (`tools/compare-keys`, seeds of `random_run`, the same on `main` and here):
+
+| Texts | Runs | Differ on `main` | Differ here |
+|---|---|---|---|
+| all kinds, `--colors --edit`, from 9000 | 150 | 9 | the same 9 |
+| only Markdown, drawn, moving, from 20000 | 120 | 25 | 8 |
+| only Markdown, drawn, editing, from 30000 | 100 | 19 | 3 |
+
+- Known: the indentation that goes away after `o` and `Up` (`BUGS.md`), in 9035, 9062, 9107, 9143, and probably in 9096 and 30421 too. 9085 is probably `gv` after changing a word, which `PLAN.md` lists.
+- Not looked into, view or cursor in Markdown: 20559, 20923, 20947, 20962, 21062, 21071, 30522, 30769.
+- **For Port syntax,** not looked into, only colors: 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit), 20621 and 20822 (Markdown). All five are on `main` too.
+
+**On `audit-core-4`: W20 and W5.** `preferences.json` has the lock of Rust red, and only the saver's thread writes it. Each save carries a copy of the window's preferences and of what the file got last, so a failed one is part of the next. `red/StorageSet` and `red/StorageDelete` get their answer after the write. In a real terminal, a `kill -9` right after the answer lost nothing. As in the newer Rust red, values of other windows that a save finds in the file don't get into this window's copy.
+
+**On `audit-core-8`: W21,** a new client gets the detached editor right after the last one has left. It still needs `tools/check-sessions` and Ada's review. Then W22, agreed with the first session.
+
+**Merged:** PR 4, PR 6, PR 7 and PR 13.
 
 **Next:** the W rows, as their owners merge, and the new pin.
 
@@ -34,6 +51,9 @@ The pin in `PLAN.md` and the shared recordings stay as they are. They change in 
 Before each area I read the same list in the other four status files.
 
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
+- **For W20 and W5:** `red/preferences_writer.blood`, `red/editor/prompt/{history,picker_history}.blood`, `red/editor/prompt/saves.blood` (new), `red/editor/plugins/{settings,session_data,panel_sizes,programs}.blood`, a few lines in `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/agent/trust.blood` and `red/program.blood`
+- **For W21 and W22:** `red/detach/{server,connection}.blood`, `red/detach/attachment.blood` (new), then `red/startup.blood`, `red/session/` and `red/editor/notifications/publish.blood`
+- **On `audit-core-7`:** `red/editor/buffer/actions.blood`, `red/editor/plugins/snapshots.blood`, `red/editor/file_vim/{apply,commands}.blood`, `red/editor/events/finish.blood`, `tools/recorder/record-editor-plugins`
 - **For the audit:** `red/plugin/runtime/reload.blood`, `red/editor/completion/request.blood`, `red/editor/rendering/statusline/`, `red/editor/{languages/objects,motions/named_mark,actions/edits,search/substitute,multi_cursor/rendering,diagnostics/draw}.blood`
 - `red/onboarding/preferences/`, `red/system/save/`, `red/config/later.blood`
 - `vimlet/engine/`, `vimlet/motion/`, `pkg/vimlet_host/` (N1)
@@ -69,8 +89,9 @@ The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session c
 - **`vimlet-lines.patch` is no longer needed, and `red-lines.patch` is a lot shorter.** I first thought that the newer red has all of improvement 32. The recordings showed that it still drops a lone `\r` at the end of a file.
 - **New answers go into a `next` folder next to the shared ones**, as whole files. A test that asks for changed behavior reads that file, so it still checks every row.
 
-- **One writer for `preferences.json`** (`audit-core-4`). Ada found nine ways to lose a change. Instead of repairing each, every save now hands over a copy of the window's preferences and of what the file got last, as in red's own fix 5f3015d7f. Only the saver's thread writes, one save at a time, and a failed one is part of the next.
+- **One writer for `preferences.json`** (`audit-core-4`). Ada found nine ways to lose a change. Instead of repairing each, I took over red's own way from 5f3015d7f, and only the saver's thread writes.
 
 ## For the user
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
+- **W23, old recovery folders without a lock.** The newer red deletes folders from before 0.17 once they're 30 days old and hold no unsaved work. The port never deletes them. That's about your files, so I leave it until you decide. My recommendation: do it as the newer red does, but only after the release has run for a while.
