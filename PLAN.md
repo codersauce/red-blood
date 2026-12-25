@@ -832,13 +832,12 @@ From phase 6:
 - When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
 - `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
 - Arrow keys and Delete keep working in Insert mode after a list was open, such as suggestions or the palette, and so does a count after suggestions. In Rust red, the keys do nothing until you leave Insert, and `2ob` adds only one line (`BUGS.md`). The recorder patches Rust red for that (`red-suggestions.patch`).
-- Accepting a word that's already complete doesn't tell the server about a change, because nothing changed.
 - When a server changes the text while a snippet or the list of suggestions is open, the port doesn't replace text that it no longer knows the place of. Two edits of an item that start at the same place come out in the right order (`BUGS.md`).
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
-- **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's.
+- **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's. To offer Copilot, red looks for its program at most once a second. Rust red looks after every key, which takes most of a millisecond.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
 
 From phase 7:
