@@ -22,7 +22,22 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
   - **Speed numbers** say which Mac they come from.
 - **The CI's test of the editor** gets split over two machines, with small parts bundled (branch `ci-parts`, for PR 31).
 
-**Ready for the pin:** `catch-up`, `syntax-after-pin`, `pin-config` and `symbols-after-pin` are merged on `next-pin`. What's left once the commit is known is in `CATCHUP.md`, "When the pin moves".
+**Ready for the pin:** the branch `next-pin`. It has `catch-up`, `syntax-after-pin`, `pin-config`, `symbols-after-pin` and `main`, and also the names of all new actions and the `[terminal]` section, as of red 4c391cf55. So the wire numbers change only once. What isn't ported yet says so when it's used.
+
+When the user names the commit:
+
+1. **Port core:** the pin in `PLAN.md` and `tools/recorder/setup`, and new actions with their numbers if there are any. Then the jail gets the commit (`tools/codex-job setup`), after a word to the user.
+2. **Port catch-up:** the recorder's patches, all recordings again from a build of red without the option `terminal`, and a list of what changed and why. `CATCHUP.md`, "When the pin moves", has the ones outside of the shared recordings.
+3. **Port core:** the merge into `main`, with the complete checks.
+
+**What the beta still needs after that,** from `CATCHUP.md`. None of it needs the terminals, and it can go side by side:
+
+| Rows | What | Who |
+|---|---|---|
+| W24, W27, W35 | Pictures: splits, zoom, sixel, tmux | Port core |
+| W30, W32 | "Overwrite" compares under the lock. Ctrl-W, Ctrl-U, Ctrl-R and Ctrl-C in Insert mode | Port catch-up, before Flare |
+| W16 to W18 | Copying in a panel, Alt-u and Alt-d, and your own jump keys in the pane | Port plugins |
+| W19, W25, W33 | Sessions with wrong jump targets, and pictures for the agent (W33 after W24) | Port agents |
 
 ## Files I'm changing
 
