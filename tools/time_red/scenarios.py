@@ -6,6 +6,7 @@ import typing
 from .files import BIG_RUST, BIG_TEXT, LONG_LINES, LUA, MARKDOWN, RUST, TEXT
 
 LETTERS = "let total = count + first_line(window) * 2; // the rest of it "
+BLOCK = "if ready {\rwork(count);\rlet next = Some(1);\r}\r"  # one key at a time, so every line is unfinished for a while
 WHEEL_DOWN = "\x1b[<65;40;20M"
 ESCAPE = "\x1b"
 
@@ -121,6 +122,7 @@ SCENARIOS = {
     "start-big": Scenario("Start with 60 MB of text", start(BIG_TEXT), runs=2),
     "type-text": Scenario("Type in a text file", keys(TEXT, ["100G", "o"], LETTERS * 2)),
     "type-rust": Scenario("Type in a Rust file", keys(RUST, ["100G", "o"], LETTERS * 2)),
+    "type-block": Scenario("Type whole blocks in a Rust file", keys(RUST, ["100G", "o"], BLOCK * 3)),
     "type-markdown": Scenario("Type in a Markdown file", keys(MARKDOWN, ["100G", "o"], LETTERS * 2)),
     "wrapped": Scenario("Move and type in long wrapped lines", keys(LONG_LINES, ["1000G", "zz"], [*"jkwwwwbb" * 8, "o", *LETTERS])),
     "search-rust": Scenario("Search in a Rust file", keys(RUST, ["gg"], search("window", 3))),
